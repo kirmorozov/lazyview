@@ -1280,10 +1280,16 @@ pub(crate) fn feed_map_with_image(
             }
         }
         Some(im) => {
-            // #7: a key or FK the layout leaves out has no slot — the map cannot address the
-            // row. That is a layout fact of this mechanism, not a source-side omission #321 can
-            // prove from the image, so it costs a rebuild and nothing on #321's short-image
-            // counter (four tests pin that counter to an exact number).
+            // C-01 (#7), R1: the PLAN-TIME decision for this condition is `Dedup::map_refusal`
+            // (exec.rs, reached from the engine's `refuse_for_source`): a view whose map key or
+            // FK is a generated column is refused at plan time on a server that logs them out of
+            // its images, so this arm never decides a permanent condition per row. What can still
+            // arrive here is bounded: rows that reached the live version between an ALTER making
+            // a kept column generated and the view's re-plan refusing it. A key or FK this layout
+            // leaves out has no slot — the map cannot address the row. That is a layout fact of
+            // this mechanism, not a source-side omission #321 can prove from the image, so it
+            // costs a rebuild and nothing on #321's short-image counter (four tests pin that
+            // counter to an exact number).
             if c.child_cols
                 .iter()
                 .chain(m.key.iter())
