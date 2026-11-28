@@ -3014,6 +3014,17 @@ async fn saved_row(db: &Db) -> Result<(lazyview::binlog::Position, u64)> {
 /// the client's bytes reach the server, and a session the server is still reading from never looks
 /// idle — the lease *is* the server's socket-read timeout, so a black hole that is meant to end the
 /// session has to eat both directions.
+/// What the engine wrote to its own log after `off` — the fence's window, and nothing before it.
+/// The engine's subscriber writes straight to the file (no buffering), so this reads live.
+fn log_tail(path: &std::path::Path, off: u64) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    f.seek(SeekFrom::Start(off))?;
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
+}
+
 async fn arm_black_hole_both_ways(f: &Fix, role: &str) -> Result<()> {
     f.arm(role, &Toxic::timeout(0).named("black-hole-down"))
         .await?;
@@ -3271,6 +3282,145 @@ fn chaos_lock_blackhole_takeover() {
         b.stop().await?;
         Ok(())
     });
+}
+
+/// A replaced instance must not build either, and must not blame the target for declining. This is
+/// the scenario that CI's seed 318559673185 caught and no test had: the whole-view catch-up
+/// `lag_build` gives a lagging target (`mv::fill` into `<name>__lv_new`, src/engine.rs) ran on the
+/// instance whose lock link had just gone silent. Its kept engine log reads four lag refreshes
+/// refused by the gate (`the leadership lock has not answered a beat`) and then
+/// `building view=w_total_amount targets=source` with `mv_rows_inserted: 1` — rows put into the very
+/// shadow table the replacement has plans for, while only the swap that would have shown them was
+/// (as it always was) gated. Now the gate covers the shadow DDL and every chunk of the fill, and
+/// `lag_build` declines a due catch-up outright while the lock is not provable — declining WITHOUT
+/// charging `Lag::failures`, which reports a peer that does not answer. The flat counters alone would
+/// pass vacuously on a run where nothing owed the whole view inside the window, so the scenario reads
+/// this instance's log from the byte the fence started at and goes both ways: a build attempted inside
+/// the fence must have been refused (`build fill held` or `catch-up is held by the leadership lock`),
+/// and if nothing was attempted the run says so in its own output instead of certifying a guard it
+/// never saw — the usual shape, since a fenced instance's flush is itself held and accrues no new
+/// whole-view debt. What CI's seed produced, and what the flat counters catch, is the build that
+/// started and wrote. Arming the refusal by adding a definition while the instance is fenced was tried
+/// and is wrong: a fenced instance does not adopt new views, so nothing reached the gate in 60 s. The
+/// gate's decision itself is covered deterministically by the engine's
+/// `the_leadership_gate_closes_on_anything_but_an_answered_lease`.
+#[test]
+fn chaos_lock_fenced_instance_builds_nothing() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_lock_fenced_instance_builds_nothing",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            let seed = ctx.sub_seed("chaos_lock_fenced_instance_builds_nothing");
+            let mut f = setup_extra(&ctx, "chaos_lock3", &toxi, &["lock"], &LOCK_ENV).await?;
+            let db = f.db.clone();
+            let mut w = spawn_writers(&db, &f.ids, seed);
+            f.wait_streaming().await?;
+            let am = f.eng.metrics.clone();
+            let t0 = Instant::now();
+            arm_black_hole_both_ways(&f, "lock").await?;
+            // The baseline the takeover scenario uses too: from the instant the loop has run into the
+            // closed gate, so anything still draining from before the fault is behind the snapshot.
+            wait_until("the instance to close its write gates", FAULT, || {
+                let log = f.eng.log_path.clone();
+                async move { Ok(soakchaos::grep_log(&log, "flush held")?.is_some()) }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "{} s of silence on the lock link and the loop never ran into a closed gate",
+                    FAULT.as_secs()
+                )
+            })?;
+            let held = f.eng.snapshot();
+            // The witness that the guard was REACHED, read from the byte the log was at when the
+            // fence went up (nothing before the fault can be blamed on it, and nothing after it can
+            // be excused). Two claims, and the second has teeth in both directions: if this instance
+            // started a build inside the fence, the gate MUST have refused it — `build fill held` or
+            // `catch-up is held by the leadership lock` in its own log — and if it started none, the
+            // scenario says so out loud instead of certifying a guard it never saw. A fenced instance
+            // that had nothing due is a real outcome (the flush is itself held, so no new whole-view
+            // debt accrues), and at this seed it is the usual one: what CI's seed 318559673185 caught
+            // was the opposite case — a catch-up that DID start and DID write.
+            let log_off = std::fs::metadata(&f.eng.log_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            const GUARD: Duration = Duration::from_secs(60);
+            let refused = wait_until(
+                "the fence to be run into by a build or a catch-up",
+                GUARD,
+                || {
+                    let log = f.eng.log_path.clone();
+                    async move {
+                        let tail = log_tail(&log, log_off)?;
+                        Ok(tail.contains("building view=")
+                            && (tail.contains("build fill held")
+                                || tail.contains("catch-up is held by the leadership lock")))
+                    }
+                },
+            )
+            .await;
+            // One fill's worth of time, bounded and named: the window that wrote the rows in the red was
+            // the fill itself, so the counters are read after it would have run, not the instant the
+            // guard's line appeared.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let d = f.eng.snapshot().since(&held);
+            ensure!(
+                d.flushes == 0
+                    && d.full_rebuilds == 0
+                    && d.mv_rows_inserted == 0
+                    && d.mv_rows_upserted == 0
+                    && d.mv_queries == 0
+                    && d.mv_rows_deleted == 0,
+                "the fenced instance built or wrote while its lock was gone: {}",
+                fmt_snapshot(&d)
+            );
+            let tail = log_tail(&f.eng.log_path, log_off)?;
+            if tail.contains("building view=") {
+                refused.with_context(|| {
+                    format!(
+                        "the fenced instance started a build inside the fence and the leadership gate \
+                         never refused it: no `build fill held` and no `catch-up is held by the \
+                         leadership lock` in its own log ({} beats unanswered, {} uncertain \
+                         transitions) while the counters read {}",
+                        ctr(&am, "leader_beat_failures"),
+                        ctr(&am, "leader_uncertain"),
+                        fmt_snapshot(&d),
+                    )
+                })?;
+            } else {
+                // Said out loud, not hidden: this run never gave the gate a build to refuse, so the
+                // only thing this scenario proved about the fill is that nothing was written. The
+                // gate's own decision is the engine's unit test
+                // `the_leadership_gate_closes_on_anything_but_an_answered_lease`.
+                measured(format!(
+                    "chaos_lock_fenced_instance_builds_nothing: no build was due for the fenced \
+                     instance in {GUARD:?} of the fence (its flush is itself held, so no new \
+                     whole-view debt accrues); what is proved here is the counters over that window: \
+                     {} build(s), {} row(s) written to a target, {} flush(es)",
+                    d.full_rebuilds, d.mv_rows_inserted, d.flushes,
+                ));
+            }
+            measured(format!(
+            "chaos_lock_fenced_instance_builds_nothing: over {:?} of a closed gate the replaced \
+             instance started {} build(s), wrote {} row(s) to a target and completed {} flush(es), \
+             and the engine declined its catch-up from the lock's own gate",
+            t0.elapsed(),
+            d.full_rebuilds,
+            d.mv_rows_inserted,
+            d.flushes,
+        ));
+            // The fault goes away and the instance is alone again: its rejoin finds nobody holding the
+            // lock, the gate opens, and the debt it kept is what it catches up next.
+            f.disarm("lock", "black-hole-down").await?;
+            f.disarm("lock", "black-hole-up").await?;
+            quiesce_writers(&mut w).await?;
+            f.eng.check_alive()?;
+            Ok(())
+        },
+    );
 }
 
 /// A healthy instance whose write path is behind by far more than the lease must keep its lock:

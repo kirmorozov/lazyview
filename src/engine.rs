@@ -1785,13 +1785,19 @@ struct Engine {
     /// retry drives its writes from a spawned task while the flush tick moves on (#214).
     sup: Option<Arc<Supervisor>>,
     /// Lag retries the detached tasks are running (#214): at most one per (slot, target), and
-    /// the entry is the claim, not just the handle — `(handle, claim id)`. The id is what makes
-    /// the invariant hold: a result folds (and frees its target) only when the entry still
-    /// carries the id the retry was started with, so a late result can never free a *newer*
+    /// the entry is the claim, not just the handle — `(handle, claim id, claimed bytes)`. The id is
+    /// what makes the invariant hold: a result folds (and frees its target) only when the entry
+    /// still carries the id the retry was started with, so a late result can never free a *newer*
     /// claim, and a claim is never freed while its result is still in `lag_rx` (see
     /// [`Engine::lag_service`]). A task that died without its message (a panic) frees its target
     /// on the next tick; results are folded in by `lag_end` on a later tick.
-    lag_retries: HashMap<(usize, String), (tokio::task::JoinHandle<()>, u64)>,
+    ///
+    /// The third element is what the claim took out of the slot's `lag` map, in bytes
+    /// ([`units_bytes`] of `claimed_units`/`claimed_partial`), recorded here because the claim REMOVES
+    /// the entry: those are changes this engine still holds, that still pin the saved position
+    /// ([`floor_pins_of`]), and that [`Engine::lag_over_budget`] would otherwise stop counting for
+    /// exactly as long as every retry runs.
+    lag_retries: HashMap<(usize, String), (tokio::task::JoinHandle<()>, u64, usize)>,
     /// The next claim id for [`Self::lag_retries`]: every claim of a (view, target) is unique,
     /// which is what lets a fold tell its own retry from a newer one (#391).
     lag_claim_seq: u64,
@@ -2421,6 +2427,17 @@ impl Drop for LockTask {
 /// [`supervisor::LeaderGate`] ([`LeaderWriteGate`]).
 fn leader_holds(state: &watch::Receiver<LeaderState>) -> bool {
     !matches!(*state.borrow(), LeaderState::Active)
+}
+
+/// The words every path the leadership gate holds says, so a caller can tell "this instance is not
+/// the one allowed to write" from "the peer did not answer". The two must never be counted the same:
+/// `Lag::failures` reports a peer that does not answer and takes it down at `LAG_MAX_FAILURES`, and a
+/// gate refusal is this process's own condition — a fenced instance whose builds are refused would
+/// otherwise report every healthy target it has down. Same shape as `target::is_lock_wait_timeout`.
+pub(crate) const LEADER_HOLD_WORDS: &str = "the leadership lock does not allow new writes";
+
+fn is_leader_hold(e: &anyhow::Error) -> bool {
+    e.to_string().contains(LEADER_HOLD_WORDS)
 }
 
 /// Publishes the state unless it already says that, so a beat that changes nothing wakes nobody.
@@ -5643,6 +5660,27 @@ impl Engine {
                 debug!("final flush at shutdown: {e:#}");
             }
         }
+        // The row's last word, and it has to be the WHOLE cursor. Every save the loop takes is
+        // priced: rewriting a `binlog_cursor` whose set has grown to tens of kilobytes may wait for
+        // a cheaper moment, because it is a statement the data path waits on and every view pays
+        // for it. At this point there is no data path left to protect — the reader is closed, the
+        // reconnect loop is over, the final flush has landed — while the next process to start under
+        // this instance id builds its resume out of exactly this row. A set the run knew and did not
+        // write here is a restart that anchors on file/pos over transactions this run consumed, and
+        // the rule that forbids publishing a position ahead of its set (`pair_publishes_the_rows_set`,
+        // #347) leaves no cheaper answer: the set goes, or the whole cursor waits.
+        // CI's mysql97 leg is the case this is for: `bytes=75114 cost_ms=84868 budget_ms=60000
+        // bound_ms=6000` priced one rewrite out of a 220 ms run (the sample the price extrapolated
+        // from was a 21-byte cursor written in 23 ms), the bound that is supposed to end a hold could
+        // not fire inside the run, and the row was left without its `[g=…]` —
+        // `lifecycle_setup_refuses_and_migrates_a_narrow_cursor_column` red. The startup save is
+        // already forced for the same reason (`persist_position(true)` in the start path); this is
+        // its other end. `persist_position` keeps its own leadership gate, so a fenced instance
+        // still writes nothing, and it saves at `save_floor_of`, so nothing ahead of pending work
+        // is published.
+        if let Err(e) = self.persist_position(true).await {
+            warn!("the cursor save at shutdown failed: {e:#}");
+        }
         if let Some(sup) = &self.sup {
             sup.disconnect().await;
         }
@@ -7711,7 +7749,10 @@ impl Engine {
     /// target keeps its `Lag` entry, so it still owes the whole view and waits for its next backoff
     /// with its `failures` count UNCHANGED: passing a memory budget is this process's condition,
     /// not the peer's, and `g.down` reports a peer that does not answer — counting these would let
-    /// memory pressure report a healthy target down. Called from the binlog loop after each flush
+    /// memory pressure report a healthy target down. What it DOES charge is
+    /// [`Metrics`]'s `lag_over_budget`, the one counter that says a lag passed its byte budget
+    /// (see [`Self::report_lag_over_budget`]), because on this path the drop is that event.
+    /// Called from the binlog loop after each flush
     /// and from [`Self::hold_for_builds`], where the flush path can still start one.
     async fn drop_catch_up_builds(&mut self, slots: &[usize]) {
         for i in slots {
@@ -7748,13 +7789,26 @@ impl Engine {
                 l.take_back(incoming, n.since);
             }
             for t in &n.targets {
+                // The same signal the housekeeping report gives for a lag that passed its byte
+                // budget (`lag_over_budget`), charged here too, because on this branch THIS is
+                // where passing the budget is noticed and acted on: the attempt is dropped and the
+                // reader keeps reading. Without it the counter `report_lag_over_budget` owns — the
+                // threshold check in `housekeeping`, which this path now beats to the crossing by
+                // dropping the build before the held bytes grow — went silent exactly when a target
+                // was starved long enough to pass the budget, and `chaos_tgt_bandwidth_starvation`
+                // (which asserts the engine SAW that) went red with `target_catchups: 8` and no
+                // `lag_over_budget` in the delta: CI seed 791543368205 on mariadb1011, supervisor
+                // off. Charged per dropped target whether or not its `lag` entry is still there:
+                // the event is "a lagging target's whole-view build passed its budget", and the
+                // entry going away (a re-feed, a retry elsewhere) does not un-happen the drop.
+                Metrics::add(&self.metrics.lag_over_budget, 1);
+                // One step further along the LAG ladder, without touching `failures`: that field
+                // reports a peer that does not answer, and this is our own budget.
                 if let Some(g) = self.slots[*i]
                     .live
                     .as_mut()
                     .and_then(|l| l.lag.get_mut(t.as_str()))
                 {
-                    // One step further along the LAG ladder, without touching `failures`: that
-                    // field reports a peer that does not answer, and this is our own budget.
                     g.retry_at = Instant::now() + connect_retry_delay(g.failures + 1);
                 }
                 warn!(view = %n.name, target = %t, buffered_mib = held >> 20,
@@ -7770,15 +7824,52 @@ impl Engine {
     /// called from `housekeeping`, never per event and never per flush. The budget is a
     /// reporting threshold only: passing it drops nothing and rebuilds nothing (see
     /// [`Self::report_lag_over_budget`]).
+    ///
+    /// The measure is everything the engine holds for a target that is behind, in whichever of the
+    /// three places a kept set currently lives:
+    ///
+    ///  - the entry's own owed sets, `units`/`partial`;
+    ///  - the entry's `posted`/`posted_partial` marks — what a flush fed while a whole-view build of
+    ///    that target was running, so it survives the fold of that build ([`Lag::pay_whole_view`]).
+    ///    They OVERLAP the owed sets by construction (the feed extends both with the same keys, see
+    ///    `note_refresh`), which is why an entry counts the LARGER of the two and never their sum:
+    ///    adding them would report the same rows twice against a byte budget;
+    ///  - the claims that are OUT of the map: [`Engine::lag_due`] removes a target's entry while its
+    ///    detached retry runs, and a result waiting for a swap waits in `lag_held`. Those bytes are
+    ///    still this process's memory and still pin the saved position ([`floor_pins_of`]); they were
+    ///    counted while they sat in the map, and removing the entry must not make them disappear
+    ///    from the counter for the length of every retry.
+    ///
+    /// That last line is what this branch owes the counter, and what CI's `chaos_tgt_bandwidth_-
+    /// starvation` caught: the test starves one target's link with `LAZYVIEW_TEST_LAG_HOLD_BYTES=1`
+    /// and asserts the engine SAW the pile (`lag_over_budget >= 1`, the same assertion main passes).
+    /// A starved target is one whose retry is always in flight, so the map was empty at every
+    /// housekeeping tick of the run: the leg failed at CI's seed 791543368205 on mariadb1011
+    /// (supervisor off) with `target_catchups: 8`, 18 behind-flag warnings and no crossing at all,
+    /// while the same test on `main`'s binaries passes that seed. An `all` debt is not counted, here
+    /// or on main: a whole view is not a byte total, and inventing one would make the threshold mean
+    /// something it does not.
     fn lag_over_budget(&self) -> Option<usize> {
         let budget = self.cfg.mem.lag_hold_bytes;
-        let held: usize = self
+        let mut held: usize = self
             .slots
             .iter()
             .filter_map(|s| s.live.as_ref())
             .flat_map(|l| l.lag.values())
-            .map(|g| units_bytes(&g.units, &g.partial))
+            .map(|g| {
+                units_bytes(&g.units, &g.partial).max(units_bytes(&g.posted, &g.posted_partial))
+            })
             .sum();
+        held += self
+            .lag_retries
+            .values()
+            .map(|(_, _, claimed)| *claimed)
+            .sum::<usize>();
+        held += self
+            .lag_held
+            .iter()
+            .map(|(_, g, _)| units_bytes(&g.claimed_units, &g.claimed_partial))
+            .sum::<usize>();
         (held > budget).then_some(held)
     }
 
@@ -7789,6 +7880,15 @@ impl Engine {
     /// the outage instead of losing the changes silently. Names the target that has been behind
     /// longest: it is the one keeping keys the longest, usually the unreachable one. Called
     /// once per crossing (the `lag_budget_warned` latch), not per housekeeping tick.
+    ///
+    /// This is one of the two places `Metrics`' `lag_over_budget` is charged, and the two are the
+    /// two shapes the same fact takes: kept keys of targets that are behind past the budget (here,
+    /// where the pile is measurable — see [`Self::lag_over_budget`] for everything it counts), and a
+    /// whole-view catch-up build dropped for passing its own byte budget
+    /// ([`Self::drop_catch_up_builds`], where the reader must not be paused for it). An operator's
+    /// alert reads the counter, so both shapes charge it; what neither does is invent a number for a
+    /// debt the engine cannot measure — an entry's `all` is a whole view, not a byte count, and the
+    /// flush path's binlog queue (`mark_behind_targets`) is the stream's backlog, not kept changes.
     fn report_lag_over_budget(&mut self, held: usize) {
         self.lag_budget_warned = true;
         Metrics::add(&self.metrics.lag_over_budget, 1);
@@ -8761,8 +8861,11 @@ impl Engine {
             .unwrap_or(false);
         self.rebuild_routes();
         // A swap that only spent its bounded wait on a table's metadata lock is transient (guard
-        // R1 on #254): the row says `building` with the reason, not `error`.
-        if target::is_lock_wait_timeout(&e) {
+        // R1 on #254): the row says `building` with the reason, not `error`. So is a build this
+        // instance was not allowed to run: the leadership gate held it, which says nothing about the
+        // view and nothing about the peer, and the row must not read `error` while another instance
+        // is maintaining the very same view happily.
+        if target::is_lock_wait_timeout(&e) || is_leader_hold(&e) {
             self.slot_building(i, &e).await;
         } else {
             self.slot_error(i, &e).await;
@@ -10159,6 +10262,25 @@ impl Engine {
             }
             return;
         }
+        // This instance is not the one allowed to write, so the attempt is not made at all: creating
+        // the shadow table and filling it ARE writes (the build task asks the same gate again before
+        // its first INSERT and before every chunk of them, for the build that started while the lock
+        // was held and lost it mid-fill — CI's `chaos_lock_blackhole_takeover` at seed 318559673185,
+        // where a replaced instance filled `w_total_amount@source`'s shadow after its own lock had
+        // refused four lag refreshes). Two things follow, and both are the point: the shared reader
+        // keeps reading, and the target's `failures` count is UNCHANGED — that field reports a peer
+        // that does not answer, and an instance that has just lost its lock has no right to report
+        // every target it maintains down. The entry keeps its whole-view debt and backs off one
+        // step, so the catch-up starts on the first tick after the lock is confirmed again.
+        if leader_holds(&self.leader_state) {
+            debug!(view = %name, target = %t,
+                   "the whole view's catch-up is held by the leadership lock: no build started, \
+                    nothing counted against the target");
+            if let Some(g) = self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
+                g.retry_at = Instant::now() + connect_retry_delay(g.failures.max(1));
+            }
+            return;
+        }
         let failures = match self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
             Some(g) => {
                 g.failures += 1;
@@ -10865,7 +10987,7 @@ impl Engine {
         let finished: Vec<(usize, String)> = self
             .lag_retries
             .iter()
-            .filter(|(_, (h, _))| h.is_finished())
+            .filter(|(_, (h, _, _))| h.is_finished())
             .map(|((i, t), _)| (*i, t.clone()))
             .collect();
         while let Ok(m) = self.lag_rx.try_recv() {
@@ -10890,7 +11012,7 @@ impl Engine {
             if self
                 .lag_retries
                 .get(&(i, g.t.clone()))
-                .is_some_and(|(_, id)| *id == g.id)
+                .is_some_and(|(_, id, _)| *id == g.id)
             {
                 self.lag_retries.remove(&(i, g.t.clone()));
             }
@@ -10968,6 +11090,10 @@ impl Engine {
                 );
                 let (tx, metrics, sup) = (self.lag_tx.clone(), self.metrics.clone(), sup.clone());
                 let id = g.id;
+                // The claim's weight, recorded where the claim is registered: the entry it came from
+                // is out of the slot's `lag` map until this task's result folds, and the budget of
+                // kept changes has to keep seeing it ([`Self::lag_over_budget`]).
+                let claimed = units_bytes(&g.claimed_units, &g.claimed_partial);
                 let h = tokio::spawn(async move {
                     let i = g.i;
                     let r = match g.p.take() {
@@ -10981,7 +11107,7 @@ impl Engine {
                     };
                     let _ = tx.send((i, g, r));
                 });
-                self.lag_retries.insert(key, (h, id));
+                self.lag_retries.insert(key, (h, id, claimed));
             }
         }
     }
@@ -12607,7 +12733,29 @@ async fn build_task(
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
+        // The one leadership gate, as a closure `mv::fill` can ask per chunk: creating the shadow
+        // table and inserting into it are writes to the target, so an instance whose beats have
+        // stopped being answered must not start a fill, and one that was active when the fill began
+        // stops at the next chunk. The swap under it has always asked (ruling 2, A-06); this is the
+        // half that was missing, and CI's `chaos_lock_blackhole_takeover` at seed 318559673185
+        // caught it — a replaced instance filled `w_total_amount@source`'s shadow 1 row after its
+        // own lock had refused four lag refreshes, where a shadow another instance may be building
+        // is no place for it.
+        let hold = || leader_holds(&leader);
         for spec in &targets {
+            if hold() {
+                debug!(view = %name, target = %spec.target,
+                    "build fill held: the leadership lock does not allow new writes; the build is \
+                     left to the instance that holds the lock");
+                failed.push((
+                    spec.target.clone(),
+                    anyhow::anyhow!(
+                        "{}; the build of `{name}` is left to the instance that holds the lock",
+                        LEADER_HOLD_WORDS
+                    ),
+                ));
+                continue;
+            }
             match prepare_target(spec, &name, &layout, batch, &metrics).await {
                 Ok((c, w)) => conns.push((c, spec.schema.clone(), w)),
                 Err(e) => failed.push((spec.target.clone(), e)),
@@ -12622,7 +12770,7 @@ async fn build_task(
                     write: *w,
                 });
             }
-            let n = mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics).await?;
+            let n = mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
             debug!(view = %name, rows = n, "build finished");
         }
         // `swap`: swap the shadow tables in right away. A target where that fails is left to
@@ -13081,6 +13229,58 @@ mod lock_task_tests {
             r.rejoins, 0,
             "an answered beat that says `taken` needs no rejoin"
         );
+    }
+
+    /// The gate every write of this instance asks — the flush, the state row, the position save, the
+    /// swap, the shadow DDL and every chunk of a build's fill (`mv::fill`'s `hold`) — is this one
+    /// predicate. Its truth table belongs here rather than in a chaos run that may never have a build
+    /// due: only an answered, held lease writes. `Uncertain` closes the same gates as `Fenced` (the
+    /// lease may be running out under us and another instance may take the lock at any moment), and
+    /// the way back is the beat that answers. #265's fill gate is this predicate asked per chunk, so
+    /// what it refuses and what it allows is decided here.
+    #[test]
+    fn the_leadership_gate_closes_on_anything_but_an_answered_lease() {
+        let (tx, rx) = watch::channel(LeaderState::Active);
+        assert!(!leader_holds(&rx), "the answered leader writes");
+        tx.send_replace(LeaderState::Uncertain);
+        assert!(
+            leader_holds(&rx),
+            "a lease nobody answered for two beats starts no new write"
+        );
+        tx.send_replace(LeaderState::Fenced("epoch 3 > 2".into()));
+        assert!(leader_holds(&rx), "the replaced instance writes nothing");
+        tx.send_replace(LeaderState::Active);
+        assert!(
+            !leader_holds(&rx),
+            "and the beat that answers opens the gate again"
+        );
+    }
+
+    /// Our own gate refusing is not a peer that does not answer, and the difference is policy, not
+    /// wording: a hold leaves `Lag::failures` alone (which reports a target down at
+    /// `LAG_MAX_FAILURES`), so a fenced instance cannot report every healthy target it maintains down.
+    /// The match is by these words, so the messages that stop a build or a fill are built by the one
+    /// function that says them ([`crate::mv::fill_hold`], and the build task's own refusal) and are
+    /// asserted against them HERE: a rewording that drops the words fails a unit test, not the next
+    /// run whose lagging target gets blamed for its own engine's fence.
+    #[test]
+    fn our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer() {
+        for msg in [
+            crate::mv::fill_hold("w_x", "is left to the instance that holds the lock"),
+            crate::mv::fill_hold("w_x", "stopped after 4096 row(s)"),
+            anyhow::anyhow!(
+                "{LEADER_HOLD_WORDS}; the build of `w_x` is left to the instance that holds the lock"
+            ),
+        ] {
+            assert!(is_leader_hold(&msg), "a gate refusal must read as a hold: {msg}");
+        }
+        for msg in [
+            anyhow::anyhow!("connect to t1 timed out after 2000 ms"),
+            anyhow::anyhow!("the lock session is gone; rejoin before beating it"),
+            anyhow::anyhow!("the leadership lock has not answered a beat"),
+        ] {
+            assert!(!is_leader_hold(&msg), "{msg} is not our gate saying no");
+        }
     }
 
     /// A session that dies and comes back with the same epoch (a GC pause, a proxy blip): the
