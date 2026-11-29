@@ -3054,6 +3054,15 @@ const LOCK_INSTANCE: &str = "test";
 /// The *measured* number is what the scenario prints; this bound only catches a mechanism that
 /// never happens at all.
 const TAKEOVER: Duration = Duration::from_secs(90);
+/// How many `/metrics` requests to have sitting in front of the frozen holder when it is woken
+/// ([`EngineProc::arm_scrapes`], and the wake loop of
+/// [`chaos_lock_frozen_old_instance_writes_nothing`]). One answers whenever the woken process serves
+/// its first I/O before it leaves, which is the ordinary case; the rest are for the shape the #417
+/// red had, where the fence and the accept loop were scheduled in the same millisecond and every
+/// scrape of the window met a closed port. They are separate connections because the endpoint admits
+/// each connection on its own (`src/health/server.rs::admit`), and each one that was answered before
+/// the exit is a sample the harness owns no matter how fast the process then left.
+const WAKE_ARMS: usize = 4;
 
 /// The fencing epoch of this schema's instance row — the witness that exactly one takeover happened
 /// (`coord::bump_epoch` runs once per takeover, and only on a takeover).
@@ -4065,11 +4074,56 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
                 pre_rows,
                 pre_queries,
             ));
+            // The first read of the window is put in front of it *before* the wake. A replaced
+            // instance that notices the takeover on its first beat after the `SIGCONT` is gone in a
+            // millisecond and two: the #417 red logged `another lazyview instance took over (epoch
+            // Some(2), ours 1); stopping` 1.6 ms after the signal, and all three `GET`s the loop
+            // started after the signal met a closed port — 3 refused scrapes over 17 ms, zero samples,
+            // and a bar with nothing to judge. An armed request does not have to win that race: the
+            // kernel holds it for the stopped process, and an answer written before the exit is still
+            // readable afterwards, in our own receive queue. So the window gets measured instead of
+            // lost to the exit.
+            let mut armed = match a.arm_scrapes(WAKE_ARMS).await {
+                Ok(v) => v,
+                Err(e) => {
+                    ctx.log(format!(
+                        "could not arm the wake scrape ({e:#}): the window is judged only from the \
+                         scrapes this loop takes on its own"
+                    ));
+                    Vec::new()
+                }
+            };
+            let armed_note0 = armed.is_empty();
+            let mut armed_note = if armed_note0 {
+                String::from("nothing was armed before the SIGCONT")
+            } else {
+                String::new()
+            };
+            let mut armed_answered = 0usize;
             a.resume()?;
             let mut woken = Woken::default();
             let tw = Instant::now();
             let mut fails = 0usize;
             loop {
+                // The armed requests first, one per pass: their bytes are already in front of the
+                // process, so these are the samples the window is judged by, and one still unread when
+                // the process left is worth reading anyway. A read that ends because the peer went is
+                // a refused sample, counted exactly like a scrape that did not answer.
+                if let Some(ar) = armed.pop() {
+                    match ar.read(Duration::from_millis(250)).await {
+                        Ok(s) => {
+                            woken.observe(&s);
+                            armed_answered += 1;
+                            fails = 0;
+                        }
+                        Err(e) => {
+                            fails += 1;
+                            if armed_note.is_empty() {
+                                armed_note = format!("{e:#}");
+                            }
+                        }
+                    }
+                }
                 // The instance is on its way out, so a scrape that does not answer in a quarter second
                 // is a failed sample, not a wait: the loop must still be reading while it can.
                 match tokio::time::timeout(Duration::from_millis(250), a.scrape()).await {
@@ -4082,7 +4136,10 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
                 if let Ok(r) = saved_row(&db).await {
                     woken.observe_saved(r);
                 }
-                if !common::engineproc::pid_alive(pid) && fails >= 3 {
+                // Read until it can no longer answer at all: the process gone *and* nothing of ours
+                // still in front of it. What ends a wait that would never end is the real bound
+                // (TAKEOVER), never a scrape count — a count is how a window loses its measurement.
+                if armed.is_empty() && !common::engineproc::pid_alive(pid) && fails >= 3 {
                     break;
                 }
                 if tw.elapsed() >= TAKEOVER {
@@ -4114,8 +4171,9 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
             ensure!(
                 woken.samples > 0 || (gone && fenced),
                 "the woken instance left ({fails} failed scrape(s) over {:?}) without one readable \
-                 /metrics sample between the SIGCONT and {}, and {unmeasured}: the bar below would \
-                 not have been measured; log tail:\n{}",
+                 /metrics sample between the SIGCONT and {}, and {unmeasured}: {armed_answered} of \
+                 {WAKE_ARMS} request(s) armed before the SIGCONT answered (first refusal: \
+                 {armed_note}); the bar below would not have been measured; log tail:\n{}",
                 tw.elapsed(),
                 if gone { "its exit" } else { "now" },
                 a.log_tail(15)
@@ -4242,19 +4300,32 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
                  with it the row the saved position lives in — the epoch guard of its two position \
                  saves is what a fenced run is supposed to be refused by"
             );
+            // Which witness judged the leg, named on the MEASURED line so a green run says it
+            // out loud (#417). `witness=measured(N samples)` when `/metrics` answered at least
+            // once and the `AtRest` write bar actually ran; `witness=zero-sample(gone+fenced)`
+            // when the fence beat every scrape and the leg is carried alone by the database read
+            // at rest. A zero-sample leg is still a pass — #418's relaxation for the fastest
+            // correct outcome stands — but not a *silent* one: this is the hole where the
+            // `/metrics` bar could rot unmeasured, and it is now visible in the green.
+            let witness = if woken.samples > 0 {
+                format!("witness=measured({} samples)", woken.samples)
+            } else {
+                "witness=zero-sample(gone+fenced)".to_string()
+            };
             measured(format!(
                 "chaos_lock_frozen_old_instance_writes_nothing: old process wrote 0 row(s) of a \
-             {backlog}-batch backlog after SIGCONT and exited {st} having named the takeover, judged \
-             from {} ({} /metrics sample(s), {} of its {} view table(s) and its saved row moved \
-             between the read at the wake and the read at rest, {} completed flush(es), {}); its \
-             reader moved the reported position from {pre_applied:?} to {:?} while writing nothing — \
-             the position is the reader's own claim (`after_boundary`), not a write",
+             {backlog}-batch backlog after SIGCONT and exited {st} having named the takeover \
+             [{witness}] ({} of them the request armed before the SIGCONT), judged from {} ({} of \
+             its {} view table(s) and its saved row moved between the read at the wake and the read \
+             at rest, {} completed flush(es), {}); its reader moved the reported position from \
+             {pre_applied:?} to {:?} while writing nothing — the position is the reader's own claim \
+             (`after_boundary`), not a write",
+                armed_answered,
                 if woken.samples > 0 {
                     "/metrics and the database"
                 } else {
                     "the database: the fence beat every scrape"
                 },
-                woken.samples,
                 moved_views,
                 specs.len(),
                 woken.flushes.saturating_sub(pre_flushes),
