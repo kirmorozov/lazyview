@@ -672,7 +672,11 @@ jobs:
               names=()
               for f in tests/*.rs; do
                 b=${f#tests/}; b=${b%.rs}
-                case " health regressions migration bench_throughput supervisor chaos exclusive " in *" $b "*) continue;; esac
+                # ddl is not in the catch-all: it runs once PER FLAVOR in its own loop below, because
+                # lv-super's defect-4 ruling (msg_5606ac298ef6) requires its filter to apply to the
+                # exact flavors that cannot serve the test, and ONE group-wide invocation cannot
+                # express that (a libtest --skip speaks for the whole run, not for one DSN of it).
+                case " health regressions migration bench_throughput supervisor chaos exclusive ddl " in *" $b "*) continue;; esac
                 names+=("$b")
               done;;
           esac
@@ -690,26 +694,34 @@ jobs:
           #     assigns no GTIDs answers the injector's SET @@SESSION.GTID_NEXT with ERROR 1781, so
           #     the leg cannot run (tests/lifecycle.rs:1982-1991, `if !maria { gtid_mode != ON ->
           #     skip }`; CI pins mysql80 and percona84 without --gtid-mode=ON).
-          # Neither can be filtered per flavor by this step: shard D runs ONE invocation of the
-          # binary for the WHOLE group with all its DSNs, so a libtest --skip can only say "not in
-          # this run". That is honest only when every flavor of the group is such a server, and a
-          # group can be mixed -- latest-lts, the group a pull request runs, is mysql97 + percona97 +
-          # mariadb123. So each filter is paired with the proof loop after the gate below: it re-runs
-          # that binary against every flavor of the group that CAN pass the test, one DSN per
-          # invocation, and fails the step unless the test really passes there. A flavor that cannot
-          # pass it is not re-run (the group-wide run already ran all its other tests) and prints why
-          # it was filtered. Both are decided from the server itself -- VERSION() and
-          # @@GLOBAL.gtid_mode, the test's own two predicates -- so a flavor that changes moves
-          # between the two lists by itself, and filter and proof live in one place, so neither goes
-          # missing alone. On a group where no flavor needs the filter nothing is filtered and no
-          # extra run happens at all.
-          # NOTE (defect 4 of lv-super's verdict, ruling pending): the ddl filter is coarser than the
-          # test's own skip, which prints SKIP and CONTINUES (tests/common/mod.rs:959-965) so the
-          # INVISIBLE and reorder legs still run on MariaDB >= 11.4. libtest --skip cannot express a
-          # partial leg, so until lv-super rules on the one-line source change (ctx.skip -> ctx.note
-          # for that leg, tests/ddl.rs:188), those two legs do not run on >= 11.4. Flagged, not
-          # hidden: see tmp/out/lv-worker-skipguard-285/msg-defects.md.
-          LV_DDL_FILTER=""; lv_ddl_run=""; lv_ddl_skip=""
+          # How each is filtered follows the owner rule lv-super quoted in its defect-4 ruling (max
+          # coverage: no filter may take a test away from a flavor that can pass it):
+          #   ddl: the binary is taken OUT of the group-wide invocation and run ONCE PER FLAVOR below
+          #     (lv_shard_d_ddl), so the --skip can name the exact flavors that cannot serve the test
+          #     and nothing else. Every flavor of the group that decodes generated columns in its row
+          #     image runs the whole ddl suite for real in this cell; a MariaDB >= 11.4 is the only
+          #     flavor that loses that one test, and its line says so and lists the flavors that run
+          #     it. That is also the proof: the loop asserts the unfiltered flavor's log holds
+          #     `... ok` for the test and the filtered flavor's log holds `N filtered out` >= 1, so
+          #     the filter cannot outlive the test and cannot widen by accident.
+          #   lifecycle: no per-flavor loop, because the filtered set is already exact -- the only
+          #     group where a flavor can be gtid_mode=OFF is the mysql group, and there the OFF
+          #     flavors (mysql80, percona84) are exactly the ones that cannot pass the leg, while the
+          #     group's other four and every MariaDB flavor take the test (its own source exempts
+          #     MariaDB, tests/lifecycle.rs:1982 `if !maria`). A group-wide --skip therefore removes
+          #     it only where it cannot pass; the proof loop after the gate (lv_shard_d_proof) still
+          #     re-runs it --exact against each flavor that can pass, so the read is in this cell.
+          # Both lists are decided from the server itself -- VERSION() and @@GLOBAL.gtid_mode, the two
+          # predicates the tests themselves use -- so a flavor that starts or stops behaving that way
+          # moves between the lists by itself, and filter and proof live in one place, so neither goes
+          # missing alone.
+          # STILL TRUE after the ruling, and said plainly: while the ddl filter is applied to a
+          # MariaDB >= 11.4 flavor, that flavor runs NONE of the test -- a libtest --skip is
+          # all-or-nothing, while the test's own skip prints SKIP and CONTINUES (tests/common/mod.rs
+          # :959-965), so its INVISIBLE and reorder legs would have run there. The ruling chose the
+          # narrowed filter over changing that line, so on >= 11.4 those two legs are a coverage gap;
+          # issue #7 owns the server behaviour. tests/ is untouched by this PR.
+          LV_DDL_SKIP_FILTER=""; lv_ddl_run=""; lv_ddl_skip=""
           LV_LIFECYCLE_FILTER=""; lv_lc_run=""; lv_lc_skip=""
           if [ "${{ matrix.run }}" = d ]; then
             for s in $SERVERS; do
@@ -733,7 +745,7 @@ jobs:
                   fi
                   if [ "$ge" = 1 ]; then
                     lv_ddl_skip="$lv_ddl_skip $s"
-                    echo "$f $ver: MariaDB >= 11.4 leaves STORED generated columns out of the row image (#7): ddl_generated_and_invisible_columns_mid_table is filtered for this flavor, so on it the test runs NONE of its parts -- the filter cannot drop the STORED leg alone (libtest --skip is all-or-nothing, while the test's own skip prints and continues: tests/common/mod.rs:959-965). The INVISIBLE and reorder legs this flavor would have run are a known coverage gap on >= 11.4, recorded for lv-super's ruling in tmp/out/lv-worker-skipguard-285/msg-defects.md; the test itself runs for real against the flavors listed above."
+                    echo "$f $ver: MariaDB >= 11.4 leaves STORED generated columns out of WRITE_ROWS (#7): ddl_generated_and_invisible_columns_mid_table is filtered for this flavor alone, in its own invocation (lv_shard_d_ddl prints that run, the filter, and the flavors that run the test for real)"
                   else
                     lv_ddl_run="$lv_ddl_run $s"
                     echo "$f $ver: decodes generated columns in the row image: ddl_generated_and_invisible_columns_mid_table runs for real"
@@ -770,12 +782,12 @@ jobs:
                   ;;
               esac
             done
-            [ -n "$lv_ddl_skip" ] && LV_DDL_FILTER="--skip ddl_generated_and_invisible_columns_mid_table"
+            LV_DDL_SKIP_FILTER="--skip ddl_generated_and_invisible_columns_mid_table"
             [ -n "$lv_lc_skip" ] && LV_LIFECYCLE_FILTER="--skip lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid"
             # Every cell that filters one of these has a flavor in the group that can pass it, so the
-            # proof loop below runs it there. A group where NO flavor can pass a filtered test would
+            # proof loops below run it there. A group where NO flavor can pass a filtered test would
             # leave the read to another cell; say so loudly rather than let the filter sit unproven.
-            [ -n "$LV_DDL_FILTER" ] && [ -z "$lv_ddl_run" ] \
+            [ -n "$lv_ddl_skip" ] && [ -z "$lv_ddl_run" ] \
               && echo "::warning title=ddl STORED columns filtered with no flavor to prove it::no flavor of ${{ matrix.group }} decodes generated columns in the row image: ddl_generated_and_invisible_columns_mid_table must be read in a cell that has one (the mysql group's shard D, mariadb106/mariadb1011)"
             [ -n "$LV_LIFECYCLE_FILTER" ] && [ -z "$lv_lc_run" ] \
               && echo "::warning title=GTID cursor test filtered with no flavor to prove it::no flavor of ${{ matrix.group }} runs with gtid_mode=ON: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid must be read in a cell that has one (the mysql group's gtid_mode=ON flavors, every MariaDB flavor)"
@@ -827,22 +839,54 @@ jobs:
             --test-threads=1 --color never --skip targets_pg_ --skip chaos_ --skip selftest_toxi_ \
             --skip selftest_multi_skip_probe --skip soak_smoke_30m --skip soak_long \
             --skip pgsrc_replication_decodes_insert_update_delete \
-            $LV_DDL_FILTER $LV_LIFECYCLE_FILTER $LV_CATCHUP_FILTER \
+            $LV_LIFECYCLE_FILTER $LV_CATCHUP_FILTER \
             2>&1 | tee integration-tests.log "$LV_TEST_LOGS/integration-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} group shard ${{ matrix.shard }} integration" \
             integration-tests.log tests/integration-known-red.txt
-          # The proof half of the filter above. A filter is only honest while the test it filters
-          # really runs, and here it runs in THIS cell, against the flavors that can pass it, one
-          # DSN per invocation (the same single-flavor form the chaos cells use), because the
-          # group-wide invocation above is exactly what cannot answer per flavor. Each such run is
-          # teed under $LV_TEST_LOGS, so the job's skip guard judges it too: a skip that is not the
-          # filtered one, or a test that stopped passing, fails this cell.
-          # When the group holds no flavor that can pass the test (the advisory group, where every
-          # server is MariaDB >= 11.4), nothing is re-run here and the read lives in the cells that
-          # own such servers -- the mysql group's shard D, and mariadb106/mariadb1011 in the mariadb
-          # group -- which is why those cells carry the same assertion and a filter cannot quietly
-          # outlive its only real run.
+          # ---- shard D's per-flavor ddl run (lv-super's defect-4 ruling, msg_5606ac298ef6) ----
+          # One invocation of the ddl binary per flavor of the group, one DSN each (the form the
+          # chaos cells already use), because that is the only way a libtest --skip can be narrowed
+          # to the exact flavors that cannot serve the test: in the group-wide invocation above a
+          # --skip speaks for every DSN of the run, so a mixed group (latest-lts is mysql97 +
+          # percona97 + mariadb123) would lose the test on flavors that can pass it.
+          #   a flavor that decodes generated columns in the row image  -> whole binary, no filter,
+          #     and its log must hold `... ok` for ddl_generated_and_invisible_columns_mid_table;
+          #   a MariaDB >= 11.4 (from VERSION(), the test's own predicate) -> the whole binary minus
+          #     that one test, and its log must hold `N filtered out` >= 1.
+          # So the loop is the filter and the proof at once: every flavor that can pass runs the test
+          # for real in this cell, the only flavor that loses it is named with its reason and the
+          # list of flavors that run it, and both shapes fail closed -- a renamed or deleted test
+          # takes the cell down in the unfiltered flavors (no `... ok` line) and in the filtered ones
+          # (nothing was filtered out). Every log is under $LV_TEST_LOGS, so the job's skip guard
+          # judges each flavor's run on its own.
           if [ "${{ matrix.run }}" = d ]; then
+            lv_shard_d_ddl() {
+              local s f log rc real=""
+              for s in $lv_ddl_run; do real="$real ${s%%:*}"; done
+              for s in $lv_ddl_run; do
+                f=${s%%:*}; log="$LV_TEST_LOGS/ddl-$f.log"
+                echo "$f: the whole ddl binary runs for real against $f alone (no filter)"
+                LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest" \
+                  scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ddl -- \
+                    --test-threads=1 --color never 2>&1 | tee "$log"
+                rc=${PIPESTATUS[0]}
+                [ "$rc" = 0 ] || { echo "::error::the ddl binary failed against $f alone (rc $rc): see $log"; exit 1; }
+                grep -q "^test ddl_generated_and_invisible_columns_mid_table \.\.\. ok\$" "$log" \
+                  || { echo "::error::ddl_generated_and_invisible_columns_mid_table did not run and pass against $f, which serves generated columns in the row image: renamed, deleted, or this server started skipping it"; exit 1; }
+              done
+              for s in $lv_ddl_skip; do
+                f=${s%%:*}; log="$LV_TEST_LOGS/ddl-$f.log"
+                echo "$f: MariaDB >= 11.4 leaves STORED generated columns out of WRITE_ROWS (issue #7), so this server cannot pass ddl_generated_and_invisible_columns_mid_table -- $LV_DDL_SKIP_FILTER applies to THIS flavor's invocation alone, and the test runs for real against${real:- <no flavor of this group>}"
+                LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest" \
+                  scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ddl -- \
+                    --test-threads=1 --color never $LV_DDL_SKIP_FILTER 2>&1 | tee "$log"
+                rc=${PIPESTATUS[0]}
+                [ "$rc" = 0 ] || { echo "::error::the ddl binary failed against $f alone (rc $rc): see $log"; exit 1; }
+                grep -qE 'test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [1-9][0-9]* filtered out' "$log" \
+                  || { echo "::error::$LV_DDL_SKIP_FILTER filtered nothing out of the ddl binary against $f: the test was renamed or deleted, so the filter is stale"; exit 1; }
+              done
+            }
+            lv_shard_d_ddl
             lv_shard_d_proof() { # <binary> <test> <group-wide filter> <flavors that can pass>
               local bin=$1 test=$2 filt=$3 run=$4 s f log rc
               if [ -z "$filt" ]; then
@@ -868,8 +912,8 @@ jobs:
                   || { echo "::error::$test did not run and pass against $f alone; this run is the proof the group-wide --skip $test relies on"; exit 1; }
               done
             }
-            lv_shard_d_proof ddl ddl_generated_and_invisible_columns_mid_table \
-              "$LV_DDL_FILTER" "$lv_ddl_run"
+            # D1's proof, same shape and same reason for existing: a group-wide --skip, so the read
+            # of the filtered leg has to be a single-flavor run (--exact: the one test it proves).
             lv_shard_d_proof lifecycle lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid \
               "$LV_LIFECYCLE_FILTER" "$lv_lc_run"
           fi
