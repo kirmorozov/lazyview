@@ -2924,62 +2924,69 @@ const LAG_AGGREGATE_ABOVE_ALL: u64 = 1 << 30;
 /// the bound declining to act while a target is legitimately behind.
 const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 
-/// Who holds the bytes behind `lag_bytes_held`, read out of the engine's own `lag hold:` lines
-/// (src/engine.rs: one per entry that keeps keys, per housekeeping tick, with `shed=` and `refused=`
-/// on it). The gauge is an instance total, so a residual number is only evidence once the view and
-/// the target are named: `shed=true` says the bound decided that entry and something refilled it (the
-/// defect this scenario found, `note_refresh` handing a shed entry the next flush's units), and a
-/// holder with no decision line at all says nothing ever asked the bound about it (the defect the
-/// housekeeping tick fixed). Newest line per view/target, sorted; `none` when no entry holds keys.
+/// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
+/// housekeeping tick (see `lag_holder_rows` in `src/engine.rs`), deduplicated per
+/// (view, target, where) and printed with the total against the gauge. Read back from the log and not
+/// from the maps on purpose: the question a red asks is "who holds these bytes according to the
+/// engine", and run 3 of issue #335 is the case this pins — the gauge said 10 432 B, the named holders
+/// said 8 288 B, and the 2 144 B between them were the group a detached catch-up holds OUTSIDE the
+/// map, which the old per-entry line never printed. A residual in this string is the tick's cadence
+/// (the gauge moved since the last line), which is why the engine's own measure is pinned by the unit
+/// test `every_held_byte_is_attributed_to_its_view_and_target`, where the two are one computation.
 fn lag_holders(eng: &Engine) -> String {
     let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
-    let mut newest: std::collections::BTreeMap<(String, String), String> = Default::default();
-    for line in log
-        .lines()
-        .filter(|l| l.contains("lag hold: this behind target still keeps keys"))
-    {
-        let mut f = HashMap::new();
-        for part in line.split_whitespace() {
-            if let Some((k, v)) = part.split_once('=') {
-                f.insert(k.to_string(), v.to_string());
-            }
+    // The LAST tick's block only: one tick prints its holders as consecutive lines, and the union of
+    // every tick since the process started would count the same target twice once its group moved from
+    // the map to a claim (`at Map` and `at Claim` for the same (view, target)), which is not what the
+    // gauge holds at any one moment.
+    let mut block: Vec<String> = Vec::new();
+    let mut last: Vec<String> = Vec::new();
+    for line in log.lines() {
+        if line.contains("lag hold: this behind target still keeps keys") {
+            block.push(line.to_string());
+        } else if !block.is_empty() {
+            last = std::mem::take(&mut block);
         }
-        let (Some(view), Some(target)) = (f.get("view"), f.get("target")) else {
-            continue;
+    }
+    if !block.is_empty() {
+        last = block;
+    }
+    let mut best: HashMap<(String, String, String), usize> = HashMap::new();
+    for line in last {
+        let field = |k: &str| {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(k))
+                .unwrap_or("?")
+                .to_string()
         };
-        let flags = [
-            (f.get("shed").map(|s| s.as_str()) == Some("true"), "shed"),
-            (
-                f.get("refused").map(|s| s.as_str()) == Some("true"),
-                "refused",
-            ),
-        ];
-        let flags: Vec<&str> = flags
-            .into_iter()
-            .filter(|(on, _)| *on)
-            .map(|(_, n)| n)
-            .collect();
-        let flags = if flags.is_empty() {
+        let bytes: usize = field("held_bytes=").parse().unwrap_or(0);
+        if bytes == 0 {
+            continue;
+        }
+        let key = (field("view="), field("target="), field("held_at="));
+        best.insert(key.clone(), best.get(&key).copied().unwrap_or(0).max(bytes));
+    }
+    let mut rows: Vec<String> = best
+        .iter()
+        .map(|((v, t, at), b)| format!("{v}/{t} {b} B at {at}"))
+        .collect();
+    rows.sort();
+    let named: usize = best.values().sum();
+    let gauge = lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held) as usize;
+    let mut s = if rows.is_empty() {
+        "the engine named no holder".to_string()
+    } else {
+        rows.join(", ")
+    };
+    s.push_str(&format!(
+        " = {named} B named of {gauge} B on the gauge{}",
+        if named == gauge {
             String::new()
         } else {
-            format!(" [{}]", flags.join(","))
-        };
-        newest.insert(
-            (view.clone(), target.clone()),
-            format!(
-                "{}/{} {} B{} behind_for={}",
-                view,
-                target,
-                f.get("held_bytes").map(|s| s.as_str()).unwrap_or("?"),
-                flags,
-                f.get("behind_for").map(|s| s.as_str()).unwrap_or("?"),
-            ),
-        );
-    }
-    if newest.is_empty() {
-        return "none (no entry holds keys)".to_string();
-    }
-    newest.values().cloned().collect::<Vec<_>>().join("; ")
+            format!(" (RESIDUAL {} B)", gauge as i64 - named as i64)
+        }
+    ));
+    s
 }
 
 /// The bound's own decisions for this engine, in the order it made them, one `view/target action`
@@ -3025,40 +3032,43 @@ fn lag_decisions(eng: &Engine) -> String {
 /// second, and that one is a bug in the shed branch, not in who drives the bound.
 fn lag_decision_summary(eng: &Engine) -> String {
     let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
-    let mut by: std::collections::BTreeMap<(String, String), (usize, String)> = Default::default();
-    for line in log
+    let mut h: HashMap<(String, String), usize> = HashMap::new();
+    for line in log.lines().filter(|l| l.contains("lag bound: decided")) {
+        let field = |k: &str| {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(k))
+                .unwrap_or("?")
+                .to_string()
+        };
+        *h.entry((field("view="), field("target="))).or_insert(0) += 1;
+    }
+    // The whole-view half of the bound decides at the streamed fill (`lag_build`), on its own lines,
+    // and a release is the answer that ends the wait: run 3 had four key-side decisions and no
+    // whole-view one at all, which is exactly what let `w_union_kinds` hold the position forever.
+    let released = log
         .lines()
-        .filter(|l| l.contains("lag bound: decided"))
-    {
-        let f: HashMap<&str, &str> = line
-            .split_whitespace()
-            .filter_map(|p| p.split_once('='))
-            .collect();
-        let key = (
-            f.get("view").copied().unwrap_or("?").to_string(),
-            f.get("target").copied().unwrap_or("?").to_string(),
-        );
-        let last = format!(
-            "{} held={}B behind_for={} failures={}",
-            f.get("action").copied().unwrap_or("?"),
-            f.get("held_bytes").copied().unwrap_or("?"),
-            f.get("behind_for").copied().unwrap_or("?"),
-            f.get("failures").copied().unwrap_or("?"),
-        );
-        by.entry(key)
-            .and_modify(|(n, l)| {
-                *n += 1;
-                *l = last.clone();
-            })
-            .or_insert((1, last));
+        .filter(|l| l.contains("its catch-up build never landed"))
+        .count();
+    let filled = log
+        .lines()
+        .filter(|l| l.contains("it is owed the whole view instead"))
+        .count();
+    let mut per: Vec<String> = h
+        .iter()
+        .map(|((v, t), a)| format!("{v}/{t} asked {a}"))
+        .collect();
+    per.sort();
+    if per.is_empty() && released == 0 && filled == 0 {
+        return "asked: none".to_string();
     }
-    if by.is_empty() {
-        return "none (no target was ever put to the bound)".to_string();
-    }
-    by.into_iter()
-        .map(|((v, t), (n, last))| format!("{v}/{t} asked {n}x, last: {last}"))
-        .collect::<Vec<_>>()
-        .join(" | ")
+    let parts: Vec<String> = per
+        .chunks(8)
+        .map(|c| format!("{}{}", c.join(", "), if c.len() == 8 { ", …" } else { "" }))
+        .collect();
+    format!(
+        "key-side asked per target: [{}], shed to a fill: {filled}, released: {released}",
+        parts.join(" | ")
+    )
 }
 
 /// R-01 / M2, the KEEP half of the bound (`LAZYVIEW_LAG_OVER_BUDGET=pause`, the default): a target
@@ -3069,7 +3079,8 @@ fn lag_decision_summary(eng: &Engine) -> String {
 /// only two: the keys the behind target is owed are counted, eight times over the share the bound
 /// acts on (`lag_bytes_held` against [`LAG_PROOF_BUDGET`]), and nothing is shed while that target is
 /// inside its own share (`lag_target_bytes`) and the hold's deadline (`lag_hold_max`) —
-/// `lag_keys_dropped` and `lag_shed_declined` stay 0. Above all, with one target unreachable and its
+/// `lag_keys_dropped` and `lag_targets_released` stay 0 (nobody was behind long enough to pass the
+/// bound). Above all, with one target unreachable and its
 /// buffer many times over that share, the pipeline keeps working for the healthy target: `events`
 /// and `flushes` keep advancing while the cut holds, and when the writers stop with `t1` still cut,
 /// `t2` is exact against its oracle — the healthy target was applied as the stream came, not only
@@ -3289,7 +3300,7 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     );
     let d = eng.snapshot().since(&before);
     ensure!(
-        d.target_catchups >= 1 && d.lag_keys_dropped == 0 && d.lag_shed_declined == 0,
+        d.target_catchups >= 1 && d.lag_keys_dropped == 0 && d.lag_targets_released == 0,
         "{tag}: the bound's keep half was not observed end to end: {}",
         fmt_snapshot(&d)
     );
@@ -3457,13 +3468,25 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         )
     })?;
     let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    // Both stages of the bound, each naming the target it acted on: the counters alone would not say
+    // whose keys were dropped (stage 1, `lag_shed_to_build`) nor whose debt ended the wait (stage 2,
+    // `lag_release`). A shed that is counted but not named is a bound acting silently, and the drain
+    // to zero below is only evidence if the engine said who it took the bytes from.
     ensure!(
         log.lines().any(|l| {
-            l.contains("the keys kept for this target passed its own budget")
+            l.contains("the keys kept for this behind target passed its own budget")
                 && l.contains("target=t1")
         }),
         "{tag}: {} key set(s) were shed with no line naming the target they were shed for",
         d.lag_keys_dropped
+    );
+    let named_releases = log
+        .lines()
+        .filter(|l| l.contains("its catch-up build never landed") && l.contains("target=t1"))
+        .count();
+    ensure!(
+        named_releases >= 1,
+        "{tag}: the held bytes drained to zero with t1 still gone, but no line named the target whose          whole-view debt was dropped: the wait can only end by a release the engine said out loud"
     );
     // The target that never faulted is exact against its oracle, and no incremental view was
     // rebuilt to get there: a dropped key set is reported, never answered with a build.
@@ -3485,9 +3508,17 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     )
     .await?;
     let d = eng.snapshot().since(&before);
+    // Both halves of the bound, seen in the counters: a target behind past its share had its KEY
+    // sets dropped and was handed the streamed fill instead (`lag_keys_dropped`), and a target the
+    // fill could not land either was RELEASED rather than waited for (`lag_targets_released`) — with
+    // a whole-view debt counted as the bytes it is, a release is the only thing that can take the
+    // gauge to 0 while that replica stays dead, so this is the counter that says the freeze ended.
+    // And the stream ran the whole time beside it.
     ensure!(
-        d.lag_keys_dropped >= 1 && d.lag_shed_declined == 0 && d.events > 0 && d.flushes > 0,
-        "{tag}: the bound was not observed end to end: {}",
+        d.lag_keys_dropped >= 1 && d.lag_targets_released >= 1 && d.events > 0 && d.flushes > 0,
+        "{tag}: the bound was not observed end to end ({} shed to a streamed fill, {} released): {}",
+        d.lag_keys_dropped,
+        d.lag_targets_released,
         fmt_snapshot(&d)
     );
     assert_no_rebuilds(&eng, &db, &specs, &before, "chaos_tgt_lag_never")?;

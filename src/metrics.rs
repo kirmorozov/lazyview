@@ -70,20 +70,19 @@ counters!(
     // target, and this says how much the instance owes its behind targets in total (see
     // `Engine::lag_over_budget`, and `lag_keys_dropped` for what the bound cost).
     lag_over_budget,
-    // Key sets the lag bound shed (`exec::Dedup::lag_overflow`, review R-01): one per target that
-    // stayed behind past its own share of the lag budget or past `LAZYVIEW_LAG_HOLD_MAX_MS`. The
-    // target is reported (its state row names it) and never rebuilt: an operator catches it up
-    // with `_lazyview.rebuild = 1`. What keeps one decommissioned replica from holding keys, and
-    // the saved position, for hours.
+    // Key sets the lag bound shed (`exec::Dedup::lag_overflow`, review R-01, stage 1): one per target
+    // that stayed behind past its own share of the lag budget or past `LAZYVIEW_LAG_HOLD_MAX_MS`.
+    // What it is owed after that is the whole view, which the streamed catch-up build
+    // (`Engine::lag_build`) fills — shedding changes how a behind target is caught up, it does not
+    // give up on it and it never holds the binlog reader (lv-super ruling 2026-11-29).
     lag_keys_dropped,
-    // Times the per-target lag bound declined to shed (`exec::Dedup::lag_overflow`,
-    // `LagAction::KeepLastTarget`): the target it would have shed was the last one its view still
-    // maintains, and a view with no maintained target cannot read its materialized table at all, so
-    // its keys stay and the aggregate budget holds the reader instead
-    // (`Engine::refused_lag_over_budget`). How often the bound is prevented — once per retry of such
-    // a target, so a growing number with no catch-up is the stream starting to pay for one dead
-    // replica, which is what an operator needs to see.
-    lag_shed_declined,
+    // Times the per-target lag bound released a behind target (stage 2, `Engine::lag_release`): it
+    // was owed the whole view, its streamed catch-up build did not land either, so its debt was
+    // dropped, it left the view's targets and its state row tells the operator to bring it back with
+    // `_lazyview.rebuild = 1`. This is the counter that says a decommissioned replica stopped
+    // holding the reported position: a growing number next to a position that finally moves is the
+    // bound doing its job, a growing number with the position still is the target's own fault.
+    lag_targets_released,
     // Failed refresh attempts of live views (each retried with backoff, never a rebuild).
     refresh_errors,
     definition_reloads,
