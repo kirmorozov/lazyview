@@ -1577,20 +1577,125 @@ fn reg_cascade_window_named_branch_aliased_fk() {
     });
 }
 
+/// One base-table read as the classic `EXPLAIN` plan table describes it, kept as the plain strings
+/// the acceptance of [`reg_cascade_window_named_branch_two_col`] needs. A data type on purpose: the
+/// acceptance becomes a function, and the unit tests under that pin hold it without a server. Every
+/// plan row those tests name was measured on the CI-pinned images with `EXPLAIN FORMAT=TRADITIONAL`
+/// — whose answers are byte-identical to the plain `EXPLAIN` on 8.4.13 (`plans-plain-84.txt` /
+/// `plans-traditional-84.txt`, beside explain-crossover.out and explain-97-traditional.out in
+/// tmp/out/lv-worker-fix-417/).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanRead {
+    /// The answer really is the plan table: a column named `type` exists. MySQL 9.7's DEFAULT
+    /// `EXPLAIN` answers with one tree column and none of these names, and a plan the test cannot
+    /// read is never a pass (that is what let #410's pin pass on 9.7 for the wrong reason).
+    columns: bool,
+    /// `type`: the access method (`range` / `ref` / `index` / `ALL`…), NULL where the optimizer
+    /// proved no base-table row is needed at all.
+    access: Option<String>,
+    /// `key`: the index it chose, by name.
+    key: Option<String>,
+    /// `key_len`: how much of that index it uses (`8` = the two key columns, `12` = all three).
+    key_len: Option<String>,
+}
+
+impl PlanRead {
+    /// The row-key index of a materialized table, under either name the engine may have given it.
+    const ROW_KEYS: &'static [&'static str] = &["PRIMARY", "_lv_row"];
+
+    /// Reads one row of the plan table. `Row::get::<String>` PANICS on a NULL column (the `Option`
+    /// is `get`'s own return, the type parameter stays `String`) and the plan table answers `key` /
+    /// `key_len` as NULL for an unkeyed read — measured: reading `key` of the control row aborted
+    /// the scenario with "Couldn't convert the value `Null`". So `Value`s, mapped by `value_text`.
+    fn of(row: &mysql_async::Row) -> Self {
+        Self {
+            columns: row.columns_ref().iter().any(|c| c.name_str() == "type"),
+            access: plan_col(row, "type"),
+            key: plan_col(row, "key"),
+            key_len: plan_col(row, "key_len"),
+        }
+    }
+
+    /// The answer carries the plan columns, so whatever the other methods say is about a plan.
+    fn readable(&self) -> bool {
+        self.columns
+    }
+
+    /// The optimizer proved the read needs no base table: the strongest no-scan outcome. Needs the
+    /// `type` column to exist and be NULL, and no index claimed either — a MISSING column is an
+    /// unreadable answer, not a proof, and a plan with no access method but a key is a shape this
+    /// pin does not recognize, so it is refused rather than called eliminated.
+    fn eliminated(&self) -> bool {
+        self.columns && self.access.is_none() && self.key.is_none()
+    }
+
+    /// An index access on the row key. `key_len` is not part of it on purpose (it is logged, and a
+    /// range over two of the three key columns is still a row-key lookup, not a scan).
+    fn row_key_read(&self) -> bool {
+        matches!(
+            self.access.as_deref(),
+            Some("range") | Some("ref") | Some("eq_ref") | Some("const") | Some("system")
+        ) && self
+            .key
+            .as_deref()
+            .is_some_and(|k| Self::ROW_KEYS.contains(&k))
+    }
+
+    /// A full table scan: the plan this pin exists to reject.
+    fn full_scan(&self) -> bool {
+        self.access.as_deref() == Some("ALL") && self.key.is_none()
+    }
+
+    /// What the two name-read probes accept.
+    fn accepted_name_read(&self) -> bool {
+        self.readable() && (self.eliminated() || self.row_key_read())
+    }
+}
+
+impl std::fmt::Display for PlanRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.columns {
+            return write!(
+                f,
+                "no plan columns in the EXPLAIN answer (not the classic plan table)"
+            );
+        }
+        write!(
+            f,
+            "type={:?} key={:?} key_len={:?}",
+            self.access, self.key, self.key_len
+        )
+    }
+}
+
+/// One `EXPLAIN` column as text, NULL mapped to `None` (see [`PlanRead::of`]).
+fn plan_col(row: &mysql_async::Row, name: &str) -> Option<String> {
+    row.get::<Option<mysql_async::Value>, _>(name)
+        .flatten()
+        .and_then(|v| value_text(&v))
+}
+
 /// #408 guard item (1) — the READ side of a TWO-column nameable route, against a real server.
 ///
 /// `ch(a, b, seq, val)` has `PRIMARY KEY (a, b, seq)` and a cascade FK `FK (a, b) -> p2 (a, b)`;
 /// the child-only view `SELECT a, b, seq, val FROM ch` is therefore nameable with
 /// `name_cols == [a, b]` (the FK is the leading row-key SET). This is the shape lv-super asked to
-/// exercise end to end: the bounded read of the materialized table `SELECT <units> WHERE (a, b) IN
-/// (…)` (the same `MvFilter::Keys` `lineage_lookup` uses; the engine de-dups on the client, so the
-/// statement itself is a plain row read), its 2-position key, and — the point — proof that the read
+/// exercise end to end: the bounded read of the materialized table `SELECT DISTINCT <units> WHERE
+/// (a, b) IN (…)` that `read_materialized` sends (src/target/mysql.rs; the same `MvFilter::Keys`
+/// read `lineage_lookup` uses), its 2-position key, and — the point — proof that the read
 /// is served by the row-key index on EVERY family, never a full scan. Two probes `EXPLAIN` the read
 /// in the FK's declared (forward) order and in the reverse order the SET-equality gate also admits,
-/// accepting an index access on `PRIMARY` / `_lv_row` (range/ref/eq_ref) OR an optimizer-eliminated
-/// plan (`type` NULL — MySQL 9.7 proves the projection comes from the constant key tuples and reads
-/// no base table), and rejecting any scan (`ALL` / full-index `index`). A `STATISTICS` read shows the
-/// row-key index really leads with `(a, b)`. Then the gap-window parent delete names the vanished
+/// read out of the CLASSIC plan table (`FORMAT=TRADITIONAL` on the MySQL family, plain on MariaDB:
+/// 9.7 made the tree format the default and a tree answer has no `type` column to read), accepting
+/// an index access on `PRIMARY` / `_lv_row` (range/ref/eq_ref) or an optimizer-eliminated plan
+/// (`type` NULL with the column present) and rejecting any scan (`ALL` / full-index `index`). That
+/// acceptance is a pure function, [`PlanRead`], pinned without a server by the unit tests under this
+/// pin. A `STATISTICS` read shows the row-key index really leads with `(a, b)`. The materialized
+/// table is filled to 306 rows and `ANALYZE`d before the probes — at the six seed rows a full-index
+/// scan of the row key beats a range lookup whatever the statement says (#421), so a probe taken
+/// there tests nothing — and the plan of a control read that filters `val` instead of the row key
+/// has to be readable AND refused, which is what keeps the acceptance from passing vacuously. Then
+/// the gap-window parent delete names the vanished
 /// children across two parent keys (two 2-position `name_pending` entries), so
 /// `cascade_children_named >= 1` and the view is exact.
 ///
@@ -1611,6 +1716,24 @@ fn reg_cascade_window_named_branch_two_col() {
              (3, 1, 'p31')",
             "INSERT INTO ch VALUES (1, 1, 1, 10), (1, 1, 2, 11), (1, 2, 1, 12), (2, 1, 1, 13), \
              (2, 2, 1, 14), (3, 1, 1, 15)",
+            // Fill the child (and with it the materialized table) to 306 rows: the six rows above
+            // plus 60 children (`seq` 101..=160) under each of the five parents — fixed, never
+            // seed-driven. The EXPLAIN below only tests anything on a table big enough that a full
+            // scan is the expensive choice: at six rows MySQL reads the whole row key
+            // (`type=index key=PRIMARY key_len=12`) for this covering read whatever the statement
+            // says — with or without `DISTINCT`, in either order, as an `IN` tuple or as the OR-form
+            // (these five forms of the covering read, measured at 6/16/60/306 rows: the plans are in
+            // tmp/out/lv-worker-fix-417/explain-crossover.out; the same read also taking `val` plans
+            // `range` at every size, which is what shows the covering scan's cost and not the
+            // wording is the lever). From 16 rows it plans `range key_len=8`, firm at 306, where the
+            // non-indexed control below still plans `ALL`.
+            "INSERT INTO ch (a, b, seq, val) SELECT p.a, p.b, 100 + x.k, x.k FROM p2 p CROSS JOIN \
+             (SELECT d1.d + d2.d * 10 + 1 AS k FROM \
+             (SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL \
+              SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL \
+              SELECT 8 UNION ALL SELECT 9) d1, \
+             (SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL \
+              SELECT 4 UNION ALL SELECT 5) d2 WHERE d1.d + d2.d * 10 + 1 <= 60) x",
         ];
         let specs = vec![ViewSpec::new(
             id,
@@ -1638,48 +1761,99 @@ fn reg_cascade_window_named_branch_two_col() {
         .await?;
         ctx.log(format!("[{id}] two-col row-key index columns: {rk:?}"));
 
+        // A plan is only readable on current optimizer statistics: the fill above lands through the
+        // apply path moments before these probes, and InnoDB's persistent statistics can still be
+        // the pre-fill ones. Measured on mysql84 against the kept schema of a red leg: the SAME
+        // statement planned `type=index key=PRIMARY` (the table estimated tiny) at probe time and
+        // `type=range key=PRIMARY key_len=8` after `ANALYZE TABLE`. So refresh the statistics, then
+        // log the size the plans were taken at — a plan line without its row count proves nothing.
+        exec_all(&mut sc, &[&format!("ANALYZE TABLE `{id}`")]).await?;
+        let mv_rows = scalar_i64(&mut sc, &format!("SELECT COUNT(*) FROM `{id}`")).await?;
+        ctx.log(format!(
+            "[{id}] two-col materialized rows: {mv_rows} (optimizer statistics refreshed)"
+        ));
+        ensure!(
+            mv_rows == 306,
+            "the two-column fill must stay deterministic — 6 rows + 5 parents x 60 children = 306, \
+             the size every plan measurement of this pin was taken at, got {mv_rows}"
+        );
+
         // EXPLAIN the read the engine issues, in both orders the SET gate admits (forward = the FK's
         // declared order, reverse = the order the SET-equality gate also admits). Each must be served
         // by the row-key index, never a full scan of the materialized table.
         //
-        // It probes the READ THE ENGINE ISSUES — `SELECT <units> ... WHERE <fk cols> IN (...)` —
-        // without `DISTINCT`: the engine's `read_materialized` de-duplicates on the client, so the
-        // statement it sends is a plain row read (the same `MvFilter::Keys` `lineage_lookup` uses),
-        // which must plan a base-table access, so the assertion exercises the row-key index on every
-        // family. Reading the plan BY COLUMN NAME because MariaDB's `EXPLAIN` has no `partitions`/
-        // `filtered` columns where MySQL's does, so positional reads skew between families.
+        // It probes the READ THE ENGINE ISSUES, verbatim: `read_materialized` (src/target/mysql.rs)
+        // sends `SELECT DISTINCT {unit cols} FROM {schema}.{table} WHERE {keys}` for `MvFilter::Keys`
+        // (the same read `lineage_lookup` uses), so the probed statement carries that `DISTINCT`: the
+        // plan under test is the plan of the statement the engine runs, not of a similar one. It is
+        // fidelity, not a plan lever — measured on mysql84, this read plans alike with and without
+        // `DISTINCT` at a given size; what decides `range` vs a full-index `index` scan is the size
+        // of the materialized table and how fresh its optimizer statistics are, which is why the
+        // fixture fills it and the probes analyze first (both above).
         //
-        // A plan is accepted when it is either (a) an index access on the row key (range/ref/eq_ref
-        // on PRIMARY / _lv_row), or (b) fully eliminated by the optimizer (`type` NULL — MySQL 9.7
-        // proves the projection is satisfied from the constant key tuples and reads no base table at
-        // all, the strongest no-scan outcome). Only a scan (`ALL`, or a full-index `index` scan) is
-        // rejected. So a real regression to an unindexed scan fails the leg with the flavor named.
+        // The plan is read out of the CLASSIC plan table on every flavor: `FORMAT=TRADITIONAL` on the
+        // MySQL family, plain `EXPLAIN` on MariaDB. That keyword is not decoration — MySQL 9.7 made
+        // the tree format the DEFAULT of `EXPLAIN`, so a plain `EXPLAIN` there answers with ONE
+        // column called `EXPLAIN` (`-> Filter: … -> Covering index range scan on mx using PRIMARY …`,
+        // measured on the CI pin mysql:9.7.4) and no `type` / `key` column at all. Asking for
+        // TRADITIONAL gets the 8.0-era columns back on 9.7 (its plans then match 8.4's exactly:
+        // `range PRIMARY 8` for both probe orders, `ALL` for the control below), and MariaDB's plain
+        // EXPLAIN has been that same table on every version of the matrix. `PlanRead` rejects an
+        // answer without the columns instead of reading its missing values as NULL: that is exactly
+        // how this pin passed on 9.7 for the wrong reason before (#410 accepted `type` NULL as
+        // "optimizer-eliminated" — on 9.7 it had meant "the test could not see the plan").
+        let format = if ctx.server().is_mariadb() {
+            ""
+        } else {
+            "FORMAT=TRADITIONAL "
+        };
         for (order, where_) in [
             ("forward", "(a, b) IN ((1, 1), (2, 1), (3, 1))"),
             ("reverse", "(b, a) IN ((1, 1), (1, 2), (1, 3))"),
         ] {
-            let sql = format!("EXPLAIN SELECT a, b, seq FROM `{id}` WHERE {where_}");
+            let sql =
+                format!("EXPLAIN {format}SELECT DISTINCT a, b, seq FROM `{id}` WHERE {where_}");
             let plan: Vec<mysql_async::Row> = sc.query(sql.as_str()).await?;
             let row = plan
                 .first()
                 .with_context(|| format!("no EXPLAIN row for the {order} two-column read"))?;
-            let ty: Option<String> = row.get("type");
-            let key: Option<String> = row.get("key");
+            let read = PlanRead::of(row);
             ctx.log(format!(
-                "[{id}] two-col EXPLAIN {order}: type={ty:?} key={key:?}"
+                "[{id}] two-col EXPLAIN {order}: {read} at {mv_rows} rows"
             ));
-            let eliminated = ty.is_none();
-            let index_read = matches!(
-                ty.as_deref(),
-                Some("range") | Some("ref") | Some("eq_ref") | Some("const") | Some("system")
-            ) && matches!(key.as_deref(), Some("PRIMARY") | Some("_lv_row"));
             ensure!(
-                eliminated || index_read,
+                read.accepted_name_read(),
                 "the {order} two-column name read must use the row-key index (PRIMARY / _lv_row) \
-                 or be optimizer-eliminated (no base-table read), never a full scan: \
-                 type={ty:?} key={key:?}"
+                 or be optimizer-eliminated (no base-table read), never a scan: {read} at \
+                 {mv_rows} rows"
             );
         }
+
+        // Negative control, the teeth of the two probes above: the same classifier must still REJECT
+        // a read of this table that does not filter the row key, and it must be able to READ that
+        // plan at all. `val` is no part of the row key, so the read plans a full table scan (`ALL`,
+        // no key) on every flavor it was measured on (mysql:8.4.13, mysql:9.7.4 with TRADITIONAL,
+        // mariadb:12.3.3 — tmp/out/lv-worker-fix-417/explain-crossover.out). What is asserted is
+        // that the plan is readable and refused, not the literal word: an optimizer free to answer
+        // `type` NULL here would be an answer the probes could not see, and that is the failure this
+        // pin has already once been fooled by.
+        let ctrl_sql =
+            format!("EXPLAIN {format}SELECT DISTINCT a, b, seq FROM `{id}` WHERE val IN (10, 13)");
+        let ctrl: Vec<mysql_async::Row> = sc.query(ctrl_sql.as_str()).await?;
+        let ctrl_row = ctrl
+            .first()
+            .context("no EXPLAIN row for the non-indexed control read")?;
+        let ctrl = PlanRead::of(ctrl_row);
+        ctx.log(format!(
+            "[{id}] two-col EXPLAIN control (filters `val`, not the row key): {ctrl} at \
+             {mv_rows} rows"
+        ));
+        ensure!(
+            ctrl.readable() && !ctrl.accepted_name_read(),
+            "the non-indexed control read must be a plan this pin can read AND refuse (measured: \
+             type=ALL, no key) — that is what makes the two probes above a real test and not a \
+             tautology: {ctrl} at {mv_rows} rows"
+        );
 
         // Now the gap-window parent delete: two parent keys vanish, so two 2-position name_pending
         // entries; the flush names their children with one bounded read per route.
@@ -1730,6 +1904,109 @@ fn reg_cascade_window_named_branch_two_col() {
         );
         eng.stop().await
     });
+}
+
+/// The acceptance of [`reg_cascade_window_named_branch_two_col`] as a table, with no server to ask:
+/// which plan of the materialized table the pin lets through and which it refuses. Every row is a
+/// plan a CI-pinned server really answered for this fixture (`EXPLAIN FORMAT=TRADITIONAL`, whose
+/// answers are the plain `EXPLAIN`'s on 8.4.13 — see tmp/out/lv-worker-fix-417/explain-crossover.out,
+/// plans-plain-84.txt / plans-traditional-84.txt and explain-97-traditional.out), so a change to
+/// `PlanRead` that quietly widens the accept-list fails here first, on `cargo test --test
+/// regressions` alone and on every flavor at once.
+#[test]
+fn plan_read_accepts_row_key_reads_and_refuses_scans() {
+    let p =
+        |columns: bool, access: Option<&str>, key: Option<&str>, key_len: Option<&str>| PlanRead {
+            columns,
+            access: access.map(str::to_string),
+            key: key.map(str::to_string),
+            key_len: key_len.map(str::to_string),
+        };
+    for (what, read, want) in [
+        (
+            "the read at 306 rows on every flavor tested: a range over (a, b) of the row key",
+            p(true, Some("range"), Some("PRIMARY"), Some("8")),
+            true,
+        ),
+        (
+            "the same read where the row key is the named index",
+            p(true, Some("range"), Some("_lv_row"), Some("8")),
+            true,
+        ),
+        (
+            "a point lookup on the full row key",
+            p(true, Some("const"), Some("PRIMARY"), Some("12")),
+            true,
+        ),
+        (
+            "ref / eq_ref on the row key",
+            p(true, Some("ref"), Some("PRIMARY"), Some("8")),
+            true,
+        ),
+        (
+            "the optimizer reads no base table at all: `type` present and NULL",
+            p(true, None, None, None),
+            true,
+        ),
+        (
+            // #421: the plan of the SAME statement at six rows, where scanning the whole row key is
+            // cheaper than a lookup. Rejecting it is the whole point of the #408 guard, which is why
+            // the pin's fixture fills the table instead of admitting this shape.
+            "full-index scan of the row key (the plan on the unfilled, 6-row table)",
+            p(true, Some("index"), Some("PRIMARY"), Some("12")),
+            false,
+        ),
+        (
+            "full table scan — the plan of the control read, and of a real regression",
+            p(true, Some("ALL"), None, None),
+            false,
+        ),
+        (
+            "an index access on some OTHER index: an index, but not the row key",
+            p(true, Some("range"), Some("val_ix"), Some("4")),
+            false,
+        ),
+        (
+            "`ALL` that still names the row key (a plan this pin does not accept)",
+            p(true, Some("ALL"), Some("PRIMARY"), None),
+            false,
+        ),
+        (
+            "no access method but a key: not eliminated, not a lookup",
+            p(true, None, Some("PRIMARY"), None),
+            false,
+        ),
+        (
+            // What MySQL 9.7's DEFAULT `EXPLAIN` looks like to this code: one `EXPLAIN` tree column,
+            // none of the plan columns. It must never read as "eliminated" and pass.
+            "a tree-format answer: the plan columns are missing entirely",
+            p(false, None, None, None),
+            false,
+        ),
+    ] {
+        assert_eq!(read.accepted_name_read(), want, "{what}: {read}");
+    }
+
+    // The control's teeth, spelled out: the witness read must be a plan the code can READ and
+    // REFUSE. `readable` is what a missing plan column fails on, so a server that changed its
+    // default EXPLAIN format cannot make the probes vacuous by saying nothing.
+    let scan = p(true, Some("ALL"), None, None);
+    assert!(scan.readable() && scan.full_scan(), "measured control plan");
+    assert!(
+        !scan.accepted_name_read(),
+        "the accept-list must refuse the control: {scan}"
+    );
+    let tree = p(false, None, None, None);
+    assert!(!tree.readable(), "a plan without its columns is not a plan");
+    assert!(
+        !tree.eliminated(),
+        "a missing `type` column is not the same answer as a NULL one: {tree}"
+    );
+    // Display is what the leg log shows next to the flavor and the row count.
+    assert_eq!(
+        p(true, Some("range"), Some("PRIMARY"), Some("8")).to_string(),
+        "type=Some(\"range\") key=Some(\"PRIMARY\") key_len=Some(\"8\")"
+    );
 }
 
 /// The sessions of `db` whose running statement is the startup seed read of the cascade cache:
