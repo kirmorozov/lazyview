@@ -97,7 +97,7 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
     );
     let _ = writeln!(
         out,
-        "# HELP lazyview_lag_bytes_held Estimated bytes of the keys kept for targets that are behind; compare it with the derived lag budget; the bound that acts is per target (lazyview_lag_keys_dropped counts what the executor hook shed for a target that stayed behind too long; lazyview_lag_shed_declined counts the times it refused to, because that target was the last one its view maintains and its keys are bounded by holding the reader instead).\n# TYPE lazyview_lag_bytes_held gauge\nlazyview_lag_bytes_held {}",
+        "# HELP lazyview_lag_bytes_held Estimated bytes of the keys kept for targets that are behind; compare it with the derived lag budget; the bound that acts is per target (lazyview_lag_keys_dropped counts the behind targets whose kept key sets were shed, so the streamed catch-up build fills the view instead; lazyview_lag_targets_released counts the behind targets released when even that build never landed and the reported position stopped waiting for them. Neither holds the binlog reader: only a building version over its byte budget does, and that wait is the build budget's, not a lagging target's).\n# TYPE lazyview_lag_bytes_held gauge\nlazyview_lag_bytes_held {}",
         Metrics::get(&m.gauges.lag_bytes_held)
     );
     // Per connection pool of the refresh supervisor (src/supervisor.rs).

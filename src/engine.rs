@@ -347,7 +347,7 @@ async fn connect_wait(
             }
         }
         // Still unreachable after a whole policy run: wait one cap, shutdown-aware. Beat
-        // every second meanwhile (as `hold_reader` does): the cap equals the stall
+        // every second meanwhile (as `hold_for_builds` does): the cap equals the stall
         // limit, so an un-beaten wait of a whole cap would let `/livez` see a heartbeat as
         // old as the limit says the loop beats - and it does not (health_probe_transitions
         // samples the age while the database is unreachable). The wake every second is the
@@ -2079,7 +2079,7 @@ const STATS_PUBLISH_INTERVAL: u64 = 15;
 /// review R-01 / N-06), so the buffers of the engine cannot outgrow the container. A process
 /// with no limit gets the constants the engine carried before: 32 MiB for this queue and 256 MiB
 /// for each of the three holds below (`Config::mem.build_hold_bytes`, `.xa_hold_bytes`,
-/// `.lag_hold_bytes`, documented where they act: `hold_reader`, the unrouted rows of a
+/// `.lag_hold_bytes`, documented where they act: `hold_for_builds`, the unrouted rows of a
 /// prepared XA in `on_rows`, and the keys kept for targets that are behind, bounded per target
 /// by the executor hook `exec::Dedup::lag_overflow` (the arm `Config::lag_over_budget` names).
 const DRAIN_MAX_EVENTS: usize = 100_000;
@@ -2150,7 +2150,7 @@ struct SourceClock {
     /// growing from the last heartbeat, not the age of the epoch.
     head_ts: u64,
     /// The reader is connected and able to deliver: false while reconnecting, and while binlog
-    /// reading is held by a build's byte budget (`hold_reader`) — a source that keeps
+    /// reading is held by a build's byte budget (`hold_for_builds`) — a source that keeps
     /// writing while nothing is read is a growing lag, not a growing head.
     reading: bool,
     /// The queue a flush left draining still holds events the views have not been handed
@@ -8215,9 +8215,13 @@ impl Engine {
     /// where the pile is measurable — see [`Self::lag_over_budget`] for everything it counts), and a
     /// whole-view catch-up build dropped for passing its own byte budget
     /// ([`Self::drop_catch_up_builds`], where the reader must not be paused for it). An operator's
-    /// alert reads the counter, so both shapes charge it; what neither does is invent a number for a
-    /// debt the engine cannot measure — an entry's `all` is a whole view, not a byte count, and the
-    /// flush path's binlog queue (`mark_behind_targets`) is the stream's backlog, not kept changes.
+    /// alert reads the counter, so both shapes charge it. What neither does is price what the engine
+    /// cannot measure: `held` comes from [`lag_held_bytes`], which counts a key set by its ids and
+    /// #214's marks (`Lag::posted`) at the larger of the two, and a whole-view debt at
+    /// [`INT_KEY_BYTES`] — the least a debt of that shape can be, since the streamed fill owes that
+    /// row ([`lag_entry_held`], the one measure the bound and the `lag hold:` lines share). It does
+    /// not estimate the view's rows, and it does not count the flush path's binlog queue
+    /// (`mark_behind_targets`), which is the stream's backlog rather than kept changes.
     fn report_lag_over_budget(&mut self, held: usize) {
         self.lag_budget_warned = true;
         Metrics::add(&self.metrics.lag_over_budget, 1);
@@ -8587,7 +8591,7 @@ impl Engine {
             .collect();
         ready.sort();
         // Changes buffered for building versions stay until their build is applied (never a
-        // rebuild); past their byte budget the reader waits instead (see `hold_reader`).
+        // rebuild); past their byte budget the reader waits instead (see `hold_for_builds`).
         // Builds, refreshes and lookups below must see every transaction read so far.
         let has_reads = !ready.is_empty()
             || self.dedup.core.pending_any()
