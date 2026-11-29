@@ -4,8 +4,8 @@
 
 Each row of `_lazyview` (in the schema `LAZYVIEW_DATABASE`, or in the schema named by
 `LAZYVIEW_DEFINITIONS_DATABASE`) is one view, and there can be any number of them. lazyview picks
-up inserts, updates and deletes from the binlog; no restart is needed. The table is yours: from
-v0.2 the service only reads it, so every change of a definition is a write of yours — which is
+up inserts, updates and deletes from the binlog; no restart is needed. The table is yours: the
+service only reads it, so every change of a definition is a write of yours — which is
 what the database's audit log then attributes
 ([definitions in a schema of their own](server-setup.md#definitions-in-a-schema-of-their-own)).
 
@@ -31,15 +31,14 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
 
 * `name` is unique (enforced by the table). In a `CREATE VIEW` statement the view name of the
   statement counts, so changing the name in the statement renames the view online. A bare SELECT
-  takes its name from `name`, which is why a bare SELECT needs one. From v0.2 `name` is only
-  yours: the service derives the name from the definition on every read and never writes the
-  column, so a `name` you store stays as you wrote it (until then the service filled `name` in from
-  the statement). If another row resolves to the same name, the row with the lower `id` keeps it
+  takes its name from `name`, which is why a bare SELECT needs one. `name` is yours: the service derives the view's name from the definition on every read and never
+  writes the column (the only statement it runs against the table is the read, `load_definitions`,
+  `src/meta.rs:636`), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
   and the other goes into error (the owner of a name is its smallest `id` — `index_definitions`,
-  `src/engine.rs:3056`):
+  `src/engine.rs:4153`):
   ``name `x` already used by row #7: rename this view, or remove the other definition with DELETE
-  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine.rs:2713`; the qualified table name is
-  `defs_table`, `src/meta.rs:124`, so it names the definitions schema).
+  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine.rs:3776-3781`; the qualified table name is
+  `defs_table`, `src/meta.rs:156`, so it names the definitions schema).
 * `name` ignores letter case. A view whose name differs from another row's only in case
   (`lz_case` next to `Lz_Case`) goes into error, keeping its own name:
   ``name `lz_case` is already used by row #N as `Lz_Case`: … remove this row with DELETE FROM
@@ -96,30 +95,30 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * lazyview notices the new value on the binlog, rebuilds that one view — its other views are
   untouched — and swaps the table in, online, like any changed definition
   ([changes while running](#changes-while-running)): a pending request is a build, not a resume
-  (`src/engine.rs:3149`), so the new table is filled from the source and the changes that arrive
+  (`src/engine.rs:4269-4274`), so the new table is filled from the source and the changes that arrive
   while it fills are applied before the swap. The swap rebuilds the chained views that read it.
 * It is a counter, so a request is served exactly once: lazyview records the value it built from
-  in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:543`), and a request
-  is pending while `rebuild <> rebuild_served` (`src/engine.rs:3691`, `:3707`) — a difference, not
+  in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:607-630`), and a request
+  is pending while `rebuild <> rebuild_served` (`src/engine.rs:4269`, `:4870`, `:4886`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine.rs:450-465`) — a difference, not
   a greater-than, so the counter never has to come back down. Lazyview never writes `rebuild`
   itself, so a request cannot be answered away or reset under you. A request made while lazyview is
   stopped is served by the next start.
 * Ask with `rebuild = rebuild + 1`, never with `rebuild = 1`. Setting the same value twice asks
   for nothing, so a `SET rebuild = 1` on a view whose request was already served is a silent
-  no-op. (The release before v0.2 had a flag instead of a counter: `rebuild = 1` was the only
-  form, and lazyview cleared it when the new table was live.)
+  no-op. (The release before this one held a flag in place of the counter, `rebuild` as
+  `TINYINT(1)`, and cleared it when the new table was live: see the widening migration
+  (`MIGRATIONS`, `src/meta.rs:108-114`, and `ensure`, `src/meta.rs:436-458`).)
 * A rebuild that fails never takes the live table away: it keeps serving while the view goes into
   `error` with the reason in `last_error`, retried with exponential backoff of up to 5 minutes.
   Nothing resets the request, so the retry keeps working at the same counter value.
-* Which half is versioned (here and below, *v0.2* names the release that makes the definitions
-  table read-only for the service): the statement works on both releases — the earlier code treated
-  any non-zero `rebuild` as one request. What arrives with v0.2 is the column
-  `_lazyview_state.rebuild_served` and the widening of `rebuild` from the first release's
-  `TINYINT(1)` to `BIGINT UNSIGNED` (`MIGRATIONS`, `src/meta.rs:72`, and the widening in `ensure`,
-  `src/meta.rs:384-411`). Both are added by `lazyview setup`, the run that holds the DDL rights
-  ([the two runs](operations.md#the-two-runs)); the operations run only checks for them (`verify`,
-  `src/meta.rs:286`) and refuses to start, exit `2`, until the setup run has run.
-* **Upgrading to v0.2:** the old single-shot request is served once. A `rebuild = 1` the previous
+* `rebuild_served` is a column of lazyview's own `_lazyview_state`, and `rebuild` is a
+  `BIGINT UNSIGNED` counter. Both arrive with `lazyview setup`, the run that holds the DDL rights
+  ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries (`src/meta.rs:100`,
+  `:108-114`, `:146-148`) and the widening in `ensure` (`src/meta.rs:436-458`). The operations run
+  issues no DDL there: it checks the two through `information_schema` (`verify`,
+  `src/meta.rs:343-358`) and refuses to start with exit `2` (`src/main.rs:159-162`) until the setup
+  run has run.
+* **Upgrading from the release before this one:** the old single-shot request is served once. A `rebuild = 1` the previous
   version left unserved becomes pending, because a new `rebuild_served` row starts at `0`. After
   that, the flag form asks for nothing until the counter is bumped
   ([upgrading](upgrading.md#upgrading-from-v01-to-v02)).
@@ -516,18 +515,18 @@ run issues no DDL on them — it checks them and refuses to start (exit `2`) nam
 `_lazyview` lives there too, or in `LAZYVIEW_DEFINITIONS_DATABASE` when the definitions have a
 schema of their own.
 
-`_lazyview`: your definitions. From v0.2 the service only reads this table: the name and the
+`_lazyview`: your definitions. The service only reads this table: the name and the
 rebuild request below are written by you (or by your control plane or migration tool), never by
 lazyview, so the audit log attributes every definition change to whoever made it.
 
 | column | meaning |
 |---|---|
 | `id` | auto-increment key |
-| `name` | view name, unique. Optional: a `CREATE VIEW` definition names its own view, a bare `SELECT` needs this column. lazyview never writes it (from v0.2), so your value is never overwritten |
+| `name` | view name, unique. Optional: a `CREATE VIEW` definition names its own view, a bare `SELECT` needs this column. lazyview never writes it, so your value is never overwritten |
 | `definition` | a `SELECT` (with `name`) or a complete `CREATE VIEW` statement |
 | `targets` | comma-separated target names; NULL means `source` |
 | `enabled` | `1` (default) or `0` |
-| `rebuild` | the rebuild counter, `BIGINT UNSIGNED` from v0.2: `SET rebuild = rebuild + 1` asks for one rebuild, which lazyview acknowledges in `_lazyview_state.rebuild_served` and never answers by writing this column ([rebuilding a view](#rebuilding-a-view)) |
+| `rebuild` | the rebuild counter, `BIGINT UNSIGNED`: `SET rebuild = rebuild + 1` asks for one rebuild, which lazyview acknowledges in `_lazyview_state.rebuild_served` and never answers by writing this column ([rebuilding a view](#rebuilding-a-view)) |
 | `created_at`, `updated_at` | timestamps |
 
 `_lazyview_state`: one row per view and target.
@@ -540,7 +539,7 @@ lazyview, so the audit log attributes every definition change to whoever made it
 | `route`, `access` | the access plan's route (`dedup`, `viewplan`, `recompute`, `full`; NULL while no plan is known) and its EXPLAIN text, whose header carries the fingerprint (`fp …`) |
 | `state` | `building`, `ready`, `waiting` (a chained view whose upstream view is not built yet) or `error` |
 | `managed` | `1` once lazyview created the table; only such tables are ever replaced or dropped |
-| `rebuild_served` | from v0.2: the `_lazyview.rebuild` value this view and target were last built from, so a request is pending while `rebuild <> rebuild_served` ([rebuilding a view](#rebuilding-a-view)) |
+| `rebuild_served` | the `_lazyview.rebuild` value this view and target were last built from, so a request is pending while `rebuild <> rebuild_served` ([rebuilding a view](#rebuilding-a-view)) |
 | `last_error` | the error message in state `error` |
 | `refreshed_at` | last time the table was built or refreshed |
 | `updated_at` | last change of this row |

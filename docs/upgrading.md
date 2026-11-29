@@ -20,7 +20,7 @@ planned names.
 * Run `lazyview setup` with the setup account before starting the v0.2 service. It widens
   `_lazyview.rebuild` to `BIGINT UNSIGNED` and adds `_lazyview_state.rebuild_served`; the
   operations run checks both and exits `2` naming the setup run until they exist
-  (`ensure` and `verify`, `src/meta.rs:384-411` and `:286`). The widening is an `ALTER TABLE` on
+  (`ensure` widens it, `src/meta.rs:436-458`; `verify` checks it, `src/meta.rs:343-358`). The widening is an `ALTER TABLE` on
   your definitions table, so on a large `_lazyview` plan the upgrade like any `ALTER TABLE`.
 * A request the previous release left unserved is served once after the upgrade: `rebuild = 1`
   with a new `rebuild_served` row at `0` is a pending request. Expect one rebuild per view that had
