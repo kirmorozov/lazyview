@@ -678,18 +678,158 @@ jobs:
           esac
           set +o pipefail
           mkdir -p "$LV_TEST_LOGS"
+          # C3 (lv-super ack msg_5131fdd5110c, issue #7): MariaDB >= 11.4 leaves STORED generated
+          # columns out of the WRITE_ROWS image (tests/ddl.rs:154-161 -- the test's own gate is
+          # is_mariadb() && server_version >= (11,4)), so on those flavors
+          # ddl_generated_and_invisible_columns_mid_table prints SKIP for its STORED part and the
+          # skip guard below would refuse it. This shard runs ONE ddl invocation for the WHOLE
+          # group with all its DSNs, so a libtest --skip here cannot be per-flavor: it is passed
+          # only when the group contains at least one MariaDB >= 11.4, and then the loop after the
+          # gate below re-runs the binary once per flavor and applies the same filter to that
+          # flavor alone -- so every flavor of the group still runs the test, and on a flavor that
+          # decodes generated columns the loop fails the step unless it really passes. Filter and
+          # proof live in the same step: neither can go missing without the other. On a group with
+          # no MariaDB >= 11.4 nothing is filtered here and no extra run happens at all.
+          # ---- shard D's two by-design per-flavor SKIPs: what to filter, and what answers for it ----
+          # The two tests and the gate each one carries in its own source:
+          #   ddl_generated_and_invisible_columns_mid_table
+          #     the STORED part needs generated columns in the row image, and MariaDB >= 11.4 leaves
+          #     them out of WRITE_ROWS (tests/ddl.rs:154-161: is_mariadb() && server_version >=
+          #     (11,4)) -> issue #7 (lv-super ack msg_5131fdd5110c)
+          #   exclusive_mariadb_compressed_window_is_unreadable
+          #     only MariaDB writes a binlog event this reader cannot decode; MySQL's transaction
+          #     compression is session-scoped and readable (tests/lifecycle.rs:1138-1162:
+          #     is_mariadb()) -> lv-super ruling msg_cb0dadae02df
+          # Both are properties of the SERVER, but one shard-D invocation runs the binary for the
+          # whole group with all its DSNs at once, so a libtest --skip is per-invocation: it can only
+          # say "not in this run". That is honest only when every flavor of the group is such a
+          # server. A group can be mixed -- latest-lts, the group a pull request runs, is
+          # mysql97 + percona97 + mariadb123 -- so each filter is paired with the loop after the gate
+          # below, which re-runs the binary against every flavor that CAN pass the test, one DSN at a
+          # time, and fails the step unless the test really passes there. A flavor that cannot pass it
+          # is not re-run (the group-wide run already ran all its other tests) and prints why it was
+          # filtered. Filter and proof are decided in one place, so neither goes missing alone.
+          LV_DDL_FILTER=""
+          lv_ddl_run=""; lv_ddl_skip=""
+          LV_LIFECYCLE_FILTER=""
+          lv_lc_run=""; lv_lc_skip=""
+          if [ "${{ matrix.run }}" = d ]; then
+            for s in $SERVERS; do
+              f=${s%%:*}
+              case "$f" in
+                mariadb*)
+                  ver=$(docker compose exec -T "$f" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')
+                  major=$(printf '%s' "$ver" | grep -oE '^[0-9]+')
+                  minor=$(printf '%s' "$ver" | sed -E 's/^[0-9]+\.//' | grep -oE '^[0-9]+')
+                  if [ -z "$major" ] || [ -z "$minor" ]; then
+                    # An unparsable version counts as >= 11.4: the way round that cannot hide a
+                    # failure, since leaving generated columns out of the row image is a server
+                    # behaviour that does not come back in a later major. It never happens on the
+                    # pinned images (11.4.13-, 11.8.3-, 12.3.3-, 13.0.1-, 13.1.1-, 13.2.0-MariaDB-*),
+                    # and if one day it does this line says why.
+                    echo "$f: VERSION()=\"$ver\" is not major.minor: treated as MariaDB >= 11.4 (#7)"; ge=1
+                  elif [ "$major" -gt 11 ] || { [ "$major" -eq 11 ] && [ "$minor" -ge 4 ]; }; then
+                    ge=1
+                  else
+                    ge=0
+                  fi
+                  if [ "$ge" = 1 ]; then
+                    lv_ddl_skip="$lv_ddl_skip $s"
+                    echo "$f $ver: MariaDB >= 11.4 leaves STORED generated columns out of the row image (#7): the STORED part is filtered for this flavor; the INVISIBLE and reorder parts of the same test still run against it"
+                  else
+                    lv_ddl_run="$lv_ddl_run $s"
+                    echo "$f $ver: decodes generated columns in the row image: ddl_generated_and_invisible_columns_mid_table runs for real"
+                  fi
+                  # Every MariaDB flavor can take the compressed-window test: that is its subject.
+                  lv_lc_run="$lv_lc_run $s"
+                  ;;
+                *)
+                  # Not MariaDB: MySQL and Percona decode generated columns and have no unreadable
+                  # compressed event, so the two tests answer differently here.
+                  lv_ddl_run="$lv_ddl_run $s"
+                  lv_lc_skip="$lv_lc_skip $s"
+                  echo "$f: not MariaDB: x_lc_compress is a MariaDB-only server behaviour, so exclusive_mariadb_compressed_window_is_unreadable is filtered for this flavor; it runs for real against this group's MariaDB flavor(s) and in the mariadb group's shard D (log-quoted in tmp/out/lv-worker-skipguard-285/inventory.md)"
+                  ;;
+              esac
+            done
+            [ -n "$lv_ddl_skip" ] && LV_DDL_FILTER="--skip ddl_generated_and_invisible_columns_mid_table"
+            [ -n "$lv_lc_skip" ] && LV_LIFECYCLE_FILTER="--skip exclusive_mariadb_compressed_window_is_unreadable"
+          fi
           # harness_selftest's selftest_multi_skip_probe is a child-only fixture: its parent
           # selftest_multi_skip_or_fail starts it with --ignored under a controlled environment
           # and asserts on its output (bailing if it ever runs against servers), so it must stay
           # #[ignore]d and outside this shard's subject. Filtering it out here is a subject
           # filter, not an allowlist: libtest counts a test as ignored only when the run's
-          # filters select it, so the summary the skip guard below reads says 0 ignored.
+          # filters select it, so the summary the skip guard below reads says 0 ignored. It names
+          # that ONE test by full name on purpose: the other 22 selftest_* tests of harness_selftest
+          # (the harness's own schema/oracle/engineproc/percentile tests) run for real here, and a
+          # broader `--skip selftest_` would quietly drop them with the probe.
+          # A1+A3+C1 (lv-super ack msg_5131fdd5110c, #424): three tests of the catch-all print SKIP in
+          # every group cell because this cell has no PostgreSQL source and no soak opt-in -- and the
+          # cell is not their subject, so they are filtered here by test NAME (not by binary: the
+          # soak binary also holds soak_workload_is_deterministic and the catch-all must keep taking
+          # every other test of these files, including one added tomorrow, which then skips visibly
+          # and turns this job red instead of vanishing). Where each one runs for real, log-quoted in
+          # tmp/out/lv-worker-skipguard-285/inventory.md:
+          #   soak_smoke_30m                         -> runs for real: soak-pr (job "soak smoke (5
+          #                                            minutes)", step "soak smoke (5 minutes)"), and
+          #                                            the nightly soak-smoke leg
+          #   soak_long                              -> runs for real: not in CI at all by design,
+          #                                            it is the local release gate
+          #                                            scripts/soak.sh long (GitHub Actions have time
+          #                                            limits); tracking issue #424 owns that gap.
+          #                                            This filter removes a printed SKIP, not
+          #                                            coverage: no CI job ran it before either.
+          #   pgsrc_replication_decodes_..._delete   -> runs for real: integration-pgsrc, steps that
+          #                                            run the pgsrc_replication binary with
+          #                                            --exact on that test over pg14..pg18
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv "${names[@]}" -- \
             --test-threads=1 --color never --skip targets_pg_ --skip chaos_ --skip selftest_toxi_ \
-            --skip selftest_multi_skip_probe \
+            --skip selftest_multi_skip_probe --skip soak_smoke_30m --skip soak_long \
+            --skip pgsrc_replication_decodes_insert_update_delete \
+            $LV_DDL_FILTER $LV_LIFECYCLE_FILTER \
             2>&1 | tee integration-tests.log "$LV_TEST_LOGS/integration-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} group shard ${{ matrix.shard }} integration" \
             integration-tests.log tests/integration-known-red.txt
+          # The proof half of the two filters above. A filter is only honest while the test it
+          # filters really runs somewhere; here it runs in THIS cell, against the flavors that can
+          # pass it, one DSN per invocation (the same single-flavor form the chaos cells use),
+          # because the group-wide invocation above is exactly what cannot answer per flavor. Each
+          # such run is teed under $LV_TEST_LOGS, so the job's skip guard judges it too: a skip that
+          # is not the filtered one, or a test that stopped passing, fails this cell.
+          # When the group holds no flavor that can pass the test (the MySQL groups for
+          # x_lc_compress, the advisory group for the STORED part), nothing is re-run here and the
+          # read lives in the cells that own such servers -- which is why those cells carry the
+          # matching assertion below and a filter cannot quietly outlive its only real run.
+          if [ "${{ matrix.run }}" = d ]; then
+            lv_shard_d_proof() { # <binary> <test> <group-wide filter> <flavors that can pass>
+              local bin=$1 test=$2 filt=$3 run=$4 s f log rc
+              if [ -z "$filt" ]; then
+                # nothing was filtered: the group-wide run above ran the test for every flavor of
+                # this group, so it must have passed there -- a rename or a stray --skip would
+                # otherwise leave the guard looking at a log where the test simply is not there.
+                grep -q "^test $test \.\.\. ok\$" integration-tests.log \
+                  || { echo "::error::$test did not run and pass in the $bin binary of this group, and nothing filtered it"; exit 1; }
+                return 0
+              fi
+              for s in $run; do
+                f=${s%%:*}
+                log="$LV_TEST_LOGS/$bin-$f.log"
+                echo "$f: $test runs for real against $f alone (no filter)"
+                LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest" \
+                  scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv "$bin" -- \
+                    --test-threads=1 --color never 2>&1 | tee "$log"
+                rc=${PIPESTATUS[0]}
+                [ "$rc" = 0 ] || { echo "::error::the $bin binary failed against $f alone (rc $rc): see $log"; exit 1; }
+                grep -q "^test $test \.\.\. ok\$" "$log" \
+                  || { echo "::error::$test did not run and pass against $f alone; this run is the proof the group-wide --skip $test relies on"; exit 1; }
+              done
+            }
+            lv_shard_d_proof ddl ddl_generated_and_invisible_columns_mid_table \
+              "$LV_DDL_FILTER" "$lv_ddl_run"
+            lv_shard_d_proof lifecycle exclusive_mariadb_compressed_window_is_unreadable \
+              "$LV_LIFECYCLE_FILTER" "$lv_lc_run"
+          fi
       # The chaos binary over the toxiproxy daemon (compose profile `chaos`, started above) runs
       # only in the run:"chaos" cells, one per flavor on the comprehensive set (slow tier: no PR
       # cell runs it; tmp/out/lv-git-keeper/multi-server-facts.md). Each cell is ONE single-DSN
@@ -891,11 +1031,21 @@ jobs:
         # Every test of tests/targets.rs plus the regression's multi-target scenario; the four
         # known ones must show up as passed (a rename would otherwise leave this job green
         # without running them).
+        # A2 (lv-super ack msg_5131fdd5110c): `--skip targets_pg_` is a subject filter, not an
+        # allowlist. This job's subject is a MySQL-family multi-source scenario -- its servers are
+        # mysql84 + percona97 + mariadb130 and it starts no PostgreSQL server -- so the nine
+        # targets_pg_* tests could only print SKIP here (inventory.md quotes all nine, from
+        # tmp/out/ci-test-logs/multi-server-tests.log). They run for real, all nine, in the
+        # postgres-target job (step "postgres target tests", strict LAZYVIEW_TEST_STRICT=targets_pg_
+        # with LAZYVIEW_TEST_REQUIRE_PG=1) and in integration-pg-multi, log-quoted in
+        # tmp/out/lv-worker-skipguard-285/inventory.md. It is the same filter shard D of the matrix
+        # job already uses for these nine.
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets regressions -- \
-            --test-threads=1 --color never targets_ reg_multi_target_with_one_down 2>&1 \
+            --test-threads=1 --color never --skip targets_pg_ \
+            targets_ reg_multi_target_with_one_down 2>&1 \
             | tee multi-server-tests.log "$LV_TEST_LOGS/multi-server-tests.log"
           for t in targets_fan_out_and_retarget targets_invalid_configurations_error \
                    targets_one_target_down reg_multi_target_with_one_down; do
