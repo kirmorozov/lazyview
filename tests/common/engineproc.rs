@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
+use tokio::net::TcpStream;
 
 /// Seconds per `/proc/<pid>/stat` tick: the kernel's `USER_HZ` is 100 on every Linux architecture
 /// lazyview runs on. A wrong value would show up as a CPU error in `selftest_engineproc_sampler`.
@@ -583,52 +584,124 @@ impl Scraped {
 // Health endpoints
 // ---------------------------------------------------------------------------------------------
 
-/// One `GET` on a short-lived connection (`Connection: close`, as `src/health/server.rs` answers),
-/// with the bearer token when the endpoint is gated: `/metrics` and `/stats` answer 401 without it,
-/// `/livez`, `/startupz` and `/readyz` are open (`src/health/mod.rs`, "Who may look").
-pub async fn http_get(addr: &str, path: &str, token: Option<&str>) -> Result<(u16, String)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// Opens a short-lived connection (`Connection: close`, as `src/health/server.rs` answers), writes
+/// one `GET`, and returns the connection **without reading the answer**. The two halves of
+/// [`http_get`] kept apart, for [`EngineProc::arm_scrapes`]: it puts the request in front of a
+/// process that cannot answer yet and reads what comes back later. `what` names the request in
+/// every error, so a trip still says exactly which endpoint died (`GET <addr><path>`).
+async fn send_get(addr: &str, path: &str, token: Option<&str>, what: &str) -> Result<TcpStream> {
+    use tokio::io::AsyncWriteExt;
     let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
-    let mut s = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr))
+    let mut s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
         .await
-        .with_context(|| format!("GET {addr}{path}: connect timeout"))?
-        .with_context(|| format!("GET {addr}{path}: connect"))?;
+        .with_context(|| format!("{what}: connect timeout"))?
+        .with_context(|| format!("{what}: connect"))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{auth}\r\n");
     tokio::time::timeout(Duration::from_secs(5), s.write_all(req.as_bytes()))
         .await
-        .with_context(|| format!("GET {addr}{path}: write timeout"))?
-        .with_context(|| format!("GET {addr}{path}: write"))?;
-    // Bounded read (MAX_RESPONSE_BYTES): chunk by chunk so a server that streams forever can grow
-    // the buffer to the cap and no further; `read_to_end` had no such ceiling.
+        .with_context(|| format!("{what}: write timeout"))?
+        .with_context(|| format!("{what}: write"))?;
+    Ok(s)
+}
+
+/// Reads one answer to its end and splits it into status and body. Bounded by
+/// [`MAX_RESPONSE_BYTES`], chunk by chunk so a server that streams forever can grow the buffer to
+/// the cap and no further; `read_to_end` had no such ceiling.
+async fn read_response(s: &mut TcpStream, what: &str) -> Result<(u16, String)> {
+    use tokio::io::AsyncReadExt;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut chunk))
             .await
-            .with_context(|| format!("GET {addr}{path}: read timeout"))?
-            .with_context(|| format!("GET {addr}{path}: read"))?;
+            .with_context(|| format!("{what}: read timeout"))?
+            .with_context(|| format!("{what}: read"))?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
         ensure!(
             buf.len() <= MAX_RESPONSE_BYTES,
-            "GET {addr}{path}: answer passed the {MAX_RESPONSE_BYTES} B cap (at {} B): a health \
-             endpoint must answer and close on Connection: close — reading on would OOM the harness",
+            "{what}: answer passed the {MAX_RESPONSE_BYTES} B cap (at {} B): a health endpoint \
+             must answer and close on Connection: close — reading on would OOM the harness",
             buf.len()
         );
     }
     let text = String::from_utf8_lossy(&buf).to_string();
     let (head, body) = text
         .split_once("\r\n\r\n")
-        .with_context(|| format!("GET {addr}{path}: no header terminator in {text}"))?;
+        .with_context(|| format!("{what}: no header terminator in {text}"))?;
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
-        .with_context(|| format!("GET {addr}{path}: unparsable status line: {head}"))?;
+        .with_context(|| format!("{what}: unparsable status line: {head}"))?;
     Ok((status, body.to_string()))
+}
+
+/// One `GET` on a short-lived connection (`Connection: close`, as `src/health/server.rs` answers),
+/// with the bearer token when the endpoint is gated: `/metrics` and `/stats` answer 401 without it,
+/// `/livez`, `/startupz` and `/readyz` are open (`src/health/mod.rs`, "Who may look").
+pub async fn http_get(addr: &str, path: &str, token: Option<&str>) -> Result<(u16, String)> {
+    let what = format!("GET {addr}{path}");
+    let mut s = send_get(addr, path, token, &what).await?;
+    read_response(&mut s, &what).await
+}
+
+/// One `GET /metrics` written in front of a **stopped** engine, its answer not yet read
+/// ([`EngineProc::arm_scrapes`]).
+///
+/// Why the wake window needs this (#417): the frozen-instance scenario thaws an instance with
+/// `SIGCONT` and has to read its counters before it leaves. An instance that notices the takeover on
+/// its first beat is gone in a millisecond and two — on the main red it had already logged
+/// `another lazyview instance took over (epoch Some(2), ours 1); stopping` 1.6 ms after the signal,
+/// and all three `GET`s the loop started *after* the wake met a closed port: zero samples, and a bar
+/// with nothing to judge. A request that is already sitting in the socket when the process wakes
+/// does not have to win that race, because the connect does not need the process at all:
+/// `src/health/server.rs` listens with a deep accept backlog, so the kernel completes the handshake
+/// and buffers the request bytes while the task that would `accept()` them is still stopped. Two
+/// things follow, and both are the point:
+///
+///  * the request is in front of it at the instant of the wake, answered by its first own I/O
+///    instead of waiting for another process to open a connection in that same instant; and
+///  * an answer written before the exit is already ours — those bytes sit in *our* receive queue
+///    and survive the peer, so the sample can still be read after the process is gone.
+///
+/// An armed request is a chance at a sample, never a sample: [`ArmedScrape::read`] says which it
+/// was. It cannot fake one either — its counters are rendered when the stopped process runs, after
+/// the `SIGCONT`, and [`EngineProc::arm_scrapes`] refuses to arm anything unless `/proc` says the
+/// process is stopped, so an "armed" answer can never be a pre-freeze read counted as a wake one.
+pub struct ArmedScrape {
+    sock: TcpStream,
+    what: String,
+    armed_at: Instant,
+}
+
+impl ArmedScrape {
+    /// Reads the answer within `timeout` of *now* and parses it the way [`EngineProc::scrape`]
+    /// does. The two ways to come back empty are named apart — nothing answered, or it answered
+    /// wrong — because a scenario counts both as a refused sample and reports the count.
+    pub async fn read(mut self, timeout: Duration) -> Result<Scraped> {
+        let (code, body) =
+            match tokio::time::timeout(timeout, read_response(&mut self.sock, &self.what)).await {
+                Ok(r) => r.with_context(|| format!("{}: answer", self.what))?,
+                Err(_) => bail!(
+                "{}: no answer within {timeout:?} of the request being armed ({} ms since): the \
+                 process left without answering it",
+                self.what,
+                self.armed_at.elapsed().as_millis()
+            ),
+            };
+        ensure!(code == 200, "{} answered {code}", self.what);
+        Scraped::parse(Instant::now(), &body)
+    }
+
+    /// When the request was written, for a measurement line that says how long the process took to
+    /// answer something it was asked before it woke.
+    pub fn waited(&self) -> Duration {
+        self.armed_at.elapsed()
+    }
 }
 
 /// A free loopback port for a spawned engine's health endpoint (bind `:0`, read it, release it). The
@@ -1019,6 +1092,46 @@ impl EngineProc {
         let (code, body) = self.get("/metrics", true).await?;
         ensure!(code == 200, "/metrics answered {code} on {}", self.label);
         Scraped::parse(Instant::now(), &body)
+    }
+
+    /// Writes `n` authorized `GET /metrics` requests in front of this process **while it is stopped**
+    /// and hands back the ones that got through, their answers not yet read ([`ArmedScrape`]).
+    ///
+    /// It refuses unless `/proc` says the process is in state `T` ([`proc_state`]) — see the type. A
+    /// request armed to a *running* engine is answered on the spot, and a counter read taken before
+    /// the freeze, counted afterwards as a sample of the window after the wake, would make that
+    /// window look measured when nothing was measured in it. A request that cannot be written (the
+    /// endpoint is not listening, the accept backlog is full) is simply missing from the returned
+    /// `Vec`: arming is one more chance at the sample, never the only one, and the caller keeps its
+    /// ordinary scrape loop either way — the count it got back is what it reports.
+    pub async fn arm_scrapes(&self, n: usize) -> Result<Vec<ArmedScrape>> {
+        let state = proc_state(self.pid());
+        ensure!(
+            state == Some('T'),
+            "{}: not stopped (state {state:?}): a scrape armed to a running engine is answered \
+             before the wake and leaves the wake window unmeasured",
+            self.label
+        );
+        let mut out = Vec::with_capacity(n);
+        for i in 1..=n {
+            let what = format!("GET {} /metrics armed#{i}", self.health_addr);
+            // One bounded connect per request. While the process is stopped the handshake is the
+            // kernel's work and answers at once, so anything slow here is an endpoint that is not
+            // listening — and the ordinary scrape loop is the one that has to say so.
+            let armed = tokio::time::timeout(
+                Duration::from_millis(250),
+                send_get(&self.health_addr, "/metrics", Some(&self.token), &what),
+            )
+            .await;
+            if let Ok(Ok(sock)) = armed {
+                out.push(ArmedScrape {
+                    sock,
+                    what,
+                    armed_at: Instant::now(),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Captures the source's binlog end and waits until the engine applied it, `rounds` times: the
