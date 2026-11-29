@@ -890,7 +890,8 @@ async fn name_of(dsn: &str, id: u64) -> Result<Option<String>> {
 }
 
 /// `_lazyview.name`: definitions by name with a bare SELECT, UPDATE / DELETE by name, duplicate
-/// names rejected by the table, name ≠ view name → error, NULL name backfilled.
+/// names rejected by the table, name ≠ view name → the definition wins and the row is left alone,
+/// a CREATE VIEW name another row uses → error naming that row.
 #[test]
 fn lifecycle_named_definitions() {
     scenario("lc_named", |ctx| async move {
@@ -972,13 +973,16 @@ fn lifecycle_named_definitions() {
             ),
         }
 
-        // Name ≠ the definition's view name: the CREATE VIEW name wins and `name` follows it.
+        // Name ≠ the definition's view name: the CREATE VIEW name wins, and `_lazyview.name` is
+        // left exactly as the management user wrote it — the name is derived from the definition on
+        // every read and never written back (the table is the management user's, so the database's
+        // audit log keeps every change as theirs).
         exec(&mut c, "INSERT INTO _lazyview (name, definition) VALUES ('v_a', 'CREATE VIEW v_b AS SELECT id FROM orders')").await?;
         let renamed = scalar_i64(&mut c, "SELECT LAST_INSERT_ID()").await? as u64;
         wait_ready(&mut c, &mut eng, &["v_b"], t_ready()).await?;
         ensure!(
-            name_of(&db.dsn, renamed).await?.as_deref() == Some("v_b"),
-            "_lazyview.name not updated to the CREATE VIEW name"
+            name_of(&db.dsn, renamed).await?.as_deref() == Some("v_a"),
+            "the service rewrote _lazyview.name"
         );
         ensure!(
             !table_exists(&mut c, "v_a").await?,
@@ -1000,19 +1004,19 @@ fn lifecycle_named_definitions() {
             "v_c materialized despite the duplicate CREATE VIEW name"
         );
 
-        // CREATE VIEW with NULL name → name backfilled.
+        // CREATE VIEW with a NULL name: the view is built under the name its own statement gives,
+        // and the row keeps `name` NULL (the name is derived per read, never stored back).
         let v3 = ViewSpec::new(
             "v_backfilled",
             Kind::Incremental,
             "SELECT id, name FROM customers WHERE id % 2 = 1",
         );
         let id3 = add_definition(&mut c, &v3.definition, None).await?;
-        wait_until("name backfilled from the CREATE VIEW", t_ready(), || {
-            let dsn = db.dsn.clone();
-            async move { Ok(name_of(&dsn, id3).await?.as_deref() == Some("v_backfilled")) }
-        })
-        .await?;
         wait_ready(&mut c, &mut eng, &["v_backfilled"], t_ready()).await?;
+        ensure!(
+            name_of(&db.dsn, id3).await?.is_none(),
+            "the service wrote the derived name into _lazyview"
+        );
 
         // DELETE … WHERE name = → dropped.
         exec(&mut c, "DELETE FROM _lazyview WHERE name = 'v_named'").await?;
@@ -1034,7 +1038,8 @@ fn lifecycle_named_definitions() {
 }
 
 /// Upgrade path: a pre-existing minimal `_lazyview(id, definition, enabled)` (no name / targets /
-/// timestamps) is migrated on start, names are backfilled and the views get built.
+/// timestamps) is migrated on start, the views get built under the names their definitions give,
+/// and `name` stays NULL (the service never writes the table).
 #[test]
 fn lifecycle_metadata_upgrade_from_minimal_table() {
     scenario("lc_upgrade", |ctx| async move {
@@ -1083,7 +1088,8 @@ fn lifecycle_metadata_upgrade_from_minimal_table() {
                 "_lazyview not migrated: no column {needed} in {cols:?}"
             );
         }
-        // Names are backfilled once a definition plans; the disabled one (#3) is never planned.
+        // The names stay NULL: they are derived from the definitions on every read, and the
+        // definitions table is the management user's. The disabled one (#3) is never planned.
         let named = rows(
             &mut c,
             "SELECT id, name FROM _lazyview WHERE enabled = 1 ORDER BY id",
@@ -1091,11 +1097,8 @@ fn lifecycle_metadata_upgrade_from_minimal_table() {
         .await?;
         let got: Vec<Option<String>> = named.iter().map(|r| r[1].clone()).collect();
         ensure!(
-            got == vec![
-                Some("v_paid_orders".to_string()),
-                Some("v_status_counts".to_string())
-            ],
-            "names not backfilled: {named:?}"
+            got == vec![None, None],
+            "the service wrote derived names into _lazyview: {named:?}"
         );
         ensure!(
             !table_exists(&mut c, "v_disabled").await?,
@@ -1465,7 +1468,8 @@ fn lifecycle_state_carries_route_and_access() {
         exec(
             &mut c,
             &format!(
-                "UPDATE _lazyview SET definition = {} WHERE name = {}",
+                "UPDATE _lazyview SET definition = {} WHERE id = \
+                 (SELECT definition_id FROM `_lazyview_state` WHERE `name` = {} LIMIT 1)",
                 q(&new_a.definition),
                 q(&new_a.name)
             ),
@@ -1951,7 +1955,10 @@ async fn saved_row_shape(
 /// Nothing here is a made-up set: the run fragments the server's own GTID stream (a gap after every
 /// transaction) until the cursor the engine has saved for itself passes the old limit, and asks the
 /// row twice — the test's own read of it, and `source::gtid_covers`, the question a resume on
-/// another server asks. The fail-before is that shape at the head before the widening — the server
+/// another server asks. Both of them at rest (#427): the row belongs to the engine's 200 ms
+/// persister, so every read of it waits for the run to catch up and then comes after the run is
+/// stopped, and each leg compares one read — a row that is still being written has no single value
+/// to hold two reads to. The fail-before is that shape at the head before the widening — the server
 /// kept the first 65,535 bytes of it (strict mode: `ERROR 1406 ... Data too long for column
 /// 'binlog_cursor'`) and the next start died on `the saved position "…[g=…" is no cursor this
 /// source speaks`; with #356's shed the row comes back holding no set at all, which the
@@ -2038,6 +2045,22 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
         )
         .await
         .is_ok();
+        // The one write this leg still owes goes in *before* the run is stopped: row 13 is a GTID
+        // the run carries into the set the restart loads, and the restart has to catch up through
+        // it rather than start behind a row nobody wrote.
+        exec(&mut c, "INSERT INTO entities VALUES (13, 3, 'new')").await?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        // #427: every read below looks at a row the engine owns, so it happens with the owner gone.
+        // This leg used to read that row twice while its own 200 ms persister was still writing it,
+        // and one save landing between the two reads had the same row answer twice — red on
+        // mariadb114, base seed 42504315669: "the cursor reads back as
+        // mariadb-bin.000006:7632268[g=…], not the 73591 bytes the row holds", with the engine's
+        // log showing a 73,591-byte save and a 75,649-byte one 235 ms apart. A row still being
+        // written has no single value to compare against (the owner's rule: compare at convergence,
+        // or with the writers stopped), so `stop()` comes first: its final flush is the last save
+        // this run makes, and from here the row cannot move under the reads.
+        eng.stop().await?;
+        // ONE read of the row: the cursor text, and what the server says it kept of it.
         let (text, stored) = saved_cursor_row(&mut c, &instance).await?;
         ensure!(
             held_the_whole_set && text.len() > 65_535,
@@ -2049,17 +2072,14 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
             "the server reports {stored} bytes for the {} bytes of cursor the row holds",
             text.len()
         );
-        ensure!(
-            text.len() > 65_535,
-            "the run saved only {} bytes: the set never grew past the limit the column used to \
-             have, so this proves nothing (fragmented with {groups} transactions)",
-            text.len()
-        );
         ctx.log(format!(
-            "the engine saved a {}-byte cursor with its set",
+            "the stopped run left a {}-byte cursor with its set in the row: nothing saves it now, \
+             so the reads below all see these bytes",
             text.len()
         ));
-        // The read of that row is where #347's engine died.
+        // The read of that row is where #347's engine died, and it is the one read above this line
+        // compares against: with the persister stopped it sees the bytes `saved_cursor_row` saw, so
+        // a cursor that comes back anything but byte-identical is the save's fault, not a race.
         let back = lazyview::meta::load_position(&mut c, &instance, flavor)
             .await?
             .context("the saved cursor reads back as no cursor")?;
@@ -2086,8 +2106,6 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
 
         // The other half of #347: the restart. It must come up on that cursor, open the dump the
         // only way this server allows, and bring the view up to date.
-        exec(&mut c, "INSERT INTO entities VALUES (13, 3, 'new')").await?;
-        eng.stop().await?;
         // Which anchor the restart may use is the server's answer, not the test's choice.
         // `SET @slave_connect_state` names the state the dump starts *after*, and MariaDB locates a
         // dump on such a state only when the binlog file it picks already carries every
@@ -2106,25 +2124,15 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
         // per flavor (`@@GLOBAL.gtid_executed` on the MySQL family), which is also the set the rule
         // is really asked against there.
         // Both sides of that prediction are taken at rest, never one mid-flight (lv-super's ruling,
-        // CI run 45896362347, red on every MariaDB leg). The engine decides the anchor from the set
-        // it *loads* when it starts — the row as the final flush of `stop()` left it (the flush loop
-        // writes the truth about what the run consumed whenever that truth changed) — while the row
-        // read above was taken while this run was still writing. That last save can be newer and
-        // wider than the read above: the INSERT two lines back is itself a GTID, and so is whatever
-        // the flush still owed. A `domain-server` pair the newer set names and the older one omits
-        // is exactly what flips MariaDB's answer (`contains_all_slave_gtid`), which is how the leg
-        // came to say "the saved set names its pairs false" next to a log line saying the dump
-        // anchored on the set. So: re-read the row now that the writer has stopped, and read the
-        // server's state in the same moment. One snapshot of a quiet system — the only point where
-        // what the engine will load and what the server can locate are comparable at all.
-        let at_rest = lazyview::meta::load_position(&mut c, &instance, flavor)
-            .await?
-            .context("the final flush saved no cursor at all")?;
-        let set = at_rest.gtid().unwrap_or_default();
-        ensure!(
-            !set.is_empty(),
-            "the final flush saved a cursor with no set in it: {at_rest}"
-        );
+        // CI run 45896362347, red on every MariaDB leg) — and #427 is the same rule for the two row
+        // reads above. The engine decides the anchor from the set it *loads* when it starts, which
+        // is the row as the final flush of `stop()` left it: `back`, the one read taken with this
+        // run stopped. A `domain-server` pair a newer save names and an older read omits is exactly
+        // what used to flip MariaDB's answer (`contains_all_slave_gtid`), which is how that leg came
+        // to say "the saved set names its pairs false" next to a log line saying the dump anchored
+        // on the set. So the row is read once, with no writer left, and the server's state is read
+        // in that same quiet moment — the only point where what the engine will load and what the
+        // server can locate are comparable at all.
         let node_state = common::server_gtid_set(&mut c, maria).await?;
         let covers = !maria || lazyview::source::dump_state_covers(&node_state, set);
         let anchored = if covers {
@@ -2173,7 +2181,11 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
         )
         .await?;
         // A run that resumes by GTID keeps the set it resumed on: the row still holds a set past
-        // the old limit, whole, after the second run's own saves (which carry it forward).
+        // the old limit, whole, after the second run's own saves (which carry it forward). Read at
+        // rest again, for #427's reason: this run saves on the same 200 ms cadence, so its handle
+        // goes away first and its final flush is the last word the row gets; then the row is read
+        // once, and the product's own loader is asked about those same bytes.
+        eng.stop().await?;
         let (text, stored) = saved_cursor_row(&mut c, &instance).await?;
         ensure!(
             stored as usize == text.len() && text.len() > 65_535 && text.contains("[g="),
@@ -2184,8 +2196,21 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
             .context("the cursor of the restarted run reads back as no cursor")?;
         ensure!(
             back.to_string() == text,
-            "the restarted run's cursor reads back as {back}"
+            "the restarted run's cursor reads back as {back}, not the {stored} bytes the row holds"
         );
+        // The wall below needs a run that is alive to meet the narrowed column, so the same resume
+        // starts once more: it loads the cursor this leg just read from the row and saves what it
+        // owes into whatever the column has become. The wait is the load's own proof — the stream
+        // opens from the position the run read — because the leg below clears the cursor column,
+        // and a start that had not read the row yet would resume on a position with no set and
+        // never meet the narrowed column at all.
+        let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("streaming binlog position=", Duration::from_secs(60))
+            .await
+            .with_context(|| {
+                "the run that meets the narrowed column never opened its dump".to_string()
+            })?;
 
         // The same wall from the engine's side, on the row the engine owns. The column is taken
         // back to what an install that never ran `lazyview setup` has — too narrow for this
@@ -2524,7 +2549,7 @@ fn lifecycle_setup_widens_an_old_cursor_column() {
             "ALTER TABLE `_lazyview_status` MODIFY `binlog_cursor` TEXT NULL",
         )
         .await?;
-        let err = lazyview::meta::verify(&mut c, &db.name)
+        let err = lazyview::meta::verify(&mut c, &db.name, &db.name)
             .await
             .expect_err("the operations run must not accept a narrow cursor column");
         let msg = format!("{err:#}");
@@ -2533,7 +2558,7 @@ fn lifecycle_setup_widens_an_old_cursor_column() {
             "the pre-flight says {msg:?}, which names neither the column nor the fix"
         );
         setup_run(&db).await?;
-        lazyview::meta::verify(&mut c, &db.name)
+        lazyview::meta::verify(&mut c, &db.name, &db.name)
             .await
             .context("the operations run still refuses after the migration")?;
         c.disconnect().await.ok();
