@@ -733,7 +733,7 @@ jobs:
                   fi
                   if [ "$ge" = 1 ]; then
                     lv_ddl_skip="$lv_ddl_skip $s"
-                    echo "$f $ver: MariaDB >= 11.4 leaves STORED generated columns out of the row image (#7): the STORED part is filtered for this flavor; the INVISIBLE and reorder parts of the same test still run against it"
+                    echo "$f $ver: MariaDB >= 11.4 leaves STORED generated columns out of the row image (#7): ddl_generated_and_invisible_columns_mid_table is filtered for this flavor, so on it the test runs NONE of its parts -- the filter cannot drop the STORED leg alone (libtest --skip is all-or-nothing, while the test's own skip prints and continues: tests/common/mod.rs:959-965). The INVISIBLE and reorder legs this flavor would have run are a known coverage gap on >= 11.4, recorded for lv-super's ruling in tmp/out/lv-worker-skipguard-285/msg-defects.md; the test itself runs for real against the flavors listed above."
                   else
                     lv_ddl_run="$lv_ddl_run $s"
                     echo "$f $ver: decodes generated columns in the row image: ddl_generated_and_invisible_columns_mid_table runs for real"
