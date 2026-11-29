@@ -2648,6 +2648,98 @@ const LAG_AGGREGATE_ABOVE_ALL: u64 = 1 << 30;
 /// the bound declining to act while a target is legitimately behind.
 const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 
+/// Who holds the bytes behind `lag_bytes_held`, read out of the engine's own `lag hold:` lines
+/// (src/engine.rs: one per entry that keeps keys, per housekeeping tick, with `shed=` and `refused=`
+/// on it). The gauge is an instance total, so a residual number is only evidence once the view and
+/// the target are named: `shed=true` says the bound decided that entry and something refilled it (the
+/// defect this scenario found, `note_refresh` handing a shed entry the next flush's units), and a
+/// holder with no decision line at all says nothing ever asked the bound about it (the defect the
+/// housekeeping tick fixed). Newest line per view/target, sorted; `none` when no entry holds keys.
+fn lag_holders(eng: &Engine) -> String {
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    let mut newest: std::collections::BTreeMap<(String, String), String> = Default::default();
+    for line in log
+        .lines()
+        .filter(|l| l.contains("lag hold: this behind target still keeps keys"))
+    {
+        let mut f = HashMap::new();
+        for part in line.split_whitespace() {
+            if let Some((k, v)) = part.split_once('=') {
+                f.insert(k.to_string(), v.to_string());
+            }
+        }
+        let (Some(view), Some(target)) = (f.get("view"), f.get("target")) else {
+            continue;
+        };
+        let flags = [
+            (f.get("shed").map(|s| s.as_str()) == Some("true"), "shed"),
+            (
+                f.get("refused").map(|s| s.as_str()) == Some("true"),
+                "refused",
+            ),
+        ];
+        let flags: Vec<&str> = flags
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, n)| *n)
+            .collect();
+        let flags = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(","))
+        };
+        newest.insert(
+            (view.clone(), target.clone()),
+            format!(
+                "{}/{} {} B{} behind_for={}",
+                view,
+                target,
+                f.get("held_bytes").map(|s| s.as_str()).unwrap_or("?"),
+                flags,
+                f.get("behind_for").map(|s| s.as_str()).unwrap_or("?"),
+            ),
+        );
+    }
+    if newest.is_empty() {
+        return "none (no entry holds keys)".to_string();
+    }
+    newest.values().cloned().collect::<Vec<_>>().join("; ")
+}
+
+/// The bound's own decisions for this engine, in the order it made them, one `view/target action`
+/// per line with the bytes and the time behind the decision was taken on (the engine's `lag bound:
+/// decided` lines, src/engine.rs). Together with [`lag_holders`] this is the whole accounting of a
+/// run on stdout: which entries were asked, what they were holding, what came back, and whether any
+/// entry was asked twice. `failures=` shows the `retry_at` throttle working (a target decided once
+/// per backoff step, never per tick).
+fn lag_decisions(eng: &Engine) -> String {
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    let out: Vec<String> = log
+        .lines()
+        .filter(|l| l.contains("lag bound: decided"))
+        .map(|l| {
+            let f: HashMap<&str, &str> = l
+                .split_whitespace()
+                .filter_map(|p| p.split_once('='))
+                .collect();
+            format!(
+                "{}/{} {} held={}B behind_for={} failures={}",
+                f.get("view").copied().unwrap_or("?"),
+                f.get("target").copied().unwrap_or("?"),
+                f.get("action").unwrap_or(&"?"),
+                f.get("held_bytes").unwrap_or("?"),
+                f.get("behind_for").unwrap_or("?"),
+                f.get("failures").unwrap_or("?"),
+            )
+        })
+        .collect();
+    if out.is_empty() {
+        "none (the bound was never asked: it was inert)".to_string()
+    } else {
+        out.join(" | ")
+    }
+}
+
 /// R-01 / M2, the KEEP half of the bound (`LAZYVIEW_LAG_OVER_BUDGET=pause`, the default): a target
 /// that is behind keeps the keys it is owed — and, the half the first version of this scenario did
 /// not check, **the healthy target keeps working while it is**. The writers push a steady stream,
@@ -2805,11 +2897,12 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     let d = eng.snapshot().since(&before);
     ctx.log(format!(
         "{tag}: t1 behind and shed nothing — {} events, {} flushes since the cut, {} shed, {} B \
-         still held; applied {:?} (held at t1's position by design)",
+         still held, held by: {}; applied {:?} (held at t1's position by design)",
         d.events,
         d.flushes,
         d.lag_keys_dropped,
         lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
+        lag_holders(&eng),
         eng.applied()
     ));
     eng.check_alive()?;
@@ -2998,13 +3091,15 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     .await?;
     let d = eng.snapshot().since(&before);
     ctx.log(format!(
-        "{tag}: t1 never returns — {} key set(s) shed, {} B still held, per-target budget {} B, \
-         aggregate {} B, hold_max {:?}",
+        "{tag}: t1 never returns — {} key set(s) shed, {} B still held, held by: {}, per-target budget \
+         {} B, aggregate {} B, hold_max {:?}, decisions: {}",
         d.lag_keys_dropped,
         lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
+        lag_holders(&eng),
         eng.cfg.mem.lag_target_bytes,
         eng.cfg.mem.lag_hold_bytes,
-        eng.cfg.lag_hold_max
+        eng.cfg.lag_hold_max,
+        lag_decisions(&eng)
     ));
     eng.check_alive()?;
     // The stream is still running and the healthy target is still being applied: the whole rest of
@@ -3028,7 +3123,14 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
             async move { Ok(lazyview::Metrics::get(&m.gauges.lag_bytes_held) == 0) }
         },
     )
-    .await?;
+    .await
+    .with_context(|| {
+        format!(
+            "held at timeout by: {} | decisions so far: {}",
+            lag_holders(&eng),
+            lag_decisions(&eng)
+        )
+    })?;
     let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
     ensure!(
         log.lines().any(|l| {

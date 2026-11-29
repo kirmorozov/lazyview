@@ -585,6 +585,33 @@ fn lag_retry_due(now: Instant, slots: &[Slot]) -> Vec<usize> {
         .collect()
 }
 
+/// Hands the units of a refresh to the targets of that view that were not written to: the ones the
+/// refresh failed on and the ones flagged behind (`lagging`), so what they are owed grows with every
+/// refresh that went past them. Free, so the rule a shed target depends on is unit-testable without a
+/// database (`note_refresh` itself needs the engine's slots).
+///
+/// The one rule that is not obvious: an entry the bound has reported `shed` is passed over. That
+/// target holds nothing by decision — its keys were dropped, its state row says rebuild it, and only
+/// an operator brings its rows back (`_lazyview.rebuild = 1`) — and `retry_lag` never re-decides a
+/// shed entry, so handing it these units would keep the bytes the bound just dropped for the rest of
+/// the instance's life. Measured in `chaos_tgt_lag_never_returns_sheds_one_target` (mysql84, CI's seed
+/// 904166813483): all five of the view's behind targets were shed and reported, and `lag_bytes_held`
+/// still read 96 B when the scenario timed out waiting for it to drain — the last flush's units, put
+/// back into an entry the bound had just emptied.
+fn hand_kept_keys(l: &mut Version, r: &Refreshed, lagging: &[String]) {
+    for t in r.failed.iter().map(|(t, _)| t).chain(lagging) {
+        let Some(g) = l.lag.get_mut(t) else {
+            continue;
+        };
+        if g.shed {
+            continue;
+        }
+        g.units.extend(r.units.clone());
+        extend_partial(&mut g.partial, r.partial.clone());
+        g.all |= r.all;
+    }
+}
+
 /// The estimated bytes of the keys the per-target lag bound REFUSED to shed, over every slot: the
 /// `Lag` entries marked `refused` by `exec::LagAction::KeepLastTarget` and not since shed. Free, with
 /// the budget an argument, so the bound that stands in for the shed is unit-testable without a
@@ -6421,10 +6448,32 @@ impl Engine {
         for i in due_lag {
             self.retry_lag(i).await;
         }
-        Metrics::set(
-            &self.metrics.gauges.lag_bytes_held,
-            self.lag_held_bytes() as u64,
-        );
+        let held = self.lag_held_bytes();
+        Metrics::set(&self.metrics.gauges.lag_bytes_held, held as u64);
+        // The gauge says HOW MUCH a behind target is owed; this says WHO. One debug line per entry
+        // that actually holds keys, on this tick's cadence (the same one the activity summary uses)
+        // — never per event and never per flush, and nothing at all on an instance with nobody
+        // behind. It is the line a red asks for: `lag_bytes_held` is an instance total, so a residual
+        // number is only evidence once you can name the view and target that hold it and see whether
+        // that entry was decided (`shed`) or never asked. Measured: the same 96 B that cost a run to
+        // diagnose by hand (`chaos_tgt_lag_never_returns_sheds_one_target`) is one grep for this line.
+        if held > 0 {
+            for s in &self.slots {
+                let Some(l) = s.live.as_ref() else {
+                    continue;
+                };
+                for (t, g) in &l.lag {
+                    let bytes = units_bytes(&g.units, &g.partial);
+                    if bytes == 0 {
+                        continue;
+                    }
+                    debug!(view = %l.name, target = %t, held_bytes = bytes,
+                        behind_for = ?g.held_since.elapsed(), budget = self.cfg.mem.lag_target_bytes,
+                        hold_max = ?self.cfg.lag_hold_max, shed = g.shed, refused = g.refused,
+                        "lag hold: this behind target still keeps keys");
+                }
+            }
+        }
         match self.lag_over_budget() {
             Some(held) if !self.lag_budget_warned => self.report_lag_over_budget(held),
             Some(_) => {}
@@ -8677,6 +8726,10 @@ impl Engine {
     /// and the view's statistics count the refresh. A target flagged behind (see
     /// [`Self::mark_behind_targets`]) gets its lag entry here, as one of the `lagging`. The
     /// targets this refresh wrote are recorded in [`Engine::flush_wrote`] for the behind check.
+    /// Hands the units a refresh carried to the targets of that view that were not written: the
+    /// ones this refresh failed on and the ones `lagging` names, so a refresh after the target came
+    /// back finds the whole set it is owed. A target the bound reported `shed` is passed over — see
+    /// [`hand_kept_keys`], which is where that rule lives and where its test is.
     fn note_refresh(
         &mut self,
         i: usize,
@@ -8732,24 +8785,7 @@ impl Engine {
                 );
             }
         }
-        for t in r.failed.iter().map(|(t, _)| t).chain(lagging) {
-            if let Some(g) = l.lag.get_mut(t) {
-                // A target already reported shed is not owed these keys. It holds nothing by
-                // decision, its state row says rebuild it, and only an operator brings it back
-                // (`_lazyview.rebuild = 1`); handing it the refresh's units — what a target still
-                // owed keys gets — refills the buffer the bound had just dropped, keeps those bytes
-                // for the rest of the instance's life (`retry_lag` never re-decides a shed entry),
-                // and shows up as a `lag_bytes_held` that never drains after a target is gone.
-                // Measured here: 96 B of the last flush's units, re-added to a shed entry after all
-                // five behind targets of this view had been shed and reported.
-                if g.shed {
-                    continue;
-                }
-                g.units.extend(r.units.clone());
-                extend_partial(&mut g.partial, r.partial.clone());
-                g.all |= r.all;
-            }
-        }
+        hand_kept_keys(l, &r, lagging);
         s.stats.refreshed(r.units, r.partial, r.all, &r.work);
     }
 
@@ -12156,6 +12192,69 @@ mod tests {
             refused_held_over(refused * 8, &slots),
             None,
             "a budget with room leaves the stream alone: guard S4 stays intact for the refused case too"
+        );
+    }
+
+    /// What the bound decided stays decided (R-01). The units of a refresh go to the targets that were
+    /// not written **and are still owed keys** — never into an entry the bound has reported `shed`.
+    /// Without that rule the keys the bound had just dropped came back with the next flush and stayed
+    /// for the life of the instance (`retry_lag` never re-decides a shed entry), and `lag_bytes_held`
+    /// never drained after a target was gone: measured as 7232 B, then 96 B once the tick drove the
+    /// bound, in `chaos_tgt_lag_never_returns_sheds_one_target` with every behind target of the view
+    /// already shed and reported. The arms this test covers: a shed entry stays exactly as empty as
+    /// the decision left it (keys, partial sets and `all` alike — its debt is the rows, which only an
+    /// operator replays), an ordinary behind entry gets the whole refresh, and a target with no entry
+    /// is not given one here (that is the failed-write and behind-flag arms of `note_refresh`).
+    #[test]
+    fn hand_kept_keys_never_refills_an_entry_the_bound_emptied() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut l = live(&p, false, None);
+        let mut units = UnitSet::default();
+        for i in 0..4 {
+            units.ints.insert(crate::intset::from_i64(i));
+        }
+        let entry = |shed: bool| Lag {
+            units: UnitSet::default(),
+            partial: Vec::new(),
+            all: false,
+            since: Position {
+                file: "binlog.000003".to_string(),
+                pos: 42,
+            },
+            failures: 2,
+            retry_at: Instant::now(),
+            down: false,
+            held_since: Instant::now(),
+            shed,
+            refused: false,
+        };
+        l.lag.insert("t1".to_string(), entry(true)); // the bound dropped its keys
+        l.lag.insert("t2".to_string(), entry(false)); // still owed what it missed
+        let r = Refreshed {
+            units: units.clone(),
+            partial: vec![units.clone()],
+            all: true,
+            failed: vec![("t1".to_string(), anyhow!("t1 is gone"))],
+            work: crate::stats::Work::default(),
+        };
+        hand_kept_keys(&mut l, &r, &["t2".to_string(), "t9".to_string()]);
+        let g = &l.lag["t1"];
+        assert!(
+            g.units.ints.is_empty() && g.units.keys.is_empty() && g.partial.is_empty() && !g.all,
+            "a shed entry is handed nothing at all: {g:?}"
+        );
+        let g = &l.lag["t2"];
+        assert_eq!(
+            units_bytes(&g.units, &g.partial),
+            units_bytes(&units, &[units.clone()]),
+            "a target still owed its keys gets this refresh's whole set, partial sets included"
+        );
+        assert!(g.all, "a global refresh is recorded as owed the whole view");
+        assert_eq!(
+            l.lag.len(),
+            2,
+            "`t9` was in `lagging` with no entry: this is not where an entry is created, so it stays \
+             out of the accounting until a failed write or a due behind flag gives it one"
         );
     }
 
