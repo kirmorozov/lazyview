@@ -106,6 +106,18 @@ impl Tally {
         self.xa_unknown_commits += o.xa_unknown_commits;
         self.cascade_short_images += o.cascade_short_images;
     }
+
+    /// Folds the tally of a whole round that is being merged back into the buffer it was taken from
+    /// (`ViewDirty::merge`). The sums add: two rounds really did see that many rows.
+    /// `cascade_short_images` does not — it is "this flush had at least one image the view cannot
+    /// read", counted once per view per flush because the answer it prices is ONE streamed rebuild
+    /// for the flush, not one per unreadable row (`ViewDirty::short_image`). Two rounds that each saw
+    /// an unreadable image are still one flush's answer, so the merged flag stays one.
+    #[inline]
+    pub fn merge_round(&mut self, o: &Tally) {
+        self.add(o);
+        self.cascade_short_images = self.cascade_short_images.min(1);
+    }
 }
 
 /// View rows written by refreshes, per kind, summed over the view's targets.

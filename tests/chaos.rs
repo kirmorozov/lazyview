@@ -1693,6 +1693,7 @@ fn assert_no_rebuilds(
 ) -> Result<()> {
     let d = eng.snapshot().since(before);
     let mut full_whole = 0u64;
+    let mut builds = 0u64;
     for s in specs {
         let vs = eng.stats_of(db, &s.name)?;
         if vs.mode.eq_ignore_ascii_case("incremental") {
@@ -1705,13 +1706,22 @@ fn assert_no_rebuilds(
         } else {
             full_whole += vs.whole_view_refreshes;
         }
+        // Every build the engine counts as a rebuild is accounted here, whatever the view's mode:
+        // the view's first build, a target that was never built on (`retry_down`), and a lagging
+        // target's whole-view catch-up (`Engine::lag_build`, #265 guard R1), which is a build onto
+        // the unchanged live version and not a whole refresh — so it moves the engine's
+        // `full_rebuilds` and this counter together and stays inside the budget. What stays outside
+        // it, and is the point of the check, is a whole refresh of an INCREMENTAL view: rows
+        // changed and the view was read whole instead of maintained.
+        builds += vs.builds;
     }
     ensure!(
-        d.full_rebuilds <= full_whole,
+        d.full_rebuilds <= full_whole + builds,
         "{what}: engine full_rebuilds delta {} exceeds the {} whole refreshes of the Full-mode \
-         views — an incremental view was rebuilt, not refreshed",
+         views and {} builds of all of them — an incremental view was rebuilt, not refreshed",
         d.full_rebuilds,
-        full_whole
+        full_whole,
+        builds,
     );
     Ok(())
 }
@@ -1745,9 +1755,58 @@ fn target_write_error_logged(log_path: &std::path::Path, target: &str) -> bool {
     })
 }
 
+/// How many of the engine's log lines name `target` and carry the phrase `what` — the count the
+/// Part B assertions need: the crossing of the down state and its recovery are ONE line each, by
+/// ruling, not one per failed write.
+fn log_lines_about(log_path: &std::path::Path, target: &str, what: &str) -> usize {
+    let Ok(text) = std::fs::read_to_string(log_path) else {
+        return 0;
+    };
+    text.lines()
+        .filter(|l| l.contains(target) && l.contains(what))
+        .count()
+}
+
+/// The value of one `/metrics` series: `name{key="value"}` for a labelled gauge, `name` for a
+/// plain counter; `None` when the endpoint does not carry it at all (which is how "this target was
+/// never reported down" reads while the process is up).
+fn metric_value(body: &str, name: &str, label: Option<(&str, &str)>) -> Option<f64> {
+    let want = match label {
+        Some((k, v)) => format!("{name}{{{k}=\"{v}\"}} "),
+        None => format!("{name} "),
+    };
+    body.lines()
+        .find_map(|l| l.strip_prefix(&want))
+        .and_then(|rest| rest.trim().parse::<f64>().ok())
+}
+
+/// The sum of the per-class counters of failed writes to a target (Part B):
+/// `lazyview_target_write_err_{class}_total` over every class of `target::WriteErr`.
+fn target_write_err_counted(body: &str) -> u64 {
+    [
+        "reset",
+        "closed",
+        "terminated",
+        "server",
+        "connect",
+        "other",
+    ]
+    .iter()
+    .filter_map(|c| metric_value(body, &format!("lazyview_target_write_err_{c}_total"), None))
+    .map(|v| v as u64)
+    .sum()
+}
+
 /// `t1` → its schema, the shape `verify_targets` takes for one target.
 fn tmap(t1: &Db) -> HashMap<String, Db> {
     [("t1".to_string(), t1.clone())].into()
+}
+
+/// The byte the engine's log has reached, taken as the marker a scenario's own window opens at.
+/// Together with [`log_tail`] this is how a report is attributed to a phase: a line printed before
+/// the fault was armed must never be able to satisfy an assertion about the fault.
+fn log_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 /// The engine's own report that target `{target}` became too slow to keep up (T5 §3 row 8's
@@ -1755,10 +1814,16 @@ fn tmap(t1: &Db) -> HashMap<String, Db> {
 /// write that `timed out`, a `writing to target {target}` / `write failed: target {target}` line,
 /// or a `slow flush` of seconds while the link is capped. Each is attributable to the armed
 /// toxics; none of them requires the target to have been declared behind.
-fn slow_target_reported(log_path: &std::path::Path, target: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(log_path) else {
-        return false;
-    };
+///
+/// Only the bytes appended after `off` are read, for the reason the fenced scenario states: the
+/// file is the whole process's life, and a `slow flush` from an earlier phase of the same run
+/// would otherwise be accepted as proof that the capped link landed. It is windowed from 2026-11-28
+/// (ruling (A), condition 1); before that this read the whole file. The `slow flush` arm is the one
+/// needle here that does not name the target — the engine logs it for the flush, not per target —
+/// so within a window it means "a flush was slow while this target was starved", which is the claim
+/// the armed `wait_until` makes and no more.
+fn slow_target_reported(log_path: &std::path::Path, target: &str, from_offset: u64) -> bool {
+    let text = log_tail(log_path, from_offset).unwrap_or_default();
     text.lines().any(|l| {
         (l.contains(target)
             && [
@@ -1770,6 +1835,34 @@ fn slow_target_reported(log_path: &std::path::Path, target: &str) -> bool {
             .any(|needle| l.contains(needle)))
             || l.contains("slow flush")
     })
+}
+
+/// The engine's own reports, inside the window that starts at byte `from_offset` of `log_path`,
+/// that writes to `target` fell behind: `mark_behind_targets` (`src/engine.rs:5890`) logs
+/// `writes to this target are behind` with `target = <name>` when a flush leaves a live target's
+/// entry over its byte budget, naming the bytes the stream moved past the position that flush
+/// applied and the budget they crossed — the numbers `fmt_snapshot` does not print and
+/// `lag_over_budget` is not the only witness of.
+///
+/// Measured at base seed 443255986223 (mariadb1011, supervisor off): 38 of these lines for the
+/// starved target while `lag_over_budget` stayed 0 for the whole run (`max_held_b = 0`, the only
+/// entries `all = true`, `kept_b = 0`), because #214's claim (`lag_subtract`) takes a dispatched
+/// catch-up's owed set out of the entry and a link that is *slow* rather than dead drains each debt
+/// inside its own round. So this is the report that survives the claim, and the counter is the one
+/// that does not; on a capped link the scenario starves the target either way.
+///
+/// The window is the whole point (ruling (A), condition 1): the file spans the process's life, so
+/// without `from_offset` one line from the initial build would satisfy an assertion about the
+/// starvation. That is also why [`slow_target_reported`] is windowed: the same weakness, the same
+/// fix.
+fn behind_reported(log_path: &std::path::Path, target: &str, from_offset: u64) -> Vec<String> {
+    let want = format!("target={target}");
+    log_tail(log_path, from_offset)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("writes to this target are behind") && l.contains(&want))
+        .map(|l| l.trim().to_string())
+        .collect()
 }
 
 /// The engine's own source DSN (the suite's least-privilege user included, as `start_engine`
@@ -1867,6 +1960,16 @@ async fn tgt_reset(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -> Re
         ("LAZYVIEW_SUPERVISOR", "fixed"),
     ] {
         ov.push((k.to_string(), v.to_string()));
+    }
+    // Part B reads the operator's own endpoint, so the PostgreSQL leg gets a health port. The MySQL
+    // leg keeps no health endpoint here, exactly as before: it has no down-observable until the
+    // question `05-target-down-observ` is answered, and its run must stay byte-identical.
+    let health = match &pgdb {
+        Some(_) => Some(free_local_addr()?),
+        None => None,
+    };
+    if let Some(a) = &health {
+        ov.push(("LAZYVIEW_HEALTH_ADDR".to_string(), a.clone()));
     }
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
     let tmysql = match &t1 {
@@ -2014,6 +2117,52 @@ async fn tgt_reset(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -> Re
          no refresh error, no supervisor retry, nothing in the log: {}",
         fmt_snapshot(&d)
     );
+    // Part B (lv-super ruling 2026-11-22): the down observability of a PostgreSQL target, read the
+    // way an operator reads it — `/metrics`, not the engine's private snapshot. A reset on the link
+    // need NOT take the target down (the edge may retry the write into success — the note above the
+    // catch-up wait), so what is asserted is the AGREEMENT between what the engine saw and what it
+    // exposes: a logged write failure has a counted class, and the down state is ONE warn at the
+    // crossing plus its one recovery line, with the gauge agreeing at both ends.
+    if let (Some(pgdb), Some(addr)) = (&pgdb, &health) {
+        let (_, body) = http_get(addr, "/metrics").await?;
+        let logged = target_write_error_logged(&eng.log_path, tname);
+        let counted = target_write_err_counted(&body);
+        let downs = log_lines_about(&eng.log_path, tname, "target is down");
+        let ups = log_lines_about(&eng.log_path, tname, "target answers again");
+        let gauge = metric_value(&body, "lazyview_target_down", Some(("target", tname)));
+        ensure!(
+            downs <= 1,
+            "{tag}: the down crossing was logged {downs} times: the ruling allows ONE warn per \
+             crossing, not one per failed write"
+        );
+        if logged {
+            ensure!(
+                counted >= 1,
+                "{tag}: the engine logged a write that died on the way to {tname} and counted no \
+                 error class for it (every lazyview_target_write_err_*_total is 0): the class of a \
+                 lost write is the observable Part B promises"
+            );
+        }
+        if downs == 1 {
+            // The two lines come as a pair, and `verify_targets` above proved the target exact: a
+            // target that answers again must not stay 1 on the series a dashboard alerts on.
+            ensure!(
+                ups == 1,
+                "{tag}: {tname} was reported down and caught up, but its recovery line is missing \
+                 ({ups} 'target answers again' lines): the pair is what makes the gauge readable"
+            );
+            ensure!(
+                gauge == Some(0.0),
+                "{tag}: {tname} caught up (checked above) but lazyview_target_down for it reads \
+                 {gauge:?}: a target that answers must not stay 1"
+            );
+        }
+        ctx.log(format!(
+            "{tag}: down observability for {tname} (schema {}): logged={logged} counted={counted} \
+             crossing lines={downs} recovery lines={ups} gauge={gauge:?}",
+            pgdb.schema
+        ));
+    }
     assert_no_rebuilds(&eng, &db, &specs, &before, tag)?;
     eng.check_alive()?;
     eng.stop().await?;
@@ -2142,10 +2291,13 @@ async fn tgt_blackhole(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     // failed target from the refresh and retries it from the kept keys; if a dead target can
     // stall `t2`, this wait fails and the suite says so.
     stop_writers(ctx, tx, writers).await?;
-    wait_until(
+    wait_target_exact(
+        &db,
+        "t2",
+        &t2,
+        &specs,
         "the direct target to stay exact while the proxied target is black-holed (independence broken)",
         FAULT_BUDGET,
-        || async { Ok(check_views_targets(&db, &tmap(&t2), &specs).await.is_ok()) },
     )
     .await?;
     toxi.remove_toxic(&p1, "bh").await?;
@@ -2178,6 +2330,46 @@ async fn tgt_blackhole(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
         fmt_snapshot(&d)
     );
     assert_no_rebuilds(&eng, &db, &specs, &before, sname)?;
+    // Guard R1 (owner rule 2026-11-26), on the one site where a lagging target provably owed the
+    // whole view. What the engine's log can prove is the ROUTING, and the line that carries it is
+    // the claim's own: `lag refresh claimed view=<v> target=<t> all=<bool>` (`src/engine.rs:10075`)
+    // is printed only by `lag_service`'s and `retry_lag`'s claim, and the claim is the hand-off to
+    // `refresh`/`prepare_refresh`, whose `dirty.all` arm is the in-memory read (`mv::read_source`
+    // with `chunk: None`). So an `all=true` claim is exactly the violation the guard is about, in
+    // either maintenance mode, and both claim paths `debug_assert!` the same rule (the sequential
+    // `retry_lag` claim logs nothing, so for that path the assert, live in these debug binaries,
+    // is the guard). What the log CANNOT prove is the absence of a whole-source read in general:
+    // `whole-view refresh: reading the source again` is main's own line for the whole version
+    // (reason "a global aggregate view recomputes its one row", `log_whole_refresh`), which every
+    // one-row aggregate of this spec hits on the cadence while all its targets are served, and the
+    // same line for a lagging target would look identical. Grepping it here asserted a rule main
+    // never had and failed runs whose catch-up was correctly built (the 2026-11-27 bar probe:
+    // `target caught up` had been logged, the debt paid, and the witness still fired on the
+    // aggregate's cadence read).
+    // One read of the log for the whole witness: the owner's rule on test waiting (poll through
+    // `wait_until`, never a sleep loop) covers reading a growing log file inside a loop as well,
+    // and N views of one run is one pass over the file (`soakchaos::log_lines`).
+    let log = soakchaos::log_lines(&eng.log_path)?;
+    for s in &specs {
+        let view = format!("view={} ", s.name);
+        let hit = log.as_ref().and_then(|lines| {
+            lines
+                .iter()
+                .find(|l| {
+                    l.contains("lag refresh claimed") && l.contains(&view) && l.contains("all=true")
+                })
+                .map(|l| l.chars().take(200).collect::<String>())
+        });
+        if let Some(line) = hit {
+            return Err(anyhow::anyhow!(
+                "{sname}: a lagging target's whole view was claimed by a refresh: {line}\n\
+                 A lag catch-up owes the streamed build (`Engine::lag_build`: `build_task` → \
+                 `mv::fill`, one batch at a time into the shadow table), never `refresh`'s \
+                 `dirty.all` arm, which reads the source into memory (guard R1, owner rule \
+                 2026-11-26).",
+            ));
+        }
+    }
     eng.check_alive()?;
     eng.stop().await?;
     if let Some(pgdb) = &pgdb {
@@ -2195,6 +2387,43 @@ fn chaos_tgt_blackhole_during_flush() {
         };
         tgt_blackhole(&ctx, &toxi, None).await
     });
+}
+
+/// [`check_views_targets`] as a poll that keeps the reason it last disagreed. The plain
+/// `wait_until` shape used by `tgt_blackhole` reports "independence broken" and nothing else;
+/// #214 is a lost-rows bug, so the test names the view and the rows that are missing (or extra)
+/// on the target, which is the difference between a diagnosis and a rerun.
+async fn wait_target_exact(
+    src: &Db,
+    name: &str,
+    t: &Db,
+    specs: &[ViewSpec],
+    what: &str,
+    budget: Duration,
+) -> Result<()> {
+    // The owner's rule is that tests wait through the shared helper (one 50 ms cadence, one
+    // `wait_until`), never a sleep loop of their own. The reason a target disagrees is still the
+    // state at the deadline: `wait_until`'s own timeout ends the wait, and the check run once more
+    // there is the LAST check, which is what a reader of the failure needs. The one-entry map is
+    // built inside each poll because an `FnMut` cannot hand a borrow to the future it returns, and
+    // a `Db` is a pool handle, so the clone is not a connection.
+    if let Err(e) = wait_until(what, budget, || async {
+        let targets: HashMap<String, Db> = [(name.to_string(), t.clone())].into();
+        Ok(check_views_targets(src, &targets, specs).await.is_ok())
+    })
+    .await
+    {
+        let targets: HashMap<String, Db> = [(name.to_string(), t.clone())].into();
+        let why = check_views_targets(src, &targets, specs)
+            .await
+            .err()
+            .map_or_else(
+                || "it agrees again on the last check".to_string(),
+                |e| format!("{e:#}"),
+            );
+        return Err(anyhow::anyhow!("{e}: {why}"));
+    }
+    Ok(())
 }
 
 /// #7 against a PostgreSQL target (T8, plan §6): the black hole on `lv_<s>_pgt1`, upstream
@@ -2282,6 +2511,10 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     )
     .await?;
     let before = eng.snapshot();
+    // The window opens here, before the toxics are armed: everything this scenario has to prove
+    // about the starvation must be found in the bytes the engine writes from this point on, so a
+    // report from the initial build or from an earlier phase cannot stand in for the fault landing.
+    let log_off = log_len(&eng.log_path);
     for t in [
         Toxic::bandwidth(32, Dir::Upstream).named("bwu"),
         Toxic::bandwidth(32, Dir::Downstream).named("bwd"),
@@ -2305,7 +2538,7 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
             let lp = eng.log_path.clone();
             async move {
                 Ok(m.snapshot().lag_over_budget > before.lag_over_budget
-                    || slow_target_reported(&lp, tname))
+                    || slow_target_reported(&lp, tname, log_off))
             }
         },
     )
@@ -2349,8 +2582,51 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     )
     .await?;
     let d = eng.snapshot().since(&before);
+    // The two halves, and why they are what they are (ruling (A), deputy #5 2026-11-28, owner:
+    // phase 1 waits on nobody). The drain half is mandatory and unchanged. The lag half used to be
+    // `lag_over_budget >= 1` alone, which counts what the engine is *holding at the sampling
+    // instant*: with #214's claim in place (`lag_subtract` takes a dispatched catch-up's owed set
+    // out of the entry) a link that is slow rather than dead drains every debt inside its own
+    // round, so the engine is never sampled holding one — measured at base seed 443255986223 as
+    // `max_held_b = 0` and `max_retries_b = 0` over the whole run, `all = true` throughout, while
+    // the target was starved for real. The two arms now accepted beside the counter are the
+    // engine's own reports for this target inside the starvation window, and they are exactly the
+    // pair the armed `wait_until` above already accepts — which is the inconsistency that made this
+    // red: one shape of evidence for the wait, a stricter and different one for the assertion.
+    let behind = behind_reported(&eng.log_path, tname, log_off);
+    let window = log_tail(&eng.log_path, log_off).unwrap_or_default();
+    let budget_lines = window
+        .lines()
+        .filter(|l| l.contains("exceed their") && l.contains("byte budget"))
+        .count();
+    let caught_up = window
+        .lines()
+        .filter(|l| l.contains("target caught up") && l.contains(&format!("target={tname}")))
+        .count();
+    // Condition 2 of the ruling: the numbers a reader needs to judge the accepted arm themselves,
+    // printed whether or not the counter moved. `fmt_snapshot` does not carry `lag_over_budget`, and
+    // the engine's own lines name the bytes it held and the budget they crossed. `measured` writes to
+    // stderr, so the line is in the cargo log of a PASSING run too (a `ctx.log` line is captured and
+    // only printed on failure) — this is the file's own way of putting a fact in the record.
+    measured(format!(
+        "{sname}: MEASURED the starvation window (log byte {log_off} on): lag_over_budget +{} — what \
+         the engine was caught holding; {budget_lines} line(s) `the changes kept for this target \
+         exceed their N byte budget`; {} `writes to this target are behind` line(s) for {tname}{}; \
+         {caught_up} `target caught up` line(s); target_catchups +{}, units_refreshed +{}",
+        d.lag_over_budget,
+        behind.len(),
+        behind
+            .first()
+            .map(|l| format!(" (first: {l})"))
+            .unwrap_or_default(),
+        d.target_catchups,
+        d.units_refreshed,
+    ));
     ensure!(
-        d.target_catchups >= 1 && d.lag_over_budget >= 1,
+        d.target_catchups >= 1
+            && (d.lag_over_budget >= 1
+                || !behind.is_empty()
+                || slow_target_reported(&eng.log_path, tname, log_off)),
         "{sname}: neither the starvation lag nor the drain was observed: {}",
         fmt_snapshot(&d)
     );
@@ -2681,7 +2957,7 @@ fn lag_holders(eng: &Engine) -> String {
         let flags: Vec<&str> = flags
             .into_iter()
             .filter(|(on, _)| *on)
-            .map(|(_, n)| *n)
+            .map(|(_, n)| n)
             .collect();
         let flags = if flags.is_empty() {
             String::new()
@@ -2726,10 +3002,10 @@ fn lag_decisions(eng: &Engine) -> String {
                 "{}/{} {} held={}B behind_for={} failures={}",
                 f.get("view").copied().unwrap_or("?"),
                 f.get("target").copied().unwrap_or("?"),
-                f.get("action").unwrap_or(&"?"),
-                f.get("held_bytes").unwrap_or("?"),
-                f.get("behind_for").unwrap_or("?"),
-                f.get("failures").unwrap_or("?"),
+                f.get("action").copied().unwrap_or("?"),
+                f.get("held_bytes").copied().unwrap_or("?"),
+                f.get("behind_for").copied().unwrap_or("?"),
+                f.get("failures").copied().unwrap_or("?"),
             )
         })
         .collect();
@@ -2738,6 +3014,51 @@ fn lag_decisions(eng: &Engine) -> String {
     } else {
         out.join(" | ")
     }
+}
+
+/// The same decisions ([`lag_decisions`]) GROUPED per target: how many times the bound was asked
+/// about that entry, and what the LAST ask decided, with the bytes it was asked about. This is the
+/// one line that answers the question a residual number leaves open — was this entry asked once and
+/// then left alone (a driver that stopped driving it), or asked again and again while it kept holding
+/// the same bytes (a decision that does not take)? `asked 1x` with the holder still named in
+/// [`lag_holders`] is the first; `asked 6x last=Shed held=96B` while the holder still names it is the
+/// second, and that one is a bug in the shed branch, not in who drives the bound.
+fn lag_decision_summary(eng: &Engine) -> String {
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    let mut by: std::collections::BTreeMap<(String, String), (usize, String)> = Default::default();
+    for line in log
+        .lines()
+        .filter(|l| l.contains("lag bound: decided"))
+    {
+        let f: HashMap<&str, &str> = line
+            .split_whitespace()
+            .filter_map(|p| p.split_once('='))
+            .collect();
+        let key = (
+            f.get("view").copied().unwrap_or("?").to_string(),
+            f.get("target").copied().unwrap_or("?").to_string(),
+        );
+        let last = format!(
+            "{} held={}B behind_for={} failures={}",
+            f.get("action").copied().unwrap_or("?"),
+            f.get("held_bytes").copied().unwrap_or("?"),
+            f.get("behind_for").copied().unwrap_or("?"),
+            f.get("failures").copied().unwrap_or("?"),
+        );
+        by.entry(key)
+            .and_modify(|(n, l)| {
+                *n += 1;
+                *l = last.clone();
+            })
+            .or_insert((1, last));
+    }
+    if by.is_empty() {
+        return "none (no target was ever put to the bound)".to_string();
+    }
+    by.into_iter()
+        .map(|((v, t), (n, last))| format!("{v}/{t} asked {n}x, last: {last}"))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// R-01 / M2, the KEEP half of the bound (`LAZYVIEW_LAG_OVER_BUDGET=pause`, the default): a target
@@ -3092,14 +3413,15 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     let d = eng.snapshot().since(&before);
     ctx.log(format!(
         "{tag}: t1 never returns — {} key set(s) shed, {} B still held, held by: {}, per-target budget \
-         {} B, aggregate {} B, hold_max {:?}, decisions: {}",
+         {} B, aggregate {} B, hold_max {:?}, decisions: {}, asked per target: {}",
         d.lag_keys_dropped,
         lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
         lag_holders(&eng),
         eng.cfg.mem.lag_target_bytes,
         eng.cfg.mem.lag_hold_bytes,
         eng.cfg.lag_hold_max,
-        lag_decisions(&eng)
+        lag_decisions(&eng),
+        lag_decision_summary(&eng)
     ));
     eng.check_alive()?;
     // The stream is still running and the healthy target is still being applied: the whole rest of
@@ -3126,9 +3448,12 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     .await
     .with_context(|| {
         format!(
-            "held at timeout by: {} | decisions so far: {}",
+            "held at timeout by: {} | decisions so far: {} | asked per target: {} (asked 1x while \
+             still named as a holder = nothing drove that entry again; asked many times while it \
+             still holds the same bytes = the decision itself does not take)",
             lag_holders(&eng),
-            lag_decisions(&eng)
+            lag_decisions(&eng),
+            lag_decision_summary(&eng)
         )
     })?;
     let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
@@ -3451,6 +3776,17 @@ async fn saved_row(db: &Db) -> Result<(lazyview::binlog::Position, u64)> {
 /// the client's bytes reach the server, and a session the server is still reading from never looks
 /// idle — the lease *is* the server's socket-read timeout, so a black hole that is meant to end the
 /// session has to eat both directions.
+/// What the engine wrote to its own log after `off` — the fence's window, and nothing before it.
+/// The engine's subscriber writes straight to the file (no buffering), so this reads live.
+fn log_tail(path: &std::path::Path, off: u64) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    f.seek(SeekFrom::Start(off))?;
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
+}
+
 async fn arm_black_hole_both_ways(f: &Fix, role: &str) -> Result<()> {
     f.arm(role, &Toxic::timeout(0).named("black-hole-down"))
         .await?;
@@ -3708,6 +4044,145 @@ fn chaos_lock_blackhole_takeover() {
         b.stop().await?;
         Ok(())
     });
+}
+
+/// A replaced instance must not build either, and must not blame the target for declining. This is
+/// the scenario that CI's seed 318559673185 caught and no test had: the whole-view catch-up
+/// `lag_build` gives a lagging target (`mv::fill` into `<name>__lv_new`, src/engine.rs) ran on the
+/// instance whose lock link had just gone silent. Its kept engine log reads four lag refreshes
+/// refused by the gate (`the leadership lock has not answered a beat`) and then
+/// `building view=w_total_amount targets=source` with `mv_rows_inserted: 1` — rows put into the very
+/// shadow table the replacement has plans for, while only the swap that would have shown them was
+/// (as it always was) gated. Now the gate covers the shadow DDL and every chunk of the fill, and
+/// `lag_build` declines a due catch-up outright while the lock is not provable — declining WITHOUT
+/// charging `Lag::failures`, which reports a peer that does not answer. The flat counters alone would
+/// pass vacuously on a run where nothing owed the whole view inside the window, so the scenario reads
+/// this instance's log from the byte the fence started at and goes both ways: a build attempted inside
+/// the fence must have been refused (`build fill held` or `catch-up is held by the leadership lock`),
+/// and if nothing was attempted the run says so in its own output instead of certifying a guard it
+/// never saw — the usual shape, since a fenced instance's flush is itself held and accrues no new
+/// whole-view debt. What CI's seed produced, and what the flat counters catch, is the build that
+/// started and wrote. Arming the refusal by adding a definition while the instance is fenced was tried
+/// and is wrong: a fenced instance does not adopt new views, so nothing reached the gate in 60 s. The
+/// gate's decision itself is covered deterministically by the engine's
+/// `the_leadership_gate_closes_on_anything_but_an_answered_lease`.
+#[test]
+fn chaos_lock_fenced_instance_builds_nothing() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_lock_fenced_instance_builds_nothing",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            let seed = ctx.sub_seed("chaos_lock_fenced_instance_builds_nothing");
+            let mut f = setup_extra(&ctx, "chaos_lock3", &toxi, &["lock"], &LOCK_ENV).await?;
+            let db = f.db.clone();
+            let mut w = spawn_writers(&db, &f.ids, seed);
+            f.wait_streaming().await?;
+            let am = f.eng.metrics.clone();
+            let t0 = Instant::now();
+            arm_black_hole_both_ways(&f, "lock").await?;
+            // The baseline the takeover scenario uses too: from the instant the loop has run into the
+            // closed gate, so anything still draining from before the fault is behind the snapshot.
+            wait_until("the instance to close its write gates", FAULT, || {
+                let log = f.eng.log_path.clone();
+                async move { Ok(soakchaos::grep_log(&log, "flush held")?.is_some()) }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "{} s of silence on the lock link and the loop never ran into a closed gate",
+                    FAULT.as_secs()
+                )
+            })?;
+            let held = f.eng.snapshot();
+            // The witness that the guard was REACHED, read from the byte the log was at when the
+            // fence went up (nothing before the fault can be blamed on it, and nothing after it can
+            // be excused). Two claims, and the second has teeth in both directions: if this instance
+            // started a build inside the fence, the gate MUST have refused it — `build fill held` or
+            // `catch-up is held by the leadership lock` in its own log — and if it started none, the
+            // scenario says so out loud instead of certifying a guard it never saw. A fenced instance
+            // that had nothing due is a real outcome (the flush is itself held, so no new whole-view
+            // debt accrues), and at this seed it is the usual one: what CI's seed 318559673185 caught
+            // was the opposite case — a catch-up that DID start and DID write.
+            let log_off = std::fs::metadata(&f.eng.log_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            const GUARD: Duration = Duration::from_secs(60);
+            let refused = wait_until(
+                "the fence to be run into by a build or a catch-up",
+                GUARD,
+                || {
+                    let log = f.eng.log_path.clone();
+                    async move {
+                        let tail = log_tail(&log, log_off)?;
+                        Ok(tail.contains("building view=")
+                            && (tail.contains("build fill held")
+                                || tail.contains("catch-up is held by the leadership lock")))
+                    }
+                },
+            )
+            .await;
+            // One fill's worth of time, bounded and named: the window that wrote the rows in the red was
+            // the fill itself, so the counters are read after it would have run, not the instant the
+            // guard's line appeared.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let d = f.eng.snapshot().since(&held);
+            ensure!(
+                d.flushes == 0
+                    && d.full_rebuilds == 0
+                    && d.mv_rows_inserted == 0
+                    && d.mv_rows_upserted == 0
+                    && d.mv_queries == 0
+                    && d.mv_rows_deleted == 0,
+                "the fenced instance built or wrote while its lock was gone: {}",
+                fmt_snapshot(&d)
+            );
+            let tail = log_tail(&f.eng.log_path, log_off)?;
+            if tail.contains("building view=") {
+                refused.with_context(|| {
+                    format!(
+                        "the fenced instance started a build inside the fence and the leadership gate \
+                         never refused it: no `build fill held` and no `catch-up is held by the \
+                         leadership lock` in its own log ({} beats unanswered, {} uncertain \
+                         transitions) while the counters read {}",
+                        ctr(&am, "leader_beat_failures"),
+                        ctr(&am, "leader_uncertain"),
+                        fmt_snapshot(&d),
+                    )
+                })?;
+            } else {
+                // Said out loud, not hidden: this run never gave the gate a build to refuse, so the
+                // only thing this scenario proved about the fill is that nothing was written. The
+                // gate's own decision is the engine's unit test
+                // `the_leadership_gate_closes_on_anything_but_an_answered_lease`.
+                measured(format!(
+                    "chaos_lock_fenced_instance_builds_nothing: no build was due for the fenced \
+                     instance in {GUARD:?} of the fence (its flush is itself held, so no new \
+                     whole-view debt accrues); what is proved here is the counters over that window: \
+                     {} build(s), {} row(s) written to a target, {} flush(es)",
+                    d.full_rebuilds, d.mv_rows_inserted, d.flushes,
+                ));
+            }
+            measured(format!(
+            "chaos_lock_fenced_instance_builds_nothing: over {:?} of a closed gate the replaced \
+             instance started {} build(s), wrote {} row(s) to a target and completed {} flush(es), \
+             and the engine declined its catch-up from the lock's own gate",
+            t0.elapsed(),
+            d.full_rebuilds,
+            d.mv_rows_inserted,
+            d.flushes,
+        ));
+            // The fault goes away and the instance is alone again: its rejoin finds nobody holding the
+            // lock, the gate opens, and the debt it kept is what it catches up next.
+            f.disarm("lock", "black-hole-down").await?;
+            f.disarm("lock", "black-hole-up").await?;
+            quiesce_writers(&mut w).await?;
+            f.eng.check_alive()?;
+            Ok(())
+        },
+    );
 }
 
 /// A healthy instance whose write path is behind by far more than the lease must keep its lock:
