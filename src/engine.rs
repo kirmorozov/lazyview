@@ -764,6 +764,104 @@ fn hand_kept_keys(l: &mut Version, r: &Refreshed, lagging: &[String]) {
     }
 }
 
+/// What a round of the engine owed to a target it did not write to, handed over by
+/// [`owe_excluded_target`]. The two shapes are the two reasons a round skips a target: it is
+/// re-deriving the view (so nothing is knowable per key), or it applied the units it carried while
+/// this target stood aside.
+enum RoundDebt<'a> {
+    /// A whole-view round: a rebuild, or a change no key list can name. `posted` marks the debt as
+    /// #214-posted as well, the way `note_refresh` does when the round's changes postdate a
+    /// claimed retry's read; the rebuild that excludes a maintained target is not that case, and
+    /// says so with `false`.
+    WholeView { posted: bool },
+    /// The units the round carried for the targets it wrote, owed to the one it did not; `all` is a
+    /// whole-view debt the engine cannot list per key either (a cascade gap window, an XA COMMIT the
+    /// reader never saw, a change no trace could follow).
+    Units {
+        units: &'a UnitSet,
+        partial: &'a [UnitSet],
+        all: bool,
+    },
+}
+
+/// Makes room for one excluded target's owed group and hands it what the round carried, the way
+/// [`hand_kept_keys`] does for a refresh: as its debt, and for [`RoundDebt::Units`] also as #214's
+/// re-fed marks, so the fold of a claim whose read started before this round keeps them owed. Its
+/// catch-up is [`Engine::lag_build`] in the [`RoundDebt::WholeView`] case — the slot's streamed
+/// build (`start_next` → `build_task` → `mv::fill`, a batch at a time into `<name>__lv_new`, then
+/// the swap) — and NEVER `refresh`'s `dirty.all` arm, which collects the whole view in memory
+/// (`mv::read_source(…, chunk: None …)` + one `mv::prepare`): the owner's memory rule of 2026-11-26
+/// and the reason NO lag retry ever hands `all` to a refresh (#265's guard R1), in either mode.
+///
+/// The rule that is not obvious, and the one [`hand_kept_keys`] already carries: an entry the bound
+/// reported `shed` ([`Engine::lag_release`]) is passed over, and the function says so by returning
+/// false. Such a target holds nothing BY DECISION — its keys and its whole-view debt are dropped,
+/// its state row names what an operator must do (`_lazyview.rebuild = 1`), and it is out of the
+/// version's `targets`. It is still a key of the lag map, so the loops that build their excluded
+/// list out of `lag.keys()` reach it, and handing it this round's debt put bytes back on
+/// `lag_bytes_held` that NOTHING could ever free: [`Engine::lag_retry_due`] and [`Engine::lag_due`]
+/// both skip a `shed` entry, so no bound is ever asked about it again, and `hand_kept_keys` hands it
+/// nothing. Measured, before this rule existed: `chaos_tgt_lag_never_returns_sheds_one_target`
+/// (percona84, CI seed 346004650689) had `w_union_kinds`/`t1` released with `freed_bytes=16` at
+/// 17:28:35Z and still on the gauge at `held_bytes=16 held_at=Map shed=true` at 17:32:10Z, the
+/// scenario's oracle waiting 90 s on a debt the bound had given up on. The view was the run's only
+/// set operation, so its rounds were the only ones carrying `dirty.rebuild` — the five sibling
+/// views, incremental and taking [`RoundDebt::Units`] with `all` false, released and stayed released.
+///
+/// Cost (guard R3): one entry feed per excluded target per round that carries something — never per
+/// binlog event, and nothing at all for a target the bound released.
+fn owe_excluded_target(
+    l: &mut Version,
+    t: &str,
+    debt: &RoundDebt<'_>,
+    since: &Position,
+    now: Instant,
+) -> bool {
+    if l.lag.get(t).is_some_and(|g| g.shed) {
+        return false;
+    }
+    l.lag.entry(t.to_string()).or_insert_with(|| Lag {
+        units: UnitSet::default(),
+        partial: Vec::new(),
+        all: false,
+        since: since.clone(),
+        failures: 0,
+        retry_at: now,
+        down: false,
+        posted: UnitSet::default(),
+        posted_partial: Vec::new(),
+        posted_all: false,
+        held_since: now,
+        shed: false,
+        keys_shed: false,
+    });
+    let g = l.lag.get_mut(t).expect("just made room for it");
+    match debt {
+        RoundDebt::WholeView { posted } => {
+            g.all = true;
+            if *posted {
+                g.posted_all = true;
+            }
+        }
+        RoundDebt::Units {
+            units,
+            partial,
+            all,
+        } => {
+            g.units.extend((*units).clone());
+            extend_partial(&mut g.partial, partial.to_vec());
+            g.all |= *all;
+            // Same rule as `note_refresh` (#214): if this target's retry is claimed and runs
+            // detached, its read predates these changes, so they must survive the fold of its
+            // claim — `lag_subtract` re-adds exactly what was posted.
+            g.posted.extend((*units).clone());
+            extend_partial(&mut g.posted_partial, partial.to_vec());
+            g.posted_all |= *all;
+        }
+    }
+    true
+}
+
 /// What ONE behind target's entry keeps, in the engine's own estimate, and the single measure every
 /// part of the bound reads: the key sets it is owed, the units #214 re-fed it since its claim (the
 /// larger of those two, never the sum — they overlap by construction), and the whole-view debt.
@@ -10062,55 +10160,29 @@ impl Engine {
                     .since
                     .clone()
                     .unwrap_or_else(|| self.boundary.to_position());
+                // What this round owed the targets it did not write to. The whole-view case is the
+                // one `all` is kept for: what a re-derive changes is not knowable per key, so the
+                // owed set cannot be listed (lv-super ruling 2026-11-22 keeps `all` for the
+                // genuinely unknowable debt only, documented at each site: here, in the Full branch
+                // below, and in [`Self::lag_after_build_fail`]). `posted: true` because this round's
+                // changes are the #214 case: a claimed retry's read can predate them. A target the
+                // bound released is passed over by [`owe_excluded_target`] — see [`hand_kept_keys`]
+                // for why.
+                let debt = if dirty.rebuild {
+                    RoundDebt::WholeView { posted: true }
+                } else {
+                    // `dirty.all` here is a whole-view debt the engine cannot list per key either
+                    // (a cascade gap window, an XA COMMIT the reader never saw, a change no trace
+                    // could follow): owed as `all`, caught up the same streamed way.
+                    RoundDebt::Units {
+                        units: &dirty.units,
+                        partial: &dirty.partial,
+                        all: dirty.all,
+                    }
+                };
                 for t in &lagging {
                     l.behind.remove(t.as_str());
-                    l.lag.entry(t.clone()).or_insert_with(|| Lag {
-                        units: UnitSet::default(),
-                        partial: Vec::new(),
-                        all: false,
-                        since: floor.clone(),
-                        failures: 0,
-                        retry_at: Instant::now(),
-                        down: false,
-                        posted: UnitSet::default(),
-                        posted_partial: Vec::new(),
-                        posted_all: false,
-                        held_since: Instant::now(),
-                        shed: false,
-                        keys_shed: false,
-                    });
-                    if let Some(g) = l.lag.get_mut(t) {
-                        if dirty.rebuild {
-                            // The whole-view case: what a re-derive changes is not knowable per
-                            // key, so the owed set cannot be listed (lv-super ruling 2026-11-22
-                            // keeps `all` for the genuinely unknowable debt only, documented at
-                            // each site: here, in the Full branch below, and in
-                            // [`Self::lag_after_build_fail`]). Its catch-up is
-                            // [`Self::lag_build`] — the slot's streamed build (`start_next` →
-                            // `build_task` → `mv::fill`, one batch at a time into
-                            // `<name>__lv_new`, then the swap) — and NEVER `refresh`'s `dirty.all`
-                            // arm, which collects the whole view in memory
-                            // (`mv::read_source(…, chunk: None …)` + one `mv::prepare`). That is
-                            // the owner's memory rule of 2026-11-26 and the reason NO lag retry
-                            // ever hands `all` to a refresh (#265's guard R1), in either mode.
-                            g.all = true;
-                            g.posted_all = true;
-                        } else {
-                            g.units.extend(dirty.units.clone());
-                            extend_partial(&mut g.partial, dirty.partial.clone());
-                            // `dirty.all` here is a whole-view debt the engine cannot list per
-                            // key either (a cascade gap window, an XA COMMIT the reader never
-                            // saw, a change no trace could follow): owed as `all`, caught up the
-                            // same streamed way.
-                            g.all |= dirty.all;
-                            // Same rule as `note_refresh` (#214): if this target's retry is claimed and
-                            // runs detached, its read predates these changes, so they must survive the
-                            // fold of its claim — `lag_subtract` re-adds exactly what was posted.
-                            g.posted.extend(dirty.units.clone());
-                            extend_partial(&mut g.posted_partial, dirty.partial.clone());
-                            g.posted_all |= dirty.all;
-                        }
-                    }
+                    owe_excluded_target(l, t, &debt, &floor, now);
                 }
                 // #214 (regression this PR must not ship with, found on
                 // `chaos_tgt_bandwidth_starvation`, percona84, seed 475028141089): only the half the
@@ -10198,28 +10270,16 @@ impl Engine {
                 // black-holed `t1` failed one build, `w_union_kinds` on the HEALTHY targets of
                 // `chaos_tgt_blackhole_during_flush` (mysql80) stopped gaining rows for the rest
                 // of the run. Cost (guard R3): one entry per excluded target per rebuild.
+                // `posted: false`, because no claim of theirs is reading the sources while this
+                // rebuild runs: they are simply not in it. A target the bound released is passed
+                // over by [`owe_excluded_target`] — see [`hand_kept_keys`] for why.
+                let debt = RoundDebt::WholeView { posted: false };
+                let since = live_since
+                    .clone()
+                    .unwrap_or_else(|| self.boundary.to_position());
                 for t in &lagging {
                     l.behind.remove(t.as_str());
-                    l.lag.entry(t.clone()).or_insert_with(|| Lag {
-                        units: UnitSet::default(),
-                        partial: Vec::new(),
-                        all: false,
-                        since: live_since
-                            .clone()
-                            .unwrap_or_else(|| self.boundary.to_position()),
-                        failures: 0,
-                        retry_at: now,
-                        down: false,
-                        posted: UnitSet::default(),
-                        posted_partial: Vec::new(),
-                        posted_all: false,
-                        held_since: Instant::now(),
-                        shed: false,
-                        keys_shed: false,
-                    });
-                    if let Some(g) = l.lag.get_mut(t.as_str()) {
-                        g.all = true;
-                    }
+                    owe_excluded_target(l, t, &debt, &since, now);
                 }
                 self.start_next(i, plan, name, all, BuildKind::Replace)
                     .await;
@@ -15385,6 +15445,125 @@ mod tests {
         assert!(
             whole.owed_whole_view && !whole.shed,
             "the line says what kind of debt it is, so `held by: t2` also answers 'what for': {whole:?}"
+        );
+    }
+
+    /// The other half of the rule [`hand_kept_keys_never_refills_an_entry_the_bound_emptied`] pins,
+    /// on the two feeds that make an excluded target's entry rather than refill it: `live_begin`'s
+    /// round with no eligible target, and the rebuild that excludes a maintained target. Both build
+    /// their excluded list out of `lag.keys()`, so a target the bound had just released is in it —
+    /// and these two wrote `all`/`posted_all` straight into that entry, which no bound would ever be
+    /// asked about again ([`Engine::lag_retry_due`] and [`Engine::lag_due`] both skip a `shed`
+    /// entry), so `lag_bytes_held` reported them for the rest of the instance's life. Measured on
+    /// percona84, CI seed `346004650689`: `w_union_kinds`/`t1` released at 17:28:35Z with
+    /// `freed_bytes=16`, still `held_bytes=16 held_at=Map shed=true owed_whole_view=true` at
+    /// 17:32:10Z, the scenario's oracle waiting 90 s on a debt the bound had given up on. The arms
+    /// this covers: a released entry gets neither the rebuild's whole-view debt nor a round's units
+    /// (and the function says so, so a caller cannot mistake the pass-over for work done); an
+    /// ordinary behind entry still gets both; and a target with no entry at all still gets one, so
+    /// the guard is the release and nothing else.
+    #[test]
+    fn a_released_target_is_not_handed_a_rounds_debt() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut l = live(&p, false, None);
+        let now = Instant::now();
+        let since = Position {
+            file: "binlog.000003".to_string(),
+            pos: 42,
+        };
+        let entry = |shed: bool| Lag {
+            units: UnitSet::default(),
+            partial: Vec::new(),
+            all: false,
+            since: since.clone(),
+            failures: 2,
+            retry_at: now,
+            down: false,
+            held_since: now,
+            shed,
+            keys_shed: shed,
+            posted: UnitSet::default(),
+            posted_partial: Vec::new(),
+            posted_all: false,
+        };
+        l.lag.insert("t1".to_string(), entry(true)); // the bound dropped its debt
+        l.lag.insert("t2".to_string(), entry(false)); // still owed its catch-up
+        let mut units = UnitSet::default();
+        units.ints.insert(crate::intset::from_i64(7));
+
+        // The rebuild arm, as the no-eligible-target round hands it (`posted: true`, because a
+        // claimed retry's read can predate these changes) and as the rebuild that excludes a
+        // maintained target hands it (`posted: false`).
+        let rebuild = RoundDebt::WholeView { posted: true };
+        assert!(
+            !owe_excluded_target(&mut l, "t1", &rebuild, &since, now),
+            "a target the bound released is passed over, and the caller is told"
+        );
+        assert!(
+            owe_excluded_target(&mut l, "t2", &rebuild, &since, now),
+            "an ordinary behind target is still owed its catch-up build"
+        );
+        let excluded = RoundDebt::WholeView { posted: false };
+        assert!(
+            !owe_excluded_target(&mut l, "t1", &excluded, &since, now),
+            "the rebuild that excludes a maintained target passes the released one over too"
+        );
+        assert_eq!(
+            lag_entry_held(&l.lag["t1"]),
+            0,
+            "a released entry stays exactly as empty as the decision left it: all {} posted_all {} ints {} keys {} partial {}",
+            l.lag["t1"].all,
+            l.lag["t1"].posted_all,
+            l.lag["t1"].units.ints.len(),
+            l.lag["t1"].units.keys.len(),
+            l.lag["t1"].partial.len(),
+        );
+        assert_eq!(
+            lag_entry_held(&l.lag["t2"]),
+            2 * INT_KEY_BYTES,
+            "and the debt it was handed is the whole view, both marks, priced"
+        );
+        assert!(
+            l.lag["t2"].all && l.lag["t2"].posted_all,
+            "both marks, as #214 needs"
+        );
+
+        // The units arm, and the case the guard must NOT touch: a target with no entry.
+        let owed = RoundDebt::Units {
+            units: &units,
+            partial: &[],
+            all: false,
+        };
+        assert!(
+            !owe_excluded_target(&mut l, "t1", &owed, &since, now),
+            "a released target is not owed a round's units either"
+        );
+        assert_eq!(lag_entry_held(&l.lag["t1"]), 0, "still nothing at all");
+        assert!(
+            owe_excluded_target(&mut l, "t3", &excluded, &since, now),
+            "a target with no entry still gets one: the guard is the release, nothing else"
+        );
+        assert_eq!(
+            lag_entry_held(&l.lag["t3"]),
+            INT_KEY_BYTES,
+            "the view itself, one whole-view debt"
+        );
+
+        // And the number an operator reads agrees: the released target is not on the gauge, and the
+        // bytes that are there all carry a name.
+        let slots = [slot(Some(l), None)];
+        let rows = lag_holders_of(&slots, &[], &[]);
+        let sum: usize = rows.iter().map(|h| h.bytes).sum();
+        assert_eq!(
+            sum,
+            3 * INT_KEY_BYTES,
+            "t2's whole-view debt and t3's, and nothing from the released t1"
+        );
+        let named: Vec<&str> = rows.iter().map(|h| h.target.as_ref()).collect();
+        assert_eq!(
+            named,
+            vec!["t2", "t3"],
+            "the released target holds no byte to name"
         );
     }
 
