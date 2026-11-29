@@ -144,6 +144,12 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  # The skip guard: every `cargo test` step below tees its own output into this directory and
+  # each job ends with a `skip guard` step that fails the job on a printed SKIP or a test
+  # libtest counted as ignored (no allowlist). Pre-release (advisory) legs tee one level deeper,
+  # under advisory/, and their own continue-on-error step judges them: an advisory skip shows
+  # there and never blocks a run.
+  LV_TEST_LOGS: tmp/out/ci-test-logs
 
 # The cluster lanes below (failover-async, galera114, pxc84, gr84 and the two advisory nightly legs)
 # share these steps; YAML anchors are resolved before Actions reads the file.
@@ -1039,10 +1045,77 @@ jobs:
           name: test-bins
           path: ci-bins
       - name: lib and bin unit tests
+        # `test result: ok` on its own says nothing about the tests that did not run, so the
+        # output is teed for the guard step below. The lib tests with the roaring feature are
+        # `features`' subject (it runs --lib --bins --features roaring), so this job keeps no
+        # roaring leg of its own. Both `#[ignore]`d lib tests (the full-scale dedup burst and
+        # the analyzer's plan dumper) run for real in their own named steps below, so they are
+        # not this step's subject: libtest counts a test as ignored only when the run's filters
+        # select it, and filtering them here (a subject filter, the same shape shard d's suite
+        # list uses) keeps this step's own summary at 0 ignored instead of hiding an unrun test
+        # in an "ok" line.
         if: needs.scope.outputs.code == 'true'
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           chmod +x ci-bins/deps/* ci-bins/lazyview
-          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib lazyview -- --color never
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib lazyview -- --color never --skip burst_full_scale --skip show_plans 2>&1 \
+            | tee "$LV_TEST_LOGS/lib-bins.log"
+      - name: full-scale dedup burst (the ignored acceptance test, run for real)
+        # C4, no allowlist: an `#[ignore]`d test must run for real in a job that has its
+        # subject, not sit ignored forever (guard findings on PR #285). So the full-scale
+        # acceptance burst gets this named step: --include-ignored makes libtest run it (its
+        # summary reads 0 ignored, so the guard below judges it like any other run), --exact
+        # pins the subject, and the grep fails the step if the test ever vanishes (0 selected
+        # exits 0 on its own). Measured 52 s on a warm runner; unit's 20 min covers it.
+        if: needs.scope.outputs.code == 'true'
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --include-ignored \
+            --exact dedup::acceptance::burst_full_scale 2>&1 \
+            | tee "$LV_TEST_LOGS/lib-full-scale-burst.log"
+          grep -q "^test dedup::acceptance::burst_full_scale \.\.\. ok$" "$LV_TEST_LOGS/lib-full-scale-burst.log" \
+            || { echo "::error::dedup::acceptance::burst_full_scale did not run and pass: the ignored acceptance test must run here"; exit 1; }
+      - name: catalog plan dump (the ignored show_plans tool, run for real)
+        # C4, no allowlist: the analyzer's plan dumper is `#[ignore]`d (it reads LV_SQL and
+        # prints, a dev tool with no asserts of its own), so it gets this named step instead
+        # of sitting ignored forever. --include-ignored makes libtest run it (summary reads 0
+        # ignored), --nocapture shows the dump, and the greps fail the step unless the fixed
+        # sample from the project's own analyzer test catalog actually built its plan: a
+        # regression that panics or plans the sample as Err is red here, not a printed ERROR.
+        if: needs.scope.outputs.code == 'true'
+        env:
+          # The same SPJ view catalog_formulations asserts plans as Mode::Spj.
+          LV_SQL: CREATE VIEW v AS SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --include-ignored \
+            --nocapture --exact analyzer::tests::catalog_formulations::show_plans 2>&1 \
+            | tee "$LV_TEST_LOGS/lib-show-plans.log"
+          grep -q "^test analyzer::tests::catalog_formulations::show_plans \.\.\. ok$" "$LV_TEST_LOGS/lib-show-plans.log" \
+            || { echo "::error::analyzer::tests::catalog_formulations::show_plans did not run and pass: the ignored plan dumper must run here"; exit 1; }
+          grep -q ' mode Spj' "$LV_TEST_LOGS/lib-show-plans.log" \
+            || { echo "::error::show_plans did not build the Spj plan for the sample view: the dumper leg is broken"; exit 1; }
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      # A docs-only run has no build to guard, so it carries the same gate as the steps above.
+      - name: skip guard (no SKIP, no ignored tests)
+        if: needs.scope.outputs.code == 'true'
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
 
   deny:
     name: "supply-chain (cargo-deny: advisories + licenses)"
@@ -1099,8 +1172,32 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo test --lib --bins (feature ${{ matrix.features }})
         # Builds the feature's dependency tree (the aws tree only ever compiles
-        # here) and runs the unit tests against it. Required by `release`.
-        run: cargo test --locked --lib --bins --features "${{ matrix.features }}"
+        # here) and runs the unit tests against it. Required by `release`. Both
+        # `#[ignore]`d lib tests (the full-scale dedup burst and the ignored plan
+        # dumper) run for real in `unit`'s named steps (not this job's subject), so
+        # they are filtered out here: libtest counts a test as ignored only when the
+        # run's filters select it, and this step's own summary must read 0 ignored.
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          cargo test --locked --lib --bins --features "${{ matrix.features }}" -- --skip burst_full_scale --skip show_plans 2>&1 \
+            | tee "$LV_TEST_LOGS/features-${{ matrix.features }}.log"
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
 
   build-tests:
     # "Build once, fan out the runs" (owner 2026-11-26: "fan out via docker or with github actions
@@ -1348,6 +1445,8 @@ jobs:
         # the skip discipline of this step stays what LAZYVIEW_TEST_STRICT above already enforces.
         # --color never: the gate's greps read these lines as plain text. The exit status of the runner
         # (not of tee) is what the gate judges, so a broken run cannot hide behind the pipe.
+        # The same output is also teed into $LV_TEST_LOGS so the job's skip guard step below sees
+        # this suite too: a printed SKIP or an ignored libtest count fails the job there (no allowlist).
         run: |
           export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
           case "${{ matrix.run }}" in
@@ -1358,16 +1457,260 @@ jobs:
               names=()
               for f in tests/*.rs; do
                 b=${f#tests/}; b=${b%.rs}
-                case " health regressions migration bench_throughput supervisor chaos exclusive " in *" $b "*) continue;; esac
+                # ddl is not in the catch-all: it runs once PER FLAVOR in its own loop below, because
+                # lv-super's defect-4 ruling (msg_5606ac298ef6) requires its filter to apply to the
+                # exact flavors that cannot serve the test, and ONE group-wide invocation cannot
+                # express that (a libtest --skip speaks for the whole run, not for one DSN of it).
+                case " health regressions migration bench_throughput supervisor chaos exclusive ddl " in *" $b "*) continue;; esac
                 names+=("$b")
               done;;
           esac
           set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
+          # Both are tests of this shard whose own source skips a leg the server cannot serve, so
+          # they print SKIP and the guard below would refuse the cell:
+          #   ddl_generated_and_invisible_columns_mid_table (C3, lv-super ack msg_5131fdd5110c)
+          #     the STORED part needs generated columns in the row image; MariaDB >= 11.4 leaves them
+          #     out of WRITE_ROWS -> issue #7. Its gate: tests/ddl.rs:157-163 images_carry_stored()
+          #     = !is_mariadb() || server_version < (11,4), used at :186-192.
+          #   lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid (D1)
+          #     the scenario grows a GTID set and asks the server to resume by it; a server that
+          #     assigns no GTIDs answers the injector's SET @@SESSION.GTID_NEXT with ERROR 1781, so
+          #     the leg cannot run (tests/lifecycle.rs:1982-1991, `if !maria { gtid_mode != ON ->
+          #     skip }`; CI pins mysql80 and percona84 without --gtid-mode=ON).
+          # How each is filtered follows the owner rule lv-super quoted in its defect-4 ruling (max
+          # coverage: no filter may take a test away from a flavor that can pass it):
+          #   ddl: the binary is taken OUT of the group-wide invocation and run ONCE PER FLAVOR below
+          #     (lv_shard_d_ddl), so the --skip can name the exact flavors that cannot serve the test
+          #     and nothing else. Every flavor of the group that decodes generated columns in its row
+          #     image runs the whole ddl suite for real in this cell; a MariaDB >= 11.4 is the only
+          #     flavor that loses that one test, and its line says so and lists the flavors that run
+          #     it. That is also the proof: the loop asserts the unfiltered flavor's log holds
+          #     `... ok` for the test and the filtered flavor's log holds `N filtered out` >= 1, so
+          #     the filter cannot outlive the test and cannot widen by accident.
+          #   lifecycle: no per-flavor loop, because the filtered set is already exact -- the only
+          #     group where a flavor can be gtid_mode=OFF is the mysql group, and there the OFF
+          #     flavors (mysql80, percona84) are exactly the ones that cannot pass the leg, while the
+          #     group's other four and every MariaDB flavor take the test (its own source exempts
+          #     MariaDB, tests/lifecycle.rs:1982 `if !maria`). A group-wide --skip therefore removes
+          #     it only where it cannot pass; the proof loop after the gate (lv_shard_d_proof) still
+          #     re-runs it --exact against each flavor that can pass, so the read is in this cell.
+          # Both lists are decided from the server itself -- VERSION() and @@GLOBAL.gtid_mode, the two
+          # predicates the tests themselves use -- so a flavor that starts or stops behaving that way
+          # moves between the lists by itself, and filter and proof live in one place, so neither goes
+          # missing alone.
+          # STILL TRUE after the ruling, and said plainly: while the ddl filter is applied to a
+          # MariaDB >= 11.4 flavor, that flavor runs NONE of the test -- a libtest --skip is
+          # all-or-nothing, while the test's own skip prints SKIP and CONTINUES (tests/common/mod.rs
+          # :959-965), so its INVISIBLE and reorder legs would have run there. The ruling chose the
+          # narrowed filter over changing that line, so on >= 11.4 those two legs are a coverage gap;
+          # issue #7 owns the server behaviour. tests/ is untouched by this PR.
+          LV_DDL_SKIP_FILTER=""; lv_ddl_run=""; lv_ddl_skip=""
+          LV_LIFECYCLE_FILTER=""; lv_lc_run=""; lv_lc_skip=""
+          if [ "${{ matrix.run }}" = d ]; then
+            for s in $SERVERS; do
+              f=${s%%:*}
+              case "$f" in
+                mariadb*)
+                  ver=$(docker compose exec -T "$f" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')
+                  major=$(printf '%s' "$ver" | grep -oE '^[0-9]+')
+                  minor=$(printf '%s' "$ver" | sed -E 's/^[0-9]+\.//' | grep -oE '^[0-9]+')
+                  if [ -z "$major" ] || [ -z "$minor" ]; then
+                    # An unparsable version counts as >= 11.4: the way round that cannot hide a
+                    # failure, since leaving generated columns out of the row image is a server
+                    # behaviour that does not come back in a later major. It never happens on the
+                    # pinned images (11.4.13-, 11.8.3-, 12.3.3-, 13.0.1-, 13.1.1-, 13.2.0-MariaDB-*),
+                    # and if one day it does this line says why.
+                    echo "$f: VERSION()=\"$ver\" is not major.minor: treated as MariaDB >= 11.4 (#7)"; ge=1
+                  elif [ "$major" -gt 11 ] || { [ "$major" -eq 11 ] && [ "$minor" -ge 4 ]; }; then
+                    ge=1
+                  else
+                    ge=0
+                  fi
+                  if [ "$ge" = 1 ]; then
+                    lv_ddl_skip="$lv_ddl_skip $s"
+                    echo "$f $ver: MariaDB >= 11.4 leaves STORED generated columns out of WRITE_ROWS (#7): ddl_generated_and_invisible_columns_mid_table is filtered for this flavor alone, in its own invocation (lv_shard_d_ddl prints that run, the filter, and the flavors that run the test for real)"
+                  else
+                    lv_ddl_run="$lv_ddl_run $s"
+                    echo "$f $ver: decodes generated columns in the row image: ddl_generated_and_invisible_columns_mid_table runs for real"
+                  fi
+                  # gtid_mode is the MySQL family's variable, and the GTID leg of
+                  # lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid is skipped for
+                  # MariaDB by its own source (tests/lifecycle.rs:1982 `if !maria`): MariaDB's GTIDs
+                  # are server-local seq_no/domain_id and the scenario does not ask about them, so
+                  # every MariaDB flavor takes that test.
+                  lv_lc_run="$lv_lc_run $s"
+                  ;;
+                *)
+                  # MySQL and Percona put generated columns in the row image, so the test's subject
+                  # is a server behaviour this flavor does not have: it runs for real here.
+                  lv_ddl_run="$lv_ddl_run $s"
+                  echo "$f: not MariaDB: generated columns are in the row image, ddl_generated_and_invisible_columns_mid_table runs for real"
+                  # D1: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid grows a GTID
+                  # set and asks the server to resume by it, so on a server that assigns no GTIDs it
+                  # can only print SKIP -- its own gate is gtid_mode != ON (tests/lifecycle.rs:1982-
+                  # 1991, "ERROR 1781: @@SESSION.GTID_NEXT cannot be set ... when @@GLOBAL.GTID_MODE
+                  # = OFF" makes the injector's set impossible, and a fabricated set cannot answer the
+                  # resume question). CI's own compose pins mysql80 and percona84 without
+                  # --gtid-mode=ON, so this is exactly those two flavors of the mysql group. The
+                  # probe is the test's own predicate, read from the server, so a flavor that starts
+                  # or stops assigning GTIDs moves between the two lists by itself.
+                  gtid=$(docker compose exec -T "$f" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT @@GLOBAL.gtid_mode"')
+                  if [ "$gtid" = ON ]; then
+                    lv_lc_run="$lv_lc_run $s"
+                    echo "$f: gtid_mode=ON: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid runs for real"
+                  else
+                    lv_lc_skip="$lv_lc_skip $s"
+                    echo "$f: gtid_mode=$gtid: the server assigns no GTIDs, so the scenario is filtered for this flavor; the resume-by-GTID leg runs for real against this group's gtid_mode=ON flavors (the proof loop after the gate)"
+                  fi
+                  ;;
+              esac
+            done
+            LV_DDL_SKIP_FILTER="--skip ddl_generated_and_invisible_columns_mid_table"
+            [ -n "$lv_lc_skip" ] && LV_LIFECYCLE_FILTER="--skip lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid"
+            # Every cell that filters one of these has a flavor in the group that can pass it, so the
+            # proof loops below run it there. A group where NO flavor can pass a filtered test would
+            # leave the read to another cell; say so loudly rather than let the filter sit unproven.
+            [ -n "$lv_ddl_skip" ] && [ -z "$lv_ddl_run" ] \
+              && echo "::warning title=ddl STORED columns filtered with no flavor to prove it::no flavor of ${{ matrix.group }} decodes generated columns in the row image: ddl_generated_and_invisible_columns_mid_table must be read in a cell that has one (the mysql group's shard D, mariadb106/mariadb1011)"
+            [ -n "$LV_LIFECYCLE_FILTER" ] && [ -z "$lv_lc_run" ] \
+              && echo "::warning title=GTID cursor test filtered with no flavor to prove it::no flavor of ${{ matrix.group }} runs with gtid_mode=ON: lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid must be read in a cell that has one (the mysql group's gtid_mode=ON flavors, every MariaDB flavor)"
+          fi
+          # D2: the supervisor-off cell runs the engine with LAZYVIEW_SUPERVISOR=off, and
+          # catchup::reg_one_lag_retry_per_target_at_a_time is the concurrent flush race (#391): with
+          # the supervisor off, a flush runs one refresh at a time, so two lag retries are never in
+          # flight at once and the race it is made of cannot occur -- its own source says so and
+          # quotes the measured sequential flush instead (tests/regressions/catchup.rs:941 reads the
+          # env, :966-968 skips). The cell cannot run it by definition, so it is filtered here for
+          # the whole cell; runs for real in every supervisor-on cell's shard B -- latest-lts, mysql,
+          # mariadb, advisory (all four run the regressions binary with the supervisor at its default)
+          # -- log-quoted in tmp/out/lv-worker-skipguard-285/inventory.md. The check after the run
+          # makes the filter prove itself: it must filter at least one test out of that binary.
+          LV_CATCHUP_FILTER=""
+          if [ "${{ matrix.supervisor }}" = off ]; then
+            echo "supervisor off: catchup::reg_one_lag_retry_per_target_at_a_time's concurrent flush race cannot occur (tests/regressions/catchup.rs:966-968); filtered for this cell, runs for real in the supervisor-on cells' shard B"
+            LV_CATCHUP_FILTER="--skip reg_one_lag_retry_per_target_at_a_time"
+          fi
+          # harness_selftest's selftest_multi_skip_probe is a child-only fixture: its parent
+          # selftest_multi_skip_or_fail starts it with --ignored under a controlled environment
+          # and asserts on its output (bailing if it ever runs against servers), so it must stay
+          # #[ignore]d and outside this shard's subject. Filtering it out here is a subject
+          # filter, not an allowlist: libtest counts a test as ignored only when the run's
+          # filters select it, so the summary the skip guard below reads says 0 ignored. It names
+          # that ONE test by full name on purpose: the other 22 selftest_* tests of harness_selftest
+          # (the harness's own schema/oracle/engineproc/percentile tests) run for real here, and a
+          # broader `--skip selftest_` would quietly drop them with the probe.
+          # A1+A3+C1 (lv-super ack msg_5131fdd5110c, #424): three tests of the catch-all print SKIP in
+          # every group cell because this cell has no PostgreSQL source and no soak opt-in -- and the
+          # cell is not their subject, so they are filtered here by test NAME (not by binary: the
+          # soak binary also holds soak_workload_is_deterministic and the catch-all must keep taking
+          # every other test of these files, including one added tomorrow, which then skips visibly
+          # and turns this job red instead of vanishing). Where each one runs for real, log-quoted in
+          # tmp/out/lv-worker-skipguard-285/inventory.md:
+          #   soak_smoke_30m                         -> runs for real: soak-pr (job "soak smoke (5
+          #                                            minutes)", step "soak smoke (5 minutes)"), and
+          #                                            the nightly soak-smoke leg
+          #   soak_long                              -> runs for real: not in CI at all by design,
+          #                                            it is the local release gate
+          #                                            scripts/soak.sh long (GitHub Actions have time
+          #                                            limits); tracking issue #424 owns that gap.
+          #                                            This filter removes a printed SKIP, not
+          #                                            coverage: no CI job ran it before either.
+          #   pgsrc_replication_decodes_..._delete   -> runs for real: integration-pgsrc, steps that
+          #                                            run the pgsrc_replication binary with
+          #                                            --exact on that test over pg14..pg18
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv "${names[@]}" -- \
             --test-threads=1 --color never --skip targets_pg_ --skip chaos_ --skip selftest_toxi_ \
-            2>&1 | tee integration-tests.log
+            --skip selftest_multi_skip_probe --skip soak_smoke_30m --skip soak_long \
+            --skip pgsrc_replication_decodes_insert_update_delete \
+            $LV_LIFECYCLE_FILTER $LV_CATCHUP_FILTER \
+            2>&1 | tee integration-tests.log "$LV_TEST_LOGS/integration-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} group shard ${{ matrix.shard }} integration" \
             integration-tests.log tests/integration-known-red.txt
+          # ---- shard D's per-flavor ddl run (lv-super's defect-4 ruling, msg_5606ac298ef6) ----
+          # One invocation of the ddl binary per flavor of the group, one DSN each (the form the
+          # chaos cells already use), because that is the only way a libtest --skip can be narrowed
+          # to the exact flavors that cannot serve the test: in the group-wide invocation above a
+          # --skip speaks for every DSN of the run, so a mixed group (latest-lts is mysql97 +
+          # percona97 + mariadb123) would lose the test on flavors that can pass it.
+          #   a flavor that decodes generated columns in the row image  -> whole binary, no filter,
+          #     and its log must hold `... ok` for ddl_generated_and_invisible_columns_mid_table;
+          #   a MariaDB >= 11.4 (from VERSION(), the test's own predicate) -> the whole binary minus
+          #     that one test, and its log must hold `N filtered out` >= 1.
+          # So the loop is the filter and the proof at once: every flavor that can pass runs the test
+          # for real in this cell, the only flavor that loses it is named with its reason and the
+          # list of flavors that run it, and both shapes fail closed -- a renamed or deleted test
+          # takes the cell down in the unfiltered flavors (no `... ok` line) and in the filtered ones
+          # (nothing was filtered out). Every log is under $LV_TEST_LOGS, so the job's skip guard
+          # judges each flavor's run on its own.
+          if [ "${{ matrix.run }}" = d ]; then
+            lv_shard_d_ddl() {
+              local s f log rc real=""
+              for s in $lv_ddl_run; do real="$real ${s%%:*}"; done
+              for s in $lv_ddl_run; do
+                f=${s%%:*}; log="$LV_TEST_LOGS/ddl-$f.log"
+                echo "$f: the whole ddl binary runs for real against $f alone (no filter)"
+                LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest" \
+                  scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ddl -- \
+                    --test-threads=1 --color never 2>&1 | tee "$log"
+                rc=${PIPESTATUS[0]}
+                [ "$rc" = 0 ] || { echo "::error::the ddl binary failed against $f alone (rc $rc): see $log"; exit 1; }
+                grep -q "^test ddl_generated_and_invisible_columns_mid_table \.\.\. ok\$" "$log" \
+                  || { echo "::error::ddl_generated_and_invisible_columns_mid_table did not run and pass against $f, which serves generated columns in the row image: renamed, deleted, or this server started skipping it"; exit 1; }
+              done
+              for s in $lv_ddl_skip; do
+                f=${s%%:*}; log="$LV_TEST_LOGS/ddl-$f.log"
+                echo "$f: MariaDB >= 11.4 leaves STORED generated columns out of WRITE_ROWS (issue #7), so this server cannot pass ddl_generated_and_invisible_columns_mid_table -- $LV_DDL_SKIP_FILTER applies to THIS flavor's invocation alone, and the test runs for real against${real:- <no flavor of this group>}"
+                LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest" \
+                  scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ddl -- \
+                    --test-threads=1 --color never $LV_DDL_SKIP_FILTER 2>&1 | tee "$log"
+                rc=${PIPESTATUS[0]}
+                [ "$rc" = 0 ] || { echo "::error::the ddl binary failed against $f alone (rc $rc): see $log"; exit 1; }
+                grep -qE 'test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [1-9][0-9]* filtered out' "$log" \
+                  || { echo "::error::$LV_DDL_SKIP_FILTER filtered nothing out of the ddl binary against $f: the test was renamed or deleted, so the filter is stale"; exit 1; }
+              done
+            }
+            lv_shard_d_ddl
+            lv_shard_d_proof() { # <binary> <test> <group-wide filter> <flavors that can pass>
+              local bin=$1 test=$2 filt=$3 run=$4 s f log rc
+              if [ -z "$filt" ]; then
+                # nothing was filtered: the group-wide run above ran the test for every flavor of
+                # this group, so it must have passed there -- a rename or a stray --skip would
+                # otherwise leave the guard looking at a log where the test simply is not there.
+                grep -q "^test $test \.\.\. ok\$" integration-tests.log \
+                  || { echo "::error::$test did not run and pass in the $bin binary of this group, and nothing filtered it"; exit 1; }
+                return 0
+              fi
+              for s in $run; do
+                f=${s%%:*}
+                log="$LV_TEST_LOGS/$bin-$f-$test.log"
+                echo "$f: $test runs for real against $f alone (no filter)"
+                # --exact, so this run costs the one test it is proof of and not the whole suite;
+                # the group-wide run above already ran the binary's other tests for this flavor.
+                LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest" \
+                  scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv "$bin" -- \
+                    --test-threads=1 --color never --exact "$test" 2>&1 | tee "$log"
+                rc=${PIPESTATUS[0]}
+                [ "$rc" = 0 ] || { echo "::error::the $bin binary failed against $f alone (rc $rc): see $log"; exit 1; }
+                grep -q "^test $test \.\.\. ok\$" "$log" \
+                  || { echo "::error::$test did not run and pass against $f alone; this run is the proof the group-wide --skip $test relies on"; exit 1; }
+              done
+            }
+            # D1's proof, same shape and same reason for existing: a group-wide --skip, so the read
+            # of the filtered leg has to be a single-flavor run (--exact: the one test it proves).
+            lv_shard_d_proof lifecycle lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid \
+              "$LV_LIFECYCLE_FILTER" "$lv_lc_run"
+          fi
+          # D2's own self-check, same shape: the filter above is only honest while that test runs in
+          # the supervisor-on cells, and while it still exists. `0 filtered out` here means the name
+          # no longer matches anything in the regressions binary -- the same failure a renamed test
+          # would cause in the cells that run it unfiltered, caught here instead of quietly.
+          if [ -n "$LV_CATCHUP_FILTER" ] && [ "${{ matrix.run }}" = b ]; then
+            grep -qE 'test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [1-9][0-9]* filtered out' \
+              integration-tests.log \
+              || { echo "::error::$LV_CATCHUP_FILTER filtered nothing out of this cell's suites: catchup::reg_one_lag_retry_per_target_at_a_time was renamed or deleted, so the filter is stale"; exit 1; }
+          fi
       # The chaos binary over the toxiproxy daemon (compose profile `chaos`, started above) runs
       # only in the run:"chaos" cells, one per flavor on the comprehensive set (slow tier: no PR
       # cell runs it; tmp/out/lv-git-keeper/multi-server-facts.md). Each cell is ONE single-DSN
@@ -1395,9 +1738,12 @@ jobs:
           # Empty: the default mode; "off" in the supervisor-off chaos cell (the sequential refresh path).
           LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           s=${{ matrix.chaos_server }}
           export LAZYVIEW_TEST_DSNS="${s%%:*}=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest"
-          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos -- --test-threads=1 selftest_toxi_
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos -- --test-threads=1 selftest_toxi_ 2>&1 \
+            | tee "$LV_TEST_LOGS/selftest-toxi.log"
       - name: chaos scenarios
         if: always() && !cancelled() && matrix.run == 'chaos'
         # Required, like the self-tests above: scripts/chaos-gate.sh fails this step on any chaos
@@ -1425,9 +1771,10 @@ jobs:
           s=${{ matrix.chaos_server }}
           export LAZYVIEW_TEST_DSNS="${s%%:*}=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest"
           set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos -- \
             --test-threads=1 --color never chaos_ --skip chaos_tgt_pg_ 2>&1 \
-            | tee chaos-scenarios.log
+            | tee chaos-scenarios.log "$LV_TEST_LOGS/chaos-scenarios.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.chaos_server }}" chaos-scenarios.log
       # The exclusive suite (killed connections, idle binlog rotation, container RESTART) names ONE
       # container per invocation (tests/exclusive.rs:14-20,40): it cannot share a run with the
@@ -1448,15 +1795,55 @@ jobs:
           LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
         run: |
           set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           status=0
           : > exclusive-suite.log
+          # C2, defect 3 of lv-super's verdict (ruling msg_cb0dadae02df, defects msg via
+          # tmp/out/generic-guard/pr285-verdict.md): exclusive_mariadb_compressed_window_is_unreadable
+          # is MariaDB-only by design -- its own gate is tests/exclusive.rs:317-323,
+          # `if !ctx.server().is_mariadb() { ctx.skip("only MariaDB writes binlog events this reader
+          # cannot decode; MySQL's transaction compression is session-scoped and readable") }` -- so
+          # against a MySQL or Percona server the test can only print SKIP, which the job's skip
+          # guard below refuses. The loop below visits those flavors on purpose (the suite restarts
+          # its own container, so it must run once per flavor), and it is this step -- not shard D,
+          # whose catch-all excludes the exclusive binary -- that owns the filter. This loop is one invocation per flavor, so the
+          # --skip can be per flavor too: it goes to the non-MariaDB runs alone (the mysql group's
+          # shard E filters every flavor, latest-lts filters mysql97 and percona97), and every
+          # MariaDB run takes the test with NO filter and must show it PASSED -- the grep after the
+          # run. That pairing is what keeps the filter from outliving its only real run: if the
+          # MariaDB side ever stops running the test, or the filter stops matching the test's name,
+          # its own cell goes red.
+          # runs for real: against every MariaDB flavor of the mariadb group's exclusive cell
+          # (shard E), and of the advisory and supervisor-off cells' exclusive loop (their shard D
+          # carries the `exclusive` flag): mariadb106, mariadb1011, mariadb114, mariadb118,
+          # mariadb123, mariadb130, mariadb131-rc, mariadb132-pre.
           for s in $SERVERS; do
             f=${s%%:*}; p=${s##*:}
             echo "::group::exclusive $f"
+            lc_filter=""
+            case "$f" in
+              mariadb*) : ;;
+              *)
+                lc_filter="--skip exclusive_mariadb_compressed_window_is_unreadable"
+                echo "$f: not MariaDB: only MariaDB writes a binlog event this reader cannot decode, so the test is filtered for this flavor alone; it runs for real against this group's MariaDB flavor(s) and against every MariaDB flavor of the mariadb group's exclusive cell"
+                ;;
+            esac
+            log="$LV_TEST_LOGS/exclusive-$f.log"
             LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:$p/lvtest" \
             LAZYVIEW_TEST_EXCLUSIVE="$f=lazyview-$f-1" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv exclusive -- \
-              --test-threads=1 --color never 2>&1 | tee -a exclusive-suite.log || status=$?
+              --test-threads=1 --color never $lc_filter 2>&1 \
+              | tee -a exclusive-suite.log "$log" || status=$?
+            if [ -n "$lc_filter" ]; then
+              # the filter matched a test: a rename would otherwise leave it sitting here matching
+              # nothing, with the guard looking at a log where the test simply is not there
+              grep -qE 'test result: ok\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [1-9][0-9]* filtered out' "$log" \
+                || { echo "::error::$f: --skip exclusive_mariadb_compressed_window_is_unreadable filtered nothing out of the exclusive binary: the test was renamed or removed"; status=1; }
+            else
+              # this flavor is the proof the filtered runs above rely on: it must really pass
+              grep -q '^test exclusive_mariadb_compressed_window_is_unreadable \.\.\. ok$' "$log" \
+                || { echo "::error::exclusive_mariadb_compressed_window_is_unreadable did not run and pass against $f; this invocation is the proof the non-MariaDB --skip relies on"; status=1; }
+            fi
             echo "::endgroup::"
           done
           if grep -q "SKIP: needs LAZYVIEW_TEST_EXCLUSIVE" exclusive-suite.log; then
@@ -1464,6 +1851,22 @@ jobs:
             status=1
           fi
           exit $status
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
       - name: advisory flavor failed
         if: failure() && matrix.advisory
         run: |
@@ -1548,13 +1951,42 @@ jobs:
         # Every test of tests/targets.rs plus the regression's multi-target scenario; the four
         # known ones must show up as passed (a rename would otherwise leave this job green
         # without running them).
+        # A2 (lv-super ack msg_5131fdd5110c): `--skip targets_pg_` is a subject filter, not an
+        # allowlist. This job's subject is a MySQL-family multi-source scenario -- its servers are
+        # mysql84 + percona97 + mariadb130 and it starts no PostgreSQL server -- so the nine
+        # targets_pg_* tests could only print SKIP here (inventory.md quotes all nine, from
+        # tmp/out/ci-test-logs/multi-server-tests.log). They run for real, all nine, in the
+        # postgres-target job (step "postgres target tests", strict LAZYVIEW_TEST_STRICT=targets_pg_
+        # with LAZYVIEW_TEST_REQUIRE_PG=1) and in integration-pg-multi, log-quoted in
+        # tmp/out/lv-worker-skipguard-285/inventory.md. It is the same filter shard D of the matrix
+        # job already uses for these nine.
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets regressions -- \
-            --test-threads=1 --color never targets_ reg_multi_target_with_one_down 2>&1 | tee multi-server-tests.log
+            --test-threads=1 --color never --skip targets_pg_ \
+            targets_ reg_multi_target_with_one_down 2>&1 \
+            | tee multi-server-tests.log "$LV_TEST_LOGS/multi-server-tests.log"
           for t in targets_fan_out_and_retarget targets_invalid_configurations_error \
                    targets_one_target_down reg_multi_target_with_one_down; do
-            grep -q "^test $t \.\.\. ok$" multi-server-tests.log || { echo "::error::$t did not run and pass"; exit 1; }
+            grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/multi-server-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
       - name: collect server logs
         if: failure()
         run: |
@@ -1650,8 +2082,10 @@ jobs:
           # No targets_pg_ test may report SKIP here (the rule the matrix's targets_ legs use).
           LAZYVIEW_TEST_STRICT: "targets_pg_"
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           pgtarget() {
-            local name=$1 port=$2 log="pg-target-$1.log"
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pg-target-$1.log"
             LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets -- \
               --test-threads=1 --color never targets_pg_ 2>&1 \
@@ -1687,15 +2121,27 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "1"
           LAZYVIEW_TEST_STRICT: "targets_pg_"
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS/advisory"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets -- \
             --test-threads=1 --color never targets_pg_ 2>&1 \
-            | tee pg-target-pg19rc2.log
+            | tee pg-target-pg19rc2.log "$LV_TEST_LOGS/advisory/pg-target-pg19rc2.log"
           for t in targets_pg_fan_out_and_retarget targets_pg_incremental_never_rebuilds \
                    targets_pg_swap_keeps_readers targets_pg_target_down_does_not_hold_the_others \
                    targets_pg_group_by_unindexable_key; do
-            grep -q "^test $t \.\.\. ok$" pg-target-pg19rc2.log \
+            grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/advisory/pg-target-pg19rc2.log" \
               || { echo "::error::pg19rc2: $t did not run and pass"; exit 1; }
           done
+          # The guard for this advisory leg, in the leg's own continue-on-error step: an advisory
+          # skip is shown here and never blocks the run (owner question Q-O6, adopted).
+          adv=$(find "$LV_TEST_LOGS/advisory" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$adv" || { echo "::error::no advisory leg log under $LV_TEST_LOGS/advisory: this leg must tee its output there"; exit 1; }
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $adv) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::pg19rc2 target leg: the skip guard found a skipped or ignored test; this leg must run for real when its server is promoted"
+            exit 1
+          fi
       - name: advisory pg19rc2 target failed
         if: steps.pg19.outcome == 'failure'
         run: |
@@ -1730,10 +2176,27 @@ jobs:
         # (not of tee) is what the gate judges, so a broken run cannot hide behind the pipe.
         run: |
           set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos -- \
             --test-threads=1 --color never chaos_tgt_pg_ 2>&1 \
-            | tee chaos-pg-target-tests.log
+            | tee chaos-pg-target-tests.log "$LV_TEST_LOGS/chaos-pg-target-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "postgres target" chaos-pg-target-tests.log
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
       - name: collect server logs
         if: failure()
         run: |
@@ -1837,8 +2300,10 @@ jobs:
           # No targets_pg_ test may report SKIP here (same rule the matrix's targets_ legs use).
           LAZYVIEW_TEST_STRICT: "targets_pg_"
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           pgsource() {
-            local name=$1 port=$2 log="pg-target-$1-to-pg16.log"
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pg-target-$1-to-pg16.log"
             LAZYVIEW_TEST_DSNS="$name=mysql://lv:lv@127.0.0.1:$port/lvtest" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets -- \
               --test-threads=1 --color never targets_pg_ 2>&1 \
@@ -1873,8 +2338,10 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "1"
           LAZYVIEW_TEST_STRICT: "targets_pg_"
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS/advisory"
           pgsource() {
-            local name=$1 port=$2 log="pg-target-$1-to-pg16.log"
+            local name=$1 port=$2 log="$LV_TEST_LOGS/advisory/pg-target-$1-to-pg16.log"
             LAZYVIEW_TEST_DSNS="$name=mysql://lv:lv@127.0.0.1:$port/lvtest" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets -- \
               --test-threads=1 --color never targets_pg_ 2>&1 \
@@ -1890,12 +2357,38 @@ jobs:
           pgsource mariadb130     33130
           pgsource mariadb131-rc  33131
           pgsource mariadb132-pre 33132
+          # The guard for this advisory leg, in the leg's own continue-on-error step: an advisory
+          # skip is shown here and never blocks the run (owner question Q-O6, adopted).
+          adv=$(find "$LV_TEST_LOGS/advisory" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$adv" || { echo "::error::no advisory leg log under $LV_TEST_LOGS/advisory: this leg must tee its output there"; exit 1; }
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $adv) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::advisory source legs: the skip guard found a skipped or ignored test; this leg must run for real when its server is promoted"
+            exit 1
+          fi
       - name: advisory source legs failed
         if: steps.pgsrcadv.outcome == 'failure'
         run: |
           echo "::warning title=advisory sources failed::mysql2610, mariadb130, mariadb131-rc or mariadb132-pre failed against pg16 (advisory, tested but not required for a release): see the pg-target-*-to-pg16 logs"
           echo "### :warning: advisory MySQL-family sources failed against pg16" >> "$GITHUB_STEP_SUMMARY"
           echo "One of mysql2610, mariadb130, mariadb131-rc, mariadb132-pre failed the targets_pg_ scenarios as a source into PostgreSQL 16. It does not block this run; check the log before the flavor is promoted to the blocking set." >> "$GITHUB_STEP_SUMMARY"
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
       - name: collect server logs
         if: failure()
         run: |
@@ -1976,6 +2469,8 @@ jobs:
           LAZYVIEW_HEALTH_ADDR: "off"
           LAZYVIEW_TEST_REQUIRE_PG: "1"
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --exact \
             dialect::postgres::tests::parse_profile_is_the_postgresql_one \
             dialect::postgres::tests::pg_only_constructs_are_refused \
@@ -1984,7 +2479,7 @@ jobs:
             pgsrc::tests::keys_need_whole_not_null_columns \
             pgsrc::tests::foreign_keys_keep_only_the_cascading_actions \
             pgsrc::tests::views_are_refused_naming_replica_identity \
-            2>&1 | tee pg-source-tests.log
+            2>&1 | tee "$LV_TEST_LOGS/pg-source-tests.log"
           for t in dialect::postgres::tests::parse_profile_is_the_postgresql_one \
                    dialect::postgres::tests::pg_only_constructs_are_refused \
                    pgsrc::tests::pg_catalog_rows_build_a_table_info \
@@ -1992,7 +2487,7 @@ jobs:
                    pgsrc::tests::keys_need_whole_not_null_columns \
                    pgsrc::tests::foreign_keys_keep_only_the_cascading_actions \
                    pgsrc::tests::views_are_refused_naming_replica_identity; do
-            grep -q "^test $t \.\.\. ok$" pg-source-tests.log || { echo "::error::$t did not run and pass"; exit 1; }
+            grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pg-source-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
       # (2) The phase-3 logical-replication smoke on the live pin, per source major: the four GA
       # majors that are blocking in the grid (pg14 is the AWS-only tier, pg18 the latest GA) plus the
@@ -2003,7 +2498,7 @@ jobs:
       - name: logical replication smoke (pg16 + pg15 + pg17 + pg18 + pg14, blocking)
         run: |
           smoke() {
-            local name=$1 port=$2 log="smoke-$1.log"
+            local name=$1 port=$2 log="$LV_TEST_LOGS/smoke-$1.log"
             LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
             LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_replication -- --color never --exact \
@@ -2023,18 +2518,46 @@ jobs:
         id: smoke19
         continue-on-error: true
         run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS/advisory"
           LAZYVIEW_TEST_PG_DSNS="pg19rc2=postgres://lv:lv@127.0.0.1:35437/lvtest" \
           LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
             scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_replication -- --color never --exact \
-              pgsrc_replication_decodes_insert_update_delete 2>&1 | tee smoke-pg19rc2.log
-          grep -q "^test pgsrc_replication_decodes_insert_update_delete \.\.\. ok$" smoke-pg19rc2.log \
+              pgsrc_replication_decodes_insert_update_delete 2>&1 | tee "$LV_TEST_LOGS/advisory/smoke-pg19rc2.log"
+          grep -q "^test pgsrc_replication_decodes_insert_update_delete \.\.\. ok$" "$LV_TEST_LOGS/advisory/smoke-pg19rc2.log" \
             || { echo "::error::pg19rc2 smoke failed"; exit 1; }
+          # The guard for this advisory leg, in the leg's own continue-on-error step: an advisory
+          # skip is shown here and never blocks the run (owner question Q-O6, adopted).
+          adv=$(find "$LV_TEST_LOGS/advisory" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$adv" || { echo "::error::no advisory leg log under $LV_TEST_LOGS/advisory: this leg must tee its output there"; exit 1; }
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $adv) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::pg19rc2 source smoke: the skip guard found a skipped or ignored test; this leg must run for real when its server is promoted"
+            exit 1
+          fi
       - name: advisory pg19rc2 smoke failed
         if: steps.smoke19.outcome == 'failure'
         run: |
           echo "::warning title=advisory source failed::pg19rc2 is the pre-release PostgreSQL major (advisory, tested but not required for a release): see the pgsrc smoke logs"
           echo "### :warning: pg19rc2: advisory PostgreSQL source smoke failed" >> "$GITHUB_STEP_SUMMARY"
           echo "PostgreSQL 19rc2 failed the logical-replication source smoke. It does not block this run; check the logs before 19.0 ships, when the leg becomes blocking." >> "$GITHUB_STEP_SUMMARY"
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
       - name: collect server logs
         if: failure()
         run: |
@@ -2316,9 +2839,27 @@ jobs:
           LAZYVIEW_TEST_STRICT: soak_
         shell: bash
         run: |
-          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_smoke_30m 2>&1 | tee soak-pr.log
-          grep -q "^test soak_smoke_30m \.\.\. ok$" soak-pr.log \
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_smoke_30m 2>&1 | tee "$LV_TEST_LOGS/soak-pr.log"
+          grep -q "^test soak_smoke_30m \.\.\. ok$" "$LV_TEST_LOGS/soak-pr.log" \
             || { echo "::error::soak_smoke_30m did not run and pass (the bounded soak skipped?)"; exit 1; }
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
       - name: upload the soak report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2381,7 +2922,27 @@ jobs:
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_TEST_SOAK: smoke
           LAZYVIEW_TEST_STRICT: soak_
-        run: cargo test --locked --test soak -- --test-threads=1 soak_smoke_30m
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          cargo test --locked --test soak -- --test-threads=1 soak_smoke_30m 2>&1 \
+            | tee "$LV_TEST_LOGS/soak-smoke-${{ matrix.flavor }}.log"
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
       - name: upload the soak report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
