@@ -1197,7 +1197,15 @@ async fn finish_run(ctx: &Ctx, res: Result<()>) -> std::result::Result<(), Strin
                         db.name
                     );
                 }
-                std::fs::remove_dir_all(logs_root().join(&db.name)).ok();
+                // Evidence, not leftovers: `LAZYVIEW_TEST_KEEP_LOGS=1` keeps the engine's log dir on
+                // a GREEN run too, the way a red one already keeps it (the `kept schema … engine
+                // logs:` line). A scenario's witness line — the config it actually ran with, the
+                // decision it saw — lives in that log, so without this a green run leaves libtest's
+                // `ok` as its whole record. The schema is still dropped either way: what the opt-in
+                // keeps is the local log, never server state.
+                if std::env::var_os("LAZYVIEW_TEST_KEEP_LOGS").is_none() {
+                    std::fs::remove_dir_all(logs_root().join(&db.name)).ok();
+                }
             }
             ctx.log(format!("OK in {:.1}s", ctx.elapsed().as_secs_f64()));
             Ok(())

@@ -551,6 +551,40 @@ fn lower_pos(floor: &mut Position, p: Option<&Position>) {
     }
 }
 
+/// The slots whose per-target lag bound must be asked on this housekeeping tick: one of their
+/// targets is owed keys whose retry time has come (or a `behind` flag whose retry time has come and
+/// has no entry yet — `retry_lag` turns those into entries). A version that is frozen (a source
+/// schema change) is not asked, and a target already reported shed is not asked either: it holds
+/// nothing and waits for an operator. Free, with `now` an argument, so the cadence of the bound is
+/// unit-testable without a target to reach.
+///
+/// Re-entrancy, the guard against deciding the same entry twice: an entry whose retry is mid-`refresh`
+/// is invisible to this pass, because [`Engine::retry_lag`] takes it out of `lag`
+/// (`let Some(mut g) = l.lag.remove(&t)`) before awaiting that target's refresh and puts it back only
+/// once the decision is made — so nothing can select an entry another decision is working on. And
+/// there is no second pass to race with: the reader loop is one task, and `housekeeping` is awaited
+/// between flushes, never alongside one.
+fn lag_retry_due(now: Instant, slots: &[Slot]) -> Vec<usize> {
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let l = s.live.as_ref()?;
+            if l.frozen {
+                return None;
+            }
+            // The same guard `live_begin` puts in front of its own call: a routine rebuild is being
+            // swapped in, and its changes (including a behind target's kept keys) wait for it.
+            if s.next.as_ref().is_some_and(|n| n.swapping) {
+                return None;
+            }
+            let due = l.lag.values().any(|g| !g.shed && g.retry_at <= now)
+                || l.behind.values().any(|at| *at <= now);
+            due.then_some(i)
+        })
+        .collect()
+}
+
 /// The estimated bytes of the keys the per-target lag bound REFUSED to shed, over every slot: the
 /// `Lag` entries marked `refused` by `exec::LagAction::KeepLastTarget` and not since shed. Free, with
 /// the budget an argument, so the bound that stands in for the shed is unit-testable without a
@@ -6325,9 +6359,11 @@ impl Engine {
         }
     }
 
-    /// Periodic one-line activity summary and the keepalives of the connections the loop owns.
-    /// Leadership is not checked here any more (review A-06): the lock's own task beats its own
-    /// session and this reads, for free, what that task published.
+    /// Periodic one-line activity summary, the keepalives of the connections the loop owns, the
+    /// `lag_bytes_held` gauge, and the tick that gives a behind target's hold its END (see
+    /// [`lag_retry_due`]: the bound is asked on this tick, not only when a flush happens to run for
+    /// that view). Leadership is not checked here any more (review A-06): the lock's own task beats
+    /// its own session and this reads, for free, what that task published.
     async fn housekeeping(&mut self) -> Result<()> {
         if self.last_stats.0.elapsed() >= Duration::from_secs(60) {
             let now = self.metrics.snapshot();
@@ -6372,6 +6408,19 @@ impl Engine {
         // `exec::Dedup::lag_overflow`) — never a pause of the shared reader, which one behind
         // target may not cause. Cost (guard R3): one pass over the slots' lag entries per tick,
         // never per event, and it is this pass that publishes `lag_bytes_held`.
+        //
+        // The same tick is what gives the hold its END. `retry_lag` is reached from `live_begin`,
+        // i.e. only while a flush runs for that view, so a view that goes quiet while one of its
+        // targets is unreachable never asks the bound again: the kept keys stay, `lag_floor` goes on
+        // holding the saved position at them, and the bound that must not be "a wait on a party that
+        // may never return" becomes one. Only entries whose own retry time has come drive it, so
+        // `retry_at` stays the throttle (a cut target is not re-attempted per tick) and a healthy
+        // instance runs no extra round-trip here at all. The decisions still come only from
+        // `retry_lag`, after that target's own catch-up was attempted and failed (never before).
+        let due_lag = lag_retry_due(Instant::now(), &self.slots);
+        for i in due_lag {
+            self.retry_lag(i).await;
+        }
         Metrics::set(
             &self.metrics.gauges.lag_bytes_held,
             self.lag_held_bytes() as u64,
@@ -8911,10 +8960,19 @@ impl Engine {
                         .live
                         .as_ref()
                         .is_some_and(|l| l.targets.len() == 1 && l.targets[0] == t);
-                    match self
-                        .dedup
-                        .lag_overflow(held, g.held_since.elapsed(), last_maintained)
-                    {
+                    let action =
+                        self.dedup
+                            .lag_overflow(held, g.held_since.elapsed(), last_maintained);
+                    // The bound's decision, auditable (review R-01): who was asked, on what numbers,
+                    // and what came back. Debug level, one line per retry of a target that is behind,
+                    // never per event — the question a red asks here ("was this entry ever asked
+                    // again, and with what?") is a grep for the target, not a rerun with a probe.
+                    debug!(view = %name, target = %t, held_bytes = held,
+                        behind_for = ?g.held_since.elapsed(), budget = self.cfg.mem.lag_target_bytes,
+                        hold_max = ?self.cfg.lag_hold_max, next_retry = ?connect_retry_delay(g.failures),
+                        failures = g.failures, down = g.down, refused = g.refused, last_maintained,
+                        action = ?action, "lag bound: decided what this behind target keeps");
+                    match action {
                         // Its keys go, and it is reported: the memory one unreachable replica holds
                         // stays one replica's, and the saved position stops waiting for keys that
                         // are gone (`lag_floor` skips a shed entry) — so the outage of a
@@ -12078,6 +12136,80 @@ mod tests {
             refused_held_over(refused * 8, &slots),
             None,
             "a budget with room leaves the stream alone: guard S4 stays intact for the refused case too"
+        );
+    }
+
+    /// The cadence of the bound (R-01): what makes `housekeeping` ask `retry_lag` about a slot. It
+    /// is what gives the hold its end when the view itself has gone quiet — a behind target must be
+    /// decided on the tick, not only when unrelated work happens to arrive for its view — and the
+    /// `retry_at` filter is the throttle that keeps that from re-attempting a cut target per tick.
+    #[test]
+    fn lag_retry_due_asks_only_where_a_retry_is_owed() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let past = Instant::now() - Duration::from_secs(1);
+        let future = Instant::now() + Duration::from_secs(3600);
+        let entry = |retry_at: Instant, shed: bool| Lag {
+            units: UnitSet::default(),
+            partial: Vec::new(),
+            all: false,
+            since: Position {
+                file: "binlog.000003".to_string(),
+                pos: 42,
+            },
+            failures: 2,
+            retry_at,
+            down: false,
+            held_since: past,
+            shed,
+            refused: false,
+        };
+        // A target owed a retry, and one whose retry is still backing off.
+        let mut owed = live(&p, false, None);
+        owed.lag.insert("t1".to_string(), entry(past, false));
+        let mut backing_off = live(&p, false, None);
+        backing_off
+            .lag
+            .insert("t1".to_string(), entry(future, false));
+        // A target reported shed holds nothing and waits for an operator, so it is never asked.
+        let mut reported = live(&p, false, None);
+        reported.lag.insert("t1".to_string(), entry(past, true));
+        // A `behind` flag whose retry came with no refresh handing it units: `retry_lag` turns it
+        // into the entry the target is owed, so the tick must reach it.
+        let mut flagged = live(&p, false, None);
+        flagged.behind.insert("t1".to_string(), past);
+        let mut flagged_later = live(&p, false, None);
+        flagged_later.behind.insert("t1".to_string(), future);
+        // A frozen version (a source schema change under it) is maintained by nothing, so it is
+        // asked about nothing.
+        let mut frozen = live(&p, true, None);
+        frozen.lag.insert("t1".to_string(), entry(past, false));
+        // A view with nothing behind it: nothing owed, nothing asked.
+        let quiet = live(&p, false, None);
+        // A routine rebuild being swapped in: `live_begin` puts this same guard in front of its own
+        // call, so the tick must not decide a behind target's keys under a swap.
+        let mut swapping = slot(
+            Some(live(&p, false, None)),
+            Some(next(&p, pos("binlog.000002", 9), None)),
+        );
+        swapping.next.as_mut().unwrap().swapping = true;
+        let slots = [
+            slot(None, None),
+            slot(Some(owed), None),
+            slot(Some(backing_off), None),
+            slot(Some(reported), None),
+            slot(Some(flagged), None),
+            slot(Some(flagged_later), None),
+            slot(Some(frozen), None),
+            slot(Some(quiet), None),
+            swapping,
+        ];
+        assert_eq!(
+            lag_retry_due(Instant::now(), &slots),
+            vec![1, 4],
+            "only the slot owed a retry of kept keys and the one owed a behind flag are asked: a \
+             slot with no live version, a `retry_at` still backing off (the throttle: a cut target \
+             is never re-attempted per tick), a target already reported shed, a frozen version, a \
+             view with nothing behind and a swap in progress are all passed over"
         );
     }
 
