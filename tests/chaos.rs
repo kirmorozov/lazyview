@@ -1802,15 +1802,28 @@ fn tmap(t1: &Db) -> HashMap<String, Db> {
     [("t1".to_string(), t1.clone())].into()
 }
 
+/// The byte the engine's log has reached, taken as the marker a scenario's own window opens at.
+/// Together with [`log_tail`] this is how a report is attributed to a phase: a line printed before
+/// the fault was armed must never be able to satisfy an assertion about the fault.
+fn log_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
 /// The engine's own report that target `{target}` became too slow to keep up (T5 §3 row 8's
 /// declared observables, F2: the test names what proves the toxic landed): a supervisor retry on a
 /// write that `timed out`, a `writing to target {target}` / `write failed: target {target}` line,
 /// or a `slow flush` of seconds while the link is capped. Each is attributable to the armed
 /// toxics; none of them requires the target to have been declared behind.
-fn slow_target_reported(log_path: &std::path::Path, target: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(log_path) else {
-        return false;
-    };
+///
+/// Only the bytes appended after `off` are read, for the reason the fenced scenario states: the
+/// file is the whole process's life, and a `slow flush` from an earlier phase of the same run
+/// would otherwise be accepted as proof that the capped link landed. It is windowed from 2026-11-28
+/// (ruling (A), condition 1); before that this read the whole file. The `slow flush` arm is the one
+/// needle here that does not name the target — the engine logs it for the flush, not per target —
+/// so within a window it means "a flush was slow while this target was starved", which is the claim
+/// the armed `wait_until` makes and no more.
+fn slow_target_reported(log_path: &std::path::Path, target: &str, from_offset: u64) -> bool {
+    let text = log_tail(log_path, from_offset).unwrap_or_default();
     text.lines().any(|l| {
         (l.contains(target)
             && [
@@ -1822,6 +1835,34 @@ fn slow_target_reported(log_path: &std::path::Path, target: &str) -> bool {
             .any(|needle| l.contains(needle)))
             || l.contains("slow flush")
     })
+}
+
+/// The engine's own reports, inside the window that starts at byte `from_offset` of `log_path`,
+/// that writes to `target` fell behind: `mark_behind_targets` (`src/engine.rs:5890`) logs
+/// `writes to this target are behind` with `target = <name>` when a flush leaves a live target's
+/// entry over its byte budget, naming the bytes the stream moved past the position that flush
+/// applied and the budget they crossed — the numbers `fmt_snapshot` does not print and
+/// `lag_over_budget` is not the only witness of.
+///
+/// Measured at base seed 443255986223 (mariadb1011, supervisor off): 38 of these lines for the
+/// starved target while `lag_over_budget` stayed 0 for the whole run (`max_held_b = 0`, the only
+/// entries `all = true`, `kept_b = 0`), because #214's claim (`lag_subtract`) takes a dispatched
+/// catch-up's owed set out of the entry and a link that is *slow* rather than dead drains each debt
+/// inside its own round. So this is the report that survives the claim, and the counter is the one
+/// that does not; on a capped link the scenario starves the target either way.
+///
+/// The window is the whole point (ruling (A), condition 1): the file spans the process's life, so
+/// without `from_offset` one line from the initial build would satisfy an assertion about the
+/// starvation. That is also why [`slow_target_reported`] is windowed: the same weakness, the same
+/// fix.
+fn behind_reported(log_path: &std::path::Path, target: &str, from_offset: u64) -> Vec<String> {
+    let want = format!("target={target}");
+    log_tail(log_path, from_offset)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("writes to this target are behind") && l.contains(&want))
+        .map(|l| l.trim().to_string())
+        .collect()
 }
 
 /// The engine's own source DSN (the suite's least-privilege user included, as `start_engine`
@@ -2470,6 +2511,10 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     )
     .await?;
     let before = eng.snapshot();
+    // The window opens here, before the toxics are armed: everything this scenario has to prove
+    // about the starvation must be found in the bytes the engine writes from this point on, so a
+    // report from the initial build or from an earlier phase cannot stand in for the fault landing.
+    let log_off = log_len(&eng.log_path);
     for t in [
         Toxic::bandwidth(32, Dir::Upstream).named("bwu"),
         Toxic::bandwidth(32, Dir::Downstream).named("bwd"),
@@ -2493,7 +2538,7 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
             let lp = eng.log_path.clone();
             async move {
                 Ok(m.snapshot().lag_over_budget > before.lag_over_budget
-                    || slow_target_reported(&lp, tname))
+                    || slow_target_reported(&lp, tname, log_off))
             }
         },
     )
@@ -2537,8 +2582,51 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     )
     .await?;
     let d = eng.snapshot().since(&before);
+    // The two halves, and why they are what they are (ruling (A), deputy #5 2026-11-28, owner:
+    // phase 1 waits on nobody). The drain half is mandatory and unchanged. The lag half used to be
+    // `lag_over_budget >= 1` alone, which counts what the engine is *holding at the sampling
+    // instant*: with #214's claim in place (`lag_subtract` takes a dispatched catch-up's owed set
+    // out of the entry) a link that is slow rather than dead drains every debt inside its own
+    // round, so the engine is never sampled holding one — measured at base seed 443255986223 as
+    // `max_held_b = 0` and `max_retries_b = 0` over the whole run, `all = true` throughout, while
+    // the target was starved for real. The two arms now accepted beside the counter are the
+    // engine's own reports for this target inside the starvation window, and they are exactly the
+    // pair the armed `wait_until` above already accepts — which is the inconsistency that made this
+    // red: one shape of evidence for the wait, a stricter and different one for the assertion.
+    let behind = behind_reported(&eng.log_path, tname, log_off);
+    let window = log_tail(&eng.log_path, log_off).unwrap_or_default();
+    let budget_lines = window
+        .lines()
+        .filter(|l| l.contains("exceed their") && l.contains("byte budget"))
+        .count();
+    let caught_up = window
+        .lines()
+        .filter(|l| l.contains("target caught up") && l.contains(&format!("target={tname}")))
+        .count();
+    // Condition 2 of the ruling: the numbers a reader needs to judge the accepted arm themselves,
+    // printed whether or not the counter moved. `fmt_snapshot` does not carry `lag_over_budget`, and
+    // the engine's own lines name the bytes it held and the budget they crossed. `measured` writes to
+    // stderr, so the line is in the cargo log of a PASSING run too (a `ctx.log` line is captured and
+    // only printed on failure) — this is the file's own way of putting a fact in the record.
+    measured(format!(
+        "{sname}: MEASURED the starvation window (log byte {log_off} on): lag_over_budget +{} — what \
+         the engine was caught holding; {budget_lines} line(s) `the changes kept for this target \
+         exceed their N byte budget`; {} `writes to this target are behind` line(s) for {tname}{}; \
+         {caught_up} `target caught up` line(s); target_catchups +{}, units_refreshed +{}",
+        d.lag_over_budget,
+        behind.len(),
+        behind
+            .first()
+            .map(|l| format!(" (first: {l})"))
+            .unwrap_or_default(),
+        d.target_catchups,
+        d.units_refreshed,
+    ));
     ensure!(
-        d.target_catchups >= 1 && d.lag_over_budget >= 1,
+        d.target_catchups >= 1
+            && (d.lag_over_budget >= 1
+                || !behind.is_empty()
+                || slow_target_reported(&eng.log_path, tname, log_off)),
         "{sname}: neither the starvation lag nor the drain was observed: {}",
         fmt_snapshot(&d)
     );
