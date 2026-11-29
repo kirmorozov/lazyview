@@ -68,6 +68,17 @@ pub enum LagAction {
     /// the memory. The caller sheds that target's key sets alone and reports it; it never rebuilds
     /// the view (owner rule — an operator does, `_lazyview.rebuild = 1`).
     Shed,
+    /// Over both bounds, but shedding is refused: this is the last target the view still maintains,
+    /// and a view with no maintained target cannot be refreshed at all — the read of a materialized
+    /// table has no one left to answer it (`no target answered: no target`), every refresh of it and
+    /// of every view that reads it fails, and its rows end up answered with a whole-view rebuild,
+    /// which is the outcome the shed is meant to avoid. So the caller keeps the keys and marks the
+    /// entry: memory then stops being the per-target bound's job and becomes the aggregate one's,
+    /// which holds the binlog reader while the keys it refused to shed pass the instance's
+    /// `Config::mem.lag_hold_bytes` — the same backpressure that bounds the buffer of a building
+    /// version. A refused shed is counted (`lag_shed_declined`) and named in the log: a bound that
+    /// declines silently is not a bound.
+    KeepLastTarget,
 }
 
 /// The policy [`Dedup::lag_overflow`] decides with, carried in by the engine at startup
@@ -173,14 +184,27 @@ impl Dedup {
     /// wait — and past either the keys of that target alone are shed: an unreachable replica can
     /// then neither grow its own buffer without end nor, through the position that waits for those
     /// keys, outlive the source's binlog retention and force the full rebuild of every incremental
-    /// view the hold used to risk. `drop_refresh` (refused at config time until M2b's bounded sweep
-    /// lands) sheds at once, because there its target is answered by a refresh, not by a report.
-    pub fn lag_overflow(&self, kept: usize, behind_for: Duration) -> LagAction {
+    /// view the hold used to risk. `last_maintained` says whether this target is the last one the
+    /// view still maintains; over both bounds it turns the shed into
+    /// [`LagAction::KeepLastTarget`], because a view with no maintained target left cannot be
+    /// refreshed at all and its rows would be answered with a rebuild — the outcome the shed exists
+    /// to avoid. `drop_refresh` (refused at config time until M2b's bounded sweep lands) sheds at
+    /// once, because there its target is answered by a refresh, not by a report.
+    pub fn lag_overflow(
+        &self,
+        kept: usize,
+        behind_for: Duration,
+        last_maintained: bool,
+    ) -> LagAction {
         if self.lag.arm == crate::config::LagOverBudget::DropRefresh {
             return LagAction::Shed;
         }
         if kept > self.lag.target_bytes || behind_for >= self.lag.hold_max {
-            LagAction::Shed
+            if last_maintained {
+                LagAction::KeepLastTarget
+            } else {
+                LagAction::Shed
+            }
         } else {
             LagAction::Keep
         }
@@ -1040,24 +1064,43 @@ mod tests {
         });
         let s = std::time::Duration::from_secs;
         assert_eq!(
-            d.lag_overflow(1, s(1)),
+            d.lag_overflow(1, s(1), false),
             LagAction::Keep,
             "a target inside its share and the deadline is still owed these keys"
         );
         assert_eq!(
-            d.lag_overflow(4096, s(59)),
+            d.lag_overflow(4096, s(59), false),
             LagAction::Keep,
             "at the byte bound is not over it"
         );
         assert_eq!(
-            d.lag_overflow(4097, s(1)),
+            d.lag_overflow(4097, s(1), false),
             LagAction::Shed,
             "one target alone may not hold more than its own share of the buffer"
         );
         assert_eq!(
-            d.lag_overflow(1, s(60)),
+            d.lag_overflow(1, s(60), false),
             LagAction::Shed,
             "the hold is a bound with an end, never a wait on a party that may never return"
+        );
+        // The one case the shed cannot be carried out: with the last maintained target gone the view
+        // has no target left to read its materialized table from, so its rows would be answered with
+        // the whole-view rebuild the shed exists to avoid. The keys stay and the aggregate budget
+        // bounds them by holding the reader (engine: `refused_lag_over_budget`).
+        assert_eq!(
+            d.lag_overflow(4097, s(1), true),
+            LagAction::KeepLastTarget,
+            "shedding the last target a view maintains leaves it nothing to refresh against"
+        );
+        assert_eq!(
+            d.lag_overflow(1, s(60), true),
+            LagAction::KeepLastTarget,
+            "nor does the deadline alone take the last maintained target out"
+        );
+        assert_eq!(
+            d.lag_overflow(1, s(1), true),
+            LagAction::Keep,
+            "inside both bounds the last maintained target is treated like any other"
         );
         d.set_lag_policy(LagPolicy {
             arm: crate::config::LagOverBudget::DropRefresh,
@@ -1065,7 +1108,7 @@ mod tests {
             hold_max: std::time::Duration::MAX,
         });
         assert_eq!(
-            d.lag_overflow(1, s(0)),
+            d.lag_overflow(1, s(0), false),
             LagAction::Shed,
             "the refresh arm sheds at once: the refresh, not the kept keys, answers for it"
         );

@@ -347,7 +347,7 @@ async fn connect_wait(
             }
         }
         // Still unreachable after a whole policy run: wait one cap, shutdown-aware. Beat
-        // every second meanwhile (as `hold_for_builds` does): the cap equals the stall
+        // every second meanwhile (as `hold_reader` does): the cap equals the stall
         // limit, so an un-beaten wait of a whole cap would let `/livez` see a heartbeat as
         // old as the limit says the loop beats - and it does not (health_probe_transitions
         // samples the age while the database is unreachable). The wake every second is the
@@ -520,6 +520,28 @@ struct Lag {
     /// answered with a build of the live view (owner rule), not even by `retry_down`, which
     /// leaves every target that still has a `lag` entry alone.
     shed: bool,
+    /// The bound passed but the shed was refused: this was the last target the view still
+    /// maintained, so its keys stay ([`crate::exec::LagAction::KeepLastTarget`]). What bounds the
+    /// memory then is the aggregate one: while the keys of refused entries pass
+    /// `Config::mem.lag_hold_bytes` the reader is held ([`Engine::refused_lag_over_budget`]), the
+    /// same way a building version over its budget holds it. Counted in `lag_shed_declined` and
+    /// named once in the log, because a bound that declines without saying so is not a bound.
+    refused: bool,
+}
+
+/// Why the binlog reader is being held: which buffer that may not drop what it holds has passed its
+/// budget ([`Engine::reader_over_budget`]). Both holds are the same wait — nothing is read, the
+/// server's socket fills, the stream waits — and only the predicate, the line and the reason differ
+/// (`Engine::hold_reader`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderHold {
+    /// A building version's buffered changes over `Config::mem::build_hold_bytes`: dropping them
+    /// would cost the view a rebuild after its swap.
+    Builds,
+    /// The keys the per-target lag bound refused to shed over `Config::mem::lag_hold_bytes`
+    /// (`Engine::refused_lag_over_budget`): a target that is the last one its view maintains keeps
+    /// its keys, and they are bounded here rather than dropped.
+    RefusedLag,
 }
 
 /// Lowers `floor` to `p` when that is a known position older than it.
@@ -527,6 +549,28 @@ fn lower_pos(floor: &mut Position, p: Option<&Position>) {
     if let Some(p) = p.filter(|p| !p.file.is_empty() && **p < *floor) {
         *floor = p.clone();
     }
+}
+
+/// The estimated bytes of the keys the per-target lag bound REFUSED to shed, over every slot: the
+/// `Lag` entries marked `refused` by `exec::LagAction::KeepLastTarget` and not since shed. Free, with
+/// the budget an argument, so the bound that stands in for the shed is unit-testable without a
+/// database (unlike `retry_lag`, which decides it by attempting the target's own refresh).
+fn refused_lag_bytes(slots: &[Slot]) -> usize {
+    slots
+        .iter()
+        .filter_map(|s| s.live.as_ref())
+        .flat_map(|l| l.lag.values())
+        .filter(|g| g.refused && !g.shed)
+        .map(|g| units_bytes(&g.units, &g.partial))
+        .sum()
+}
+
+/// The refused bytes ([`refused_lag_bytes`]) when they pass `budget` — the predicate
+/// `Engine::hold_reader` waits on for [`ReaderHold::RefusedLag`]. Keys the bound did not refuse are
+/// not here: a target behind inside its own share never holds the reader (review R-01, guard S4).
+fn refused_held_over(budget: usize, slots: &[Slot]) -> Option<usize> {
+    let held = refused_lag_bytes(slots);
+    (held > budget).then_some(held)
 }
 
 /// Lowers `floor` to the oldest `since` among the changes kept for targets that are behind,
@@ -1517,7 +1561,7 @@ const STATS_PUBLISH_INTERVAL: u64 = 15;
 /// review R-01 / N-06), so the buffers of the engine cannot outgrow the container. A process
 /// with no limit gets the constants the engine carried before: 32 MiB for this queue and 256 MiB
 /// for each of the three holds below (`Config::mem.build_hold_bytes`, `.xa_hold_bytes`,
-/// `.lag_hold_bytes`, documented where they act: `hold_for_builds`, the unrouted rows of a
+/// `.lag_hold_bytes`, documented where they act: `hold_reader`, the unrouted rows of a
 /// prepared XA in `on_rows`, and the keys kept for targets that are behind, bounded per target
 /// by the executor hook `exec::Dedup::lag_overflow` (the arm `Config::lag_over_budget` names).
 const DRAIN_MAX_EVENTS: usize = 100_000;
@@ -1588,7 +1632,7 @@ struct SourceClock {
     /// growing from the last heartbeat, not the age of the epoch.
     head_ts: u64,
     /// The reader is connected and able to deliver: false while reconnecting, and while binlog
-    /// reading is held by a build's byte budget (`hold_for_builds`) — a source that keeps
+    /// reading is held by a build's byte budget (`hold_reader`) — a source that keeps
     /// writing while nothing is read is a growing lag, not a growing head.
     reading: bool,
     /// The queue a flush left draining still holds events the views have not been handed
@@ -5171,11 +5215,15 @@ impl Engine {
                 if !self.in_txn && flush {
                     self.flush_draining(&mut reader, &mut drained, &mut last_event)
                         .await?;
-                    // Once per flush, never per event: building versions over their budget hold
-                    // the reader until a build is applied.
-                    if self.builds_over_budget().is_some()
-                        && !self
-                            .hold_for_builds(
+                    // Once per flush, never per event: a buffer that may not drop what it holds
+                    // holds the reader instead, once it is over its own budget — a building version
+                    // until its build is applied, the keys the lag bound refused to shed until that
+                    // target answers.
+                    let hold = self.reader_over_budget();
+                    if let Some(reason) = hold {
+                        if !self
+                            .hold_reader(
+                                reason,
                                 &mut reader,
                                 &mut drained,
                                 &mut last_event,
@@ -5183,14 +5231,16 @@ impl Engine {
                                 shutdown,
                             )
                             .await?
-                    {
-                        break 'reconnect;
+                        {
+                            break 'reconnect;
+                        }
                     }
-                    // And no hold for the keys kept for a target that is behind: one target
-                    // that never comes back must never stop the shared reader, whose other
-                    // targets are healthy (review R-01, guard S4: any pause of the shared reader
-                    // for one target is a finding). That buffer is bounded per target where its
-                    // keys are consumed, by the executor hook `exec::Dedup::lag_overflow`.
+                    // And no hold for the keys kept for a target that is behind, as long as the bound
+                    // can act on them: one target that never comes back must never stop the shared
+                    // reader, whose other targets are healthy (review R-01, guard S4: any pause of
+                    // the shared reader for one target is a finding). That buffer is bounded per
+                    // target where its keys are consumed, by the executor hook
+                    // `exec::Dedup::lag_overflow`.
                 }
                 if !self.in_txn {
                     self.housekeeping().await?;
@@ -5421,15 +5471,20 @@ impl Engine {
         }
     }
 
-    /// Holds the binlog reader while [`Self::builds_over_budget`]: a building version cannot take
-    /// its buffered changes before its build is done, and dropping them would cost the view a
-    /// rebuild after the swap (owner rule: never). Nothing is read meanwhile, so the server's
-    /// socket fills and the stream waits; build results are taken, a due flush runs (applying a
-    /// finished build's changes is what lifts the hold), and the loop keeps beating (`/livez`)
-    /// and housekeeping. Called only after a flush, between transactions; counted once per hold
-    /// in `binlog_backpressure`. `Ok(false)`: shutdown was requested meanwhile.
-    async fn hold_for_builds(
+    /// Holds the binlog reader while one of the buffers that may not drop what it holds is over its
+    /// budget ([`Self::reader_over_budget`]). A building version cannot take its buffered changes
+    /// before its build is done, and dropping them would cost the view a rebuild after the swap
+    /// (owner rule: never); the keys the lag bound refused to shed ([`Self::refused_lag_over_budget`])
+    /// are the same case — a target that is the last one its view maintains keeps them, and dropping
+    /// them would leave the view with no target to read its materialized table from. Nothing is read
+    /// meanwhile, so the server's socket fills and the stream waits; build results are taken, a due
+    /// flush runs (applying a finished build's changes, or catching a refused target up, is what
+    /// lifts the hold), and the loop keeps beating (`/livez`) and housekeeping. Called only after a
+    /// flush, between transactions; counted once per hold in `binlog_backpressure`. `Ok(false)`:
+    /// shutdown was requested meanwhile.
+    async fn hold_reader(
         &mut self,
+        reason: ReaderHold,
         reader: &mut BinlogReader,
         drained: &mut Drained,
         last_event: &mut Instant,
@@ -5437,14 +5492,23 @@ impl Engine {
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<bool> {
         Metrics::add(&self.metrics.binlog_backpressure, 1);
-        let held = self.builds_over_budget().unwrap_or(0);
-        warn!(buffered_mib = held >> 20, "changes buffered for building views exceed their budget; binlog reading paused until a build is applied");
+        match reason {
+            ReaderHold::Builds => {
+                let held = self.builds_over_budget().unwrap_or(0);
+                warn!(buffered_mib = held >> 20, "changes buffered for building views exceed their budget; binlog reading paused until a build is applied");
+            }
+            ReaderHold::RefusedLag => {
+                let held = self.refused_lag_over_budget().unwrap_or(0);
+                warn!(buffered_mib = held >> 20, budget = self.cfg.mem.lag_hold_bytes,
+                    "the keys kept for behind targets the lag bound refused to shed exceed their budget; binlog reading paused until those targets catch up (one target behind never stops the reader while its keys fit: this is the last-maintained-target case, `lag_shed_declined`)");
+            }
+        }
         let since = Instant::now();
         // Freshness (review O-01): while the reader is held, the source keeps writing changes
         // nobody has read, so the stream is not at its head and a view's lag grows from here —
         // which is the number the "paused reader" alert reads.
         self.clock.reading = false;
-        while self.builds_over_budget().is_some() {
+        while self.reader_over_budget().is_some() {
             let tick = Instant::now() + Duration::from_secs(1);
             let wake = self.flush_deadline().map_or(tick, |d| d.min(tick));
             tokio::select! {
@@ -7186,6 +7250,33 @@ impl Engine {
         (held > self.cfg.mem.lag_hold_bytes).then_some(held)
     }
 
+    /// The estimated bytes kept for behind targets whose shed the per-target bound REFUSED
+    /// (`Lag::refused`, `exec::LagAction::KeepLastTarget`), when they exceed the aggregate budget
+    /// (`Config::mem.lag_hold_bytes`). This is what bounds the memory of the one case the per-target
+    /// bound cannot act on: the target over its share and past the hold's deadline is the last one
+    /// its view still maintains, and shedding it would leave the view with no target to read its
+    /// materialized table from (`no target answered: no target`), so its keys stay. A buffer that may
+    /// not drop what it holds is bounded the way the engine bounds every other one — by the stream:
+    /// while these bytes pass the budget the reader is held ([`Self::hold_reader`]), the same way a
+    /// building version over its budget is, and the source's socket fills instead of the engine's
+    /// memory growing. Only refused keys count here: the ordinary case of a target behind inside its
+    /// share never holds the reader (review R-01, guard S4).
+    fn refused_lag_over_budget(&self) -> Option<usize> {
+        refused_held_over(self.cfg.mem.lag_hold_bytes, &self.slots)
+    }
+
+    /// Which buffer that may not drop what it holds has passed its budget and must hold the binlog
+    /// reader, if any. Checked once per flush, never per event.
+    fn reader_over_budget(&self) -> Option<ReaderHold> {
+        if self.builds_over_budget().is_some() {
+            Some(ReaderHold::Builds)
+        } else if self.refused_lag_over_budget().is_some() {
+            Some(ReaderHold::RefusedLag)
+        } else {
+            None
+        }
+    }
+
     /// The budget of the changes kept for targets that are behind was passed: name it once. The
     /// bound itself acts separately and per target, at the site that consumes that target's keys
     /// (`retry_lag`, the executor hook `exec::Dedup::lag_overflow`) — this line is what tells an
@@ -7405,7 +7496,7 @@ impl Engine {
             .collect();
         ready.sort();
         // Changes buffered for building versions stay until their build is applied (never a
-        // rebuild); past their byte budget the reader waits instead (see `hold_for_builds`).
+        // rebuild); past their byte budget the reader waits instead (see `hold_reader`).
         // Builds, refreshes and lookups below must see every transaction read so far.
         let has_reads = !ready.is_empty()
             || self.dedup.core.pending_any()
@@ -8559,6 +8650,7 @@ impl Engine {
                 down: false,
                 held_since: Instant::now(),
                 shed: false,
+                refused: false,
             });
         }
         // A target flagged behind (`mark_behind_targets`) that this refresh applied to none of:
@@ -8580,6 +8672,7 @@ impl Engine {
                         down: false,
                         held_since: Instant::now(),
                         shed: false,
+                        refused: false,
                     },
                 );
             }
@@ -8725,6 +8818,7 @@ impl Engine {
                     down: false,
                     held_since: now,
                     shed: false,
+                    refused: false,
                 };
                 l.lag.entry(t).or_insert(seed);
             }
@@ -8746,56 +8840,6 @@ impl Engine {
                 continue;
             };
             let (plan, layout, name) = (l.plan.clone(), l.layout.clone(), l.name.clone());
-            // The bound that acts on the keys kept for THIS target, asked where they are consumed
-            // (review R-01, guard S4): the executor decides what one target behind costs, the
-            // engine carries that out for that target alone, and the shared binlog reader keeps
-            // serving the healthy ones. Cost (guard R3): one pass over one target's kept keys, at
-            // a site that already walks them, once per retry of that target; never per event.
-            let held = units_bytes(&g.units, &g.partial);
-            if self.dedup.lag_overflow(held, g.held_since.elapsed()) == crate::exec::LagAction::Shed
-            {
-                // Its keys go, and it is reported: the memory one unreachable replica holds stays
-                // one replica's, and the saved position stops waiting for keys that are gone
-                // (`lag_floor` skips a shed entry) — so the outage of a decommissioned target can
-                // no longer grow past `Config::lag_hold_max` into a purged binlog and a rebuild of
-                // every view, which is what the unbounded hold used to risk. Nothing is rebuilt:
-                // the target leaves `targets`, its state names the drop, and only an operator
-                // (`_lazyview.rebuild = 1`) brings its rows back.
-                g.units = UnitSet::default();
-                g.partial.clear();
-                g.all = false;
-                g.shed = true;
-                g.failures = g.failures.saturating_add(1);
-                g.retry_at = Instant::now() + connect_retry_delay(g.failures);
-                let was_owed = held > 0;
-                if was_owed {
-                    Metrics::add(&self.metrics.lag_keys_dropped, 1);
-                    warn!(view = %name, target = %t, held_bytes = held, budget = self.cfg.mem.lag_target_bytes,
-                    behind_for = ?g.held_since.elapsed(), hold_max = ?self.cfg.lag_hold_max,
-                    "the keys kept for this target passed its own budget and the hold's deadline: dropped, and this target is reported rather than held; rebuild it (`_lazyview.rebuild = 1`) when it is back");
-                    let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
-                    self.set_state(
-                    &name,
-                    &t,
-                    id,
-                    &hash,
-                    Some(&plan),
-                    "error",
-                    Some(
-                        "the keys kept for this target were dropped past its lag budget and the hold's deadline: rebuild this target (`_lazyview.rebuild = 1`)",
-                    ),
-                )
-                .await;
-                }
-                if let Some(l) = self.slots[i].live.as_mut() {
-                    l.targets.retain(|x| *x != t);
-                    l.lag.insert(t, g);
-                }
-                if was_owed {
-                    self.rebuild_routes();
-                }
-                continue;
-            }
             if g.shed {
                 // Reported already and holding nothing: a retry has no keys to apply, and a build
                 // of the live view is never the answer to a dropped key set (owner rule). It stays
@@ -8806,6 +8850,15 @@ impl Engine {
                 }
                 continue;
             }
+            // What one target behind costs is decided by the executor, at the site that consumes
+            // the keys (review R-01, guard S4) — and only AFTER this target's own catch-up has been
+            // attempted, never before (`mark_behind_targets` accounts every target a slow flush
+            // wrote as behind: asking first shed targets this very retry would have applied
+            // cleanly, and the last of them left the view without a maintained target to read its
+            // materialized table from). Cost (guard R3): one pass over one target's kept keys, at a
+            // site that already walks them, once per retry of that target; never per event.
+            let held = units_bytes(&g.units, &g.partial);
+            let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
             let mut d = ViewDirty {
                 units: g.units.clone(),
                 partial: g.partial.clone(),
@@ -8824,15 +8877,13 @@ impl Engine {
                     None,
                 )
                 .await;
-            let s = &mut self.slots[i];
-            let Some(l) = s.live.as_mut() else {
+            if self.slots[i].live.is_none() {
                 return;
-            };
+            }
             match r {
                 Ok(r) if r.failed.is_empty() => {
                     info!(view = %name, target = %t, "target caught up");
                     Metrics::add(&self.metrics.target_catchups, 1);
-                    let (id, hash) = (s.def_id, s.hash.clone());
                     self.set_state(&name, &t, id, &hash, Some(&plan), "ready", None)
                         .await;
                     // A target reported down was taken out of the version's targets; it is
@@ -8850,31 +8901,110 @@ impl Engine {
                     }
                 }
                 Ok(r) => {
+                    // The target's own write failed — its keys are still owed, so this is the one
+                    // place the bound may act on them. Its state row and the down report stay the
+                    // path a target that keeps failing takes (`LAG_MAX_FAILURES`): the bound does
+                    // not preempt them, it only decides about the kept keys.
                     g.failures += 1;
+                    let e = r.failed.into_iter().next().unwrap().1;
+                    let last_maintained = self.slots[i]
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.targets.len() == 1 && l.targets[0] == t);
+                    match self
+                        .dedup
+                        .lag_overflow(held, g.held_since.elapsed(), last_maintained)
+                    {
+                        // Its keys go, and it is reported: the memory one unreachable replica holds
+                        // stays one replica's, and the saved position stops waiting for keys that
+                        // are gone (`lag_floor` skips a shed entry) — so the outage of a
+                        // decommissioned target can no longer grow past `Config::lag_hold_max` into
+                        // a purged binlog and a rebuild of every view, which is what the unbounded
+                        // hold used to risk. Nothing is rebuilt: the target leaves `targets`, its
+                        // state names the drop, and only an operator (`_lazyview.rebuild = 1`)
+                        // brings its rows back.
+                        crate::exec::LagAction::Shed => {
+                            g.units = UnitSet::default();
+                            g.partial.clear();
+                            g.all = false;
+                            g.shed = true;
+                            let was_owed = held > 0;
+                            if was_owed {
+                                Metrics::add(&self.metrics.lag_keys_dropped, 1);
+                                warn!(view = %name, target = %t, held_bytes = held, budget = self.cfg.mem.lag_target_bytes,
+                                behind_for = ?g.held_since.elapsed(), hold_max = ?self.cfg.lag_hold_max,
+                                "the keys kept for this target passed its own budget and the hold's deadline: dropped, and this target is reported rather than held; rebuild it (`_lazyview.rebuild = 1`) when it is back");
+                                self.set_state(
+                                &name,
+                                &t,
+                                id,
+                                &hash,
+                                Some(&plan),
+                                "error",
+                                Some(
+                                    "the keys kept for this target were dropped past its lag budget and the hold's deadline: rebuild this target (`_lazyview.rebuild = 1`)",
+                                ),
+                            )
+                            .await;
+                            }
+                            if let Some(l) = self.slots[i].live.as_mut() {
+                                l.targets.retain(|x| *x != t);
+                            }
+                            if was_owed {
+                                self.rebuild_routes();
+                            }
+                        }
+                        // The bound passed but there is no other target to serve this view: with the
+                        // last one shed, the read of a materialized table has no one left to answer
+                        // it, every refresh of this view and of every view that reads it fails, and
+                        // its rows end up answered with the whole-view rebuild the shed exists to
+                        // avoid. So the keys stay and the aggregate budget takes over: while the
+                        // refused keys pass `Config::mem.lag_hold_bytes` the reader is held
+                        // ([`Engine::refused_lag_over_budget`]), the same backpressure a building
+                        // version over its budget gets. Counted and named once, never silent.
+                        crate::exec::LagAction::KeepLastTarget => {
+                            Metrics::add(&self.metrics.lag_shed_declined, 1);
+                            if !g.refused {
+                                g.refused = true;
+                                warn!(view = %name, target = %t, held_bytes = held, budget = self.cfg.mem.lag_target_bytes,
+                                behind_for = ?g.held_since.elapsed(), hold_max = ?self.cfg.lag_hold_max, aggregate = self.cfg.mem.lag_hold_bytes,
+                                "refused to shed the last maintained target of this view: no other target is left to read its materialized table from, so nothing was dropped and this target stays accounted behind until it answers; while the keys refused here pass the aggregate lag budget the binlog reader is held (lag_shed_declined) — bring this target back, or remove it from LAZYVIEW_TARGETS");
+                            }
+                        }
+                        // Inside its own share and inside the deadline: owed these keys, retried with
+                        // the usual backoff, and a target that keeps failing is reported down below.
+                        crate::exec::LagAction::Keep => {}
+                    }
                     // Reported down after LAG_MAX_FAILURES: excluded from the refresh's targets,
                     // its state shows the error, and it is retried here at the capped backoff.
                     // Its keys stay (owner rule: a traceable change is never answered with a
                     // rebuild), so `retry_lag` catches it up when it answers; `retry_down` only
-                    // builds targets that were never built on at all.
-                    let e = r.failed.into_iter().next().unwrap().1;
-                    if g.failures >= LAG_MAX_FAILURES && !g.down {
+                    // builds targets that were never built on at all. A refused shed skips this:
+                    // taking the last maintained target out of `targets` is what the refusal is
+                    // about, and `live_begin` already keeps a target with a `lag` entry out of the
+                    // refresh.
+                    if !g.shed && !g.refused && !g.down && g.failures >= LAG_MAX_FAILURES {
                         g.down = true;
-                        l.targets.retain(|x| *x != t);
+                        if let Some(l) = self.slots[i].live.as_mut() {
+                            l.targets.retain(|x| *x != t);
+                        }
                         self.target_down(i, &name, &t, Some(&plan), &e).await;
                         self.rebuild_routes();
                     }
                     g.retry_at = Instant::now() + connect_retry_delay(g.failures);
-                    // The keys go back into the lag map last: `l` borrows the slot, and
-                    // `target_down` and `rebuild_routes` above need `self` to itself.
                     if let Some(l) = self.slots[i].live.as_mut() {
                         l.lag.insert(t, g);
                     }
                 }
                 Err(e) => {
-                    // The sources could not be read: not this target's fault.
+                    // The sources could not be read: not this target's fault, so nothing is shed
+                    // for it either — the bound is only ever asked about a target whose own write
+                    // failed.
                     debug!(view = %name, target = %t, "retrying lagging target: {e:#}");
                     g.retry_at = Instant::now() + Duration::from_secs(1);
-                    l.lag.insert(t, g);
+                    if let Some(l) = self.slots[i].live.as_mut() {
+                        l.lag.insert(t, g);
+                    }
                 }
             }
         }
@@ -11859,6 +11989,7 @@ mod tests {
             down,
             held_since: Instant::now(),
             shed: false,
+            refused: false,
         }
     }
 
@@ -11887,6 +12018,66 @@ mod tests {
                 pos: 7
             },
             "the down target's `since` holds the saved position back"
+        );
+    }
+
+    /// The bound that stands in for the shed the executor refused (`exec::LagAction::KeepLastTarget`):
+    /// the keys the bound declined to drop are summed, they hold the binlog reader once they pass the
+    /// instance's aggregate lag budget and not below it, and what the bound kept (a target inside its
+    /// own share) or later shed (keys gone) holds nothing back. This is the memory bound of the one
+    /// case `retry_lag` may not shed — the last target a view maintains — so it is proven here rather
+    /// than with a live target the scenarios would have to keep unreachable for hours.
+    #[test]
+    fn refused_lag_bytes_bounds_only_what_the_bound_declined_to_shed() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut l = live(&p, false, None);
+        // Four integer unit keys: 4 * INT_KEY_BYTES at the engine's estimate.
+        let mut kept = UnitSet::default();
+        for i in 0..4 {
+            kept.ints.insert(crate::intset::from_i64(i));
+        }
+        let entry = |refused: bool, shed: bool| Lag {
+            units: kept.clone(),
+            partial: Vec::new(),
+            all: false,
+            since: Position {
+                file: "binlog.000003".to_string(),
+                pos: 42,
+            },
+            failures: 0,
+            retry_at: Instant::now(),
+            down: false,
+            held_since: Instant::now(),
+            shed,
+            refused,
+        };
+        // Two targets the bound refused to shed (each view's last maintained one), one it is still
+        // keeping, one shed already.
+        l.lag.insert("t1".to_string(), entry(true, false));
+        l.lag.insert("t2".to_string(), entry(true, false));
+        l.lag.insert("t3".to_string(), entry(false, false));
+        l.lag.insert("t4".to_string(), entry(true, true));
+        let slots = [slot(Some(l), None)];
+        let refused = 2 * 4 * INT_KEY_BYTES;
+        assert_eq!(
+            refused_lag_bytes(&slots),
+            refused,
+            "only the entries the bound refused to shed are the instance's problem"
+        );
+        assert_eq!(
+            refused_held_over(refused - 1, &slots),
+            Some(refused),
+            "past the aggregate budget the reader waits instead of the keys being dropped"
+        );
+        assert_eq!(
+            refused_held_over(refused, &slots),
+            None,
+            "at the budget is not over it, same as every other byte budget here"
+        );
+        assert_eq!(
+            refused_held_over(refused * 8, &slots),
+            None,
+            "a budget with room leaves the stream alone: guard S4 stays intact for the refused case too"
         );
     }
 

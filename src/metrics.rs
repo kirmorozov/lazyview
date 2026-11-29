@@ -72,6 +72,14 @@ counters!(
     // with `_lazyview.rebuild = 1`. What keeps one decommissioned replica from holding keys, and
     // the saved position, for hours.
     lag_keys_dropped,
+    // Times the per-target lag bound declined to shed (`exec::Dedup::lag_overflow`,
+    // `LagAction::KeepLastTarget`): the target it would have shed was the last one its view still
+    // maintains, and a view with no maintained target cannot read its materialized table at all, so
+    // its keys stay and the aggregate budget holds the reader instead
+    // (`Engine::refused_lag_over_budget`). How often the bound is prevented — once per retry of such
+    // a target, so a growing number with no catch-up is the stream starting to pay for one dead
+    // replica, which is what an operator needs to see.
+    lag_shed_declined,
     // Failed refresh attempts of live views (each retried with backoff, never a rebuild).
     refresh_errors,
     definition_reloads,

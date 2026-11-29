@@ -2627,8 +2627,21 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
 /// `items`-family views of [`chaos_specs`] over `Sizes::scaled()` ids: hundreds of them, KiB of
 /// kept keys) is dozens of times its budget. That is the plan's "a view many times larger than its
 /// budget": the buffer really passes its budget, and by a factor the test measures rather than
-/// claims. (The existing lag scenarios use 1 byte.)
+/// claims. It is the budget of ONE target (`LAZYVIEW_TEST_LAG_TARGET_BYTES`, what
+/// `exec::Dedup::lag_overflow` reads): the bound that acts is the per-target one, so that is the one
+/// the scenarios shrink. (The existing lag scenarios use 1 byte.)
 const LAG_PROOF_BUDGET: u64 = 16;
+
+/// The instance's AGGREGATE lag budget, named in both scenarios instead of left to the host's
+/// memory: far above anything either one produces, on purpose. The aggregate number is also what
+/// `mark_behind_targets` (#215) compares a flush's stream distance against to account the targets it
+/// wrote as behind — and these scenarios write to a cut target, so a flush takes seconds of connect
+/// retries while the writers keep the stream moving megabytes. Shrink the aggregate and every flush
+/// accounts every written target behind, which starves views that have nothing to do with the fault
+/// (measured on this branch: 67 `refresh failed: reading the materialized table: no target answered`
+/// and a view that never caught up, with nothing shed). That deferral's shape is its own finding
+/// (#335's follow-up), not what these scenarios test; here the aggregate only reports.
+const LAG_AGGREGATE_ABOVE_ALL: u64 = 1 << 30;
 
 /// One behind target's own share of the lag buffer, for the scenario that must NOT shed anything:
 /// far above what the writers can produce in the scenario's lifetime, so what is observed there is
@@ -2637,18 +2650,24 @@ const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 
 /// R-01 / M2, the KEEP half of the bound (`LAZYVIEW_LAG_OVER_BUDGET=pause`, the default): a target
 /// that is behind keeps the keys it is owed — and, the half the first version of this scenario did
-/// not check, **the healthy target keeps moving while it is**. The writers push a steady stream,
+/// not check, **the healthy target keeps working while it is**. The writers push a steady stream,
 /// the engine is shown keeping up on both links, `lv_<s>_t1` is cut at the edge
 /// (`reset_peer{timeout:300}`) and the writers keep going. The bound must then do two things and
-/// only two: the keys the behind target is owed are counted and reported far above the instance's
-/// aggregate budget (`lag_bytes_held`, `lag_over_budget`), and nothing is shed while that target is
+/// only two: the keys the behind target is owed are counted, eight times over the share the bound
+/// acts on (`lag_bytes_held` against [`LAG_PROOF_BUDGET`]), and nothing is shed while that target is
 /// inside its own share (`lag_target_bytes`) and the hold's deadline (`lag_hold_max`) —
-/// `lag_keys_dropped` stays 0. Above all, with one target unreachable and its buffer many times
-/// over budget, the applied position keeps advancing: the shared binlog reader is never held for
-/// one target (guard S4), so the healthy target is applied as the stream comes, not only after the
-/// fault is repaired. When the link returns, the behind target catches up from what it was kept
-/// (`target caught up` for t1, `target_catchups` >= 1, the buffer back to zero) and BOTH targets are
-/// exact, with no incremental view rebuilt.
+/// `lag_keys_dropped` and `lag_shed_declined` stay 0. Above all, with one target unreachable and its
+/// buffer many times over that share, the pipeline keeps working for the healthy target: `events`
+/// and `flushes` keep advancing while the cut holds, and when the writers stop with `t1` still cut,
+/// `t2` is exact against its oracle — the healthy target was applied as the stream came, not only
+/// after the fault was repaired (guard S4: the shared binlog reader is never held for one target).
+/// What it does NOT assert is that `applied` advances while `t1` is owed keys: `applied` is
+/// the position the engine can claim for every target at once, and `lag_floor` holds it at the oldest
+/// key set a behind target is still owed — the same claim the saved position makes, so a behind
+/// target holding its keys and a passing position are mutually exclusive by design. When the link
+/// returns, the behind target catches up from what it was kept (`target caught up` for t1,
+/// `target_catchups` >= 1, the buffer back to zero) and BOTH targets are exact, with no incremental
+/// view rebuilt.
 async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     let tag = "chaos_tgt_lag_bound";
     let db = ctx.new_db(tag).await?;
@@ -2671,7 +2690,7 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     }
     ov.push((
         "LAZYVIEW_TEST_LAG_HOLD_BYTES".to_string(),
-        LAG_PROOF_BUDGET.to_string(),
+        LAG_AGGREGATE_ABOVE_ALL.to_string(),
     ));
     // Nothing may be shed here: one target's share and the hold's deadline are both far above what
     // the writers produce, so this scenario observes the bound NOT firing for a target that is
@@ -2685,6 +2704,17 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         "3600000".to_string(),
     ));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    // The witness line the scenario's whole claim rests on, read from the engine's own config: the
+    // arm that keeps keys, one target's share, the hold's deadline and the aggregate. If this says
+    // `Shed`-side numbers, a green run below would prove nothing.
+    ctx.log(format!(
+        "{tag}: bound witness — arm={:?} target_bytes={} hold_max={:?} aggregate={}, nothing may be \
+         shed while t1 is behind",
+        eng.cfg.lag_over_budget,
+        eng.cfg.mem.lag_target_bytes,
+        eng.cfg.lag_hold_max,
+        eng.cfg.mem.lag_hold_bytes
+    ));
     let tmysql: HashMap<String, Db> = [
         ("t1".to_string(), t1.clone()),
         ("t2".to_string(), t2.clone()),
@@ -2721,17 +2751,20 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         &Toxic::reset_peer(300).on(Dir::Upstream).named("lagrst"),
     )
     .await?;
-    // The bound's reporting half acts: the keys the cut target is owed pass the instance's
-    // aggregate budget, which is what `lag_over_budget` and the gauge count.
+    // The keys the cut target is owed are counted, many times over the share that would make the
+    // bound act. `lag_over_budget` is not asserted here: it counts the AGGREGATE crossing, and the
+    // same number is what `mark_behind_targets` weighs a flush's stream distance against, so making
+    // it fire here would account every written target behind on every flush and starve views that
+    // have nothing to do with this fault (see [`LAG_AGGREGATE_ABOVE_ALL`]). The gauge is what
+    // `housekeeping` publishes from the same pass over the kept keys.
     wait_until(
-        "the keys kept for the cut target to pass their budget and be reported (the fault never \
-         landed, or nothing counts them)",
+        "the keys kept for the cut target to pass eight times the share the bound acts on (the \
+         fault never landed, or nothing counts them)",
         FAULT_BUDGET,
         || {
             let m = eng.metrics.clone();
             async move {
-                Ok(m.snapshot().lag_over_budget >= 1
-                    && lazyview::Metrics::get(&m.gauges.lag_bytes_held) > LAG_PROOF_BUDGET)
+                Ok(lazyview::Metrics::get(&m.gauges.lag_bytes_held) >= 8 * LAG_PROOF_BUDGET)
             }
         },
     )
@@ -2740,32 +2773,68 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     // buffer many times over budget, the shared reader keeps serving `t2` — the applied position
     // moves on while the behind target is still owed its keys. A pause of the reader for one target
     // (the shape of the first PR) stops this within a flush or two and the scenario goes red.
-    let moved = eng
-        .applied()
-        .expect("an applied position after the warm-up");
+    // What the shared reader is not held for, proven by the work rather than by the reported
+    // position. `applied` is the position the engine can claim for EVERY target (`pending_floor`,
+    // and `lag_floor` holds it at the oldest key set a behind target is still owed): while `t1` keeps
+    // the keys it is owed, the reported position may not pass the position it fell behind at — that
+    // is the invariant that makes the reported position and the one a restart resumes from the same
+    // claim, not a stall. So the guard shows up as the pipeline still working and the healthy target
+    // still exact: `events` and `flushes` keep advancing (a hold of the reader for one target stops
+    // both within a flush or two) and `t2` matches its oracle with the writers still running and
+    // `t1` still cut. What breaks each half: shedding a healthy target's keys -> the `lag_keys_dropped
+    // == 0` check below and the oracle; the reader or the flush stalling -> these counters; a view
+    // answered with a build instead of its kept keys -> `assert_no_rebuilds` at the end.
+    let base = eng.snapshot();
+    let t2only: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
     wait_until(
-        "the engine to keep applying for the healthy target while t1 is behind (one target behind \
-         may not stop the shared binlog reader)",
+        "the reader and the pipeline to keep working while t1 is behind (one target behind may not \
+         stop the shared binlog reader)",
         FAULT_BUDGET,
         || {
-            let a = eng.applied();
             let m = eng.metrics.clone();
-            let from = moved.clone();
+            let from = base.clone();
             async move {
-                Ok(a.as_ref().is_some_and(|a| a > &from)
-                    && lazyview::Metrics::get(&m.gauges.lag_bytes_held) > 0)
+                let d = m.snapshot().since(&from);
+                Ok(d.events > 0
+                    && d.flushes > 0
+                    && lazyview::Metrics::get(&m.gauges.lag_bytes_held) >= 8 * LAG_PROOF_BUDGET)
             }
         },
     )
     .await?;
+    let d = eng.snapshot().since(&before);
+    ctx.log(format!(
+        "{tag}: t1 behind and shed nothing — {} events, {} flushes since the cut, {} shed, {} B \
+         still held; applied {:?} (held at t1's position by design)",
+        d.events,
+        d.flushes,
+        d.lag_keys_dropped,
+        lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
+        eng.applied()
+    ));
+    eng.check_alive()?;
+    // The writers stop, `t1` stays cut: what the healthy target was owed over the whole stream is
+    // now a fixed amount, and this is the assertion the first version of the scenario tried to say
+    // with `applied` (which `lag_floor` pins at t1's position by design, so it cannot move while t1
+    // is owed its keys). `t2` exact against its oracle with the fault still in place says the flush
+    // served the target that answers — the shared reader was never held for one target, and the keys
+    // kept for the behind one starved nobody. It goes red if the reader or the flush stalls on t1.
+    stop_writers(ctx, tx, writers).await?;
     let mut c = db.conn().await?;
     let pos = server_position(&mut c).await?;
     drop(c);
-    let a = eng.applied();
-    ctx.log(format!(
-        "{tag}: t1 behind and shed nothing — server {pos}, applied {a:?}, held {} B",
-        lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held)
-    ));
+    wait_until(
+        "t2 to be exact with t1 still cut (the healthy target must be applied as the stream comes, \
+         not only after the fault is repaired)",
+        FAULT_BUDGET,
+        || {
+            let db = db.clone();
+            let specs = specs.clone();
+            let t2only = t2only.clone();
+            async move { Ok(check_views_targets(&db, &t2only, &specs).await.is_ok()) }
+        },
+    )
+    .await?;
     let d = eng.snapshot().since(&before);
     ensure!(
         d.lag_keys_dropped == 0,
@@ -2787,10 +2856,6 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         },
     )
     .await?;
-    stop_writers(ctx, tx, writers).await?;
-    let mut c = db.conn().await?;
-    let pos = server_position(&mut c).await?;
-    drop(c);
     eng.wait_applied(&pos, t_catchup()).await?;
     wait_until(
         "the keys kept for the behind target to drain to zero after its link was repaired",
@@ -2810,7 +2875,7 @@ async fn tgt_lag_bound_keeps_the_reader(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     );
     let d = eng.snapshot().since(&before);
     ensure!(
-        d.target_catchups >= 1 && d.lag_over_budget >= 1 && d.lag_keys_dropped == 0,
+        d.target_catchups >= 1 && d.lag_keys_dropped == 0 && d.lag_shed_declined == 0,
         "{tag}: the bound's keep half was not observed end to end: {}",
         fmt_snapshot(&d)
     );
@@ -2874,13 +2939,13 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     }
     ov.push((
         "LAZYVIEW_TEST_LAG_HOLD_BYTES".to_string(),
-        LAG_PROOF_BUDGET.to_string(),
+        LAG_AGGREGATE_ABOVE_ALL.to_string(),
     ));
     // One target's share far below what the writers produce, and a hold of two seconds: the bound
     // has to act on `t1` alone, on its own numbers, while the stream runs.
     ov.push((
         "LAZYVIEW_TEST_LAG_TARGET_BYTES".to_string(),
-        "16".to_string(),
+        LAG_PROOF_BUDGET.to_string(),
     ));
     ov.push(("LAZYVIEW_LAG_HOLD_MAX_MS".to_string(), "2000".to_string()));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
@@ -2933,9 +2998,13 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     .await?;
     let d = eng.snapshot().since(&before);
     ctx.log(format!(
-        "{tag}: t1 never returns — {} key set(s) shed, {} B still held",
+        "{tag}: t1 never returns — {} key set(s) shed, {} B still held, per-target budget {} B, \
+         aggregate {} B, hold_max {:?}",
         d.lag_keys_dropped,
-        lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held)
+        lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
+        eng.cfg.mem.lag_target_bytes,
+        eng.cfg.mem.lag_hold_bytes,
+        eng.cfg.lag_hold_max
     ));
     eng.check_alive()?;
     // The stream is still running and the healthy target is still being applied: the whole rest of
@@ -2990,7 +3059,7 @@ async fn tgt_lag_never_returns(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     .await?;
     let d = eng.snapshot().since(&before);
     ensure!(
-        d.lag_keys_dropped >= 1 && d.lag_over_budget >= 1,
+        d.lag_keys_dropped >= 1 && d.lag_shed_declined == 0 && d.events > 0 && d.flushes > 0,
         "{tag}: the bound was not observed end to end: {}",
         fmt_snapshot(&d)
     );
@@ -3071,7 +3140,6 @@ fn chaos_tgt_lag_drop_refresh_refused() {
         Ok(())
     });
 }
-
 
 /// #9 (§3): both sides fragmented at once — `slicer{average_size:1,size_variation:0,delay:2000µs}`
 /// upstream **and** downstream on every source link of the engine (the T3 role proxies: binlog,

@@ -395,8 +395,9 @@ impl Config {
                         "LAZYVIEW_LAG_OVER_BUDGET=drop_refresh is not yet: dropping the keys kept \
                          for a target that is behind costs that target a whole-view refresh, which \
                          needs the bounded sweep of 03-stream-refresh (PR D engine-sweep and PR E \
-                         sup-sweep) landed; until M2b adds it use pause (the default), which holds \
-                         the binlog reader instead"
+                         sup-sweep) landed; until M2b adds it use pause (the default), which keeps \
+                         the keys to LAZYVIEW_LAG_HOLD_MAX_MS and then sheds and reports that \
+                         target, leaving its rows to an operator (`_lazyview.rebuild = 1`)"
                     ),
                     _ => bail!("LAZYVIEW_LAG_OVER_BUDGET must be pause|drop_refresh"),
                 },
