@@ -7275,6 +7275,12 @@ impl Engine {
     /// (`Lag.units` + `Lag.partial`, at the `units_bytes` estimate). One pass over the slots' lag
     /// entries; called from `housekeeping` (which publishes it as the `lag_bytes_held` gauge) and
     /// from the per-target bound — never per event and never per flush on the event path.
+    ///
+    /// An entry whose `all` is set (the target is owed the whole view, not a key set: a whole-view
+    /// route or a short row image) contributes nothing to the estimate: its real cost is the read
+    /// and the re-apply, not a key set in memory, and the bound that ends it is the hold's deadline
+    /// (`Config::lag_hold_max`), not the per-target byte share. So the gauge is a floor for that
+    /// case, and a target left behind on a whole-view route is bounded by time.
     fn lag_held_bytes(&self) -> usize {
         let held: usize = self
             .slots
@@ -8728,6 +8734,17 @@ impl Engine {
         }
         for t in r.failed.iter().map(|(t, _)| t).chain(lagging) {
             if let Some(g) = l.lag.get_mut(t) {
+                // A target already reported shed is not owed these keys. It holds nothing by
+                // decision, its state row says rebuild it, and only an operator brings it back
+                // (`_lazyview.rebuild = 1`); handing it the refresh's units — what a target still
+                // owed keys gets — refills the buffer the bound had just dropped, keeps those bytes
+                // for the rest of the instance's life (`retry_lag` never re-decides a shed entry),
+                // and shows up as a `lag_bytes_held` that never drains after a target is gone.
+                // Measured here: 96 B of the last flush's units, re-added to a shed entry after all
+                // five behind targets of this view had been shed and reported.
+                if g.shed {
+                    continue;
+                }
                 g.units.extend(r.units.clone());
                 extend_partial(&mut g.partial, r.partial.clone());
                 g.all |= r.all;
@@ -8907,6 +8924,9 @@ impl Engine {
             // materialized table from). Cost (guard R3): one pass over one target's kept keys, at a
             // site that already walks them, once per retry of that target; never per event.
             let held = units_bytes(&g.units, &g.partial);
+            // `g.all` (the target is owed the whole view) is not in this number on purpose, same as
+            // in `lag_held_bytes`: a whole-view debt is not a key set in memory, and it is the
+            // deadline in `lag_overflow` that ends it, not the per-target byte share.
             let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
             let mut d = ViewDirty {
                 units: g.units.clone(),
