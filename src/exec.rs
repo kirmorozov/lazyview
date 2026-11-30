@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mysql_async::Conn;
@@ -55,6 +55,63 @@ pub struct Synced {
     pub refused: Vec<(u64, String)>,
 }
 
+/// What the executor's lag hook decided about the memory one target that is behind keeps
+/// ([`Dedup::lag_overflow`], review R-01 / guard S4: the overflow of that buffer is an executor
+/// hook, never a branch of the binlog reader loop — one target behind never stops the shared
+/// reader that the healthy targets are applied with, and never waits for the behind target either:
+/// lv-super's ruling of 2026-11-29, which retired the third action this enum used to have, "keep
+/// the keys because shedding them would leave the view with no maintained target", together with
+/// the reader hold that bounded it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LagAction {
+    /// Keep them: the target is inside its own byte share and inside the hold's deadline, so it is
+    /// still owed these units and `retry_lag` catches it up from what it has.
+    Keep,
+    /// Drop the kept key sets and hand the target a whole-view catch-up instead: what it is owed is
+    /// too big (or too old) to keep unit by unit, so the entry's units and partial keys go and
+    /// `all` takes their place — the streamed build ([`crate::Engine::lag_build`]) fills the target
+    /// in one pass, which is the same shape a brand-new target is filled in. The target stays one
+    /// of the view's: nothing here rebuilds the live view as a blocking step (owner rule) and nothing
+    /// waits for the target (lv-super ruling 2026-11-29).
+    ShedToBuild,
+    /// Stop waiting for this target: its WHOLE-VIEW debt has passed the hold's deadline too, which
+    /// means its catch-up build has not landed and will not — the target is not coming back. Its
+    /// debt goes, it leaves the view's `targets`, its state row names what was dropped and the one
+    /// thing an operator can do (`_lazyview.rebuild = 1`), and the reported position stops pinning
+    /// itself at a position a dead replica will never answer. This is the step that ends the freeze
+    /// `chaos_tgt_lag_never_returns_sheds_one_target` measures.
+    Release,
+}
+
+/// Which of a behind target's two debts is being put to the bound: the key sets its incremental
+/// catch-up is owed, or the whole view (whose catch-up is the streamed build). Same budget, same
+/// deadline, different thing to drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LagDebt {
+    /// Units and partial unit keys kept for an incremental catch-up.
+    Keys,
+    /// The single row of a global view, or the whole table of a view whose rows this target must
+    /// still be given ([`crate::Engine::lag_build`]'s fill).
+    WholeView,
+}
+
+/// The policy [`Dedup::lag_overflow`] decides with, carried in by the engine at startup
+/// ([`Dedup::set_lag_policy`]) so that the branch on `LAZYVIEW_LAG_OVER_BUDGET` lives on the
+/// executor interface rather than in the stream.
+#[derive(Debug, Clone, Copy)]
+pub struct LagPolicy {
+    /// The arm `Config::lag_over_budget` names.
+    pub arm: crate::config::LagOverBudget,
+    /// The bytes ONE target behind may keep (`Config::mem::lag_target_bytes`), never the instance's
+    /// aggregate: a replica that never comes back costs its own share, not the whole buffer's.
+    pub target_bytes: usize,
+    /// How long the keys kept for a behind target are held at all (`Config::lag_hold_max`). The
+    /// hold is a bound with an end, not a wait on a party that may never return: a decommissioned
+    /// replica, wrong credentials or a target DB down for hours must not be able to hold the
+    /// instance's memory and its saved position for longer than this.
+    pub hold_max: Duration,
+}
+
 /// The core and its targets, by definition id.
 pub struct Dedup {
     pub core: Core<Position>,
@@ -64,6 +121,10 @@ pub struct Dedup {
     gaps: HashMap<u64, Position>,
     /// Consecutive job failures per definition (the backoff of `backoff`).
     failures: HashMap<u64, u32>,
+    /// The bound that acts on the keys kept for targets that are behind, decided by
+    /// [`Self::lag_overflow`] (the engine sets it at startup, [`Self::set_lag_policy`]). Held
+    /// generously by default so a core built by hand (a test) keeps every key.
+    lag: LagPolicy,
     /// Definitions whose plan the core refused: they keep their `RouteT` routes and warn once,
     /// not on every `rebuild_routes` (retried each sync, warned the first time only).
     refused: std::collections::HashSet<u64>,
@@ -114,6 +175,11 @@ impl Dedup {
             waiting: std::collections::HashSet::new(),
             pending_replace: HashMap::new(),
             pending_remove: std::collections::HashSet::new(),
+            lag: LagPolicy {
+                arm: crate::config::LagOverBudget::default(),
+                target_bytes: usize::MAX,
+                hold_max: Duration::MAX,
+            },
             fed: 0,
             wake: None,
             shape_stale: std::collections::HashSet::new(),
@@ -128,6 +194,41 @@ impl Dedup {
     /// images keeps plans that read past them off the core ([`Self::layout_refusal`]).
     pub(crate) fn set_image_layouts(&mut self, layouts: &'static [crate::source::Skip]) {
         self.image_layouts = layouts;
+    }
+
+    /// The engine hands the lag bound's policy to the executor once, at startup, where it hands
+    /// over every other byte budget from `Config`.
+    pub fn set_lag_policy(&mut self, p: LagPolicy) {
+        self.lag = p;
+    }
+
+    /// The bound that acts on the memory ONE target that is behind keeps (review R-01): the engine
+    /// asks it where that memory is produced and consumed, so a target that never comes back costs
+    /// its own bytes and never the shared binlog reader, and never holds anyone waiting for it
+    /// either (lv-super ruling 2026-11-29). `kept` is what that target alone holds (at the engine's
+    /// estimate, [`crate::Engine`]'s `lag_entry_held`) and `behind_for` how long it has been owed
+    /// them. A target keeps its memory while it fits `LagPolicy::target_bytes` AND it is inside
+    /// `LagPolicy::hold_max` — the byte share bounds the buffer, the deadline bounds the wait — and
+    /// past either something goes: the key sets of an incremental catch-up are shed in favour of a
+    /// streamed whole-view fill ([`LagAction::ShedToBuild`]), and when what is owed is already that
+    /// whole view and its build has not landed either, the target is released
+    /// ([`LagAction::Release`]) instead of pinning the reported position for the life of the
+    /// process. An unreachable replica can then neither grow its own buffer without end nor, through
+    /// the position that waits for it, outlive the source's binlog retention and force the full
+    /// rebuild of every incremental view the hold used to risk. `drop_refresh` (refused at config
+    /// time until M2b's bounded sweep lands) decides at once, because there its target is answered
+    /// by a refresh, not by a report.
+    pub fn lag_overflow(&self, kept: usize, behind_for: Duration, debt: LagDebt) -> LagAction {
+        let over = kept > self.lag.target_bytes || behind_for >= self.lag.hold_max;
+        match (self.lag.arm, debt, over) {
+            (crate::config::LagOverBudget::DropRefresh, LagDebt::Keys, _) => LagAction::ShedToBuild,
+            (crate::config::LagOverBudget::DropRefresh, LagDebt::WholeView, _) => {
+                LagAction::Release
+            }
+            (_, _, false) => LagAction::Keep,
+            (_, LagDebt::Keys, true) => LagAction::ShedToBuild,
+            (_, LagDebt::WholeView, true) => LagAction::Release,
+        }
     }
 
     /// Whether `plan` runs on the core: its static route is Dedup.
@@ -1069,6 +1170,83 @@ mod tests {
                                              JOIN item_values v2 ON v2.key_id = l.parent_id JOIN \
                                              item_values v1 ON v1.item_id = i.id AND v1.key_id = 7 \
                                              GROUP BY l.parent_id, i.id";
+
+    /// The lag bound's two answers (review R-01): the keys kept for ONE target that is behind are
+    /// held while they fit its own share of the buffer AND it is inside the hold's deadline, and
+    /// shed past either. The byte half is what one replica behind may not exceed; the deadline is
+    /// what stops a target that never comes back from holding keys, and the saved position that
+    /// waits for them, for hours. `drop_refresh` sheds at once: its target is answered by a
+    /// refresh, which is the half M2b has to land.
+    #[test]
+    fn lag_overflow_keeps_inside_both_bounds_and_sheds_past_either() {
+        let mut d = dedup();
+        d.set_lag_policy(LagPolicy {
+            arm: crate::config::LagOverBudget::Pause,
+            target_bytes: 4096,
+            hold_max: std::time::Duration::from_secs(60),
+        });
+        let s = std::time::Duration::from_secs;
+        use crate::exec::LagDebt as D;
+        // The key sets of a target that is behind: the byte share bounds the buffer, the deadline
+        // bounds the wait, and past either the keys go in favour of a streamed fill.
+        assert_eq!(
+            d.lag_overflow(1, s(1), D::Keys),
+            LagAction::Keep,
+            "a target inside its share and the deadline is still owed these keys"
+        );
+        assert_eq!(
+            d.lag_overflow(4096, s(59), D::Keys),
+            LagAction::Keep,
+            "at the byte bound is not over it"
+        );
+        assert_eq!(
+            d.lag_overflow(4097, s(1), D::Keys),
+            LagAction::ShedToBuild,
+            "one target alone may not hold more than its own share of the buffer"
+        );
+        assert_eq!(
+            d.lag_overflow(1, s(60), D::Keys),
+            LagAction::ShedToBuild,
+            "the hold is a bound with an end, never a wait on a party that may never return"
+        );
+        // The whole-view debt (issue #335): the same two bounds, the same deadline, and past them the
+        // target is RELEASED. There is deliberately no "last maintained target" exception any more:
+        // keeping the keys of the only target a view still maintains was the case that held the
+        // shared binlog reader for one target's backlog, which #265 made illegal and lv-super's
+        // ruling of 2026-11-29 removed ("the bound SHEDS, it never holds the shared reader"). The
+        // view's rows are then answered by nobody until an operator brings the target back, which is
+        // what the release's state row and `lag_targets_released` say out loud.
+        assert_eq!(
+            d.lag_overflow(1, s(59), D::WholeView),
+            LagAction::Keep,
+            "a target owed the whole view is still waited for inside both bounds"
+        );
+        assert_eq!(
+            d.lag_overflow(1 << 20, s(1), D::WholeView),
+            LagAction::Release,
+            "a whole-view debt past the share ends the wait: it is the bigger buffer, not a exempt one"
+        );
+        assert_eq!(
+            d.lag_overflow(1, s(60), D::WholeView),
+            LagAction::Release,
+            "and the deadline ends it on its own, which is the freeze `never_returns` measures"
+        );
+        d.set_lag_policy(LagPolicy {
+            arm: crate::config::LagOverBudget::DropRefresh,
+            target_bytes: usize::MAX,
+            hold_max: std::time::Duration::MAX,
+        });
+        assert_eq!(
+            d.lag_overflow(1, s(0), D::Keys),
+            LagAction::ShedToBuild,
+            "the refresh arm sheds at once: the refresh, not the kept keys, answers for it"
+        );
+        assert_eq!(
+            d.lag_overflow(1, s(0), D::WholeView),
+            LagAction::Release,
+            "and the same arm releases a whole-view debt at once"
+        );
+    }
 
     #[test]
     fn routed_follows_the_access_plan() {

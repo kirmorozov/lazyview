@@ -95,6 +95,11 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
         "# HELP lazyview_inflight_rows Rows read from the sources and not yet written to every target (concurrent refreshes).\n# TYPE lazyview_inflight_rows gauge\nlazyview_inflight_rows {}",
         Metrics::get(&m.gauges.inflight_rows)
     );
+    let _ = writeln!(
+        out,
+        "# HELP lazyview_lag_bytes_held Estimated bytes of the keys kept for targets that are behind; compare it with the derived lag budget; the bound that acts is per target (lazyview_lag_keys_dropped counts the behind targets whose kept key sets were shed, so the streamed catch-up build fills the view instead; lazyview_lag_targets_released counts the behind targets released when even that build never landed and the reported position stopped waiting for them. Neither holds the binlog reader: only a building version over its byte budget does, and that wait is the build budget's, not a lagging target's).\n# TYPE lazyview_lag_bytes_held gauge\nlazyview_lag_bytes_held {}",
+        Metrics::get(&m.gauges.lag_bytes_held)
+    );
     // Per connection pool of the refresh supervisor (src/supervisor.rs).
     let pools = m.pool_gauges();
     if let Some(first) = pools.first() {
@@ -112,6 +117,26 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
                     p.values()[k].2
                 );
             }
+        }
+    }
+    // Per target the engine has reported down at least once (Part B, pg targets): 1 while none of
+    // its writes land — the changes are buffered for it and retried at the connect backoff — and 0
+    // once the owed set was written. The entry stays after the recovery so that "never down" and
+    // "was down" are told apart without a history query. The error CLASSES of the failed writes are
+    // the `lazyview_target_write_err_*_total` counters above.
+    let targets = m.target_states();
+    if !targets.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP lazyview_target_down 1 while no write to this target lands (its changes are buffered and retried); 0 once it answered and its owed rows were written.\n# TYPE lazyview_target_down gauge"
+        );
+        for (name, g) in &targets {
+            let _ = writeln!(
+                out,
+                "lazyview_target_down{{target=\"{}\"}} {}",
+                escape_label(name),
+                g.down as u64
+            );
         }
     }
     if let Some(p) = m.applied() {

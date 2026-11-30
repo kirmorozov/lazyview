@@ -396,9 +396,12 @@ pub struct ChaosRun<'a> {
 }
 
 impl ChaosRun<'_> {
-    /// Starts an engine of the run with the run's overrides plus a fresh health endpoint
-    /// (`engine.rs:251 free_local_addr()`, one per start) and records its log file: one file per
-    /// start, so every restart is covered by the WARN accounting (S2.7).
+    /// Starts an engine of the run with the run's overrides plus its own health endpoint and records
+    /// its log file: one file per start, so every restart is covered by the WARN accounting (S2.7).
+    ///
+    /// The endpoint gets port `0` (`super::engine::HEALTH_ADDR_ANY`), one per start, and the harness
+    /// reads the address it bound from the engine's log (issue #431: the old fresh-port allocator
+    /// released the number before the engine bound it, which is how another component came to own it).
     pub fn start_engine(&mut self) -> Result<Engine> {
         self.start_engine_with(&[])
     }
@@ -408,10 +411,9 @@ impl ChaosRun<'_> {
     /// the run itself keeps off (the notes for lv-super: the default budget is the more
     /// realistic rehearsal).
     pub fn start_engine_with(&mut self, extra: &[(&str, &str)]) -> Result<Engine> {
-        let addr = free_local_addr()?;
         let mut ov: Vec<(&str, &str)> = self.ov.to_vec();
         ov.extend_from_slice(extra);
-        ov.push(("LAZYVIEW_HEALTH_ADDR", addr.as_str()));
+        ov.push(("LAZYVIEW_HEALTH_ADDR", super::engine::HEALTH_ADDR_ANY));
         let eng = self.ctx.start_engine(self.src, &ov)?;
         self.logs.push(eng.log_path.clone());
         // Per-view `/stats` counters are per engine start (`engine.rs:24` a fresh `Metrics`):
@@ -1382,6 +1384,19 @@ pub fn grep_log(path: &PathBuf, needle: &str) -> Result<Option<String>> {
         .lines()
         .find(|l| l.contains(needle))
         .map(|l| l.chars().take(200).collect()))
+}
+
+/// The engine log's lines, once, for a witness that asks the same question of several views (one
+/// pass per view, one read of the file): the owner's rule on test waiting — poll through
+/// `wait_until`, never a sleep loop — covers reading a growing log file inside a loop as well.
+/// [`Self::grep_log`] is the one-line answer for a witness that asks once; `None` when the engine
+/// has not written the log yet, which is a witness that found nothing, not an error.
+pub fn log_lines(path: &PathBuf) -> Result<Option<Vec<String>>> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t.lines().map(str::to_string).collect())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read engine log {}", path.display())),
+    }
 }
 
 /// Waits until this engine has flushed every one of `specs` at least once, so `/stats` carries a

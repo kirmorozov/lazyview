@@ -763,6 +763,33 @@ pub struct BuildTarget<'a> {
 }
 
 /// Fills each target's shadow table from one streaming, non-locking read of the source.
+///
+/// `hold` is the engine's one leadership gate (the build task's `leader_holds`, handed over as a
+/// closure so this module stays free of the lock's types). It is asked once before the read and again
+/// before every chunk of INSERTs, because the shadow table IS a write to the target: a replaced
+/// instance that kept filling `<name>__lv_new` collides with the new leader's own build of that very
+/// table, and "no new writes until the lock is confirmed again" makes no exception for rows no reader
+/// can see yet. The swap under the fill always asked (ruling 2, A-06); the fill did not, and CI's
+/// `chaos_lock_blackhole_takeover` at seed 318559673185 caught the hole — that instance's streamed
+/// lag catch-up built and filled `w_total_amount@source` AFTER its lock had refused four lag
+/// refreshes (`mv_rows_inserted: 1`, `full_rebuilds: 1`). A refusal is an error rather than a partial
+/// fill: the caller records it as that target's failure and the lag path keeps the whole view owed, so
+/// the catch-up runs again once the lock answers.
+///
+/// [`leader_holds`]: crate::engine::leader_holds
+/// Why a build's fill stopped on the leadership gate, in the one wording every refusal of this gate
+/// shares: the words are the engine's [`crate::engine::LEADER_HOLD_WORDS`], so the sites cannot drift
+/// from what `is_leader_hold` matches (the engine's unit test
+/// `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds them). That match is what
+/// keeps a refusal out of `Lag::failures`, which reports a peer that does not answer and takes a
+/// healthy target down at `LAG_MAX_FAILURES`.
+pub(crate) fn fill_hold(name: &str, at: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}; the fill of `{name}` {at}",
+        crate::engine::LEADER_HOLD_WORDS
+    )
+}
+
 pub async fn fill(
     src: &mut Conn,
     plan: &ViewPlan,
@@ -771,7 +798,14 @@ pub async fn fill(
     name: &str,
     batch_rows: usize,
     metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64> {
+    if hold() {
+        return Err(fill_hold(
+            name,
+            "is left to the instance that holds the lock",
+        ));
+    }
     let shadow = crate::target::shadow_name(name);
     let sql = layout.source_sql(plan, None);
     // Read in pieces of a batch; each target splits them by its own limits.
@@ -798,6 +832,14 @@ pub async fn fill(
             buf.push(layout.normalize_source(r.unwrap()));
         }
         if buf.len() >= per || (done && !buf.is_empty()) {
+            // Asked again for every chunk, not only once for the build: the gate can close in the
+            // middle of a fill (the beat that finds the lock gone arrives on its own task), and a
+            // fill that started while the lock was believed must not put one more row into the
+            // shadow after that. The read itself is not a write and never was gated; every INSERT
+            // into `<name>__lv_new` is (ruling 1/A-06, and lv-super's order of 2026-11-28).
+            if hold() {
+                return Err(fill_hold(name, &format!("stopped after {total} row(s)")));
+            }
             for t in targets.iter_mut() {
                 // Plain INSERTs into the shadow, in the target's own dialect (T4.7): MySQL's
                 // `insert_rows` or the same statement bound by `PgConn::insert_rows` (T4.1).

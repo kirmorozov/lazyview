@@ -416,6 +416,17 @@ impl ViewDirty {
     }
 
     /// Adds everything buffered in `other` (e.g. to retry after a failed refresh).
+    ///
+    /// The counters come back with the buffer ([`Tally::merge_round`]). They are not debt — `tally` is
+    /// the round's own record of what it saw, and the engine's `publish_stats` reports the live
+    /// version's tally and then zeroes it — so a merge that skipped them un-reports the round for
+    /// good: the `reg_cascade_short_image_minimal` CI red at seed 340338447087 was a parent key update
+    /// charged `ViewDirty::short_image` on its round, answered by this branch's streamed rebuild, and
+    /// the round came back here. A charge nobody reports is indistinguishable from a row that was
+    /// never unreadable, and that counter is the operator's only signal that the binlog is delivering
+    /// images this view cannot read. `cache` is NOT folded here on purpose: its routes are a keyed
+    /// structure, not a sum, and the arms that must not lose it keep it in the buffer (the rule of
+    /// the engine's `kept_after_no_target_round`) instead.
     pub fn merge(&mut self, other: ViewDirty) {
         self.units.extend(other.units);
         if self.images.len() < other.images.len() {
@@ -436,6 +447,7 @@ impl ViewDirty {
         }
         self.all |= other.all;
         self.rebuild |= other.rebuild;
+        self.tally.merge_round(&other.tally);
     }
 
     /// Marks the target id `key`.
@@ -2636,6 +2648,47 @@ mod tests {
         assert!(
             r.units.contains(&[Datum::Int(4)])
                 || r.partial.iter().any(|s| s.contains(&[Datum::Int(4)]))
+        );
+    }
+
+    /// A round that comes back to the buffer brings its counters with it. `ViewDirty::take` leaves the
+    /// tally in the live version and hands the round a zeroed one, so every charge the round earns
+    /// after that — the `short_image()` of a parent key update arriving in a MINIMAL image — exists
+    /// only in the round. `publish_stats` reads the LIVE tally and zeroes it, so a `merge` that
+    /// skipped the tally's fields un-reported the round for good: that is the
+    /// `reg_cascade_short_image_minimal` CI red at seed 340338447087 (mysql80 and mysql2610 in shard
+    /// B, and the mariadb and advisory groups with it), whose charge went out with a round answered
+    /// by the streamed rebuild and came back through `take_back` → `merge`.
+    #[test]
+    fn a_round_merged_back_brings_its_counters() {
+        let mut live = ViewDirty::for_aliases(1);
+        let mut round = ViewDirty::for_aliases(1);
+        round.short_image();
+        round.tally.cascade_rows = 7;
+        round.rebuild = true;
+        live.merge(round);
+        assert_eq!(
+            live.tally.cascade_short_images, 1,
+            "the round's unreadable image is still counted after it is merged back: {live:?}"
+        );
+        assert_eq!(
+            live.tally.cascade_rows, 7,
+            "the sums of a merged round add, they do not vanish: {live:?}"
+        );
+        assert!(
+            live.rebuild,
+            "the round still asks for its rebuild: {live:?}"
+        );
+        // And the one-per-flush rule survives the merge: two rounds that each saw an unreadable image
+        // are still one flush's answer, because one flush of unreadable rows costs the view exactly
+        // one streamed rebuild — `short_image`'s own contract, and what accumulate.rs's other tests
+        // assert of a single round.
+        let mut again = ViewDirty::for_aliases(1);
+        again.short_image();
+        live.merge(again);
+        assert_eq!(
+            live.tally.cascade_short_images, 1,
+            "merging two rounds must not report two short images for one flush: {live:?}"
         );
     }
 
