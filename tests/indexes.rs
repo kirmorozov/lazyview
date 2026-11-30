@@ -241,6 +241,18 @@ fn expect_idx(case: &str, table: &str, got: &[Idx], declared: &[Decl]) -> Result
     Ok(())
 }
 
+/// The fragment `SHOW CREATE TABLE` must render for one declaration: the shape (c) probes, written
+/// once so the wait for the reconcile and the assertion on its result cannot drift apart.
+fn key_shape(d: &Decl) -> String {
+    if d.fulltext {
+        format!("FULLTEXT KEY `{}`", d.name)
+    } else if d.unique {
+        format!("UNIQUE KEY `{}`", d.name)
+    } else {
+        format!("KEY `{}`", d.name)
+    }
+}
+
 /// The rows of `information_schema.STATISTICS` for `t` (name, columns in `SEQ_IN_INDEX` order,
 /// unique, kind) — the query shape of tests/upsert.rs:103-123 plus `INDEX_TYPE` for FULLTEXT.
 async fn myf_idx(c: &mut Conn, t: &str) -> Result<Vec<Idx>> {
@@ -382,29 +394,92 @@ async fn myf_create_time(c: &mut Conn, t: &str) -> Result<Option<String>> {
     Ok(r.first().and_then(|x| x.first().cloned().flatten()))
 }
 
-/// The statement digests the server has really executed (performance_schema, on by default):
-/// the observable of the per-flavor online clauses (online-ddl-research.md item 2 — "always emit
-/// ALGORITHM/LOCK explicitly: they are ASSERTIONS"). `None` when performance_schema is not
-/// available on this server at all: a missing instrumentation is not a failed expectation, so the
-/// caller says so and checks the rest rather than blaming the engine.
-async fn myf_digests(c: &mut Conn, like: &str) -> Result<Option<Vec<String>>> {
-    let r = rows(
-        c,
-        &format!(
-            "SELECT DIGEST_TEXT FROM performance_schema.events_statements_summary_by_digest \
-             WHERE SCHEMA_NAME = DATABASE() AND DIGEST_TEXT LIKE {} ORDER BY LAST_SEEN",
-            q(like),
-        ),
+/// Where the server is writing its binlog right now: `(file, position)`. A case notes this before
+/// it provokes a DDL, so [`myf_binlog_ddl`] reads its own statements — `--test-threads=2` shares one
+/// server, and several cases call their view `item_totals`.
+///
+/// The family spells the statement twice: MySQL renamed `SHOW MASTER STATUS` to
+/// `SHOW BINARY LOG STATUS` in 8.2 and removed the old name in 8.4, MariaDB answers only the old
+/// one. `File` and `Position` are the first two columns of both.
+async fn myf_binlog_pos(c: &mut Conn) -> Result<(String, u64)> {
+    for stmt in ["SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"] {
+        if let Some(row) = rows(c, stmt).await.unwrap_or_default().into_iter().next() {
+            if let (Some(file), Some(pos)) = (
+                row.first().and_then(|v| v.clone()),
+                row.get(1)
+                    .and_then(|v| v.clone())
+                    .and_then(|v| v.parse().ok()),
+            ) {
+                return Ok((file, pos));
+            }
+        }
+    }
+    bail!(
+        "neither `SHOW BINARY LOG STATUS` nor `SHOW MASTER STATUS` answered: the server has no \
+           binlog to read the DDL from, which is the one thing this suite cannot run without"
     )
-    .await;
-    Ok(match r {
-        Ok(rows) => Some(
-            rows.into_iter()
-                .filter_map(|x| x.first().cloned().flatten())
-                .collect(),
-        ),
-        Err(_) => None,
-    })
+}
+
+/// The DDL the server really accepted for `` `<schema>``.`<table>` ``, as its binlog QUERY_EVENTs
+/// carry it: the statement text verbatim and schema-qualified, clauses and all.
+///
+/// This is the observable of the per-flavor online clauses (online-ddl-research.md item 2 — "always
+/// emit ALGORITHM/LOCK explicitly: they are ASSERTIONS"). The obvious one,
+/// `performance_schema.events_statements_summary_by_digest`, is DEAD on these servers: every MySQL
+/// flavor runs `--performance-schema=OFF` (docker-compose.test.yml:143 and friends, "without
+/// performance_schema (about 250 MiB of their ~900 MiB idle footprint; lazyview does not use it)"),
+/// so the digest table answers an EMPTY SET — indistinguishable from "the statement never ran".
+/// Measured: H5 died with "digests seen: []" in the same second the engine had converged the set
+/// online (`lvt_idx_h5_myjowz/engine-0.log`: "converged the declared indexes online"). The binlog
+/// needs nothing installed and nothing enabled: a DDL is a QUERY_EVENT with the text as the server
+/// accepted it (verified on the pinned `mysql:8.4.13`: ``ALTER TABLE `db`.`t` ADD INDEX i_v (v),
+/// ALGORITHM=INPLACE, LOCK=NONE``), it is read-only, and unlike the general log it needs no
+/// server-global switch that would drag every other case's statements into the same table.
+///
+/// `since` bounds the scan to this case's own window; a file the marker is not in (the log rotated
+/// meanwhile) is read whole, which the schema-qualified needle keeps unambiguous.
+async fn myf_binlog_ddl(
+    c: &mut Conn,
+    since: &(String, u64),
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>> {
+    let files = match rows(c, "SHOW BINARY LOGS").await {
+        Ok(r) => r,
+        // MariaDB spells it the old way.
+        Err(_) => rows(c, "SHOW MASTER LOGS").await?,
+    }
+    .into_iter()
+    .filter_map(|r| r.into_iter().next().flatten())
+    .collect::<Vec<_>>();
+    let needle = format!("`{schema}`.`{table}`").to_ascii_lowercase();
+    let start = files.iter().position(|f| f == &since.0).unwrap_or_default();
+    let mut out = Vec::new();
+    for f in &files[start..] {
+        // `FROM <pos>` wants a real event boundary: a marker made before a rotation is not one, and
+        // reading the file whole is the answer to that and to a fresh case that has no DDL yet.
+        let mut events = match (f == &since.0, since.1) {
+            (true, p) => rows(c, &format!("SHOW BINLOG EVENTS IN {} FROM {}", q(f), p))
+                .await
+                .unwrap_or_default(),
+            (false, _) => Vec::new(),
+        };
+        if events.is_empty() {
+            events = rows(c, &format!("SHOW BINLOG EVENTS IN {}", q(f))).await?;
+        }
+        for r in events {
+            // Log_name | Pos | Event_type | Server_id | End_log_pos | Info
+            let kind = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
+            let info = r.get(5).and_then(|v| v.clone()).unwrap_or_default();
+            if kind == "Query"
+                && info.to_ascii_lowercase().contains("alter table")
+                && info.to_ascii_lowercase().contains(&needle)
+            {
+                out.push(info);
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -487,21 +562,70 @@ fn eq_strs(v: &[String], want: &[&str]) -> bool {
 
 /// (a) "the user appends the follow-up statement to the same row's definition" — the H5/E1/E4/E5/E6
 /// trigger (whatever the Q1 storage turns out to be, the user's action is this UPDATE).
+/// The `_lazyview.id` of `view`'s definition row.
+///
+/// The suite must address a definition row by its `id`: `name` is the management user's column and
+/// the service never writes it (#320), so a row these tests insert (a `definition` only) carries
+/// `name = NULL` and `WHERE name = <view>` silently matches nothing — measured at `13cc180`, an
+/// append made that way changed zero rows, produced no binlog event, and the engine's reload and
+/// reconcile pass never ran (`lvt_idx_h5_*`: the engine log holds no definitions-table event).
+///
+/// The `id` comes from the view's state row ([`definition_id`], the way `tests/regressions/*` and
+/// `tests/migration.rs` resolve it), and while no state row exists yet — E4 appends to a view whose
+/// first build is still in flight — from the `CREATE VIEW <view>` text of the row itself.
+async fn def_id(c: &mut Conn, view: &str) -> Result<u64> {
+    if table_exists(c, "_lazyview_state").await.unwrap_or(false) {
+        if let Ok(id) = definition_id(c, view).await {
+            return Ok(id);
+        }
+    }
+    let quoted = format!("`{view}`");
+    let id: Option<i64> = typed_first(
+        c,
+        format!(
+            "SELECT `id` FROM `_lazyview` WHERE `definition` LIKE {} OR `definition` LIKE {} \
+             ORDER BY `id` LIMIT 1",
+            q(&format!("%CREATE VIEW {view} AS%")),
+            q(&format!("%CREATE VIEW {quoted} AS%")),
+        ),
+    )
+    .await?;
+    id.map(|v| v as u64)
+        .with_context(|| format!("no definition row for view `{view}`"))
+}
+
+/// Appends one follow-up statement to a live view's definition row — the user's own UPDATE, the
+/// shape docs/views.md documents. The row is addressed by `_lazyview.id`: see [`def_id`].
 async fn append_statement(c: &mut Conn, view: &str, decl: &str) -> Result<()> {
+    let id = def_id(c, view).await?;
     exec(
         c,
         &format!(
-            "UPDATE _lazyview SET definition = CONCAT(definition, '; ', {}) WHERE name = {}",
+            "UPDATE _lazyview SET definition = CONCAT(definition, '; ', {}) WHERE id = {id}",
             q(decl),
-            q(view),
         ),
     )
     .await
 }
 
-/// The `_lazyview_state` row of `(view, target)`; the wait is bounded and a timeout is reported as
-/// the expectation it is blocking.
-async fn settle(
+/// The state-row wait. The wait is bounded and a timeout is reported as the expectation it is
+/// blocking.
+///
+/// `fail_on_error` is the difference between the two promises a `ready` wait can carry. For a
+/// declaration that must be refused (E3, E10, E11) the row is not going to move by waiting, so an
+/// `error` row answers in a moment with its `last_error` instead of burning the budget. For a view
+/// the case has already seen refused and expects to come back (E12 (c): the user fixed the data,
+/// the reconcile's bounded retry converges it) the row LEGITIMATELY stays `error` between the fix
+/// and the pass that repairs it — `reconcile_declarations` retries on `supervisor::backoff`, and
+/// the case's promise is that this gap is bounded, not absent. There the fast answer is a false
+/// red: measured at `13cc180`, `idx_unique_violated_reports_and_survives` failed after 6.7 s on a
+/// row that had not had its next pass yet (`lvt_idx_e12_doucvh`: three attempts 2 s apart, then the
+/// test quit at its first sight of `error`).
+///
+/// The eight arguments are this loop's, not the suite's: [`settle`] and [`settle_recovers`] are the
+/// two callers use, and they name which of the two promises the case is making.
+#[allow(clippy::too_many_arguments)]
+async fn settle_state(
     eng: &mut Engine,
     c: &mut Conn,
     case: &str,
@@ -509,6 +633,7 @@ async fn settle(
     target: &str,
     want: &str,
     budget: Duration,
+    fail_on_error: bool,
 ) -> Result<StateRow> {
     let deadline = std::time::Instant::now() + budget;
     loop {
@@ -522,7 +647,7 @@ async fn settle(
             return Ok(row.clone());
         }
         // A view that is meant to be refused must not be sitting in `ready`, and vice versa.
-        if want == "ready" {
+        if want == "ready" && fail_on_error {
             if let Some(e) = mine.iter().find(|s| s.state == "error") {
                 bail!(
                     "{case} (c): the view is in `error`, so (c) can never hold: last_error = {:?}; \
@@ -541,23 +666,101 @@ async fn settle(
     }
 }
 
+/// [`settle_state`] with the fast answer on `error`: the wait for a view that is meant to be
+/// `ready` all along.
+async fn settle(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    view: &str,
+    target: &str,
+    want: &str,
+    budget: Duration,
+) -> Result<StateRow> {
+    settle_state(eng, c, case, view, target, want, budget, true).await
+}
+
+/// [`settle_state`] without it: the wait for a view the case has already seen refused, whose
+/// promise is that it converges on the next bounded pass. The timeout still names the last rows it
+/// saw, `error` and its `last_error` included.
+async fn settle_recovers(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    view: &str,
+    target: &str,
+    want: &str,
+    budget: Duration,
+) -> Result<StateRow> {
+    settle_state(eng, c, case, view, target, want, budget, false).await
+}
+
+/// Waits (bounded) for the MySQL-family index set of `view` on `target` to become
+/// `E ∪ declared`, as `SHOW CREATE TABLE` renders it, and returns that final read.
+///
+/// The converged set is an ASYNC promise of the engine: `reload_definitions` only marks the pass
+/// due, and it is the flush's `reconcile_declarations` that puts a declaration on the table (E4,
+/// E5, H5). A test that reads the set once after `settle` therefore races that pass and usually
+/// loses — measured: the read happened 1.6 s after the declaration was appended
+/// (`lvt_idx_h5_*`) while the pass still ran on the engine's clock. `settle` cannot cover it: the
+/// state row keeps saying `ready` across the whole gap, which is exactly why the row's own
+/// `building` write lives in the pass (`Engine::reconcile_declarations`).
+///
+/// Waiting is not a weakened assertion: the loop leaves on precisely the condition [`expect_idx`]
+/// and [`key_shape`] state, a table that never converges fails at `budget` with the observed set,
+/// `check_alive` fails the case at once if the engine died, and a view whose pass was REFUSED (the
+/// row went to `error`, e.g. E12's `1062`) is reported with the server's own reason instead of a
+/// bare "has no index".
+async fn wait_myf_idx(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    view: &str,
+    target: &str,
+    declared: &[Decl],
+    budget: Duration,
+) -> Result<(Vec<Idx>, String)> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        eng.check_alive()?;
+        let got = myf_idx(c, view).await?;
+        let ddl = myf_show_create(c, view).await?;
+        let rendered = declared.iter().all(|d| ddl.contains(&key_shape(d)));
+        if expect_idx(case, view, &got, declared).is_ok() && rendered {
+            return Ok((got, ddl));
+        }
+        if std::time::Instant::now() >= deadline {
+            let why = view_state(c, view)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .find(|s| s.target.as_deref().unwrap_or("source") == target)
+                .filter(|s| s.state == "error")
+                .and_then(|s| s.last_error)
+                .map(|e| format!(", and its state row says `error`: {e:?}"))
+                .unwrap_or_default();
+            bail!(
+                "{case} (c): `{view}` never converged to E ∪ declared within {budget:?}{why}: the \
+                 reconcile pass owed this view a pass and did not deliver it (the table carries \
+                 {got:?})"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// (c) on a MySQL-family target: the state row, then the resulting DDL — either the view is
 /// `ready` and `IDX = E ∪ declared`, or the case is a refusal and `last_error` names what it must
 /// name while the target's index set stays exactly `E`.
 async fn check_myf(eng: &mut Engine, c: &mut Conn, case: &Case, target: &str) -> Result<()> {
     if case.err.is_empty() {
         settle(eng, c, case.id, case.view, target, "ready", t_ready()).await?;
-        let got = myf_idx(c, case.view).await?;
+        // The set is waited for, not sampled: see [`wait_myf_idx`].
+        let (got, ddl) =
+            wait_myf_idx(eng, c, case.id, case.view, target, case.declared, t_ready()).await?;
         expect_idx(case.id, case.view, &got, case.declared)?;
-        let ddl = myf_show_create(c, case.view).await?;
         for d in case.declared {
-            let shape = if d.fulltext {
-                format!("FULLTEXT KEY `{}`", d.name)
-            } else if d.unique {
-                format!("UNIQUE KEY `{}`", d.name)
-            } else {
-                format!("KEY `{}`", d.name)
-            };
+            let shape = key_shape(d);
             ensure!(
                 ddl.contains(&shape),
                 "{} (c): SHOW CREATE TABLE must render {shape} ({}) — it renders:\n{ddl}",
@@ -984,6 +1187,12 @@ fn idx_declared_later_online() {
         let before = myf_idx(&mut sc, "item_totals").await?;
         let ct_before = myf_create_time(&mut sc, "item_totals").await?;
         let snap = eng.snapshot();
+        // (c)'s observable reads the binlog from here on, so it sees this case's DDL and not a
+        // concurrent case's (`--test-threads=2`, and `item_totals` is a name several cases share).
+        let since = myf_binlog_pos(&mut sc).await?;
+        let schema = scalar(&mut sc, "SELECT DATABASE()")
+            .await?
+            .with_context(|| "SELECT DATABASE() on the source")?;
 
         // (a) the user appends the follow-up statement to the same row's definition.
         append_statement(
@@ -1056,25 +1265,28 @@ fn idx_declared_later_online() {
                 .to_ascii_lowercase()
                 .contains("mariadb")
         };
-        match myf_digests(&mut sc, "%ALTER%item_totals%ADD%INDEX%").await? {
-            None => ctx.log(
-                "H5: performance_schema is not available on this server, so the online-clause \
-                 clause (ALGORITHM=/LOCK=NONE really reached the server) could not be observed",
-            ),
-            Some(alts) => {
-                let joined = alts.join("\n").to_ascii_lowercase();
-                ensure!(
-                    alts.iter().any(|a| {
-                        let a = a.to_ascii_lowercase();
-                        a.contains("algorithm=nocopy") || a.contains("algorithm=inplace")
-                    }) && joined.contains("lock=none"),
-                    "H5 (c): no online clause reached the server{}: expected an \
-                     `ALTER TABLE … ADD INDEX … ALGORITHM=INPLACE, LOCK=NONE` (MariaDB may answer \
-                     NOCOPY); digests seen: {alts:?}",
-                    if is_mariadb { " (MariaDB)" } else { "" },
-                );
-            }
-        }
+        let alts = myf_binlog_ddl(&mut sc, &since, &schema, "item_totals").await?;
+        let adds: Vec<String> = alts
+            .iter()
+            .filter(|a| {
+                let a = a.to_ascii_lowercase();
+                a.contains("add index")
+            })
+            .cloned()
+            .collect();
+        let joined = adds.join("\n").to_ascii_lowercase();
+        ensure!(
+            adds.iter().any(|a| {
+                let a = a.to_ascii_lowercase();
+                a.contains("algorithm=nocopy") || a.contains("algorithm=inplace")
+            }) && joined.contains("lock=none"),
+            "H5 (c): no online clause reached the server{}: expected an \
+             `ALTER TABLE … ADD INDEX … ALGORITHM=INPLACE, LOCK=NONE` (MariaDB may answer NOCOPY); \
+             the server binlogged these ALTERs on `{}.{}`: {alts:?}",
+            if is_mariadb { " (MariaDB)" } else { "" },
+            schema,
+            "item_totals",
+        );
         // The engine set E is untouched by the reconcile.
         for (n, cols, uniq, kind) in &before {
             ensure!(
@@ -1093,9 +1305,12 @@ fn idx_declared_later_online() {
 /// `happy · MYF + PG (fan-out) · MYF + MYF (two schemas)`
 /// (a) the `links` view of H6 with `targets = 'source,mysql2,pg'` + `CREATE INDEX i_amount ON
 /// links (amount);` and `CREATE INDEX i_id_name ON links (id, name);` (b) corpus `B` on the
-/// source; (c) every target's own table carries `E ∪ { i_amount (amount), i_id_name (id, name) }`,
-/// the PG instance's physical names being `links_i_amount` / `links_i_id_name`
-/// (src/target/postgres.rs:754-762); a target that is down does not block the others (the fan-out
+/// source; (c) every target's own table carries `E ∪ { i_amount (amount), i_id_name (id, name) }`.
+/// On the PostgreSQL seat the physical names follow the engine's naming rule
+/// (`Engine::decl_naming`, the same `{table}_{suffix}` form `create_index` uses for the engine's own
+/// keys): a name this seat's single view declares keeps the declared spelling, and the `{view}_`
+/// prefix appears when a second view of the same schema declares the same name — that collision is
+/// E7 (c)'s subject, not this case's. A target that is down does not block the others (the fan-out
 /// rule tests/targets.rs already asserts).
 ///
 /// CASE fix (deputy H7, 2026-11-24): (id, name) is **not** unique in corpus `B` — `items`
@@ -1153,7 +1368,18 @@ fn idx_fanout_all_targets_converge() {
         // not block it (the fan-out rule tests/targets.rs already asserts).
         settle(&mut eng, &mut c, "H7", "links", "b", "ready", t_ready()).await?;
         let mut cc = tb.conn().await?;
-        let got = myf_idx(&mut cc, "links").await?;
+        // The fan-out seat's set arrives on the same async pass as every other declaration's, so
+        // it is waited for rather than sampled once: see [`wait_myf_idx`].
+        let (got, _) = wait_myf_idx(
+            &mut eng,
+            &mut cc,
+            "H7",
+            "links",
+            "b",
+            H7_DECLARED,
+            t_ready(),
+        )
+        .await?;
         expect_idx("H7", "links", &got, H7_DECLARED)?;
         if let Some(e) = eng.exited() {
             bail!("H7 (c): the engine died while one target was unreachable: {e:?}");
@@ -1164,19 +1390,47 @@ fn idx_fanout_all_targets_converge() {
         if let Some(pgdb) = pgdb.as_ref() {
             eng.stop().await?;
             let mut c2 = src.conn().await?;
-            exec(&mut c2, "DELETE FROM _lazyview WHERE name = 'links'").await?;
+            drop_definition(&mut c2, "links").await?;
             let mut pg_spec = spec.clone();
             pg_spec.targets = Some("pg".to_string());
             add_views(&mut c2, std::slice::from_ref(&pg_spec)).await?;
             let mut eng2 = ctx.start_engine(&src, &ov_refs(&target_env(&[("pg", &pgdb.dsn)])))?;
             settle(&mut eng2, &mut c2, "H7", "links", "pg", "ready", t_ready()).await?;
             let client = pg::connect(&pgdb.dsn).await?;
-            let rows = pg_idx(&client, &pgdb.schema, "links").await?;
-            expect_idx("H7", "links", &rows, H7_DECLARED)?;
-            for want in ["links_i_amount", "links_i_id_name"] {
+            // The PostgreSQL seat converges on the same async pass, so the set is waited for
+            // ([`wait_myf_idx`]'s rule, applied to `pg_idx`): the state row says `ready` while the
+            // pass is still owed, and a single read of the set loses that race.
+            let deadline = std::time::Instant::now() + t_ready();
+            let rows = loop {
+                eng2.check_alive()?;
+                let rows = pg_idx(&client, &pgdb.schema, "links").await?;
+                if expect_idx("H7", "links", &rows, H7_DECLARED).is_ok() {
+                    break rows;
+                }
                 ensure!(
-                    rows.iter().any(|(n, ..)| n == want),
-                    "H7 (c) PG: the physical index `{want}` is missing: {rows:?}",
+                    std::time::Instant::now() < deadline,
+                    "H7 (c) PG: the PostgreSQL seat never converged to E ∪ declared within {:?}: \
+                     the table carries {rows:?}",
+                    t_ready(),
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            // The physical spelling of THIS seat's indexes is the engine's PostgreSQL naming rule
+            // (`Engine::decl_naming`): PostgreSQL names indexes per schema, so a name only this
+            // view declares keeps the spelling the user wrote, and a name a second view of the same
+            // schema also declares carries the `{view}_` prefix. This seat holds one view alone in
+            // its schema, so the declared spelling is what must be on the table — exactly what H1
+            // and H2 (c) PG read back, and the two expectations could never both hold otherwise. The
+            // prefixed half of the rule is covered too, by the case that can produce a collision:
+            // E7 (c) PG puts `i_total` under two views of one schema and asserts both survive with
+            // their own columns and no 42P07.
+            for d in H7_DECLARED {
+                ensure!(
+                    rows.iter().any(|(n, ..)| n == d.name),
+                    "H7 (c) PG: the seat of a view alone in its schema must carry `{}` as declared \
+                     (a name no other view of the schema declares is not renamed); it carries \
+                     {rows:?}",
+                    d.name,
                 );
             }
             drop(client);
@@ -1267,15 +1521,34 @@ const CASE_H8: Case = Case {
 // ---------------------------------------------------------------------------------------------
 
 /// Replaces the whole `definition` of a view (the user editing the row the way docs/views.md
-/// documents: an UPDATE on `_lazyview`).
+/// documents: an UPDATE on `_lazyview`). The row is addressed by `_lazyview.id`: see [`def_id`].
 async fn set_definition(c: &mut Conn, view: &str, def: &str) -> Result<()> {
+    let id = def_id(c, view).await?;
     exec(
         c,
         &format!(
-            "UPDATE _lazyview SET definition = {} WHERE name = {}",
-            q(def),
-            q(view)
+            "UPDATE _lazyview SET definition = {} WHERE id = {id}",
+            q(def)
         ),
+    )
+    .await
+}
+
+/// Removes `view`'s definition row (the management user deleting a view). Addressed by
+/// `_lazyview.id`: see [`def_id`].
+async fn drop_definition(c: &mut Conn, view: &str) -> Result<()> {
+    let id = def_id(c, view).await?;
+    exec(c, &format!("DELETE FROM _lazyview WHERE id = {id}")).await
+}
+
+/// Touches `view`'s definition row without changing its text: the reload must re-read the row and
+/// re-applies nothing when the shape already matches (E2 (c)). Addressed by `_lazyview.id`:
+/// see [`def_id`].
+async fn touch_definition(c: &mut Conn, view: &str) -> Result<()> {
+    let id = def_id(c, view).await?;
+    exec(
+        c,
+        &format!("UPDATE _lazyview SET updated_at = CURRENT_TIMESTAMP WHERE id = {id}"),
     )
     .await
 }
@@ -1416,11 +1689,7 @@ fn idx_declared_twice_is_idempotent() {
         );
         // (c) a repeated reconcile re-applies nothing: the shape already matches.
         let before = myf_create_time(&mut sc, "item_totals").await?;
-        exec(
-            &mut sc,
-            "UPDATE _lazyview SET updated_at = CURRENT_TIMESTAMP WHERE name = 'item_totals'",
-        )
-        .await?;
+        touch_definition(&mut sc, "item_totals").await?;
         tokio::time::sleep(Duration::from_millis(1200)).await;
         expect_idx(
             "E2",
@@ -1511,13 +1780,21 @@ fn idx_declared_during_inflight_build() {
             Duration::from_secs(120),
         )
         .await?;
-        // (c) exactly one live table with the declared index…
-        expect_idx(
+        // (c) exactly one live table with the declared index… (the version that was swapped in
+        // predates the appended declaration — it was built with the build's own `decl_hash` — so the
+        // declaration reaches it through the reconcile pass, on the engine's clock: waited for, see
+        // [`wait_myf_idx`].)
+        let (got, _) = wait_myf_idx(
+            &mut eng,
+            &mut sc,
             "E4",
             "item_totals",
-            &myf_idx(&mut sc, "item_totals").await?,
+            "source",
             CASE_H1.declared,
-        )?;
+            t_ready(),
+        )
+        .await?;
+        expect_idx("E4", "item_totals", &got, CASE_H1.declared)?;
         // …and no shadow/leftover side table at all (src/target/mod.rs:304-318).
         let sides = rows(
             &mut sc,
@@ -1709,8 +1986,16 @@ fn idx_drift_reconverges_without_report_only() {
                 Duration::from_secs(120),
             )
             .await?;
-            let got = myf_idx(&mut sc, "item_totals").await?;
-            expect_idx("E6", "item_totals", &got, CASE_H1.declared)?;
+            let (got, _) = wait_myf_idx(
+                &mut eng,
+                &mut sc,
+                "E6",
+                "item_totals",
+                "source",
+                CASE_H1.declared,
+                t_ready(),
+            )
+            .await?;
             ensure!(
             !got.iter().any(|(n, ..)| n == "hand_made"),
             "E6 (c): the hand-made index survived the reconcile — the engine reported instead of \
@@ -1796,11 +2081,9 @@ fn idx_name_collision_two_views() {
         if let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) {
             let pgdb = pg::new_pg_db(&server, "idx_e7_pg").await?;
             let mut c2 = src.conn().await?;
-            exec(
-                &mut c2,
-                "DELETE FROM _lazyview WHERE name IN ('v_items','v_ent')",
-            )
-            .await?;
+            for v in ["v_items", "v_ent"] {
+                drop_definition(&mut c2, v).await?;
+            }
             let mut p1 = s1.clone();
             let mut p2 = s2.clone();
             p1.targets = Some("pg".to_string());
@@ -2283,7 +2566,10 @@ fn idx_unique_violated_reports_and_survives() {
                 pg: false,
             };
             let c: &'static Case = Box::leak(Box::new(c));
-            settle(
+            // The row is in `error` right now (that was (c)'s first half); the promise of this leg
+            // is the bounded gap to the pass that repairs it, so this wait does not answer early
+            // on an `error` row (`settle_state`'s `fail_on_error`).
+            settle_recovers(
                 &mut eng,
                 &mut sc,
                 "E12",
@@ -2569,9 +2855,17 @@ fn idx_mdl_wait_does_not_stall_writes() {
         exec(&mut probe, "SET SESSION lock_wait_timeout = 5").await?;
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
+            // The view is `GROUP BY owner_id` (`SEL_TOTALS`), so the table carries ONE row per
+            // owner: `COUNT(*) WHERE owner_id = 3` can never be more than 1, and waiting for `>= 2`
+            // was red whatever the engine did (measured at the same head: the flush had already
+            // applied the three rows — `refreshed concurrently view=item_totals chunks=1`,
+            // `lvt_idx_mdl_exwgmb/engine-0.log:32`, 0.2 s after the INSERT — while this loop waited
+            // out its 60 s). What (c) promises is that the write REACHED the view, so the probe
+            // waits for the aggregate the INSERT must have moved: owner 3's total goes
+            // 7.75 (corpus `B`, row 4) → 11.50 (plus the inserted 3.75).
             let seen = scalar_i64(
                 &mut probe,
-                "SELECT COUNT(*) FROM item_totals WHERE owner_id = 3",
+                "SELECT COUNT(*) FROM item_totals WHERE owner_id = 3 AND total >= 11.5",
             )
             .await
             .map_err(|e| {
@@ -2582,7 +2876,7 @@ fn idx_mdl_wait_does_not_stall_writes() {
                      behind it",
                 )
             })?;
-            if seen >= 2 {
+            if seen >= 1 {
                 break;
             }
             ensure!(

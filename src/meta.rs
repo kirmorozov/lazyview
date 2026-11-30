@@ -1280,7 +1280,8 @@ mod tests {
                 definition,
                 targets: vec![SOURCE_TARGET.to_string()],
                 enabled: true,
-                rebuild: false,
+                // #320: `rebuild` is a counter, not a flag — 0 is "nothing served yet".
+                rebuild: 0,
             };
             (format!("{view}; {decl};"), row)
         };
@@ -1305,8 +1306,12 @@ mod tests {
                 .filter(|(t, c, _)| *t == DEFS && holds(c))
                 .map(|(_, c, _)| (*c).to_string()),
         );
+        // #320 turned `_lazyview_overview` into a function of the definitions schema (it joins the
+        // definitions table, which may live in a schema of its own), so the probe asks it the same
+        // way `ensure` does.
+        let overview = create_overview("ctl");
         home.extend(
-            [CREATE_STATE, CREATE_STATUS, CREATE_OVERVIEW]
+            [CREATE_STATE, CREATE_STATUS, overview.as_str()]
                 .iter()
                 .flat_map(|c| create_cols(c))
                 .filter(|c| holds(c)),

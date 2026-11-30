@@ -470,6 +470,15 @@ struct Target {
     opts: target::Opts,
     schema: String,
     conn: Option<target::Conn>,
+    /// #278 (MDL): the declared-index reconcile's OWN connection, never [`Target::conn`]. Online
+    /// DDL is the one statement of this feature that waits for someone else to finish, and the
+    /// wait forms a queue: while an `ALTER … ADD INDEX` waits for the table's exclusive metadata
+    /// lock, every later DML on that table queues behind it — on the flush thread's connection that
+    /// meant one declared index could stall every view's writes on the target
+    /// (`idx_mdl_wait_does_not_stall_writes`, 63 s of writes not reaching the view). It is also the
+    /// one statement that lowers the session's `lock_wait_timeout`
+    /// (`target::decls::mysql_apply`), which must not become the write session's.
+    ddl_conn: Option<target::Conn>,
     /// Statement limits and upsert syntax of this server (read with the connection).
     write: Option<mv::WriteOpts>,
     /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
@@ -478,6 +487,10 @@ struct Target {
     /// stalls the binlog loop for more than one connect timeout per period.
     retry_at: Option<Instant>,
     failures: u32,
+    /// [`Target::ddl_conn`]'s two, so a dead target costs the reconcile one connect timeout per
+    /// period without touching the write connection's fail-fast state.
+    ddl_retry_at: Option<Instant>,
+    ddl_failures: u32,
 }
 
 /// One connect attempt to a target (TCP + handshake), well inside the liveness window.
@@ -2974,10 +2987,13 @@ impl Engine {
                 opts: target::Opts::Mysql(src_opts.clone()),
                 schema: schema.clone(),
                 conn: None,
+                ddl_conn: None,
                 write: None,
                 sql_mode: None,
                 retry_at: None,
                 failures: 0,
+                ddl_retry_at: None,
+                ddl_failures: 0,
             },
         );
         for (name, dsn) in &cfg.targets {
@@ -2990,10 +3006,13 @@ impl Engine {
                     opts,
                     schema: ts,
                     conn: None,
+                    ddl_conn: None,
                     write: None,
                     sql_mode: None,
                     retry_at: None,
                     failures: 0,
+                    ddl_retry_at: None,
+                    ddl_failures: 0,
                 },
             );
         }
@@ -4554,6 +4573,75 @@ impl Engine {
             }
         }
         Ok(target.conn.as_mut().unwrap())
+    }
+
+    /// The declared-index pass's own connection to target `t` (#278, MDL): see [`Target::ddl_conn`]
+    /// for why this DDL never rides the flush thread's write connection. Same dial and the same
+    /// fail-fast parking as [`Engine::target_conn`], on its own counters, and the session the pass
+    /// needs ([`target::decls::prepare_session`]: the short `lock_wait_timeout`, so a metadata lock
+    /// costs this connection one short statement and the engine's backoff, never a queue the
+    /// target's writers stand in).
+    ///
+    /// Deliberately not `target_conn` with the write options: the pass sends DDL and reads
+    /// `information_schema`, it never batches rows, so it takes no `mv::WriteOpts` and no `sql_mode`
+    /// — a connection that cannot write is a connection that cannot stall a write.
+    async fn decl_conn(&mut self, t: &str) -> Result<&mut target::Conn> {
+        let metrics = self.metrics.clone();
+        let target = self.targets.get_mut(t).unwrap();
+        if target.ddl_conn.is_none() {
+            if let Some(at) = target.ddl_retry_at.filter(|at| *at > Instant::now()) {
+                bail!(
+                    "target {t} is unreachable for the declared index pass (next connection attempt in {:.1}s)",
+                    (at - Instant::now()).as_secs_f64()
+                );
+            }
+            let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
+                let mut c =
+                    connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
+                        .await?;
+                target::decls::prepare_session(&mut c, &metrics).await?;
+                Ok::<_, anyhow::Error>(c)
+            })
+            .await
+            {
+                Ok(r) => r.with_context(|| {
+                    format!("connecting to target {t} for the declared index pass")
+                }),
+                Err(_) => Err(anyhow!(
+                    "connecting to target {t} for the declared index pass: timed out after \
+                     {TARGET_CONNECT_TIMEOUT:?}"
+                )),
+            };
+            metrics.beat();
+            match r {
+                Ok(c) => {
+                    target.ddl_conn = Some(c);
+                    target.ddl_failures = 0;
+                    target.ddl_retry_at = None;
+                }
+                Err(e) => {
+                    target.ddl_failures += 1;
+                    target.ddl_retry_at =
+                        Some(Instant::now() + connect_retry_delay(target.ddl_failures));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(target.ddl_conn.as_mut().unwrap())
+    }
+
+    /// Drops the declared-index pass's connection after a statement failed on it: a server-side
+    /// refusal (it answered the statement, so it answered with a code) leaves the session sound and
+    /// the connection is kept — the next pass reuses it, and the reconcile's cadence is the
+    /// engine's backoff, not a reconnect. Anything else (a dropped link, a timeout) is not a
+    /// statement answer, and a pass must not build its next attempt on a connection the server may
+    /// have forgotten.
+    fn drop_decl_conn_on(&mut self, t: &str, e: &anyhow::Error) {
+        if server_code(e).is_none() {
+            if let Some(tg) = self.targets.get_mut(t) {
+                tg.ddl_conn = None;
+            }
+        }
     }
 
     /// Existing tables are reused per target: a ready state with the same definition hash and a
@@ -8596,27 +8684,38 @@ impl Engine {
                 let (kind, schema) = (td.kind, td.schema.clone());
                 // #278 (E7 (c) PG): computed before the connection borrow, which takes `&mut self`.
                 let naming = self.decl_naming(t, &name);
-                match self.target_conn(t).await {
+                // #278 (MDL): the pass's OWN connection (`Engine::decl_conn`), never
+                // `target_conn`. Online DDL waits for the table's exclusive metadata lock, and a
+                // pending exclusive request queues every later DML on that table behind it: sent on
+                // the flush thread's write connection, one declared index stopped every view's
+                // writes on the target (`idx_mdl_wait_does_not_stall_writes` measured 63 s of
+                // writes not reaching the view). Here the wait costs this connection's
+                // `MDL_WAIT_S` and nothing else; the writer keeps its own connection and keeps
+                // flowing, and the retry is the `MDL_PARK` below.
+                let r = match self.decl_conn(t).await {
                     Ok(conn) => {
-                        match target::decls::converge(
+                        target::decls::converge(
                             conn, kind, &schema, &name, &name, &layout, &decls, &metrics, &naming,
                         )
                         .await
-                        {
-                            Ok(target::decls::Outcome::Shadow) => shadow = true,
-                            Ok(target::decls::Outcome::Changed) => {
-                                info!(view = %name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
-                                changed = true;
-                            }
-                            Ok(target::decls::Outcome::Current) => {}
-                            Err(e) if target::decls::is_mdl_wait(&e) => {
-                                debug!(view = %name, target = %t, "declared index reconcile waits on a metadata lock: {e:#}");
-                                waits.push(t.clone());
-                            }
-                            Err(e) => errs.push((t.clone(), format!("{t}: {e:#}"))),
-                        }
                     }
-                    Err(e) => errs.push((t.clone(), format!("{t}: {e:#}"))),
+                    Err(e) => Err(e),
+                };
+                match r {
+                    Ok(target::decls::Outcome::Shadow) => shadow = true,
+                    Ok(target::decls::Outcome::Changed) => {
+                        info!(view = %name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
+                        changed = true;
+                    }
+                    Ok(target::decls::Outcome::Current) => {}
+                    Err(e) if target::decls::is_mdl_wait(&e) => {
+                        debug!(view = %name, target = %t, "declared index reconcile waits on a metadata lock: {e:#}");
+                        waits.push(t.clone());
+                    }
+                    Err(e) => {
+                        self.drop_decl_conn_on(t, &e);
+                        errs.push((t.clone(), format!("{t}: {e:#}")));
+                    }
                 }
             }
             if self.slots.get(idx).map(|s| s.def_id) != Some(def_id) {

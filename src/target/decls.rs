@@ -38,6 +38,30 @@ use crate::mv::Layout;
 /// retries later (MDL, online-ddl-research.md item 5).
 const MDL_WAIT_S: u64 = 2;
 
+/// Puts a connection into the shape the declared-index pass runs on: the DDL's short
+/// `lock_wait_timeout`, set **once at connect** so that every statement of the pass pays it — the
+/// index-set reads of `information_schema` included, not only the `ALTER`. The pass runs on a
+/// connection of its own (`Engine::decl_conn`) precisely because a metadata-lock wait must cost
+/// this session alone: on the flush thread's write connection the same wait stopped every view's
+/// writes on the target, and the lowered session value would have become the write session's.
+///
+/// [`mysql_apply`] sends the same statement again before it writes: the setting is a property of
+/// the statement's session, so a caller that hands this module some other connection gets the
+/// guarantee too, and the engine's connect-time call costs one statement per connection.
+pub(crate) async fn prepare_session(conn: &mut Conn, metrics: &Metrics) -> Result<()> {
+    match conn {
+        Conn::Mysql(c) => {
+            let sql = format!("SET SESSION lock_wait_timeout = {MDL_WAIT_S}");
+            mysql_stmt(c, "setting the reconcile lock wait", sql, metrics).await
+        }
+        // PostgreSQL has no `lock_wait_timeout` to lower: `CREATE INDEX CONCURRENTLY` never asks
+        // for the table-exclusive lock the MySQL-family statement does (its own
+        // `lock_timeout`-bounded steps are in `target::postgres::converge_declarations`), and the
+        // pass's reads are plain SELECTs, which a parked reader's lock does not queue behind.
+        Conn::Postgres(_) => Ok(()),
+    }
+}
+
 /// One declared index, in the shape it must have on the table. `parts` is the key as the target
 /// family's DDL renders it, produced by [`super::fit_key`] and therefore already budget-checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -492,7 +516,12 @@ fn group(rows: Vec<(String, Option<String>, i64, String, i64)>) -> Vec<Actual> {
 /// and the table is not held exclusively while it sleeps.
 const DDL_RETRY: crate::supervisor::Policy = crate::supervisor::Policy {
     name: "declared ddl",
-    attempts: 1,
+    // `Policy::attempts` counts the RETRIES after the first try, so this is one statement, sent
+    // once. It was `1` while the comment said "sent once", and that one extra retry was measured
+    // doubling the stall the policy exists to avoid (`lvt_idx_mdl_exwgmb`: two 2 s `ALTER … ADD
+    // INDEX` waits back to back per pass — 4 s of every 6 s with the flush loop inside the pass and
+    // the target's writes queued behind the pending exclusive MDL).
+    attempts: 0,
     base: std::time::Duration::from_millis(50),
     cap: std::time::Duration::from_millis(50),
     jitter: false,
