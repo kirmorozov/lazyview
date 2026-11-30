@@ -21,7 +21,7 @@ use super::*;
 
 use super::engineproc::{EngineProc, KillPoint, Rng, Scraped};
 use super::soakcheck::percentiles;
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 
 /// What one killed process took to come back, in seconds **from its spawn** (the owner's ruling:
 /// "process start" is the health port answering, and spawn→answer is the other half of that
@@ -224,7 +224,10 @@ pub async fn wait_flush_underway(e: &EngineProc, backlog: &Position, t: Duration
 /// at or past the target (the applied counter is only published once something has been applied, so
 /// a process that had nothing to write proves it through `_lazyview_status`).
 ///
-/// `/livez` is sampled on every poll of that wait, which is review item 20's measurement.
+/// `/livez` is sampled on every poll of that wait that has not yet seen the caught-up state,
+/// which is review item 20's measurement. The wait itself runs on the shared 50 ms helper
+/// ([`wait_until`]): two consecutive caught-up polls are the condition, so a process that merely
+/// flickers across the target once does not end the measurement.
 pub async fn recover(e: &mut EngineProc, src: &Db, t: Duration) -> Result<Times> {
     let boot_s = e.wait_startup(t).await?.as_secs_f64();
     let stream_s = e.wait_streaming(t).await?.as_secs_f64();
@@ -234,40 +237,56 @@ pub async fn recover(e: &mut EngineProc, src: &Db, t: Duration) -> Result<Times>
         c.disconnect().await.ok();
         p
     };
-    let t0 = Instant::now();
-    let mut red = false;
-    let mut rounds = 0;
-    loop {
-        let s = e.scrape().await?;
-        let saved = saved_position(src).await?;
-        let read = saved.as_ref().is_some_and(|p| *p >= target);
-        let applied = s.applied_position().as_ref().is_some_and(|p| *p >= target);
-        if s.gauge("streaming") == 1.0 && s.gauge("inflight_rows") == 0.0 && (read || applied) {
-            rounds += 1;
-            if rounds >= 2 {
-                break;
+    // The two consecutive-poll stability and the `/livez` sampling are measured state, so they
+    // live in thread-safe handles the poll closure owns on every call (the scenario futures are
+    // spawned `Send`, so `Cell`/`RefCell` are out: atomics and `Mutex`, the harness idiom); the
+    // 50 ms beat belongs to the shared helper.
+    let eng = &*e;
+    let rounds = std::sync::atomic::AtomicU32::new(0);
+    let red = std::sync::atomic::AtomicBool::new(false);
+    let last = std::sync::Mutex::new(String::from("no scrape yet"));
+    let saved = std::sync::Mutex::new(None::<Position>);
+    let (rounds, red, last, saved) = (&rounds, &red, &last, &saved);
+    wait_until("the engine to catch up to the source", t, || {
+        let (eng, src, target, rounds, red, last, saved) =
+            (eng, src, target.clone(), rounds, red, last, saved);
+        async move {
+            let s = eng.scrape().await?;
+            let sv = saved_position(src).await?;
+            let read = sv.as_ref().is_some_and(|p| *p >= target);
+            let applied = s.applied_position().as_ref().is_some_and(|p| *p >= target);
+            *last.lock().unwrap_or_else(|e| e.into_inner()) = s.state_line();
+            *saved.lock().unwrap_or_else(|e| e.into_inner()) = sv;
+            if s.gauge("streaming") == 1.0 && s.gauge("inflight_rows") == 0.0 && (read || applied) {
+                rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if rounds.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
+                    return Ok(true);
+                }
+            } else {
+                rounds.store(0, std::sync::atomic::Ordering::Relaxed);
             }
-        } else {
-            rounds = 0;
+            if eng.get("/livez", false).await?.0 != 200 {
+                red.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(false)
         }
-        if e.get("/livez", false).await?.0 != 200 {
-            red = true;
-        }
-        ensure!(
-            t0.elapsed() < t,
-            "{} never caught up to {target} within {t:?} (last: {}; saved: {saved:?}); log tail:\n{}",
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "{} never caught up to {target} within {t:?} (last: {}; saved: {:?}); log tail:\n{}",
             e.label,
-            s.state_line(),
+            *last.lock().unwrap_or_else(|e| e.into_inner()),
+            *saved.lock().unwrap_or_else(|e| e.into_inner()),
             e.log_tail(15)
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        )
+    })?;
     e.wait_ready(t).await?;
     Ok(Times {
         boot_s,
         stream_s,
         catch_s: e.spawned_at.elapsed().as_secs_f64(),
-        livez_red: red,
+        livez_red: red.load(std::sync::atomic::Ordering::Relaxed),
     })
 }
 
@@ -312,72 +331,92 @@ pub async fn saved_position_on(conn: &mut Conn) -> Result<Option<Position>> {
 /// Waits until `/proc` says the process is stopped, i.e. the `SIGSTOP` was actually delivered. A
 /// process read a moment after `freeze` can still be `R` (or `D` in a syscall), and a "pull the
 /// plug" mode that measures a takeover from a host that is not yet dead measures nothing — so the
-/// scenario waits, and fails loudly if the stop never lands.
+/// scenario waits on the shared 50 ms helper, and fails loudly if the stop never lands.
 pub async fn wait_frozen(pid: u32, t: Duration) -> Result<()> {
-    let t0 = Instant::now();
-    loop {
-        let st = engineproc::proc_state(pid);
-        if st == Some('T') {
-            return Ok(());
+    let last = std::sync::atomic::AtomicU8::new(0);
+    let last = &last;
+    wait_until(&format!("pid {pid} to be stopped"), t, || {
+        let last = &*last;
+        async move {
+            let st = engineproc::proc_state(pid);
+            if let Some(s) = st {
+                last.store(s as u8, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(st == Some('T'))
         }
-        ensure!(
-            t0.elapsed() < t,
-            "pid {pid} is in state {st:?}, not stopped, {t:?} after SIGSTOP: this mode measures \
+    })
+    .await
+    .with_context(|| {
+        let seen = match last.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            b => Some(char::from(b)),
+        };
+        format!(
+            "pid {pid} is in state {seen:?}, not stopped, {t:?} after SIGSTOP: this mode measures \
              nothing"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+        )
+    })
 }
 
 /// Waits until a position *persisted* in `_lazyview_status` is past `since`, and returns it. The
 /// point a crash-loop kill must land after: `applied_position` moves before the row is written, so
 /// a kill placed on the counter can land in the window where the instance applied events nobody has
-/// recorded yet — which is the tail this mode measures rather than the fact it asserts.
+/// recorded yet — which is the tail this mode measures rather than the fact it asserts. Polls on
+/// the shared 50 ms helper.
 pub async fn wait_position_saved(
     db: &Db,
     since: &Option<Position>,
     t: Duration,
 ) -> Result<Position> {
     let began = since.clone();
-    let t0 = Instant::now();
-    loop {
-        let now = saved_position(db).await?;
-        if let Some(p) = now.clone() {
-            if began.as_ref().is_none_or(|b| p > *b) {
-                return Ok(p);
-            }
+    let last = std::sync::Mutex::new(None::<Position>);
+    let last = &last;
+    wait_until("a saved position to advance", t, || {
+        let (db, began, last) = (db, began.clone(), last);
+        async move {
+            let now = saved_position(db).await?;
+            let advanced = now
+                .as_ref()
+                .is_some_and(|p| began.as_ref().is_none_or(|b| p > b));
+            *last.lock().unwrap_or_else(|e| e.into_inner()) = now;
+            Ok(advanced)
         }
-        ensure!(
-            t0.elapsed() < t,
-            "no position save advanced {began:?} within {t:?} (the row still holds {now:?})"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "no position save advanced {began:?} within {t:?} (the row still holds {:?})",
+            *last.lock().unwrap_or_else(|e| e.into_inner())
+        )
+    })?;
+    let p = saved_position(db)
+        .await?
+        .context("a position was saved past the wait, then the row read empty")?;
+    Ok(p)
 }
 
 /// Waits until `table` is there — the point a swap can actually land on. A scenario that induces a
 /// swap holds a lock on a *live* view table (plan §2 M1: a flush blocked mid-swap with its target
 /// transaction open), and a process killed before its first build has no table to swap into: there
-/// the wait fails loudly instead of a lock on a missing table reading as a swap.
+/// the wait fails loudly instead of a lock on a missing table reading as a swap. Polls on the
+/// shared 50 ms helper.
 pub async fn wait_table(db: &Db, table: &str, t: Duration) -> Result<()> {
-    let until = Instant::now() + t;
-    loop {
-        let ok = {
+    wait_until(&format!("`{table}` to appear in `{}`", db.name), t, || {
+        let (db, table) = (db, table.to_string());
+        async move {
             let mut c = db.conn().await?;
-            let r = table_exists(&mut c, table).await;
+            let r = table_exists(&mut c, &table).await;
             c.disconnect().await.ok();
-            r?
-        };
-        if ok {
-            return Ok(());
+            r
         }
-        ensure!(
-            Instant::now() < until,
+    })
+    .await
+    .with_context(|| {
+        format!(
             "`{table}` never appeared in `{}` within {t:?} — nothing to swap into",
             db.name
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        )
+    })
 }
 
 /// `(rows, checksum)` of `from` — a table name or a `(SELECT …) x` — with every column cast to text

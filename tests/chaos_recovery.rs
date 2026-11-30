@@ -491,41 +491,59 @@ fn m2_pull_the_plug_sigstop_takeover() {
             ),
         );
 
-        // A-06 condition 3: the replaced instance that is still alive writes nothing.
+        // A-06 condition 3: the replaced instance that is still alive writes nothing. Done is the
+        // process leaving on its own or its own lock task publishing the fence verdict; the wait is
+        // the shared 50 ms helper, and the assertion (its write counters must not move) runs on
+        // every poll, so a violation fails at once instead of at the deadline.
         old.resume()?;
         let t0 = Instant::now();
-        loop {
-            if !engineproc::pid_alive(old.pid()) {
-                // It left on its own: nothing more it could write.
-                break;
-            }
-            match old.scrape().await {
-                Ok(s) => {
-                    let now = WriteCounters::of(&s);
-                    ensure!(
-                        (now.rows, now.flushes) == (quiet.rows, quiet.flushes),
-                        "the replaced instance wrote {} more MV rows in {} more flushes after the \
-                         takeover (A-06 condition 3: a replaced instance must stop writing); its \
-                         own state: {}",
-                        now.rows.saturating_sub(quiet.rows),
-                        now.flushes.saturating_sub(quiet.flushes),
-                        s.state_line()
-                    );
-                    if now.fenced > 0 {
+        let (q_rows, q_flushes) = (quiet.rows, quiet.flushes);
+        const STOPPED: &str = "the replaced instance to stop writing";
+        if let Err(err) = wait_until(STOPPED, T_FENCE, || {
+            let (old, ctx, q_rows, q_flushes) = (&old, ctx.clone(), q_rows, q_flushes);
+            async move {
+                if !engineproc::pid_alive(old.pid()) {
+                    // It left on its own: nothing more it could write.
+                    return Ok(true);
+                }
+                match old.scrape().await {
+                    Ok(s) => {
+                        let now = WriteCounters::of(&s);
+                        ensure!(
+                            (now.rows, now.flushes) == (q_rows, q_flushes),
+                            "the replaced instance wrote {} more MV rows in {} more flushes after \
+                             the takeover (A-06 condition 3: a replaced instance must stop \
+                             writing); its own state: {}",
+                            now.rows.saturating_sub(q_rows),
+                            now.flushes.saturating_sub(q_flushes),
+                            s.state_line()
+                        );
                         // Its own lock task saw the lock held elsewhere and published the verdict
                         // that stops its writes: the counter is the engine's own words.
-                        break;
+                        Ok(now.fenced > 0)
+                    }
+                    Err(e) => {
+                        ctx.log(format!("old instance not answering on /metrics yet: {e:#}"));
+                        Ok(false)
                     }
                 }
-                Err(e) => ctx.log(format!("old instance not answering on /metrics yet: {e:#}")),
             }
-            ensure!(
-                t0.elapsed() < T_FENCE,
-                "the replaced instance neither self-fenced nor exited within {T_FENCE:?} (no fence, \
-                 no exit); log tail:\n{}",
-                old.log_tail(15)
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        })
+        .await
+        {
+            // The helper's own timeout says the fence never landed — that is the fact to report,
+            // with the log; any other error is the poll's own (the A-06 assertion above) and says
+            // more than a wrapper would.
+            if err.to_string().contains(STOPPED) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "the replaced instance neither self-fenced nor exited within {T_FENCE:?} \
+                         (no fence, no exit); log tail:\n{}",
+                        old.log_tail(15)
+                    )
+                });
+            }
+            return Err(err);
         }
         recovery::measured(format!(
             "M2 replaced instance: wrote nothing after the takeover, and noticed it had been \
@@ -589,53 +607,62 @@ fn m3_connection_crash_mid_flush() {
         let before = e.scrape().await?;
         let target = server_position_of(&db).await?;
 
+        let (mut replaced, red) = (false, std::sync::atomic::AtomicBool::new(false));
+        let red = &red;
         let t0 = Instant::now();
         toxi.arm(&p, &Toxic::reset_peer(0).named("cut")).await?;
         // First the fault has to land, in the engine's own words: a round of the binlog loop ended
         // and the reader reconnected. A process the cut took down with it landed too — its stream
-        // died with it — and that is the plan's other branch, measured on the replacement.
-        let (mut landed, mut replaced, mut red) = (false, false, false);
-        loop {
-            if !engineproc::pid_alive(e.pid()) {
-                // The cut took the process with it: its stream died with it, which is the fault
-                // landing, and the plan's other branch — measured on the replacement below.
-                landed = true;
-                break;
-            }
-            if let Ok(s) = e.scrape().await {
-                landed |= reconnects_since(&before, &s) > 0;
-                if e.get("/livez", false)
-                    .await
-                    .map(|(c, _)| c != 200)
-                    .unwrap_or(false)
-                {
-                    red = true;
+        // died with it — and that is the plan's other branch, measured on the replacement. The
+        // wait is the shared 50 ms helper; `/livez` is sampled on every poll that has not seen
+        // the fault land (review item 20's measurement).
+        wait_until(
+            "reset_peer to reach the engine's binlog stream",
+            T_CUT,
+            || {
+                let (e, before, red) = (&e, before.clone(), red);
+                async move {
+                    if !engineproc::pid_alive(e.pid()) {
+                        // The cut took the process with it: its stream died with it, which is the
+                        // fault landing, and the plan's other branch — measured on the replacement
+                        // below.
+                        return Ok(true);
+                    }
+                    if let Ok(s) = e.scrape().await {
+                        if reconnects_since(&before, &s) > 0 {
+                            return Ok(true);
+                        }
+                        if e.get("/livez", false)
+                            .await
+                            .map(|(c, _)| c != 200)
+                            .unwrap_or(false)
+                        {
+                            red.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    Ok(false)
                 }
-            }
-            if landed {
-                break;
-            }
-            ensure!(
-                t0.elapsed() <= T_CUT,
-                "reset_peer never reached the engine's binlog stream within {T_CUT:?}: no reconnect \
-                 was counted; log tail:\n{}",
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "reset_peer never reached the engine's binlog stream within {T_CUT:?}: no \
+                 reconnect was counted and the process survived; log tail:\n{}",
                 e.log_tail(15)
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+            )
+        })?;
         let land_s = t0.elapsed().as_secs_f64();
-        ensure!(
-            landed,
-            "reset_peer never reached the engine's binlog stream: no reconnect was counted and the \
-             process survived; log tail:\n{}",
-            e.log_tail(15)
-        );
         // Heal the link before asking anything to come back. `reset_peer` at toxicity 1.0 resets
         // every *new* connection as well, so a process started into an armed proxy never streams at
         // all (found on this mode's first run): the operator's first move against a dead link is on
         // the link, not on the process.
         toxi.remove_toxic(&p, "cut").await?;
-        // The number the plan asks for: toxic-on to lag 0, on whichever process gets there.
+        // The number the plan asks for: toxic-on to lag 0, on whichever process gets there. This
+        // one wait is a small state machine, not a condition wait — if the process is gone or the
+        // window ends, its body retires it and starts the replacement (the plan's other branch),
+        // gives that process a patience of its own and keeps measuring — so it owns its poll loop
+        // on the same 50 ms beat the shared helper uses, bounded by T_STREAM per process.
         let mut t1 = Instant::now();
         loop {
             let alive = engineproc::pid_alive(e.pid());
@@ -654,7 +681,7 @@ fn m3_connection_crash_mid_flush() {
                         .map(|(c, _)| c != 200)
                         .unwrap_or(false)
                     {
-                        red = true;
+                        red.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -720,7 +747,7 @@ fn m3_connection_crash_mid_flush() {
                 boot_s,
                 stream_s,
                 catch_s: cut_s,
-                livez_red: red,
+                livez_red: red.load(std::sync::atomic::Ordering::Relaxed),
             },
             format!(
                 "landed in {land_s:.3}s, healed (toxic off) and reached lag 0 {cut_s:.3}s after the \
