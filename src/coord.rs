@@ -734,6 +734,24 @@ impl<B: LockBackend> LockSession<B> {
     pub fn session_mut(&mut self) -> Option<&mut B::Session> {
         self.session.as_mut()
     }
+
+    /// A session that already holds the lock, on any backend: what `open` and
+    /// `open_control_store` return once they have taken it, for the engine's lock-task tests to
+    /// drive through the beat task with a scripted backend (#444).
+    #[cfg(test)]
+    pub(crate) fn held(
+        backend: B,
+        session: B::Session,
+        beat_timeout: Duration,
+        leadership: Leadership,
+    ) -> Self {
+        LockSession {
+            backend,
+            session: Some(session),
+            beat_timeout,
+            leadership,
+        }
+    }
 }
 
 /// Blocks (as hot standby) until this process holds the lock, then bumps the fencing epoch.
