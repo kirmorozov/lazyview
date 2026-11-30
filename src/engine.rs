@@ -2931,12 +2931,65 @@ fn stop_fencing(fencing: &mut Option<JoinHandle<usize>>) {
 /// writes in flight are fenced, because the lease — the server's clock, which we cannot read — may
 /// already be running out. `Lease::new` demands a lease of at least `4 x heartbeat` so that all of
 /// this, and one more beat to confirm the lock on the way back, ends before the lease does.
+///
+/// The task ends — and with it the session, which releases the named lock — only when the engine
+/// says its loop is over (`stop`: [`LockTask::stop`] after the cursor save at shutdown, or
+/// `LockTask`'s `Drop` on every other way out: an error, a panic, a dropped engine). The shutdown
+/// signal does NOT end it (#438): the engine is still writing after that signal — the start's
+/// forced save, the final flush, the cursor save at shutdown — and a lock released there let a
+/// standby, or an instance that was starting, take over and bump the epoch under a leader that
+/// had not written its last. The signal keeps the one job it had that is not the lock's: a fence
+/// still running is not waited for by a process that is leaving.
+///
+/// A panic in the task is the one way out that leaves the engine running, and the session is
+/// this function's, not the beat loop's, so that way out still keeps the order a takeover keeps:
+/// the gates close (`Fenced`, which also stops the engine at its next check), the writes in
+/// flight are ended through the fence, and only then does the session go. Before, the panic
+/// dropped the session, and the lock with it, under gates that still read `Active`: nothing holds
+/// this task's handle, and a dropped `watch` sender leaves its last value standing.
 async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
     mut d: D,
     heartbeat: Duration,
     metrics: Arc<Metrics>,
     state: watch::Sender<LeaderState>,
     fence: Arc<F>,
+    shutdown: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+) {
+    let beats = std::panic::AssertUnwindSafe(beat_until_stop(
+        &mut d, heartbeat, &metrics, &state, &fence, shutdown, stop,
+    ));
+    if let Err(p) = futures_util::FutureExt::catch_unwind(beats).await {
+        let why = format!(
+            "the leadership lock's own task panicked ({}) with the lock still ours",
+            panic_text(p.as_ref())
+        );
+        error!("{why}; every write gate closes and the writes in flight are ended before the lock is released");
+        publish_leader(&state, LeaderState::Fenced(why));
+        quarantine_writes(&mut None, &fence).await;
+    }
+    // `d` goes here, and the session with it: the named lock is released now and not before.
+}
+
+/// What a caught panic said, for its log line: `panic!` carries a `&str` or a formatted `String`.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s
+    } else {
+        "no message"
+    }
+}
+
+/// [`run_lock_beat`]'s beat loop. It borrows the session, so however it ends — `stop`, a fence,
+/// or a panic — the session outlives it.
+async fn beat_until_stop<D: LockBeat, F: WriteFence>(
+    d: &mut D,
+    heartbeat: Duration,
+    metrics: &Metrics,
+    state: &watch::Sender<LeaderState>,
+    fence: &Arc<F>,
     mut shutdown: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -2949,16 +3002,17 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
     // beat period passes; outside one, `tokio::time::Instant` is the very instant `std` reads.
     let mut last_ok = tokio::time::Instant::now();
     let mut fencing: Option<JoinHandle<usize>> = None;
+    let mut watch_shutdown = true;
     loop {
         match d.beat().await {
             Ok(Beat::Held) => {
                 metrics.leader_beat_ok();
                 last_ok = tokio::time::Instant::now();
-                publish_leader(&state, LeaderState::Active);
+                publish_leader(state, LeaderState::Active);
             }
             Ok(Beat::Taken(why)) => {
-                quarantine_writes(&mut fencing, &fence).await;
-                fence_leader(&metrics, &state, why);
+                quarantine_writes(&mut fencing, fence).await;
+                fence_leader(metrics, state, why);
                 return;
             }
             Err(e) => {
@@ -2972,7 +3026,7 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                 // rejoin. The rejoin is itself bounded below, but this check fires the `Uncertain`
                 // transition on time wherever the rejoin happens to be (lv-super ruling 1, A-06).
                 if last_ok.elapsed() >= uncertain_after {
-                    hold_writes(&metrics, &state, &fence, &mut fencing, uncertain_after);
+                    hold_writes(metrics, state, fence, &mut fencing, uncertain_after);
                 }
                 // A rejoin whose session statements cannot be answered must not stall the beat task
                 // (it is the task that is supposed to notice the lease ending). Each statement is
@@ -2982,7 +3036,7 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                     Ok(Ok(())) => {
                         metrics.leader_beat_ok();
                         last_ok = tokio::time::Instant::now();
-                        publish_leader(&state, LeaderState::Active);
+                        publish_leader(state, LeaderState::Active);
                         info!("leadership lock: session re-opened, the lock and epoch confirmed; still the active instance");
                     }
                     // The lock server is away (or a rejoin statement went unanswered): the lease is
@@ -3008,8 +3062,8 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                     // The lock answered and said this instance is the replaced one (the lock is held
                     // elsewhere, or the epoch moved while we were away): fence and stop.
                     Ok(Err(e)) => {
-                        quarantine_writes(&mut fencing, &fence).await;
-                        fence_leader(&metrics, &state, format!("{e:#}"));
+                        quarantine_writes(&mut fencing, fence).await;
+                        fence_leader(metrics, state, format!("{e:#}"));
                         return;
                     }
                 }
@@ -3018,15 +3072,20 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
         // The bound, checked once per pass: a beat that hung until its timeout answered nothing
         // either, and the time it hung for counts towards this. One answered beat resets it.
         if last_ok.elapsed() >= uncertain_after {
-            hold_writes(&metrics, &state, &fence, &mut fencing, uncertain_after);
+            hold_writes(metrics, state, fence, &mut fencing, uncertain_after);
         }
         tokio::select! {
             _ = tokio::time::sleep(heartbeat) => {}
-            _ = shutdown.changed() => if *shutdown.borrow() {
-                stop_fencing(&mut fencing);
-                return
+            // The process is leaving: a fence still running is not worth its wait. The lock is
+            // NOT released here — the engine still writes until `stop` (#438). A closed shutdown
+            // channel is watched no more (`changed()` would answer it at once, every turn).
+            r = shutdown.changed(), if watch_shutdown => match r {
+                Ok(()) if *shutdown.borrow() => stop_fencing(&mut fencing),
+                Ok(()) => {}
+                Err(_) => watch_shutdown = false,
             },
-            // The engine went: release the lock rather than hold it until the lease does.
+            // The engine's loop is over (or the engine went): release the lock now rather than
+            // hold it until the lease does.
             _ = stop.changed() => {
                 stop_fencing(&mut fencing);
                 return
@@ -13924,6 +13983,8 @@ mod lock_task_tests {
         Taken,
         /// No answer within the beat's bound: the session is gone and `rejoin` is due.
         Lost,
+        /// The beat panics: a bug in the task, with the lock still ours.
+        Panic,
     }
 
     /// What a rejoin after a lost session answers.
@@ -13947,6 +14008,30 @@ mod lock_task_tests {
         stop: Option<watch::Sender<bool>>,
         beats_done: Arc<AtomicUsize>,
         rejoins_done: Arc<AtomicUsize>,
+        /// What the write gates read, for the record of the release.
+        gate: watch::Receiver<LeaderState>,
+        /// Filled when the session is dropped: the moment the named lock is released.
+        released: Arc<std::sync::Mutex<Option<Released>>>,
+    }
+
+    /// The release of the named lock, seen from the session's side: when it was dropped and what
+    /// stood around it. The log has no line for it (a lock goes with its session), so the tests
+    /// read it here.
+    #[derive(Debug, Clone)]
+    struct Released {
+        /// The engine had said its loop is over (the script's stop) before the session went.
+        after_stop: bool,
+        /// What the write gates read as the session went.
+        gate: LeaderState,
+    }
+
+    impl Drop for Scripted {
+        fn drop(&mut self) {
+            *self.released.lock().unwrap() = Some(Released {
+                after_stop: self.stop.is_none(),
+                gate: self.gate.borrow().clone(),
+            });
+        }
     }
 
     impl LockBeat for Scripted {
@@ -13965,6 +14050,7 @@ mod lock_task_tests {
                 Some(Script::Lost) => Err(anyhow!(
                     "the lock session did not answer a beat within 20 ms"
                 )),
+                Some(Script::Panic) => panic!("a bug in the lock's beat"),
             }
         }
 
@@ -14004,6 +14090,8 @@ mod lock_task_tests {
         fences: usize,
         /// Every state the task published, in order (the final one is `state`).
         published: Vec<LeaderState>,
+        /// When the session, and the named lock with it, went.
+        released: Released,
     }
 
     /// Runs the lock task over a script and reports what it left behind. The task ends by itself
@@ -14018,19 +14106,31 @@ mod lock_task_tests {
     /// it rather than hanging. `tokio`'s `test-util` (Cargo.toml's `[dev-dependencies]`) is what
     /// the paused clock needs; it reaches no release build.
     fn drive(beats: &[Script], rejoins: &[Rejoin]) -> Run {
+        drive_signalled(beats, rejoins, false)
+    }
+
+    /// [`drive`], with the process's shutdown signal raised before the task's first beat when
+    /// `shutdown` is set (the shape of a stop that arrives while the engine is still writing, #438).
+    fn drive_signalled(beats: &[Script], rejoins: &[Rejoin], shutdown: bool) -> Run {
         let (stop_tx, stop_rx) = watch::channel(false);
         let (beats_done, rejoins_done) =
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (tx, rx) = watch::channel(LeaderState::Active);
+        let released = Arc::new(std::sync::Mutex::new(None));
         let d = Scripted {
             beats: beats.iter().copied().collect(),
             rejoins: rejoins.iter().cloned().collect(),
             stop: Some(stop_tx),
             beats_done: beats_done.clone(),
             rejoins_done: rejoins_done.clone(),
+            gate: rx.clone(),
+            released: released.clone(),
         };
         let metrics = Arc::new(Metrics::default());
-        let (tx, rx) = watch::channel(LeaderState::Active);
-        let (_sd, sd_rx) = watch::channel(false);
+        let (sd, sd_rx) = watch::channel(false);
+        if shutdown {
+            sd.send(true).expect("the task's receiver is alive");
+        }
         let stops = Arc::new(AtomicUsize::new(0));
         let published = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -14081,6 +14181,7 @@ mod lock_task_tests {
         );
         let state = (*rx.borrow()).clone();
         let states = std::mem::take(&mut *published.lock().unwrap());
+        let released = released.lock().unwrap().take();
         Run {
             state,
             metrics,
@@ -14088,6 +14189,7 @@ mod lock_task_tests {
             rejoins: rejoins_done.load(Ordering::Relaxed),
             fences: stops.load(Ordering::Relaxed),
             published: states,
+            released: released.expect("the task's end drops the session"),
         }
     }
 
@@ -14138,6 +14240,65 @@ mod lock_task_tests {
             Metrics::get(&r.metrics.gauges.leader_last_beat_ok) > 0,
             "the beat marks the lock's own clock"
         );
+    }
+
+    /// #438: the shutdown signal does not end the lock task. The engine still writes after it — the
+    /// start's forced save, the final flush, the cursor save at shutdown — and a session dropped at
+    /// the signal released the lock to an instance that bumped the epoch under a leader with writes
+    /// to go: CI's `selftest_engines_answer_on_the_ports_they_report` (percona84, seed 122290864469)
+    /// stopped engine #0 while it was still starting, engine #2 took the lock with its first
+    /// `GET_LOCK` (no "standing by"), and engine #0's save read the epoch it no longer owned. In a
+    /// rolling restart the same release lets a standby write the targets beside a leader whose
+    /// final flush is still running. The task beats on through the signal and ends only with
+    /// `stop`, the engine's word that its last write is done.
+    #[test]
+    fn the_shutdown_signal_keeps_the_lock_until_the_engine_has_written_its_last() {
+        let r = drive_signalled(&[Script::Held, Script::Held, Script::Held], &[], true);
+        assert!(
+            r.released.after_stop,
+            "the session, and the named lock with it, went before the engine's stop: {:?}",
+            r.released
+        );
+        assert_eq!(
+            r.beats, 4,
+            "the lock session must be beaten through the shutdown signal until the engine's stop \
+             (three scripted beats and the one that ends the script); a task that returned at the \
+             signal dropped the session, and the named lock with it"
+        );
+        assert!(
+            matches!(r.state, LeaderState::Active),
+            "nothing was taken from us: {:?}",
+            r.state
+        );
+        assert_eq!(r.fences, 0, "and nothing was fenced");
+    }
+
+    /// The beat task's one way out that leaves the engine running: a panic in the task. It keeps
+    /// the order a takeover keeps — the gates close, the writes in flight are ended, and only then
+    /// does the session go — so the lock is never free while this instance can still write. The
+    /// state is `Fenced`, so the engine stops at its next check with the panic named.
+    #[test]
+    fn a_panic_in_the_lock_task_closes_the_gates_and_ends_the_writes_before_the_lock_goes() {
+        let r = drive(&[Script::Held, Script::Panic], &[]);
+        let why = match &r.state {
+            LeaderState::Fenced(why) => why.clone(),
+            other => panic!("a panicked lock task must leave the gates closed for good: {other:?}"),
+        };
+        assert!(
+            why.contains("panicked") && why.contains("a bug in the lock's beat"),
+            "the engine's fatal error names the panic: {why}"
+        );
+        assert_eq!(
+            r.fences, 1,
+            "the writes in flight are ended before the lock goes"
+        );
+        assert!(
+            matches!(r.released.gate, LeaderState::Fenced(_)),
+            "the session went while the gates still read {:?}: a free lock under an engine that \
+             still writes",
+            r.released.gate
+        );
+        assert_eq!(r.beats, 2);
     }
 
     /// The beat answers and the lock is someone else's: fenced at once, counted, and the reason
