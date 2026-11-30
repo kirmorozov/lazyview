@@ -38,3 +38,27 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: docker
+
+  # The database and service images of the test matrix: `image:` lines of docker-compose.test.yml
+  # and docker-compose.local.yml (dependabot-core's docker_compose FILENAME_REGEX takes
+  # (docker-)compose(-name)(.suffix).ya?ml, so both files are read from the repository root).
+  #
+  # Patch only. For these images the second component is a vendor line, not a level of dependency:
+  # mariadb 11.4 -> 11.8 or postgres 18 -> 19 is a new major line of a server, and the matrix decides
+  # which lines it tests (docs/server-setup.md "Supported servers": the oldest supported plus the
+  # latest GA of every family, blocking; published pre-releases advisory). Those moves come from
+  # scripts/db-versions-check.py and lv-super, not from a PR that cannot know the rule; the same
+  # script also covers the pins Dependabot cannot classify here (percona 8.4.11-12, PXC 8.4.11-12.1).
+  # Digest pins are refreshed here too, which is what keeps CI from running an older revision of a
+  # tag that the vendor rebuilt.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      docker-compose:
+        patterns: ["*"]
+        update-types: [patch]
+    commit-message:
+      prefix: docker

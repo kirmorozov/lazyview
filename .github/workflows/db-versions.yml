@@ -1,0 +1,117 @@
+name: db versions
+
+# Are the database images of docker-compose.test.yml behind what the vendors released?
+#
+# scripts/db-versions-check.py reads every `image:` line of the compose matrix, asks the registries
+# what they publish and the vendors what they actually released, and exits 1 when
+#   - a pinned line has a newer release (we pin mariadb 11.4.13, 11.4.14 is out),
+#   - a family has a GA line nothing pins (the percona-xtradb-cluster 9.7 line, for instance),
+#   - a pinned pre-release went GA (13.2.1-rc -> 13.2.1: under the matrix rule that leg stops being
+#     advisory and becomes blocking),
+#   - a digest pin is no longer the digest of its own tag (the tag was rebuilt, so CI runs an older
+#     revision of the image than the tag it names).
+# A newer tag the vendor has not announced (Percona ships 8.4.13-13 to Docker weeks before the
+# release notes exist) is reported as information: a pre-release gets an advisory leg, never a
+# blocking one. The rule itself is docs/server-setup.md "Supported servers".
+#
+# Exit 1 opens or updates the ONE open issue labelled `db versions`, with the whole report as its
+# body: the fix is one commit per family, and a new GA release must not wait for someone to happen
+# to look. A clean run comments on that issue instead of closing it, because a run that could not
+# reach a registry reports nothing to act on. Promoting a line that went GA, and anything that would
+# soften a blocking leg to advisory, is lv-super's call, not this workflow's.
+#
+# Dependabot sends the same families' patch bumps as PRs (.github/dependabot.yml, the docker-compose
+# ecosystem); this workflow is the one that reads the matrix rule and the vendors' release notes.
+#
+# Weekly, and on demand (Actions > db versions > Run workflow) after a release announcement. It runs
+# nothing but the script, so it never fails main: the only exit code that reaches the job is 2, the
+# script not finding any image to read (a broken compose file), which must be visible.
+on:
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays 06:17 UTC, after the Monday dependabot PRs open
+  workflow_dispatch:
+    inputs:
+      compose:
+        description: "compose file to check (default: the CI matrix)"
+        type: string
+        default: docker-compose.test.yml
+
+# Two runs of this never overlap; a scheduled one is never cancelled by anything else.
+concurrency:
+  group: db-versions
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: the compose matrix against the vendors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write      # the one tracking issue, GITHUB_TOKEN only, no secret
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      COMPOSE: ${{ inputs.compose || 'docker-compose.test.yml' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: check the pins
+        id: check
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 scripts/db-versions-check.py --compose "$COMPOSE" --format markdown > report.md \
+            || rc=$?
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -gt 1 ]; then
+            echo "::error::db-versions-check.py exited $rc on $COMPOSE (no image read: a broken compose file?)"
+            exit "$rc"
+          fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: open or update the tracking issue
+        if: steps.check.outputs.rc == '1'
+        run: |
+          set -euo pipefail
+          {
+            cat report.md
+            echo
+            echo "Run: $RUN_URL (scripts/db-versions-check.py, weekly)."
+            echo
+            echo "The pins follow the matrix rule in docs/server-setup.md \"Supported servers\": every"
+            echo "supported major line of a family, the oldest included plus the latest GA, is blocking;"
+            echo "only published pre-releases are advisory. A blocking leg is never softened to advisory"
+            echo "to make CI green — promoting a line or dropping one is lv-super's decision."
+          } > body.md
+          gh label create "db versions" --repo "$GITHUB_REPOSITORY" --color 0E8A16 \
+            --description "Database images of the compose matrix behind what the vendors released" \
+            --force
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "db versions" --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body-file body.md
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "db versions" \
+              --title "database/image versions behind" --body-file body.md
+          fi
+
+      - name: say so when nothing is behind
+        if: steps.check.outputs.rc == '0'
+        run: |
+          set -euo pipefail
+          # 2>/dev/null: a repository without the label yet makes `gh issue list --label` an error,
+          # and a clean run must not go red over that.
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "db versions" --state open \
+            --json number --jq '.[0].number // empty' 2>/dev/null || true)
+          if [ -n "$num" ]; then
+            # Left open on purpose: a run that could not reach a registry also reports nothing to act
+            # on, so only the person who lands the pins closes it.
+            gh issue comment "$num" --repo "$GITHUB_REPOSITORY" \
+              --body "Clean run: $RUN_URL found nothing to act on."
+          fi
