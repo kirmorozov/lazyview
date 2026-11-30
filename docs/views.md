@@ -33,12 +33,12 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
   statement counts, so changing the name in the statement renames the view online. A bare SELECT
   takes its name from `name`, which is why a bare SELECT needs one. `name` is yours: the service derives the view's name from the definition on every read and never
   writes the column (the only statement it runs against the table is the read, `load_definitions`,
-  `src/meta.rs:636`), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
+  `src/meta.rs:648`), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
   and the other goes into error (the owner of a name is its smallest `id` — `index_definitions`,
-  `src/engine.rs:4153`):
+  `src/engine.rs:4624`):
   ``name `x` already used by row #7: rename this view, or remove the other definition with DELETE
-  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine.rs:3776-3781`; the qualified table name is
-  `defs_table`, `src/meta.rs:156`, so it names the definitions schema).
+  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine.rs:4247-4252`; the qualified table name is
+  `defs_table`, `src/meta.rs:165`, so it names the definitions schema).
 * `name` ignores letter case. A view whose name differs from another row's only in case
   (`lz_case` next to `Lz_Case`) goes into error, keeping its own name:
   ``name `lz_case` is already used by row #N as `Lz_Case`: … remove this row with DELETE FROM
@@ -95,11 +95,11 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * lazyview notices the new value on the binlog, rebuilds that one view — its other views are
   untouched — and swaps the table in, online, like any changed definition
   ([changes while running](#changes-while-running)): a pending request is a build, not a resume
-  (`src/engine.rs:4269-4274`), so the new table is filled from the source and the changes that arrive
+  (`src/engine.rs:4740-4745`), so the new table is filled from the source and the changes that arrive
   while it fills are applied before the swap. The swap rebuilds the chained views that read it.
 * It is a counter, so a request is served exactly once: lazyview records the value it built from
-  in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:607-630`), and a request
-  is pending while `rebuild <> rebuild_served` (`src/engine.rs:4269`, `:4870`, `:4886`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine.rs:450-465`) — a difference, not
+  in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:619-642`), and a request
+  is pending while `rebuild <> rebuild_served` (`src/engine.rs:4740`, `:5554`, `:5572`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine.rs:450-465`) — a difference, not
   a greater-than, so the counter never has to come back down. Lazyview never writes `rebuild`
   itself, so a request cannot be answered away or reset under you. A request made while lazyview is
   stopped is served by the next start.
@@ -107,16 +107,16 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   for nothing, so a `SET rebuild = 1` on a view whose request was already served is a silent
   no-op. (The release before this one held a flag in place of the counter, `rebuild` as
   `TINYINT(1)`, and cleared it when the new table was live: see the widening migration
-  (`MIGRATIONS`, `src/meta.rs:108-114`, and `ensure`, `src/meta.rs:436-458`).)
+  (`MIGRATIONS`, `src/meta.rs:117-123`, and `ensure`, `src/meta.rs:448-470`).)
 * A rebuild that fails never takes the live table away: it keeps serving while the view goes into
   `error` with the reason in `last_error`, retried with exponential backoff of up to 5 minutes.
   Nothing resets the request, so the retry keeps working at the same counter value.
 * `rebuild_served` is a column of lazyview's own `_lazyview_state`, and `rebuild` is a
   `BIGINT UNSIGNED` counter. Both arrive with `lazyview setup`, the run that holds the DDL rights
-  ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries (`src/meta.rs:100`,
-  `:108-114`, `:146-148`) and the widening in `ensure` (`src/meta.rs:436-458`). The operations run
+  ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries (`src/meta.rs:101`,
+  `:117-123`, `:155-157`) and the widening in `ensure` (`src/meta.rs:448-470`). The operations run
   issues no DDL there: it checks the two through `information_schema` (`verify`,
-  `src/meta.rs:343-358`) and refuses to start with exit `2` (`src/main.rs:159-162`) until the setup
+  `src/meta.rs:355-370`) and refuses to start with exit `2` (`src/main.rs:159-162`) until the setup
   run has run.
 * **Upgrading from the release before this one:** the old single-shot request is served once. A `rebuild = 1` the previous
   version left unserved becomes pending, because a new `rebuild_served` row starts at `0`. After

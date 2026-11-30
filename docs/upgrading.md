@@ -20,7 +20,7 @@ planned names.
 * Run `lazyview setup` with the setup account before starting the v0.2 service. It widens
   `_lazyview.rebuild` to `BIGINT UNSIGNED` and adds `_lazyview_state.rebuild_served`; the
   operations run checks both and exits `2` naming the setup run until they exist
-  (`ensure` widens it, `src/meta.rs:436-458`; `verify` checks it, `src/meta.rs:343-358`). The widening is an `ALTER TABLE` on
+  (`ensure` widens it, `src/meta.rs:448-470`; `verify` checks it, `src/meta.rs:355-370`). The widening is an `ALTER TABLE` on
   your definitions table, so on a large `_lazyview` plan the upgrade like any `ALTER TABLE`.
 * A request the previous release left unserved is served once after the upgrade: `rebuild = 1`
   with a new `rebuild_served` row at `0` is a pending request. Expect one rebuild per view that had
@@ -31,7 +31,7 @@ planned names.
   and keep its `SELECT` ([the accounts](server-setup.md#advanced-setup-recommended-for-production)).
 * `name` is no longer filled in from a view's `CREATE VIEW` statement: it is your column now, and
   a definition that is a bare `SELECT` fails until you set it (``the definition needs a name: set
-  `_lazyview.name`, or write CREATE VIEW name AS SELECT …``, `src/analyze/parse.rs:54`). Rows
+  `_lazyview.name`, or write CREATE VIEW name AS SELECT …``, `src/analyze/parse.rs:104`). Rows
   written on the old release already carry the name their statement gives them, so they keep it; a
   row you add whose definition is a bare `SELECT` needs `name` from you.
 * To put the definitions in a schema of their own, set `LAZYVIEW_DEFINITIONS_DATABASE` for **both**
