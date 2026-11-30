@@ -395,8 +395,8 @@ async fn myf_create_time(c: &mut Conn, t: &str) -> Result<Option<String>> {
 }
 
 /// Where the server is writing its binlog right now: `(file, position)`. A case notes this before
-/// it provokes a DDL, so [`myf_binlog_ddl`] reads its own statements — `--test-threads=2` shares one
-/// server, and several cases call their view `item_totals`.
+/// it provokes a DDL, so [`myf_binlog_statements`] reads its own statements — `--test-threads=2`
+/// shares one server, and several cases call their view `item_totals`.
 ///
 /// The family spells the statement twice: MySQL renamed `SHOW MASTER STATUS` to
 /// `SHOW BINARY LOG STATUS` in 8.2 and removed the old name in 8.4, MariaDB answers only the old
@@ -420,29 +420,38 @@ async fn myf_binlog_pos(c: &mut Conn) -> Result<(String, u64)> {
     )
 }
 
-/// The DDL the server really accepted for `` `<schema>``.`<table>` ``, as its binlog QUERY_EVENTs
-/// carry it: the statement text verbatim and schema-qualified, clauses and all.
+/// The statements the server binlogged for `<schema>` since `since`, as its QUERY_EVENTs carry them:
+/// the text verbatim and schema-qualified, clauses and all.
 ///
 /// This is the observable of the per-flavor online clauses (online-ddl-research.md item 2 — "always
-/// emit ALGORITHM/LOCK explicitly: they are ASSERTIONS"). The obvious one,
-/// `performance_schema.events_statements_summary_by_digest`, is DEAD on these servers: every MySQL
-/// flavor runs `--performance-schema=OFF` (docker-compose.test.yml:143 and friends, "without
-/// performance_schema (about 250 MiB of their ~900 MiB idle footprint; lazyview does not use it)"),
-/// so the digest table answers an EMPTY SET — indistinguishable from "the statement never ran".
-/// Measured: H5 died with "digests seen: []" in the same second the engine had converged the set
-/// online (`lvt_idx_h5_myjowz/engine-0.log`: "converged the declared indexes online"). The binlog
-/// needs nothing installed and nothing enabled: a DDL is a QUERY_EVENT with the text as the server
-/// accepted it (verified on the pinned `mysql:8.4.13`: ``ALTER TABLE `db`.`t` ADD INDEX i_v (v),
-/// ALGORITHM=INPLACE, LOCK=NONE``), it is read-only, and unlike the general log it needs no
-/// server-global switch that would drag every other case's statements into the same table.
+/// emit ALGORITHM/LOCK explicitly: they are ASSERTIONS") and of "the same table, never a replacement"
+/// (H5 (c): a `CREATE TABLE …__lv_new` + `RENAME TABLE` swap leaves its own trace here). The obvious
+/// observables are both unavailable here:
+///   * `performance_schema.events_statements_summary_by_digest` is DEAD on these servers — every
+///     MySQL flavor of docker-compose.test.yml runs `--performance-schema=OFF` ("about 250 MiB of
+///     their ~900 MiB idle footprint; lazyview does not use it"), so the digest table answers an
+///     EMPTY SET, indistinguishable from "the statement never ran". Measured: H5 died with "digests
+///     seen: []" in the same second the engine had converged the set online
+///     (`lvt_idx_h5_myjowz/engine-0.log`: "converged the declared indexes online").
+///   * `information_schema` has no portable table identity: `INNODB_TABLES` is MySQL-only (MariaDB
+///     10.11 answers `ERROR 1109: Unknown table 'INNODB_TABLES'`) and `TABLES.CREATE_TIME` moves
+///     under an in-place `ADD INDEX` (measured on the pinned `mysql:8.4.13`: `07:53:32` →
+///     `07:53:33`), so it accuses the implementation the case demands.
+///
+/// The binlog needs nothing installed and nothing enabled: a DDL is a QUERY_EVENT with the text as
+/// the server accepted it (verified on `mysql:8.4.13`: ``ALTER TABLE `db`.`t` ADD INDEX i_v (v),
+/// ALGORITHM=INPLACE, LOCK=NONE``; there the two replacement shapes — `ALGORITHM=COPY` and the
+/// shadow swap — each take a new `INNODB_TABLES.TABLE_ID` (1071 → 1072 → 1073) where the online
+/// `ADD INDEX` keeps its own, which is why the events below stand for "the same table"), it is
+/// read-only, and unlike the general log it needs no server-global switch that would drag every
+/// other case's statements in.
 ///
 /// `since` bounds the scan to this case's own window; a file the marker is not in (the log rotated
 /// meanwhile) is read whole, which the schema-qualified needle keeps unambiguous.
-async fn myf_binlog_ddl(
+async fn myf_binlog_statements(
     c: &mut Conn,
     since: &(String, u64),
     schema: &str,
-    table: &str,
 ) -> Result<Vec<String>> {
     let files = match rows(c, "SHOW BINARY LOGS").await {
         Ok(r) => r,
@@ -452,7 +461,7 @@ async fn myf_binlog_ddl(
     .into_iter()
     .filter_map(|r| r.into_iter().next().flatten())
     .collect::<Vec<_>>();
-    let needle = format!("`{schema}`.`{table}`").to_ascii_lowercase();
+    let needle = format!("`{schema}`").to_ascii_lowercase();
     let start = files.iter().position(|f| f == &since.0).unwrap_or_default();
     let mut out = Vec::new();
     for f in &files[start..] {
@@ -471,10 +480,7 @@ async fn myf_binlog_ddl(
             // Log_name | Pos | Event_type | Server_id | End_log_pos | Info
             let kind = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
             let info = r.get(5).and_then(|v| v.clone()).unwrap_or_default();
-            if kind == "Query"
-                && info.to_ascii_lowercase().contains("alter table")
-                && info.to_ascii_lowercase().contains(&needle)
-            {
+            if kind == "Query" && info.to_ascii_lowercase().contains(&needle) {
                 out.push(info);
             }
         }
@@ -1185,7 +1191,6 @@ fn idx_declared_later_online() {
         )
         .await?;
         let before = myf_idx(&mut sc, "item_totals").await?;
-        let ct_before = myf_create_time(&mut sc, "item_totals").await?;
         let snap = eng.snapshot();
         // (c)'s observable reads the binlog from here on, so it sees this case's DDL and not a
         // concurrent case's (`--test-threads=2`, and `item_totals` is a name several cases share).
@@ -1216,13 +1221,9 @@ fn idx_declared_later_online() {
         let case: &'static Case = Box::leak(Box::new(case));
         check_myf(&mut eng, &mut sc, case, "source").await?;
 
-        // (c) the same table, never a replacement.
-        let ct_after = myf_create_time(&mut sc, "item_totals").await?;
-        ensure!(
-            ct_before == ct_after,
-            "H5 (c): the reconcile replaced the live table (CREATE_TIME {ct_before:?} → {ct_after:?}): \
-             it must be an online ALTER of the same table",
-        );
+        // (c) the same table, never a replacement — asserted from this case's own binlog window, in
+        // the same read as the online clause below (a replaced table leaves a
+        // `CREATE TABLE …__lv_new` + `RENAME TABLE` there; `target::shadow_name`/`old_name`).
         // (c) row count and results unchanged, state still `ready`.
         verify(
             &ctx,
@@ -1265,13 +1266,19 @@ fn idx_declared_later_online() {
                 .to_ascii_lowercase()
                 .contains("mariadb")
         };
-        let alts = myf_binlog_ddl(&mut sc, &since, &schema, "item_totals").await?;
-        let adds: Vec<String> = alts
+        let evs = myf_binlog_statements(&mut sc, &since, &schema).await?;
+        let quoted = format!("`{schema}`.`item_totals`").to_ascii_lowercase();
+        let alts: Vec<String> = evs
             .iter()
             .filter(|a| {
                 let a = a.to_ascii_lowercase();
-                a.contains("add index")
+                a.contains("alter table") && a.contains(&quoted)
             })
+            .cloned()
+            .collect();
+        let adds: Vec<String> = alts
+            .iter()
+            .filter(|a| a.to_ascii_lowercase().contains("add index"))
             .cloned()
             .collect();
         let joined = adds.join("\n").to_ascii_lowercase();
@@ -1282,10 +1289,26 @@ fn idx_declared_later_online() {
             }) && joined.contains("lock=none"),
             "H5 (c): no online clause reached the server{}: expected an \
              `ALTER TABLE … ADD INDEX … ALGORITHM=INPLACE, LOCK=NONE` (MariaDB may answer NOCOPY); \
-             the server binlogged these ALTERs on `{}.{}`: {alts:?}",
+             the server binlogged these statements for `{schema}`: {evs:?}",
             if is_mariadb { " (MariaDB)" } else { "" },
-            schema,
-            "item_totals",
+        );
+        // (c) and the live table was ALTERed, never rebuilt and swapped in: the shapes that replace
+        // a table (`target::shadow_name` + `target::old_name`, or an `ALGORITHM=COPY` rebuild, which
+        // the clauses above cannot produce — they are assertions, a server that would copy refuses)
+        // each leave a `CREATE TABLE`/`RENAME TABLE` for the view in this same window.
+        let swaps: Vec<String> = evs
+            .iter()
+            .filter(|a| {
+                let a = a.to_ascii_lowercase();
+                (a.contains("create table") || a.contains("rename table"))
+                    && a.contains("item_totals")
+            })
+            .cloned()
+            .collect();
+        ensure!(
+            swaps.is_empty(),
+            "H5 (c): the reconcile replaced the live table instead of altering it online: \
+             `CREATE TABLE`/`RENAME TABLE` for the view in this case's binlog window: {swaps:?}",
         );
         // The engine set E is untouched by the reconcile.
         for (n, cols, uniq, kind) in &before {

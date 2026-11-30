@@ -43,13 +43,32 @@
 #   declared set coexist, which is what `is_engine_key` + `plan_changes` now guarantee; the case is
 #   pinned at the unit level too by `engine_key_is_the_exact_computed_pkey_not_a_suffix` and
 #   `a_pkey_suffixed_declaration_is_user_owned_and_reconciled` in `src/target/decls.rs`).
-idx_declared_later_online by-design #278
-idx_fanout_all_targets_converge by-design #278
+# And seven more, green at the head this push is measured at (origin/main merged at `34c02b2`;
+# 42 passed / 3 failed / 0 skipped / 0 ignored on mysql84 in 400 s and on mariadb1011 in 278 s, the
+# same 3 red on both flavors, the PostgreSQL legs required and executed — the run is in
+# tmp/out/lvs-indexes/impl/finish-1/suite-final3/ and scripts/chaos-gate.sh is green on both of its
+# logs; the dispatched CI run repeats the proof):
+#   idx_declared_later_online (H5) — the reconcile's online clause does reach the server and the live
+#     table is never replaced; BOTH of the case's observables were wrong, not the engine. Its digest
+#     probe read `performance_schema`, which is dead on these servers (every MySQL flavor of
+#     docker-compose.test.yml runs `--performance-schema=OFF`), so both halves are the binlog now
+#     (lv-super msg_b9af16b28a4a): the `ALTER` as the server accepted it must carry the online clause,
+#     and no `CREATE TABLE`/`RENAME TABLE` for the view may appear in the case's window. The first
+#     attempt at the second half used `INNODB_TABLES.TABLE_ID` (right idea: `TABLES.CREATE_TIME`, which
+#     the case used, moves under an in-place `ADD INDEX`), and MariaDB 10.11 has no such table.
+#   idx_declared_during_inflight_build (E4), idx_drift_reconverges_without_report_only (E6),
+#     idx_fanout_all_targets_converge (H6), idx_reconciles_same_name_different_columns (E1) — red only
+#     because the suite never delivered a declaration at all: it addressed the definition row by
+#     `name`, which #320 made the management user's column that the service never writes, so the
+#     UPDATE changed zero rows, produced no binlog event, and the reload and reconcile pass never ran
+#     (`def_id` in tests/indexes.rs). E1/E4/E6 and H6 also read the index set once after
+#     `settle("ready")`, which never waits for the async pass: they use `wait_myf_idx` now.
+#   idx_unique_violated_reports_and_survives (E12) and idx_mdl_wait_does_not_stall_writes (MDL) — the
+#     one defect of this push: the reconcile pass must never take the flush loop down with it, however
+#     it waits (`DDL_RETRY` really sends its statement once now, because `Policy::attempts` counts the
+#     retries AFTER the first try). Each case's own bound was also wrong — E12 waited on a row that
+#     had not had its next bounded attempt yet, MDL waited for a `COUNT(*)` a `GROUP BY` view can
+#     never return — and both now assert what the case says it asserts.
 idx_on_declared_virtual_column by-design #332
 index_kind_supported_per_flavor by-design #332
-idx_reconciles_same_name_different_columns by-design #278
-idx_declared_during_inflight_build by-design #278
-idx_drift_reconverges_without_report_only by-design #278
-idx_unique_violated_reports_and_survives by-design #278
 idx_pg_concurrently_invalid_swept by-design #278
-idx_mdl_wait_does_not_stall_writes by-design #278
