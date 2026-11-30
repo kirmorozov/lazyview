@@ -1819,6 +1819,28 @@ fn stream_pause(end: Option<StreamEnd>, delivered: bool, streak: u32) -> Duratio
     }
 }
 
+/// Keeps the `streaming` gauge honest for the life of one dump round (#437, see
+/// [`Metrics::set_and_report`]): the gauge says this instance is reading a binlog dump, and it may
+/// only say so while one is really open.
+///
+/// Created where a round publishes `streaming = 1`, so whatever ends that round — the round-end
+/// block, a `?` that leaves the reconnect loop (an unusable binlog via [`Engine::on_missing_binlog`],
+/// a failing `housekeeping` round, a cursor save that cannot be made), a panic, or the task being
+/// cancelled — clears it on the way out. The round-end block clears it too, for the gap *between*
+/// rounds where the guard of the finished round is gone and the next connect has not landed; this
+/// is the catch-all for the exits that skip that block, which left `streaming = 1` published while
+/// no reader existed and the stream task was already over.
+///
+/// Holds an `Arc`, never a borrow of the engine: the reader needs `&mut self` for every await
+/// between here and the drop.
+struct StreamingGauge(Arc<Metrics>);
+
+impl Drop for StreamingGauge {
+    fn drop(&mut self) {
+        Metrics::set(&self.0.gauges.streaming, 0);
+    }
+}
+
 /// The read endpoint in effect (read-endpoint plan PR G, owner 2026-11-17): the query role on
 /// another server, fenced by the stream position it needs. `None` = today: the query role is
 /// `LAZYVIEW_DSN`, the writer's own timing fallbacks stand, and no barrier is ever asked
@@ -5894,7 +5916,18 @@ impl Engine {
                     continue 'reconnect;
                 }
             };
-            info!(position = %pos, "streaming binlog");
+            // The gauge is published BEFORE the line, as its twin at the round end is (#437): this
+            // line is what a scenario or an operator waits for to learn the dump is open, and the
+            // `SELECT UNIX_TIMESTAMP()` below is a whole round trip to the source — long enough on
+            // a loaded runner for `/metrics` to answer `streaming = 0` to someone who has just
+            // read the line saying it is streaming. Nothing between here and there changes the
+            // fact: the dump is open from the moment `get_binlog_stream` answered.
+            let _streamed = StreamingGauge(self.metrics.clone());
+            Metrics::set_and_report(
+                &self.metrics.gauges.streaming,
+                1,
+                || info!(position = %pos, "streaming binlog"),
+            );
             // Freshness (review O-01, ruling 1): a connection knows nothing of the source's
             // clock until it asks, and has read nothing; the timestamps are per connection, so a
             // reconnect that re-reads from the boundary starts afresh instead of keeping a head
@@ -5910,7 +5943,6 @@ impl Engine {
                 ..Default::default()
             };
             self.refresh_source_clock().await;
-            Metrics::set(&self.metrics.gauges.streaming, 1);
             Metrics::set(&self.metrics.gauges.starting, 0);
             let mut last_event = Instant::now();
             let mut delivered = false;
@@ -5968,7 +6000,12 @@ impl Engine {
                         // Polled last: fires only while the stream has nothing to deliver.
                         _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
                         _ = tokio::time::sleep_until((last_event + silence).into()) => {
-                            warn!("no binlog event or heartbeat for {silence:?}; reconnecting");
+                            // The gauge goes to 0 BEFORE the line (#437): this line is the witness
+                            // the chaos scenario waits on, and `/metrics` must already agree with it
+                            // when the line can be read — see [`Metrics::set_and_report`].
+                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
+                            });
                             end = Some(StreamEnd::Silence);
                             break;
                         }
@@ -6011,7 +6048,9 @@ impl Engine {
                         }
                     }
                     Some(Ok(None)) => {
-                        warn!("binlog stream closed by server; reconnecting");
+                        Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                            warn!("binlog stream closed by server; reconnecting")
+                        });
                         end = Some(StreamEnd::Closed);
                         break;
                     }
@@ -6030,7 +6069,9 @@ impl Engine {
                             end = Some(StreamEnd::Undecodable);
                             end_detail = Some(format!("{e:#}"));
                         } else {
-                            warn!("binlog stream error: {e:#}; reconnecting");
+                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                warn!("binlog stream error: {e:#}; reconnecting")
+                            });
                             end = Some(StreamEnd::Transient);
                         }
                         break;
@@ -6094,6 +6135,14 @@ impl Engine {
                     self.housekeeping().await?;
                 }
             }
+            // The round is over, so this instance has no stream: the gauge goes to 0 here, ahead of
+            // the report below that names the reason — the same rule `Metrics::set_and_report`
+            // carries (#437): a record of a dead stream must never run while `/metrics` still
+            // answers `streaming`. The three arms that logged their own verdict published this
+            // first; this is the fallback for the ends whose line is the report below (an
+            // undecodable event) and for the ends that need no line at all (a shutdown).
+            // Idempotent, and off the event path: once per round, never per event.
+            Metrics::set(&self.metrics.gauges.streaming, 0);
             // Why the round ended (A-02): one counter per reason, so `/metrics` separates a
             // source that keeps cutting the stream from a reader stuck on one event; the stuck
             // position named once rather than once per retry; and the backoff for a reader that
@@ -6145,7 +6194,6 @@ impl Engine {
                 stuck_at = None;
                 stuck_streak = 0;
             }
-            Metrics::set(&self.metrics.gauges.streaming, 0);
             // Nothing is being read until the next connection is up: a view keeps its last
             // applied timestamp, so its lag grows from here (review O-01) rather than sticking at
             // the last published value.
@@ -9889,8 +9937,14 @@ impl Engine {
                 .unwrap_or((false, false));
             if paid {
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
-                info!(view = %n.name, target = %t, "target caught up");
-                Metrics::add(&self.metrics.target_catchups, 1);
+                // The counter before the line (#437's rule): `target caught up` is the witness a
+                // scenario waits for and then reads `target_catchups` beside, and a reader who
+                // goes to `/metrics` after the line must find the number already moved.
+                Metrics::add_and_report(
+                    &self.metrics.target_catchups,
+                    1,
+                    || info!(view = %n.name, target = %t, "target caught up"),
+                );
                 // The target is maintained again from now on, the way `lag_end` readmits one whose
                 // writes finally landed: back into the live version's targets (the cap took it out,
                 // and a partial build swaps only what it built on; the target reached this point
@@ -11211,8 +11265,12 @@ impl Engine {
                 }
                 if owed_any {
                     let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
-                    info!(view = %name, target = %t, "target caught up");
-                    Metrics::add(&self.metrics.target_catchups, 1);
+                    // The counter before the line, as at the other `target caught up` (#437).
+                    Metrics::add_and_report(
+                        &self.metrics.target_catchups,
+                        1,
+                        || info!(view = %name, target = %t, "target caught up"),
+                    );
                     self.set_state(&name, &t, id, &hash, Some(&plan), "ready", None)
                         .await;
                 } else {
@@ -16206,5 +16264,55 @@ mod managed_service_tests {
                 "{end:?}"
             );
         }
+    }
+
+    /// #437 (main red at run 46393924884): a round-end line about the dump stream is a witness —
+    /// the chaos scenario waits for `no binlog event or heartbeat` and then reads the `streaming`
+    /// gauge, and an operator who alerts on it reads `/metrics`. Published while the gauge still
+    /// says 1, both are told the instance is streaming a link the engine has just given up on, and
+    /// the scenario cries "the fault never landed" at an engine that had already declared the stream
+    /// dead. So every one of those lines is written inside [`Metrics::set_and_report`]'s `record`,
+    /// after the gauge has gone to 0: what a round-end line can witness is a state the engine has
+    /// already published.
+    #[test]
+    fn the_stream_down_record_is_published_after_the_gauge() {
+        let m = Metrics::default();
+        Metrics::set(&m.gauges.streaming, 1);
+        let seen = std::cell::Cell::new(u64::MAX);
+        Metrics::set_and_report(&m.gauges.streaming, 0, || {
+            seen.set(Metrics::get(&m.gauges.streaming))
+        });
+        assert_eq!(
+            seen.get(),
+            0,
+            "the record of a dead stream ran while `streaming` still said it was up"
+        );
+        // And the gauge says so afterwards, not only while the line was written.
+        assert_eq!(Metrics::get(&m.gauges.streaming), 0);
+    }
+
+    /// The other half of the same lie (#437): `streaming = 1` is published when a dump opens, and
+    /// the round-end block that clears it is on the loop's *continue* path. A round that leaves by
+    /// `?` instead — an unusable binlog, a `housekeeping` round that fails — never reaches that
+    /// block, and the gauge kept saying `streaming` after the stream task was over.
+    /// [`StreamingGauge`] is what covers those exits, so it must clear on scope exit by itself.
+    #[test]
+    fn a_stream_round_clears_the_gauge_when_it_leaves_early() {
+        let m = Arc::new(Metrics::default());
+        Metrics::set(&m.gauges.streaming, 1);
+        // Stands in for a round that returns out of the reconnect loop without its round-end block.
+        {
+            let _round = StreamingGauge(m.clone());
+            assert_eq!(
+                Metrics::get(&m.gauges.streaming),
+                1,
+                "the guard may not touch the gauge while the round is open"
+            );
+        }
+        assert_eq!(
+            Metrics::get(&m.gauges.streaming),
+            0,
+            "`streaming` stayed published after the round that published it was gone"
+        );
     }
 }

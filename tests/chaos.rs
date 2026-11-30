@@ -870,6 +870,38 @@ fn chaos_src_binlog_blackhole() {
             .await?;
         // The engine notices on its own: the stream loop's silence detector, then the reconnect
         // attempt that the connect timeout kills (the toxic applies to the new stream too, F5).
+        //
+        // Both of its verdicts are WAITED for, each bounded by `FAULT`, and neither is sampled at
+        // an instant (#437, main red at run 46393924884: `the fault never landed: the engine still
+        // reported itself streaming through a black-holed dump link`). The engine publishes the
+        // line and the gauge as two statements, and the CI runner descheduled the reader between
+        // them: the `ensure!(!f.streaming())` that used to sit here read the line the engine had
+        // just written and the gauge it had not yet lowered, and called the fault unfallen on an
+        // engine that had declared the stream dead a moment before. The gauge is the state, so the
+        // scenario waits for the state — as this file's other cut-stream scenarios already do
+        // (`reset_peer`, `limit_data`); the line is the engine's own record of the same decision,
+        // and it is waited for too, because the #437 fix publishes the gauge FIRST and the line
+        // after, so either can be seen before the other. Both still prove the fault landed: a
+        // black hole the engine never notices leaves the gauge at 1 and the first wait times out,
+        // and a silence the engine never diagnosed fails the second. No sleep, no fixed
+        // observation window, no tolerance, and the same `FAULT` budget the fault already had.
+        let m = f.eng.metrics.clone();
+        wait_until(
+            "the engine to stop reporting the black-holed dump stream",
+            FAULT,
+            || {
+                let m = m.clone();
+                async move { Ok(m.gauges.streaming.load(Ordering::Relaxed) == 0) }
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "the fault never landed: the engine still reported itself streaming through a \
+                 black-holed dump link after {} of silence across it",
+                FAULT.as_secs()
+            )
+        })?;
         wait_until(
             "the silence detector to declare the stream dead",
             FAULT,
@@ -886,11 +918,6 @@ fn chaos_src_binlog_blackhole() {
                 FAULT.as_secs()
             )
         })?;
-        ensure!(
-            !f.streaming(),
-            "the fault never landed: the engine still reported itself streaming through a \
-             black-holed dump link"
-        );
         ctx.log(format!(
             "black hole: {}",
             f.log_line("no binlog event or heartbeat")?
@@ -902,7 +929,6 @@ fn chaos_src_binlog_blackhole() {
         // failed` line appears only after a whole policy run (~attempts × the connect timeout)
         // and never at all once the toxic is gone before the run ends. One failed attempt plus
         // the backoff that follows it bounds the wait for the first tick.
-        let m = f.eng.metrics.clone();
         let started = m.snapshot();
         let one_attempt = BH_CONNECT_TIMEOUT + bh_backoff_max(1);
         wait_until("the engine to attempt the reconnect", one_attempt, || {
@@ -918,6 +944,18 @@ fn chaos_src_binlog_blackhole() {
             )
         })?;
         let ticked = m.snapshot().supervisor_retries;
+        // The gauge a second time, now that the engine has really spent a connect attempt on the
+        // black hole: registering as a replica and delivering nothing is not streaming, and an
+        // engine that reported `streaming` here would be telling an operator the same lie #437 is
+        // about (it is also why the recovery below is proven by delivery, #264). Steady state, not
+        // a transition: the engine is inside a `Policy::CONNECT` run or the backoff after one, and
+        // the toxic is still armed, so nothing has registered and the gauge has been 0 throughout.
+        ensure!(
+            !f.streaming(),
+            "the engine reported itself streaming after a connect attempt through the black-holed \
+             link, which delivered nothing: {}",
+            bh_recovery_evidence(&f, started.supervisor_retries)
+        );
         ctx.log(format!(
             "reconnect proved: supervisor_retries {} -> {}",
             started.supervisor_retries, ticked
@@ -1036,6 +1074,30 @@ fn chaos_src_binlog_catchup_after_a_slow_reconnect() {
             f.wait_streaming().await?;
             f.arm("binlog", &Toxic::timeout(0).named("black-hole"))
                 .await?;
+            // The fault landed, and both of the engine's verdicts on it are waited for rather than
+            // sampled at an instant — the same #437 shape as `chaos_src_binlog_blackhole`: the
+            // engine publishes the `streaming` gauge and the silence line as two statements, so a
+            // single read of one right after a read of the other races the publication, which is
+            // what made main red at run 46393924884. Each wait keeps its own `FAULT` budget and
+            // its own "the fault never landed" claim, so the reproduction still fails if the black
+            // hole does not actually freeze the stream.
+            let m = f.eng.metrics.clone();
+            wait_until(
+                "the engine to stop reporting the black-holed dump stream",
+                FAULT,
+                || {
+                    let m = m.clone();
+                    async move { Ok(m.gauges.streaming.load(Ordering::Relaxed) == 0) }
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "the fault never landed: the engine still reported itself streaming through a \
+                 black-holed dump link after {} of silence across it",
+                    FAULT.as_secs()
+                )
+            })?;
             wait_until(
                 "the silence detector to declare the stream dead",
                 FAULT,
@@ -1052,11 +1114,6 @@ fn chaos_src_binlog_catchup_after_a_slow_reconnect() {
                 FAULT.as_secs()
             )
             })?;
-            ensure!(
-                !f.streaming(),
-                "the fault never landed: the engine still reported itself streaming through a \
-             black-holed dump link"
-            );
             // The backlog the catch-up has to bring over: written behind the fault, so the position to
             // reach is ahead of the frozen one by construction, exactly as in #248 (the writers keep
             // going too, as they did in the restart test that flaked).
