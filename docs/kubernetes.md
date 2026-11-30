@@ -116,11 +116,15 @@ helm install lazyview deploy/helm/lazyview -n lazyview -f values-prod.yaml
 ```
 
 The kubelet itself writes Secret volume files, as uid 0 with group `fsGroup`; the container user
-never owns them. That is why the values set `fsGroup: 65532` (merged into the chart's own
-`podSecurityContext`) and the volume uses `defaultMode: 0440`: without `fsGroup` a `0400` file stays
-`root:root` and unreadable (lazyview then exits at startup naming the unreadable `_FILE` variable),
-while `fsGroup: 65532` makes the kubelet set the volume's group to 65532 and `0440` leaves the files
-readable by lazyview's group and by nothing else. Both files are read at container start: after
+never owns them. That is why `values-prod.yaml` sets `fsGroup: 65532` and the volume uses
+`defaultMode: 0440`: without `fsGroup` a `0400` file stays `root:root` and unreadable (lazyview
+then exits at startup naming the unreadable `_FILE` variable), while `fsGroup: 65532` makes the
+kubelet set the volume's group to 65532 and `0440` leaves the files readable by lazyview's group
+and by nothing else. Nothing sets `fsGroup` for you: the chart's own `podSecurityContext` ships
+`runAsNonRoot`, `runAsUser: 65532`, `runAsGroup: 65532` and `seccompProfile`, not `fsGroup`, so
+your values file must set `podSecurityContext.fsGroup` (a `-f` file merges into the shipped block,
+which is how the snippet above keeps the `runAs*` fields and adds only `fsGroup`). Both files are
+read at container start: after
 `kubectl -n lazyview create secret … --dry-run=client -o yaml | kubectl apply -f -`, run
 `kubectl -n lazyview rollout restart deployment/lazyview`.
 
