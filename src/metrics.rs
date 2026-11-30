@@ -65,10 +65,24 @@ counters!(
     full_rebuilds,
     // Targets brought up to date from the changes kept for them (`retry_lag`).
     target_catchups,
-    // Crossings of the byte budget of the changes kept for targets that are behind: reported
-    // (a warn naming the view, the target and the estimate), never acted on — a target that
-    // is down keeps its keys until it catches up (see `Engine::lag_over_budget`).
+    // Crossings of the AGGREGATE byte budget of the changes kept for targets that are behind:
+    // reported (a warn naming the view, the target and the estimate) — the bound that acts is per
+    // target, and this says how much the instance owes its behind targets in total (see
+    // `Engine::lag_over_budget`, and `lag_keys_dropped` for what the bound cost).
     lag_over_budget,
+    // Key sets the lag bound shed (`exec::Dedup::lag_overflow`, review R-01, stage 1): one per target
+    // that stayed behind past its own share of the lag budget or past `LAZYVIEW_LAG_HOLD_MAX_MS`.
+    // What it is owed after that is the whole view, which the streamed catch-up build
+    // (`Engine::lag_build`) fills — shedding changes how a behind target is caught up, it does not
+    // give up on it and it never holds the binlog reader (lv-super ruling 2026-11-29).
+    lag_keys_dropped,
+    // Times the per-target lag bound released a behind target (stage 2, `Engine::lag_release`): it
+    // was owed the whole view, its streamed catch-up build did not land either, so its debt was
+    // dropped, it left the view's targets and its state row tells the operator to bring it back with
+    // `_lazyview.rebuild = 1`. This is the counter that says a decommissioned replica stopped
+    // holding the reported position: a growing number next to a position that finally moves is the
+    // bound doing its job, a growing number with the position still is the target's own fault.
+    lag_targets_released,
     // Failed refresh attempts of live views (each retried with backoff, never a rebuild).
     refresh_errors,
     definition_reloads,
@@ -149,6 +163,13 @@ counters!(
     // here means the lock session keeps going silent (an overloaded server, a flaky network): the
     // instance is not lost, but every entry is a stall of its refreshes worth seeing.
     leader_uncertain,
+    // Reports that arrived for a build whose version was no longer in flight: the build was
+    // abandoned (replaced by the rebuild a source DDL asked for, failed, or dropped for its byte
+    // budget) or its slot was retired before its report was read. An expected event, never a fault
+    // — the version that owed those changes had already given them back, and no version still in
+    // flight can be named by such a report (#429). One count per report; `on_build_done` says it at
+    // debug, and the soak's no-WARN oracle is what an operator compares this counter with.
+    late_build_reports,
 );
 
 /// Point-in-time values (may go down), maintained by the engine.
@@ -173,6 +194,11 @@ pub struct Gauges {
     pub starting: AtomicU64,
     /// Rows read from the sources and not yet written to every target.
     pub inflight_rows: AtomicU64,
+    /// Estimated bytes of the keys kept for targets that are behind, all targets together
+    /// (`Engine::lag_held_bytes`), published at the housekeeping tick — never per binlog event.
+    /// Compare with `Config::mem.lag_hold_bytes`; the bound that acts is per target
+    /// (`Config::mem.lag_target_bytes`, `exec::Dedup::lag_overflow`).
+    pub lag_bytes_held: AtomicU64,
 }
 
 /// Gauges of one supervisor connection pool (`pool` = `read` | `write`, `endpoint` = `source` or

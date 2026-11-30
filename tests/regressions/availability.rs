@@ -1011,12 +1011,13 @@ fn reg_undecodable_event_backs_off_and_counts() {
             Kind::Incremental,
             "SELECT id, grp, status FROM entities",
         )];
-        let addr = free_local_addr()?;
         let ov = [
             ("LAZYVIEW_TEST_UNDECODABLE_ROWS", "3"),
-            ("LAZYVIEW_HEALTH_ADDR", addr.as_str()),
+            ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
         ];
         let (db, mut eng) = setup(&ctx, "reg_undecodable", ENTITIES, &specs, &ov).await?;
+        // The address the endpoint bound (issue #431: never a port the harness released).
+        let addr = eng.wait_health_addr().await?;
         let mut c = db.conn().await?;
         let s0 = eng.snapshot();
         ensure!(
