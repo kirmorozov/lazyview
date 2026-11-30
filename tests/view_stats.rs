@@ -96,14 +96,14 @@ fn view_stats_burst_follows_the_change() {
         let items = scaled(2000);
         setup(&db, items).await?;
         let specs = vec![pinned_view(), untouched_view()];
-        let addr = free_local_addr()?;
         let (mut eng, _) = start_with_views(
             &ctx,
             &db,
             &specs,
-            &[("LAZYVIEW_HEALTH_ADDR", addr.as_str())],
+            &[("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY)],
         )
         .await?;
+        let addr = eng.wait_health_addr().await?;
         verify(&ctx, &mut eng, &db, &specs, "initial").await?;
         let s0 = eng.stats_of(&db, "vs_pinned")?;
         ensure!(
