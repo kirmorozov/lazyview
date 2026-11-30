@@ -617,6 +617,51 @@ fn index_declaration_after_create_view_is_one_script() {
     assert!(mentions(&kept, "i_total"), "H1 (c): {kept}");
 }
 
+/// An engine never dies on a bad definition row. `lc_live` (run 46445989492, base seed
+/// 449713546835) killed the engine on every flavor with its empty definition: `decls_hash` sliced
+/// `statements[1..]` of a script that has no statement at all. Every entry point that splits a
+/// script answers such a definition with the parse's own error (or `None`, or nothing declared),
+/// and the other negative rows of that test (`garbage`, `invalid SQL`) are one statement that
+/// declares nothing.
+#[test]
+fn a_definition_without_a_statement_is_an_error_not_a_panic() {
+    use crate::analyze::{
+        body_hash, decls_hash, definition_hash, definition_name, parse_definition, parsed_decls,
+    };
+    for def in [
+        "",
+        " \n\t ",
+        ";",
+        " ; ;; ",
+        "-- only a comment",
+        "/* a block */ ; # and a hash comment\n",
+    ] {
+        for (what, r) in [
+            ("decls_hash", decls_hash(def)),
+            ("body_hash", body_hash(def)),
+        ] {
+            let e = format!("{:#}", r.expect_err(&format!("{what}({def:?})")));
+            assert!(
+                e.starts_with("the definition is empty"),
+                "{what}({def:?}): {e}"
+            );
+        }
+        assert!(parse_definition(def).is_err(), "{def:?}");
+        assert_eq!(definition_name(def), None, "{def:?}");
+        assert!(parsed_decls(def).is_empty(), "{def:?}");
+    }
+    for def in [
+        "this is not sql at all",
+        "CREATE VIEW v_bad_sql AS SELEC id FRM orders WHERE",
+    ] {
+        assert_eq!(decls_hash(def).unwrap(), definition_hash(""), "{def}");
+        assert_eq!(body_hash(def).unwrap(), definition_hash(def), "{def}");
+        assert!(parse_definition(def).is_err(), "{def}");
+        assert_eq!(definition_name(def), None, "{def}");
+        assert!(parsed_decls(def).is_empty(), "{def}");
+    }
+}
+
 /// E8 (a)→(c): the unsupported index forms are refused at PARSE, each error naming the statement
 /// and the offending construct, and nothing of them reaching the target. The rule is the same on
 /// every flavor ("MySQL 8.0 *would* accept the functional index while MariaDB would not"): reject

@@ -28,25 +28,38 @@ pub struct ParsedDef {
     pub decls: Vec<Decl>,
 }
 
+/// A definition script as the view's own statement and its follow-up statements (#278). A
+/// definition without a single statement (empty, blank, `;` alone, only comments) has neither:
+/// that is the error [`parse_definition`] gives it, never an empty list for a caller to index.
+fn script(def: &str) -> Result<(String, Vec<String>)> {
+    let mut statements = super::decls::split_statements(def)?.into_iter();
+    let body = statements
+        .next()
+        .ok_or_else(|| anyhow!("the definition is empty: {SINGLE_SELECT}"))?;
+    Ok((body, statements.collect()))
+}
+
 /// The hash of the view's own statement (everything but its follow-up declarations): a definition
 /// whose declarations changed and nothing else is reconciled, not rebuilt (#278, D6). A script of
 /// one statement hashes exactly as [`definition_hash`] does, so the state rows of every view that
-/// declares nothing keep the hash they had before the declarations existed.
+/// declares nothing keep the hash they had before the declarations existed. A definition without a
+/// statement is an error; the engine hashes it whole (`definition_hash`), as it always did.
 pub fn body_hash(def: &str) -> Result<String> {
-    let statements = super::decls::split_statements(def)?;
-    match statements.len() {
-        0 => Ok(definition_hash("")),
-        1 => Ok(definition_hash(def)),
-        _ => Ok(definition_hash(&statements[0])),
-    }
+    let (body, decls) = script(def)?;
+    Ok(definition_hash(if decls.is_empty() {
+        def
+    } else {
+        body.as_str()
+    }))
 }
 
 /// The hash of a definition's follow-up statements alone (#278): what a view's slot compares
 /// against to notice that a declaration was added, changed or removed — the trigger of the
-/// reconcile pass, which is not a rebuild.
+/// reconcile pass, which is not a rebuild. A definition without a statement is an error; the engine
+/// then keeps an empty hash, which no definition with a statement has, and declares nothing.
 pub fn decls_hash(def: &str) -> Result<String> {
-    let statements = super::decls::split_statements(def)?;
-    Ok(definition_hash(&statements[1..].join("; ")))
+    let (_, decls) = script(def)?;
+    Ok(definition_hash(&decls.join("; ")))
 }
 
 /// The view's own name, when its OWN statement parses and only a follow-up declaration is refused
@@ -55,10 +68,7 @@ pub fn decls_hash(def: &str) -> Result<String> {
 /// view's own `_lazyview_state` row is a refusal nobody can find. `None` when the view statement
 /// itself is the problem — the case that has always fallen back to `_lazyview.name`.
 pub fn definition_name(def: &str) -> Option<String> {
-    let first = super::decls::split_statements(def)
-        .ok()?
-        .into_iter()
-        .next()?;
+    let (first, _) = script(def).ok()?;
     parse_definition(&first).ok().map(|p| p.name)
 }
 
