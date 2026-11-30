@@ -190,7 +190,10 @@ impl Engine {
     }
 
     /// Waits until a line of this engine's log contains `needle`, checking every turn that the
-    /// engine is still alive, and returns the tail of the log last read.
+    /// engine is still alive, and returns that line. The log is read forward from its first byte
+    /// ([`engineproc::first_line_with`]), each turn going on where the last one stopped: the lines
+    /// waited for here are written once per run, and a tail of the log loses them as soon as the
+    /// engine has logged past them (issue #438).
     ///
     /// This belongs to the engine rather than to a leg: `Engine` owns the log path and the exit
     /// status, and a test that polls either from its own closure would have to hold `&mut self`
@@ -198,17 +201,17 @@ impl Engine {
     /// as [`Self::wait_exit`] and [`Self::wait_applied`]: one bounded deadline, 50 ms a turn.
     pub async fn wait_log_line(&mut self, needle: &str, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
+        let mut from = 0;
         loop {
             self.check_alive()?;
-            let log = engineproc::tail_lines(&self.log_path, 400);
-            if log.contains(needle) {
-                return Ok(log);
+            if let Some(line) = engineproc::first_line_with(&self.log_path, needle, &mut from) {
+                return Ok(line);
             }
             if Instant::now() > deadline {
                 bail!(
                     "engine {} did not log {needle:?} within {timeout:?} — log tail:\n{}",
                     self.label,
-                    super::clip(&log, 2000),
+                    super::clip(&engineproc::tail_lines(&self.log_path, 400), 2000),
                 );
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -687,7 +690,7 @@ pub const SCHEDULING_SLACK: Duration = Duration::from_secs(10);
 /// What [`lazyview::health`] logs the moment its endpoint starts serving
 /// (`src/health/server.rs`): the address **of the socket the engine holds**, port included, which is
 /// the address a test must poll.
-const HEALTH_BIND_LINE: &str = "health endpoint on http://";
+pub const HEALTH_BIND_LINE: &str = "health endpoint on http://";
 
 /// The address a health endpoint logged as its own, or `None` when `log` holds no such line yet.
 pub fn logged_health_addr(log: &str) -> Option<std::net::SocketAddr> {
@@ -987,6 +990,54 @@ pub fn t_catchup() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #438: a line an engine writes ONCE per run is found wherever it sits in that run's
+    /// log. `soak_smoke_30m` first asked for the health address at its first check, a minute in,
+    /// when the bind line was line 1 of 5,271 — and the reader looked at the last 400 only. This
+    /// log is that shape: the bind line first, a thousand lines after it, and a last line its
+    /// writer has not finished.
+    #[test]
+    fn a_once_per_run_line_is_found_however_much_the_engine_logged_after_it() {
+        let dir = super::super::logs_root().join("harness-selftest");
+        std::fs::create_dir_all(&dir).expect("the harness's own log dir");
+        let path = dir.join(format!("first-line-with-{}.log", std::process::id()));
+        let mut text = String::from(
+            "2026-11-30T00:00:00Z  INFO lazyview::health::server: health endpoint on \
+             http://127.0.0.1:41234 (/livez /readyz /startupz /metrics)\n",
+        );
+        for i in 0..1000 {
+            text.push_str(&format!(
+                "2026-11-30T00:00:01Z DEBUG lazyview::supervisor: refreshed concurrently view=v{i}\n"
+            ));
+        }
+        let unfinished = "2026-11-30T00:00:02Z DEBUG lazyview::engine: still being writ";
+        text.push_str(unfinished);
+        std::fs::write(&path, &text).expect("write the scripted log");
+
+        // What the harness read before: a bounded tail, which cannot see line 1 of 1,001.
+        assert_eq!(
+            logged_health_addr(&engineproc::tail_lines(&path, 400)),
+            None,
+            "the tail reader would have found the bind line: the shape of #438 is not reproduced"
+        );
+        let mut from = 0;
+        let line = engineproc::first_line_with(&path, HEALTH_BIND_LINE, &mut from)
+            .expect("the bind line, read forward from the first byte");
+        assert_eq!(
+            logged_health_addr(&line),
+            Some("127.0.0.1:41234".parse().expect("an address")),
+            "the address of the line found: {line}"
+        );
+        // A line that is not there yet: every complete line is read once and passed over, and the
+        // unfinished last one is left for the next turn of the poll.
+        let mut from = 0;
+        assert_eq!(
+            engineproc::first_line_with(&path, "ready:", &mut from),
+            None
+        );
+        assert_eq!(from as usize, text.len() - unfinished.len());
+        std::fs::remove_file(&path).ok();
+    }
 
     fn pos(file: &str, pos: u64) -> Position {
         Position {
