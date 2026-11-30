@@ -2724,10 +2724,13 @@ fn lifecycle_setup_refuses_and_migrates_a_narrow_cursor_column() {
         let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         eng.wait_caught_up(&mut c, t_catchup()).await?;
-        let log = common::engineproc::tail_lines(&eng.log_path, 400);
+        // Written once, when the stream opens: read forward through the run's log, not its tail,
+        // which the catch-up has long logged past (issue #438).
+        let opened = format!("streaming binlog position={from}");
         ensure!(
-            log.contains(&format!("streaming binlog position={from}")),
-            "the restarted run did not start from the cursor the row held ({from}); its log says:\n{log}"
+            common::engineproc::first_line_with(&eng.log_path, &opened, &mut 0).is_some(),
+            "the restarted run did not start from the cursor the row held ({from}); its log ends:\n{}",
+            common::engineproc::tail_lines(&eng.log_path, 400)
         );
         verify(
             &ctx,
@@ -2899,11 +2902,12 @@ fn lifecycle_resumes_from_a_cursor_behind_the_applied_position() {
         eng.wait_caught_up(&mut c, t_catchup()).await?;
         // The re-read really happened: the stream opened where the row's cursor said, not where the
         // server had got to.
-        let log = common::engineproc::tail_lines(&eng.log_path, 400);
+        let opened = format!("streaming binlog position={stale_pos}");
         ensure!(
-            log.contains(&format!("streaming binlog position={stale_pos}")),
+            common::engineproc::first_line_with(&eng.log_path, &opened, &mut 0).is_some(),
             "the restarted run did not start from the stale cursor's {stale_pos}, so it never \
-             re-read what it had already applied; its log says:\n{log}"
+             re-read what it had already applied; its log ends:\n{}",
+            common::engineproc::tail_lines(&eng.log_path, 400)
         );
         verify(
             &ctx,
