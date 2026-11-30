@@ -817,6 +817,17 @@ async fn check_myf(eng: &mut Engine, c: &mut Conn, case: &Case, target: &str) ->
     Ok(())
 }
 
+/// One line per PostgreSQL leg that runs for real, written past libtest's capture (like `SKIP`),
+/// so a CI step counts from its own output the legs it executed instead of trusting a skip note.
+fn pg_leg_ran(test: &str, leg: &str, server: &pg::Server) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "PG-LEG {test} {leg}: ran on {}",
+        server.flavor
+    );
+}
+
 /// (c) on a PostgreSQL target, by the side of the MySQL-family leg: the source stays MySQL, the
 /// view is materialized with `targets = 'pg'` (the shape of tests/targets.rs:455-462), and the
 /// check reads `pg_indexes`. `Ok(None)` (with a printed SKIP note) when no PostgreSQL target is
@@ -834,12 +845,13 @@ where
 {
     let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
         ctx.log(format!(
-            "{}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI's postgres-target job runs it)",
+            "{}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the integration-pg job, step `indexes (postgres target)`)",
             case.id
         ));
         return Ok(());
     };
     let pgdb = pg::new_pg_db(&server, case.tag).await?;
+    pg_leg_ran(&ctx.test, case.id, &server);
     let spec = spec_of(case, targets);
     let env = target_env(&[("pg", &pgdb.dsn)]);
     let mut ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
@@ -1366,6 +1378,7 @@ fn idx_fanout_all_targets_converge() {
         let (env, pgdb) = match pg::pg_servers().and_then(|v| v.into_iter().next()) {
             Some(server) => {
                 let pgdb = pg::new_pg_db(&server, "idx_h7_pg").await?;
+                pg_leg_ran(&ctx.test, "H7", &server);
                 (
                     target_env(&[
                         ("b", &tb.dsn),
@@ -1376,7 +1389,7 @@ fn idx_fanout_all_targets_converge() {
                 )
             }
             None => {
-                ctx.log("H7: PostgreSQL seat skipped (LAZYVIEW_TEST_PG_DSNS unset)");
+                ctx.log("H7: PostgreSQL seat skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the integration-pg job, step `indexes (postgres target)`)");
                 (
                     target_env(&[
                         ("b", &tb.dsn),
@@ -1480,6 +1493,12 @@ const H7_DECLARED: &[Decl] = &[
 /// `… GENERATED ALWAYS AS (concat(…)) VIRTUAL` (nothing of the kind is rendered today) and
 /// `IDX = E ∪ { i_sig (sig) }`; `sig` is not a projection column, so `SELECT *` from the view keeps
 /// returning only `id, grp, status`.
+///
+/// INTENTIONALLY RED (owner ruling D8; closes with #332, the P9/D4 generated-column ladder): the
+/// generated-column statement parses, but no target renders it on the view table yet, so the
+/// declared-index check (`target::decls::desired`) finds no `sig` in the table's layout and refuses
+/// `i_sig` ("… is over `sig`, which the view does not project …"). Declared in
+/// `tests/indexes-known-red.txt`; never weaken or skip this case: #332 turns it green.
 #[test]
 fn idx_on_declared_virtual_column() {
     scenario("idx_on_declared_virtual_column", |ctx| async move {
@@ -2103,6 +2122,7 @@ fn idx_name_collision_two_views() {
         // silent 42P07 death of the second build is the failure this clause forbids.
         if let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) {
             let pgdb = pg::new_pg_db(&server, "idx_e7_pg").await?;
+            pg_leg_ran(&ctx.test, "E7", &server);
             let mut c2 = src.conn().await?;
             for v in ["v_items", "v_ent"] {
                 drop_definition(&mut c2, v).await?;
@@ -2148,7 +2168,7 @@ fn idx_name_collision_two_views() {
             eng2.stop().await?;
             pg::drop_dbs(std::slice::from_ref(&pgdb)).await.ok();
         } else {
-            ctx.log("E7: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset)");
+            ctx.log("E7: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the integration-pg job, step `indexes (postgres target)`)");
         }
         Ok(())
     });
@@ -2757,9 +2777,15 @@ fn idx_fulltext_declared_later_never_blocks_writes() {
 /// `CREATE INDEX CONCURRENTLY IF NOT EXISTS` sees that invalid index and **silently skips** it
 /// (online-ddl-research.md item 3): retry-by-rerun is a trap, so the reconciler must sweep
 /// (`pg_index.indisvalid`) + `DROP INDEX CONCURRENTLY` + re-create. This case plants the trap — a
-/// stale `INVALID` index under the physical name of a later declaration (a failed unique build on
+/// stale `INVALID` index under the physical name of the view's declaration (a failed unique build on
 /// duplicate `id` values, the seed's own "unique violation seed") — and asserts the next pass ends
 /// with a **valid** index.
+///
+/// The physical name is the declared spelling `i_dup`: the view is alone in its schema, so the
+/// naming rule (`Engine::decl_naming`, H7 (c) PG) adds no prefix. The trap is planted while the
+/// engine is stopped, so no reconcile pass can race the plant, and the restarted engine's first
+/// pass is the one that must sweep it. Run for real by CI's `indexes (postgres target)` step of the
+/// integration-pg job; a cell without a PostgreSQL target filters it out by name.
 #[test]
 fn idx_pg_concurrently_invalid_swept() {
     scenario("idx_pg_concurrently_invalid_swept", |ctx| async move {
@@ -2771,16 +2797,11 @@ fn idx_pg_concurrently_invalid_swept() {
             return Ok(());
         };
         let pgdb = pg::new_pg_db(&server, "idx_pg_inv").await?;
+        pg_leg_ran(&ctx.test, "PG-invalid", &server);
         let mut spec = ViewSpec::new("links", Kind::Incremental, SEL_LINKS).with_targets("pg");
         spec.definition = script("links", SEL_LINKS, &["CREATE INDEX i_dup ON links (id)"]);
-        let (_src, mut eng, mut sc) = open(
-            &ctx,
-            "idx_pg_inv",
-            B,
-            &spec,
-            &ov_refs(&target_env(&[("pg", &pgdb.dsn)])),
-        )
-        .await?;
+        let env = target_env(&[("pg", &pgdb.dsn)]);
+        let (src, mut eng, mut sc) = open(&ctx, "idx_pg_inv", B, &spec, &ov_refs(&env)).await?;
         let cl = pg::connect(&pgdb.dsn).await?;
         settle(
             &mut eng,
@@ -2792,38 +2813,62 @@ fn idx_pg_concurrently_invalid_swept() {
             t_ready(),
         )
         .await?;
-        // (b) the aftermath of a failed concurrent build: a UNIQUE `CONCURRENTLY` build over the
-        // duplicated `id` of the join, which the server refuses — leaving the INVALID index behind.
+        // The case's one observable, read the same way before the trap and after it: no INVALID
+        // index on the view table, and the declared `i_dup` there as a valid, non-unique btree.
+        let (clr, schema) = (&cl, pgdb.schema.clone());
+        let converged = move || {
+            let schema = schema.clone();
+            async move {
+                let got = pg_idx(clr, &schema, "links").await?;
+                let invalid = pg_invalid(clr, &schema, "links").await?;
+                Ok(invalid.is_empty()
+                    && got.iter().any(|(n, cols, uniq, kind)| {
+                        n == "i_dup" && kind == "BTREE" && !uniq && eq_strs(cols, &["id"])
+                    }))
+            }
+        };
+        // (a) the declared index converged on the PG table before the trap is planted.
+        wait_until(
+            "PG-invalid (a): the declared i_dup on the view",
+            t_ready(),
+            converged.clone(),
+        )
+        .await?;
+        // (b) the aftermath of a failed concurrent build of the declared index, under its own
+        // physical name: a UNIQUE `CONCURRENTLY` build over the duplicated `id` of the join, which
+        // the server refuses — leaving the INVALID `i_dup` behind.
+        eng.stop().await?;
+        cl.batch_execute(&format!("DROP INDEX \"{}\".\"i_dup\"", pgdb.schema))
+            .await
+            .context("PG-invalid (b): dropping the valid i_dup before planting the trap")?;
         let stale = format!(
-            "CREATE UNIQUE INDEX CONCURRENTLY \"links_i_dup\" ON \"{}\".links (id)",
+            "CREATE UNIQUE INDEX CONCURRENTLY \"i_dup\" ON \"{}\".links (id)",
             pgdb.schema
         );
         let seeded = cl.batch_execute(&stale).await;
         let invalid = pg_invalid(&cl, &pgdb.schema, "links").await?;
         ensure!(
-            seeded.is_err() && invalid.iter().any(|n| n == "links_i_dup"),
+            seeded.is_err() && invalid.iter().any(|n| n == "i_dup"),
             "PG-invalid (b): seeding the INVALID aftermath failed (build said {seeded:?}, invalid now \
              {invalid:?}): the case cannot test the sweep",
         );
         // (c) the next reconcile pass must sweep the INVALID index and re-create the declared one
         // (an `IF NOT EXISTS` short-circuit leaves the view with an invalid index forever).
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        loop {
+        let eng = ctx.start_engine(&src, &ov_refs(&env))?;
+        let swept = wait_until(
+            "the INVALID i_dup swept and the declared i_dup re-created valid",
+            t_ready(),
+            converged,
+        )
+        .await;
+        if let Err(e) = swept {
             let got = pg_idx(&cl, &pgdb.schema, "links").await?;
             let invalid = pg_invalid(&cl, &pgdb.schema, "links").await?;
-            let hit = got.iter().find(|(n, ..)| n == "links_i_dup");
-            if let Some((_, cols, uniq, kind)) = hit {
-                if invalid.is_empty() && kind == "BTREE" && !uniq && eq_strs(cols, &["id"]) {
-                    break;
-                }
-            }
-            ensure!(
-                std::time::Instant::now() < deadline,
-                "PG-invalid (c): the reconciler never swept the INVALID `links_i_dup` (a \
-                 `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would silently skip it): indexes {got:?}, \
-                 still invalid {invalid:?}",
+            bail!(
+                "PG-invalid (c): the reconciler never swept the INVALID `i_dup` (a `CREATE INDEX \
+                 CONCURRENTLY IF NOT EXISTS` would silently skip it): {e:#}; indexes {got:?}, \
+                 still invalid {invalid:?}"
             );
-            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         drop(cl);
         eng.stop().await?;
