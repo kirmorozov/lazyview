@@ -8270,45 +8270,93 @@ impl Engine {
     /// matched only against `def_id` then finds no slot (or another one), `done` is never set, and
     /// nothing ever asks for that report again: the version stays in flight forever, `live_begin`
     /// defers every later rebuild to it, and the targets that answer every write keep the rows of
-    /// the last swap. Both ways the report is dropped: only the second one says so.
+    /// the last swap. Both ways the report is dropped; what the two ways cost is
+    /// [`Engine::apply_build_report`]'s decision, and the engine only marks the round that took a
+    /// report dirty, so the swap that report authorises runs at once.
     fn on_build_done(&mut self, done: BuildDone) {
-        let i = self.slots.iter().position(|s| {
-            s.next
-                .as_ref()
-                .is_some_and(|n| n.generation == done.generation)
-        });
+        if Self::apply_build_report(&mut self.slots, &self.metrics, done) {
+            self.first_dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// [`Engine::on_build_done`]'s decision over one report — the version it belongs to, the log line
+    /// that says so, and the counter behind that line — pure over the slots and the counters, so the
+    /// abandon-then-late-report rule of #429 is testable without a build or a server, as
+    /// [`Engine::report_is_lost`] is the state machine of a lost report. `true`: the version waiting
+    /// for it took it (its `done`, so the next round swaps); `false`: nothing in flight carried this
+    /// generation, and nothing was owed by it.
+    fn apply_build_report(slots: &mut [Slot], metrics: &Metrics, done: BuildDone) -> bool {
+        let (def_id, generation) = (done.def_id, done.generation);
+        let built = done.result.is_ok();
+        let i = slots
+            .iter()
+            .position(|s| s.next.as_ref().is_some_and(|n| n.generation == generation));
         match i {
             Some(i) => {
-                let slot_def = self.slots[i].def_id;
-                let n = self.slots[i].next.as_mut().unwrap();
-                let name = n.name.clone();
-                let moved = slot_def != done.def_id;
+                let n = slots[i].next.as_mut().unwrap();
+                let view = n.name.clone();
+                let swapping = n.swapping;
+                let moved = slots[i].def_id != def_id;
                 n.done = Some(done.result);
                 n.lost = None;
-                self.first_dirty.get_or_insert_with(Instant::now);
                 debug!(
-                    view = %name,
-                    generation = done.generation,
-                    swapping = n.swapping,
-                    def_id = done.def_id,
+                    view = %view,
+                    generation,
+                    swapping,
+                    def_id,
                     "build report applied"
                 );
                 if moved {
                     // The case the `def_id` lookup used to lose silently: same version, the slot
                     // has moved on to another definition id since the build started.
-                    warn!(view = %name, generation = done.generation, def_id = done.def_id,
-                        slot_def_id = slot_def,
+                    warn!(view = %view, generation, def_id, slot_def_id = slots[i].def_id,
                         "the build report names the definition this version started on, which \
                          the slot no longer has; applied to the version by its generation");
                 }
+                true
             }
-            None => warn!(
-                def_id = done.def_id,
-                generation = done.generation,
-                "the build report belongs to no version in flight: nothing waits for it (its \
-                 changes were returned to the live version when the build was abandoned or the \
-                 slot was retired)"
-            ),
+            None => {
+                // An expected event, not a fault (#429), and the soak's no-WARN oracle is right to
+                // hold the line at WARN for everything else: this one asks nothing of an operator.
+                // The version that waited for the report is gone, and each of the three ways it can
+                // go leaves nothing owed behind:
+                //
+                // * the build the source DDL replaced (all three sightings of #429 were this one,
+                //   seconds after the soak's `source_ddl` event): `replan_slot(freeze)` freezes the
+                //   live version and `start_next` replaces the in-flight one. Until that freeze the
+                //   reader fed EVERY change to both versions — `rebuild_routes` gives a table's rows
+                //   to the live version and to the one in flight — so the live copy of what this
+                //   buffer held is in the live version itself; and a whole rebuild is what replaces
+                //   it, reading the view from the source at a position at or after every change the
+                //   engine had already read, which is what makes the buffer redundant rather than
+                //   lost. `pending_floor` waits for the version in flight all along, so the saved
+                //   position never passed those changes for the view either.
+                // * a build that failed or was dropped for its byte budget: `next_failed` and
+                //   `drop_catch_up_builds` gave the buffer back to the live version with
+                //   [`Version::take_back`] before this report was ever due (a buffered change is
+                //   never simply dropped, #214 — what `take_back` owes is pinned by
+                //   `a_round_that_applied_its_buffer_leaves_no_replay_position` and
+                //   `a_build_that_buffered_nothing_takes_no_position_back` below).
+                // * a slot whose definition was removed: `retire_slot` dropped it and its build, and
+                //   nobody is left to wait for anything.
+                //
+                // Nothing is applied twice either. A generation names one version ever for the life
+                // of this engine (`start_next` bumps it once per build, and a version keeps it across
+                // its off-loop swap), so a report that finds no slot with this generation could not
+                // have been the report of a build still in flight — writing it to some other version
+                // would be the real defect. The counter is what `/metrics` shows for the window; the
+                // debug line is what the engine log keeps.
+                Metrics::add(&metrics.late_build_reports, 1);
+                debug!(
+                    def_id,
+                    generation,
+                    built,
+                    "the build report belongs to no version in flight: nothing waits for it (its \
+                     changes were returned to the live version when the build was abandoned or the \
+                     slot was retired)"
+                );
+                false
+            }
         }
     }
 
@@ -15030,6 +15078,225 @@ mod tests {
         l.take_back(owed, None);
         assert!(l.dirty.rebuild, "the ask itself is taken back");
         assert_eq!(l.since, Some(at), "and nothing lowered it");
+    }
+
+    /// A `tracing` layer that keeps the message of every WARN (and worse) the code under it writes.
+    /// The soak judges the engine by its log — an unexpected WARN fails the run
+    /// (`tests/common/soakcheck.rs::unexpected_warns`) — so a unit test that has to say "this path is
+    /// silent" needs the same judge, and for #429 the LEVEL of one line is the whole finding.
+    #[derive(Clone, Default)]
+    struct Warned(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Warned {
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// One event as one line: its `message` field, then its other fields (a WARN is found by the
+    /// message's text, as the soak's bucket scan finds it).
+    struct WarnMsg<'a>(&'a mut String);
+
+    impl tracing::field::Visit for WarnMsg<'_> {
+        fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+            if f.name() == "message" {
+                self.0.push_str(v);
+            }
+        }
+
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            if f.name() == "message" {
+                self.0.push_str(&format!("{v:?}"));
+            } else {
+                self.0.push_str(&format!(" {}={:?}", f.name(), v));
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().level() <= &tracing::Level::WARN {
+                let mut line = String::new();
+                event.record(&mut WarnMsg(&mut line));
+                self.0.lock().unwrap().push(line);
+            }
+        }
+    }
+
+    /// #429: three soak sightings, one window. The soak's `source_ddl` event changes a column the
+    /// views read, `replan_slot(freeze)` freezes the live version and `start_next` replaces the build
+    /// that is still running for it, and the finished build's report is read after that — a WARN the
+    /// soak's no-WARN oracle cannot attribute, for an event nothing waits for and nothing owes. Here
+    /// the same report is driven over the state the abandonment really leaves, and what must hold is
+    /// the state (nothing lost, nothing applied twice) and the LEVEL (counted, debug, silent).
+    #[test]
+    fn the_late_report_of_an_abandoned_build_loses_nothing_and_warns_nothing() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let owed = pos("binlog.000005", 500);
+        let warns = Warned::default();
+        let m = Metrics::default();
+        let late = |slots: &mut [Slot], generation: u64, def_id: u64| {
+            let warns = warns.clone();
+            let m = &m;
+            let done = BuildDone {
+                def_id,
+                generation,
+                result: Ok(Built {
+                    layout: layout(),
+                    failed: Vec::new(),
+                    swapped: Vec::new(),
+                    lock_wait: Vec::new(),
+                    cache: cascade::Cache::default(),
+                }),
+            };
+            tracing::subscriber::with_default(
+                tracing_subscriber::registry::Registry::default().with(warns),
+                move || Engine::apply_build_report(slots, m, done),
+            )
+        };
+
+        // A build of gen 41 is in flight for a view whose live version owes unit 7, and owes it from
+        // 5:500. The reader fed that change to BOTH versions — `rebuild_routes` gives a table's rows to
+        // the live version and to the one in flight — which is the premise the abandonment leans on.
+        let mut l = live(&p, false, Some(owed.clone()));
+        l.dirty.units.insert_int(7);
+        let mut n = next(&p, pos("binlog.000006", 600), Some(owed.clone()));
+        n.generation = 41;
+        n.dirty.units.insert_int(7);
+        let mut slots = [slot(Some(l), Some(n))];
+
+        // The source DDL's re-plan, as `replan_slot(freeze)` + `start_next` leave the slot: the live
+        // version frozen, the in-flight version taken (its task aborted, its shadow left to the new
+        // build, which reads the WHOLE view from the source at a position past 5:500).
+        slots[0].live.as_mut().unwrap().frozen = true;
+        let abandoned = slots[0].next.take().expect("a build was in flight");
+        assert_eq!(abandoned.generation, 41);
+        assert!(
+            slots[0]
+                .live
+                .as_ref()
+                .unwrap()
+                .dirty
+                .units
+                .contains(&[Datum::Int(7)]),
+            "the change the abandoned build held is one the live version holds too: a buffered \
+             change is never simply dropped (#214)"
+        );
+        assert_eq!(slots[0].live.as_ref().unwrap().since, Some(owed.clone()));
+
+        // Its report arrives now.
+        assert!(
+            !late(&mut slots, 41, 7),
+            "nothing in flight carries gen 41: the report is late, not applied"
+        );
+        assert_eq!(
+            m.snapshot().late_build_reports,
+            1,
+            "an expected event is counted: `/metrics` is where the window shows"
+        );
+        assert!(
+            warns.lines().is_empty(),
+            "the soak's oracle would fail the run for this line: {:?}",
+            warns.lines()
+        );
+        let l = slots[0].live.as_ref().unwrap();
+        assert!(slots[0].next.is_none(), "nothing waits for the report");
+        assert_eq!(
+            l.dirty.units.len(),
+            1,
+            "and the report applied nothing on its way past"
+        );
+        assert_eq!(l.since, Some(owed.clone()));
+
+        // The version that REPLACED it is now in flight, waiting for its own swap task's report (the
+        // state `finish_next` leaves). The late report of gen 41 must not be taken for that swap: an
+        // abandoned build's result applied to the version the view is about to be served from — its
+        // layout, its swapped set — is the defect the level must never hide.
+        let mut n = next(&p, pos("binlog.000007", 700), None);
+        n.generation = 42;
+        n.swapping = true;
+        slots[0].next = Some(n);
+        assert!(
+            !late(&mut slots, 41, 7),
+            "the late report of gen 41 is not the build in flight's"
+        );
+        let in_flight = slots[0].next.as_ref().unwrap();
+        assert!(
+            in_flight.done.is_none(),
+            "the swap of the build in flight is still its own task's to report"
+        );
+        assert!(in_flight.swapped.is_empty());
+        assert_eq!(m.snapshot().late_build_reports, 2);
+        assert!(
+            warns.lines().is_empty(),
+            "still silent: {:?}",
+            warns.lines()
+        );
+
+        // The slot retired (its definition removed, `retire_slot` dropped the view and its build):
+        // the same report of the same build, over no slot at all.
+        let mut no_slots: [Slot; 0] = [];
+        assert!(
+            !late(&mut no_slots, 41, 7),
+            "a retired slot waits for nothing"
+        );
+        assert_eq!(m.snapshot().late_build_reports, 3);
+        // The counter is what replaces the WARN, so it has to be visible where an operator looks,
+        // not merely incremented: `Metrics::counters` is the one list the `/metrics` endpoint
+        // renders (`src/health/prometheus.rs:17`), so this asserts the exposition, not the atom.
+        let on_endpoint: Vec<_> = m
+            .counters()
+            .into_iter()
+            .filter(|(name, _)| *name == "late_build_reports")
+            .collect();
+        assert_eq!(
+            on_endpoint,
+            vec![("late_build_reports", 3u64)],
+            "the counter that stands in for the WARN must be on the list /metrics renders"
+        );
+        assert!(
+            warns.lines().is_empty(),
+            "still silent: {:?}",
+            warns.lines()
+        );
+
+        // The judge does see what it is told to keep, and the paths that must speak still do: a
+        // report that belongs to the version in flight is applied at debug…
+        let mut n = next(&p, pos("binlog.000008", 800), None);
+        n.generation = 43;
+        let mut slots = [slot(Some(live(&p, false, None)), Some(n))];
+        assert!(
+            late(&mut slots, 43, 7),
+            "the version in flight carries gen 43: the report is its own"
+        );
+        assert!(slots[0].next.as_ref().unwrap().done.is_some());
+        assert_eq!(
+            m.snapshot().late_build_reports,
+            3,
+            "an applied report is not a late one"
+        );
+        assert!(
+            warns.lines().is_empty(),
+            "applied at debug: {:?}",
+            warns.lines()
+        );
+        // …and the one case of that which is a real finding, a report whose slot has moved on to
+        // another definition id, is still said out loud.
+        assert!(
+            late(&mut slots, 43, 99),
+            "applied by its generation, as the doc says"
+        );
+        let w = warns.lines();
+        assert_eq!(w.len(), 1, "the moved version is still a WARN: {w:?}");
+        assert!(
+            w[0].contains("no longer has"),
+            "the WARN the def_id lookup used to lose: {w:?}"
+        );
     }
 
     /// The memory estimate of a change buffer counts every kind of entry at its size.
