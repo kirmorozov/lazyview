@@ -483,6 +483,51 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, CREATE VIEW, S
   ON app.* TO 'lazyview_target'@'%';            -- the target's schema
 ```
 
+## PostgreSQL as a target
+
+A view's table can live in PostgreSQL while the binlog is still read from a MySQL-family source.
+The supported majors are 14–18, the ones CI runs as targets — every major against the baseline
+source and every MySQL-family source against the baseline target (`integration-pg`,
+`integration-pg-multi`); 14 is an AWS-only line (community-EOL since 2026-11-12, still run by Amazon
+RDS, like MySQL 8.0 in the table above) and PostgreSQL 19 RC is tested as advisory. A PostgreSQL
+target is configured with its own `_DSN` (the `LAZYVIEW_TARGET_<NAME>_HOST` / `_PORT` / `_DATABASE`
+set assembles a MySQL URL):
+
+```sh
+LAZYVIEW_TARGET_ANALYTICS_DSN=postgres://lazyview_target:change-me@pg.example.com:5432/marts
+```
+
+The path of that DSN names **both** the database to connect to and the schema the view's tables are
+created in: `…/marts` connects to the `marts` database and builds `marts.links`, `marts.orders`,
+… There is no second name for the schema, and lazyview never creates it, so an admin creates the
+database and the schema and gives the target's role the rights it needs there: `CONNECT` on the
+database, and `USAGE` and `CREATE` on the schema (owning the schema is what gives the latter two):
+
+```sql
+CREATE ROLE lazyview_target LOGIN PASSWORD 'change-me';
+CREATE DATABASE marts;
+CREATE SCHEMA marts AUTHORIZATION lazyview_target;
+GRANT CONNECT ON DATABASE marts TO lazyview_target;
+```
+
+A schema that already exists under another owner needs no `CREATE SCHEMA`: grant the two rights on
+it instead — `GRANT USAGE, CREATE ON SCHEMA marts TO lazyview_target;` — and keep the `CONNECT`.
+
+Nothing more: lazyview creates the view's tables, their indexes and their ownership comment in that
+schema, so it owns them, and its upserts, deletes and the `ALTER TABLE … RENAME` of an online
+rebuild all run on those tables — no `GRANT` of `SELECT`, `INSERT`, `UPDATE` or `DELETE` is needed.
+It reads no change stream on a target (the binlog comes from the source), so it needs no
+replication right either. `targets` names the target in the definition; see
+[targets: one source, many servers](views.md#targets-one-source-many-servers) and
+[configuration](configuration.md#targets).
+
+TLS is the target's own `LAZYVIEW_TARGET_<NAME>_TLS`, mapped onto `sslmode`: `required` or
+`verify-full`, the latter with `LAZYVIEW_TARGET_<NAME>_TLS_CA` naming the CA bundle (`verify-ca`,
+which skips the host-name check, is refused for a PostgreSQL target: the driver has no such mode).
+
+PostgreSQL as a *source* is not available yet: `LAZYVIEW_DSN` stays a `mysql://` or `mariadb://`
+URL, and a `postgres://` one is refused at startup with `PostgreSQL sources are not supported yet`.
+
 ## Verify
 
 As the lazyview user, on the source:
