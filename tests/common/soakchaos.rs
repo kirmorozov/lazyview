@@ -396,9 +396,12 @@ pub struct ChaosRun<'a> {
 }
 
 impl ChaosRun<'_> {
-    /// Starts an engine of the run with the run's overrides plus a fresh health endpoint
-    /// (`engine.rs:251 free_local_addr()`, one per start) and records its log file: one file per
-    /// start, so every restart is covered by the WARN accounting (S2.7).
+    /// Starts an engine of the run with the run's overrides plus its own health endpoint and records
+    /// its log file: one file per start, so every restart is covered by the WARN accounting (S2.7).
+    ///
+    /// The endpoint gets port `0` (`super::engine::HEALTH_ADDR_ANY`), one per start, and the harness
+    /// reads the address it bound from the engine's log (issue #431: the old fresh-port allocator
+    /// released the number before the engine bound it, which is how another component came to own it).
     pub fn start_engine(&mut self) -> Result<Engine> {
         self.start_engine_with(&[])
     }
@@ -408,10 +411,9 @@ impl ChaosRun<'_> {
     /// the run itself keeps off (the notes for lv-super: the default budget is the more
     /// realistic rehearsal).
     pub fn start_engine_with(&mut self, extra: &[(&str, &str)]) -> Result<Engine> {
-        let addr = free_local_addr()?;
         let mut ov: Vec<(&str, &str)> = self.ov.to_vec();
         ov.extend_from_slice(extra);
-        ov.push(("LAZYVIEW_HEALTH_ADDR", addr.as_str()));
+        ov.push(("LAZYVIEW_HEALTH_ADDR", super::engine::HEALTH_ADDR_ANY));
         let eng = self.ctx.start_engine(self.src, &ov)?;
         self.logs.push(eng.log_path.clone());
         // Per-view `/stats` counters are per engine start (`engine.rs:24` a fresh `Metrics`):

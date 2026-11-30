@@ -782,11 +782,9 @@ fn lifecycle_health_endpoint() {
         let mut c = db.conn().await?;
         ensure_lazyview_table(&mut c).await?;
         add_views(&mut c, &specs).await?;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
-        let addr = format!("127.0.0.1:{port}");
-        let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_HEALTH_ADDR", addr.as_str())])?;
+        // The address the endpoint reported binding (issue #431: the harness never picks the port,
+        // so nothing can take it between the choice and the bind).
+        let (mut eng, addr) = start_engine_with_health(&ctx, &db, &[]).await?;
         wait_until("health endpoint listening", Duration::from_secs(60), || {
             let addr = addr.clone();
             async move {
