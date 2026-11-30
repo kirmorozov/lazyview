@@ -13673,31 +13673,43 @@ async fn build_task(
                 continue;
             }
             match prepare_target(spec, &name, &layout, batch, &metrics).await {
-                Ok((c, w)) => conns.push((c, spec.schema.clone(), w)),
+                Ok((c, w)) => conns.push((c, spec.schema.clone(), w, spec)),
                 Err(e) => failed.push((spec.target.clone(), e)),
             }
         }
         if !conns.is_empty() {
             let mut bt: Vec<BuildTarget> = Vec::new();
-            for (c, s, w) in conns.iter_mut() {
+            for (c, s, w, _) in conns.iter_mut() {
                 bt.push(BuildTarget {
                     conn: c,
                     schema: s.clone(),
                     write: *w,
                 });
             }
-            let n = mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
-            debug!(view = %name, rows = n, "build finished");
+            let filled =
+                mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
+            drop(bt);
+            debug!(view = %name, rows = filled.rows, "build finished");
+            // A target whose own INSERT failed is that target's failure, as a target the loop
+            // above could not prepare is (#439): reported, left out of the swap, and the view goes
+            // live on the rest — a maintained Full-mode target then lags the whole view (#214)
+            // instead of taking the build, and the view on every healthy target, down with it.
+            let mut out = filled.failed;
+            out.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (k, e) in out {
+                let (c, _, _, spec) = conns.remove(k);
+                let _ = c.disconnect().await;
+                failed.push((
+                    spec.target.clone(),
+                    e.context(format!("filling the shadow table on target {}", spec.target)),
+                ));
+            }
         }
         // `swap`: swap the shadow tables in right away. A target where that fails is left to
         // the engine, which swaps (and retries) the rest as for any build.
         let mut swapped = Vec::new();
         let mut lock_wait = Vec::new();
-        for ((c, ts, _), spec) in conns.iter_mut().zip(
-            targets
-                .iter()
-                .filter(|s| !failed.iter().any(|(t, _)| *t == s.target)),
-        ) {
+        for (c, ts, _, spec) in conns.iter_mut() {
             if !swap || leader_holds(&leader) {
                 // The same gate as the swap task and the loop's tail (ruling 2, A-06): the rename a
                 // swap performs is a write to a target, and an instance that cannot prove the lock
@@ -13727,7 +13739,7 @@ async fn build_task(
                 }
             }
         }
-        for (c, _, _) in conns {
+        for (c, _, _, _) in conns {
             let _ = c.disconnect().await;
         }
         if let Some(c) = ctrl {
