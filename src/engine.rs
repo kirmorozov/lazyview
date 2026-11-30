@@ -13697,8 +13697,10 @@ async fn build_task(
             let mut out = filled.failed;
             out.sort_by_key(|a| std::cmp::Reverse(a.0));
             for (k, e) in out {
+                // Dropped, not disconnected: a polite QUIT on a link that just failed could wait on
+                // it, and the old `?` exit dropped these connections the same way.
                 let (c, _, _, spec) = conns.remove(k);
-                let _ = c.disconnect().await;
+                drop(c);
                 failed.push((
                     spec.target.clone(),
                     e.context(format!("filling the shadow table on target {}", spec.target)),
