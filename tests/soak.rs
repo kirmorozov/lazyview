@@ -291,11 +291,16 @@ async fn soak_run(
     let ids = setup_soak(&db, seed, sizes).await?;
     let ov: Vec<(&str, &str)> = Vec::new();
     // The definitions go into `_lazyview` and the engine starts with them (`mod.rs:1138`, the
-    // shape `soak_workload_is_deterministic` uses), with `LAZYVIEW_HEALTH_ADDR` on a fresh port
-    // (`engine.rs:251`) so `/metrics` answers for the lag and memory samples (S2.6).
-    let addr = free_local_addr()?;
-    let (eng, _) =
-        start_with_views(ctx, &db, &specs, &[("LAZYVIEW_HEALTH_ADDR", addr.as_str())]).await?;
+    // shape `soak_workload_is_deterministic` uses), with the engine's own health endpoint so
+    // `/metrics` answers for the lag and memory samples (S2.6). The endpoint gets port `0` and the
+    // soak reads the address it bound (issue #431), in `soakcheck`'s sample.
+    let (eng, _) = start_with_views(
+        ctx,
+        &db,
+        &specs,
+        &[("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY)],
+    )
+    .await?;
     logs.push(eng.log_path.clone());
 
     let n_writers = soak_writers();

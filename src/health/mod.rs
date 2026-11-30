@@ -85,7 +85,7 @@ mod prometheus;
 mod server;
 
 pub(super) use probes::{evaluate, Probe, ReadyOpts};
-pub use server::{probe, serve};
+pub use server::{probe, serve, REBIND_EVERY, SAMPLE_EVERY};
 
 pub const DEFAULT_STALL_SECS: u64 = 120;
 pub const DEFAULT_BOOT_STALL_SECS: u64 = 900;

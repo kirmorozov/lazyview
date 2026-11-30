@@ -791,11 +791,14 @@ async fn check_once(
     // (6) lag, (7) memory, (8) the log scan (this engine's current log; the soak keeps every
     // start's path in a Vec and scans them all, S3.4).
     let lag = lag_sample(&mut sc, eng).await?;
-    let addr = eng
-        .cfg
-        .health_addr
-        .map(|a| a.to_string())
-        .unwrap_or_default();
+    // The address is the endpoint's own: the harness gives engines port `0` and reads back what the
+    // endpoint bound (`Engine::wait_health_addr`, issue #431), so `cfg.health_addr` says only whether
+    // this engine was started with an endpoint at all — `off` means no address and no fetch.
+    let addr = if eng.cfg.health_addr.is_some() {
+        eng.wait_health_addr().await?
+    } else {
+        String::new()
+    };
     let mem = mem_sample(eng, src, specs, &addr).await?;
     let warns = scan_warns(std::slice::from_ref(&eng.log_path))?;
     let unexpected_warns: Vec<String> = unexpected_warns(&warns).into_iter().cloned().collect();
