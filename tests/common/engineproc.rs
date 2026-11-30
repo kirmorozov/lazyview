@@ -704,16 +704,6 @@ impl ArmedScrape {
     }
 }
 
-/// A free loopback port for a spawned engine's health endpoint (bind `:0`, read it, release it). The
-/// race it leaves costs a spawned engine a failed bind, which `src/health/server.rs` retries every
-/// 5 s and the startup wait outlives.
-pub fn free_port() -> Result<u16> {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").context("bind a free loopback port")?;
-    Ok(l.local_addr()
-        .context("local_addr of the free port")?
-        .port())
-}
-
 /// A per-engine metrics token, so a spawned process proves the `LAZYVIEW_HEALTH_TOKEN` gate instead
 /// of running with an open `/metrics`.
 pub fn health_token(seed: u64) -> String {
@@ -920,7 +910,10 @@ impl KillPointPlan {
 /// leaves an engine holding the instance lock on a server every suite shares.
 pub struct EngineProc {
     pub label: String,
-    pub health_addr: String,
+    /// What the endpoint logged as its own address, read once by [`Self::health_addr`] from the
+    /// process's log (issue #431: the harness asks the kernel for the port by making the child bind
+    /// `:0`, so it cannot know the number before the child does).
+    served_health: std::sync::Mutex<Option<String>>,
     pub token: String,
     pub log_path: PathBuf,
     /// When the process was created. Every duration a recovery table prints is measured from here
@@ -956,19 +949,29 @@ impl EngineProc {
             Ok(u) if !u.is_empty() => dsn_with_user(&db.dsn, &u),
             _ => db.dsn.clone(),
         };
-        let port = free_port()?;
         let token = health_token(ctx.sub_seed(&format!("token-{}", db.name)));
         env.insert("LAZYVIEW_DSN".into(), dsn);
         env.insert("LAZYVIEW_SERVER_ID".into(), unique_server_id().to_string());
         env.insert("LAZYVIEW_INSTANCE_ID".into(), "test".into());
         env.insert("LAZYVIEW_BATCH_WINDOW_MS".into(), "50".into());
         env.insert("LAZYVIEW_HEARTBEAT_MS".into(), "1000".into());
-        env.insert("LAZYVIEW_HEALTH_ADDR".into(), format!("127.0.0.1:{port}"));
+        // Port `0`, so the kernel picks it when the child binds: the harness used to hand over a
+        // port it had released, and anything binding `:0` in that window could take it (issue #431).
+        // [`EngineProc::health_addr`] reads back what the endpoint got from its own log.
+        env.insert(
+            "LAZYVIEW_HEALTH_ADDR".into(),
+            super::engine::HEALTH_ADDR_ANY.into(),
+        );
         env.insert("LAZYVIEW_HEALTH_TOKEN".into(), token.clone());
         env.insert("LAZYVIEW_LOG_FORMAT".into(), "text".into());
         env.insert(
             "RUST_LOG".into(),
-            std::env::var("LAZYVIEW_TEST_LOG").unwrap_or_else(|_| "lazyview=info,warn".into()),
+            // `lazyview::health=info` is the line the address is read from, so the leg's filter can
+            // never take it away.
+            format!(
+                "{},lazyview::health=info",
+                std::env::var("LAZYVIEW_TEST_LOG").unwrap_or_else(|_| "lazyview=info,warn".into())
+            ),
         );
         // The CI leg's supervisor mode reaches every engine unless a test sets its own.
         if let Ok(v) = std::env::var("LAZYVIEW_SUPERVISOR") {
@@ -989,9 +992,11 @@ impl EngineProc {
         let file = std::fs::File::create(&log_path)
             .with_context(|| format!("create {}", log_path.display()))?;
         ctx.log(format!(
-            "start engine-as-process {}#{seq} bin={} health=127.0.0.1:{port} args={:?} {} log={}",
+            "start engine-as-process {}#{seq} bin={} health={} (the endpoint reports its own port) \
+             args={:?} {} log={}",
             db.flavor,
             bin.display(),
+            super::engine::HEALTH_ADDR_ANY,
             args,
             overrides
                 .iter()
@@ -1023,7 +1028,7 @@ impl EngineProc {
             .with_context(|| format!("spawn {} {:?}", bin.display(), args))?;
         Ok(EngineProc {
             label: format!("{}#{}", db.flavor, seq),
-            health_addr: format!("127.0.0.1:{port}"),
+            served_health: std::sync::Mutex::new(None),
             token,
             log_path,
             spawned_at: Instant::now(),
@@ -1050,9 +1055,63 @@ impl EngineProc {
 
     // ---- endpoints --------------------------------------------------------------------------
 
+    /// The address this process's health endpoint reported as its own, read from the child's log the
+    /// first time it is asked for and remembered (issue #431: the child binds port `0`, so the number
+    /// is the endpoint's to know, not the harness's — see [`super::engine::HEALTH_ADDR_ANY`]).
+    ///
+    /// The wait for the line is the harness's bounded 50 ms poll; a process that never got there
+    /// (killed during boot, or a bind that failed) trips with the log tail, which is the same
+    /// evidence the old released-port failure had and one more thing it could not have had: the port.
+    pub async fn health_addr(&self) -> Result<String> {
+        if let Some(a) = self
+            .served_health
+            .lock()
+            .expect("served_health lock")
+            .clone()
+        {
+            return Ok(a);
+        }
+        // Same bounded shape as [`super::engine::Engine::wait_log_line`]: one deadline, 50 ms a
+        // turn, the tail (never the whole file) read each turn. A polling closure through
+        // `wait_until` cannot hold `&mut self` across its `FnMut` boundary, which is why the wait
+        // belongs to the handle.
+        let deadline = Instant::now() + super::engine::health_bind_bound();
+        loop {
+            if let Some(addr) = super::engine::logged_health_addr(&self.log_tail(400)) {
+                let shown = addr.to_string();
+                *self.served_health.lock().expect("served_health lock") = Some(shown.clone());
+                return Ok(shown);
+            }
+            // Gone, or dead and waiting to be reaped: no line will ever arrive.
+            if !matches!(
+                proc_state(self.pid()),
+                Some('R') | Some('S') | Some('D') | Some('T')
+            ) {
+                bail!(
+                    "{} (pid {}) is not running ({:?}) and never reported a health address; log tail:\n{}",
+                    self.label,
+                    self.pid(),
+                    proc_state(self.pid()),
+                    self.log_tail(15)
+                );
+            }
+            if Instant::now() > deadline {
+                bail!(
+                    "{} never reported a health address within {:?} (started with {}); log tail:\n{}",
+                    self.label,
+                    super::engine::health_bind_bound(),
+                    super::engine::HEALTH_ADDR_ANY,
+                    self.log_tail(15)
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub async fn get(&self, path: &str, authorized: bool) -> Result<(u16, String)> {
+        let addr = self.health_addr().await?;
         http_get(
-            &self.health_addr,
+            &addr,
             path,
             if authorized { Some(&self.token) } else { None },
         )
@@ -1062,17 +1121,20 @@ impl EngineProc {
     /// Polls an open probe until it answers 200 and returns the time **from the spawn**. The wait
     /// ends on the observable, never on a pause; a trip names the last verdict and the log tail.
     pub async fn wait_probe(&self, path: &str, timeout: Duration) -> Result<Duration> {
+        // Resolved before the poll starts: the address of the socket to knock on comes from the
+        // endpoint itself (`Self::health_addr`), and that log wait is not part of the measured time.
+        let addr = self.health_addr().await?;
         let t0 = Instant::now();
         let mut last;
         loop {
-            match self.get(path, false).await {
+            match http_get(&addr, path, None).await {
                 Ok((200, _)) => return Ok(self.spawned_at.elapsed()),
                 Ok((code, body)) => last = format!("{code} {}", body.lines().next().unwrap_or("")),
                 Err(e) => last = format!("{e:#}"),
             }
             ensure!(
                 t0.elapsed() < timeout,
-                "{path} never answered on {} within {timeout:?} (last: {last}); log tail:\n{}",
+                "{path} never answered on {} at {addr} within {timeout:?} (last: {last}); log tail:\n{}",
                 self.label,
                 self.log_tail(15)
             );
@@ -1112,15 +1174,16 @@ impl EngineProc {
              before the wake and leaves the wake window unmeasured",
             self.label
         );
+        let addr = self.health_addr().await?;
         let mut out = Vec::with_capacity(n);
         for i in 1..=n {
-            let what = format!("GET {} /metrics armed#{i}", self.health_addr);
+            let what = format!("GET {addr} /metrics armed#{i}");
             // One bounded connect per request. While the process is stopped the handshake is the
             // kernel's work and answers at once, so anything slow here is an endpoint that is not
             // listening — and the ordinary scrape loop is the one that has to say so.
             let armed = tokio::time::timeout(
                 Duration::from_millis(250),
-                send_get(&self.health_addr, "/metrics", Some(&self.token), &what),
+                send_get(&addr, "/metrics", Some(&self.token), &what),
             )
             .await;
             if let Ok(Ok(sock)) = armed {

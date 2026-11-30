@@ -1463,9 +1463,14 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     ] {
         env.push((k.to_string(), v.to_string()));
     }
-    let health = free_local_addr()?;
-    env.push(("LAZYVIEW_HEALTH_ADDR".to_string(), health.clone()));
+    env.push((
+        "LAZYVIEW_HEALTH_ADDR".to_string(),
+        HEALTH_ADDR_ANY.to_string(),
+    ));
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&env)).await?;
+    // The port is the endpoint's to choose (`:0`, issue #431): the address is what it bound, read
+    // back from its own log.
+    let health = eng.wait_health_addr().await?;
     let mut c = db.conn().await?;
     eng.wait_caught_up(&mut c, t_catchup()).await?;
     c.disconnect().await.ok();
@@ -1961,17 +1966,21 @@ async fn tgt_reset(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -> Re
     ] {
         ov.push((k.to_string(), v.to_string()));
     }
-    // Part B reads the operator's own endpoint, so the PostgreSQL leg gets a health port. The MySQL
-    // leg keeps no health endpoint here, exactly as before: it has no down-observable until the
-    // question `05-target-down-observ` is answered, and its run must stay byte-identical.
-    let health = match &pgdb {
-        Some(_) => Some(free_local_addr()?),
-        None => None,
-    };
-    if let Some(a) = &health {
-        ov.push(("LAZYVIEW_HEALTH_ADDR".to_string(), a.clone()));
+    // Part B reads the operator's own endpoint, so the PostgreSQL leg gets a health endpoint. The
+    // MySQL leg keeps none here, exactly as before: it has no down-observable until the question
+    // `05-target-down-observ` is answered, and its run must stay byte-identical. The port comes
+    // from the kernel (`:0`, issue #431) and the address from the endpoint's own log.
+    if pgdb.is_some() {
+        ov.push((
+            "LAZYVIEW_HEALTH_ADDR".to_string(),
+            HEALTH_ADDR_ANY.to_string(),
+        ));
     }
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let health = match &pgdb {
+        Some(_) => Some(eng.wait_health_addr().await?),
+        None => None,
+    };
     let tmysql = match &t1 {
         Some(t1) => tmap(t1),
         None => HashMap::new(),
