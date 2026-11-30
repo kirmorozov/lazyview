@@ -53,7 +53,8 @@ fn referenced_tables_follow_cte_scopes() {
 /// produce for them. This is `show_plans`, the `LV_SQL` diagnostic that printed a plan and asserted
 /// nothing (with no `LV_SQL` it iterated over nothing): the cases are now fixed and checked, so a
 /// plan that renders differently fails here instead of scrolling past whoever ran it by hand. The
-/// five are the shapes the guards above plan — a lookup-resolved table on an inner join and on the
+/// six are the shapes the guards above plan — the plain inner join the CI plan step used to hand
+/// that dumper through `LV_SQL`, a lookup-resolved table on an inner join and on the
 /// NULL side of a LEFT JOIN (with the NOT IN keeping or dropping its NULL branches), a semi-join on
 /// a cascading child, a composite unit, a grouped view — each with the unit columns, the hidden
 /// lineage column and the lookup of every alias the binlog images cannot answer.
@@ -73,6 +74,24 @@ fn plan_renderings_formulations() {
         lookups: &'a [(&'a str, &'a str)],
     }
     let cases = [
+        // The plain inner join, the sample view CI's plan step used to hand the old `LV_SQL`
+        // dumper (`orders` JOIN `customers` on its primary key): the head carries its own unit, so
+        // the joined table is the one the binlog images cannot answer -- it gets the hidden
+        // `_lv_a1_pk0` column and the lookup that resolves it per unit.
+        Pinned {
+            sql: "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id",
+            mode: Mode::Spj,
+            tracing: "o:unit,c:lineage",
+            tables: &["customers", "orders"],
+            units: &["`o`.`id`"],
+            in_proj: &[Some(0)],
+            unique: false,
+            select: r#"SELECT o.id, c.name, `c`.`id` AS `_lv_a1_pk0` FROM orders o JOIN customers c ON c.id = o.customer_id"#,
+            lookups: &[(
+                "c",
+                r#"SELECT DISTINCT `o`.`id` FROM orders o JOIN (R) AS `c` ON c.id = o.customer_id"#,
+            )],
+        },
         // The NOT IN over never-NULL columns (R4): the NOT EXISTS form, the joined table resolved
         // by its primary key (the hidden `_lv_a1_pk0`), its lookup and the subquery's.
         Pinned {
