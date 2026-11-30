@@ -66,7 +66,7 @@ fn init_env() {
     });
 }
 
-/// The readiness probe of deploy/k8s/base/deployment.yaml.
+/// The readiness probe of the Helm chart (deploy/helm/lazyview, values probes.readiness.path).
 const K8S_READY: &str = "/readyz?standby=ok&building=ok";
 
 async fn get(addr: &str, path: &str) -> Result<Resp> {
