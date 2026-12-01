@@ -240,6 +240,77 @@ fn the_starting_file_the_repository_ships_is_accepted() {
 
 // ---------------------------------------------------------------- the seam
 
+/// What `tracing` said while `run` ran. The credential rules are about actual log lines, not only
+/// the plan's notes, so the module's tests capture them with a thread-local subscriber (libtest
+/// runs each test on its own thread, so this cannot swallow another test's logs).
+fn captured_logs<R>(run: impl FnOnce() -> R) -> (R, String) {
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<Mutex<String>>);
+    impl std::io::Write for LogLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let cap = LogLines::default();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_ansi(false)
+        .with_writer({
+            let cap = cap.clone();
+            move || cap.clone()
+        })
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let out = run();
+    drop(_guard);
+    let log = cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    (out, log)
+}
+
+/// lv-super's ruling of 2026-11-30: the file's `headers` are **sent**, not warned about. This is
+/// the red-before test — against the head that only `WARN`s ("the file's `headers` are read but
+/// not sent") it fails on the captured line; with the ruling implemented the silence is the
+/// proof, and the value-never-logged edge is asserted on the same run. The endpoint port is one
+/// no other test names, so the once-per-run WARN cache cannot mask a regression.
+#[test]
+fn the_files_headers_are_sent_and_no_value_reaches_the_log() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset();
+    let file = write_scratch(
+        "headers-sent.json",
+        r#"{"file_format":"1.2","tracer_provider":{"processors":[{"batch":{"exporter":{"otlp_grpc":{"endpoint":"http://127.0.0.1:4399","headers":{"authorization":"Bearer s3cret-value","x-otlp-token":"abc123"}}}}}]}}"#,
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime to build the exporter in");
+    let (on, log) = captured_logs(|| rt.block_on(async { init(&host_with(Some(&file))) }));
+    drop(rt);
+    shutdown();
+    reset();
+    assert!(on, "the file is accepted");
+    assert!(
+        !log.contains("not sent"),
+        "headers must reach the wire, not a WARN; the log said: {log}"
+    );
+    assert!(
+        !log.contains("read but"),
+        "no WARN may claim the headers were only read: {log}"
+    );
+    // The credential edge, on the real log path: neither value may appear in any line.
+    assert!(
+        !log.contains("s3cret-value"),
+        "a header VALUE reached the log: {log}"
+    );
+    assert!(!log.contains("abc123"), "a header VALUE reached the log: {log}");
+}
+
 #[test]
 fn the_seam_round_trips_a_traceparent() {
     let tp = TraceParent::parse("00-0102030405060708090a0b0c0d0e0f10-1122334455667788-01")

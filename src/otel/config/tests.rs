@@ -487,6 +487,109 @@ fn propagators_are_the_names_the_build_carries_and_always_include_the_seam() {
     assert_eq!(p.propagators, vec!["tracecontext"]);
 }
 
+// ------------------------------------------------------------------ host parity (copy set)
+
+/// lv-super's ruling of 2026-11-30 (the permanent `copyset-serde-compat` CI guard): lazy-wire-fire
+/// vendors `serde_json` with `preserve_order` and `arbitrary_precision`, and Cargo unifies features
+/// per build — so the copied reader must read a number to the same value in both feature sets.
+/// `Number::to_string()` alone does not do that: it is the *stored* representation, and the two
+/// hosts store differently (`1e3` renders `1000.0` in one and `1e+3` in the other, and a
+/// float-formatted whole number keeps its `.0` in both). So the reading is asserted as the value
+/// the reader reports, never as "parsed ok": `30.0` is the number 30, and a true fraction is one
+/// `WARN` naming the key — the same in either set.
+#[test]
+fn numbers_read_the_same_in_both_serde_json_feature_sets() {
+    // A float-formatted `export_timeout` is that many whole seconds...
+    let p = on(&tracer(
+        r#"{"processors":[{"batch":{"export_timeout":30.0,"exporter":{"console":{}}}}]}"#,
+    ));
+    assert_eq!(batch(&p).export_timeout, Duration::from_secs(30));
+    // ... a float-formatted port reads as the port's digits, not as its source text...
+    let p = on(
+        r#"{"file_format":"1.2","resource":{"attributes":[{"name":"collector.port","value":4317.0}]},"tracer_provider":{}}"#,
+    );
+    assert_eq!(
+        p.resource,
+        vec![("collector.port".to_owned(), "4317".to_owned())],
+        "the value is the port, not `4317.0`"
+    );
+    // ... and a whole count written as a float or in exponent form is that count.
+    let p = on(&tracer(
+        r#"{"processors":[{"batch":{"max_queue_size":4096.0,"max_export_batch_size":1e3,"exporter":{"console":{}}}}]}"#,
+    ));
+    assert_eq!(batch(&p).max_queue_size, 4096);
+    assert_eq!(batch(&p).max_export_batch_size, 1000, "`1e3` is the number 1000");
+    // A true fraction is refused with the one sentence that names the key — never accepted as a
+    // truncation. `Reading::Off` carries exactly one reason, which is what `init` says once.
+    for (key, value) in [
+        ("export_timeout", "1.5"),
+        ("max_export_batch_size", "1.5"),
+        ("max_queue_size", "0.5"),
+    ] {
+        let (reason, warn) = off(&tracer(&format!(
+            r#"{{"processors":[{{"batch":{{"{key}":{value},"exporter":{{"console":{{}}}}}}}}]}}"#
+        )));
+        assert!(warn, "{key}={value} is something to say");
+        assert!(
+            reason.contains(key),
+            "{key}={value} refused without naming it: {reason}"
+        );
+    }
+}
+
+/// A header the transport cannot carry is warn-and-skip, never a panic and never a silent drop:
+/// exactly one `WARN` naming the *header*, the valid headers kept exactly, and no header value in
+/// any sentence — a header value is a credential (lv-super's ruling of 2026-11-30: values are
+/// never logged, names at most).
+#[test]
+fn an_invalid_header_name_or_value_costs_one_warn_and_never_its_value() {
+    // A name that is not a valid HTTP field name (it carries a space).
+    let p = on(&tracer(
+        r#"{"processors":[{"simple":{"exporter":{"otlp_grpc":{"endpoint":"http://127.0.0.1:4317","headers":{"authorization":"Bearer s3cret-value","x bad name":"the-ignored-value"}}}}}]}"#,
+    ));
+    let e = grpc(&p);
+    assert_eq!(
+        e.headers,
+        vec![("authorization".to_owned(), "Bearer s3cret-value".to_owned())],
+        "the valid header survives exactly"
+    );
+    let notes: Vec<&String> = p.warnings.iter().filter(|w| w.contains("headers")).collect();
+    assert_eq!(
+        notes.len(),
+        1,
+        "one WARN for the one bad name: {:?}",
+        p.warnings
+    );
+    assert!(notes[0].contains("x bad name"), "the WARN names the header: {notes:?}");
+    for w in &p.warnings {
+        assert!(
+            !w.contains("s3cret-value") && !w.contains("the-ignored-value"),
+            "a header VALUE reached a WARN: {w}"
+        );
+    }
+
+    // A value the transport cannot carry (a control character inside it) is the same shape: one
+    // WARN naming the header, never the value.
+    let p = on(&tracer(
+        r#"{"processors":[{"simple":{"exporter":{"otlp_grpc":{"endpoint":"http://127.0.0.1:4317","headers":{"authorization":"Bearer S3cret\nToken","x-ok":"fine"}}}}}]}"#,
+    ));
+    let e = grpc(&p);
+    assert_eq!(
+        e.headers,
+        vec![("x-ok".to_owned(), "fine".to_owned())],
+        "the sendable header survives exactly"
+    );
+    let notes: Vec<&String> = p.warnings.iter().filter(|w| w.contains("headers")).collect();
+    assert_eq!(notes.len(), 1, "one WARN: {:?}", p.warnings);
+    assert!(notes[0].contains("authorization"), "it names the header");
+    for w in &p.warnings {
+        assert!(
+            !w.contains("S3cret"),
+            "a header VALUE reached a WARN: {w}"
+        );
+    }
+}
+
 // ------------------------------------------------------------------ substitution
 
 /// Substitution happens only inside the file, only in values, and only for the four forms the
