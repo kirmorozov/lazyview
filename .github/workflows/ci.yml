@@ -2212,7 +2212,7 @@ jobs:
       # #278/#358: the PostgreSQL legs of tests/indexes.rs, for real. The matrix's shard-D cells have
       # no PostgreSQL target, so every PG leg there only logs a skip note naming this step; here the
       # whole indexes binary runs against the baseline source mysql84 with a PostgreSQL target (pg16,
-      # the supported baseline; the fast tier starts only pg18, so a PR runs it there), strict on
+      # the supported baseline; the fast tier starts only pg19, so a PR runs it there), strict on
       # idx_, and is gated by scripts/chaos-gate.sh on tests/indexes-known-red.txt exactly like the
       # shard-D step (lv-super msg_4f3de6bdd7a4). Each PG leg that runs prints one `PG-LEG` line past
       # libtest's capture; the step counts them from its own log and fails if none ran (a lost
@@ -2221,7 +2221,7 @@ jobs:
         timeout-minutes: 30
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
-          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.full == 'true' && 'pg16=postgres://lv:lv@127.0.0.1:35432/lvtest' || 'pg18=postgres://lv:lv@127.0.0.1:35434/lvtest' }}
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.full == 'true' && 'pg16=postgres://lv:lv@127.0.0.1:35432/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
           LAZYVIEW_TEST_REQUIRE_PG: "1"
           LAZYVIEW_TEST_REQUIRE_MULTI: "1"
           LAZYVIEW_TEST_STRICT: "idx_"
