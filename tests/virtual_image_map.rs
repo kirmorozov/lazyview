@@ -112,8 +112,9 @@ async fn alter_and_check(
 
 /// The acceptance case of PR-2: a view grouping by a STORED generated column that sits after
 /// a VIRTUAL one is maintained incrementally and exactly on every flavor. On MariaDB >= 11.4
-/// the images that carry the change do not carry `s` at all: the map says so, and the plan
-/// marks what it cannot see instead of reading its neighbour's value.
+/// the images that carry the change do not carry `s` at all: the map says so, and the refresh
+/// computes `s` from the base columns the image does carry instead of reading its neighbour's
+/// value (`a_stored_unit_the_images_leave_out_is_refreshed_by_key` pins that it stays keyed).
 #[test]
 fn stored_generated_after_a_virtual_maintains_exactly() {
     scenario("vim_stored_after_virtual", |ctx| async move {
@@ -166,6 +167,93 @@ fn stored_generated_after_a_virtual_maintains_exactly() {
         )
         .await?;
         verify(&ctx, &mut eng, &db, &specs, "after a transaction").await?;
+        eng.stop().await?;
+        Ok(())
+    });
+}
+
+/// C-01 (#7), option 2: a view grouping by a STORED generated column is refreshed by key where
+/// the images leave that column out. A server that writes base-only UPDATE and DELETE images
+/// (measured on the pinned images with `generated_facts`: MariaDB 13.0.2, as 11.4.13 did;
+/// 11.4.14, 11.8, 12.3, 13.1 and 13.2 write the full catalog) logs an UPDATE or a DELETE of `t`
+/// with its base columns only, so the image names neither the group a row leaves nor the group
+/// it joins, and a re-read of the row could name only the new one. The feed buffers the base
+/// values, old and new, and the refresh computes `s` from them: `UPDATE ... SET a = 15` of the
+/// row with `a = 3` owes groups 5 and 17, a DELETE owes its row's group. Each refresh writes
+/// exactly the owed groups (`entities_updated`), compares no other group (`rows_unchanged`: no
+/// whole-view read), and nothing rebuilds the view. The image is a layout compaction, not a
+/// short image: the guard passes it to the image map (`short_row_images` stays 0). A server that
+/// logs `s` itself owes the same groups, so the counts are asserted on every flavor.
+#[test]
+fn a_stored_unit_the_images_leave_out_is_refreshed_by_key() {
+    scenario("vim_stored_unit_keyed", |ctx| async move {
+        let db = ctx.new_db("vim_stored_keyed").await?;
+        let mut c = db.conn().await?;
+        exec(&mut c, GEN_DDL).await?;
+        exec(
+            &mut c,
+            "INSERT INTO t (id, a, extra) VALUES (1, 3, 10), (2, 3, 20), (3, 7, 30), (4, 9, 40), \
+             (5, 11, 50)",
+        )
+        .await?;
+        let specs = vec![ViewSpec::new(
+            "v_by_s",
+            Kind::Incremental,
+            "SELECT s, COUNT(*) AS n FROM t GROUP BY s",
+        )];
+        let (mut eng, _ids) =
+            start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "100")]).await?;
+        verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+        let steps = [
+            (
+                "UPDATE a 3 -> 15: groups 5 and 17",
+                "UPDATE t SET a = 15 WHERE id = 1",
+                2,
+            ),
+            (
+                "DELETE the only row of group 9",
+                "DELETE FROM t WHERE id = 3",
+                1,
+            ),
+            (
+                "UPDATE a 9 -> 11: group 11 leaves into group 13",
+                "UPDATE t SET a = 11 WHERE id = 4",
+                2,
+            ),
+        ];
+        for (what, sql, owed) in steps {
+            let (s0, d0) = (eng.stats_of(&db, "v_by_s")?, eng.snapshot());
+            exec(&mut c, sql).await?;
+            verify(&ctx, &mut eng, &db, &specs, what).await?;
+            let s1 = eng.stats_of(&db, "v_by_s")?;
+            let d = eng.snapshot().since(&d0);
+            let (updated, unchanged, whole) = (
+                s1.entities_updated - s0.entities_updated,
+                s1.rows_unchanged - s0.rows_unchanged,
+                s1.whole_view_refreshes - s0.whole_view_refreshes,
+            );
+            ctx.log(format!(
+                "{what}: entities_updated +{updated}, rows_unchanged +{unchanged}, \
+                 whole_view_refreshes +{whole}, full_rebuilds +{}, lookup_queries +{}, \
+                 short_row_images +{}, image_refusals +{}",
+                d.full_rebuilds, d.lookup_queries, d.short_row_images, d.image_refusals
+            ));
+            ensure!(
+                updated == owed
+                    && unchanged == 0
+                    && whole == 0
+                    && d.full_rebuilds == 0
+                    && d.short_row_images == 0
+                    && d.image_refusals == 0,
+                "{what}: the refresh was not keyed to the {owed} owed group(s): entities_updated \
+                 +{updated}, rows_unchanged +{unchanged} (a whole-view read compares every \
+                 group), whole_view_refreshes +{whole}, full_rebuilds +{}, short_row_images +{} \
+                 (the guard took a layout compaction for a short image), image_refusals +{}",
+                d.full_rebuilds,
+                d.short_row_images,
+                d.image_refusals
+            );
+        }
         eng.stop().await?;
         Ok(())
     });

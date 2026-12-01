@@ -428,8 +428,8 @@ impl Tracker {
 
     /// What `table`'s stored layouts were reconciled from, or `(0, 0)` when the reader holds
     /// no entry for it — never reconciled, so its images are the plain positional read, which
-    /// is never refused. C-01 (#7), R1: this is the memo's identity, and the engine's refusal
-    /// latch ([`crate::engine`]) keys on it: a stream of images the memo has no layout for is
+    /// is never refused. C-01 (#7), R1: this is the memo's identity, and the embedding
+    /// engine's refusal latch keys on it: a stream of images the memo has no layout for is
     /// ONE disagreement, decided once, while a table whose `TABLE_MAP` width or catalog
     /// generated-column shape moved carries a new `shape` and is decided again. A poison
     /// entry answers with the sentinel shape of [`Tracker::poison_image_maps`]: every image of

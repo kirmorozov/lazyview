@@ -1606,6 +1606,11 @@ struct TableNeed {
     /// presence lets an `Alias` feed's unit keys be read from the image (both images of an
     /// UPDATE) — `None` where a short image can only be answered with the whole-view refresh.
     units: Box<[Option<Box<[u16]>>]>,
+    /// C-01 (#7): per catalog column, whether a layout this server logs leaves it out (its
+    /// generated columns, `source::image_layouts`); `None` where no layout leaves anything out.
+    /// An image side whose absent columns are all such is a layout compaction, which the
+    /// reader's image map reconciles and the feeds read through: not a short image.
+    omittable: Option<Box<[bool]>>,
 }
 
 /// `rebuild_routes`' accumulator per table; its `units` is pushed exactly where the table's
@@ -1614,9 +1619,31 @@ struct TableNeed {
 struct NeedAcc {
     reads: Option<usize>,
     units: Vec<Option<Box<[u16]>>>,
+    /// See [`TableNeed::omittable`]; `Some(None)` once two plans disagreed on the table's shape
+    /// (an ALTER between their catalog reads): then no column counts as omittable.
+    omittable: Option<Option<Box<[bool]>>>,
 }
 
 impl NeedAcc {
+    /// C-01 (#7): records which columns of the table (as one plan's catalog read describes it) a
+    /// layout of this server leaves out. Plans that disagree on the shape keep none.
+    fn omits(&mut self, columns: &[crate::catalog::Column], layouts: &[source::Skip]) {
+        let base = layouts.contains(&source::Skip::Base);
+        let non_virtual = layouts.contains(&source::Skip::NonVirtual);
+        if !base && !non_virtual {
+            return;
+        }
+        let mask: Box<[bool]> = columns
+            .iter()
+            .map(|c| c.generated.as_ref().is_some_and(|g| base || !g.stored))
+            .collect();
+        match &self.omittable {
+            None => self.omittable = Some(Some(mask)),
+            Some(Some(m)) if *m == mask => {}
+            Some(_) => self.omittable = Some(None),
+        }
+    }
+
     /// Widens the read prefix to `c`: an image that stops below it cannot be read by position.
     fn read(&mut self, c: usize) {
         self.reads = Some(self.reads.map_or(c, |r| r.max(c)));
@@ -2545,6 +2572,7 @@ fn units_bytes(units: &UnitSet, partial: &[UnitSet]) -> usize {
 fn buffer_bytes(d: &ViewDirty) -> usize {
     units_bytes(&d.units, &d.partial)
         + (d.images.iter().map(HashSet::len).sum::<usize>()
+            + d.derive.iter().map(HashSet::len).sum::<usize>()
             + d.marks.len()
             + d.holds.len()
             + d.name_pending.len())
@@ -4373,6 +4401,18 @@ impl Engine {
         if let Some(why) = crate::exec::Dedup::map_refusal(plan, self.image_layouts) {
             bail!("{why}");
         }
+        // C-01 (#7): a STORED generated column a layout leaves out is computed at refresh from
+        // the base columns the image carries (`accumulate::Derivation`); a plan that would need
+        // it where no exact computation exists, or where no refresh comes in between (a lineage
+        // key, a cascade map's parent key), is refused here, once, naming the column.
+        let stored_omitted = self.image_layouts.contains(&source::Skip::Base);
+        if let Some(why) = crate::accumulate::derive_refusal(
+            plan,
+            stored_omitted,
+            &format!("the server ({})", self.server_version),
+        ) {
+            bail!("{why}");
+        }
         Ok(())
     }
 
@@ -5987,7 +6027,9 @@ impl Engine {
                     for (ai, a) in plan.aliases.iter().enumerate() {
                         let t = (a.table.schema.clone(), a.table.name.clone());
                         core_reads.entry(t.clone()).or_default().push((si, next));
-                        needs.entry(t).or_default().read_alias(plan, ai);
+                        let nd = needs.entry(t).or_default();
+                        nd.read_alias(plan, ai);
+                        nd.omits(&a.table.columns, self.image_layouts);
                     }
                     continue;
                 }
@@ -6013,6 +6055,7 @@ impl Engine {
                             .entry((a.table.schema.clone(), a.table.name.clone()))
                             .or_default();
                         nd.read_alias(plan, ai);
+                        nd.omits(&a.table.columns, self.image_layouts);
                         // Only a unit-based (incremental) Alias feed can name its units from
                         // the image; a Global view's answer to any short image is its single
                         // whole-view refresh (`mark_all`).
@@ -6063,6 +6106,7 @@ impl Engine {
                     // (copy-set code): require every stored one, and answer a short image with
                     // the whole-view refresh.
                     nd.read_shape(&c.parent.columns);
+                    nd.omits(&c.parent.columns, self.image_layouts);
                     nd.units.push(None);
                 }
                 for (ci, c) in plan
@@ -6078,6 +6122,7 @@ impl Engine {
                     });
                     let nd = needs.entry(c.child.clone()).or_default();
                     nd.read_shape(&c.child_table.columns);
+                    nd.omits(&c.child_table.columns, self.image_layouts);
                     nd.units.push(None);
                 }
             }
@@ -6100,6 +6145,7 @@ impl Engine {
                     Arc::new(TableNeed {
                         reads: a.reads,
                         units: a.units.into_boxed_slice(),
+                        omittable: a.omittable.flatten(),
                     }),
                 )
             })
@@ -8406,9 +8452,19 @@ impl Engine {
                 // Short when an image side the event writes does not carry the whole prefix. A
                 // side it does not write (an insert has no before-image) is covered, and so is
                 // one that carries every column up to the last one the feeds read.
-                sides
-                    .into_iter()
-                    .any(|bits| !bits.is_none_or(|b| b.get(..=hi).is_some_and(|s| s.all())))
+                // C-01 (#7): a side whose absent columns are all ones a layout of this server
+                // leaves out (generated columns) is that layout, which the reader's image map
+                // reconciles: the feeds read it through the map, never by position. Asked only
+                // of a side that misses part of the prefix, so a full image pays nothing more.
+                sides.into_iter().any(|bits| {
+                    bits.is_some_and(|b| {
+                        !b.get(..=hi).is_some_and(|s| s.all())
+                            && !need
+                                .omittable
+                                .as_ref()
+                                .is_some_and(|om| b.iter_zeros().all(|i| om.get(i) == Some(&true)))
+                    })
+                })
             }
             _ => false,
         }
@@ -12784,9 +12840,13 @@ impl Engine {
             });
         }
         // `dirty` is only cleared once everything succeeded, so a failure can be retried.
+        let resolve = (
+            dirty.units.len(),
+            Metrics::get(&self.metrics.lookup_queries),
+        );
+        self.derive_pending(plan, dirty).await?;
         let mut units = dirty.units.clone();
         let rebuild = dirty.rebuild;
-        let resolve = (units.len(), Metrics::get(&self.metrics.lookup_queries));
         self.lookups(
             plan,
             layout,
@@ -12919,9 +12979,13 @@ impl Engine {
             Metrics::add(&self.metrics.units_refreshed, 1);
         } else {
             // `dirty` is only cleared once everything succeeded, so a failure can be retried.
+            let resolve = (
+                dirty.units.len(),
+                Metrics::get(&self.metrics.lookup_queries),
+            );
+            self.derive_pending(plan, dirty).await?;
             p.rebuild |= dirty.rebuild;
             let mut units = dirty.units.clone();
-            let resolve = (units.len(), Metrics::get(&self.metrics.lookup_queries));
             self.lookups(
                 plan,
                 layout,
@@ -13619,6 +13683,78 @@ impl Engine {
             recent.remember(until, from, &plain, images);
         }
         recent.prune(&self.boundary.to_position());
+        Ok(())
+    }
+
+    /// C-01 (#7): computes the values the feed could not read from its images (see
+    /// `ViewDirty::derive`): per derivation site, ONE `SELECT <targets> FROM (SELECT ? AS b ...
+    /// UNION ALL ...)` per chunk of buffered rows ([`accumulate::Derivation`]), reading no table.
+    /// The computed units join `dirty.units` and the computed images `dirty.images`, which the
+    /// lookups then resolve as any other — so the refresh stays keyed, with no whole-view read.
+    /// A chunk's rows leave the buffer only once its values are in, so a retry after a failure
+    /// computes what is left, and what was added is exact either way. A site setup would have
+    /// refused (`accumulate::derive_refusal`; reachable only after an ALTER under the live view)
+    /// takes the streamed rebuild, with a WARN, instead.
+    async fn derive_pending(&mut self, plan: &ViewPlan, dirty: &mut ViewDirty) -> Result<()> {
+        for site in 0..dirty.derive.len() {
+            if dirty.derive[site].is_empty() {
+                continue;
+            }
+            let Some((t, targets, sink)) = accumulate::derive_site(plan, site) else {
+                bail!(
+                    "internal: view `{}` has no derivation site {site}",
+                    plan.name
+                );
+            };
+            let d = match accumulate::Derivation::of(t, targets) {
+                Ok(d) => d,
+                Err(why) => {
+                    warn!(view = %plan.name, table = %t.name, reason = %why,
+                        "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
+                    dirty.derive[site].clear();
+                    dirty.rebuild = true;
+                    continue;
+                }
+            };
+            let per = (MAX_FILTER_PARAMS / d.cols.len().max(1)).clamp(1, self.cfg.query_chunk);
+            let mut rows: Vec<Key> = std::mem::take(&mut dirty.derive[site])
+                .into_iter()
+                .collect();
+            while !rows.is_empty() {
+                self.metrics.beat();
+                let from = rows.len() - rows.len().min(per);
+                let chunk = &rows[from..];
+                let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
+                let fresh = self.caps.fresh_snapshot;
+                let out: Vec<mysql_async::Row> =
+                    match mv::exec_source(&mut self.src, sql, params, fresh).await {
+                        Ok(out) => out,
+                        Err(e) => {
+                            dirty.derive[site].extend(rows);
+                            return Err(e.context(format!(
+                                "computing the generated values of `{}` for view `{}`",
+                                t.name, plan.name
+                            )));
+                        }
+                    };
+                Metrics::add(&self.metrics.lookup_queries, 1);
+                for r in out {
+                    let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
+                    match sink {
+                        accumulate::DeriveSink::Units => {
+                            dirty.units.insert(key);
+                        }
+                        accumulate::DeriveSink::Images(a) => {
+                            if dirty.images.len() <= a {
+                                dirty.images.resize(plan.aliases.len(), KeySet::default());
+                            }
+                            dirty.images[a].insert(key);
+                        }
+                    }
+                }
+                rows.truncate(from);
+            }
+        }
         Ok(())
     }
 
@@ -17795,6 +17931,55 @@ mod tests {
             Some(1),
             "a quiet interval reports one event"
         );
+    }
+
+    /// C-01 (#7): the short-image guard's view of a layout compaction. Where the server logs a
+    /// base-only layout, every generated column may be absent from an image without the image
+    /// being short; where it logs only the non-virtual one, the VIRTUAL ones; where it logs the
+    /// full catalog only, none. Two plans that read the table under different shapes (an ALTER
+    /// between their catalog reads) leave no column omittable.
+    #[test]
+    fn the_guard_omits_only_what_a_layout_of_this_server_leaves_out() {
+        use crate::catalog::{Column, Generated};
+        let generated = |n: &str, stored: bool| {
+            let mut c = Column::simple(n, "int");
+            c.generated = Some(Generated {
+                expr: "(`a` + 1)".into(),
+                stored,
+                deps: Some(vec![1]),
+            });
+            c
+        };
+        let cols = vec![
+            Column::simple("id", "int"),
+            Column::simple("a", "int"),
+            generated("g", false),
+            generated("s", true),
+            Column::simple("x", "int"),
+        ];
+        let all = [
+            source::Skip::None,
+            source::Skip::NonVirtual,
+            source::Skip::Base,
+        ];
+        let mut none = NeedAcc::default();
+        none.omits(&cols, &[source::Skip::None]);
+        assert_eq!(none.omittable, None, "a full-catalog server omits nothing");
+        let mut base = NeedAcc::default();
+        base.omits(&cols, &all);
+        base.omits(&cols, &all);
+        assert_eq!(
+            base.omittable.clone().flatten().as_deref(),
+            Some(&[false, false, true, true, false][..])
+        );
+        let mut nv = NeedAcc::default();
+        nv.omits(&cols, &[source::Skip::None, source::Skip::NonVirtual]);
+        assert_eq!(
+            nv.omittable.flatten().as_deref(),
+            Some(&[false, false, true, false, false][..])
+        );
+        base.omits(&cols[..4], &all);
+        assert_eq!(base.omittable, Some(None), "two shapes: nothing omittable");
     }
 
     /// A full-refresh view's table route (`RouteKind::All`) skips an UPDATE only when no column
