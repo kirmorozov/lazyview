@@ -2882,14 +2882,23 @@ jobs:
             exit 1
           fi
           echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
+      # tmp/out/lvs-soak/ holds the run's report.md; tmp/out/test-logs/ holds the engine logs the
+      # harness keeps for a failed test (tests/common/mod.rs `logs_root`). On a normal failure
+      # finish_run copies those logs next to report.md, so the first path alone is enough; the
+      # second path is for the DEADLINE-DEATH case — a harness killed at its timeout never reaches
+      # write_report, so report.md does not exist and only the engine logs survive (run
+      # 46274238858's mariadb1011 smoke left no artifact at all). `warn`, not `ignore`: a red soak
+      # that uploads nothing is the hole this step closes.
       - name: upload the soak report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soak-pr-mysql84
-          path: tmp/out/lvs-soak/
+          path: |
+            tmp/out/lvs-soak/
+            tmp/out/test-logs/
           retention-days: 14
-          if-no-files-found: ignore
+          if-no-files-found: warn
       - name: stop mysql84
         if: always()
         run: docker compose down -v
@@ -2965,14 +2974,19 @@ jobs:
             exit 1
           fi
           echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
+      # The same two paths as soak-pr: report.md under tmp/out/lvs-soak/, and the engine logs under
+      # tmp/out/test-logs/ for the DEADLINE-DEATH case (the harness killed at its timeout writes no
+      # report.md, so only those logs are left — run 46274238858's mariadb1011 smoke left nothing).
       - name: upload the soak report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soak-smoke-${{ matrix.flavor }}
-          path: tmp/out/lvs-soak/
+          path: |
+            tmp/out/lvs-soak/
+            tmp/out/test-logs/
           retention-days: 14
-          if-no-files-found: ignore
+          if-no-files-found: warn
       - name: stop ${{ matrix.flavor }}
         if: always()
         run: docker compose down -v
