@@ -605,7 +605,7 @@ fn value_at<'a>(
 /// could have changed without the change being visible, so its absence counts as
 /// changed. Mirrored only for the mapped case, so the consumer keeps its untouched
 /// status.
-fn changed_mapped(
+pub(crate) fn changed_mapped(
     before: &BinlogRow,
     after: &BinlogRow,
     mask: &[bool],

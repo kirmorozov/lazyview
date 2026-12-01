@@ -41,7 +41,6 @@ use crate::supervisor::{self, Supervisor};
 use crate::target;
 use mysql_async::binlog::events::{Event, EventData};
 use mysql_async::binlog::row::BinlogRow;
-use mysql_async::binlog::value::BinlogValue;
 
 /// The once-a-minute clocks of the `Engine::core_events` warnings (guard R1 c; one per warning).
 static LAST_UNKNOWN: AtomicU64 = AtomicU64::new(0);
@@ -2901,29 +2900,21 @@ async fn server_identity(
 
 /// Whether an UPDATE changed any column marked in `cols`. Images that are not full rows
 /// (`binlog_row_image` other than FULL) count as changed; so do partial JSON updates.
-/// C-01 (#7): `image` maps this table's image slots to catalog ordinals — the
-/// width check and each comparison read the slots the image really uses, and a
-/// marked column the layout leaves out counts as changed (its change could be
-/// invisible in the image).
+/// C-01 (#7): a full image is as wide as its layout — the catalog unmapped, the map under a
+/// compacted layout — and the columns are compared by the feeds' one comparator,
+/// [`accumulate::changed_mapped`]: by position with no map (main's comparator), at the slots
+/// the image really uses under one, where a marked column the layout leaves out counts as
+/// changed (its change could be invisible in the image).
 fn columns_changed(
     before: &BinlogRow,
     after: &BinlogRow,
     cols: &[bool],
     image: Option<&ImageMap>,
 ) -> bool {
-    let width = image.map_or(cols.len(), |m| m.len());
-    if before.len() != width || after.len() != width {
-        return true;
-    }
-    cols.iter().enumerate().any(|(c, &read)| {
-        read && match image.and_then(|m| m.slot_of(c)) {
-            Some(s) => {
-                before.as_ref(s) != after.as_ref(s)
-                    || matches!(after.as_ref(s), Some(BinlogValue::JsonDiff(_)))
-            }
-            None => image.is_some(),
-        }
-    })
+    let width = image.map_or(cols.len(), ImageMap::len);
+    before.len() != width
+        || after.len() != width
+        || accumulate::changed_mapped(before, after, cols, image)
 }
 
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
@@ -17598,6 +17589,47 @@ mod tests {
             Some(1),
             "a quiet interval reports one event"
         );
+    }
+
+    /// A full-refresh view's table route (`RouteKind::All`) skips an UPDATE only when no column
+    /// the view reads changed. With no map (every MySQL-family table, MariaDB < 11.4, and a
+    /// full-width image on MariaDB >= 11.4) the image is read by position, as on main; under a
+    /// compacted layout (C-01, #7) at the slots its map names, where a read column the layout
+    /// leaves out counts as changed. The unmapped arm once compared nothing, so every UPDATE of
+    /// a full-refresh view's table was skipped and the view stayed stale.
+    #[test]
+    fn columns_changed_reads_a_positional_and_a_mapped_image() {
+        use crate::dedup::testkit::row;
+
+        // Catalog (id, a, g, b), the view reads `a` and `b`; `g` is generated.
+        let reads = [false, true, false, true];
+        let full = |a, g, b| row(&[Some(1), Some(a), Some(g), Some(b)]);
+        let unmapped = |b: &BinlogRow, a: &BinlogRow| columns_changed(b, a, &reads, None);
+        // Positional: a read column that changed is a change, an unread one is not.
+        assert!(unmapped(&full(1, 5, 2), &full(7, 5, 2)));
+        assert!(unmapped(&full(1, 5, 2), &full(1, 5, 9)));
+        assert!(!unmapped(&full(1, 5, 2), &full(1, 6, 2)));
+        assert!(!unmapped(&full(1, 5, 2), &full(1, 5, 2)));
+        // A row narrower than the catalog is a short image: changed, whatever it carries.
+        let short = row(&[Some(1), Some(1), Some(5)]);
+        assert!(unmapped(&short, &short));
+
+        // Base-only layout (id, a, b): the slots shift past the generated column.
+        let base_only = ImageMap::new(vec![0, 1, 3]);
+        let base = |a, b| row(&[Some(1), Some(a), Some(b)]);
+        let mapped = |b: &BinlogRow, a: &BinlogRow, reads: &[bool]| {
+            columns_changed(b, a, reads, Some(&base_only))
+        };
+        assert!(mapped(&base(1, 2), &base(1, 9), &reads));
+        assert!(!mapped(&base(1, 2), &base(1, 2), &reads));
+        // A catalog-wide row under the compacted layout is not as wide as it: changed.
+        assert!(mapped(&full(1, 5, 2), &full(1, 5, 2), &reads));
+        // A read column the layout has no slot for could have changed unseen.
+        assert!(mapped(
+            &base(1, 2),
+            &base(1, 2),
+            &[false, false, true, false]
+        ));
     }
 
     /// C-01 (#7), guard R1: the answer to a refused row image is latched per
