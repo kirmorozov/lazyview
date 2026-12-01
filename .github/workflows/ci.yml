@@ -1454,7 +1454,10 @@ jobs:
         # measured times (the matrix comment above): "a" = health; "b" = regressions; "c" =
         # migration, bench_throughput, supervisor; "d" = every other tests/*.rs (enumerate so a NEW
         # suite joins automatically, the way --test '*' used to take every new one; the chaos binary
-        # is its own cells and the exclusive suite is its own step, both skipped here).
+        # is its own cells and the exclusive suite is its own step, both skipped here). The #278
+        # by-design index suite (tests/indexes.rs) is its OWN gated step below, so it is excluded
+        # here too — its by-design reds are declared through tests/indexes-known-red.txt, never
+        # folded into tests/integration-known-red.txt (a different contract: real, temporary reds).
         # The chaos binary (chaos_* scenarios + selftest_toxi_*) runs for real in its own cells and
         # steps below (strict there); filtered out here so it never runs twice.
         # The gate below is scripts/chaos-gate.sh with tests/integration-known-red.txt, used exactly
@@ -1484,7 +1487,11 @@ jobs:
                 # lv-super's defect-4 ruling (msg_5606ac298ef6) requires its filter to apply to the
                 # exact flavors that cannot serve the test, and ONE group-wide invocation cannot
                 # express that (a libtest --skip speaks for the whole run, not for one DSN of it).
-                case " health regressions migration bench_throughput supervisor chaos exclusive ddl " in *" $b "*) continue;; esac
+                # indexes is not in the catch-all either: it is its own integration cell, where its
+                # by-design reds are declared through tests/indexes-known-red.txt and gated there
+                # (`--test '*'` here would fold them into integration-known-red.txt, whose entries
+                # are real, temporary, owner-approved failures — handbook 4e).
+                case " health regressions migration bench_throughput supervisor chaos exclusive indexes ddl " in *" $b "*) continue;; esac
                 names+=("$b")
               done;;
           esac
@@ -1734,6 +1741,43 @@ jobs:
               integration-tests.log \
               || { echo "::error::$LV_CATCHUP_FILTER filtered nothing out of this cell's suites: catchup::reg_one_lag_retry_per_target_at_a_time was renamed or deleted, so the filter is stale"; exit 1; }
           fi
+      - name: user-declared index reds (shard ${{ matrix.shard }} indexes)
+        # #278 — tests/indexes.rs is the owner-ruled D8 by-design red list, declared THROUGH this
+        # gate (handbook 4e, lv-super msg_04a368015c21): scripts/chaos-gate.sh reads
+        # tests/indexes-known-red.txt exactly as the chaos and integration steps read their own files.
+        # A FAILED test listed there passes the step and is written to the job summary with its issue;
+        # an unlisted one FAILS it (a ::error:: names the file to fix), and so does a listed one that
+        # passed or did not run (the entry is stale: its fix deletes the line). No continue-on-error,
+        # no retry — the step is required. This cell has no PostgreSQL target: the PG legs of the
+        # MySQL-family cases log a skip note, and every one of them runs for real in the integration-pg
+        # job's step `indexes (postgres target)`. The one case whose ONLY subject is a PostgreSQL target,
+        # idx_pg_concurrently_invalid_swept, is filtered out here by test NAME (a subject filter, not an
+        # allowlist: the A1+A3+C1 rule of the catch-all above, lv-super msg_4f3de6bdd7a4); strict
+        # would otherwise turn its skip into a red that says nothing about the feature. The log goes
+        # to $LV_TEST_LOGS too, so the skip guard below reads it. NOT `if: always()`: if the group's
+        # servers did not start, this step is skipped (the job is already red) rather than reporting
+        # every case as a declared red on a run that tested nothing.
+        if: matrix.run == 'd'
+        timeout-minutes: 45
+        env:
+          # Strict on idx_: a scenario that skips (no server, no peer) must fail, not pass vacuously.
+          # The MySQL-family legs run for real here; the PG legs in integration-pg.
+          LAZYVIEW_TEST_STRICT: "idx_"
+          LAZYVIEW_HEALTH_ADDR: "off"
+          # idx_fanout_all_targets_converge uses scenario_multi (a view fanned to several targets):
+          # the group's servers must be used for real, so the harness may not skip it for too few.
+          LAZYVIEW_TEST_REQUIRE_MULTI: "1"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
+        run: |
+          export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv indexes -- \
+            --test-threads=1 --color never --skip idx_pg_concurrently_invalid_swept 2>&1 \
+            | tee indexes-tests.log "$LV_TEST_LOGS/indexes-tests.log"
+          scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} indexes" \
+            indexes-tests.log tests/indexes-known-red.txt
       # The chaos binary over the toxiproxy daemon (compose profile `chaos`, started above) runs
       # only in the run:"chaos" cells, one per flavor on the comprehensive set (slow tier: no PR
       # cell runs it; tmp/out/lv-git-keeper/multi-server-facts.md). Each cell is ONE single-DSN
@@ -2165,6 +2209,42 @@ jobs:
             --test-threads=1 --color never chaos_tgt_pg_ 2>&1 \
             | tee chaos-pg-target-tests.log "$LV_TEST_LOGS/chaos-pg-target-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "postgres target" chaos-pg-target-tests.log
+      # #278/#358: the PostgreSQL legs of tests/indexes.rs, for real. The matrix's shard-D cells have
+      # no PostgreSQL target, so every PG leg there only logs a skip note naming this step; here the
+      # whole indexes binary runs against the baseline source mysql84 with a PostgreSQL target (pg16,
+      # the supported baseline; the fast tier starts only pg19, so a PR runs it there), strict on
+      # idx_, and is gated by scripts/chaos-gate.sh on tests/indexes-known-red.txt exactly like the
+      # shard-D step (lv-super msg_4f3de6bdd7a4). Each PG leg that runs prints one `PG-LEG` line past
+      # libtest's capture; the step counts them from its own log and fails if none ran (a lost
+      # LAZYVIEW_TEST_PG_DSNS would otherwise turn every PG leg back into a skip note).
+      - name: indexes (postgres target)
+        timeout-minutes: 30
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.full == 'true' && 'pg16=postgres://lv:lv@127.0.0.1:35432/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "1"
+          LAZYVIEW_TEST_STRICT: "idx_"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv indexes -- \
+            --test-threads=1 --color never 2>&1 \
+            | tee indexes-pg-tests.log "$LV_TEST_LOGS/indexes-pg-tests.log"
+          rc=${PIPESTATUS[0]}
+          legs=$(grep -oE 'PG-LEG [A-Za-z0-9_]+ [^:]+: ran on [a-z0-9]+' indexes-pg-tests.log | sort -u) || true
+          n=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### indexes (postgres target): ${n} PostgreSQL leg(s) executed"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "indexes (postgres target): ${n} PostgreSQL leg(s) executed"
+          gate=0
+          scripts/chaos-gate.sh --status "$rc" --label "postgres target indexes" \
+            indexes-pg-tests.log tests/indexes-known-red.txt || gate=$?
+          [ "$n" -gt 0 ] || { echo "::error::indexes (postgres target): no PostgreSQL leg ran (LAZYVIEW_TEST_PG_DSNS lost?)"; exit 1; }
+          exit "$gate"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
