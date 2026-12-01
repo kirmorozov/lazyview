@@ -149,7 +149,7 @@ way.
 
 Every major line a vendor supports is tested on every change and required for a release
 (**blocking**), the oldest included, plus the latest GA (Innovation or rolling) release of each
-product: 12 servers, latest patch release of each line. Two more lines are **AWS-only**: the
+product: 13 servers, latest patch release of each line. Two of them are **AWS-only**: the
 community has retired them, but Amazon RDS and Aurora still run them, and lazyview claims both
 services. The published pre-releases are tested as well, **advisory** only: tested, not
 supported, and a failure never blocks a release or the `edge` image. The exact builds are pinned
@@ -161,20 +161,20 @@ in `docker-compose.test.yml` (CI and the local servers run the same images).
 | MySQL | 8.4 LTS | 8.4.13 | blocking, LTS | 2024-04-30 | Premier 2029-04-30, Extended 2032-04 | RDS standard to 2029-07-31, Extended to 2032-07-31; Aurora MySQL 8.4 (GA 2026-05-21) to 2032-04 |
 | MySQL | 9.7 LTS | 9.7.4 | blocking, LTS | 2026-04-21 | Premier 2031-04, Extended 2034-04 | RDS Database Preview only |
 | MySQL | 26.10 Innovation | 26.10.0 | blocking, latest GA | 2026-10-20 | until the next Innovation release | not offered |
-| Percona Server | 8.4 LTS | 8.4.11-11 | blocking, LTS | 2024-08-28 (8.4.0-1) | follows upstream 8.4 (2032-04) | not offered |
-| Percona Server | 9.7 LTS | 9.7.2-2 | blocking, LTS (latest GA) | 2026 | follows upstream 9.7 (2034-04) | not offered |
+| Percona Server | 8.4 LTS | 8.4.11-12 | blocking, LTS | 2024-08-28 (8.4.0-1) | follows upstream 8.4 (2032-04) | not offered |
+| Percona Server | 9.7 LTS | 9.7.2-3 | blocking, LTS (latest GA) | 2026 | follows upstream 9.7 (2034-04) | not offered |
 | MariaDB | 10.6 | 10.6.28 | blocking, AWS-only | 2021-07-06 | retired 2026-07-06 (final 10.6.28) | RDS standard to 2026-12-31 |
-| MariaDB | 10.11 LTS | 10.11.19 | blocking, LTS | 2023-02-16 | 2028-02-16 | RDS to 2028-02 |
-| MariaDB | 11.4 LTS | 11.4.13 | blocking, LTS | 2024-05-29 | 2029-05-29 | RDS to 2029-05 |
-| MariaDB | 11.8 LTS | 11.8.9 | blocking, LTS | 2025-06-04 | 2028-06-04 | RDS to 2028-06 |
-| MariaDB | 12.3 LTS | 12.3.3 | blocking, LTS | 2026-05-28 | 2029-06-12 | RDS to 2029-06 |
-| MariaDB | 13.0 rolling | 13.0.2 | blocking, latest GA | 2026-05 | with the next rolling GA (Q4 2026) | not offered |
-| MariaDB | 13.1 | 13.1.1 RC | advisory, pre-release | n/a | unsupported | not offered |
-| MariaDB | 13.2 | 13.2.0 Preview | advisory, pre-release | n/a | unsupported | not offered |
+| MariaDB | 10.11 LTS | 10.11.20 | blocking, LTS | 2023-02-16 | 2028-02-16 | RDS to 2028-02 |
+| MariaDB | 11.4 LTS | 11.4.14 | blocking, LTS | 2024-05-29 | 2029-05-29 | RDS to 2029-05 |
+| MariaDB | 11.8 LTS | 11.8.10 | blocking, LTS | 2025-06-04 | 2028-06-04 | RDS to 2028-06 |
+| MariaDB | 12.3 LTS | 12.3.4 | blocking, LTS | 2026-05-28 | 2029-06-12 | RDS to 2029-06 |
+| MariaDB | 13.0 rolling | 13.0.2 | blocking, rolling | 2026-05 | ends Q4 2026 (13.1 went GA 2026-11-23) | not offered |
+| MariaDB | 13.1 rolling | 13.1.2 | blocking, latest GA | 2026-11-23 | Q1 2027 | not offered |
+| MariaDB | 13.2 | 13.2.1 RC | advisory, pre-release | n/a | unsupported | not offered |
 
 Percona publishes no Innovation line and no pre-release, so its latest GA is 9.7 LTS; no
 registry has a MySQL pre-release (26.10 went GA, and no newer Early Access exists). When a new
-GA arrives (MySQL 27.x, MariaDB 13.1, ...), the latest-GA pin moves to it and the advisory
+GA arrives (MySQL 27.x, MariaDB 13.2, ...), the latest-GA pin moves to it and the advisory
 entries move on to the next pre-release. The AWS-only lines are dropped when AWS retires them
 (MariaDB 10.6 after 2026-12-31): one matrix entry in `ci.yml` and one service in
 `docker-compose.test.yml` each. Percona Server 8.0 (final 8.0.46-37, no RDS edition) is
@@ -186,11 +186,14 @@ Sources: MySQL
 calendars ([Aurora MySQL 8.4 announcement](https://aws.amazon.com/about-aws/whats-new/2026/05/amazon-aurora-mysql/8-4/)),
 [MySQL 9.7 LTS](https://infoq.com/news/2026/05/mysql-97-lts/),
 [MySQL 26.10.0 release notes](https://dev.mysql.com/doc/relnotes/mysql/26.10/en/news-26-10-0.html),
-MariaDB [maintenance policy](https://mariadb.org/about/#maintenance-policy) and
+MariaDB [maintenance policy](https://mariadb.org/about/#maintenance-policy),
+[all releases](https://mariadb.org/mariadb/all-releases/),
+[13.1.2 release notes](https://mariadb.com/docs/release-notes/community-server/13.1/13.1.2) and
 [RDS for MariaDB](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/MariaDB.Concepts.VersionMgmt.html),
 Percona [release notes](https://docs.percona.com/percona-server/latest/release-notes/release-notes-index.html).
-Dates are as published on 2026-10-25; Percona 9.7's GA date is not in the sources and is left
-at the year.
+Dates are as published on 2026-10-25; the tested builds and the MariaDB rolling-release dates
+were re-checked on 2026-11-30. Percona 9.7's GA date is not in the sources and is left at the
+year.
 
 Amazon RDS for MySQL / MariaDB and Aurora MySQL are supported on the lines above that they run
 (see below).
@@ -486,10 +489,12 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, CREATE VIEW, S
 ## PostgreSQL as a target
 
 A view's table can live in PostgreSQL while the binlog is still read from a MySQL-family source.
-The supported majors are 14–18, the ones CI runs as targets — every major against the baseline
+The supported majors are 14–19, the ones CI runs as targets — every major against the baseline
 source and every MySQL-family source against the baseline target (`integration-pg`,
-`integration-pg-multi`); 14 is an AWS-only line (community-EOL since 2026-11-12, still run by Amazon
-RDS, like MySQL 8.0 in the table above) and PostgreSQL 19 RC is tested as advisory. A PostgreSQL
+`integration-pg-multi`), every one of them blocking; 14 is an AWS-only line (community-EOL since
+2026-11-12, still run by Amazon RDS, like MySQL 8.0 in the table above) and 19 is the latest GA:
+19.0 shipped on 2026-11-19, which moved the old advisory `pg19rc2` leg into the blocking set
+([19.0 release notes](https://www.postgresql.org/docs/release/19.0/)). A PostgreSQL
 target is configured with its own `_DSN` (the `LAZYVIEW_TARGET_<NAME>_HOST` / `_PORT` / `_DATABASE`
 set assembles a MySQL URL):
 

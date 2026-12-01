@@ -14,6 +14,13 @@
 # and the fix PR for its issue MUST delete the entry here: this file is not a place to park a
 # failing test.
 #
+# Stale entries fail the step (#358): a listed test that PASSED, or that DID NOT RUN, in a step that
+# reads this file is refused with "known-red entry <test> passed (or did not run): remove the line",
+# because an entry that costs nothing would later swallow a different regression of that test. An
+# entry for a test that fails only in some of the steps reading this file carries a trailing
+# `on <label text>` (e.g. `chaos_tgt_pg_x #252 on postgres target`, `foo #345 on mysql group shard B`):
+# it then belongs only to the steps whose gate --label contains that text.
+#
 # Fix will follow (owner 2026-11-24: temporary, so main is mostly green while these are fixed). Each line
 # is a real failure with an open issue and a fix in flight; the fix PR (or the keeper pass that lands it)
 # deletes its line. These are not by-design reds and must not stay.
