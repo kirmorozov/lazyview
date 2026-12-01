@@ -174,11 +174,13 @@ fn kill_or_gone(e: &mut EngineProc) -> bool {
 }
 
 /// The scenario a measured kill belongs to: the label its rows carry in the summary table and the
-/// number of views its schema holds. Both are fixed for the whole scenario, unlike the kill point
-/// (which varies per kill), so they travel together rather than as separate arguments.
+/// definitions its schema holds (the target list of each is what the rebuild budget of
+/// [`recovery::owed_first_builds`] is computed against). Both are fixed for the whole scenario,
+/// unlike the kill point (which varies per kill), so they travel together rather than as separate
+/// arguments.
 struct Scenario {
     mode: &'static str,
-    n_views: usize,
+    views: Vec<recovery::View>,
 }
 
 /// Kills `old` and measures the process that replaces it: the times are always the replacement's,
@@ -203,19 +205,24 @@ async fn kill_and_recover(
     if let Some(c) = unlock {
         recovery::release(c).await;
     }
+    // The baseline the rebuild proof reads, taken after the killed process is gone and before its
+    // replacement exists: the engine's own metadata as the replacement will find it. Every kill point
+    // but `startup`, `setup` and `first-build` lands on a process this scenario brought up with
+    // `recovery::recover`, so every view was `ready` and `managed` then and the budget is empty —
+    // which makes the assert below the replacement's `full_rebuilds` delta of 0, not the old
+    // `<= n_views` that a replacement rebuilding every live view passed.
+    let owed = recovery::owed_first_builds(db, &recovery::specs(&scn.views)).await?;
     let mut next = EngineProc::start(ctx, db, &engine_env(&[])).await?;
     let at_spawn = next.scrape().await.ok().and_then(|s| s.applied_position());
     let t = recovery::recover(&mut next, db, T_STREAM).await?;
     let s = next.scrape().await?;
-    ensure!(
-        recovery::rebuilds_over(s.counter("full_rebuilds"), scn.n_views) == 0,
-        "{} rebuilt an incremental view after the kill (full_rebuilds {} for {} views); \
-         log tail:\n{}",
-        next.label,
+    recovery::assert_first_builds(
+        &next.label,
+        &format!("{}'s replacement after the SIGKILL at {point}", scn.mode),
         s.counter("full_rebuilds"),
-        scn.n_views,
-        next.log_tail(15)
-    );
+        &recovery::build_log(&next.log_path)?,
+        &owed,
+    )?;
     recovery::assert_views_exact(db, &recovery::neutral_views()).await?;
     table.record(
         scn.mode,
@@ -246,12 +253,11 @@ fn m1_sigkill_at_seeded_kill_points() {
     scenario("rec_m1_kill", |ctx| async move {
         let seed = ctx.sub_seed("m1");
         let (db, views) = setup(&ctx, "rec_m1", seed, true).await?;
-        let n_views = views.len();
         let mut plan = KillPointPlan::new(seed);
         let mut table = Table::default();
         let scn = Scenario {
             mode: "M1",
-            n_views,
+            views: views.clone(),
         };
         let n = recovery::kills_n();
         ctx.log(format!(
@@ -380,6 +386,10 @@ fn m1_crash_loop_each_kill_lands_during_the_previous_recovery() {
         let w = recovery::Writer::start(&db, seed, 8, Duration::from_millis(50))?;
         let mut e = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
         let mut prev = recovery::saved_position(&db).await?;
+        // What the process the loop starts next legitimately owes a build of; kept from the moment
+        // before its spawn, which is the state it reads to decide what resumes (see
+        // `recovery::owed_first_builds` and the final drain's assert below).
+        let mut owed: Vec<(String, String)> = Vec::new();
         for i in 0..k {
             e.wait_startup(T_BOOT).await?;
             let backlog = burst(&db, seed ^ (i as u64 + 7), 2000).await?;
@@ -408,6 +418,11 @@ fn m1_crash_loop_each_kill_lands_during_the_previous_recovery() {
                 if killed { "killed" } else { "already gone" },
                 e.spawned_at.elapsed()
             ));
+            // The killed process is dead and the next one does not exist yet: the state its start
+            // will read, taken as its baseline. Only the last one is asserted on (it is the process
+            // that gets to finish), but the loop reads it every cycle so the number the final assert
+            // prints is the one that applied to the process it describes.
+            owed = recovery::owed_first_builds(&db, &recovery::specs(&views)).await?;
             e = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
         }
         // The last one gets to finish — but only after the workload stops: a writer still running
@@ -417,11 +432,13 @@ fn m1_crash_loop_each_kill_lands_during_the_previous_recovery() {
         let t = recovery::recover(&mut e, &db, T_STREAM).await?;
         ensure!(written > 0, "the writer ran no statements at all");
         let s = e.scrape().await?;
-        ensure!(
-            recovery::rebuilds_over(s.counter("full_rebuilds"), views.len()) == 0,
-            "the crash loop rebuilt an incremental view (full_rebuilds {})",
-            s.counter("full_rebuilds")
-        );
+        recovery::assert_first_builds(
+            &e.label,
+            &format!("the crash loop's survivor after {k} consecutive kills"),
+            s.counter("full_rebuilds"),
+            &recovery::build_log(&e.log_path)?,
+            &owed,
+        )?;
         recovery::assert_views_exact(&db, &views).await?;
         table.record(
             "M1-loop",
@@ -467,6 +484,11 @@ fn m2_pull_the_plug_sigstop_takeover() {
         // what the replaced instance must never write.
         burst(&db, seed ^ 0x5eed, 2000).await?;
 
+        // The frozen host has been quiesced at steady state with every view live, and a frozen
+        // process writes nothing: this read of the engine's own state table is exactly what the
+        // replacement is about to read to decide what resumes, so the budget it answers with is the
+        // baseline of the assert below — and here it is empty, so the replacement must build nothing.
+        let owed = recovery::owed_first_builds(&db, &recovery::specs(&views)).await?;
         let mut next = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
         // It waits on the *lock*, not on the old process giving it up: standby is what it must be
         // while the frozen host still holds it (A-06 condition 1 — something has to release it).
@@ -559,11 +581,13 @@ fn m2_pull_the_plug_sigstop_takeover() {
         let _ = old.wait_exit(Duration::from_secs(20));
         recovery::assert_views_exact(&db, &views).await?;
         let s = next.scrape().await?;
-        ensure!(
-            recovery::rebuilds_over(s.counter("full_rebuilds"), views.len()) == 0,
-            "the takeover rebuilt an incremental view (full_rebuilds {})",
-            s.counter("full_rebuilds")
-        );
+        recovery::assert_first_builds(
+            &next.label,
+            "the takeover replacement of the frozen instance",
+            s.counter("full_rebuilds"),
+            &recovery::build_log(&next.log_path)?,
+            &owed,
+        )?;
         table.summary();
         next.stop()?;
         Ok(())
@@ -608,6 +632,9 @@ fn m3_connection_crash_mid_flush() {
         let target = server_position_of(&db).await?;
 
         let (mut replaced, red) = (false, std::sync::atomic::AtomicBool::new(false));
+        // The budget of the replacement, when the plan's other branch is taken; `None` while no
+        // replacement was started (see the `full_rebuilds` assert below).
+        let mut owed: Option<Vec<(String, String)>> = None;
         let red = &red;
         let t0 = Instant::now();
         toxi.arm(&p, &Toxic::reset_peer(0).named("cut")).await?;
@@ -696,6 +723,9 @@ fn m3_connection_crash_mid_flush() {
                 );
                 replaced = true;
                 let _ = e.wait_exit(Duration::from_secs(10));
+                // The killed process is gone and the replacement does not exist yet: read the state
+                // its start will consult to decide what resumes — the baseline of the assert below.
+                owed = Some(recovery::owed_first_builds(&db, &recovery::specs(&views)).await?);
                 e = EngineProc::start_with(&ctx, &db, &engine_env(&[("LAZYVIEW_DSN", &dsn)]), &[])
                     .await?;
                 let nt = recovery::recover(&mut e, &db, T_STREAM).await?;
@@ -726,18 +756,25 @@ fn m3_connection_crash_mid_flush() {
         } else {
             after.delta(&before, "events")
         };
+        // Read once: the replacement branch checks it against its counter, the surviving branch
+        // checks the same file for markers (its `debug!` lines count too when LAZYVIEW_TEST_LOG
+        // turns debug on).
+        let log = recovery::build_log(&e.log_path)?;
         if replaced {
-            ensure!(
-                recovery::rebuilds_over(after.counter("full_rebuilds"), views.len()) == 0,
-                "the replacement rebuilt an incremental view after the cut (full_rebuilds {})",
-                after.counter("full_rebuilds")
-            );
+            recovery::assert_first_builds(
+                &e.label,
+                "the replacement of the killed connection (the RST cut its binlog link)",
+                after.counter("full_rebuilds"),
+                &log,
+                owed.as_deref().unwrap_or_default(),
+            )?;
         } else {
-            ensure!(
-                after.delta(&before, "full_rebuilds") == 0,
-                "the cut made an incremental view rebuild ({} more full rebuilds)",
-                after.delta(&before, "full_rebuilds")
-            );
+            recovery::assert_no_rebuild_in_window(
+                &e.label,
+                "the SIGABRT reset-peer cut, after its first build was done",
+                after.delta(&before, "full_rebuilds"),
+                &log,
+            )?;
         }
         recovery::assert_views_exact(&db, &views).await?;
         table.record(
@@ -809,14 +846,24 @@ fn m1_kill_with_a_mysql_and_a_postgresql_target() {
             let pid = e.pid();
             let _ = kill_or_gone(&mut e);
             let st = e.wait_exit(Duration::from_secs(30))?;
+            // The killed process is gone and the replacement does not exist yet: the pairs it still
+            // owes a first build of, read from the metadata its own start consults to decide what
+            // resumes. A kill at `startup`/`setup`/`first-build` can leave pairs in here (a target
+            // whose first build had not finished); a build of any pair not in it is the defect this
+            // row exists to catch — including a target brought back up to date by handing its whole
+            // table to the build path when it was already live.
+            let owed = recovery::owed_first_builds(&src, &specs).await?;
             let mut next = EngineProc::start(&ctx, &src, &engine_env(&ov)).await?;
             let t = recovery::recover(&mut next, &src, T_STREAM).await?;
             let s = next.scrape().await?;
-            ensure!(
-                recovery::rebuilds_over(s.counter("full_rebuilds"), views.len()) == 0,
-                "the kill rebuilt an incremental view on a target (full_rebuilds {})",
-                s.counter("full_rebuilds")
-            );
+            recovery::assert_first_builds(
+                &next.label,
+                "the replacement after the SIGKILL at the catch-up point of the multi-target \
+                 instance",
+                s.counter("full_rebuilds"),
+                &recovery::build_log(&next.log_path)?,
+                &owed,
+            )?;
             table.record(
                 "M1-targets",
                 "catch-up after the kill",

@@ -735,13 +735,241 @@ impl WriteCounters {
     }
 }
 
-/// The per-view `whole_view_refreshes` of the engine's own `/stats` is not reachable for a process
-/// (its token is per-process, and the counters are global), so "an incremental view never fell back
-/// to a rebuild" is read from the process's `full_rebuilds` counter instead. A fresh process built
-/// each of the `n_views` views at most once, and the kill points that matter all land after the
-/// first build, so anything above `n_views` is a rebuild of a view that was already live.
-pub fn rebuilds_over(built: u64, n_views: usize) -> u64 {
-    built.saturating_sub(n_views as u64)
+// ---------------------------------------------------------------------------------------------
+// The R1 proof: a whole-view build is allowed, a rebuild of an incrementally maintained view is not
+// ---------------------------------------------------------------------------------------------
+
+/// The specs of a neutral view set, for [`owed_first_builds`] (it reads the targets the way the
+/// definitions name them, which is the only naming the engine's state rows use).
+pub fn specs(views: &[View]) -> Vec<ViewSpec> {
+    views.iter().map(|v| v.spec.clone()).collect()
+}
+
+/// One whole-view build, as the engine itself announced it: `info!(view = …, targets = …, …,
+/// "building")` (`src/engine.rs:5157`). Exactly one of that line or its routine twin
+/// `debug!("rebuilding")` (:5155) is written per build, and every one of them — routine or not —
+/// moves `full_rebuilds` once (:5166). That pair of facts is what tells the two things the counter
+/// conflates apart, and why the counter is never read on its own (see [`assert_first_builds`]).
+#[derive(Debug)]
+pub struct Build {
+    /// The `view=` field.
+    pub view: String,
+    /// The `targets=` field, split: one line names every target the build covers.
+    pub targets: Vec<String>,
+    /// The line itself, so a failure quotes the engine rather than the harness's summary of it.
+    pub line: String,
+}
+
+/// What one engine process's own log says about whole-view builds ([`build_log`]).
+#[derive(Default, Debug)]
+pub struct BuildLog {
+    /// The `info!("building")` lines: every build the process performed that the engine did not
+    /// call routine.
+    pub builds: Vec<Build>,
+    /// Every line carrying the word `rebuilding` — the engine's own words for handing a view it
+    /// already maintains incrementally to the whole-view path:
+    /// `warn!("{why}; rebuilding all views")` (`src/engine.rs:3685`),
+    /// `warn!("cannot resume, rebuilding: {e:#}")` (:4682) and
+    /// `warn!("binlog position {…} purged; rebuilding all views")` (:6598). All three are `warn!`,
+    /// so the harness's default engine filter `lazyview=info,warn`
+    /// (tests/common/engineproc.rs:998-1004) shows them without `LAZYVIEW_TEST_LOG`. The per-view
+    /// routine marker at :5155 is `debug!` and joins this list only when `LAZYVIEW_TEST_LOG` puts
+    /// debug on the filter — which is why it is never the only proof, and why
+    /// [`assert_first_builds`] also reads the counter against the `building` lines.
+    pub rebuilt: Vec<String>,
+}
+
+/// `phrase` occurs in `line` as a word of its own, not as the tail of a longer one: `rebuilding all
+/// views` carries `rebuilding` and does **not** carry `building view=`, and
+/// `building view=v_items targets=source` the other way round. That is how the two kinds of build
+/// line are told apart without parsing the line around them.
+fn has_word(line: &str, phrase: &str) -> bool {
+    line.match_indices(phrase).any(|(i, _)| {
+        !line.as_bytes()[..i]
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// One streaming pass over the process's own log: the builds it announced and the rebuild markers it
+/// carries. Line by line, never the whole file — a log's size is the engine's business, and reading
+/// one whole into memory is how the harness OOMed itself on 2026-11-18 (the rule
+/// [`super::engineproc::tail_lines`] was written for). A log that is not there yet (a child that died
+/// before its first line) reads empty.
+pub fn build_log(path: &std::path::Path) -> Result<BuildLog> {
+    use std::io::BufRead;
+    let mut out = BuildLog::default();
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok(out);
+    };
+    let mut r = std::io::BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 {
+            break;
+        }
+        if has_word(&line, "building view=") {
+            let field = |k: &str| {
+                let pat = format!("{k}=");
+                line.split(pat.as_str())
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                    .map(str::to_string)
+            };
+            out.builds.push(Build {
+                view: field("view").unwrap_or_default(),
+                targets: field("targets")
+                    .map(|t| t.split(',').map(|s| s.trim().to_string()).collect())
+                    .unwrap_or_default(),
+                line: line.trim_end().to_string(),
+            });
+        }
+        if has_word(&line, "rebuilding") {
+            out.rebuilt.push(line.trim_end().to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// The `(view, target)` pairs a process started **now** still owes a whole-view build of, read from
+/// the engine's own metadata: the definitions of `defs` whose state row is not `ready` **and**
+/// `managed` — exactly the test `try_resume` applies before it lets a live table go unbuilt
+/// (`src/engine.rs:4914-4929`; `managed` is what puts a row into the `owned` map at :3372). Read it
+/// where the previous instance is provably dead and the next one does not exist yet: that is the
+/// table the next start itself reads to decide what resumes, so it is the honest baseline — every
+/// view live before the kill leaves the budget **empty**, and an empty budget is the `delta == 0` the
+/// incremental-first rule asks a replacement to meet. A kill that landed inside a first build leaves
+/// in the budget exactly the views that build still owes, which is the only case a build is allowed.
+pub async fn owed_first_builds(db: &Db, defs: &[ViewSpec]) -> Result<Vec<(String, String)>> {
+    let mut c = db.conn().await?;
+    let r = owed_on(&mut c, defs).await;
+    c.disconnect().await.ok();
+    r
+}
+
+async fn owed_on(conn: &mut Conn, defs: &[ViewSpec]) -> Result<Vec<(String, String)>> {
+    let want: Vec<(String, String)> = defs
+        .iter()
+        .flat_map(|d| {
+            let name = d.name.clone();
+            d.target_names().into_iter().map(move |t| (name.clone(), t))
+        })
+        .collect();
+    if !table_exists(conn, "_lazyview_state").await? {
+        // Nothing has ever been built here: all of it still owes its first build.
+        return Ok(want);
+    }
+    let live: std::collections::HashSet<(String, String)> = rows(
+        conn,
+        "SELECT CAST(`name` AS CHAR), CAST(`target` AS CHAR), CAST(`state` AS CHAR), \
+         CAST(`managed` AS CHAR) FROM `_lazyview_state`",
+    )
+    .await?
+    .into_iter()
+    .filter(|r| {
+        r.get(2).and_then(|v| v.clone()).as_deref() == Some("ready")
+            && r.get(3).and_then(|v| v.clone()).as_deref() == Some("1")
+    })
+    .filter_map(|r| Some((r.first()?.clone()?, r.get(1)?.clone()?)))
+    .collect();
+    Ok(want.into_iter().filter(|p| !live.contains(p)).collect())
+}
+
+/// The marker half of the rebuild proof, on its own for the window of a process that **survived**
+/// its fault (it has no baseline budget: its own first builds are history that predates the window,
+/// so the counter half there is the delta — [`assert_no_rebuild_in_window`]).
+pub fn assert_no_rebuild_markers(who: &str, window: &str, log: &BuildLog) -> Result<()> {
+    ensure!(
+        log.rebuilt.is_empty(),
+        "{who} wrote {} `rebuilding` line(s) in {window}: the engine's own words for handing a view \
+         it maintains incrementally to the whole-view path (src/engine.rs:3685, :4682, :6598):\n{}",
+        log.rebuilt.len(),
+        log.rebuilt.join("\n"),
+    );
+    Ok(())
+}
+
+/// The R1 proof for a process seen **from its own spawn** — the replacement of a killed or fenced
+/// instance. Three facts, each with its own message:
+///
+/// * its log carries no `rebuilding` line ([`assert_no_rebuild_markers`]): none of the start's
+///   fallbacks gave up on the incremental path;
+/// * `counter` (the process's own `full_rebuilds`, [`Scraped::counter`] `"full_rebuilds"`) moved
+///   exactly as often as the log shows a `building` line: the routine rebuild of a live view moves
+///   the same counter (`src/engine.rs:5166`) and logs only `debug!` (:5155), invisible under the
+///   harness's `lazyview=info,warn` filter, so a counter ahead of the lines *is* that rebuild;
+/// * every `(view, target)` those lines name is in `owed` — the pairs that were not live when the
+///   process started ([`owed_first_builds`], read before it existed). A pair `owed` does not name was
+///   `ready` and `managed` before the process was spawned: building it is the defect class this suite
+///   exists to catch, and with every view live before the kill `owed` is empty, so the three facts
+///   collapse to what the guard asks for — the replacement's delta over the window is 0.
+///
+/// `who` is the process's label and `window` says what the window was; both are printed.
+pub fn assert_first_builds(
+    who: &str,
+    window: &str,
+    counter: u64,
+    log: &BuildLog,
+    owed: &[(String, String)],
+) -> Result<()> {
+    assert_no_rebuild_markers(who, window, log)?;
+    ensure!(
+        counter as usize == log.builds.len(),
+        "{who} counted {counter} whole-view build(s) in {window} while its own log shows {} \
+         `building` line(s): the extra {} moved `full_rebuilds` without announcing a first build, \
+         which is the routine rebuild of a live view (the two share src/engine.rs:5166 and differ \
+         only in :5155's `debug!`); its builds were {:?} and it legitimately owed {:?}",
+        log.builds.len(),
+        counter.saturating_sub(log.builds.len() as u64),
+        log.builds.iter().map(|b| &b.line).collect::<Vec<_>>(),
+        owed,
+    );
+    let live: Vec<&Build> = log
+        .builds
+        .iter()
+        .filter(|b| {
+            b.targets.is_empty()
+                || b.targets
+                    .iter()
+                    .any(|t| !owed.iter().any(|(v, o)| v == &b.view && o == t))
+        })
+        .collect();
+    ensure!(
+        live.is_empty(),
+        "{who} built {} view(s) that were already live in {window}: those `building` lines name \
+         (view, target) pairs the engine's own `_lazyview_state` called `ready` and `managed` \
+         before it started — {} (it legitimately owed only {:?})",
+        live.len(),
+        live.iter()
+            .map(|b| format!("`{}`", b.line))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        owed,
+    );
+    Ok(())
+}
+
+/// The same proof for a window **inside** one long-lived process: `full_rebuilds` read as the delta
+/// between the two scrapes that bracket the window (the branch where the engine survived its own cut,
+/// whose first builds are its own history and so are outside the window), which must be 0, plus the
+/// markers over its whole log.
+pub fn assert_no_rebuild_in_window(
+    who: &str,
+    window: &str,
+    delta: u64,
+    log: &BuildLog,
+) -> Result<()> {
+    assert_no_rebuild_markers(who, window, log)?;
+    ensure!(
+        delta == 0,
+        "{who} moved `full_rebuilds` {delta} time(s) across {window} after its first build was done: \
+         an incrementally maintained view was handed to the whole-view path (src/engine.rs:5166 \
+         counts a first build and a routine rebuild alike, so past the first build a move is a \
+         rebuild); its rebuild lines were {:?}",
+        log.rebuilt,
+    );
+    Ok(())
 }
 
 /// Where a takeover came from, read out of the replacement's own log (plan §2 M2: the number is
