@@ -1126,7 +1126,7 @@ mod tests {
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         // The file the operator is pointed at is the fixture for "on": it exists, it is regular
         // and readable, and it parses, so the gate says yes to it and `init` is handed it.
-        let real = manifest.join("deploy/k8s/base/otel-config.json");
+        let real = manifest.join("deploy/helm/lazyview/files/otel-config.example.json");
         let with = |v: &str| cfg(&[("LAZYVIEW_DSN", dsn), ("OTEL_CONFIG_FILE", v)]);
 
         assert_eq!(

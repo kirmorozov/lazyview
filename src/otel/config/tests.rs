@@ -81,8 +81,8 @@ fn a_minimal_file_names_one_exporter_and_nothing_else() {
 /// is the golden fixture, so a change that makes it warn or refuse shows up here first.
 #[test]
 fn the_starting_file_the_repository_ships_reads_cleanly() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/k8s/base/otel-config.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("deploy/helm/lazyview/files/otel-config.example.json");
     std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
     std::env::remove_var("OTEL_EXPORTER_OTLP_ENDPOINT");
     match read_file(&path) {
@@ -679,8 +679,8 @@ fn a_substituted_value_stays_one_string() {
 
 #[test]
 fn the_gate_reads_only_the_one_variable_and_never_fails() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/k8s/base");
-    let file = dir.join("otel-config.json");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/helm/lazyview/files");
+    let file = dir.join("otel-config.example.json");
 
     for v in [None, Some(""), Some("   "), Some("\t\n")] {
         let g = gate(CONFIG_FILE_ENV, v);
@@ -720,7 +720,7 @@ fn a_file_that_cannot_be_read_is_off_with_the_reason() {
     assert!(matches!(
         read_file(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("deploy/k8s/base/otel-config.json")
+                .join("deploy/helm/lazyview/files/otel-config.example.json")
         ),
         Reading::On(_)
     ));

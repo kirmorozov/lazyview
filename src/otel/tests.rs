@@ -129,7 +129,7 @@ fn res(r: &Resource, key: &str) -> Option<String> {
 #[test]
 fn the_file_named_by_the_environment_is_the_switch() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let named = manifest.join("deploy/k8s/base/otel-config.json");
+    let named = manifest.join("deploy/helm/lazyview/files/otel-config.example.json");
 
     // Unset, empty and whitespace-only are off, and off quietly: an ambient collector that exports
     // by itself must not make this process say anything about telemetry.
@@ -216,7 +216,7 @@ fn the_starting_file_the_repository_ships_is_accepted() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let named = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("deploy/k8s/base/otel-config.json");
+        .join("deploy/helm/lazyview/files/otel-config.example.json");
     let g = gate(CONFIG_FILE_ENV, named.to_str());
     assert!(g.file.is_some(), "the shipped file is a gate");
     std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1");

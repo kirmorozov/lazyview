@@ -116,15 +116,18 @@ expect_fail() {
   return 0
 }
 
-# The chart ships no example of the otel config document (its keys and format belong to the otel
-# program's phase 1, and the ruling on the format is still open), and otel.enabled requires a
-# non-empty one, so the checks pass a placeholder whose only job is to prove the plumbing: the value
-# in is the value out, under the key the volume projects.
+# The chart ships a recommended starting document at files/otel-config.example.json (JSON in the
+# official OpenTelemetry declarative-configuration schema — the format src/otel/config.rs reads, and
+# that reader's golden test fixture). The checks render it for real, so the bytes an operator hands to
+# `otel.config` are known to travel through the ConfigMap and the volume key intact; the placeholder
+# below stays for the plumbing alone: the value in is the value out, under the key the volume projects.
 OTEL_DOC=placeholder-otel-config-document
+OTEL_EXAMPLE="$CHART/files/otel-config.example.json"
 
 # ---------------------------------------------------------------- lint every interesting shape
 lint defaults
 lint otel-on --set otel.enabled=true --set "otel.config=$OTEL_DOC"
+lint otel-example --set otel.enabled=true --set-file otel.config="$OTEL_EXAMPLE"
 lint otel-secret --set otel.enabled=true --set otel.existingSecret=otel-cfg
 lint prom-on --set prometheus.enabled=true
 lint no-pdb --set pdb.enabled=false
@@ -139,6 +142,7 @@ lint full --set prometheus.enabled=true --set networkPolicy.enabled=true --set o
 # ---------------------------------------------------------------- the rendered shapes
 render defaults
 render otel-on --set otel.enabled=true --set "otel.config=$OTEL_DOC"
+render otel-example --set otel.enabled=true --set-file otel.config="$OTEL_EXAMPLE"
 render otel-explicit-off --set otel.enabled=false
 render otel-secret --set otel.enabled=true --set otel.existingSecret=otel-cfg --set otel.key=otel.yaml
 render prom-on --set prometheus.enabled=true
@@ -212,7 +216,7 @@ has "$OUT/standby.yaml" 'fieldPath: metadata.name'
 # No credential anywhere: no credential-shaped key in the ConfigMap (a *_FILE key is a path, so the
 # match is anchored), and no Secret object that could carry one.
 CRED='(PASSWORD|PASSWD|SECRET|TOKEN|CREDENTIAL|DSN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)[[:space:]]*:'
-for f in defaults otel-on prom-on standby; do
+for f in defaults otel-on otel-example prom-on standby; do
   has_not "$OUT/$f.yaml" "^ *${CRED}"
   has_not "$OUT/$f.yaml" '^kind: Secret$'
 done
@@ -274,6 +278,23 @@ render otel-cm-existing --set otel.enabled=true --set otel.existingConfigMap=ope
 has "$OUT/otel-cm-existing.yaml" 'configMap:'
 has "$OUT/otel-cm-existing.yaml" 'name: operator-otel'
 has_count "$OUT/otel-cm-existing.yaml" '^kind: ConfigMap$' 1
+
+# The document the chart ships (files/otel-config.example.json) is what an operator passes to
+# `otel.config` with --set-file: it must survive the ConfigMap byte for byte under the projected key,
+# arrive under OTEL_CONFIG_FILE on both containers, and carry no credential of its own (its secrets
+# are ${...} references resolved from the pod environment, never bytes in the file).
+show_only otel-cm-example templates/otel-config.yaml --set otel.enabled=true --set-file otel.config="$OTEL_EXAMPLE"
+has "$OUT/otel-cm-example.yaml" 'config.yaml: [|]'
+has "$OUT/otel-cm-example.yaml" '"file_format": "1\.2"'
+has "$OUT/otel-cm-example.yaml" '"otlp_grpc"'
+has "$OUT/otel-cm-example.yaml" '\$\{OTEL_RESOURCE_ATTRIBUTES\}'
+has "$OUT/otel-cm-example.yaml" '\$\{OTEL_EXPORTER_OTLP_ENDPOINT:-'
+has_not "$OUT/otel-cm-example.yaml" '"headers"'
+show_only dep-otel-example templates/deployment.yaml --set otel.enabled=true --set-file otel.config="$OTEL_EXAMPLE"
+has "$OUT/dep-otel-example.yaml" 'name: OTEL_CONFIG_FILE'
+has "$OUT/dep-otel-example.yaml" 'value: /etc/lazyview/otel/config.yaml'
+has_count "$OUT/dep-otel-example.yaml" '- name: OTEL_CONFIG_FILE$' 2
+has "$OUT/otel-example.yaml" '^kind: ConfigMap$'
 
 # Prometheus: optional as a whole, and each object optional on its own.
 has_not "$OUT/defaults.yaml" '^kind: (ServiceMonitor|PrometheusRule)$'
