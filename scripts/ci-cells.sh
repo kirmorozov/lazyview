@@ -1,50 +1,617 @@
 #!/usr/bin/env bash
-# The integration cells (server group x binary shard) of one CI run, as the compact JSON array the
-# `integration` job takes as its matrix (needs.scope.outputs.cells, fromJSON). One definition of the
-# cells for both tiers, so the workflow has no 4 KB JSON string and a flavor is added in ONE place.
+# What CI runs, and where every test runs: the ONE definition (owner 2026-12-01: a pull request's own
+# run covers what its diff touches; no full runs by default). The `scope` job of
+# .github/workflows/ci.yml asks it which jobs and integration cells a run gets, the landing gate asks
+# it which checks a diff needs, and `lint` / `build-tests` run its self-test.
 #
-#   scripts/ci-cells.sh fast   pull requests: the LATEST LTS of each family (mysql97, percona97,
-#                              mariadb123), one 3-server group, shards A-E, the fast tier only
-#                              (CI_TIER=fast skips tests/slow-tier.txt; no chaos cell)
-#   scripts/ci-cells.sh full   pushes to main, tags, workflow_dispatch and PRs labelled ci:full: every
-#                              supported flavor, everything (slow tier included) plus the chaos
-#                              binary ONCE PER FLAVOR (the toxiproxy harness arms one upstream, so a
-#                              chaos cell starts one server + the daemon: tests/common/toxi.rs:71-75),
-#                              the supervisor-off leg (mariadb1011, LAZYVIEW_SUPERVISOR=off) included:
-#                              15 chaos cells = chaos on all 15 legs, as before #390
+#   scripts/ci-cells.sh --select [PATH...]      the units the paths select (args, or one path per line on stdin)
+#   scripts/ci-cells.sh --cells UNIT...         the `integration` matrix (compact JSON) of those units
+#   scripts/ci-cells.sh --jobs UNIT...          the check names those units run on a ready pull request
+#   scripts/ci-cells.sh --required BASE HEAD    the blocking check names a ready PR with that diff must pass
+#   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT and
+#                                               LABELS in the environment and the PR's files on stdin
+#   scripts/ci-cells.sh --binaries RUN          the suites a cell shard runs (RUN: a b c d excl chaos)
+#   scripts/ci-cells.sh --skips                 the cells' --skip args: the tests another job runs
+#   scripts/ci-cells.sh --explain [BASE HEAD]   units -> check names -> test binaries -> flavors, per event;
+#                                               with a diff, how each of its paths routes
+#   scripts/ci-cells.sh --self-test [MANIFEST]  fails on a gap (see self_test below); with the build-tests
+#                                               manifest it also lists every test and finds its job
 #
-# Cell fields: group, servers ("service:port ..."), shard (the job title), run (a b c d = binary
-# shards, excl = the exclusive loop, chaos), advisory (continue-on-error), tier (fast|all, becomes
-# CI_TIER), and optionally supervisor, exclusive (shard D also loops the exclusive suite: groups with
-# no shard E) and chaos_server. Shards are balanced on the measured per-binary times of
-# tmp/out/lvsuper/ci-time/mysql84.log: A health, B regressions, C migration+bench_throughput+
-# supervisor, D every other tests/*.rs, E the exclusive suite looped over the group's flavors.
+# THE UNITS (what a path selects; a run is the union over its paths):
+#   none    prose only: lint and `unit tests` report, nothing is built
+#   base    build test binaries, unit tests, lint, helm, deny, features (every code change)
+#   lts     the latest-LTS group cells A-E (mysql97 percona97 mariadb123), fast tier
+#   slow    the slow tier (tests/slow-tier.txt) in the lts cells
+#   groups  every blocking flavor: the mysql and mariadb group cells A-E, slow tier included (replaces lts)
+#   supoff  the supervisor-off cells A-D (mariadb1011, LAZYVIEW_SUPERVISOR=off) + its chaos cell
+#   chaos2  the chaos binary on mysql84 and mariadb1011 (one cell per family)
+#   chaos   the chaos binary on every blocking flavor (12 cells)
+#   soak    the bounded 5-minute soak, mysql84 and mariadb1011
+#   soak30  the 30-minute soak smoke, mysql84 and mariadb1011 (also the nightly's)
+#   pg      the PostgreSQL target on its newest GA major (pg19)
+#   pgall   the PostgreSQL target on every major + its chaos scenarios + every MySQL-family source x pg16
+#   pgsrc   the PostgreSQL source, every major
+#   multi   the multi-server job (mysql84 + percona97 + mariadb130)
+#   e2e     the image smoke + end-to-end + the image scan
+#   cluster the four contractual cluster lanes (async pair, Galera, PXC, group replication)
+#   full    everything above plus the advisory (pre-release) group and its chaos cells
+# Events: a DRAFT pull request runs base (or none); a READY one runs what its paths select; a PR
+# labelled ci:full, a push to main or v* and workflow_dispatch run full (a push without the 30-minute
+# soak: the nightly runs that on main); the nightly (schedule) runs soak30 only.
 set -euo pipefail
-tier=${1:-}
-[ "$tier" = fast ] || [ "$tier" = full ] || { echo "usage: scripts/ci-cells.sh fast|full" >&2; exit 2; }
+cd "$(dirname "$0")/.."
 
-jq -nc --arg tier "$tier" '
-  def cells($g; $servers; $adv; $sup; $withE; $t):
-    ([["A","a"],["B","b"],["C","c"],["D","d"]] + (if $withE then [["E","excl"]] else [] end))
-    | map({group:$g, servers:$servers, shard:.[0], run:.[1], advisory:$adv, tier:$t}
-          + (if $sup != "" then {supervisor:$sup} else {} end)
-          + (if .[1] == "d" and ($withE | not) then {exclusive:true} else {} end));
-  def chaos($g; $flavor; $adv):
-    {group:$g, servers:$flavor, shard:("CHAOS-" + ($flavor | split(":")[0])), run:"chaos",
-     advisory:$adv, tier:"all", chaos_server:$flavor};
-  def flavors($s): $s | split(" ");
-  "mysql80:33080 mysql84:33084 mysql97:33097 mysql2610:33261 percona84:33184 percona97:33197" as $mysql
-  | "mariadb106:33106 mariadb1011:33111 mariadb114:33114 mariadb118:33118 mariadb123:33123 mariadb130:33130 mariadb131:33131" as $maria
-  | "mariadb132-pre:33132" as $adv
-  | if $tier == "fast" then
-      cells("latest-lts"; "mysql97:33097 percona97:33197 mariadb123:33123"; false; ""; true; "fast")
-    else
-      cells("mysql"; $mysql; false; ""; true; "all")
-      + cells("mariadb"; $maria; false; ""; true; "all")
-      + cells("advisory"; $adv; true; ""; false; "all")
-      + cells("supervisor-off"; "mariadb1011:33111"; false; "off"; false; "all")
-      + [flavors($mysql)[] | chaos("mysql"; .; false)]
-      + [flavors($maria)[] | chaos("mariadb"; .; false)]
-      + [flavors($adv)[] | chaos("advisory"; .; true)]
-      + [chaos("supervisor-off"; "mariadb1011:33111"; false) + {supervisor:"off"}]
-    end'
+# ---- the path map ---------------------------------------------------------------------------------
+# First matching glob wins; `*` crosses `/` (bash [[ == ]] patterns). A path NO line matches selects
+# `full`: a gap costs runner time, never a missed test (the self-test lists such paths under src/ and
+# tests/, so a new module or suite gets its line). The replay that chose these lines (every failure
+# the 24 PRs after #411 caused on main or in their own full runs, and its minutes) is in PR #449.
+MAP='
+# CI itself, the gate data and the server matrix: everything
+.github/workflows/ci.yml                 full
+scripts/ci-*.sh                          full
+scripts/chaos-gate.sh                    full
+tests/*-known-red.txt                    full
+docker-compose.test.yml                  full
+docker/initdb/*                          full
+# a dependency changes behaviour anywhere
+Cargo.toml                               full
+Cargo.lock                               full
+# workflows a pull request run cannot execute (push, label, schedule)
+.github/workflows/publish-image.yml      base e2e
+.github/*                                base
+.claude/*                                base
+# prose
+docs/*                                   none
+*.md                                     none
+LICENSE                                  none
+# the image, deployment and local tooling (tests/health.rs reads the Prometheus rules of deploy/k8s)
+Dockerfile                               base e2e
+.dockerignore                            base e2e
+docker-compose.example.yml               base e2e
+docker/gr84/*                            base cluster
+docker/pxc/*                             base cluster
+docker/*                                 base
+docker-compose.local.yml                 base
+deploy/k8s/*                             base lts slow
+deploy/*                                 base
+examples/*                               base
+scripts/*                                base
+Makefile                                 base
+deny.toml                                base
+.gitignore                               base
+# test data and the shared harness (it talks to every flavor)
+tests/slow-tier.txt                      base lts slow
+tests/common/soak*                       base groups soak soak30
+tests/common/toxi.rs                     base chaos
+tests/common/*                           base groups soak chaos2 pg multi
+# suites: a changed suite runs in every job that runs it (its legs below), slow tier included
+tests/chaos.rs                           base chaos pgall
+# the kill-recovery suite (#307): the cells take its three MySQL-only kills (their `* cells` leg),
+# the chaos cells take m3 (its toxiproxy cut) and integration-pg takes m1 (the two-family kill)
+tests/chaos_recovery.rs                  base lts chaos pg
+tests/soak.rs                            base lts slow soak soak30
+tests/targets.rs                         base lts slow multi pgall
+tests/regressions.rs                     base lts slow multi
+tests/regressions/*                      base lts slow multi
+tests/supervisor.rs                      base lts slow supoff
+tests/binlog_stream.rs                   base lts slow cluster
+tests/failover_source.rs                 base cluster
+tests/pgsrc_replication.rs               base lts pgsrc
+# the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
+tests/indexes.rs                         base lts slow pg
+tests/*                                  base lts slow
+# PostgreSQL
+src/target/postgres*                     base lts pgall
+src/dialect/postgres.rs                  base lts pgall pgsrc
+src/pgsrc/*                              base pgsrc
+src/pgoutput*                            base pgsrc
+# replication: binlog, positions, GTIDs, fences (version-sensitive: every flavor)
+src/binlog*                              base groups chaos cluster soak pg
+src/source/*                             base groups chaos cluster soak pg
+src/fence*                               base groups chaos cluster soak pg
+src/meta.rs                              base groups chaos2 cluster soak pg
+# SQL shaping: plans, lookups, writes, cascades, catalog, DDL (optimizer-sensitive: every flavor;
+# #410 failed on mysql80/mysql84/percona84 only)
+src/analyze*                             base groups pg
+src/access*                              base groups pg
+src/catalog*                             base groups pg
+src/ddl*                                 base groups pg
+src/dialect/*                            base groups pg multi
+src/target/*                             base groups pg multi
+src/mv.rs                                base groups pg multi
+src/exec.rs                              base groups pg multi
+src/accumulate.rs                        base groups pg
+src/cascade.rs                           base groups pg
+src/plan_swap.rs                         base groups pg
+src/lookback.rs                          base groups pg
+src/datum.rs                             base groups pg
+# orchestration: the stream loop, flushes, builds, swaps, locks, memory
+src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
+src/supervisor.rs                        base lts slow chaos2 supoff soak pg
+src/coord.rs                             base lts slow chaos2 cluster soak pg
+src/mem.rs                               base lts slow chaos2 soak pg
+src/config.rs                            base lts slow cluster soak pg e2e
+src/main.rs                              base lts e2e
+# what the soak and the health suite read
+src/health/*                             base lts slow soak
+src/metrics.rs                           base lts slow soak
+src/stats*                               base lts slow
+# cores with their own unit tests (the copy set), crate glue
+src/dedup/*                              base lts pg
+src/intset.rs                            base lts pg
+# tracing: spans, the exporter, the OTLP config (the copy set) and the propagation headers
+src/otel*                                base lts
+src/otel/*                               base lts
+src/alloc_measure.rs                     base lts
+src/secrets*                             base lts
+src/lib.rs                               base lts
+'
+
+# ---- where every test runs (the legs) -------------------------------------------------------------
+# <binary> <tests> <units...>: the tests of <binary> whose name contains <tests> (libtest's own
+# substring filter; `*` = the binary's other tests) run in the jobs of <units>; a test belongs to the
+# longest filter it contains. `cells` = whichever integration cells a run has (lts, groups, supoff).
+# `none` = no CI job, by design, with the reason after it. A binary without a `*` line has `* cells`
+# (shard D takes every new suite); `* -` = the binary has no other tests (one outside its filters fails).
+# The child-only tests of tests/harness-children.txt join as `child` legs: their parent spawns them,
+# and scripts/ci-run-binaries.sh skips them in every run, so --skips leaves them out. The cells skip every filter whose units do not include
+# `cells` (--skips), so a test is filtered out of the cells only when another job runs it, and the
+# self-test fails if any test of the build belongs to no job, if a filter matches nothing, or if a
+# job runs a binary no line names (the #358 "runs nowhere" class).
+# The two chaos_recovery kills are legs of their own, not the binary's `* cells`: a group cell has
+# no toxiproxy daemon (m3_connection_crash_mid_flush's cut has no link to arm) and no PostgreSQL
+# target (m1_kill_with_a_mysql_and_a_postgresql_target has no second family), so in a cell each would
+# only print a SKIP, which #285's skip guard turns red. As legs of `chaos` and `pg` they fall into the
+# cells' --skip args by the rule above, and run for real where ci.yml runs them: m3 in the chaos
+# cells' step "recovery kills", m1 in integration-pg's "recovery kill on a PostgreSQL target".
+LEGS='
+lib                 *                                               base
+lib                 dialect::postgres::tests::                      base pgsrc
+lib                 pgsrc::tests::                                  base pgsrc
+lazyview            *                                               base
+regressions         reg_multi_target_with_one_down                  cells multi
+targets             targets_                                        cells multi
+targets             targets_pg_                                     pg pgall
+chaos               *                                               -
+chaos               chaos_                                          chaos
+chaos               selftest_toxi_                                  chaos
+chaos               chaos_tgt_pg_                                   pgall
+chaos               common::                                        none tests/common unit tests, compiled into every suite: the cells run them in all the others
+chaos_recovery      m3_connection_crash_mid_flush                   chaos
+chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pg
+soak                soak_smoke_30m                                  soak soak30
+soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
+pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
+binlog_stream       *                                               cells cluster
+otel_off_free       *                                               base cells
+indexes             idx_pg_concurrently_invalid_swept               pg pgall
+'
+
+# ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
+#   a health | b regressions | c migration bench_throughput supervisor | excl exclusive (looped per
+#   flavor) | own: run by shard d in a step of their own, so shard d's catch-all never takes them
+#   (ddl: once per flavor; indexes: its own gated step on tests/indexes-known-red.txt, #278) |
+#   d: every other suite whose tests the cells run | chaos: the chaos cells
+SHARDS='
+a      health
+b      regressions
+c      migration bench_throughput supervisor
+excl   exclusive
+own    ddl indexes
+chaos  chaos
+'
+
+# ---- flavors (host ports from docker-compose.test.yml) ----------------------------------------------
+MYSQL="mysql80:33080 mysql84:33084 mysql97:33097 mysql2610:33261 percona84:33184 percona97:33197"
+MARIA="mariadb106:33106 mariadb1011:33111 mariadb114:33114 mariadb118:33118 mariadb123:33123 mariadb130:33130 mariadb131:33131"
+ADV="mariadb132-pre:33132"
+LTS="mysql97:33097 percona97:33197 mariadb123:33123"
+SUPOFF="mariadb1011:33111"
+CHAOS2="mysql84:33084 mariadb1011:33111"
+SOAK_FLAVORS="mysql84 mariadb1011"   # soak-pr and soak-smoke matrices (checked against ci.yml)
+UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc multi e2e cluster full"
+
+# ci.yml job ids per unit: the jobs that run a leg's tests (checked against ci.yml's invocations).
+# `lint` is one of base's jobs because it runs a filtered lib test of its own (the copy-set guard
+# under the embedder's serde_json features, #315); unit tests and the feature builds are the others.
+unit_job_ids() {
+  case $1 in
+    base) echo "unit features lint";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
+    multi) echo integration-multi;; pg) echo integration-pg;; pgall) echo "integration-pg integration-pg-multi";;
+    pgsrc) echo integration-pgsrc;; soak) echo soak-pr;; soak30) echo soak-smoke;;
+    cluster) echo "failover-async galera114 pxc84 gr84 gr84-mp galera114-rsu";; *) echo "";;
+  esac
+}
+
+die() { echo "ci-cells: $*" >&2; exit 2; }
+rules() { printf '%s\n' "$MAP" | sed -e 's/#.*//' -e '/^[[:space:]]*$/d'; }
+legs() {
+  printf '%s\n' "$LEGS" | sed -e '/^[[:space:]]*$/d'
+  [ -f tests/harness-children.txt ] && awk '$1 !~ /^#/ && NF >= 2 { print $1, $2, "child" }' tests/harness-children.txt
+  return 0
+}
+
+# the first rule a path matches: "<glob> <units...>", empty when none does
+rule_of() {
+  local p=$1 g u
+  while read -r g u; do
+    # shellcheck disable=SC2053 # the glob is the pattern
+    if [[ $p == $g ]]; then echo "$g $u"; return; fi
+  done < <(rules)
+}
+
+# the units of a set of paths, normalized: full alone; groups replaces lts and slow; chaos replaces chaos2
+normalize() {
+  local u=" $* " out=()
+  case $u in *" full "*) echo full; return;; esac
+  case $u in *" groups "*) u=${u/ lts / }; u=${u/ slow / };; esac
+  case $u in *" chaos "*) u=${u/ chaos2 / };; esac
+  for x in $UNITS; do case $u in *" $x "*) out+=("$x");; esac; done
+  [ ${#out[@]} -gt 1 ] && out=("${out[@]/none}")
+  echo ${out[@]+"${out[@]}"}
+}
+
+select_units() { # paths as args, else stdin
+  local all=() p r
+  if [ $# -eq 0 ]; then mapfile -t all; else all=("$@"); fi
+  local got=() ru=()
+  for p in ${all[@]+"${all[@]}"}; do
+    [ -n "$p" ] || continue
+    r=$(rule_of "$p")
+    if [ -z "$r" ]; then got+=(full); else read -ra ru <<<"${r#* }"; got+=("${ru[@]}"); fi
+  done
+  [ ${#got[@]} -gt 0 ] || got=(none)
+  normalize "${got[@]}"
+}
+
+has() { case " $1 " in *" $2 "*|*" full "*) return 0;; esac; return 1; }  # <units> <unit>
+
+cells_json() { # units...
+  local u=" $* " f=false
+  case $u in *" full "*) f=true;; esac
+  jq -nc --argjson full "$f" \
+    --argjson lts "$(has "$*" lts && ! has "$*" groups && echo true || echo false)" \
+    --argjson slow "$(has "$*" slow && echo true || echo false)" \
+    --argjson groups "$(has "$*" groups && echo true || echo false)" \
+    --argjson supoff "$(has "$*" supoff && echo true || echo false)" \
+    --argjson chaos "$(has "$*" chaos && echo true || echo false)" \
+    --argjson chaos2 "$(has "$*" chaos2 && echo true || echo false)" \
+    --arg mysql "$MYSQL" --arg maria "$MARIA" --arg adv "$ADV" --arg ltsf "$LTS" --arg sup "$SUPOFF" --arg c2 "$CHAOS2" '
+    def cells($g; $servers; $adv; $sup; $withE; $t):
+      ([["A","a"],["B","b"],["C","c"],["D","d"]] + (if $withE then [["E","excl"]] else [] end))
+      | map({group:$g, servers:$servers, shard:.[0], run:.[1], advisory:$adv, tier:$t}
+            + (if $sup != "" then {supervisor:$sup} else {} end)
+            + (if .[1] == "d" and ($withE | not) then {exclusive:true} else {} end));
+    def chaos($g; $flavor; $adv):
+      {group:$g, servers:$flavor, shard:("CHAOS-" + ($flavor | split(":")[0])), run:"chaos",
+       advisory:$adv, tier:"all", chaos_server:$flavor};
+    def flavors($s): $s | split(" ");
+    def fam($f): if ($mysql | split(" ") | index($f)) != null then "mysql" else "mariadb" end;
+      (if $lts then cells("latest-lts"; $ltsf; false; ""; true; (if $slow then "all" else "fast" end)) else [] end)
+    + (if $groups then cells("mysql"; $mysql; false; ""; true; "all") + cells("mariadb"; $maria; false; ""; true; "all") else [] end)
+    + (if $full then cells("advisory"; $adv; true; ""; false; "all") else [] end)
+    + (if $supoff then cells("supervisor-off"; $sup; false; "off"; false; "all") else [] end)
+    + (if $chaos then [flavors($mysql)[] | chaos("mysql"; .; false)] + [flavors($maria)[] | chaos("mariadb"; .; false)]
+       elif $chaos2 then [flavors($c2)[] | chaos(fam(.); .; false)] else [] end)
+    + (if $full then [flavors($adv)[] | chaos("advisory"; .; true)] else [] end)
+    + (if $supoff then [chaos("supervisor-off"; $sup; false) + {supervisor:"off"}] else [] end)'
+}
+
+# the `name:` of a ci.yml job (plain names; the matrix jobs are rendered below). The awks read to the
+# end: an early exit would SIGPIPE `git show` and fail the pipeline under pipefail.
+CI_YML=.github/workflows/ci.yml
+ci_text() { if [ -n "${CI_REF:-}" ]; then git show "$CI_REF:$CI_YML"; else cat "$CI_YML"; fi; }
+job_name() {
+  ci_text | awk -v id="$1" '
+    done { next }
+    $0 ~ "^  " id ":[[:space:]]*$" { inj = 1; next }
+    inj && /^  [^ #]/ { done = 1; next }
+    inj && /^    name:/ { sub(/^    name:[[:space:]]*/, ""); gsub(/^"|"$/, ""); print; done = 1 }'
+}
+features_of() { ci_text | awk '!done && /^    name: optional features/ { f = 1 } !done && f && /features: \[/ { sub(/.*features: \[/, ""); sub(/\].*/, ""); gsub(/,/, " "); print; done = 1 }'; }
+
+jobs_of() { # units... -> check names, one per line (advisory ones included, marked by their name)
+  local u="$*" f
+  if [ "$u" = none ] || [ -z "$u" ]; then
+    printf '%s\n' "$(job_name scope)" "$(job_name lint)" "$(job_name unit)" "$(job_name ci-ok)"; return
+  fi
+  for j in scope lint helm unit deny build-tests ci-ok; do job_name "$j"; done
+  for f in $(features_of); do echo "optional features ($f)"; done
+  cells_json $u | jq -r '.[] | "integration (\(.group) group, shard \(.shard)\(if .supervisor then ", supervisor \(.supervisor)" else "" end)\(if .advisory then ", advisory" else "" end))"'
+  has "$u" multi && job_name integration-multi
+  { has "$u" pg || has "$u" pgall; } && job_name integration-pg
+  has "$u" pgall && job_name integration-pg-multi
+  has "$u" pgsrc && job_name integration-pgsrc
+  has "$u" e2e && { job_name e2e; job_name scan-image; }
+  if has "$u" cluster; then for j in failover-async galera114 pxc84 gr84; do job_name "$j"; done; fi
+  has "$u" soak && for f in $SOAK_FLAVORS; do echo "soak smoke ($f, bounded 5 min)"; done
+  has "$u" soak30 && for f in $SOAK_FLAVORS; do echo "soak smoke ($f)"; done
+  return 0
+}
+
+diff_paths() { # base head -> changed paths
+  git diff --name-only "$(git merge-base "$1" "$2")" "$2"
+}
+
+# ---- the legs, as data ------------------------------------------------------------------------------
+suites() { for f in tests/*.rs; do f=${f#tests/}; echo "${f%.rs}"; done; }
+shard_of() { printf '%s\n' "$SHARDS" | awk -v r="$1" '$1 == r { $1 = ""; sub(/^ /, ""); print }'; }
+# units of the `*` leg of a binary (explicit, else the default `cells`)
+star_units() {
+  local u; u=$(legs | awk -v b="$1" '$1 == b && $2 == "*" { $1 = ""; $2 = ""; sub(/^  /, ""); print; f = 1; exit } END { if (!f) print "cells" }')
+  [ "$u" = - ] && u=""
+  echo "$u"
+}
+binaries() { # run -> suites
+  case $1 in
+    a|b|c|excl|own|chaos) shard_of "$1";;
+    d)
+      local named; named=" $(printf '%s\n' "$SHARDS" | awk 'NF { $1 = ""; print }' | tr '\n' ' ') "
+      local out=() s
+      for s in $(suites); do
+        case $named in *" $s "*) continue;; esac
+        case " $(star_units "$s") " in *" cells "*) out+=("$s");; esac
+      done
+      echo "${out[*]}";;
+    *) die "--binaries: unknown shard '$1' (a b c d excl chaos)";;
+  esac
+}
+cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl) $(binaries own) $(binaries d)"; }
+skips() { # the filters of the cells' suites that another job runs
+  local cs; cs=" $(cell_suites) "
+  legs | while read -r b t u; do
+    [ "$t" != "*" ] || continue
+    case $cs in *" $b "*) ;; *) continue;; esac
+    case " $u " in *" cells "*|" child ") continue;; esac
+    printf -- '--skip %s ' "$t"
+  done
+  echo
+}
+
+# ---- the scope job ------------------------------------------------------------------------------------
+scope() {
+  local ev=${EVENT:-} draft=${DRAFT:-false} labels=${LABELS:-[]} u files code=true heavy=true full=false soak30=false
+  case $ev in
+    pull_request)
+      files=$(cat)
+      if jq -e 'index("ci:full")' <<<"$labels" >/dev/null 2>&1; then u=full; soak30=true
+      elif [ -z "$files" ]; then
+        echo "::warning title=run scope::the PR's file list is unavailable, so this run takes the full set instead of guessing" >&2
+        u=full; soak30=true
+      else u=$(select_units <<<"$files"); has "$u" soak30 && soak30=true; fi
+      ;;
+    push) u=full;;                                   # main and v*: the full set; the nightly adds the 30-minute soak
+    workflow_dispatch) u=full; soak30=true;;
+    *) die "--scope: EVENT '$ev' is not pull_request, push or workflow_dispatch";;
+  esac
+  [ "$u" = none ] && { code=false; heavy=false; }
+  [ "$draft" = true ] && heavy=false
+  [ "$u" = full ] && full=true
+  local cells='[]' pg=off
+  if [ "$heavy" = true ]; then
+    cells=$(cells_json $u)
+    if has "$u" pgall; then pg=full; elif has "$u" pg; then pg=fast; fi
+  else soak30=false
+  fi
+  b() { [ "$heavy" = true ] && has "$u" "$1" && echo true || echo false; }
+  echo "units=$u"; echo "code=$code"; echo "heavy=$heavy"; echo "full=$full"; echo "cells=$cells"
+  echo "pg=$pg"; echo "multi=$(b multi)"; echo "pgsrc=$(b pgsrc)"; echo "e2e=$(b e2e)"
+  echo "soak=$(b soak)"; echo "soak30=$soak30"; echo "cluster=$(b cluster)"
+}
+
+# ---- explain ------------------------------------------------------------------------------------------
+explain() {
+  if [ $# -eq 2 ]; then
+    local p r
+    echo "routing of $1..$2:"
+    while read -r p; do r=$(rule_of "$p"); printf '  %-60s %s\n' "$p" "${r:-(no rule: full)}"; done < <(diff_paths "$1" "$2")
+    echo "units: $(diff_paths "$1" "$2" | select_units)"
+    echo "required checks:"; required "$1" "$2" | sed 's/^/  /'
+    return
+  fi
+  local strip='s/:[0-9]*//g'
+  echo "# What CI runs (generated by scripts/ci-cells.sh --explain)"
+  echo
+  echo "## By event"
+  echo "- pull_request, draft: base (docs-only: none). No server, no container."
+  echo "- pull_request, ready: base + the units its paths select (the map below); an unknown path selects full."
+  echo "- pull_request labelled ci:full, workflow_dispatch: full, the 30-minute soak included."
+  echo "- push to main or v*: full without the 30-minute soak."
+  echo "- schedule (nightly.yml on main): the 30-minute soak only (soak30), plus the advisory cluster legs."
+  echo
+  echo "## Units: check names, test binaries, flavors"
+  echo "- none: $(jobs_of none | paste -sd, - | sed 's/,/, /g')"
+  echo "- base: $(jobs_of base | paste -sd, - | sed 's/,/, /g'); binaries: lib, lazyview (lint builds every target; features: lib + bins per feature)"
+  echo "- lts: 5 cells, flavors $(echo "$LTS" | sed "$strip"), fast tier (with slow: every test); binaries: a $(binaries a) | b $(binaries b) | c $(binaries c) | d $(binaries d) (+ $(binaries own) each in its own step) | E $(binaries excl) per flavor"
+  echo "- groups: 10 cells, mysql group $(echo "$MYSQL" | sed "$strip"), mariadb group $(echo "$MARIA" | sed "$strip"); same shards as lts, every test"
+  echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + the chaos binary"
+  echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
+  echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
+  echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS"
+  echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) on the same pair"
+  echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
+  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::) + pgsrc_replication on pg14-pg19"
+  echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
+  echo "- e2e: the image (amd64 + arm64 smoke) and docker-compose.example.yml end to end; trivy"
+  echo "- cluster: binlog_stream (named tests) on the async pair, Galera 11.4, PXC 8.4, GR 8.4"
+  echo "- full: all of the above + the advisory group $(echo "$ADV" | sed "$strip") (cells and chaos, continue-on-error)"
+  echo
+  echo "## Where every test runs (the legs)"
+  echo "Tests of a binary whose name contains the filter run in those units; the cells skip: $(skips)"
+  legs | awk '{ u = $3; for (i = 4; i <= NF; i++) u = u " " $i; printf "- %s %s: %s\n", $1, $2, u }'
+  echo "- every other suite (shard d): cells"
+  echo
+  echo "## Paths -> units (first match wins; no match = full)"
+  rules | awk '{ g = $1; $1 = ""; printf "- %s:%s\n", g, $0 }'
+}
+
+required() { # base head -> blocking check names of a ready, unlabelled PR
+  local u; u=$(diff_paths "$1" "$2" | select_units)
+  CI_REF=$2 jobs_of $u | grep -v ', advisory)$' | sort -u
+}
+
+# Every run of a test binary in ci.yml: "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one line
+# per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...` command
+# (continuation lines joined; names held in shell variables, like the cells' own shard list, are not
+# read: the cells are checked through --binaries and --skips instead).
+invocations() {
+  awk '
+    function flush(l,   w, n, i, bins, nb, args, exact, filt, skip, mode, k, tok) {
+      if (l ~ /^[[:space:]]*#/ || l ~ /^[[:space:]]*-?[[:space:]]*name:/ || id == "") return
+      if (l ~ /ci-run-binaries\.sh ci-bins\/ci-manifest\.tsv/) { sub(/.*ci-run-binaries\.sh ci-bins\/ci-manifest\.tsv/, "", l); mode = "run" }
+      else if (l ~ /cargo test / && l !~ /--no-run/) { sub(/.*cargo test /, "", l); mode = "cargo" }
+      else return
+      n = split(l, w, /[[:space:]]+/); nb = 0; args = 0; exact = 0; filt = ""; skip = ""
+      for (i = 1; i <= n; i++) {
+        tok = w[i]
+        if (tok == "") continue
+        if (tok ~ /^(2>&1|\||>|;|&&|\|\|)$/) break
+        if (!args) {
+          if (tok == "--") { args = 1; continue }
+          if (mode == "run") { if (tok !~ /[$"]/) bins[++nb] = tok; continue }
+          if (tok == "--test") { bins[++nb] = w[++i]; continue }
+          if (tok == "--lib") { bins[++nb] = "lib"; continue }
+          if (tok == "--bins") { bins[++nb] = "lazyview"; continue }
+          continue }
+        if (tok ~ /[$"]/) continue
+        if (tok == "--skip") { skip = skip (skip == "" ? "" : " ") w[++i]; continue }
+        if (tok == "--color" || tok == "--format" || tok == "--logfile") { i++; continue }
+        if (tok == "--exact") { exact = 1; continue }
+        if (tok ~ /^-/) continue
+        filt = filt (filt == "" ? "" : " ") tok }
+      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\n", id, bins[k], exact, filt, skip }
+    /^jobs:/ { j = 1; next }
+    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
+    { line = (cont ? line " " : "") $0
+      if (line ~ /\\$/) { sub(/\\$/, "", line); cont = 1; next }
+      cont = 0; flush(line) }
+  ' "$CI_YML"
+}
+
+# ---- the self-test ------------------------------------------------------------------------------------
+self_test() {
+  local rc=0 p r b t u j s manifest=${1:-}
+  err() { echo "::error title=ci-cells self-test::$*" >&2; rc=1; }
+  # 1. every unit the map names exists; every tracked src/ and tests/ path has its own rule
+  while read -r _ u; do for x in $u; do case " $UNITS " in *" $x "*) ;; *) err "the map names unknown unit '$x'";; esac; done; done < <(rules)
+  while read -r p; do
+    [ -n "$(rule_of "$p")" ] || err "$p matches no rule of the map (it would select the full set): give it a line in scripts/ci-cells.sh"
+  done < <(git ls-files src tests)
+  # 2. the legs: known units, known binaries; every leg of a suite is selected by the suite's own path
+  local all; all=" $(suites | tr '\n' ' ') lib lazyview "
+  while read -r b t u; do
+    read -ra uu <<<"$u"
+    case " $all " in *" $b "*) ;; *) err "a leg names binary '$b', which is no suite (tests/$b.rs) and not lib/lazyview";; esac
+    case ${uu[0]} in none|-|child) continue;; esac
+    for x in "${uu[@]}"; do case " cells $UNITS " in *" $x "*) ;; *) err "the leg '$b $t' names unknown unit '$x'";; esac; done
+  done < <(legs)
+  for s in $(suites); do
+    local own; own=$(rule_of "tests/$s.rs"); own=" $(normalize ${own#* }) "
+    own=${own/ lts / cells }; own=${own/ groups / cells }; own=${own/ supoff / cells }; own=${own/ chaos2 / chaos }
+    while read -r lu; do
+      [ -n "$lu" ] || continue
+      local hit=false
+      case $own in *" full "*) hit=true;; esac
+      for x in $lu; do case $own in *" $x "*) hit=true;; esac; [ "$x" = pg ] && case $own in *" pgall "*) hit=true;; esac; done
+      [ "$hit" = true ] || err "tests/$s.rs runs in [$lu] (its legs) but its own rule selects [$own]: a change to the suite would not run it there"
+    done < <( { legs | awk -v b="$s" '$1 == b && $2 != "*" && $3 != "none" && $3 != "child" { $1 = ""; $2 = ""; sub(/^  /, ""); print }'; star_units "$s"; } )
+  done
+  # 3. ci.yml runs exactly the binaries the legs say, in the jobs of their units
+  local inv; inv=$(invocations | awk -F'\t' '{ print $1, $2 }' | sort -u)
+  while read -r j b; do
+    local ok=false
+    while read -r u; do for x in $u; do case " $(unit_job_ids "$x") " in *" $j "*) ok=true;; esac; done
+    done < <(legs | awk -v b="$b" '$1 == b && $2 != "*" { $1 = ""; $2 = ""; print }'; star_units "$b")
+    [ "$ok" = true ] || err "ci.yml job '$j' runs binary '$b', but no leg of '$b' names a unit of that job: add it to LEGS (and the suite's path rule)"
+  done <<<"$inv"
+  while read -r b t u; do
+    for x in $u; do
+      case $x in none|-|child) break;; esac
+      case $x in cells) case " $(cell_suites) " in *" $b "*) ;; *) err "the leg '$b $t' says the cells run it, but no shard runs '$b'";; esac; continue;; esac
+      local found=false
+      for j in $(unit_job_ids "$x"); do grep -qx "$j $b" <<<"$inv" && found=true; done
+      [ "$found" = true ] || err "the leg '$b $t' names unit '$x', but none of its jobs ($(unit_job_ids "$x")) runs '$b' in ci.yml"
+    done
+  done < <(legs)
+  # 3b. a repo file a test reads (a "/<dir>/..." path literal under tests/) routes to the cells, so a
+  #     change to it runs that test
+  while read -r p; do
+    r=$(rule_of "$p")
+    case " ${r#* } " in *" lts "*|*" groups "*|*" full "*) ;; *) err "a test reads $p, but its rule (${r:-none: full}) selects no integration cell";; esac
+  done < <(grep -rhoE '"/(deploy|docker|scripts|examples|docs|src|\.github)/[^" ]+"' tests | tr -d '"' | sed 's|^/||' | sort -u)
+  # 4. the names --required prints are ci.yml's: every job id named here exists, the matrix templates match
+  for j in scope lint helm unit deny build-tests ci-ok integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84; do
+    [ -n "$(job_name "$j")" ] || err "ci.yml has no job '$j' with a name: (--required would print an empty name)"
+  done
+  local want
+  for want in "integration:integration (\${{ matrix.group }} group, shard \${{ matrix.shard }}\${{ matrix.supervisor && format(', supervisor {0}', matrix.supervisor) || '' }}\${{ matrix.advisory && ', advisory' || '' }})" \
+              "features:optional features (\${{ matrix.features }})" \
+              "soak-pr:soak smoke (\${{ matrix.flavor }}, bounded 5 min)" "soak-smoke:soak smoke (\${{ matrix.flavor }})"; do
+    [ "$(job_name "${want%%:*}")" = "${want#*:}" ] || err "ci.yml's ${want%%:*} name is '$(job_name "${want%%:*}")', --jobs renders '${want#*:}'"
+  done
+  for j in soak-pr soak-smoke; do
+    local fl; fl=$(awk -v id="$j" '$0 ~ "^  " id ":" { f = 1; next } f && /^  [^ #]/ { exit } f && /- flavor:/ { printf "%s ", $3 }' "$CI_YML")
+    [ "$fl" = "$SOAK_FLAVORS " ] || err "ci.yml's $j matrix flavors are '$fl', SOAK_FLAVORS is '$SOAK_FLAVORS'"
+  done
+  [ -n "$(features_of)" ] || err "no features: [..] matrix in ci.yml's features job"
+  # 5. with the build: every test of every binary belongs to a leg, and a job of that leg really runs
+  #    it (the cells: unless a cell --skip matches it; any other job: its invocation's own filters);
+  #    no leg's filter is stale
+  if [ -n "$manifest" ]; then
+    [ -f "$manifest" ] || { err "no manifest at $manifest"; return 1; }
+    local tests; tests=$(while IFS=$'\t' read -r b exe; do
+        [ -n "$b" ] || continue
+        "$exe" --list 2>/dev/null | sed -n "s/: test\$//p" | sed "s/^/$b\t/"
+      done < "$manifest")
+    local units_jobs; units_jobs=$(for x in $UNITS cells; do printf '%s\t%s\n' "$x" "$(unit_job_ids "$x")"; done)
+    local out
+    out=$(awk -F'\t' -v cs=" $(cell_suites) " -v sk="$(skips)" -v manifest_bins=" $(cut -f1 "$manifest" | tr '\n' ' ') " '
+      FILENAME == ARGV[1] { n = split($0, w, " "); b = w[1]; f = w[2]; u = ""
+                            for (i = 3; i <= n; i++) { if (w[i] == "none" || w[i] == "child") { u = (u == "" ? "none" : u); break } u = u (u == "" ? "" : " ") w[i] }
+                            if (f == "*") star[b] = u; else { nl[b]++; lf[b, nl[b]] = f; lu[b, nl[b]] = u }; next }
+      FILENAME == ARGV[2] { uj[$1] = " " $2 " "; next }
+      FILENAME == ARGV[3] { ni++; ij[ni] = $1; ib[ni] = $2; ie[ni] = $3; ifl[ni] = $4; isk[ni] = $5; next }
+      { b = $1; t = $2; seen[b] = 1
+        best = 0; bl = -1
+        for (i = 1; i <= nl[b]; i++) if (index(t, lf[b, i]) && length(lf[b, i]) > bl) { best = i; bl = length(lf[b, i]) }
+        if (best) { u = lu[b, best]; hit[b, best] = 1 } else if (b in star) u = star[b]; else u = "cells"
+        if (u == "none") next
+        if (u == "" || u == "-") { orphan[b] = orphan[b] " " t; norph[b]++; next }
+        ran = 0; m = split(u, U, " ")
+        for (k = 1; k <= m && !ran; k++) {
+          if (U[k] == "cells") {
+            if (index(cs, " " b " ")) { ok = 1; ns = split(sk, S, " "); for (q = 1; q <= ns; q++) if (S[q] != "--skip" && index(t, S[q])) ok = 0; if (ok) ran = 1 }
+            continue }
+          for (x = 1; x <= ni && !ran; x++) {
+            if (ib[x] != b || !index(uj[U[k]], " " ij[x] " ")) continue
+            ok = 1; ns = split(isk[x], S, " "); for (q = 1; q <= ns; q++) if (index(t, S[q])) ok = 0
+            if (ok && ifl[x] != "") { ok = 0; nf = split(ifl[x], F, " "); for (q = 1; q <= nf; q++) if (ie[x] ? t == F[q] : index(t, F[q])) ok = 1 }
+            if (ok) ran = 1 } }
+        if (!ran) { miss[b] = miss[b] " " t; nmiss[b]++; mu[b] = u } }
+      END {
+        for (b in norph) printf "%s: %d test(s) belong to no leg, so no job runs them:%s\n", b, norph[b], substr(orphan[b], 1, 300)
+        for (b in nmiss) printf "%s: %d test(s) belong to [%s], but no job of those units selects them (the cells skip them, or the job filters run others):%s\n", b, nmiss[b], mu[b], substr(miss[b], 1, 300)
+        for (key in lf) { split(key, kk, SUBSEP); b = kk[1]
+          if (!index(manifest_bins, " " b " ")) printf "the leg %s %s names a binary the build does not have\n", b, lf[key]
+          else if (!((b, kk[2]) in hit)) printf "the leg %s %s matches no test of %s (renamed or deleted: fix the leg)\n", b, lf[key], b } }
+    ' <(legs) <(printf '%s\n' "$units_jobs") <(invocations) <(printf '%s\n' "$tests"))
+    while read -r line; do [ -n "$line" ] && err "$line"; done <<<"$out"
+  fi
+  [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
+  return $rc
+}
+
+case ${1:-} in
+  --select) shift; select_units "$@";;
+  --cells) shift; cells_json "$@";;
+  --jobs) shift; jobs_of "$@";;
+  --required) [ $# -eq 3 ] || die "usage: --required BASE HEAD"; required "$2" "$3";;
+  --scope) scope;;
+  --binaries) [ $# -eq 2 ] || die "usage: --binaries RUN"; binaries "$2";;
+  --skips) skips;;
+  --explain) shift; explain "$@";;
+  --self-test) shift; self_test "$@";;
+  *) sed -n '2,20p' "$0" >&2; exit 2;;
+esac
