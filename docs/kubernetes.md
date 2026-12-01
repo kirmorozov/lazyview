@@ -256,6 +256,79 @@ The secret is fetched at startup, once per password reference; a rotation theref
 credentials, so no `AWS_*` variable in the ConfigMap can point the pod at someone else's account
 beyond what the node identity already allows.
 
+## OpenTelemetry
+
+Telemetry is off until the pod is pointed at a declarative-config file, and turning it on with the
+Helm chart (the deployment path of record, `deploy/helm/lazyview`) is one value and one document:
+there is no sidecar to add and no right to grant. lazyview is a *client* of your collector, and the
+chart's NetworkPolicy restricts ingress only (`policyTypes: Ingress`), so egress to a collector needs
+no new rule.
+
+`otel.enabled: true` sets `OTEL_CONFIG_FILE` on both containers and projects the file read-only at
+`otel.mountPath` (`/etc/lazyview/otel/config.yaml` by default; `otel.fileName` and `otel.key` are
+values, and the content is JSON whatever name it is mounted under). With the value off — the default
+— the pods get no such variable at all, no volume and no telemetry path initialised: **an unset
+`OTEL_CONFIG_FILE` is the contract for "telemetry off"**. The chart ships a recommended starting
+document at `deploy/helm/lazyview/files/otel-config.example.json` — JSON in the standard
+declarative-config model, and the reader's own golden test fixture, so the file you deploy is the
+file CI checks. Turn it on with:
+
+```sh
+helm install lazyview deploy/helm/lazyview \
+  --set otel.enabled=true \
+  --set-file otel.config=deploy/helm/lazyview/files/otel-config.example.json
+```
+
+or keep the document outside the chart and name it with `otel.existingConfigMap` /
+`otel.existingSecret` (the latter when the file carries an exporter header: header values are
+credentials). The collector's address, the sampled share and the resource identity all live inside
+the file; what the pod's own environment carries is what the file substitutes:
+
+```yaml
+otel:
+  enabled: true
+extraEnv:
+  - name: POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+  - name: OTEL_RESOURCE_ATTRIBUTES
+    value: >-
+      service.name=lazyview,service.instance.id=$(POD_NAME),deployment.environment.name=production
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel-collector.observability.svc.cluster.local:4317
+```
+
+`POD_NAME` must come first in the list: `$(POD_NAME)` is expanded by kubelet from the variables
+defined before it, and the pod name is unique per replica, so the active pod and its standby are told
+apart in the backend. `OTEL_EXPORTER_OTLP_ENDPOINT` reaches the export only through the file's
+`${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}`: with the file set, no other `OTEL_*` variable
+is consulted directly.
+
+* The keys the file understands, the `${…}` substitution rules and the rule that no span carries a
+  row value: [configuration → OpenTelemetry](configuration.md#opentelemetry). Off (the default) costs
+  nothing: no provider and no exporter exist in the process at all.
+* **OTLP/gRPC only** (4317 by default), and **in the clear**. A file that asks for `otlp_http` or
+  `otlp_http/json` is refused with one `WARN` and telemetry stays off rather than exporting over a
+  second HTTP stack; the file's TLS keys and its `compression` are refused the same way, and so is an
+  `https://` endpoint (no TLS is compiled into the exporter). So the pod dials a plaintext endpoint:
+  run a collector on the node or in the cluster and terminate TLS there.
+* `service.instance.id` comes from the file — normally `attributes_list: ${OTEL_RESOURCE_ATTRIBUTES}`,
+  which is where the operator puts the pod's own identity. lazyview does not put its
+  `LAZYVIEW_INSTANCE_ID` on any span or resource: that variable names the saved position row, the
+  named lock and the fence counter. `lazyview.epoch.takeover` still marks the moment the fencing epoch
+  moved to a replica (see [rollouts, drains and standby](#rollouts-drains-and-standby)).
+* No collector ships with the chart: point the endpoint at the cluster's own (the OpenTelemetry
+  Operator, or a collector Deployment of yours). Until a collector component lands, the endpoint in
+  the file is the whole wiring.
+* A collector that is away costs a `WARN` at most once a minute: it never blocks a flush, a probe or a
+  rollout, and the last spans are flushed on exit within 3 s. `/metrics` and the chart's Prometheus
+  objects (`prometheus.enabled`) are unchanged and do not depend on telemetry being on.
+
+Whatever else renders your pod spec (`deploy/k8s/base` and an overlay, or anything else), the contract
+is the same two ingredients: the file's bytes at some path, and `OTEL_CONFIG_FILE` naming that path.
+The chart is the path of record; these lines are what it does.
+
 ## Metrics
 
 `lazyview-metrics` also publishes pods that are not ready, so standbys and pods that are still
