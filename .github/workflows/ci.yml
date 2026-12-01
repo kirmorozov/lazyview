@@ -37,7 +37,7 @@ name: ci
 # (`build-tests`, once; the unit tests run from the same artifact, so a run compiles the test profile
 # once) and then only RUN jobs -- (server group x binary shard) cells that download
 # the binaries from the build artifact, start their group's servers with ONE `docker compose up`
-# and execute their shard against ALL of them at once, the way the PostgreSQL jobs run pg14-pg18
+# and execute their shard against ALL of them at once, the way the PostgreSQL jobs run pg14-pg19
 # in one job (owner 2026-11-26: "build once, fan out the runs ... make sure we efficient on code";
 # "every supported flavor stays blocking on main"): the comprehensive set is 33 cells -- the mysql,
 # mariadb, advisory and supervisor-off groups x binary shards (18) plus one chaos cell per flavor
@@ -399,7 +399,7 @@ jobs:
         run: docker compose down -v
 
   galera114:
-    # MariaDB Galera on the LTS line (3 x mariadb:11.4.13, the mariadb114 pin): the topology whose
+    # MariaDB Galera on the LTS line (3 x mariadb:11.4.14, the mariadb114 pin): the topology whose
     # GTID state is cluster-continuous only with wsrep_gtid_mode + a fixed wsrep_gtid_domain_id +
     # log_slave_updates, so the lane asserts those on every member before it trusts anything else.
     # Then the two things the resume and the read path rest on: a causal read on another member sees
@@ -1081,7 +1081,7 @@ jobs:
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           chmod +x ci-bins/deps/* ci-bins/lazyview
-          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib lazyview -- --color never --skip burst_full_scale --skip show_plans 2>&1 \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib lazyview -- --color never --skip burst_multi_chunk_scale --skip plan_renderings_formulations 2>&1 \
             | tee "$LV_TEST_LOGS/lib-bins.log"
       - name: full-scale dedup burst (the ignored acceptance test, run for real)
         # C4, no allowlist: an `#[ignore]`d test must run for real in a job that has its
@@ -1095,31 +1095,31 @@ jobs:
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --include-ignored \
-            --exact dedup::acceptance::burst_full_scale 2>&1 \
+            --exact dedup::acceptance::burst_multi_chunk_scale 2>&1 \
             | tee "$LV_TEST_LOGS/lib-full-scale-burst.log"
-          grep -q "^test dedup::acceptance::burst_full_scale \.\.\. ok$" "$LV_TEST_LOGS/lib-full-scale-burst.log" \
-            || { echo "::error::dedup::acceptance::burst_full_scale did not run and pass: the ignored acceptance test must run here"; exit 1; }
-      - name: catalog plan dump (the ignored show_plans tool, run for real)
-        # C4, no allowlist: the analyzer's plan dumper is `#[ignore]`d (it reads LV_SQL and
-        # prints, a dev tool with no asserts of its own), so it gets this named step instead
-        # of sitting ignored forever. --include-ignored makes libtest run it (summary reads 0
-        # ignored), --nocapture shows the dump, and the greps fail the step unless the fixed
-        # sample from the project's own analyzer test catalog actually built its plan: a
-        # regression that panics or plans the sample as Err is red here, not a printed ERROR.
+          grep -q "^test dedup::acceptance::burst_multi_chunk_scale \.\.\. ok$" "$LV_TEST_LOGS/lib-full-scale-burst.log" \
+            || { echo "::error::dedup::acceptance::burst_multi_chunk_scale did not run and pass: the ignored acceptance test must run here"; exit 1; }
+      - name: catalog plan renderings (the asserting plan_renderings_formulations test, run for real)
+        # C4, no allowlist: this step used to run the `#[ignore]`d `LV_SQL` plan dumper and grep
+        # its print for ` mode Spj`, the one thing that tool ever asserted. The test that replaced
+        # it asserts instead of printing (pinned cases in src/analyzer/tests/
+        # catalog_formulations.rs: `v.mode`, its `select_sql` and every `lookup_sql`), so there is
+        # no print left to grep, and the plan it checked is asserted more exactly than a printed
+        # mode did -- including the sample view this step used to hand it through LV_SQL, now a
+        # pinned case of its own. What still means something here stays: --exact pins the subject,
+        # --include-ignored keeps the run at 0 ignored if it is ever ignored again, and the greps
+        # fail the step unless that one test ran and passed with nothing filtered in or out of it.
         if: needs.scope.outputs.code == 'true'
-        env:
-          # The same SPJ view catalog_formulations asserts plans as Mode::Spj.
-          LV_SQL: CREATE VIEW v AS SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --include-ignored \
-            --nocapture --exact analyzer::tests::catalog_formulations::show_plans 2>&1 \
+            --exact analyzer::tests::catalog_formulations::plan_renderings_formulations 2>&1 \
             | tee "$LV_TEST_LOGS/lib-show-plans.log"
-          grep -q "^test analyzer::tests::catalog_formulations::show_plans \.\.\. ok$" "$LV_TEST_LOGS/lib-show-plans.log" \
-            || { echo "::error::analyzer::tests::catalog_formulations::show_plans did not run and pass: the ignored plan dumper must run here"; exit 1; }
-          grep -q ' mode Spj' "$LV_TEST_LOGS/lib-show-plans.log" \
-            || { echo "::error::show_plans did not build the Spj plan for the sample view: the dumper leg is broken"; exit 1; }
+          grep -q "^test analyzer::tests::catalog_formulations::plan_renderings_formulations \.\.\. ok$" "$LV_TEST_LOGS/lib-show-plans.log" \
+            || { echo "::error::analyzer::tests::catalog_formulations::plan_renderings_formulations did not run and pass: the plan renderings test must run here"; exit 1; }
+          grep -q "^test result: ok\. 1 passed; 0 failed; 0 ignored" "$LV_TEST_LOGS/lib-show-plans.log" \
+            || { echo "::error::plan_renderings_formulations: this step must run exactly that one test, nothing failing or ignored"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
@@ -1202,7 +1202,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
-          cargo test --locked --lib --bins --features "${{ matrix.features }}" -- --skip burst_full_scale --skip show_plans 2>&1 \
+          cargo test --locked --lib --bins --features "${{ matrix.features }}" -- --skip burst_multi_chunk_scale --skip plan_renderings_formulations 2>&1 \
             | tee "$LV_TEST_LOGS/features-${{ matrix.features }}.log"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
@@ -1294,20 +1294,21 @@ jobs:
     # binaries from `build-tests`, starts its GROUP's servers with ONE `docker compose up` and runs
     # its binary shard against all of them at once -- LAZYVIEW_TEST_DSNS names them all and
     # tests/common/mod.rs:967 (scenario()) runs each test against every server in parallel, exactly
-    # how the PostgreSQL jobs run pg14-pg18 in one job. No run job compiles anything. THE SAME 20
+    # how the PostgreSQL jobs run pg14-pg19 in one job. No run job compiles anything. THE SAME 33
     # CELLS run on a ready pull_request and on a push -- no reduced PR set.
     # THE GROUPS (flavors and host ports from docker-compose.test.yml; the AWS-only lines are
     # community-EOL but still run by Amazon RDS / Aurora -- dropping one = its entry here + its
     # service there):
     #   mysql          -- mysql80 mysql84 mysql97 mysql2610 percona84 percona97
-    #   mariadb        -- mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb130
-    #   advisory       -- mariadb131-rc mariadb132-pre (pre-release, compose profile `prerelease`,
+    #   mariadb        -- mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb130 mariadb131
+    #   advisory       -- mariadb132-pre (pre-release, compose profile `prerelease`,
     #                     continue-on-error: tested, not supported, never required)
     #   supervisor-off -- mariadb1011 with LAZYVIEW_SUPERVISOR=off (the sequential refresh path)
     # Memory (spec: measure first, split a group if 6 do not fit): they fit -- the biggest group
     # idles at 1.41 GiB of the runner's 16 GB, all 14 servers at once 2.2 GiB
-    # (tmp/out/lv-git-keeper/group-mem.txt); every cell records `docker stats --no-stream` in its
-    # job summary so the first real runs prove it on the runners.
+    # (tmp/out/lv-git-keeper/group-mem.txt), measured with mariadb131 still the advisory rc leg: the
+    # mariadb group carries one more server than that measurement. Every cell records
+    # `docker stats --no-stream` in its job summary so the first real runs prove it on the runners.
     # THE SHARDS, balanced by the measured per-binary times of main run 45702946384 / mysql84
     # (49.3 min of test time across 30 result lines from 28 test binaries:
     # tmp/out/lvsuper/ci-time/mysql84.log -- health 12.5, regressions 10.3, chaos 7.3,
@@ -1378,7 +1379,7 @@ jobs:
       - run: chmod +x ci-bins/deps/* ci-bins/lazyview
       # The group's LAZYVIEW_TEST_DSNS value: every server of the group, comma-separated, in the
       # harness's label=dsn form (tests/common/mod.rs:164). scenario() then runs each test against
-      # all of them in parallel -- this is what the PostgreSQL jobs already do with pg14-pg18.
+      # all of them in parallel -- this is what the PostgreSQL jobs already do with pg14-pg19.
       - name: build the ${{ matrix.group }} DSN list
         run: |
           dsns=()
@@ -1453,7 +1454,10 @@ jobs:
         # measured times (the matrix comment above): "a" = health; "b" = regressions; "c" =
         # migration, bench_throughput, supervisor; "d" = every other tests/*.rs (enumerate so a NEW
         # suite joins automatically, the way --test '*' used to take every new one; the chaos binary
-        # is its own cells and the exclusive suite is its own step, both skipped here).
+        # is its own cells and the exclusive suite is its own step, both skipped here). The #278
+        # by-design index suite (tests/indexes.rs) is its OWN gated step below, so it is excluded
+        # here too — its by-design reds are declared through tests/indexes-known-red.txt, never
+        # folded into tests/integration-known-red.txt (a different contract: real, temporary reds).
         # The chaos binary (chaos_* scenarios + selftest_toxi_*) runs for real in its own cells and
         # steps below (strict there); filtered out here so it never runs twice.
         # The gate below is scripts/chaos-gate.sh with tests/integration-known-red.txt, used exactly
@@ -1483,7 +1487,11 @@ jobs:
                 # lv-super's defect-4 ruling (msg_5606ac298ef6) requires its filter to apply to the
                 # exact flavors that cannot serve the test, and ONE group-wide invocation cannot
                 # express that (a libtest --skip speaks for the whole run, not for one DSN of it).
-                case " health regressions migration bench_throughput supervisor chaos exclusive ddl " in *" $b "*) continue;; esac
+                # indexes is not in the catch-all either: it is its own integration cell, where its
+                # by-design reds are declared through tests/indexes-known-red.txt and gated there
+                # (`--test '*'` here would fold them into integration-known-red.txt, whose entries
+                # are real, temporary, owner-approved failures — handbook 4e).
+                case " health regressions migration bench_throughput supervisor chaos exclusive indexes ddl " in *" $b "*) continue;; esac
                 names+=("$b")
               done;;
           esac
@@ -1733,6 +1741,43 @@ jobs:
               integration-tests.log \
               || { echo "::error::$LV_CATCHUP_FILTER filtered nothing out of this cell's suites: catchup::reg_one_lag_retry_per_target_at_a_time was renamed or deleted, so the filter is stale"; exit 1; }
           fi
+      - name: user-declared index reds (shard ${{ matrix.shard }} indexes)
+        # #278 — tests/indexes.rs is the owner-ruled D8 by-design red list, declared THROUGH this
+        # gate (handbook 4e, lv-super msg_04a368015c21): scripts/chaos-gate.sh reads
+        # tests/indexes-known-red.txt exactly as the chaos and integration steps read their own files.
+        # A FAILED test listed there passes the step and is written to the job summary with its issue;
+        # an unlisted one FAILS it (a ::error:: names the file to fix), and so does a listed one that
+        # passed or did not run (the entry is stale: its fix deletes the line). No continue-on-error,
+        # no retry — the step is required. This cell has no PostgreSQL target: the PG legs of the
+        # MySQL-family cases log a skip note, and every one of them runs for real in the integration-pg
+        # job's step `indexes (postgres target)`. The one case whose ONLY subject is a PostgreSQL target,
+        # idx_pg_concurrently_invalid_swept, is filtered out here by test NAME (a subject filter, not an
+        # allowlist: the A1+A3+C1 rule of the catch-all above, lv-super msg_4f3de6bdd7a4); strict
+        # would otherwise turn its skip into a red that says nothing about the feature. The log goes
+        # to $LV_TEST_LOGS too, so the skip guard below reads it. NOT `if: always()`: if the group's
+        # servers did not start, this step is skipped (the job is already red) rather than reporting
+        # every case as a declared red on a run that tested nothing.
+        if: matrix.run == 'd'
+        timeout-minutes: 45
+        env:
+          # Strict on idx_: a scenario that skips (no server, no peer) must fail, not pass vacuously.
+          # The MySQL-family legs run for real here; the PG legs in integration-pg.
+          LAZYVIEW_TEST_STRICT: "idx_"
+          LAZYVIEW_HEALTH_ADDR: "off"
+          # idx_fanout_all_targets_converge uses scenario_multi (a view fanned to several targets):
+          # the group's servers must be used for real, so the harness may not skip it for too few.
+          LAZYVIEW_TEST_REQUIRE_MULTI: "1"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
+        run: |
+          export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv indexes -- \
+            --test-threads=1 --color never --skip idx_pg_concurrently_invalid_swept 2>&1 \
+            | tee indexes-tests.log "$LV_TEST_LOGS/indexes-tests.log"
+          scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} indexes" \
+            indexes-tests.log tests/indexes-known-red.txt
       # The chaos binary over the toxiproxy daemon (compose profile `chaos`, started above) runs
       # only in the run:"chaos" cells, one per flavor on the comprehensive set (slow tier: no PR
       # cell runs it; tmp/out/lv-git-keeper/multi-server-facts.md). Each cell is ONE single-DSN
@@ -1838,7 +1883,7 @@ jobs:
           # runs for real: against every MariaDB flavor of the mariadb group's exclusive cell
           # (shard E), and of the advisory and supervisor-off cells' exclusive loop (their shard D
           # carries the `exclusive` flag): mariadb106, mariadb1011, mariadb114, mariadb118,
-          # mariadb123, mariadb130, mariadb131-rc, mariadb132-pre.
+          # mariadb123, mariadb130, mariadb131, mariadb132-pre.
           for s in $SERVERS; do
             f=${s%%:*}; p=${s##*:}
             echo "::group::exclusive $f"
@@ -1892,7 +1937,7 @@ jobs:
       - name: advisory flavor failed
         if: failure() && matrix.advisory
         run: |
-          echo "::warning title=advisory server failed::the ${{ matrix.group }} group (mariadb131-rc, mariadb132-pre) is a pre-release set (advisory, tested but not supported, not required for a release): see the integration logs"
+          echo "::warning title=advisory server failed::the ${{ matrix.group }} group (mariadb132-pre) is a pre-release set (advisory, tested but not supported, not required for a release): see the integration logs"
           echo "### :warning: ${{ matrix.group }} group, shard ${{ matrix.shard }}: advisory pre-release servers failed" >> "$GITHUB_STEP_SUMMARY"
           echo "A pre-release server failed the integration suites. It does not block this run; check the logs before the release that moves the latest-GA pin." >> "$GITHUB_STEP_SUMMARY"
       - name: collect server logs
@@ -2034,19 +2079,21 @@ jobs:
   integration-pg:
     # A MySQL-family source maintained into PostgreSQL (issue #56): the PostgreSQL TARGET matrix on
     # the baseline source mysql84 — pg14 (AWS-only tier: community EOL 2026-11-12, still run by
-    # Amazon RDS, the mysql80/mariadb106 precedent), pg15, pg16 (the supported baseline), pg17 and
-    # pg18 (the latest GA) BLOCKING, pg19rc2 ADVISORY (owner's maximum-coverage rule, lead decisions
-    # 2026-11-13 and 2026-11-16). Folded into ONE job on one runner, the way integration-pgsrc folds
+    # Amazon RDS, the mysql80/mariadb106 precedent), pg15, pg16 (the supported baseline), pg17,
+    # pg18 and pg19 (the latest GA, 19.0 shipped: it was the advisory pg19rc2 leg, and the matrix
+    # rule's "latest GA is blocking" made it blocking the moment it went GA; owner's
+    # maximum-coverage rule, lead decisions 2026-11-13 and 2026-11-16). Folded into ONE job on one
+    # runner, the way integration-pgsrc folds
     # the source majors and integration-multi the flavors: the repo is runner-bound, so the extra
     # majors cost legs, not jobs. Each major runs tests/targets.rs filtered to targets_pg_ — those
-    # five gates only, never the whole corpus (the 12-server matrix shows what a fan-out costs) —
+    # five gates only, never the whole corpus (the 13-server matrix shows what a fan-out costs) —
     # against its own server on its own host port, with LAZYVIEW_TEST_REQUIRE_PG=1 so no PostgreSQL
     # test may skip. The source is a normal matrix flavor; PostgreSQL is only ever a target here.
-    name: integration (postgres target, mysql84 + pg14-pg18 blocking, pg19rc2 advisory)
-    if: needs.scope.outputs.heavy == 'true'  # not a draft PR, not docs-only, not the nightly; a PR (fast tier) runs the newest GA major pg18 only, the comprehensive set every major + the chaos scenarios
+    name: integration (postgres target, mysql84 + pg14-pg19 blocking)
+    if: needs.scope.outputs.heavy == 'true'  # not a draft PR, not docs-only, not the nightly; a PR (fast tier) runs the newest GA major pg19 only, the comprehensive set every major + the chaos scenarios
     needs: [scope, build-tests]
     runs-on: ubuntu-24.04
-    # 5 blocking target legs + the advisory one + the chaos_tgt_pg_ scenarios (3 x ~120 s worst
+    # 6 blocking target legs + the chaos_tgt_pg_ scenarios (3 x ~120 s worst
     # case) + the servers' wait (no compile: the binaries are the build-tests artifact).
     timeout-minutes: 90
     env:
@@ -2056,7 +2103,7 @@ jobs:
       COMPOSE_PROFILES: ${{ needs.scope.outputs.full == 'true' && 'chaos' || '' }}
       # The fast tier (a PR) starts the source and the newest GA major only (owner 2026-11-27: "the
       # postgres-target job on the newest PG"); the comprehensive set every major and the daemon.
-      SERVICES: ${{ needs.scope.outputs.full == 'true' && 'mysql84 pg14 pg15 pg16 pg17 pg18 pg19rc2 toxiproxy' || 'mysql84 pg18' }}
+      SERVICES: ${{ needs.scope.outputs.full == 'true' && 'mysql84 pg14 pg15 pg16 pg17 pg18 pg19 toxiproxy' || 'mysql84 pg19' }}
       FULL: ${{ needs.scope.outputs.full }}
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-multi: start servers (toxiproxy with them, profile `chaos`),
@@ -2082,7 +2129,7 @@ jobs:
       - name: server versions
         run: |
           echo "mysql84: $(docker compose exec -T mysql84 sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')"
-          for s in pg14 pg15 pg16 pg17 pg18 pg19rc2; do
+          for s in pg14 pg15 pg16 pg17 pg18 pg19; do
             case " $SERVICES " in *" $s "*) ;; *) continue;; esac
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
@@ -2094,8 +2141,8 @@ jobs:
       # above, so a leg only runs; each leg's five named gates must be seen passing in its own log, and
       # LAZYVIEW_TEST_REQUIRE_PG=1 turns any PG skip into a failure (a major that is not up cannot
       # leave the job green). Ports: pg16 keeps its historic 35432, pg15/pg17/pg18 are the ones
-      # integration-pgsrc uses, pg14 35436 and the pre-release 35437 are C2's.
-      - name: postgres target tests (pg16 + pg15 + pg17 + pg18 + pg14, blocking)
+      # integration-pgsrc uses, pg14 35436 and pg19 35437 are C2's.
+      - name: postgres target tests (pg16 + pg15 + pg17 + pg18 + pg14 + pg19, blocking)
         env:
           LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -2125,51 +2172,10 @@ jobs:
             pgtarget pg17 35433
             pgtarget pg18 35434
             pgtarget pg14 35436
+            pgtarget pg19 35437
           else
-            pgtarget pg18 35434  # fast tier: the newest GA major
+            pgtarget pg19 35437  # fast tier: the newest GA major
           fi
-      # pg19rc2 is the current pre-release major: the matrix rule's pre-release tier, so it is
-      # advisory (continue-on-error) — it annotates the run, never blocks it. When 19.0 ships, move
-      # the pin to postgres:19.x and make this a plain `pgtarget pg19 35437` in the step above.
-      - name: postgres target tests (pg19rc2, advisory)
-        id: pg19
-        if: needs.scope.outputs.full == 'true'
-        continue-on-error: true
-        env:
-          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
-          LAZYVIEW_TEST_PG_DSNS: pg19rc2=postgres://lv:lv@127.0.0.1:35437/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_PG: "1"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "1"
-          LAZYVIEW_TEST_STRICT: "targets_pg_"
-        run: |
-          set -o pipefail
-          mkdir -p "$LV_TEST_LOGS/advisory"
-          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv targets -- \
-            --test-threads=1 --color never targets_pg_ 2>&1 \
-            | tee pg-target-pg19rc2.log "$LV_TEST_LOGS/advisory/pg-target-pg19rc2.log"
-          for t in targets_pg_fan_out_and_retarget targets_pg_incremental_never_rebuilds \
-                   targets_pg_swap_keeps_readers targets_pg_target_down_does_not_hold_the_others \
-                   targets_pg_group_by_unindexable_key; do
-            grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/advisory/pg-target-pg19rc2.log" \
-              || { echo "::error::pg19rc2: $t did not run and pass"; exit 1; }
-          done
-          # The guard for this advisory leg, in the leg's own continue-on-error step: an advisory
-          # skip is shown here and never blocks the run (owner question Q-O6, adopted).
-          adv=$(find "$LV_TEST_LOGS/advisory" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
-          test -n "$adv" || { echo "::error::no advisory leg log under $LV_TEST_LOGS/advisory: this leg must tee its output there"; exit 1; }
-          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $adv) || true
-          if [ -n "$found" ]; then
-            echo "$found"
-            echo "::error::pg19rc2 target leg: the skip guard found a skipped or ignored test; this leg must run for real when its server is promoted"
-            exit 1
-          fi
-      - name: advisory pg19rc2 target failed
-        if: steps.pg19.outcome == 'failure'
-        run: |
-          echo "::warning title=advisory target failed::pg19rc2 is the pre-release PostgreSQL major (advisory, tested but not required for a release): see the pg-target-pg19rc2 log"
-          echo "### :warning: pg19rc2: advisory PostgreSQL target leg failed" >> "$GITHUB_STEP_SUMMARY"
-          echo "PostgreSQL 19rc2 failed the targets_pg_ scenarios as a target. It does not block this run; check the log before 19.0 ships, when the leg becomes blocking." >> "$GITHUB_STEP_SUMMARY"
       # The chaos_tgt_pg_ scenarios of #242 for real, where the PostgreSQL target actually is: the
       # same faults the matrix jobs arm against their own server, here against pg16 through the
       # toxiproxy daemon started above (the harness proxies pg16:5432 inside the compose network).
@@ -2203,6 +2209,42 @@ jobs:
             --test-threads=1 --color never chaos_tgt_pg_ 2>&1 \
             | tee chaos-pg-target-tests.log "$LV_TEST_LOGS/chaos-pg-target-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "postgres target" chaos-pg-target-tests.log
+      # #278/#358: the PostgreSQL legs of tests/indexes.rs, for real. The matrix's shard-D cells have
+      # no PostgreSQL target, so every PG leg there only logs a skip note naming this step; here the
+      # whole indexes binary runs against the baseline source mysql84 with a PostgreSQL target (pg16,
+      # the supported baseline; the fast tier starts only pg19, so a PR runs it there), strict on
+      # idx_, and is gated by scripts/chaos-gate.sh on tests/indexes-known-red.txt exactly like the
+      # shard-D step (lv-super msg_4f3de6bdd7a4). Each PG leg that runs prints one `PG-LEG` line past
+      # libtest's capture; the step counts them from its own log and fails if none ran (a lost
+      # LAZYVIEW_TEST_PG_DSNS would otherwise turn every PG leg back into a skip note).
+      - name: indexes (postgres target)
+        timeout-minutes: 30
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.full == 'true' && 'pg16=postgres://lv:lv@127.0.0.1:35432/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "1"
+          LAZYVIEW_TEST_STRICT: "idx_"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv indexes -- \
+            --test-threads=1 --color never 2>&1 \
+            | tee indexes-pg-tests.log "$LV_TEST_LOGS/indexes-pg-tests.log"
+          rc=${PIPESTATUS[0]}
+          legs=$(grep -oE 'PG-LEG [A-Za-z0-9_]+ [^:]+: ran on [a-z0-9]+' indexes-pg-tests.log | sort -u) || true
+          n=$(printf '%s' "$legs" | grep -c . || true)
+          { echo "### indexes (postgres target): ${n} PostgreSQL leg(s) executed"; echo
+            printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$legs"
+          echo "indexes (postgres target): ${n} PostgreSQL leg(s) executed"
+          gate=0
+          scripts/chaos-gate.sh --status "$rc" --label "postgres target indexes" \
+            indexes-pg-tests.log tests/indexes-known-red.txt || gate=$?
+          [ "$n" -gt 0 ] || { echo "::error::indexes (postgres target): no PostgreSQL leg ran (LAZYVIEW_TEST_PG_DSNS lost?)"; exit 1; }
+          exit "$gate"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
@@ -2246,9 +2288,10 @@ jobs:
     # source/target matrix"; the review's M-02/M-03 acceptance is "the matrix covers every supported
     # LTS and pre-release"). The job above pins one source (mysql84) and rotates the target major;
     # this one pins the target (pg16, the supported baseline) and rotates the SOURCE: every
-    # MySQL-family LTS and AWS-only source — mysql80, mysql84, mysql97, percona84, percona97,
-    # mariadb106, mariadb1011, mariadb114, mariadb118, mariadb123 — blocking, and the GA and
-    # pre-release sources (mysql2610, mariadb130, mariadb131-rc, mariadb132-pre) as ADVISORY legs.
+    # MySQL-family LTS and AWS-only source plus the latest GA MariaDB line — mysql80, mysql84,
+    # mysql97, percona84, percona97, mariadb106, mariadb1011, mariadb114, mariadb118, mariadb123
+    # and mariadb131 (13.1 is GA now, so its leg is blocking like the rest of the matrix) — and
+    # the other GA and pre-release sources (mysql2610, mariadb130, mariadb132-pre) as ADVISORY legs.
     # What differs per source family is the point: the type map into PostgreSQL (MySQL's BIT/YEAR/
     # JSON, MariaDB's UUID/INET6, mariadb130's utf8mb4_uca1400_ai_ci collations the MySQL targets
     # lack), the per-flavor binlog reader quirks, and the visibility fence each flavor's snapshot
@@ -2265,23 +2308,23 @@ jobs:
     name: integration (postgres target, mysql-family sources + pg16)
     if: needs.scope.outputs.heavy == 'true' && needs.scope.outputs.full == 'true'  # the comprehensive set: not a draft or docs-only PR, and pushes, ci:full PRs and manual runs only
     runs-on: ubuntu-24.04
-    # 10 blocking legs + 4 advisory legs + 15 image pulls + the servers' wait (no build: the
+    # 11 blocking legs + 3 advisory legs + 15 image pulls + the servers' wait (no build: the
     # binaries are the build-tests artifact).
     timeout-minutes: 45
     # The target baseline is proven by integration-pg before the sources are fanned out over it.
     needs: [scope, integration-pg]
     env:
       COMPOSE_FILE: docker-compose.test.yml
-      # `prerelease` unlocks mariadb131-rc and mariadb132-pre, the two pre-release sources (the same
-      # profile the integration matrix runs them under). No `chaos`: the chaos_tgt_pg_ scenarios need
+      # `prerelease` unlocks mariadb132-pre, the one pre-release source left (the same profile the
+      # integration matrix runs it under). No `chaos`: the chaos_tgt_pg_ scenarios need
       # the toxiproxy daemon and run once, in integration-pg, against this same pg16.
       COMPOSE_PROFILES: prerelease
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
       SERVICES: >-
         pg16
         mysql80 mysql84 mysql97 percona84 percona97
-        mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123
-        mysql2610 mariadb130 mariadb131-rc mariadb132-pre
+        mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb131
+        mysql2610 mariadb130 mariadb132-pre
     steps:  # integration-pg's step list without the chaos one; the source rotates per leg
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2305,13 +2348,13 @@ jobs:
         run: |
           echo "pg16: $(docker compose exec -T pg16 psql -U lv -d lvtest -Atc 'select version()')"
           for s in mysql80 mysql84 mysql97 percona84 percona97 mariadb106 mariadb1011 mariadb114 \
-                   mariadb118 mariadb123 mysql2610 mariadb130 mariadb131-rc mariadb132-pre; do
+                   mariadb118 mariadb123 mariadb131 mysql2610 mariadb130 mariadb132-pre; do
             echo "$s: $(docker compose exec -T "$s" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')"
           done
       # The blocking sources, one leg each against the one pg16 server. Ports are the services' own
       # (docker-compose.test.yml): 33080 33084 33097 33184 33197 for the MySQL family and Percona,
-      # 33106 33111 33114 33118 33123 for MariaDB, pg16 on its historic 35432.
-      - name: postgres target tests (10 MySQL-family sources -> pg16, blocking)
+      # 33106 33111 33114 33118 33123 33131 for MariaDB, pg16 on its historic 35432.
+      - name: postgres target tests (11 MySQL-family sources -> pg16, blocking)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg16=postgres://lv:lv@127.0.0.1:35432/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -2347,10 +2390,12 @@ jobs:
           pgsource mariadb114   33114
           pgsource mariadb118   33118
           pgsource mariadb123   33123
-      # The GA and pre-release sources, the matrix's advisory tier: continue-on-error, so a failure
-      # annotates the run and never blocks it (the same tier these four hold in the integration
-      # matrix). When 13.1/13.2 ship GA, move their legs into the step above on the GA pins.
-      - name: postgres target tests (mysql2610 + mariadb130 + mariadb131-rc + mariadb132-pre -> pg16, advisory)
+          pgsource mariadb131   33131
+      # The other GA and pre-release sources, the matrix's advisory tier: continue-on-error, so a
+      # failure annotates the run and never blocks it (the same tier these hold in the integration
+      # matrix). mariadb131 left this list for the step above when 13.1 went GA; mariadb130 and
+      # mysql2610 stay here as they were, and mariadb132-pre leaves when 13.2 ships GA.
+      - name: postgres target tests (mysql2610 + mariadb130 + mariadb132-pre -> pg16, advisory)
         id: pgsrcadv
         continue-on-error: true
         env:
@@ -2377,7 +2422,6 @@ jobs:
           }
           pgsource mysql2610      33261
           pgsource mariadb130     33130
-          pgsource mariadb131-rc  33131
           pgsource mariadb132-pre 33132
           # The guard for this advisory leg, in the leg's own continue-on-error step: an advisory
           # skip is shown here and never blocks the run (owner question Q-O6, adopted).
@@ -2392,9 +2436,9 @@ jobs:
       - name: advisory source legs failed
         if: steps.pgsrcadv.outcome == 'failure'
         run: |
-          echo "::warning title=advisory sources failed::mysql2610, mariadb130, mariadb131-rc or mariadb132-pre failed against pg16 (advisory, tested but not required for a release): see the pg-target-*-to-pg16 logs"
+          echo "::warning title=advisory sources failed::mysql2610, mariadb130 or mariadb132-pre failed against pg16 (advisory, tested but not required for a release): see the pg-target-*-to-pg16 logs"
           echo "### :warning: advisory MySQL-family sources failed against pg16" >> "$GITHUB_STEP_SUMMARY"
-          echo "One of mysql2610, mariadb130, mariadb131-rc, mariadb132-pre failed the targets_pg_ scenarios as a source into PostgreSQL 16. It does not block this run; check the log before the flavor is promoted to the blocking set." >> "$GITHUB_STEP_SUMMARY"
+          echo "One of mysql2610, mariadb130, mariadb132-pre failed the targets_pg_ scenarios as a source into PostgreSQL 16. It does not block this run; check the log before the flavor is promoted to the blocking set." >> "$GITHUB_STEP_SUMMARY"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
@@ -2436,8 +2480,8 @@ jobs:
   integration-pgsrc:
     # PostgreSQL maintained as a SOURCE (owner ruling "CI follows the source", phase 3). The
     # source-side mirror of the target grid, on the same six image pins integration-pg uses as
-    # targets: pg14 (the AWS-only tier) + pg15 + pg16 (the supported baseline) + pg17 + pg18
-    # BLOCKING and pg19rc2 ADVISORY (continue-on-error), folded into ONE job on one runner (the repo is
+    # targets: pg14 (the AWS-only tier) + pg15 + pg16 (the supported baseline) + pg17 + pg18 +
+    # pg19 (the latest GA, 19.0 shipped) all BLOCKING, folded into ONE job on one runner (the repo is
     # runner-bound; like integration-multi, versions are folded into a single job rather than one
     # job per version, so this adds no jobs to the run). The gate has two parts, each required to
     # pass and checked by name so a skip cannot leave the job green: (1) the PG-as-source code
@@ -2447,17 +2491,16 @@ jobs:
     # pin, streams a pgoutput INSERT/UPDATE/DELETE out of the slot and decodes it end to end with
     # the crate's public lazyview::pgoutput decoder, asserting the row images round-trip. Each
     # version runs against its own server via LAZYVIEW_TEST_PG_DSNS + LAZYVIEW_TEST_REQUIRE_PG=1
-    # (no pinned test may skip). pg19rc2's smoke step is continue-on-error: a pre-release failure
-    # annotates the run but does not block it, exactly like the target matrix's advisory pre-release
-    # tier.
-    name: integration (postgres source, pg14 + pg15 + pg16 + pg17 + pg18 blocking, pg19rc2 advisory)
+    # (no pinned test may skip). pg19's smoke was continue-on-error while the major was the
+    # postgres:19rc2 pre-release; the matrix rule made it blocking the moment 19.0 shipped.
+    name: integration (postgres source, pg14 + pg15 + pg16 + pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.heavy == 'true' && needs.scope.outputs.full == 'true'  # the comprehensive set: not a draft or docs-only PR, and pushes, ci:full PRs and manual runs only
     needs: [scope, integration-pg]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       COMPOSE_FILE: docker-compose.test.yml
-      SERVICES: pg14 pg15 pg16 pg17 pg18 pg19rc2
+      SERVICES: pg14 pg15 pg16 pg17 pg18 pg19
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-pg, on the source side: start servers, download the
             # build-tests artifact (this job compiles nothing), wait, print versions
@@ -2511,13 +2554,13 @@ jobs:
                    pgsrc::tests::views_are_refused_naming_replica_identity; do
             grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pg-source-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
-      # (2) The phase-3 logical-replication smoke on the live pin, per source major: the four GA
-      # majors that are blocking in the grid (pg14 is the AWS-only tier, pg18 the latest GA) plus the
+      # (2) The phase-3 logical-replication smoke on the live pin, per source major: the five GA
+      # majors that are blocking in the grid (pg14 is the AWS-only tier, pg19 the latest GA) plus the
       # baseline. Each version gets its own server via LAZYVIEW_TEST_PG_DSNS (its own host port),
       # LAZYVIEW_TEST_REQUIRE_PG=1 (a missing server fails) and LAZYVIEW_TEST_STRICT=pgsrc_ (a SKIP
       # fails), so a missing or skipped run fails the grep gate. The binaries came from the
       # build-tests artifact above; each version only runs (fast).
-      - name: logical replication smoke (pg16 + pg15 + pg17 + pg18 + pg14, blocking)
+      - name: logical replication smoke (pg16 + pg15 + pg17 + pg18 + pg14 + pg19, blocking)
         run: |
           smoke() {
             local name=$1 port=$2 log="$LV_TEST_LOGS/smoke-$1.log"
@@ -2533,37 +2576,7 @@ jobs:
           smoke pg17 35433
           smoke pg18 35434
           smoke pg14 35436
-      # pg19rc2 is the pre-release major: advisory (continue-on-error) — it annotates the run, never
-      # blocks it, mirroring the target matrix's advisory pre-release tier. When 19.0 ships, move the
-      # pin to postgres:19.x and make this a plain `smoke pg19 35437` in the step above.
-      - name: logical replication smoke (pg19rc2, advisory)
-        id: smoke19
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          mkdir -p "$LV_TEST_LOGS/advisory"
-          LAZYVIEW_TEST_PG_DSNS="pg19rc2=postgres://lv:lv@127.0.0.1:35437/lvtest" \
-          LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
-            scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_replication -- --color never --exact \
-              pgsrc_replication_decodes_insert_update_delete 2>&1 | tee "$LV_TEST_LOGS/advisory/smoke-pg19rc2.log"
-          grep -q "^test pgsrc_replication_decodes_insert_update_delete \.\.\. ok$" "$LV_TEST_LOGS/advisory/smoke-pg19rc2.log" \
-            || { echo "::error::pg19rc2 smoke failed"; exit 1; }
-          # The guard for this advisory leg, in the leg's own continue-on-error step: an advisory
-          # skip is shown here and never blocks the run (owner question Q-O6, adopted).
-          adv=$(find "$LV_TEST_LOGS/advisory" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
-          test -n "$adv" || { echo "::error::no advisory leg log under $LV_TEST_LOGS/advisory: this leg must tee its output there"; exit 1; }
-          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $adv) || true
-          if [ -n "$found" ]; then
-            echo "$found"
-            echo "::error::pg19rc2 source smoke: the skip guard found a skipped or ignored test; this leg must run for real when its server is promoted"
-            exit 1
-          fi
-      - name: advisory pg19rc2 smoke failed
-        if: steps.smoke19.outcome == 'failure'
-        run: |
-          echo "::warning title=advisory source failed::pg19rc2 is the pre-release PostgreSQL major (advisory, tested but not required for a release): see the pgsrc smoke logs"
-          echo "### :warning: pg19rc2: advisory PostgreSQL source smoke failed" >> "$GITHUB_STEP_SUMMARY"
-          echo "PostgreSQL 19rc2 failed the logical-replication source smoke. It does not block this run; check the logs before 19.0 ships, when the leg becomes blocking." >> "$GITHUB_STEP_SUMMARY"
+          smoke pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
@@ -2882,14 +2895,23 @@ jobs:
             exit 1
           fi
           echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
+      # tmp/out/lvs-soak/ holds the run's report.md; tmp/out/test-logs/ holds the engine logs the
+      # harness keeps for a failed test (tests/common/mod.rs `logs_root`). On a normal failure
+      # finish_run copies those logs next to report.md, so the first path alone is enough; the
+      # second path is for the DEADLINE-DEATH case — a harness killed at its timeout never reaches
+      # write_report, so report.md does not exist and only the engine logs survive (run
+      # 46274238858's mariadb1011 smoke left no artifact at all). `warn`, not `ignore`: a red soak
+      # that uploads nothing is the hole this step closes.
       - name: upload the soak report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soak-pr-mysql84
-          path: tmp/out/lvs-soak/
+          path: |
+            tmp/out/lvs-soak/
+            tmp/out/test-logs/
           retention-days: 14
-          if-no-files-found: ignore
+          if-no-files-found: warn
       - name: stop mysql84
         if: always()
         run: docker compose down -v
@@ -2965,14 +2987,19 @@ jobs:
             exit 1
           fi
           echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
+      # The same two paths as soak-pr: report.md under tmp/out/lvs-soak/, and the engine logs under
+      # tmp/out/test-logs/ for the DEADLINE-DEATH case (the harness killed at its timeout writes no
+      # report.md, so only those logs are left — run 46274238858's mariadb1011 smoke left nothing).
       - name: upload the soak report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soak-smoke-${{ matrix.flavor }}
-          path: tmp/out/lvs-soak/
+          path: |
+            tmp/out/lvs-soak/
+            tmp/out/test-logs/
           retention-days: 14
-          if-no-files-found: ignore
+          if-no-files-found: warn
       - name: stop ${{ matrix.flavor }}
         if: always()
         run: docker compose down -v

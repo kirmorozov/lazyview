@@ -340,6 +340,159 @@ fn targets_one_target_down() {
     });
 }
 
+/// Issue #439: a target whose OWN statements fail in the middle of a Full-mode view's routine
+/// rebuild costs that target the rebuild — not the view on the other targets, and not the reported
+/// position. `t1` is written by an account of its own that loses INSERT after the first build: a
+/// new connection of it can still create `<view>__lv_new` but cannot fill it, so the next rebuild
+/// prepares `t1` and then fails on its first INSERT — what a link cut mid-fill did in CI
+/// (CHAOS-mysql80, seed 667477900067), made deterministic.
+///
+/// Fails before the fix: one target's INSERT error failed the whole build, the view went to `error`
+/// on every target and every re-plan failed the same way, so `t2` never took the change. And the
+/// position half: `t1` must lag the whole view and hold `applied()` below the first change it does
+/// not have — the CI red was `applied()` reported while `t1` still had the rows of its first build.
+/// Two rounds of writes show the hold lasts across rebuilds instead of being one lucky sample.
+#[test]
+fn targets_full_rebuild_one_target_refuses_its_fill() {
+    scenario("tg_fillref", |ctx| async move {
+        let src = ctx.new_db("tg_fillref_src").await?;
+        let t1 = ctx.new_db("tg_fillref_t1").await?;
+        let t2 = ctx.new_db("tg_fillref_t2").await?;
+        let mut c = src.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE a (id INT PRIMARY KEY, val VARCHAR(16))",
+                "CREATE TABLE b (id INT PRIMARY KEY, val VARCHAR(16))",
+                "INSERT INTO a VALUES (1, 'x'), (2, 'y')",
+                "INSERT INTO b VALUES (1, 'x'), (3, 'z')",
+            ],
+        )
+        .await?;
+        let specs = vec![ViewSpec::new(
+            "w_union",
+            Kind::Full,
+            "SELECT 'a' AS src, id, val FROM a UNION SELECT 'b', id, val FROM b",
+        )
+        .with_targets("t1,t2")];
+        // Named by this run's own schema suffix, and dropped again below on every path.
+        let suffix = t1.name.rsplit('_').next().unwrap_or("x");
+        let user = format!("lvfr_{suffix}");
+        let d = format!("`{}`", t1.name);
+        let mut acct = account_conn(&src).await?;
+        account_stmt(&mut acct, &format!("DROP USER IF EXISTS '{user}'@'%'")).await?;
+        account_stmt(
+            &mut acct,
+            &format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'pw'"),
+        )
+        .await?;
+        let outcome = async {
+            account_stmt(
+                &mut acct,
+                &format!("GRANT ALL PRIVILEGES ON {d}.* TO '{user}'@'%'"),
+            )
+            .await?;
+            let t1dsn = dsn_with_user(&t1.dsn, &format!("{user}:pw"));
+            let both: HashMap<String, Db> =
+                [("t1".to_string(), t1.clone()), ("t2".to_string(), t2.clone())].into();
+            let t2only: HashMap<String, Db> = [("t2".to_string(), t2.clone())].into();
+            let env = target_env(&[("t1", &t1dsn), ("t2", &t2.dsn)]);
+            let (mut eng, _) = start_with_views(&ctx, &src, &specs, &ov_refs(&env)).await?;
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &src,
+                &both,
+                &HashMap::new(),
+                &specs,
+                "initial build on both targets",
+            )
+            .await?;
+            // Database privileges are read at connect: every build connects afresh, so from here
+            // `t1` can create its shadow table and not insert a row into it.
+            account_stmt(
+                &mut acct,
+                &format!("REVOKE INSERT ON {d}.* FROM '{user}'@'%'"),
+            )
+            .await?;
+            let mut held_at = None;
+            for round in 1..=2 {
+                exec(
+                    &mut c,
+                    &format!("INSERT INTO a VALUES ({}, 'r{round}')", 10 + round),
+                )
+                .await?;
+                let pos = server_position(&mut c).await?;
+                let first = held_at.get_or_insert(pos).clone();
+                wait_until(
+                    &format!(
+                        "t2 to take round {round}'s change while t1 refuses its fill (one \
+                         target's refused INSERT may not hold the view on the others)"
+                    ),
+                    t_catchup(),
+                    || {
+                        let (src, t2only, specs) = (src.clone(), t2only.clone(), specs.clone());
+                        async move { Ok(check_views_targets(&src, &t2only, &specs).await.is_ok()) }
+                    },
+                )
+                .await?;
+                let applied = eng.applied();
+                ensure!(
+                    applied.as_ref().is_some_and(|a| *a < first),
+                    "round {round}: applied() = {applied:?} is at or past {first}, the first change \
+                     t1 does not have: a target that failed its fill must hold the reported position"
+                );
+                let states = view_state(&mut c, "w_union").await?;
+                ensure!(
+                    states
+                        .iter()
+                        .filter(|s| s.target.as_deref() == Some("t2"))
+                        .all(|s| s.state != "error"),
+                    "round {round}: the view is in error on the healthy target: {}",
+                    states
+                        .iter()
+                        .map(|s| format!("{:?}={} {:?}", s.target, s.state, s.last_error))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                ctx.log(format!(
+                    "round {round}: t2 exact, t1 refused its fill, applied {applied:?} held below \
+                     {first}"
+                ));
+            }
+            // t1 takes rows again: its whole-view catch-up lands, the position passes the writes,
+            // and both targets are exact.
+            account_stmt(
+                &mut acct,
+                &format!("GRANT INSERT ON {d}.* TO '{user}'@'%'"),
+            )
+            .await?;
+            let pos = server_position(&mut c).await?;
+            eng.wait_applied(&pos, t_catchup()).await?;
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &src,
+                &both,
+                &HashMap::new(),
+                &specs,
+                "both targets exact once t1 takes rows again",
+            )
+            .await?;
+            eng.check_alive()?;
+            eng.stop().await
+        }
+        .await;
+        let mut cleanup = account_conn(&src).await?;
+        account_stmt(&mut cleanup, &format!("DROP USER IF EXISTS '{user}'@'%'"))
+            .await
+            .ok();
+        cleanup.disconnect().await.ok();
+        acct.disconnect().await.ok();
+        outcome
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // PostgreSQL target (PR T6): the first build of one view onto a `postgres://` target.
 // ---------------------------------------------------------------------------------------------

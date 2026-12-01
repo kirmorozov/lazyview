@@ -471,6 +471,15 @@ struct Target {
     opts: target::Opts,
     schema: String,
     conn: Option<target::Conn>,
+    /// #278 (MDL): the declared-index reconcile's OWN connection, never [`Target::conn`]. Online
+    /// DDL is the one statement of this feature that waits for someone else to finish, and the
+    /// wait forms a queue: while an `ALTER … ADD INDEX` waits for the table's exclusive metadata
+    /// lock, every later DML on that table queues behind it — on the flush thread's connection that
+    /// meant one declared index could stall every view's writes on the target
+    /// (`idx_mdl_wait_does_not_stall_writes`, 63 s of writes not reaching the view). It is also the
+    /// one statement that lowers the session's `lock_wait_timeout`
+    /// (`target::decls::mysql_apply`), which must not become the write session's.
+    ddl_conn: Option<target::Conn>,
     /// Statement limits and upsert syntax of this server (read with the connection).
     write: Option<mv::WriteOpts>,
     /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
@@ -479,6 +488,10 @@ struct Target {
     /// stalls the binlog loop for more than one connect timeout per period.
     retry_at: Option<Instant>,
     failures: u32,
+    /// [`Target::ddl_conn`]'s two, so a dead target costs the reconcile one connect timeout per
+    /// period without touching the write connection's fail-fast state.
+    ddl_retry_at: Option<Instant>,
+    ddl_failures: u32,
 }
 
 /// One connect attempt to a target (TCP + handshake), well inside the liveness window.
@@ -1440,6 +1453,10 @@ struct Next {
     /// through ([`Engine::build_budget_action`], lv-super ruling 2026-11-27).
     catch_up: bool,
     hash: String,
+    /// The declarations the build was started with ([`Slot::decl_hash`]): a build that was under
+    /// way while the user appended a declaration created its shadow table without it, so the swap
+    /// owes an online ALTER rather than a `ready` row (#278, E4).
+    decl_hash: String,
     /// Targets already swapped (a swap interrupted on one target is resumed on the rest).
     swapped: HashSet<String>,
     /// Targets whose swap gave up on its own bounded lock wait (`swap_lock_wait_s`, a reader
@@ -1519,6 +1536,26 @@ struct Slot {
     /// stamped once per flush that left the view with nothing buffered, never per event. `0`:
     /// the view has applied nothing since this process started (see [`SourceClock::lag`]).
     applied_ts: u64,
+    /// #278 (D1): the follow-up `CREATE [UNIQUE|FULLTEXT] INDEX` statements of the definition,
+    /// as the parse of `definition` kept them — the desired index set of the view's tables.
+    decls: Vec<analyze::IndexDecl>,
+    /// The hash the declarations were read at ([`analyze::decls_hash`]): a definition whose
+    /// body did not change but whose declarations did is reconciled, never rebuilt (D6).
+    decl_hash: String,
+    /// When the next index-reconcile pass of this view runs ([`Engine::reconcile_declarations`]):
+    /// armed when the declarations change, when the view becomes live, and on the periodic
+    /// re-check that catches an operator's hand edits and an interrupted pass (E5, E6). `None`:
+    /// the view declares nothing, so there is nothing to converge.
+    decl_due: Option<Instant>,
+    /// Consecutive failed reconcile passes: the bounded backoff of the next attempt (E12 (c):
+    /// a refused declaration retries on a schedule, it does not put the view in a rebuild loop).
+    decl_fails: u32,
+    /// The view's tables are known NOT to carry its declared indexes yet: set when a declaration
+    /// changes on a live view and when a build whose declarations have since moved is swapped in,
+    /// cleared by the pass that finds the set current. It is what keeps `ready` honest (H5, E4,
+    /// E5): the state row says `building` while an online ALTER is owed, so an observer that waits
+    /// for `ready` waits for the index to exist rather than for a moment before it does.
+    decl_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2004,6 +2041,28 @@ fn stream_pause(end: Option<StreamEnd>, delivered: bool, streak: u32) -> Duratio
         ),
         _ if delivered => Duration::from_millis(200),
         _ => supervisor::Policy::CONNECT.cap,
+    }
+}
+
+/// Keeps the `streaming` gauge honest for the life of one dump round (#437, see
+/// [`Metrics::set_and_report`]): the gauge says this instance is reading a binlog dump, and it may
+/// only say so while one is really open.
+///
+/// Created where a round publishes `streaming = 1`, so whatever ends that round — the round-end
+/// block, a `?` that leaves the reconnect loop (an unusable binlog via [`Engine::on_missing_binlog`],
+/// a failing `housekeeping` round, a cursor save that cannot be made), a panic, or the task being
+/// cancelled — clears it on the way out. The round-end block clears it too, for the gap *between*
+/// rounds where the guard of the finished round is gone and the next connect has not landed; this
+/// is the catch-all for the exits that skip that block, which left `streaming = 1` published while
+/// no reader existed and the stream task was already over.
+///
+/// Holds an `Arc`, never a borrow of the engine: the reader needs `&mut self` for every await
+/// between here and the drop.
+struct StreamingGauge(Arc<Metrics>);
+
+impl Drop for StreamingGauge {
+    fn drop(&mut self) {
+        Metrics::set(&self.0.gauges.streaming, 0);
     }
 }
 
@@ -2933,16 +2992,21 @@ trait LockBeat: Send {
     fn rejoin(&mut self) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// [`coord::LockSession`] seen as the two calls the beat task makes.
-struct LockSessionBeat {
-    session: coord::LockSession,
+/// [`coord::LockSession`] seen as the two calls the beat task makes, for any lock backend: the
+/// MySQL named lock today, the control store's PostgreSQL advisory lock (`open_control_store`)
+/// once it is wired in. Generic so that every backend's session is beaten by [`run_lock_beat`],
+/// the one driver, and keeps its rules — the lock goes at the engine's `stop`, never at the
+/// shutdown signal, and a panic in the beat closes the gates and ends the writes before the
+/// session goes (#438, #444). A second driver for a second backend is where those would be lost.
+struct LockSessionBeat<B: coord::LockBackend = coord::MysqlLock> {
+    session: coord::LockSession<B>,
     instance_id: String,
     /// For the fenced message: what this instance believed when it took the lock.
     epoch: u64,
     lock_name: String,
 }
 
-impl LockBeat for LockSessionBeat {
+impl<B: coord::LockBackend> LockBeat for LockSessionBeat<B> {
     async fn beat(&mut self) -> Result<Beat> {
         if self.session.beat().await? {
             Ok(Beat::Held)
@@ -3144,12 +3208,65 @@ fn stop_fencing(fencing: &mut Option<JoinHandle<usize>>) {
 /// writes in flight are fenced, because the lease — the server's clock, which we cannot read — may
 /// already be running out. `Lease::new` demands a lease of at least `4 x heartbeat` so that all of
 /// this, and one more beat to confirm the lock on the way back, ends before the lease does.
+///
+/// The task ends — and with it the session, which releases the named lock — only when the engine
+/// says its loop is over (`stop`: [`LockTask::stop`] after the cursor save at shutdown, or
+/// `LockTask`'s `Drop` on every other way out: an error, a panic, a dropped engine). The shutdown
+/// signal does NOT end it (#438): the engine is still writing after that signal — the start's
+/// forced save, the final flush, the cursor save at shutdown — and a lock released there let a
+/// standby, or an instance that was starting, take over and bump the epoch under a leader that
+/// had not written its last. The signal keeps the one job it had that is not the lock's: a fence
+/// still running is not waited for by a process that is leaving.
+///
+/// A panic in the task is the one way out that leaves the engine running, and the session is
+/// this function's, not the beat loop's, so that way out still keeps the order a takeover keeps:
+/// the gates close (`Fenced`, which also stops the engine at its next check), the writes in
+/// flight are ended through the fence, and only then does the session go. Before, the panic
+/// dropped the session, and the lock with it, under gates that still read `Active`: nothing holds
+/// this task's handle, and a dropped `watch` sender leaves its last value standing.
 async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
     mut d: D,
     heartbeat: Duration,
     metrics: Arc<Metrics>,
     state: watch::Sender<LeaderState>,
     fence: Arc<F>,
+    shutdown: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+) {
+    let beats = std::panic::AssertUnwindSafe(beat_until_stop(
+        &mut d, heartbeat, &metrics, &state, &fence, shutdown, stop,
+    ));
+    if let Err(p) = futures_util::FutureExt::catch_unwind(beats).await {
+        let why = format!(
+            "the leadership lock's own task panicked ({}) with the lock still ours",
+            panic_text(p.as_ref())
+        );
+        error!("{why}; every write gate closes and the writes in flight are ended before the lock is released");
+        publish_leader(&state, LeaderState::Fenced(why));
+        quarantine_writes(&mut None, &fence).await;
+    }
+    // `d` goes here, and the session with it: the named lock is released now and not before.
+}
+
+/// What a caught panic said, for its log line: `panic!` carries a `&str` or a formatted `String`.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s
+    } else {
+        "no message"
+    }
+}
+
+/// [`run_lock_beat`]'s beat loop. It borrows the session, so however it ends — `stop`, a fence,
+/// or a panic — the session outlives it.
+async fn beat_until_stop<D: LockBeat, F: WriteFence>(
+    d: &mut D,
+    heartbeat: Duration,
+    metrics: &Metrics,
+    state: &watch::Sender<LeaderState>,
+    fence: &Arc<F>,
     mut shutdown: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -3162,16 +3279,17 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
     // beat period passes; outside one, `tokio::time::Instant` is the very instant `std` reads.
     let mut last_ok = tokio::time::Instant::now();
     let mut fencing: Option<JoinHandle<usize>> = None;
+    let mut watch_shutdown = true;
     loop {
         match d.beat().await {
             Ok(Beat::Held) => {
                 metrics.leader_beat_ok();
                 last_ok = tokio::time::Instant::now();
-                publish_leader(&state, LeaderState::Active);
+                publish_leader(state, LeaderState::Active);
             }
             Ok(Beat::Taken(why)) => {
-                quarantine_writes(&mut fencing, &fence).await;
-                fence_leader(&metrics, &state, why);
+                quarantine_writes(&mut fencing, fence).await;
+                fence_leader(metrics, state, why);
                 return;
             }
             Err(e) => {
@@ -3185,7 +3303,7 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                 // rejoin. The rejoin is itself bounded below, but this check fires the `Uncertain`
                 // transition on time wherever the rejoin happens to be (lv-super ruling 1, A-06).
                 if last_ok.elapsed() >= uncertain_after {
-                    hold_writes(&metrics, &state, &fence, &mut fencing, uncertain_after);
+                    hold_writes(metrics, state, fence, &mut fencing, uncertain_after);
                 }
                 // A rejoin whose session statements cannot be answered must not stall the beat task
                 // (it is the task that is supposed to notice the lease ending). Each statement is
@@ -3195,7 +3313,7 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                     Ok(Ok(())) => {
                         metrics.leader_beat_ok();
                         last_ok = tokio::time::Instant::now();
-                        publish_leader(&state, LeaderState::Active);
+                        publish_leader(state, LeaderState::Active);
                         info!("leadership lock: session re-opened, the lock and epoch confirmed; still the active instance");
                     }
                     // The lock server is away (or a rejoin statement went unanswered): the lease is
@@ -3221,8 +3339,8 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                     // The lock answered and said this instance is the replaced one (the lock is held
                     // elsewhere, or the epoch moved while we were away): fence and stop.
                     Ok(Err(e)) => {
-                        quarantine_writes(&mut fencing, &fence).await;
-                        fence_leader(&metrics, &state, format!("{e:#}"));
+                        quarantine_writes(&mut fencing, fence).await;
+                        fence_leader(metrics, state, format!("{e:#}"));
                         return;
                     }
                 }
@@ -3231,15 +3349,20 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
         // The bound, checked once per pass: a beat that hung until its timeout answered nothing
         // either, and the time it hung for counts towards this. One answered beat resets it.
         if last_ok.elapsed() >= uncertain_after {
-            hold_writes(&metrics, &state, &fence, &mut fencing, uncertain_after);
+            hold_writes(metrics, state, fence, &mut fencing, uncertain_after);
         }
         tokio::select! {
             _ = tokio::time::sleep(heartbeat) => {}
-            _ = shutdown.changed() => if *shutdown.borrow() {
-                stop_fencing(&mut fencing);
-                return
+            // The process is leaving: a fence still running is not worth its wait. The lock is
+            // NOT released here — the engine still writes until `stop` (#438). A closed shutdown
+            // channel is watched no more (`changed()` would answer it at once, every turn).
+            r = shutdown.changed(), if watch_shutdown => match r {
+                Ok(()) if *shutdown.borrow() => stop_fencing(&mut fencing),
+                Ok(()) => {}
+                Err(_) => watch_shutdown = false,
             },
-            // The engine went: release the lock rather than hold it until the lease does.
+            // The engine's loop is over (or the engine went): release the lock now rather than
+            // hold it until the lease does.
             _ = stop.changed() => {
                 stop_fencing(&mut fencing);
                 return
@@ -3494,10 +3617,13 @@ impl Engine {
                 opts: target::Opts::Mysql(src_opts.clone()),
                 schema: schema.clone(),
                 conn: None,
+                ddl_conn: None,
                 write: None,
                 sql_mode: None,
                 retry_at: None,
                 failures: 0,
+                ddl_retry_at: None,
+                ddl_failures: 0,
             },
         );
         for (name, dsn) in &cfg.targets {
@@ -3510,10 +3636,13 @@ impl Engine {
                     opts,
                     schema: ts,
                     conn: None,
+                    ddl_conn: None,
                     write: None,
                     sql_mode: None,
                     retry_at: None,
                     failures: 0,
+                    ddl_retry_at: None,
+                    ddl_failures: 0,
                 },
             );
         }
@@ -4951,12 +5080,35 @@ impl Engine {
     fn new_slot(&mut self, d: &meta::DefRow) -> usize {
         let def = d.effective_definition();
         let parsed = analyze::parse_definition(&def).ok();
+        // #278 (D1/D6): the declared index set rides with the slot, and the pass that converges
+        // the view's tables to it is due at once — every live view is re-checked after a restart
+        // (E5 (c), E6 (c)), and a view that declares nothing waits on nothing.
+        let decls: Vec<analyze::IndexDecl> = parsed
+            .as_ref()
+            .map(|p| {
+                p.decls
+                    .iter()
+                    .filter_map(|d| match d {
+                        analyze::Decl::Index(i) => Some(i.clone()),
+                        analyze::Decl::Column(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
         // A definition that does not parse (any more) keeps the name it had — in its own row, or
         // in the state row the last run left — so its last good table stays (it is in error, not
         // deleted) and its error is visible under the name users know it by.
+        //
+        // #278 (E8): the current text is asked first, before the row and the state row. A script
+        // whose view statement is fine and whose only fault is a refused follow-up declaration
+        // still names its view — the head parsed, and the name is in the head — so the refusal
+        // lands on the row the user reads instead of on `#<id>`, and a rename that came in the
+        // same broken script is not undone by the older name the last run left behind.
         let name = parsed
             .as_ref()
             .map(|p| p.name.clone())
+            .or_else(|| analyze::definition_name(&def))
             .or_else(|| d.name.clone())
             .or_else(|| self.prior_names.get(&d.id).cloned())
             .unwrap_or_else(|| format!("#{}", d.id));
@@ -4966,8 +5118,15 @@ impl Engine {
             wanted: parsed
                 .map(|p| analyze::referenced_tables(&p.query, &self.schema))
                 .unwrap_or_default(),
-            hash: analyze::definition_hash(&def),
+            hash: analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def)),
             definition: def,
+            decls,
+            decl_hash,
+            decl_due: Some(Instant::now()),
+            decl_fails: 0,
+            // A fresh build creates its declarations on the shadow table (`apply_shadow`), so the
+            // table that is swapped in already carries them: nothing is owed yet.
+            decl_pending: false,
             targets: d.targets.clone(),
             live: None,
             next: None,
@@ -5070,6 +5229,75 @@ impl Engine {
         Ok(target.conn.as_mut().unwrap())
     }
 
+    /// The declared-index pass's own connection to target `t` (#278, MDL): see [`Target::ddl_conn`]
+    /// for why this DDL never rides the flush thread's write connection. Same dial and the same
+    /// fail-fast parking as [`Engine::target_conn`], on its own counters, and the session the pass
+    /// needs ([`target::decls::prepare_session`]: the short `lock_wait_timeout`, so a metadata lock
+    /// costs this connection one short statement and the engine's backoff, never a queue the
+    /// target's writers stand in).
+    ///
+    /// Deliberately not `target_conn` with the write options: the pass sends DDL and reads
+    /// `information_schema`, it never batches rows, so it takes no `mv::WriteOpts` and no `sql_mode`
+    /// — a connection that cannot write is a connection that cannot stall a write.
+    async fn decl_conn(&mut self, t: &str) -> Result<&mut target::Conn> {
+        let metrics = self.metrics.clone();
+        let target = self.targets.get_mut(t).unwrap();
+        if target.ddl_conn.is_none() {
+            if let Some(at) = target.ddl_retry_at.filter(|at| *at > Instant::now()) {
+                bail!(
+                    "target {t} is unreachable for the declared index pass (next connection attempt in {:.1}s)",
+                    (at - Instant::now()).as_secs_f64()
+                );
+            }
+            let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
+                let mut c =
+                    connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
+                        .await?;
+                target::decls::prepare_session(&mut c, &metrics).await?;
+                Ok::<_, anyhow::Error>(c)
+            })
+            .await
+            {
+                Ok(r) => r.with_context(|| {
+                    format!("connecting to target {t} for the declared index pass")
+                }),
+                Err(_) => Err(anyhow!(
+                    "connecting to target {t} for the declared index pass: timed out after \
+                     {TARGET_CONNECT_TIMEOUT:?}"
+                )),
+            };
+            metrics.beat();
+            match r {
+                Ok(c) => {
+                    target.ddl_conn = Some(c);
+                    target.ddl_failures = 0;
+                    target.ddl_retry_at = None;
+                }
+                Err(e) => {
+                    target.ddl_failures += 1;
+                    target.ddl_retry_at =
+                        Some(Instant::now() + connect_retry_delay(target.ddl_failures));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(target.ddl_conn.as_mut().unwrap())
+    }
+
+    /// Drops the declared-index pass's connection after a statement failed on it: a server-side
+    /// refusal (it answered the statement, so it answered with a code) leaves the session sound and
+    /// the connection is kept — the next pass reuses it, and the reconcile's cadence is the
+    /// engine's backoff, not a reconnect. Anything else (a dropped link, a timeout) is not a
+    /// statement answer, and a pass must not build its next attempt on a connection the server may
+    /// have forgotten.
+    fn drop_decl_conn_on(&mut self, t: &str, e: &anyhow::Error) {
+        if server_code(e).is_none() {
+            if let Some(tg) = self.targets.get_mut(t) {
+                tg.ddl_conn = None;
+            }
+        }
+    }
+
     /// Existing tables are reused per target: a ready state with the same definition hash and a
     /// table whose columns match the plan's layout. Returns the targets that still need a build
     /// (unreachable ones included: they are built once they answer).
@@ -5095,6 +5323,8 @@ impl Engine {
             Some(rr) => mv::probe(&mut rr.ctrl, &self.schema, plan).await?,
             None => mv::probe(&mut self.src, &self.schema, plan).await?,
         };
+        // #278: the declarations this view's definition carries, for the index checks below.
+        let slot_decls = self.slots[idx].decls.clone();
         // The index budget of this view's tables: the tightest of the targets it has (T3.1).
         layout.key_budget = target::min_key_budget(
             targets
@@ -5105,14 +5335,31 @@ impl Engine {
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
             let kind = self.targets[&t].kind;
+            // #278 (E7 (c) PG): the physical names this view's declarations take on this target.
+            let naming = self.decl_naming(&t, &name);
             // Columns as the layout's, and the unique index rows are upserted by (tables
             // built before upserts lack `_lv_row`: rebuilt once).
             let fits = match self.target_conn(&t).await {
                 Ok(conn) => match conn.table_columns(&ts, &name).await {
-                    Ok(c) if target::layout_matches(kind, &layout, &c) => conn
-                        .has_row_index(&ts, &name, &layout)
-                        .await
-                        .unwrap_or(false),
+                    Ok(c) if target::layout_matches(kind, &layout, &c) => {
+                        conn.has_row_index(&ts, &name, &layout).await.unwrap_or(false)
+                            // #278 (E6): a table carrying an index lazyview never created is not the
+                            // table this definition describes. It is rebuilt, not resumed — the only
+                            // honest way to serve a hand-made index, and the reason the view goes
+                            // through `building` (so a test can watch it converge).
+                            && target::decls::shape_matches(
+                                conn,
+                                kind,
+                                &ts,
+                                &name,
+                                &name,
+                                &layout,
+                                &slot_decls,
+                                &naming,
+                            )
+                            .await
+                            .unwrap_or(false)
+                    }
                     _ => false,
                 },
                 Err(_) => false,
@@ -5160,6 +5407,59 @@ impl Engine {
                 error: None,
             };
             self.shown.insert((name.clone(), t.clone()), shown);
+        }
+        // #278 (P7): the declared indexes are converged on the resumed tables BEFORE the version is
+        // installed. `/readyz` asks every view for a live version, so this install is the moment the
+        // view becomes servable: converging first means no client and no test (E5) ever sees a live
+        // view whose table is missing an index its own definition declares. A failure is not fatal
+        // here — the table still serves its rows, the reason goes on the state row, and the online
+        // pass retries it with a backoff; a FULLTEXT the family cannot add online is left to the
+        // rebuild that the live pass plans.
+        let metrics = self.metrics.clone();
+        let mut decl_errs: Vec<(String, String)> = Vec::new();
+        for t in &resumed {
+            let Some(td) = self.targets.get(t) else {
+                continue;
+            };
+            let (kind, ts) = (td.kind, td.schema.clone());
+            let naming = self.decl_naming(t, &name);
+            let r = match self.target_conn(t).await {
+                Ok(conn) => {
+                    target::decls::converge(
+                        conn,
+                        kind,
+                        &ts,
+                        &name,
+                        &name,
+                        &layout,
+                        &slot_decls,
+                        &metrics,
+                        &naming,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            match r {
+                Err(e) if target::decls::is_mdl_wait(&e) => {
+                    debug!(view = %name, target = %t, "declared index reconcile at resume waits on a metadata lock: {e:#}");
+                }
+                Err(e) => decl_errs.push((t.clone(), format!("{t}: {e:#}"))),
+                Ok(_) => {}
+            }
+        }
+        for (t, msg) in &decl_errs {
+            warn!(view = %name, target = %t, "declared index reconcile at resume failed: {msg}");
+            self.set_state(
+                &name,
+                t,
+                self.slots[idx].def_id,
+                &hash,
+                Some(plan.as_ref()),
+                "error",
+                Some(msg),
+            )
+            .await;
         }
         let catalog_head = self.plan_head(idx, plan);
         self.slots[idx].live = Some(Version {
@@ -5221,6 +5521,9 @@ impl Engine {
         }
         let def_id = self.slots[idx].def_id;
         let hash = self.slots[idx].hash.clone();
+        // #278 (E4): what the shadow table was built with, so the swap can tell whether an
+        // appended declaration still has to be applied to it.
+        let decl_hash = self.slots[idx].decl_hash.clone();
         let catalog_head = self.plan_head(idx, &plan);
         // A routine rebuild (full-mode refresh, unknown affected rows) of the unchanged live
         // version: its tables and state rows are ours, and its state stays `ready`.
@@ -5246,6 +5549,7 @@ impl Engine {
                     .unwrap_or(false);
                 BuildSpec {
                     target: t.clone(),
+                    decls: self.slots[idx].decls.clone(),
                     opts: self.targets[t].opts.clone(),
                     kind: self.targets[t].kind,
                     schema: self.targets[t].schema.clone(),
@@ -5256,6 +5560,7 @@ impl Engine {
                             .map(|r| r.definition_id == def_id)
                             .unwrap_or(false),
                     check_table: !(self.owned.contains_key(&key) || live_has),
+                    naming: self.decl_naming(t.as_str(), &name),
                 }
             })
             .collect();
@@ -5370,6 +5675,7 @@ impl Engine {
             partial,
             catch_up: matches!(kind, BuildKind::LagCatchUp),
             hash,
+            decl_hash,
             swapped: HashSet::new(),
             lock_wait: HashSet::new(),
             started: self.boundary.to_position(),
@@ -5430,13 +5736,51 @@ impl Engine {
         ids.sort();
         for id in ids {
             let d = &enabled[&id];
-            let hash = analyze::definition_hash(&d.effective_definition());
+            let def = d.effective_definition();
+            // The slot's hash is the hash of the view's OWN statement: a definition whose
+            // follow-up declarations changed and nothing else keeps its table, its rows and its
+            // `ready` state, and is reconciled by the index pass below instead of being rebuilt
+            // (H5 (c): the same table, no full_rebuilds movement).
+            let hash = analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def));
+            let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
             let idx = match self.slots.iter().position(|s| s.def_id == id) {
                 Some(idx) => {
-                    let s = &self.slots[idx];
-                    if s.hash == hash && s.targets == d.targets {
-                        if d.rebuild != s.rebuild_served && s.rebuild_asked.is_none() {
-                            info!(view = %s.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
+                    // `plan`/`targets` are deliberately not taken here: the only consumer they had
+                    // was the `building` write, which now belongs to the pass itself (see
+                    // `reconcile_declarations`).
+                    let (same, declared, name) = {
+                        let s = &self.slots[idx];
+                        (
+                            s.hash == hash && s.targets == d.targets,
+                            s.decl_hash != decl_hash,
+                            s.name.clone(),
+                        )
+                    };
+                    if same {
+                        // #278 (D6): the declarations changed while the view's own statement did
+                        // not — a reconcile, never a rebuild.
+                        if declared {
+                            info!(view = %name, "declared index statements changed; reconciling the view's indexes online (no rebuild)");
+                            {
+                                let s = &mut self.slots[idx];
+                                s.definition = def.clone();
+                                s.decls = index_decls(&def);
+                                s.decl_hash = decl_hash.clone();
+                                s.decl_due = Some(Instant::now());
+                                s.decl_fails = 0;
+                                // H5, E5: the table is now knowingly behind its definition. Say so
+                                // on the row, so `ready` can never be observed a moment before the
+                                // declaration it promises is on the table.
+                                s.decl_pending = true;
+                            }
+                            // The row is put into `building` by the pass itself
+                            // (`reconcile_declarations`), not here: see the note there for why a
+                            // state-row write from the reload blocks.
+                        }
+                        if d.rebuild != self.slots[idx].rebuild_served
+                            && self.slots[idx].rebuild_asked.is_none()
+                        {
+                            info!(view = %name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                             self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                             self.slots[idx].rebuild_ack = Some(d.rebuild);
                             // Also plans a definition again whose planning timed out.
@@ -5456,6 +5800,10 @@ impl Engine {
                 s.rebuild_ack = Some(d.rebuild);
             }
             s.definition = d.effective_definition();
+            s.decls = index_decls(&def);
+            s.decl_hash = decl_hash;
+            s.decl_due = Some(Instant::now());
+            s.decl_fails = 0;
             s.hash = hash;
             s.targets = d.targets.clone();
             s.last_plan = None;
@@ -6120,7 +6468,18 @@ impl Engine {
                     continue 'reconnect;
                 }
             };
-            info!(position = %pos, "streaming binlog");
+            // The gauge is published BEFORE the line, as its twin at the round end is (#437): this
+            // line is what a scenario or an operator waits for to learn the dump is open, and the
+            // `SELECT UNIX_TIMESTAMP()` below is a whole round trip to the source — long enough on
+            // a loaded runner for `/metrics` to answer `streaming = 0` to someone who has just
+            // read the line saying it is streaming. Nothing between here and there changes the
+            // fact: the dump is open from the moment `get_binlog_stream` answered.
+            let _streamed = StreamingGauge(self.metrics.clone());
+            Metrics::set_and_report(
+                &self.metrics.gauges.streaming,
+                1,
+                || info!(position = %pos, "streaming binlog"),
+            );
             // Freshness (review O-01, ruling 1): a connection knows nothing of the source's
             // clock until it asks, and has read nothing; the timestamps are per connection, so a
             // reconnect that re-reads from the boundary starts afresh instead of keeping a head
@@ -6136,7 +6495,6 @@ impl Engine {
                 ..Default::default()
             };
             self.refresh_source_clock().await;
-            Metrics::set(&self.metrics.gauges.streaming, 1);
             Metrics::set(&self.metrics.gauges.starting, 0);
             let mut last_event = Instant::now();
             let mut delivered = false;
@@ -6160,12 +6518,15 @@ impl Engine {
                 // a finished detached retry run at their scheduled time, not at the slot's
                 // next due flush (#214 — an entry armed by a just-failed swap would else
                 // wait a whole interval and its target's catch-up could miss a verify).
-                let wake = match (deadline, self.lag_any().then(|| self.lag_wake())) {
-                    (Some(d), Some(w)) => Some(d.min(w)),
-                    (Some(d), None) => Some(d),
-                    (None, Some(w)) => Some(w),
-                    (None, None) => None,
-                };
+                // A definitions change can arrive *during* this round, after `deadline` was
+                // computed above; the sleep branch below is then disabled for the whole round and
+                // the re-read would wait for a binlog event that may never come. Ask the trigger
+                // itself, which is what the deadline was built from.
+                let defs_due = self.defs_dirty.then(Instant::now);
+                let wake = [deadline, self.lag_any().then(|| self.lag_wake()), defs_due]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 let mut idle = false;
                 let mut read = drained.pop();
                 // Freshness: what the queue still holds is read but not yet handed to the views,
@@ -6194,7 +6555,12 @@ impl Engine {
                         // Polled last: fires only while the stream has nothing to deliver.
                         _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
                         _ = tokio::time::sleep_until((last_event + silence).into()) => {
-                            warn!("no binlog event or heartbeat for {silence:?}; reconnecting");
+                            // The gauge goes to 0 BEFORE the line (#437): this line is the witness
+                            // the chaos scenario waits on, and `/metrics` must already agree with it
+                            // when the line can be read — see [`Metrics::set_and_report`].
+                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
+                            });
                             end = Some(StreamEnd::Silence);
                             break;
                         }
@@ -6237,7 +6603,9 @@ impl Engine {
                         }
                     }
                     Some(Ok(None)) => {
-                        warn!("binlog stream closed by server; reconnecting");
+                        Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                            warn!("binlog stream closed by server; reconnecting")
+                        });
                         end = Some(StreamEnd::Closed);
                         break;
                     }
@@ -6256,7 +6624,9 @@ impl Engine {
                             end = Some(StreamEnd::Undecodable);
                             end_detail = Some(format!("{e:#}"));
                         } else {
-                            warn!("binlog stream error: {e:#}; reconnecting");
+                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                warn!("binlog stream error: {e:#}; reconnecting")
+                            });
                             end = Some(StreamEnd::Transient);
                         }
                         break;
@@ -6279,7 +6649,15 @@ impl Engine {
                 let flush = if idle {
                     self.flush_due()
                 } else {
-                    self.flush_due_within(CATCH_UP_BATCH)
+                    // `defs_dirty` is asked directly, not through the window. `flush_deadline`
+                    // re-arms the definitions trigger at `now` on every call, so the windowed
+                    // question below — "is the deadline at least CATCH_UP_BATCH in the past?" — is
+                    // false for a trigger pinned to the present, and a stream that keeps delivering
+                    // (heartbeats, another view's rows) postpones the re-read of `_lazyview` for as
+                    // long as it keeps delivering: a declaration appended to a live view went
+                    // unnoticed forever (H5, E4, E6, E1). The other triggers keep the window, so a
+                    // backlog is still applied in batches.
+                    self.defs_dirty || self.flush_due_within(CATCH_UP_BATCH)
                 };
                 if !self.in_txn && flush {
                     self.flush_draining(&mut reader, &mut drained, &mut last_event)
@@ -6320,6 +6698,14 @@ impl Engine {
                     self.housekeeping().await?;
                 }
             }
+            // The round is over, so this instance has no stream: the gauge goes to 0 here, ahead of
+            // the report below that names the reason — the same rule `Metrics::set_and_report`
+            // carries (#437): a record of a dead stream must never run while `/metrics` still
+            // answers `streaming`. The three arms that logged their own verdict published this
+            // first; this is the fallback for the ends whose line is the report below (an
+            // undecodable event) and for the ends that need no line at all (a shutdown).
+            // Idempotent, and off the event path: once per round, never per event.
+            Metrics::set(&self.metrics.gauges.streaming, 0);
             // Why the round ended (A-02): one counter per reason, so `/metrics` separates a
             // source that keeps cutting the stream from a reader stuck on one event; the stuck
             // position named once rather than once per retry; and the backoff for a reader that
@@ -6371,7 +6757,6 @@ impl Engine {
                 stuck_at = None;
                 stuck_streak = 0;
             }
-            Metrics::set(&self.metrics.gauges.streaming, 0);
             // Nothing is being read until the next connection is up: a view keeps its last
             // applied timestamp, so its lag grows from here (review O-01) rather than sticking at
             // the last published value.
@@ -9159,6 +9544,238 @@ impl Engine {
             .sum()
     }
 
+    /// #278 (E7 (c) PG): how the declared indexes of `view` are to be NAMED on `target`.
+    ///
+    /// A MySQL-family server names indexes per table, so every declaration keeps the spelling the
+    /// user wrote and there is nothing to decide. PostgreSQL names them per **schema**, and every
+    /// view routed at a target shares that target's schema, so one name declared by two of them
+    /// cannot be created twice — the raw 42P07 death of the second build E7 (c) forbids. The engine
+    /// is the only party that can see both views, so it is the one that says which names must carry
+    /// the table prefix (`{view}_{name}`, the reading E7 (c) recommends and the one
+    /// `src/target/postgres.rs` already uses for the engine's own `{table}_pkey`), and which physical
+    /// names another view of that schema already owns. A name only this view declares keeps its
+    /// spelling, so a view alone in its schema is indistinguishable from a MySQL-family one — which
+    /// is exactly what H1/H2 (c) PG read back with `pg_indexes`.
+    fn decl_naming(&self, target: &str, view: &str) -> target::decls::Naming {
+        let postgres = matches!(
+            self.targets.get(target).map(|td| td.kind),
+            Some(target::Kind::Postgres)
+        );
+        if !postgres {
+            return target::decls::Naming::default();
+        }
+        // `(view, declared index name)` of every view routed at this target: they share its schema.
+        let owners: Vec<(String, String)> = self
+            .slots
+            .iter()
+            .filter(|s| s.targets.iter().any(|t| t == target))
+            .flat_map(|s| {
+                s.decls
+                    .iter()
+                    .map(move |d| (s.name.clone(), d.name.to_ascii_lowercase()))
+            })
+            .collect();
+        // The name a view's declaration will physically carry: prefixed when more than one view of
+        // the schema declared it, as written otherwise.
+        let physical = |v: &str, n: &str| -> String {
+            if owners.iter().filter(|(_, o)| o == n).count() > 1 {
+                format!("{v}_{n}")
+            } else {
+                n.to_string()
+            }
+        };
+        let mut out = target::decls::Naming::default();
+        let mine = self
+            .slots
+            .iter()
+            .filter(|s| s.name == view)
+            .flat_map(|s| s.decls.iter().map(|d| d.name.to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        for n in &mine {
+            if owners.iter().filter(|(_, o)| o == n).count() > 1 && !out.shared.contains(n) {
+                out.shared.push(n.clone());
+            }
+        }
+        out.taken = owners
+            .iter()
+            .filter(|(v, _)| v != view)
+            .map(|(v, n)| physical(v, n))
+            .collect();
+        out
+    }
+
+    /// #278 (P7): the online half of the feature — converges the index set of every live view whose
+    /// pass is due to *what the engine owns ∪ what the definition declares*, with the family's online
+    /// DDL (H5: `ALGORITHM=INPLACE, LOCK=NONE` on MySQL, the INPLACE fallback on MariaDB, `CREATE
+    /// INDEX CONCURRENTLY` on PostgreSQL). It is what turns "the user edited `_lazyview.definition`"
+    /// (E5) and "someone made an index by hand" (E4) into the shape the definition asks for — no
+    /// rebuild, and no movement of `full_rebuilds`.
+    ///
+    /// Its error semantics are the contract, not a detail: a pass that fails names the target's own
+    /// reason on the view's state row (E12's `1062`) and backs off the next attempt without rebuilding
+    /// (E12 (c): no rebuild loop), while the view keeps serving and taking writes; a pass that
+    /// succeeds after a failure returns the row to `ready` (E12 (c): the data was fixed). A metadata
+    /// lock is not a failure — the row is left alone and the next attempt parks briefly, so a reader
+    /// never makes the write path wait (E10). A FULLTEXT the family cannot add to a live table is
+    /// served by a rebuild, whose shadow path is the only place it may be created.
+    async fn reconcile_declarations(&mut self) {
+        // The drift period (E4): how soon a hand-made or dropped index is noticed while live.
+        const RECHECK: Duration = Duration::from_secs(8);
+        // A metadata-lock wait is retried promptly: the writes must not wait behind it, and the
+        // reader that holds it is about to finish.
+        const MDL_PARK: Duration = Duration::from_secs(2);
+        let now = Instant::now();
+        let metrics = self.metrics.clone();
+        // Collected first: the pass takes `&mut self` for the target connection, so no slot may be
+        // borrowed while it runs.
+        let mut due = Vec::new();
+        for (idx, s) in self.slots.iter().enumerate() {
+            if s.decls.is_empty() || s.next.is_some() || s.waiting.is_some() {
+                continue;
+            }
+            if self.replan.contains_key(&s.def_id) {
+                continue; // a replan owns this view right now
+            }
+            let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
+                continue;
+            };
+            if s.decl_due.is_some_and(|d| d <= now) {
+                due.push((
+                    idx,
+                    s.def_id,
+                    s.name.clone(),
+                    s.hash.clone(),
+                    s.decl_fails,
+                    l.targets.clone(),
+                    l.layout.clone(),
+                    l.plan.clone(),
+                    s.decls.clone(),
+                ));
+            }
+        }
+        for (idx, def_id, name, hash, fails, targets, layout, plan, decls) in due {
+            let mut errs: Vec<(String, String)> = Vec::new();
+            let mut waits: Vec<String> = Vec::new();
+            let mut shadow = false;
+            let mut changed = false;
+            // #278: the row says `building` while a pass is owed, so `ready` can never be observed a
+            // moment before the declaration it promises is on the table (H5, E4, E5). It is written
+            // HERE, beside the pass's own failure and success writes, and NOT where the change is
+            // noticed: `reload_definitions` runs at the very top of a flush, and a state-row write
+            // issued from there has been measured never to return
+            // (`lvt_idx_h5_eeynrh/engine-0.log`: `diag: reload -> set_state(building)` is the last
+            // line the engine ever writes, so the flush neither saved a position nor reached this
+            // pass, and the view sat `ready` with its index missing). From here — after this flush's
+            // refreshes have been applied — the same write returns (E12's refusal reaches the row
+            // through it).
+            if self.slots[idx].decl_pending {
+                for t in &targets {
+                    self.set_state(
+                        &name,
+                        t,
+                        def_id,
+                        &hash,
+                        Some(plan.as_ref()),
+                        "building",
+                        None,
+                    )
+                    .await;
+                }
+            }
+            for t in &targets {
+                let Some(td) = self.targets.get(t) else {
+                    continue;
+                };
+                let (kind, schema) = (td.kind, td.schema.clone());
+                // #278 (E7 (c) PG): computed before the connection borrow, which takes `&mut self`.
+                let naming = self.decl_naming(t, &name);
+                // #278 (MDL): the pass's OWN connection (`Engine::decl_conn`), never
+                // `target_conn`. Online DDL waits for the table's exclusive metadata lock, and a
+                // pending exclusive request queues every later DML on that table behind it: sent on
+                // the flush thread's write connection, one declared index stopped every view's
+                // writes on the target (`idx_mdl_wait_does_not_stall_writes` measured 63 s of
+                // writes not reaching the view). Here the wait costs this connection's
+                // `MDL_WAIT_S` and nothing else; the writer keeps its own connection and keeps
+                // flowing, and the retry is the `MDL_PARK` below.
+                let r = match self.decl_conn(t).await {
+                    Ok(conn) => {
+                        target::decls::converge(
+                            conn, kind, &schema, &name, &name, &layout, &decls, &metrics, &naming,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
+                match r {
+                    Ok(target::decls::Outcome::Shadow) => shadow = true,
+                    Ok(target::decls::Outcome::Changed) => {
+                        info!(view = %name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
+                        changed = true;
+                    }
+                    Ok(target::decls::Outcome::Current) => {}
+                    Err(e) if target::decls::is_mdl_wait(&e) => {
+                        debug!(view = %name, target = %t, "declared index reconcile waits on a metadata lock: {e:#}");
+                        waits.push(t.clone());
+                    }
+                    Err(e) => {
+                        self.drop_decl_conn_on(t, &e);
+                        errs.push((t.clone(), format!("{t}: {e:#}")));
+                    }
+                }
+            }
+            if self.slots.get(idx).map(|s| s.def_id) != Some(def_id) {
+                continue; // a replan took this view while the pass ran
+            }
+            if !errs.is_empty() {
+                let n = self.slots[idx].decl_fails.saturating_add(1);
+                self.slots[idx].decl_fails = n;
+                let p = supervisor::Policy::STATEMENTS;
+                let d = supervisor::backoff(n, p.base, p.cap, p.jitter).max(MDL_PARK);
+                self.slots[idx].decl_due = Some(Instant::now() + d);
+                for (t, msg) in &errs {
+                    warn!(view = %name, target = %t, "declared index reconcile failed: {msg}");
+                    self.set_state(
+                        &name,
+                        t,
+                        def_id,
+                        &hash,
+                        Some(plan.as_ref()),
+                        "error",
+                        Some(msg),
+                    )
+                    .await;
+                }
+                continue;
+            }
+            self.slots[idx].decl_fails = 0;
+            self.slots[idx].decl_due =
+                Some(Instant::now() + if waits.is_empty() { RECHECK } else { MDL_PARK });
+            // The row goes back to `ready` when the pass found nothing more to do — whether the
+            // view had been in `error` (E12 (c): the offending row is gone, or the index the data
+            // did not allow has just been built) or in `building` because a declaration had been
+            // appended to a live view, or a build that predated one was swapped in (H5, E4). A
+            // target parked on a metadata lock is not converged: the flag stays up, so the row is
+            // never left saying `building` for a pass that has not happened yet, and the attempt
+            // that really does converge the set is the one that retires it.
+            let owed = self.slots[idx].decl_pending || changed;
+            if fails > 0 || owed {
+                if waits.is_empty() {
+                    self.slots[idx].decl_pending = false;
+                }
+                for t in &targets {
+                    if !waits.iter().any(|w| w == t) {
+                        self.set_state(&name, t, def_id, &hash, Some(plan.as_ref()), "ready", None)
+                            .await;
+                    }
+                }
+            }
+            if shadow {
+                info!(view = %name, "a declared FULLTEXT index cannot be built online here; planning a rebuild");
+                self.schedule_replan(def_id, false, false);
+            }
+        }
+    }
+
     fn flush_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
         let mut due: Vec<Instant> = Vec::new();
@@ -9187,6 +9804,11 @@ impl Engine {
             let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
                 continue;
             };
+            // #278 (P7): a live view that declares indexes wakes the loop for the pass that
+            // converges them (E4 drift, E5 a declaration added while the view is live).
+            if !s.decls.is_empty() {
+                due.extend(s.decl_due);
+            }
             // Stale full-mode views (and rebuilds for unknown units) wake the loop when their
             // next refresh slot opens.
             let rebuild = l.dirty.rebuild || (l.dirty.all && matches!(l.plan.mode, Mode::Full(_)));
@@ -9419,6 +10041,10 @@ impl Engine {
             }
             slow.push((t1.elapsed(), "refresh (dedup core)", 0));
         }
+        // #278 (P7): the declared-index converge runs here, on the engine's own clock, after the
+        // refreshes have been applied: a view whose declarations changed (or whose indexes drifted)
+        // is brought to the shape its definition asks for before the position is saved.
+        self.reconcile_declarations().await;
         if let Err(e) = self.persist_position(false).await {
             self.meta_failed(e, "saving the binlog position").await?;
         }
@@ -10325,6 +10951,29 @@ impl Engine {
             return;
         }
         let def_id = self.slots[i].def_id;
+        // #278 (E4): a build that was already under way when the user appended a declaration made
+        // its shadow table WITHOUT it, so this swap owes an online ALTER. The state row says
+        // `building` until the pass has done it: `ready` means the table carries what the
+        // definition declares, and an observer that waits for `ready` must not be able to see the
+        // moment a few milliseconds before the index exists.
+        //
+        // A PostgreSQL target owes the pass for EVERY build that declares something, not only for a
+        // changed declaration: index names are schema-wide there, so while the shadow was being
+        // filled the live table still held the names the new table wants, and `apply_shadow` left
+        // them to this pass rather than die with 42P07 mid-rebuild. The pass then converges it (and
+        // answers `Current` at once when the shadow did get them, which is what a first build does),
+        // and the row goes to `ready` with it.
+        let pg_target = n.targets.iter().any(|t| {
+            matches!(
+                self.targets.get(t).map(|td| td.kind),
+                Some(target::Kind::Postgres)
+            )
+        });
+        let decls_owed = !self.slots[i].decls.is_empty()
+            && (self.slots[i].decl_hash != n.decl_hash || pg_target);
+        if decls_owed {
+            self.slots[i].decl_pending = true;
+        }
         let swapped: Vec<String> = n
             .targets
             .iter()
@@ -10336,7 +10985,8 @@ impl Engine {
                 // The state row says `ready` already; only `refreshed_at` moves.
                 self.refreshed.insert(n.name.clone());
             } else {
-                self.set_state(&n.name, t, def_id, &n.hash, Some(&n.plan), "ready", None)
+                let state = if decls_owed { "building" } else { "ready" };
+                self.set_state(&n.name, t, def_id, &n.hash, Some(&n.plan), state, None)
                     .await;
             }
             self.slots[i].down.remove(t);
@@ -10354,8 +11004,14 @@ impl Engine {
                 .unwrap_or((false, false));
             if paid {
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
-                info!(view = %n.name, target = %t, "target caught up");
-                Metrics::add(&self.metrics.target_catchups, 1);
+                // The counter before the line (#437's rule): `target caught up` is the witness a
+                // scenario waits for and then reads `target_catchups` beside, and a reader who
+                // goes to `/metrics` after the line must find the number already moved.
+                Metrics::add_and_report(
+                    &self.metrics.target_catchups,
+                    1,
+                    || info!(view = %n.name, target = %t, "target caught up"),
+                );
                 // The target is maintained again from now on, the way `lag_end` readmits one whose
                 // writes finally landed: back into the live version's targets (the cap took it out,
                 // and a partial build swaps only what it built on; the target reached this point
@@ -10382,6 +11038,11 @@ impl Engine {
                 }
             }
         }
+        // #278 (P7): a table swapped in was built with its declarations on its shadow table, so the
+        // online pass takes over from here: the next pass is the drift check (E4), and the failure
+        // counter starts clean for the new shape of the table.
+        self.slots[i].decl_due = Some(Instant::now());
+        self.slots[i].decl_fails = 0;
         let s = &mut self.slots[i];
         s.error = None;
         if !n.partial {
@@ -11681,8 +12342,12 @@ impl Engine {
                 }
                 if owed_any {
                     let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
-                    info!(view = %name, target = %t, "target caught up");
-                    Metrics::add(&self.metrics.target_catchups, 1);
+                    // The counter before the line, as at the other `target caught up` (#437).
+                    Metrics::add_and_report(
+                        &self.metrics.target_catchups,
+                        1,
+                        || info!(view = %name, target = %t, "target caught up"),
+                    );
                     self.set_state(&name, &t, id, &hash, Some(&plan), "ready", None)
                         .await;
                 } else {
@@ -13693,6 +14358,19 @@ async fn run_pending(sup: &Supervisor, p: &mut PendingRefresh) -> Result<supervi
     }
 }
 
+/// The index declarations of a definition script, in the order written (#278, D1): what the
+/// reconcile pass converges the view's tables to, and what a build creates on its shadow table.
+/// `CREATE VIEW …` itself is not a declaration, so the script's first statement is skipped.
+fn index_decls(def: &str) -> Vec<analyze::IndexDecl> {
+    analyze::parsed_decls(def)
+        .into_iter()
+        .filter_map(|d| match d {
+            analyze::Decl::Index(i) => Some(i),
+            analyze::Decl::Column(_) => None,
+        })
+        .collect()
+}
+
 /// A bound string param without its trailing ` COLLATE <co>`: only for a param of the shape
 /// `CAST(UNHEX(?) AS CHAR CHARACTER SET <cs>) COLLATE <co>` (a string column,
 /// [`crate::catalog::TEXT_PARAM_PREFIX`]), which is the one that carries a collation of its own; a
@@ -13801,6 +14479,13 @@ struct BuildSpec {
     check_side: bool,
     /// Refuse if a table `<name>` exists (one lazyview did not create).
     check_table: bool,
+    /// The view's declared secondary indexes (#278, D1): created on the shadow table before it
+    /// is filled — the one place a FULLTEXT index may be built (never a live `ALTER`), and where
+    /// an over-budget or unsupported declaration fails the build before any target DDL.
+    decls: Vec<analyze::IndexDecl>,
+    /// How those declarations are NAMED on this target (#278, E7 (c) PG): the shared names of the
+    /// views that share this target's schema, computed while the engine could still see them all.
+    naming: target::decls::Naming,
 }
 
 /// The first keyword of a statement, after leading comments (`/*! … */` executable comments
@@ -14036,6 +14721,23 @@ async fn prepare_target(
     target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
         .await
         .with_context(|| format!("creating the shadow table on target {t}"))?;
+    // #278 (D6): the declared indexes are built on the shadow table, before it is filled. An empty
+    // table needs no online clause, and this is the only place a MySQL-family FULLTEXT index may be
+    // created (a live table cannot take it: error 1846). A declaration the target refuses fails the
+    // build here — with the view still serving its previous version (E9).
+    target::decls::apply_shadow(
+        &mut c,
+        spec.kind,
+        ts,
+        &target::shadow_name(name),
+        name,
+        layout,
+        &spec.decls,
+        metrics,
+        &spec.naming,
+    )
+    .await
+    .with_context(|| format!("declaring indexes on the shadow table of `{name}` on target {t}"))?;
     Ok((c, w))
 }
 
@@ -14102,6 +14804,14 @@ async fn build_task(
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
         layout.key_budget = target::min_key_budget(targets.iter().map(|s| s.kind));
+        // #278 (P10): every declaration is checked against the view's own columns and the key budget
+        // BEFORE any table is touched — over an undeclared column, over budget, or of a kind this
+        // family cannot build fails the whole build, with the reason in `_lazyview_state.last_error`
+        // (E9, E11), and the view keeps serving the version it had.
+        for spec in &targets {
+            target::decls::desired(&name, &spec.decls, &layout, spec.kind, &spec.naming)
+                .with_context(|| format!("target {}: declared indexes", spec.target))?;
+        }
         // The cascade cache is read on the source before the table is filled, so that no
         // cascade falls between the two reads: the binlog this version replays holds the rest.
         // The build's one wait (PR G §3.3, R-03 "Remains": the build is one SELECT) is asked
@@ -14143,31 +14853,45 @@ async fn build_task(
                 continue;
             }
             match prepare_target(spec, &name, &layout, batch, &metrics).await {
-                Ok((c, w)) => conns.push((c, spec.schema.clone(), w)),
+                Ok((c, w)) => conns.push((c, spec.schema.clone(), w, spec)),
                 Err(e) => failed.push((spec.target.clone(), e)),
             }
         }
         if !conns.is_empty() {
             let mut bt: Vec<BuildTarget> = Vec::new();
-            for (c, s, w) in conns.iter_mut() {
+            for (c, s, w, _) in conns.iter_mut() {
                 bt.push(BuildTarget {
                     conn: c,
                     schema: s.clone(),
                     write: *w,
                 });
             }
-            let n = mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
-            debug!(view = %name, rows = n, "build finished");
+            let filled =
+                mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
+            drop(bt);
+            debug!(view = %name, rows = filled.rows, "build finished");
+            // A target whose own INSERT failed is that target's failure, as a target the loop
+            // above could not prepare is (#439): reported, left out of the swap, and the view goes
+            // live on the rest — a maintained Full-mode target then lags the whole view (#214)
+            // instead of taking the build, and the view on every healthy target, down with it.
+            let mut out = filled.failed;
+            out.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (k, e) in out {
+                // Dropped, not disconnected: a polite QUIT on a link that just failed could wait on
+                // it, and the old `?` exit dropped these connections the same way.
+                let (c, _, _, spec) = conns.remove(k);
+                drop(c);
+                failed.push((
+                    spec.target.clone(),
+                    e.context(format!("filling the shadow table on target {}", spec.target)),
+                ));
+            }
         }
         // `swap`: swap the shadow tables in right away. A target where that fails is left to
         // the engine, which swaps (and retries) the rest as for any build.
         let mut swapped = Vec::new();
         let mut lock_wait = Vec::new();
-        for ((c, ts, _), spec) in conns.iter_mut().zip(
-            targets
-                .iter()
-                .filter(|s| !failed.iter().any(|(t, _)| *t == s.target)),
-        ) {
+        for (c, ts, _, spec) in conns.iter_mut() {
             if !swap || leader_holds(&leader) {
                 // The same gate as the swap task and the loop's tail (ruling 2, A-06): the rename a
                 // swap performs is a write to a target, and an instance that cannot prove the lock
@@ -14197,7 +14921,7 @@ async fn build_task(
                 }
             }
         }
-        for (c, _, _) in conns {
+        for (c, _, _, _) in conns {
             let _ = c.disconnect().await;
         }
         if let Some(c) = ctrl {
@@ -14380,6 +15104,8 @@ mod lock_task_tests {
         Taken,
         /// No answer within the beat's bound: the session is gone and `rejoin` is due.
         Lost,
+        /// The beat panics: a bug in the task, with the lock still ours.
+        Panic,
     }
 
     /// What a rejoin after a lost session answers.
@@ -14403,6 +15129,30 @@ mod lock_task_tests {
         stop: Option<watch::Sender<bool>>,
         beats_done: Arc<AtomicUsize>,
         rejoins_done: Arc<AtomicUsize>,
+        /// What the write gates read, for the record of the release.
+        gate: watch::Receiver<LeaderState>,
+        /// Filled when the session is dropped: the moment the named lock is released.
+        released: Arc<std::sync::Mutex<Option<Released>>>,
+    }
+
+    /// The release of the named lock, seen from the session's side: when it was dropped and what
+    /// stood around it. The log has no line for it (a lock goes with its session), so the tests
+    /// read it here.
+    #[derive(Debug, Clone)]
+    struct Released {
+        /// The engine had said its loop is over (the script's stop) before the session went.
+        after_stop: bool,
+        /// What the write gates read as the session went.
+        gate: LeaderState,
+    }
+
+    impl Drop for Scripted {
+        fn drop(&mut self) {
+            *self.released.lock().unwrap() = Some(Released {
+                after_stop: self.stop.is_none(),
+                gate: self.gate.borrow().clone(),
+            });
+        }
     }
 
     impl LockBeat for Scripted {
@@ -14421,6 +15171,7 @@ mod lock_task_tests {
                 Some(Script::Lost) => Err(anyhow!(
                     "the lock session did not answer a beat within 20 ms"
                 )),
+                Some(Script::Panic) => panic!("a bug in the lock's beat"),
             }
         }
 
@@ -14460,6 +15211,8 @@ mod lock_task_tests {
         fences: usize,
         /// Every state the task published, in order (the final one is `state`).
         published: Vec<LeaderState>,
+        /// When the session, and the named lock with it, went.
+        released: Released,
     }
 
     /// Runs the lock task over a script and reports what it left behind. The task ends by itself
@@ -14474,19 +15227,88 @@ mod lock_task_tests {
     /// it rather than hanging. `tokio`'s `test-util` (Cargo.toml's `[dev-dependencies]`) is what
     /// the paused clock needs; it reaches no release build.
     fn drive(beats: &[Script], rejoins: &[Rejoin]) -> Run {
+        drive_signalled(beats, rejoins, false)
+    }
+
+    /// [`drive`], with the process's shutdown signal raised before the task's first beat when
+    /// `shutdown` is set (the shape of a stop that arrives while the engine is still writing, #438).
+    fn drive_signalled(beats: &[Script], rejoins: &[Rejoin], shutdown: bool) -> Run {
+        drive_on(beats, rejoins, shutdown, |d| d)
+    }
+
+    /// The same script one layer down, as a [`coord::LockBackend`]: the run then goes through the
+    /// engine's own [`LockSessionBeat`] and [`coord::LockSession`], the composition every backend's
+    /// session is beaten by — the MySQL named lock, and the control store's PostgreSQL advisory
+    /// lock once it is wired in (#444) — with no server behind it.
+    struct Backend(Scripted);
+
+    impl coord::LockBackend for Backend {
+        type Session = ();
+
+        fn lease_statements(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        async fn open(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn try_hold(&mut self, _: &mut ()) -> Result<coord::Take> {
+            Ok(coord::Take::Held)
+        }
+
+        async fn beat(&mut self, _: &mut ()) -> Result<bool> {
+            Ok(matches!(self.0.beat().await?, Beat::Held))
+        }
+
+        async fn rejoin(&mut self, _: &mut (), _: &coord::Leadership, _: &str) -> Result<()> {
+            self.0.rejoin().await
+        }
+    }
+
+    /// [`drive_signalled`] through a lock session on the scripted [`Backend`].
+    fn drive_session(beats: &[Script], shutdown: bool) -> Run {
+        drive_on(beats, &[], shutdown, |d| LockSessionBeat {
+            session: coord::LockSession::held(
+                Backend(d),
+                (),
+                Duration::from_millis(20),
+                coord::Leadership {
+                    lock_name: "lazyview:7".to_string(),
+                    epoch: 2,
+                },
+            ),
+            instance_id: "i7".to_string(),
+            epoch: 2,
+            lock_name: "lazyview:7".to_string(),
+        })
+    }
+
+    fn drive_on<D: LockBeat + 'static>(
+        beats: &[Script],
+        rejoins: &[Rejoin],
+        shutdown: bool,
+        wrap: impl FnOnce(Scripted) -> D,
+    ) -> Run {
         let (stop_tx, stop_rx) = watch::channel(false);
         let (beats_done, rejoins_done) =
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (tx, rx) = watch::channel(LeaderState::Active);
+        let released = Arc::new(std::sync::Mutex::new(None));
         let d = Scripted {
             beats: beats.iter().copied().collect(),
             rejoins: rejoins.iter().cloned().collect(),
             stop: Some(stop_tx),
             beats_done: beats_done.clone(),
             rejoins_done: rejoins_done.clone(),
+            gate: rx.clone(),
+            released: released.clone(),
         };
         let metrics = Arc::new(Metrics::default());
-        let (tx, rx) = watch::channel(LeaderState::Active);
-        let (_sd, sd_rx) = watch::channel(false);
+        let (sd, sd_rx) = watch::channel(false);
+        if shutdown {
+            sd.send(true).expect("the task's receiver is alive");
+        }
         let stops = Arc::new(AtomicUsize::new(0));
         let published = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -14513,7 +15335,7 @@ mod lock_task_tests {
                 let r = tokio::time::timeout(
                     Duration::from_secs(5),
                     run_lock_beat(
-                        d,
+                        wrap(d),
                         Duration::from_millis(5),
                         metrics.clone(),
                         tx,
@@ -14537,6 +15359,7 @@ mod lock_task_tests {
         );
         let state = (*rx.borrow()).clone();
         let states = std::mem::take(&mut *published.lock().unwrap());
+        let released = released.lock().unwrap().take();
         Run {
             state,
             metrics,
@@ -14544,6 +15367,7 @@ mod lock_task_tests {
             rejoins: rejoins_done.load(Ordering::Relaxed),
             fences: stops.load(Ordering::Relaxed),
             published: states,
+            released: released.expect("the task's end drops the session"),
         }
     }
 
@@ -14594,6 +15418,80 @@ mod lock_task_tests {
             Metrics::get(&r.metrics.gauges.leader_last_beat_ok) > 0,
             "the beat marks the lock's own clock"
         );
+    }
+
+    /// #438: the shutdown signal does not end the lock task. The engine still writes after it — the
+    /// start's forced save, the final flush, the cursor save at shutdown — and a session dropped at
+    /// the signal released the lock to an instance that bumped the epoch under a leader with writes
+    /// to go: CI's `selftest_engines_answer_on_the_ports_they_report` (percona84, seed 122290864469)
+    /// stopped engine #0 while it was still starting, engine #2 took the lock with its first
+    /// `GET_LOCK` (no "standing by"), and engine #0's save read the epoch it no longer owned. In a
+    /// rolling restart the same release lets a standby write the targets beside a leader whose
+    /// final flush is still running. The task beats on through the signal and ends only with
+    /// `stop`, the engine's word that its last write is done. The same holds through a lock
+    /// session on any backend (#444), the way the engine beats one.
+    #[test]
+    fn the_shutdown_signal_keeps_the_lock_until_the_engine_has_written_its_last() {
+        let script = [Script::Held, Script::Held, Script::Held];
+        for (via, r) in [
+            ("the beat seam", drive_signalled(&script, &[], true)),
+            ("a lock session", drive_session(&script, true)),
+        ] {
+            assert!(
+                r.released.after_stop,
+                "{via}: the session, and the named lock with it, went before the engine's stop: \
+                 {:?}",
+                r.released
+            );
+            assert_eq!(
+                r.beats, 4,
+                "{via}: the lock session must be beaten through the shutdown signal until the \
+                 engine's stop (three scripted beats and the one that ends the script); a task \
+                 that returned at the signal dropped the session, and the named lock with it"
+            );
+            assert!(
+                matches!(r.state, LeaderState::Active),
+                "{via}: nothing was taken from us: {:?}",
+                r.state
+            );
+            assert_eq!(r.fences, 0, "{via}: and nothing was fenced");
+        }
+    }
+
+    /// The beat task's one way out that leaves the engine running: a panic in the task. It keeps
+    /// the order a takeover keeps — the gates close, the writes in flight are ended, and only then
+    /// does the session go — so the lock is never free while this instance can still write. The
+    /// state is `Fenced`, so the engine stops at its next check with the panic named. The same
+    /// holds for a panic inside a lock session's backend (#444), the way the engine beats one.
+    #[test]
+    fn a_panic_in_the_lock_task_closes_the_gates_and_ends_the_writes_before_the_lock_goes() {
+        let script = [Script::Held, Script::Panic];
+        for (via, r) in [
+            ("the beat seam", drive(&script, &[])),
+            ("a lock session", drive_session(&script, false)),
+        ] {
+            let why = match &r.state {
+                LeaderState::Fenced(why) => why.clone(),
+                other => {
+                    panic!("{via}: a panicked lock task must leave the gates closed for good: {other:?}")
+                }
+            };
+            assert!(
+                why.contains("panicked") && why.contains("a bug in the lock's beat"),
+                "{via}: the engine's fatal error names the panic: {why}"
+            );
+            assert_eq!(
+                r.fences, 1,
+                "{via}: the writes in flight are ended before the lock goes"
+            );
+            assert!(
+                matches!(r.released.gate, LeaderState::Fenced(_)),
+                "{via}: the session went while the gates still read {:?}: a free lock under an \
+                 engine that still writes",
+                r.released.gate
+            );
+            assert_eq!(r.beats, 2, "{via}");
+        }
     }
 
     /// The beat answers and the lock is someone else's: fenced at once, counted, and the reason
@@ -16467,6 +17365,10 @@ mod tests {
             partial: false,
             catch_up: false,
             hash: "h".to_string(),
+            // #278: the declarations this build started with. It equals the slot's own
+            // `decl_hash` here, so these floor tests describe a view whose index set is
+            // already current — which is what they assert about positions, not about indexes.
+            decl_hash: "h".to_string(),
             swapped: HashSet::new(),
             lock_wait: HashSet::new(),
             started,
@@ -16517,6 +17419,13 @@ mod tests {
             plan_timed_out: None,
             stats: crate::stats::Flush::default(),
             applied_ts: 0,
+            // #278: this view declares nothing, so the reconcile pass has nothing to converge
+            // and `ready` never waits on an index. The floor tests below assert positions.
+            decls: Vec::new(),
+            decl_hash: "h".to_string(),
+            decl_due: None,
+            decl_fails: 0,
+            decl_pending: false,
         }
     }
 
@@ -17066,5 +17975,55 @@ mod managed_service_tests {
                 "{end:?}"
             );
         }
+    }
+
+    /// #437 (main red at run 46393924884): a round-end line about the dump stream is a witness —
+    /// the chaos scenario waits for `no binlog event or heartbeat` and then reads the `streaming`
+    /// gauge, and an operator who alerts on it reads `/metrics`. Published while the gauge still
+    /// says 1, both are told the instance is streaming a link the engine has just given up on, and
+    /// the scenario cries "the fault never landed" at an engine that had already declared the stream
+    /// dead. So every one of those lines is written inside [`Metrics::set_and_report`]'s `record`,
+    /// after the gauge has gone to 0: what a round-end line can witness is a state the engine has
+    /// already published.
+    #[test]
+    fn the_stream_down_record_is_published_after_the_gauge() {
+        let m = Metrics::default();
+        Metrics::set(&m.gauges.streaming, 1);
+        let seen = std::cell::Cell::new(u64::MAX);
+        Metrics::set_and_report(&m.gauges.streaming, 0, || {
+            seen.set(Metrics::get(&m.gauges.streaming))
+        });
+        assert_eq!(
+            seen.get(),
+            0,
+            "the record of a dead stream ran while `streaming` still said it was up"
+        );
+        // And the gauge says so afterwards, not only while the line was written.
+        assert_eq!(Metrics::get(&m.gauges.streaming), 0);
+    }
+
+    /// The other half of the same lie (#437): `streaming = 1` is published when a dump opens, and
+    /// the round-end block that clears it is on the loop's *continue* path. A round that leaves by
+    /// `?` instead — an unusable binlog, a `housekeeping` round that fails — never reaches that
+    /// block, and the gauge kept saying `streaming` after the stream task was over.
+    /// [`StreamingGauge`] is what covers those exits, so it must clear on scope exit by itself.
+    #[test]
+    fn a_stream_round_clears_the_gauge_when_it_leaves_early() {
+        let m = Arc::new(Metrics::default());
+        Metrics::set(&m.gauges.streaming, 1);
+        // Stands in for a round that returns out of the reconnect loop without its round-end block.
+        {
+            let _round = StreamingGauge(m.clone());
+            assert_eq!(
+                Metrics::get(&m.gauges.streaming),
+                1,
+                "the guard may not touch the gauge while the round is open"
+            );
+        }
+        assert_eq!(
+            Metrics::get(&m.gauges.streaming),
+            0,
+            "`streaming` stayed published after the round that published it was gone"
+        );
     }
 }

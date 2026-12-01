@@ -34,8 +34,8 @@ jq -nc --arg tier "$tier" '
      advisory:$adv, tier:"all", chaos_server:$flavor};
   def flavors($s): $s | split(" ");
   "mysql80:33080 mysql84:33084 mysql97:33097 mysql2610:33261 percona84:33184 percona97:33197" as $mysql
-  | "mariadb106:33106 mariadb1011:33111 mariadb114:33114 mariadb118:33118 mariadb123:33123 mariadb130:33130" as $maria
-  | "mariadb131-rc:33131 mariadb132-pre:33132" as $adv
+  | "mariadb106:33106 mariadb1011:33111 mariadb114:33114 mariadb118:33118 mariadb123:33123 mariadb130:33130 mariadb131:33131" as $maria
+  | "mariadb132-pre:33132" as $adv
   | if $tier == "fast" then
       cells("latest-lts"; "mysql97:33097 percona97:33197 mariadb123:33123"; false; ""; true; "fast")
     else

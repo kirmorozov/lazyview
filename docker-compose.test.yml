@@ -2,19 +2,19 @@
 # (same images, ports, credentials and settings as the tarball instances of
 # scripts/test-servers.sh). Policy and lifecycle dates: docs/server-setup.md "Supported servers".
 #
-#   scripts/test-servers.sh compose up            # the blocking matrix (default profile, 12 servers:
+#   scripts/test-servers.sh compose up            # the blocking matrix (default profile, 13 servers:
 #                                                 start only what you test, see Memory)
 #   scripts/test-servers.sh compose up mysql2610  # one flavor
-#   scripts/test-servers.sh compose up --pre      # plus the advisory pre-releases (2 more)
+#   scripts/test-servers.sh compose up --pre      # plus the advisory pre-release (1 more)
 #   scripts/test-servers.sh compose up --chaos toxiproxy
 #                                                 # plus the chaos proxy (profile `chaos`)
 #   scripts/test-servers.sh dsns                  # LAZYVIEW_TEST_DSNS for the servers that are up
 #   scripts/test-servers.sh compose down          # stop; `compose clean` also drops the data
 #   pg16 (PostgreSQL 16, the *source matrix* baseline; also the *target* server of the postgres-
 #   target jobs, read from LAZYVIEW_TEST_PG_DSNS): docker compose -f docker-compose.test.yml up -d --wait pg16
-#   pg14/pg15/pg17/pg18/pg19rc2 (the other majors, pg14 AWS-only, pg19rc2 the pre-release; all
-#   blocking except the advisory pre-release) — all six on one CI runner per job:
-#   up -d --wait pg14 pg15 pg16 pg17 pg18 pg19rc2
+#   pg14/pg15/pg17/pg18/pg19 (the other majors, pg14 AWS-only, pg19 the newest GA major; all six
+#   blocking) — all six on one CI runner per job:
+#   up -d --wait pg14 pg15 pg16 pg17 pg18 pg19
 #
 # or plain compose:
 #
@@ -42,20 +42,22 @@
 # as in CI. scripts/test-servers.sh adds docker-compose.local.yml on a developer host, which
 # drops the per-commit fsyncs (docs/development.md "Local speed settings").
 #
-# Matrix (one image per flavor, pinned to the exact build; the preview image by digest). Policy
-# and dates: docs/server-setup.md "Supported servers".
+# Matrix (one image per flavor, pinned to the exact build; the PostgreSQL family, the pre-release
+# and the PXC cluster images by digest, tag + @sha256). Policy and dates: docs/server-setup.md
+# "Supported servers".
 #   blocking, LTS:             mysql84 mysql97 percona84 percona97 mariadb1011 mariadb114 mariadb118 mariadb123
-#   blocking, latest GA:       mysql2610 mariadb130   (Percona has no Innovation line: 9.7 LTS is its latest)
+#   blocking, latest GA:       mysql2610 mariadb130 mariadb131   (Percona has no Innovation line: 9.7 LTS is its latest)
 #   blocking, AWS-only:        mysql80 mariadb106     (community EOL, still run by RDS / Aurora)
-#   advisory, pre-release:     mariadb131-rc mariadb132-pre   (profile `prerelease`)
-#   PostgreSQL (source+target): pg14 (AWS-only) pg15 pg16 pg17 pg18 blocking, pg19rc2 advisory
-# PostgreSQL images are pinned by digest like the preview images above (tag + @sha256), per the
+#   advisory, pre-release:     mariadb132-pre   (profile `prerelease`)
+#   PostgreSQL (source+target): pg14 (AWS-only) pg15 pg16 pg17 pg18 pg19, all blocking
+# PostgreSQL images are pinned by digest like the pre-release image above (tag + @sha256), per the
 # database-matrix rule; lv-devops keeps the pins. These flavors are NOT in scripts/test-servers.sh's
 # MATRIX_FLAVORS (its `dsns` and the default `compose up` list stay MySQL-only): the harness reads
 # PG servers only from LAZYVIEW_TEST_PG_DSNS, so the tags here are shared with CI, not with that
 # script.
 # Percona publishes no pre-release; no registry has a MySQL one (26.10 went GA, no newer EA).
-# The same tags and the preview digest as lazy-wire-fire's docker-compose.test.yml.
+# lazy-wire-fire's docker-compose.test.yml keeps the same tags: when a pin moves here, lv-super has
+# it moved there too (the two matrices are run against the same server builds).
 #
 # Data lives in named volumes (lazyview_<flavor>): `down` keeps it, `down -v` drops it.
 
@@ -98,10 +100,10 @@ x-mariadb-common: &mariadb-common
   restart: "no"
 
 # PostgreSQL, as a SOURCE and as a TARGET (issues #57/#56). The version matrix (owner's maximum-
-# coverage rule, lead decisions 2026-11-13 and 2026-11-16): pg14 (AWS-only: community EOL
-# 2026-11-12, still run by Amazon RDS — the mysql80/mariadb106 precedent), pg15, pg16 (the
-# supported baseline), pg17 and pg18 (the latest GA) are BLOCKING; pg19rc2 is ADVISORY (Docker
-# Hub has postgres:19rc2, no postgres:19 yet — the pre-release tier, like the MariaDB rc flavors).
+# coverage rule, lead decisions 2026-11-13 and 2026-11-16; 19.0 GA 2026-11): pg14 (AWS-only:
+# community EOL 2026-11-12, still run by Amazon RDS — the mysql80/mariadb106 precedent), pg15, pg16
+# (the supported baseline), pg17, pg18 and pg19 (the latest GA) are all BLOCKING. postgres:19 went
+# GA (19.0 on Docker Hub), which is what moved the old advisory pg19rc2 leg into the blocking set.
 # Majors share everything but image tag (each pinned by digest), host port and data volume; the CI
 # `integration-pg` job uses them as targets (a MySQL-family source, LAZYVIEW_TEST_PG_DSNS) and
 # `integration-pgsrc` runs the source gate on the majors it needs. `wal_level=logical` is what the
@@ -215,7 +217,7 @@ services:
   # GTIDs OFF here too (one Percona line without them).
   percona84:
     <<: *mysql-common
-    image: percona/percona-server:8.4.11-11
+    image: percona/percona-server:8.4.11-12
     ports: ["127.0.0.1:33184:3306"]
     command:
       - --server-id=33184
@@ -234,7 +236,7 @@ services:
 
   percona97:
     <<: *mysql-common
-    image: percona/percona-server:9.7.2-2
+    image: percona/percona-server:9.7.2-3
     ports: ["127.0.0.1:33197:3306"]
     command:
       - --server-id=33197
@@ -275,7 +277,7 @@ services:
 
   mariadb1011:
     <<: *mariadb-common
-    image: mariadb:10.11.19
+    image: mariadb:10.11.20
     ports: ["127.0.0.1:33111:3306"]
     command:
       - --server-id=33111
@@ -292,7 +294,7 @@ services:
 
   mariadb114:
     <<: *mariadb-common
-    image: mariadb:11.4.13
+    image: mariadb:11.4.14
     ports: ["127.0.0.1:33114:3306"]
     command:
       - --server-id=33114
@@ -314,7 +316,7 @@ services:
   # pinned by digest (tag + @sha256), as the preview images above; lv-devops keeps the pins.
   # One template (x-pg-common), six majors differing only by image tag, host port and volume. The
   # CI jobs (`integration-pg`, `integration-pgsrc`) start them on one runner.
-  # Ports: 35431..35434 + pg14 35436 + pg19rc2 35437 (pg16 keeps its historic 35432).
+  # Ports: 35431..35434 + pg14 35436 + pg19 35437 (pg16 keeps its historic 35432).
   pg14:
     <<: *pg-common
     image: postgres:14.25@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
@@ -325,28 +327,28 @@ services:
 
   pg15:
     <<: *pg-common
-    image: postgres:15.20@sha256:2663a9f0fde52de94f5dad3603a1942359f49472f1017c1a6d64f66bfedacb40
+    image: postgres:15.20@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd
     ports: ["127.0.0.1:35431:5432"]
     volumes:
       - pg15:/var/lib/postgresql/data
 
   pg16:
     <<: *pg-common
-    image: postgres:16.16@sha256:dd2bf3ce2dc83a81674cf7f217fcfd8a5009a4b325dda5b843bfee82a06cff6f
+    image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
     ports: ["127.0.0.1:35432:5432"]
     volumes:
       - pg16:/var/lib/postgresql/data
 
   pg17:
     <<: *pg-common
-    image: postgres:17.12@sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
     ports: ["127.0.0.1:35433:5432"]
     volumes:
       - pg17:/var/lib/postgresql/data
 
   pg18:
     <<: *pg-common
-    image: postgres:18.7@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     ports: ["127.0.0.1:35434:5432"]
     # PG18+ moved its data dir under a parent mount (docker-library/postgres#37): it wants a single
     # mount at /var/lib/postgresql and refuses to start when a volume is mounted at .../data. So this
@@ -354,19 +356,19 @@ services:
     volumes:
       - pg18:/var/lib/postgresql
 
-  # pg19rc2: the pre-release major (advisory tier — Docker Hub has postgres:19rc2, no postgres:19
-  # yet; when 19.0 ships, move this service to the GA pin and make its CI steps blocking).
-  pg19rc2:
+  # pg19: the newest GA major (19.0). It was the advisory postgres:19rc2 leg until the major shipped;
+  # the matrix rule makes the latest GA blocking, so its CI legs are not advisory any more.
+  pg19:
     <<: *pg-common
-    image: postgres:19rc2@sha256:15924313d5606f326836976643a5f681a64fb30f591e79fcb15e160979323802
+    image: postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
     ports: ["127.0.0.1:35437:5432"]
     # 19 has the same parent-mount layout as 18 (see the pg18 note above).
     volumes:
-      - pg19rc2:/var/lib/postgresql
+      - pg19:/var/lib/postgresql
 
   mariadb118:
     <<: *mariadb-common
-    image: mariadb:11.8.9
+    image: mariadb:11.8.10
     ports: ["127.0.0.1:33118:3306"]
     command:
       - --server-id=33118
@@ -383,7 +385,7 @@ services:
 
   mariadb123:
     <<: *mariadb-common
-    image: mariadb:12.3.3
+    image: mariadb:12.3.4
     ports: ["127.0.0.1:33123:3306"]
     command:
       - --server-id=33123
@@ -415,12 +417,11 @@ services:
       - ./docker/initdb:/docker-entrypoint-initdb.d:ro
       - mariadb130:/var/lib/mysql
 
-  # ---- Advisory: pre-releases (profile `prerelease`, never required) ------------------------------
-  # MariaDB 13.1.1 Release Candidate (Docker Hub), pinned by digest like lazy-wire-fire (the tag may move).
-  mariadb131-rc:
+  # MariaDB 13.1, now a GA line (13.1.2): the newest GA, so BLOCKING under the matrix rule. It was
+  # the advisory mariadb131-rc flavor on mariadb:13.1.1-rc until the line shipped.
+  mariadb131:
     <<: *mariadb-common
-    image: mariadb:13.1.1-rc@sha256:a652753786e98d9f976aaab8cc21e49c16ea0cfe41a877694825a6ea73140fb1
-    profiles: [prerelease]
+    image: mariadb:13.1.2
     ports: ["127.0.0.1:33131:3306"]
     command:
       - --server-id=33131
@@ -433,22 +434,24 @@ services:
       - --max-connections=200
     volumes:
       - ./docker/initdb:/docker-entrypoint-initdb.d:ro
-      - mariadb131-rc:/var/lib/mysql
+      - mariadb131:/var/lib/mysql
 
-  # MariaDB 13.2.0 Preview: no Docker Hub image, the MariaDB Foundation's devel image pinned by
-  # digest (tag 13.2-preview moves).
+  # ---- Advisory: pre-releases (profile `prerelease`, never required) ------------------------------
+  # MariaDB 13.2 Release Candidate: 13.2.1-rc on Docker Hub now that the line has an official build
+  # (it was the Foundation's devel image quay.io/mariadb-foundation/mariadb-devel:13.2-preview while
+  # no official image existed). Pinned by digest: an rc tag moves, a GA tag does not.
   mariadb132-pre:
     <<: *mariadb-common
-    image: quay.io/mariadb-foundation/mariadb-devel:13.2-preview@sha256:b065780c004aa1031ec674444d47667530c025c17d27b9ed35750b0394d7b6bb
+    image: mariadb:13.2.1-rc@sha256:7875e0274e26706550ed6de2e2571931bc517c237f1ff5c105a8a3c099d34f3f
     profiles: [prerelease]
     ports: ["127.0.0.1:33132:3306"]
     command:
       - --server-id=33132
-      # This preview image's my.cnf puts the socket and pid file under /run/mariadbd, which the
-      # image does not create (the entrypoint dies with "find: '/run/mariadbd': No such file",
-      # the server with "can't create PID file"), and its data directory /var/lib/mariadb
-      # (renamed in 13.2) ships pre-initialized, so the entrypoint would skip the first-start
-      # setup (root password, lvtest, docker/initdb). Use the paths the other images use.
+      # 13.2 moves the server's default socket, pid file and data directory (the data directory to
+      # /var/lib/mariadb), and the Foundation's preview image this flavor used shipped that
+      # directory pre-initialized, so the entrypoint would skip the first-start setup: root
+      # password, lvtest, docker/initdb. Keep the paths every other flavor and the healthcheck use
+      # pinned explicitly, so this image starts like them.
       - --socket=/run/mysqld/mysqld.sock
       - --pid-file=/run/mysqld/mysqld.pid
       - --datadir=/var/lib/mysql
@@ -561,7 +564,7 @@ services:
     # The writer of the MariaDB pair (the reader lanes of the read-endpoint plan use this pair too:
     # mariadb114b is a real reader with its own GTID state to wait for).
     <<: *mariadb-common
-    image: mariadb:11.4.13
+    image: mariadb:11.4.14
     profiles: [cluster]
     # docker0, not a per-project network: see the cluster-family header above. The nodes
     # address each other by the docker0 address the lane reads with docker inspect.
@@ -586,7 +589,7 @@ services:
     # The reader of the MariaDB pair: applies what 114a writes (MASTER_GTID_WAIT is what a read on it
     # must fence with), and is read-only for the engine account.
     <<: *mariadb-common
-    image: mariadb:11.4.13
+    image: mariadb:11.4.14
     profiles: [cluster]
     # docker0, not a per-project network: see the cluster-family header above. The nodes
     # address each other by the docker0 address the lane reads with docker inspect.
@@ -611,7 +614,7 @@ services:
       - mariadb114b:/var/lib/mysql
 
   # ---- MariaDB Galera (wsrep_gtid_mode: the GTID state is cluster-continuous) --------------------
-  # 3 x mariadb:11.4.13 (the LTS pin of mariadb114) with the galera-4 provider the image ships at
+  # 3 x mariadb:11.4.14 (the LTS pin of mariadb114) with the galera-4 provider the image ships at
   # /usr/lib/galera/libgalera_smm.so. The four settings that make node-to-node resume work are
   # wsrep_on + wsrep_gtid_mode=ON + a fixed wsrep_gtid_domain_id + log_replica_updates: with them
   # every node's gtid_binlog_state carries the cluster's transactions under one domain-server, so a
@@ -622,7 +625,7 @@ services:
   # <node2>:3306. SST (mariabackup) is what costs the real minute here.
   galera114-1:
     <<: *mariadb-common
-    image: mariadb:11.4.13
+    image: mariadb:11.4.14
     profiles: [cluster]
     # docker0, not a per-project network: see the cluster-family header above. The nodes
     # address each other by the docker0 address the lane reads with docker inspect.
@@ -659,7 +662,7 @@ services:
 
   galera114-2:
     <<: *mariadb-common
-    image: mariadb:11.4.13
+    image: mariadb:11.4.14
     profiles: [cluster]
     # docker0, not a per-project network: see the cluster-family header above. The nodes
     # address each other by the docker0 address the lane reads with docker inspect.
@@ -696,7 +699,7 @@ services:
 
   galera114-3:
     <<: *mariadb-common
-    image: mariadb:11.4.13
+    image: mariadb:11.4.14
     profiles: [cluster]
     # docker0, not a per-project network: see the cluster-family header above. The nodes
     # address each other by the docker0 address the lane reads with docker inspect.
@@ -780,7 +783,7 @@ services:
   # authorizes SST from XTRADB_INTERNAL_HASH_KEY, which is why that key is shared by the three nodes.
   pxc84-1:
     <<: *mysql-common
-    image: percona/percona-xtradb-cluster:8.4.11-12.1@sha256:1a93f0a886a23872f3fc97858ff3dc7c17664a77336a8c8f31de9e2b29c70907
+    image: percona/percona-xtradb-cluster:8.4.11-12.1@sha256:4e08dbc7019dad8340bcc29cf7ad214c9e2f082dba7868eabe98e42190453ef6
     profiles: [cluster]
     # docker0, not a per-project network: see the cluster-family header above. The nodes
     # address each other by the docker0 address the lane reads with docker inspect.
@@ -829,7 +832,7 @@ services:
 
   pxc84-2:
     <<: *mysql-common
-    image: percona/percona-xtradb-cluster:8.4.11-12.1@sha256:1a93f0a886a23872f3fc97858ff3dc7c17664a77336a8c8f31de9e2b29c70907
+    image: percona/percona-xtradb-cluster:8.4.11-12.1@sha256:4e08dbc7019dad8340bcc29cf7ad214c9e2f082dba7868eabe98e42190453ef6
     profiles: [cluster]
     # docker0, not a per-project network: see the cluster-family header above. The nodes
     # address each other by the docker0 address the lane reads with docker inspect.
@@ -878,7 +881,7 @@ services:
 
   pxc84-3:
     <<: *mysql-common
-    image: percona/percona-xtradb-cluster:8.4.11-12.1@sha256:1a93f0a886a23872f3fc97858ff3dc7c17664a77336a8c8f31de9e2b29c70907
+    image: percona/percona-xtradb-cluster:8.4.11-12.1@sha256:4e08dbc7019dad8340bcc29cf7ad214c9e2f082dba7868eabe98e42190453ef6
     profiles: [cluster]
     # docker0, not a per-project network: see the cluster-family header above. The nodes
     # address each other by the docker0 address the lane reads with docker inspect.
@@ -1116,7 +1119,7 @@ volumes:
   mariadb118:
   mariadb123:
   mariadb130:
-  mariadb131-rc:
+  mariadb131:
   mariadb132-pre:
   # cluster families (profile `cluster`): the async pairs, then Galera / PXC / GR, three each.
   mysql84a:
@@ -1137,4 +1140,4 @@ volumes:
   pg16:
   pg17:
   pg18:
-  pg19rc2:
+  pg19:

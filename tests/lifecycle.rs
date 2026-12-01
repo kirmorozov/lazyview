@@ -1786,40 +1786,6 @@ fn lifecycle_ops_run_restricted_user() {
     });
 }
 
-/// A connection for the account work of [`lifecycle_ops_run_restricted_user`], with
-/// `lock_wait_timeout` bounded: these statements take the server-wide ACL / global DDL lock,
-/// so with the suite's 2 threads one can be queued behind another scenario's DDL, and the
-/// server default (a year) would let that eat the scenario's whole budget.
-async fn account_conn(db: &Db) -> Result<mysql_async::Conn> {
-    let mut c = db.conn().await?;
-    account_stmt(&mut c, "SET SESSION lock_wait_timeout = 120").await?;
-    Ok(c)
-}
-
-/// One account-management statement (`CREATE USER` / `GRANT` / `DROP USER`) or the session
-/// setting that makes waiting for them bounded. A statement queued behind a concurrent
-/// scenario's DDL comes back as a lock-wait timeout (1205) or a deadlock (1213): retried,
-/// with a short backoff. Any other error, or a timeout that survives every attempt, is
-/// returned with the statement in its context.
-async fn account_stmt(c: &mut mysql_async::Conn, sql: &str) -> Result<()> {
-    use mysql_async::prelude::Queryable;
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        match c.query_drop(sql).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let e = anyhow::Error::from(e);
-                if matches!(server_code(&e), Some(1205 | 1213)) && attempt < 12 {
-                    tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
-                    continue;
-                }
-                return Err(e).context(format!("account statement: {sql}"));
-            }
-        }
-    }
-}
-
 /// One interval of a fabricated consumed set, in the flavor's own spelling: `uuid:interval` on the
 /// MySQL family, `domain-server-seq` on MariaDB — the shape a server with a hole after nearly every
 /// transaction gives its consumed state.
@@ -2758,10 +2724,13 @@ fn lifecycle_setup_refuses_and_migrates_a_narrow_cursor_column() {
         let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         eng.wait_caught_up(&mut c, t_catchup()).await?;
-        let log = common::engineproc::tail_lines(&eng.log_path, 400);
+        // Written once, when the stream opens: read forward through the run's log, not its tail,
+        // which the catch-up has long logged past (issue #438).
+        let opened = format!("streaming binlog position={from}");
         ensure!(
-            log.contains(&format!("streaming binlog position={from}")),
-            "the restarted run did not start from the cursor the row held ({from}); its log says:\n{log}"
+            common::engineproc::first_line_with(&eng.log_path, &opened, &mut 0).is_some(),
+            "the restarted run did not start from the cursor the row held ({from}); its log ends:\n{}",
+            common::engineproc::tail_lines(&eng.log_path, 400)
         );
         verify(
             &ctx,
@@ -2933,11 +2902,12 @@ fn lifecycle_resumes_from_a_cursor_behind_the_applied_position() {
         eng.wait_caught_up(&mut c, t_catchup()).await?;
         // The re-read really happened: the stream opened where the row's cursor said, not where the
         // server had got to.
-        let log = common::engineproc::tail_lines(&eng.log_path, 400);
+        let opened = format!("streaming binlog position={stale_pos}");
         ensure!(
-            log.contains(&format!("streaming binlog position={stale_pos}")),
+            common::engineproc::first_line_with(&eng.log_path, &opened, &mut 0).is_some(),
             "the restarted run did not start from the stale cursor's {stale_pos}, so it never \
-             re-read what it had already applied; its log says:\n{log}"
+             re-read what it had already applied; its log ends:\n{}",
+            common::engineproc::tail_lines(&eng.log_path, 400)
         );
         verify(
             &ctx,

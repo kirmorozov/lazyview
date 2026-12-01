@@ -602,11 +602,16 @@ impl<F: FencingRow> LockSession<PgAdvisory<F>> {
                     continue;
                 }
             }
+            // The gauge is published before the line below (#437's rule, see
+            // [`Metrics::set_and_report`]): that line is how an operator learns this instance has
+            // become the hot standby, and `/metrics` must already answer `standby = 1` when the
+            // line can be read — the health probe's own role comes from this gauge. Kept per poll,
+            // as it was.
+            Metrics::set(&metrics.gauges.standby, 1);
             if !logged {
                 info!("the leadership lock of schema `{schema}` (LAZYVIEW_INSTANCE_ID={instance_id}) is held by another instance; waiting out its lease and taking over then");
                 logged = true;
             }
-            Metrics::set(&metrics.gauges.standby, 1);
             metrics.beat();
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
@@ -734,6 +739,24 @@ impl<B: LockBackend> LockSession<B> {
     pub fn session_mut(&mut self) -> Option<&mut B::Session> {
         self.session.as_mut()
     }
+
+    /// A session that already holds the lock, on any backend: what `open` and
+    /// `open_control_store` return once they have taken it, for the engine's lock-task tests to
+    /// drive through the beat task with a scripted backend (#444).
+    #[cfg(test)]
+    pub(crate) fn held(
+        backend: B,
+        session: B::Session,
+        beat_timeout: Duration,
+        leadership: Leadership,
+    ) -> Self {
+        LockSession {
+            backend,
+            session: Some(session),
+            beat_timeout,
+            leadership,
+        }
+    }
 }
 
 /// Blocks (as hot standby) until this process holds the lock, then bumps the fencing epoch.
@@ -785,11 +808,12 @@ async fn acquire_with_setup(
             }
             Err(e) => return Err(e),
         }
+        // Published before the standby line below, same rule as the takeover wait above (#437).
+        Metrics::set(&metrics.gauges.standby, 1);
         if !logged {
             info!("another lazyview instance (LAZYVIEW_INSTANCE_ID={instance_id}) is active on schema `{schema}`; standing by and taking over if it stops");
             logged = true;
         }
-        Metrics::set(&metrics.gauges.standby, 1);
         metrics.beat();
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}

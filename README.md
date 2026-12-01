@@ -1,6 +1,6 @@
 # lazyview
 
-Materialized views for MySQL, Percona Server and MariaDB, with PostgreSQL 14–18 as a target. You
+Materialized views for MySQL, Percona Server and MariaDB, with PostgreSQL 14–19 as a target. You
 store a view definition (a `SELECT`) in a table. lazyview, a small Rust service that reads the
 binlog as a replica, materializes it as a real table — an InnoDB table on the source server or on
 another MySQL-family one, a plain table in a PostgreSQL target's schema — and keeps it up to date
@@ -60,13 +60,13 @@ docker run -d --name lazyview --restart unless-stopped \
 ```
 
 On Kubernetes the two runs are still one copy-paste step: the
-[base manifest](deploy/k8s/base/deployment.yaml) runs `lazyview setup` in a `setup` initContainer
-before the service container, on every pod start — that is also the upgrade step
+[Helm chart](deploy/helm/lazyview) runs `lazyview setup` in a `setup` initContainer
+(`setup.enabled`) before the service container, on every pod start — that is also the upgrade step
 ([Kubernetes](docs/kubernetes.md#deploy)).
 
 ```sh
-cp -r deploy/k8s/overlays/example deploy/k8s/overlays/prod   # set the Secret, then:
-kubectl apply -k deploy/k8s/overlays/prod                     # the setup initContainer runs step 2 first
+helm install lazyview deploy/helm/lazyview -n lazyview   # create the Secret first;
+                                                         # the setup initContainer runs step 2 first
 ```
 
 Releases are tagged `X.Y.Z`, `X.Y` and `latest`; `edge` is built from every push to `main` and may
@@ -162,7 +162,7 @@ file or an unknown scheme stops startup with the variable named; a resolved valu
 **Health endpoint.** It binds to loopback by default, because it describes the workload
 (`/metrics`, `/stats`). **Upgrading from any earlier release: containers must now set
 `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` explicitly** to keep serving it to the host or the pod network
-(the published image and `deploy/k8s` already do). A connection to any server without TLS logs one
+(the published image and the chart already do). A connection to any server without TLS logs one
 warning naming the variable that turns it on (`LAZYVIEW_TLS`, or the target's own `…_TLS`).
 
 ## Supported servers
@@ -174,15 +174,15 @@ view can be materialized on several targets at once
 
 | role | families and versions, each tested on every change |
 |---|---|
-| source | MySQL 8.0, 8.4, 9.7, 26.10; Percona Server 8.4, 9.7; MariaDB 10.6, 10.11, 11.4, 11.8, 12.3, 13.0 |
-| target | the same families and versions, plus PostgreSQL 14–18 |
+| source | MySQL 8.0, 8.4, 9.7, 26.10; Percona Server 8.4, 9.7; MariaDB 10.6, 10.11, 11.4, 11.8, 12.3, 13.0 and 13.1 |
+| target | the same families and versions, plus PostgreSQL 14–19 |
 
 Every major line a vendor supports is in the source list (the oldest included) plus the latest GA;
 MySQL 8.0 and MariaDB 10.6 are community-EOL and kept because AWS still runs them. The MySQL-family
-lines are tested on Amazon RDS and Aurora MySQL as well. The published pre-releases (MariaDB 13.1
-RC, 13.2 preview, PostgreSQL 19 RC) are tested as advisory: tested, not supported. PostgreSQL is a
-target only: the source stays MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is
-refused at startup. Details and dates: [Server setup](docs/server-setup.md#supported-servers); for
+lines are tested on Amazon RDS and Aurora MySQL as well. The published pre-release (MariaDB 13.2
+RC) is tested as advisory: tested, not supported. PostgreSQL is a target only: the source stays
+MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is refused at startup. Details
+and dates: [Server setup](docs/server-setup.md#supported-servers); for
 a view whose tables live in PostgreSQL, the target's user and grants:
 [Server setup](docs/server-setup.md#postgresql-as-a-target).
 
@@ -199,7 +199,7 @@ https://github.com/kirmorozov/lazyview/issues?q=is:issue%20is:open%20label:%22kn
 * [Configuration](docs/configuration.md): every environment variable, TLS.
 * [Writing views](docs/views.md): definitions, incremental and full mode, joins, targets, metadata.
 * [Operations](docs/operations.md): Docker, health, metrics, logs, restarts, troubleshooting.
-* [Kubernetes](docs/kubernetes.md): kustomize manifests, probes, rollouts.
+* [Kubernetes](docs/kubernetes.md): the Helm chart, probes, rollouts.
 * [Internals](docs/internals.md): units, de-duplication, diff writes, resume.
 * [Comparison](docs/comparison.md): similar projects and when not to use lazyview.
 * [Development](docs/development.md): building, tests, the container image, CI.

@@ -383,6 +383,33 @@ impl Metrics {
         c.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// Sets a gauge and only then runs `record`, which is the caller's own line about the state the
+    /// gauge now shows. The order is a rule, not a style choice: a line is a witness other code
+    /// waits on. The chaos scenario of issue #437 waits for the engine's
+    /// `no binlog event or heartbeat` line and then reads the `streaming` gauge, and whoever alerts
+    /// on such a line scrapes `/metrics` right after. A line published while the metric still
+    /// carries the old state tells both that the engine is doing the thing it has just said it
+    /// stopped doing — which is what made main red at run 46393924884: the CI runner descheduled
+    /// the reader between the line and the store, and the scenario read a verdict about a dead dump
+    /// stream beside a gauge still saying `streaming`, and called a landed fault a missing one.
+    ///
+    /// Use it for every line that reports a gauge's change of state; a gauge written with no line
+    /// beside it needs only [`Self::set`]. `record` is a line, not a computation: it takes nothing
+    /// and its result is discarded.
+    pub fn set_and_report(g: &AtomicU64, v: u64, record: impl FnOnce()) {
+        Self::set(g, v);
+        record();
+    }
+
+    /// The same rule as [`Self::set_and_report`] for a counter a line of the engine's names: a
+    /// reader who saw the line and goes to `/metrics` for the number must find it moved (`target
+    /// caught up` and `target_catchups`, whose two sites a scenario's witness line already reads
+    /// beside the counter).
+    pub fn add_and_report(c: &AtomicU64, n: u64, record: impl FnOnce()) {
+        Self::add(c, n);
+        record();
+    }
+
     /// Binlog position up to which every change has been applied to the views.
     pub fn applied(&self) -> Option<Position> {
         lock(&self.applied).clone()
@@ -407,5 +434,30 @@ mod tests {
         assert!(r.is_err() && m.is_poisoned());
         *lock(&m) += 1;
         assert_eq!(*lock(&m), 2);
+    }
+
+    /// The rule both `_and_report` helpers exist for (issue #437, main red at run 46393924884): a
+    /// line the caller writes is a witness other code waits on — a chaos scenario waits for the
+    /// engine's line and then reads the metric it reports, and `/metrics` is scraped right after an
+    /// alert — so the metric has to carry the new value *while* the line runs, not a statement
+    /// later. Tested here, where the rule lives, because the two helpers are the only sanctioned
+    /// way to write such a line.
+    #[test]
+    fn a_report_sees_the_value_it_reports() {
+        let m = Metrics::default();
+        Metrics::set(&m.gauges.streaming, 1);
+        let seen = std::cell::Cell::new(u64::MAX);
+        Metrics::set_and_report(&m.gauges.streaming, 0, || {
+            seen.set(Metrics::get(&m.gauges.streaming))
+        });
+        assert_eq!(seen.get(), 0, "the line ran before the gauge moved");
+        assert_eq!(Metrics::get(&m.gauges.streaming), 0);
+
+        let seen = std::cell::Cell::new(u64::MAX);
+        Metrics::add_and_report(&m.target_catchups, 1, || {
+            seen.set(Metrics::get(&m.target_catchups))
+        });
+        assert_eq!(seen.get(), 1, "the line ran before the counter moved");
+        assert_eq!(Metrics::get(&m.target_catchups), 1);
     }
 }
