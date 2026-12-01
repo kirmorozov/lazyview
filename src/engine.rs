@@ -2931,12 +2931,65 @@ fn stop_fencing(fencing: &mut Option<JoinHandle<usize>>) {
 /// writes in flight are fenced, because the lease — the server's clock, which we cannot read — may
 /// already be running out. `Lease::new` demands a lease of at least `4 x heartbeat` so that all of
 /// this, and one more beat to confirm the lock on the way back, ends before the lease does.
+///
+/// The task ends — and with it the session, which releases the named lock — only when the engine
+/// says its loop is over (`stop`: [`LockTask::stop`] after the cursor save at shutdown, or
+/// `LockTask`'s `Drop` on every other way out: an error, a panic, a dropped engine). The shutdown
+/// signal does NOT end it (#438): the engine is still writing after that signal — the start's
+/// forced save, the final flush, the cursor save at shutdown — and a lock released there let a
+/// standby, or an instance that was starting, take over and bump the epoch under a leader that
+/// had not written its last. The signal keeps the one job it had that is not the lock's: a fence
+/// still running is not waited for by a process that is leaving.
+///
+/// A panic in the task is the one way out that leaves the engine running, and the session is
+/// this function's, not the beat loop's, so that way out still keeps the order a takeover keeps:
+/// the gates close (`Fenced`, which also stops the engine at its next check), the writes in
+/// flight are ended through the fence, and only then does the session go. Before, the panic
+/// dropped the session, and the lock with it, under gates that still read `Active`: nothing holds
+/// this task's handle, and a dropped `watch` sender leaves its last value standing.
 async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
     mut d: D,
     heartbeat: Duration,
     metrics: Arc<Metrics>,
     state: watch::Sender<LeaderState>,
     fence: Arc<F>,
+    shutdown: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+) {
+    let beats = std::panic::AssertUnwindSafe(beat_until_stop(
+        &mut d, heartbeat, &metrics, &state, &fence, shutdown, stop,
+    ));
+    if let Err(p) = futures_util::FutureExt::catch_unwind(beats).await {
+        let why = format!(
+            "the leadership lock's own task panicked ({}) with the lock still ours",
+            panic_text(p.as_ref())
+        );
+        error!("{why}; every write gate closes and the writes in flight are ended before the lock is released");
+        publish_leader(&state, LeaderState::Fenced(why));
+        quarantine_writes(&mut None, &fence).await;
+    }
+    // `d` goes here, and the session with it: the named lock is released now and not before.
+}
+
+/// What a caught panic said, for its log line: `panic!` carries a `&str` or a formatted `String`.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s
+    } else {
+        "no message"
+    }
+}
+
+/// [`run_lock_beat`]'s beat loop. It borrows the session, so however it ends — `stop`, a fence,
+/// or a panic — the session outlives it.
+async fn beat_until_stop<D: LockBeat, F: WriteFence>(
+    d: &mut D,
+    heartbeat: Duration,
+    metrics: &Metrics,
+    state: &watch::Sender<LeaderState>,
+    fence: &Arc<F>,
     mut shutdown: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -2949,16 +3002,17 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
     // beat period passes; outside one, `tokio::time::Instant` is the very instant `std` reads.
     let mut last_ok = tokio::time::Instant::now();
     let mut fencing: Option<JoinHandle<usize>> = None;
+    let mut watch_shutdown = true;
     loop {
         match d.beat().await {
             Ok(Beat::Held) => {
                 metrics.leader_beat_ok();
                 last_ok = tokio::time::Instant::now();
-                publish_leader(&state, LeaderState::Active);
+                publish_leader(state, LeaderState::Active);
             }
             Ok(Beat::Taken(why)) => {
-                quarantine_writes(&mut fencing, &fence).await;
-                fence_leader(&metrics, &state, why);
+                quarantine_writes(&mut fencing, fence).await;
+                fence_leader(metrics, state, why);
                 return;
             }
             Err(e) => {
@@ -2972,7 +3026,7 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                 // rejoin. The rejoin is itself bounded below, but this check fires the `Uncertain`
                 // transition on time wherever the rejoin happens to be (lv-super ruling 1, A-06).
                 if last_ok.elapsed() >= uncertain_after {
-                    hold_writes(&metrics, &state, &fence, &mut fencing, uncertain_after);
+                    hold_writes(metrics, state, fence, &mut fencing, uncertain_after);
                 }
                 // A rejoin whose session statements cannot be answered must not stall the beat task
                 // (it is the task that is supposed to notice the lease ending). Each statement is
@@ -2982,7 +3036,7 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                     Ok(Ok(())) => {
                         metrics.leader_beat_ok();
                         last_ok = tokio::time::Instant::now();
-                        publish_leader(&state, LeaderState::Active);
+                        publish_leader(state, LeaderState::Active);
                         info!("leadership lock: session re-opened, the lock and epoch confirmed; still the active instance");
                     }
                     // The lock server is away (or a rejoin statement went unanswered): the lease is
@@ -3008,8 +3062,8 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
                     // The lock answered and said this instance is the replaced one (the lock is held
                     // elsewhere, or the epoch moved while we were away): fence and stop.
                     Ok(Err(e)) => {
-                        quarantine_writes(&mut fencing, &fence).await;
-                        fence_leader(&metrics, &state, format!("{e:#}"));
+                        quarantine_writes(&mut fencing, fence).await;
+                        fence_leader(metrics, state, format!("{e:#}"));
                         return;
                     }
                 }
@@ -3018,15 +3072,20 @@ async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
         // The bound, checked once per pass: a beat that hung until its timeout answered nothing
         // either, and the time it hung for counts towards this. One answered beat resets it.
         if last_ok.elapsed() >= uncertain_after {
-            hold_writes(&metrics, &state, &fence, &mut fencing, uncertain_after);
+            hold_writes(metrics, state, fence, &mut fencing, uncertain_after);
         }
         tokio::select! {
             _ = tokio::time::sleep(heartbeat) => {}
-            _ = shutdown.changed() => if *shutdown.borrow() {
-                stop_fencing(&mut fencing);
-                return
+            // The process is leaving: a fence still running is not worth its wait. The lock is
+            // NOT released here — the engine still writes until `stop` (#438). A closed shutdown
+            // channel is watched no more (`changed()` would answer it at once, every turn).
+            r = shutdown.changed(), if watch_shutdown => match r {
+                Ok(()) if *shutdown.borrow() => stop_fencing(&mut fencing),
+                Ok(()) => {}
+                Err(_) => watch_shutdown = false,
             },
-            // The engine went: release the lock rather than hold it until the lease does.
+            // The engine's loop is over (or the engine went): release the lock now rather than
+            // hold it until the lease does.
             _ = stop.changed() => {
                 stop_fencing(&mut fencing);
                 return
@@ -8211,45 +8270,93 @@ impl Engine {
     /// matched only against `def_id` then finds no slot (or another one), `done` is never set, and
     /// nothing ever asks for that report again: the version stays in flight forever, `live_begin`
     /// defers every later rebuild to it, and the targets that answer every write keep the rows of
-    /// the last swap. Both ways the report is dropped: only the second one says so.
+    /// the last swap. Both ways the report is dropped; what the two ways cost is
+    /// [`Engine::apply_build_report`]'s decision, and the engine only marks the round that took a
+    /// report dirty, so the swap that report authorises runs at once.
     fn on_build_done(&mut self, done: BuildDone) {
-        let i = self.slots.iter().position(|s| {
-            s.next
-                .as_ref()
-                .is_some_and(|n| n.generation == done.generation)
-        });
+        if Self::apply_build_report(&mut self.slots, &self.metrics, done) {
+            self.first_dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// [`Engine::on_build_done`]'s decision over one report — the version it belongs to, the log line
+    /// that says so, and the counter behind that line — pure over the slots and the counters, so the
+    /// abandon-then-late-report rule of #429 is testable without a build or a server, as
+    /// [`Engine::report_is_lost`] is the state machine of a lost report. `true`: the version waiting
+    /// for it took it (its `done`, so the next round swaps); `false`: nothing in flight carried this
+    /// generation, and nothing was owed by it.
+    fn apply_build_report(slots: &mut [Slot], metrics: &Metrics, done: BuildDone) -> bool {
+        let (def_id, generation) = (done.def_id, done.generation);
+        let built = done.result.is_ok();
+        let i = slots
+            .iter()
+            .position(|s| s.next.as_ref().is_some_and(|n| n.generation == generation));
         match i {
             Some(i) => {
-                let slot_def = self.slots[i].def_id;
-                let n = self.slots[i].next.as_mut().unwrap();
-                let name = n.name.clone();
-                let moved = slot_def != done.def_id;
+                let n = slots[i].next.as_mut().unwrap();
+                let view = n.name.clone();
+                let swapping = n.swapping;
+                let moved = slots[i].def_id != def_id;
                 n.done = Some(done.result);
                 n.lost = None;
-                self.first_dirty.get_or_insert_with(Instant::now);
                 debug!(
-                    view = %name,
-                    generation = done.generation,
-                    swapping = n.swapping,
-                    def_id = done.def_id,
+                    view = %view,
+                    generation,
+                    swapping,
+                    def_id,
                     "build report applied"
                 );
                 if moved {
                     // The case the `def_id` lookup used to lose silently: same version, the slot
                     // has moved on to another definition id since the build started.
-                    warn!(view = %name, generation = done.generation, def_id = done.def_id,
-                        slot_def_id = slot_def,
+                    warn!(view = %view, generation, def_id, slot_def_id = slots[i].def_id,
                         "the build report names the definition this version started on, which \
                          the slot no longer has; applied to the version by its generation");
                 }
+                true
             }
-            None => warn!(
-                def_id = done.def_id,
-                generation = done.generation,
-                "the build report belongs to no version in flight: nothing waits for it (its \
-                 changes were returned to the live version when the build was abandoned or the \
-                 slot was retired)"
-            ),
+            None => {
+                // An expected event, not a fault (#429), and the soak's no-WARN oracle is right to
+                // hold the line at WARN for everything else: this one asks nothing of an operator.
+                // The version that waited for the report is gone, and each of the three ways it can
+                // go leaves nothing owed behind:
+                //
+                // * the build the source DDL replaced (all three sightings of #429 were this one,
+                //   seconds after the soak's `source_ddl` event): `replan_slot(freeze)` freezes the
+                //   live version and `start_next` replaces the in-flight one. Until that freeze the
+                //   reader fed EVERY change to both versions — `rebuild_routes` gives a table's rows
+                //   to the live version and to the one in flight — so the live copy of what this
+                //   buffer held is in the live version itself; and a whole rebuild is what replaces
+                //   it, reading the view from the source at a position at or after every change the
+                //   engine had already read, which is what makes the buffer redundant rather than
+                //   lost. `pending_floor` waits for the version in flight all along, so the saved
+                //   position never passed those changes for the view either.
+                // * a build that failed or was dropped for its byte budget: `next_failed` and
+                //   `drop_catch_up_builds` gave the buffer back to the live version with
+                //   [`Version::take_back`] before this report was ever due (a buffered change is
+                //   never simply dropped, #214 — what `take_back` owes is pinned by
+                //   `a_round_that_applied_its_buffer_leaves_no_replay_position` and
+                //   `a_build_that_buffered_nothing_takes_no_position_back` below).
+                // * a slot whose definition was removed: `retire_slot` dropped it and its build, and
+                //   nobody is left to wait for anything.
+                //
+                // Nothing is applied twice either. A generation names one version ever for the life
+                // of this engine (`start_next` bumps it once per build, and a version keeps it across
+                // its off-loop swap), so a report that finds no slot with this generation could not
+                // have been the report of a build still in flight — writing it to some other version
+                // would be the real defect. The counter is what `/metrics` shows for the window; the
+                // debug line is what the engine log keeps.
+                Metrics::add(&metrics.late_build_reports, 1);
+                debug!(
+                    def_id,
+                    generation,
+                    built,
+                    "the build report belongs to no version in flight: nothing waits for it (its \
+                     changes were returned to the live version when the build was abandoned or the \
+                     slot was retired)"
+                );
+                false
+            }
         }
     }
 
@@ -13673,31 +13780,45 @@ async fn build_task(
                 continue;
             }
             match prepare_target(spec, &name, &layout, batch, &metrics).await {
-                Ok((c, w)) => conns.push((c, spec.schema.clone(), w)),
+                Ok((c, w)) => conns.push((c, spec.schema.clone(), w, spec)),
                 Err(e) => failed.push((spec.target.clone(), e)),
             }
         }
         if !conns.is_empty() {
             let mut bt: Vec<BuildTarget> = Vec::new();
-            for (c, s, w) in conns.iter_mut() {
+            for (c, s, w, _) in conns.iter_mut() {
                 bt.push(BuildTarget {
                     conn: c,
                     schema: s.clone(),
                     write: *w,
                 });
             }
-            let n = mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
-            debug!(view = %name, rows = n, "build finished");
+            let filled =
+                mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
+            drop(bt);
+            debug!(view = %name, rows = filled.rows, "build finished");
+            // A target whose own INSERT failed is that target's failure, as a target the loop
+            // above could not prepare is (#439): reported, left out of the swap, and the view goes
+            // live on the rest — a maintained Full-mode target then lags the whole view (#214)
+            // instead of taking the build, and the view on every healthy target, down with it.
+            let mut out = filled.failed;
+            out.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (k, e) in out {
+                // Dropped, not disconnected: a polite QUIT on a link that just failed could wait on
+                // it, and the old `?` exit dropped these connections the same way.
+                let (c, _, _, spec) = conns.remove(k);
+                drop(c);
+                failed.push((
+                    spec.target.clone(),
+                    e.context(format!("filling the shadow table on target {}", spec.target)),
+                ));
+            }
         }
         // `swap`: swap the shadow tables in right away. A target where that fails is left to
         // the engine, which swaps (and retries) the rest as for any build.
         let mut swapped = Vec::new();
         let mut lock_wait = Vec::new();
-        for ((c, ts, _), spec) in conns.iter_mut().zip(
-            targets
-                .iter()
-                .filter(|s| !failed.iter().any(|(t, _)| *t == s.target)),
-        ) {
+        for (c, ts, _, spec) in conns.iter_mut() {
             if !swap || leader_holds(&leader) {
                 // The same gate as the swap task and the loop's tail (ruling 2, A-06): the rename a
                 // swap performs is a write to a target, and an instance that cannot prove the lock
@@ -13727,7 +13848,7 @@ async fn build_task(
                 }
             }
         }
-        for (c, _, _) in conns {
+        for (c, _, _, _) in conns {
             let _ = c.disconnect().await;
         }
         if let Some(c) = ctrl {
@@ -13910,6 +14031,8 @@ mod lock_task_tests {
         Taken,
         /// No answer within the beat's bound: the session is gone and `rejoin` is due.
         Lost,
+        /// The beat panics: a bug in the task, with the lock still ours.
+        Panic,
     }
 
     /// What a rejoin after a lost session answers.
@@ -13933,6 +14056,30 @@ mod lock_task_tests {
         stop: Option<watch::Sender<bool>>,
         beats_done: Arc<AtomicUsize>,
         rejoins_done: Arc<AtomicUsize>,
+        /// What the write gates read, for the record of the release.
+        gate: watch::Receiver<LeaderState>,
+        /// Filled when the session is dropped: the moment the named lock is released.
+        released: Arc<std::sync::Mutex<Option<Released>>>,
+    }
+
+    /// The release of the named lock, seen from the session's side: when it was dropped and what
+    /// stood around it. The log has no line for it (a lock goes with its session), so the tests
+    /// read it here.
+    #[derive(Debug, Clone)]
+    struct Released {
+        /// The engine had said its loop is over (the script's stop) before the session went.
+        after_stop: bool,
+        /// What the write gates read as the session went.
+        gate: LeaderState,
+    }
+
+    impl Drop for Scripted {
+        fn drop(&mut self) {
+            *self.released.lock().unwrap() = Some(Released {
+                after_stop: self.stop.is_none(),
+                gate: self.gate.borrow().clone(),
+            });
+        }
     }
 
     impl LockBeat for Scripted {
@@ -13951,6 +14098,7 @@ mod lock_task_tests {
                 Some(Script::Lost) => Err(anyhow!(
                     "the lock session did not answer a beat within 20 ms"
                 )),
+                Some(Script::Panic) => panic!("a bug in the lock's beat"),
             }
         }
 
@@ -13990,6 +14138,8 @@ mod lock_task_tests {
         fences: usize,
         /// Every state the task published, in order (the final one is `state`).
         published: Vec<LeaderState>,
+        /// When the session, and the named lock with it, went.
+        released: Released,
     }
 
     /// Runs the lock task over a script and reports what it left behind. The task ends by itself
@@ -14004,19 +14154,31 @@ mod lock_task_tests {
     /// it rather than hanging. `tokio`'s `test-util` (Cargo.toml's `[dev-dependencies]`) is what
     /// the paused clock needs; it reaches no release build.
     fn drive(beats: &[Script], rejoins: &[Rejoin]) -> Run {
+        drive_signalled(beats, rejoins, false)
+    }
+
+    /// [`drive`], with the process's shutdown signal raised before the task's first beat when
+    /// `shutdown` is set (the shape of a stop that arrives while the engine is still writing, #438).
+    fn drive_signalled(beats: &[Script], rejoins: &[Rejoin], shutdown: bool) -> Run {
         let (stop_tx, stop_rx) = watch::channel(false);
         let (beats_done, rejoins_done) =
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (tx, rx) = watch::channel(LeaderState::Active);
+        let released = Arc::new(std::sync::Mutex::new(None));
         let d = Scripted {
             beats: beats.iter().copied().collect(),
             rejoins: rejoins.iter().cloned().collect(),
             stop: Some(stop_tx),
             beats_done: beats_done.clone(),
             rejoins_done: rejoins_done.clone(),
+            gate: rx.clone(),
+            released: released.clone(),
         };
         let metrics = Arc::new(Metrics::default());
-        let (tx, rx) = watch::channel(LeaderState::Active);
-        let (_sd, sd_rx) = watch::channel(false);
+        let (sd, sd_rx) = watch::channel(false);
+        if shutdown {
+            sd.send(true).expect("the task's receiver is alive");
+        }
         let stops = Arc::new(AtomicUsize::new(0));
         let published = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -14067,6 +14229,7 @@ mod lock_task_tests {
         );
         let state = (*rx.borrow()).clone();
         let states = std::mem::take(&mut *published.lock().unwrap());
+        let released = released.lock().unwrap().take();
         Run {
             state,
             metrics,
@@ -14074,6 +14237,7 @@ mod lock_task_tests {
             rejoins: rejoins_done.load(Ordering::Relaxed),
             fences: stops.load(Ordering::Relaxed),
             published: states,
+            released: released.expect("the task's end drops the session"),
         }
     }
 
@@ -14124,6 +14288,65 @@ mod lock_task_tests {
             Metrics::get(&r.metrics.gauges.leader_last_beat_ok) > 0,
             "the beat marks the lock's own clock"
         );
+    }
+
+    /// #438: the shutdown signal does not end the lock task. The engine still writes after it — the
+    /// start's forced save, the final flush, the cursor save at shutdown — and a session dropped at
+    /// the signal released the lock to an instance that bumped the epoch under a leader with writes
+    /// to go: CI's `selftest_engines_answer_on_the_ports_they_report` (percona84, seed 122290864469)
+    /// stopped engine #0 while it was still starting, engine #2 took the lock with its first
+    /// `GET_LOCK` (no "standing by"), and engine #0's save read the epoch it no longer owned. In a
+    /// rolling restart the same release lets a standby write the targets beside a leader whose
+    /// final flush is still running. The task beats on through the signal and ends only with
+    /// `stop`, the engine's word that its last write is done.
+    #[test]
+    fn the_shutdown_signal_keeps_the_lock_until_the_engine_has_written_its_last() {
+        let r = drive_signalled(&[Script::Held, Script::Held, Script::Held], &[], true);
+        assert!(
+            r.released.after_stop,
+            "the session, and the named lock with it, went before the engine's stop: {:?}",
+            r.released
+        );
+        assert_eq!(
+            r.beats, 4,
+            "the lock session must be beaten through the shutdown signal until the engine's stop \
+             (three scripted beats and the one that ends the script); a task that returned at the \
+             signal dropped the session, and the named lock with it"
+        );
+        assert!(
+            matches!(r.state, LeaderState::Active),
+            "nothing was taken from us: {:?}",
+            r.state
+        );
+        assert_eq!(r.fences, 0, "and nothing was fenced");
+    }
+
+    /// The beat task's one way out that leaves the engine running: a panic in the task. It keeps
+    /// the order a takeover keeps — the gates close, the writes in flight are ended, and only then
+    /// does the session go — so the lock is never free while this instance can still write. The
+    /// state is `Fenced`, so the engine stops at its next check with the panic named.
+    #[test]
+    fn a_panic_in_the_lock_task_closes_the_gates_and_ends_the_writes_before_the_lock_goes() {
+        let r = drive(&[Script::Held, Script::Panic], &[]);
+        let why = match &r.state {
+            LeaderState::Fenced(why) => why.clone(),
+            other => panic!("a panicked lock task must leave the gates closed for good: {other:?}"),
+        };
+        assert!(
+            why.contains("panicked") && why.contains("a bug in the lock's beat"),
+            "the engine's fatal error names the panic: {why}"
+        );
+        assert_eq!(
+            r.fences, 1,
+            "the writes in flight are ended before the lock goes"
+        );
+        assert!(
+            matches!(r.released.gate, LeaderState::Fenced(_)),
+            "the session went while the gates still read {:?}: a free lock under an engine that \
+             still writes",
+            r.released.gate
+        );
+        assert_eq!(r.beats, 2);
     }
 
     /// The beat answers and the lock is someone else's: fenced at once, counted, and the reason
@@ -14855,6 +15078,225 @@ mod tests {
         l.take_back(owed, None);
         assert!(l.dirty.rebuild, "the ask itself is taken back");
         assert_eq!(l.since, Some(at), "and nothing lowered it");
+    }
+
+    /// A `tracing` layer that keeps the message of every WARN (and worse) the code under it writes.
+    /// The soak judges the engine by its log — an unexpected WARN fails the run
+    /// (`tests/common/soakcheck.rs::unexpected_warns`) — so a unit test that has to say "this path is
+    /// silent" needs the same judge, and for #429 the LEVEL of one line is the whole finding.
+    #[derive(Clone, Default)]
+    struct Warned(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Warned {
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// One event as one line: its `message` field, then its other fields (a WARN is found by the
+    /// message's text, as the soak's bucket scan finds it).
+    struct WarnMsg<'a>(&'a mut String);
+
+    impl tracing::field::Visit for WarnMsg<'_> {
+        fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+            if f.name() == "message" {
+                self.0.push_str(v);
+            }
+        }
+
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            if f.name() == "message" {
+                self.0.push_str(&format!("{v:?}"));
+            } else {
+                self.0.push_str(&format!(" {}={:?}", f.name(), v));
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().level() <= &tracing::Level::WARN {
+                let mut line = String::new();
+                event.record(&mut WarnMsg(&mut line));
+                self.0.lock().unwrap().push(line);
+            }
+        }
+    }
+
+    /// #429: three soak sightings, one window. The soak's `source_ddl` event changes a column the
+    /// views read, `replan_slot(freeze)` freezes the live version and `start_next` replaces the build
+    /// that is still running for it, and the finished build's report is read after that — a WARN the
+    /// soak's no-WARN oracle cannot attribute, for an event nothing waits for and nothing owes. Here
+    /// the same report is driven over the state the abandonment really leaves, and what must hold is
+    /// the state (nothing lost, nothing applied twice) and the LEVEL (counted, debug, silent).
+    #[test]
+    fn the_late_report_of_an_abandoned_build_loses_nothing_and_warns_nothing() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let owed = pos("binlog.000005", 500);
+        let warns = Warned::default();
+        let m = Metrics::default();
+        let late = |slots: &mut [Slot], generation: u64, def_id: u64| {
+            let warns = warns.clone();
+            let m = &m;
+            let done = BuildDone {
+                def_id,
+                generation,
+                result: Ok(Built {
+                    layout: layout(),
+                    failed: Vec::new(),
+                    swapped: Vec::new(),
+                    lock_wait: Vec::new(),
+                    cache: cascade::Cache::default(),
+                }),
+            };
+            tracing::subscriber::with_default(
+                tracing_subscriber::registry::Registry::default().with(warns),
+                move || Engine::apply_build_report(slots, m, done),
+            )
+        };
+
+        // A build of gen 41 is in flight for a view whose live version owes unit 7, and owes it from
+        // 5:500. The reader fed that change to BOTH versions — `rebuild_routes` gives a table's rows to
+        // the live version and to the one in flight — which is the premise the abandonment leans on.
+        let mut l = live(&p, false, Some(owed.clone()));
+        l.dirty.units.insert_int(7);
+        let mut n = next(&p, pos("binlog.000006", 600), Some(owed.clone()));
+        n.generation = 41;
+        n.dirty.units.insert_int(7);
+        let mut slots = [slot(Some(l), Some(n))];
+
+        // The source DDL's re-plan, as `replan_slot(freeze)` + `start_next` leave the slot: the live
+        // version frozen, the in-flight version taken (its task aborted, its shadow left to the new
+        // build, which reads the WHOLE view from the source at a position past 5:500).
+        slots[0].live.as_mut().unwrap().frozen = true;
+        let abandoned = slots[0].next.take().expect("a build was in flight");
+        assert_eq!(abandoned.generation, 41);
+        assert!(
+            slots[0]
+                .live
+                .as_ref()
+                .unwrap()
+                .dirty
+                .units
+                .contains(&[Datum::Int(7)]),
+            "the change the abandoned build held is one the live version holds too: a buffered \
+             change is never simply dropped (#214)"
+        );
+        assert_eq!(slots[0].live.as_ref().unwrap().since, Some(owed.clone()));
+
+        // Its report arrives now.
+        assert!(
+            !late(&mut slots, 41, 7),
+            "nothing in flight carries gen 41: the report is late, not applied"
+        );
+        assert_eq!(
+            m.snapshot().late_build_reports,
+            1,
+            "an expected event is counted: `/metrics` is where the window shows"
+        );
+        assert!(
+            warns.lines().is_empty(),
+            "the soak's oracle would fail the run for this line: {:?}",
+            warns.lines()
+        );
+        let l = slots[0].live.as_ref().unwrap();
+        assert!(slots[0].next.is_none(), "nothing waits for the report");
+        assert_eq!(
+            l.dirty.units.len(),
+            1,
+            "and the report applied nothing on its way past"
+        );
+        assert_eq!(l.since, Some(owed.clone()));
+
+        // The version that REPLACED it is now in flight, waiting for its own swap task's report (the
+        // state `finish_next` leaves). The late report of gen 41 must not be taken for that swap: an
+        // abandoned build's result applied to the version the view is about to be served from — its
+        // layout, its swapped set — is the defect the level must never hide.
+        let mut n = next(&p, pos("binlog.000007", 700), None);
+        n.generation = 42;
+        n.swapping = true;
+        slots[0].next = Some(n);
+        assert!(
+            !late(&mut slots, 41, 7),
+            "the late report of gen 41 is not the build in flight's"
+        );
+        let in_flight = slots[0].next.as_ref().unwrap();
+        assert!(
+            in_flight.done.is_none(),
+            "the swap of the build in flight is still its own task's to report"
+        );
+        assert!(in_flight.swapped.is_empty());
+        assert_eq!(m.snapshot().late_build_reports, 2);
+        assert!(
+            warns.lines().is_empty(),
+            "still silent: {:?}",
+            warns.lines()
+        );
+
+        // The slot retired (its definition removed, `retire_slot` dropped the view and its build):
+        // the same report of the same build, over no slot at all.
+        let mut no_slots: [Slot; 0] = [];
+        assert!(
+            !late(&mut no_slots, 41, 7),
+            "a retired slot waits for nothing"
+        );
+        assert_eq!(m.snapshot().late_build_reports, 3);
+        // The counter is what replaces the WARN, so it has to be visible where an operator looks,
+        // not merely incremented: `Metrics::counters` is the one list the `/metrics` endpoint
+        // renders (`src/health/prometheus.rs:17`), so this asserts the exposition, not the atom.
+        let on_endpoint: Vec<_> = m
+            .counters()
+            .into_iter()
+            .filter(|(name, _)| *name == "late_build_reports")
+            .collect();
+        assert_eq!(
+            on_endpoint,
+            vec![("late_build_reports", 3u64)],
+            "the counter that stands in for the WARN must be on the list /metrics renders"
+        );
+        assert!(
+            warns.lines().is_empty(),
+            "still silent: {:?}",
+            warns.lines()
+        );
+
+        // The judge does see what it is told to keep, and the paths that must speak still do: a
+        // report that belongs to the version in flight is applied at debug…
+        let mut n = next(&p, pos("binlog.000008", 800), None);
+        n.generation = 43;
+        let mut slots = [slot(Some(live(&p, false, None)), Some(n))];
+        assert!(
+            late(&mut slots, 43, 7),
+            "the version in flight carries gen 43: the report is its own"
+        );
+        assert!(slots[0].next.as_ref().unwrap().done.is_some());
+        assert_eq!(
+            m.snapshot().late_build_reports,
+            3,
+            "an applied report is not a late one"
+        );
+        assert!(
+            warns.lines().is_empty(),
+            "applied at debug: {:?}",
+            warns.lines()
+        );
+        // …and the one case of that which is a real finding, a report whose slot has moved on to
+        // another definition id, is still said out loud.
+        assert!(
+            late(&mut slots, 43, 99),
+            "applied by its generation, as the doc says"
+        );
+        let w = warns.lines();
+        assert_eq!(w.len(), 1, "the moved version is still a WARN: {w:?}");
+        assert!(
+            w[0].contains("no longer has"),
+            "the WARN the def_id lookup used to lose: {w:?}"
+        );
     }
 
     /// The memory estimate of a change buffer counts every kind of entry at its size.

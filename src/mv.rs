@@ -762,7 +762,41 @@ pub struct BuildTarget<'a> {
     pub write: WriteOpts,
 }
 
+/// Why a build's fill stopped on the leadership gate, in the one wording every refusal of this gate
+/// shares: the words are the engine's [`crate::engine::LEADER_HOLD_WORDS`], so the sites cannot drift
+/// from what `is_leader_hold` matches (the engine's unit test
+/// `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds them). That match is what
+/// keeps a refusal out of `Lag::failures`, which reports a peer that does not answer and takes a
+/// healthy target down at `LAG_MAX_FAILURES`.
+pub(crate) fn fill_hold(name: &str, at: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}; the fill of `{name}` {at}",
+        crate::engine::LEADER_HOLD_WORDS
+    )
+}
+
+/// What [`fill`] did: the rows it read, and the targets whose OWN writes failed on the way —
+/// their index in the `targets` it was given, with the error. Each of those is that target's
+/// failure alone, exactly like a target the build task could not prepare: the build reports it,
+/// and the view goes live on the rest (issue #439).
+pub struct Filled {
+    pub rows: u64,
+    pub failed: Vec<(usize, anyhow::Error)>,
+}
+
 /// Fills each target's shadow table from one streaming, non-locking read of the source.
+///
+/// A failure is the fill's only when every target shares it: the source read, and the leadership
+/// gate. A target whose own statement fails (its link is cut mid-fill, its server refuses the
+/// INSERT) is set aside with its error in [`Filled::failed`], and the fill goes on for the others
+/// — the contract the build task already keeps for a target it cannot prepare ("one that fails is
+/// reported, the others built"). Before #439 one target's INSERT error failed the whole build: a
+/// routine rebuild of a Full-mode view whose `t1` link dropped mid-fill ended the view in `error` on
+/// EVERY target (the healthy ones included) and turned the maintained `t1` into a `Down` target the
+/// next re-plan rebuilt onto, instead of the lagging target that owes the whole view (#214) — and a
+/// `Down` target pins no position, so `applied()` passed changes `t1` did not have (CHAOS-mysql80,
+/// seed 667477900067: `w_union_kinds` on t1 at 56 rows of 126 after the catch-up). When every target
+/// has failed there is nothing left to write: the fill ends with the first error, as before.
 ///
 /// `hold` is the engine's one leadership gate (the build task's `leader_holds`, handed over as a
 /// closure so this module stays free of the lock's types). It is asked once before the read and again
@@ -777,19 +811,6 @@ pub struct BuildTarget<'a> {
 /// the catch-up runs again once the lock answers.
 ///
 /// [`leader_holds`]: crate::engine::leader_holds
-/// Why a build's fill stopped on the leadership gate, in the one wording every refusal of this gate
-/// shares: the words are the engine's [`crate::engine::LEADER_HOLD_WORDS`], so the sites cannot drift
-/// from what `is_leader_hold` matches (the engine's unit test
-/// `our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer` binds them). That match is what
-/// keeps a refusal out of `Lag::failures`, which reports a peer that does not answer and takes a
-/// healthy target down at `LAG_MAX_FAILURES`.
-pub(crate) fn fill_hold(name: &str, at: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{}; the fill of `{name}` {at}",
-        crate::engine::LEADER_HOLD_WORDS
-    )
-}
-
 pub async fn fill(
     src: &mut Conn,
     plan: &ViewPlan,
@@ -799,7 +820,7 @@ pub async fn fill(
     batch_rows: usize,
     metrics: &Metrics,
     hold: &(dyn Fn() -> bool + Sync),
-) -> Result<u64> {
+) -> Result<Filled> {
     if hold() {
         return Err(fill_hold(
             name,
@@ -810,15 +831,22 @@ pub async fn fill(
     let sql = layout.source_sql(plan, None);
     // Read in pieces of a batch; each target splits them by its own limits.
     let per = rows_per_insert(layout, batch_rows);
+    let mut failed: Vec<(usize, anyhow::Error)> = Vec::new();
     if layout.epoch_timestamps() {
         // The build's own connections: they only insert from here on. A PostgreSQL session
         // needs no UTC block: its connect-time `session_setup` (T1.4) already pins
         // `TimeZone='UTC'`, so the MySQL session dance is skipped for it (T4.7).
-        for t in targets.iter_mut() {
+        for (k, t) in targets.iter_mut().enumerate() {
             if let crate::target::Conn::Mysql(c) = &mut t.conn {
-                c.query_drop(format!("SET {UTC_SESSION}")).await?;
+                if let Err(e) = c.query_drop(format!("SET {UTC_SESSION}")).await {
+                    failed.push((k, e.into()));
+                }
             }
         }
+    }
+    let n = targets.len();
+    if n > 0 && failed.len() == n {
+        return Err(failed.remove(0).1);
     }
     let mut res = src.exec_iter(sql, ()).await?;
     Metrics::add(&metrics.source_queries, 1);
@@ -840,21 +868,34 @@ pub async fn fill(
             if hold() {
                 return Err(fill_hold(name, &format!("stopped after {total} row(s)")));
             }
-            for t in targets.iter_mut() {
+            for (k, t) in targets.iter_mut().enumerate() {
+                if failed.iter().any(|(f, _)| *f == k) {
+                    continue;
+                }
                 // Plain INSERTs into the shadow, in the target's own dialect (T4.7): MySQL's
                 // `insert_rows` or the same statement bound by `PgConn::insert_rows` (T4.1).
-                match &mut t.conn {
+                let r = match &mut t.conn {
                     crate::target::Conn::Mysql(c) => {
                         insert_rows(
                             c, &t.schema, &shadow, layout, &buf, &t.write, false, metrics,
                         )
-                        .await?
+                        .await
                     }
                     crate::target::Conn::Postgres(c) => {
                         c.insert_rows(&t.schema, &shadow, layout, &buf, &t.write, false, metrics)
-                            .await?
+                            .await
                     }
+                };
+                if let Err(e) = r {
+                    failed.push((
+                        k,
+                        e.context(format!("the fill stopped after {total} row(s)")),
+                    ));
                 }
+            }
+            if n > 0 && failed.len() == n {
+                // No target is left to take a row: the rest of the read would be thrown away.
+                return Err(failed.remove(0).1);
             }
             total += buf.len() as u64;
             buf.clear();
@@ -867,7 +908,10 @@ pub async fn fill(
             break;
         }
     }
-    Ok(total)
+    Ok(Filled {
+        rows: total,
+        failed,
+    })
 }
 
 /// Current source rows for a chunk of units, grouped by unit (`None` = whole view). `fresh`:

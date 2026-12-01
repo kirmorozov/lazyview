@@ -741,6 +741,36 @@ pub fn tail_lines(path: &Path, lines: usize) -> String {
     v.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
+/// The first line of `path` that contains `needle`, read forward from byte `*from` one line at a
+/// time (never the whole file in memory). `*from` moves past every complete line that did not match,
+/// so a caller polling a growing log reads each byte once; a last line still missing its newline is
+/// left for the next call, because its writer has not finished it.
+///
+/// This is how a test finds a line an engine writes ONCE per run — its health bind, `ready: …`, the
+/// position its stream opened at. A bounded tail ([`tail_lines`]) loses such a line the moment the
+/// run has logged past it, and how fast that happens is the engine's log volume, not the test's
+/// timing: `soak_smoke_30m` first asked for the health address a minute and thousands of lines
+/// after the bind, and read nothing (issue #438). Every engine handle logs to a file of its own
+/// (`Ctx::start_engine`, [`EngineProc`]), so "anywhere in the file" is "in this run".
+pub fn first_line_with(path: &Path, needle: &str, from: &mut u64) -> Option<String> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut r = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    r.seek(SeekFrom::Start(*from)).ok()?;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = r.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 || buf.last() != Some(&b'\n') {
+            return None;
+        }
+        *from += n as u64;
+        let line = String::from_utf8_lossy(&buf);
+        if line.contains(needle) {
+            return Some(line.trim_end().to_string());
+        }
+    }
+}
+
 /// The harness process's own peak RSS (`VmHWM` of `/proc/self/status`), in MiB. The engineproc
 /// tests print it so a green run *proves* the harness stayed under its memory budget (the engine
 /// child is measured separately, by the sampler). `/proc` status files are kernel-generated and
@@ -1072,12 +1102,18 @@ impl EngineProc {
             return Ok(a);
         }
         // Same bounded shape as [`super::engine::Engine::wait_log_line`]: one deadline, 50 ms a
-        // turn, the tail (never the whole file) read each turn. A polling closure through
+        // turn, the log read forward from where the last turn stopped ([`first_line_with`]) —
+        // never its tail, which loses the bind line once the child has logged past it (#438). A polling closure through
         // `wait_until` cannot hold `&mut self` across its `FnMut` boundary, which is why the wait
         // belongs to the handle.
         let deadline = Instant::now() + super::engine::health_bind_bound();
+        let mut from = 0;
         loop {
-            if let Some(addr) = super::engine::logged_health_addr(&self.log_tail(400)) {
+            if let Some(addr) =
+                first_line_with(&self.log_path, super::engine::HEALTH_BIND_LINE, &mut from)
+                    .as_deref()
+                    .and_then(super::engine::logged_health_addr)
+            {
                 let shown = addr.to_string();
                 *self.served_health.lock().expect("served_health lock") = Some(shown.clone());
                 return Ok(shown);
