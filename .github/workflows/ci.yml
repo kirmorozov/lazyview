@@ -224,7 +224,7 @@ jobs:
         # belong to a crate already in the lock). Not the `features` job matrix: the ruling keeps
         # this to the one step beside the other lint-level cargo runs, and the unit-tests job
         # compiles nothing (it runs the build-tests artifact).
-        run: cargo test --locked --lib --features copyset-serde-compat otel::
+        run: 'cargo test --locked --lib --features copyset-serde-compat otel::'
       - name: chaos-gate self-test
         # scripts/chaos-gate.sh gates the chaos and integration steps of this workflow: a failing
         # chaos test that tests/chaos-known-red.txt (or tests/integration-known-red.txt) does not
