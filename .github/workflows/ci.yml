@@ -1379,7 +1379,11 @@ jobs:
     #              had cut it to mysql84 and mariadb114): the harness arms one upstream
     #              (tests/common/toxi.rs:71-75, tmp/out/lv-git-keeper/multi-server-facts.md), so
     #              the cell starts that one server + the daemon. These cells are the only jobs that
-    #              start the toxiproxy daemon; chaos_tgt_pg_ runs in the postgres-target job.
+    #              start the toxiproxy daemon; chaos_tgt_pg_ runs in the postgres-target job. The
+    #              kill-recovery binary (chaos_recovery, PR #307) runs its three MySQL-only kills
+    #              HERE (its step "recovery kills": m3 needs this cell's daemon), its two-target
+    #              kill in the postgres-target job, and in the plain shards only the daemon-free
+    #              kills (the other two tests are subject-filtered there, skip-guard style).
     # The comprehensive set is 5+5+4+4 = 18 binary-shard cells plus 15 chaos cells (14 flavors + the
     # supervisor-off leg: mariadb1011 with LAZYVIEW_SUPERVISOR=off, as before #390) = 33, more than
     # the 20 runners of the repo: the last chaos cells queue behind the others on a push, which
@@ -1522,6 +1526,26 @@ jobs:
         # (not of tee) is what the gate judges, so a broken run cannot hide behind the pipe.
         # The same output is also teed into $LV_TEST_LOGS so the job's skip guard step below sees
         # this suite too: a printed SKIP or an ignored libtest count fails the job there (no allowlist).
+        # R (PR #307, the kill-recovery suite), the chaos_recovery entry of the filter list in the
+        # script below. Two of its five tests print SKIP in every group cell because this cell has
+        # no toxiproxy daemon (LAZYVIEW_TEST_TOXI unset, so m3's reset_peer cut has no link to arm)
+        # and no PostgreSQL target (LAZYVIEW_TEST_PG_DSNS unset, so the two-target kill has no
+        # second family); under #285's job-ending skip guard a printed SKIP is a red. They are
+        # filtered here by test NAME -- the same subject-filter shape as soak_smoke_30m /
+        # chaos_tgt_pg_ in the list below: the binary stays auto-discovered in the catch-all, so
+        # m1_sigkill_at_seeded_kill_points, m1_crash_loop and m2_pull_the_plug run for real against
+        # this group's servers (neither needs the daemon nor PG), and a test added tomorrow still
+        # surfaces and skips VISIBLY (red, as #285 asks) instead of vanishing. Where the two run for
+        # real -- both steps set LAZYVIEW_TEST_STRICT=rec_, so a SKIP there is a FAILED test, and
+        # both tee into $LV_TEST_LOGS for this job's skip guard:
+        #   m3_connection_crash_mid_flush            -> the run:"chaos" cells, step "recovery
+        #                                              kills" (this cell's daemon + its one server;
+        #                                              all 15 legs incl. the supervisor-off one)
+        #   m1_kill_with_a_mysql_and_a_postgresql_.. -> the postgres-target job, step "recovery
+        #                                              kill on a PostgreSQL target" (pg16 next to
+        #                                              mysql84, REQUIRE_PG=1)
+        # (The prose lives here, not in the script: a run: block that contains ${{ }} is parsed as
+        # one GitHub expression, capped at 21000 characters.)
         run: |
           export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
           case "${{ matrix.run }}" in
@@ -1699,10 +1723,13 @@ jobs:
           #   pgsrc_replication_decodes_..._delete   -> runs for real: integration-pgsrc, steps that
           #                                            run the pgsrc_replication binary with
           #                                            --exact on that test over pg14..pg18
+          #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
+          #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv "${names[@]}" -- \
             --test-threads=1 --color never --skip targets_pg_ --skip chaos_ --skip selftest_toxi_ \
             --skip selftest_multi_skip_probe --skip soak_smoke_30m --skip soak_long \
             --skip pgsrc_replication_decodes_insert_update_delete \
+            --skip m3_connection_crash_mid_flush --skip m1_kill_with_a_mysql_and_a_postgresql_target \
             $LV_LIFECYCLE_FILTER $LV_CATCHUP_FILTER \
             2>&1 | tee integration-tests.log "$LV_TEST_LOGS/integration-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} group shard ${{ matrix.shard }} integration" \
@@ -1892,6 +1919,51 @@ jobs:
             --test-threads=1 --color never chaos_ --skip chaos_tgt_pg_ 2>&1 \
             | tee chaos-scenarios.log "$LV_TEST_LOGS/chaos-scenarios.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.chaos_server }}" chaos-scenarios.log
+      # PR #307: the kill-recovery suite (tests/chaos_recovery.rs) in its subject cell. It kills the
+      # REAL binary (SIGKILL at seeded kill points, SIGSTOP for the pull-the-plug takeover) and the
+      # M3 leg cuts the engine's source link through this cell's toxiproxy daemon -- exactly the
+      # gear the chaos cells start, which the plain shards do not have (that is why m3 is filtered
+      # out there; here strict refuses any SKIP). Each cell is ONE single-DSN invocation for its
+      # chaos_server, like the two steps above, and the supervisor-off leg runs it with
+      # LAZYVIEW_SUPERVISOR=off, so the sequential refresh path gets its measured recovery numbers
+      # too. The MEASURED lines (boot / lock-wait / streaming / caught-up p50/p95/max per mode) are
+      # this PR's acceptance evidence: the PR body's table is read off them, per flavor, from this
+      # run -- never from a local guess. The m1_kill_with_a_mysql_and_a_postgresql_target test is
+      # filtered out here (no PostgreSQL server in this cell; strict would refuse its skip): it runs
+      # for real in the postgres-target job's "recovery kill on a PostgreSQL target" step.
+      # 5 modes x the kill counts + the recovery waits; bounded like the chaos step above (20) plus
+      # the crash loop (5 kills x a full recovery each).
+      - name: recovery kills (chaos_recovery)
+        if: always() && !cancelled() && matrix.run == 'chaos'
+        timeout-minutes: 30
+        env:
+          # The daemon's API (loopback only), and strict: every rec_* test must RUN here -- a SKIP
+          # would mean the cell lost the daemon or its server, and it fails as a FAILED test.
+          LAZYVIEW_TEST_TOXI: 127.0.0.1:18474
+          LAZYVIEW_TEST_STRICT: "rec_"
+          # One server per job, as in the two steps above: the suite's only multi-server scenario is
+          # the filtered PG one, so nothing here would use extra seats.
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          # Engines run as the docs/server-setup.md account (the takeover and flush writes cross
+          # the proxy as any pod's would); setup and oracle queries stay admin (Q4).
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+          # Empty: the default mode; "off" in the supervisor-off chaos cell (sequential refresh).
+          LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
+        # --color never: the gate's greps read these lines as plain text. The exit status of the
+        # runner (not of tee) is what the gate judges; the log is teed under $LV_TEST_LOGS so the
+        # job's skip guard also judges it. Known-red: tests/chaos-known-red.txt, as the chaos steps
+        # above use it -- an unlisted failure fails the step, a listed one is reported with its
+        # issue in the job summary.
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          s=${{ matrix.chaos_server }}
+          export LAZYVIEW_TEST_DSNS="${s%%:*}=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos_recovery -- \
+            --test-threads=1 --color never --skip m1_kill_with_a_mysql_and_a_postgresql_target 2>&1 \
+            | tee chaos-recovery.log "$LV_TEST_LOGS/chaos-recovery.log"
+          scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.chaos_server }} recovery" chaos-recovery.log
       # The exclusive suite (killed connections, idle binlog rotation, container RESTART) names ONE
       # container per invocation (tests/exclusive.rs:14-20,40): it cannot share a run with the
       # group's other servers, so it loops -- one single-DSN invocation per flavor of the group, the
@@ -2258,6 +2330,39 @@ jobs:
             --test-threads=1 --color never chaos_tgt_pg_ 2>&1 \
             | tee chaos-pg-target-tests.log "$LV_TEST_LOGS/chaos-pg-target-tests.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "postgres target" chaos-pg-target-tests.log
+      # PR #307: the same SIGKILL the chaos cells land on a MySQL-only view, landed while the join
+      # view is materialized on a SECOND MySQL server AND on PostgreSQL: the kill mid-flush must
+      # lose and duplicate nothing on either target. This job is that test's subject cell -- the
+      # only one that has pg16 next to mysql84. Filtered out of the chaos cells (no PG server) and
+      # of the plain shards (no PG server anywhere), the same shape as chaos_tgt_pg_ above; strict
+      # (LAZYVIEW_TEST_STRICT=rec_) plus REQUIRE_PG=1, so a lost server or a lost opt-in is a
+      # FAILED test, never a printed SKIP. scenario_multi reuses the one server for both MySQL
+      # seats (tests/common/mod.rs: the seats are distinct schemas), so REQUIRE_MULTI=1 and one
+      # DSN is still a real two-MySQL-target run. Gated on the comprehensive set like the step
+      # above (the fast tier starts only the newest GA major, no pg16).
+      - name: recovery kill on a PostgreSQL target
+        if: always() && !cancelled() && needs.scope.outputs.full == 'true'
+        # The first build on both targets, the burst behind the kill, the takeover and the exact
+        # reads; same bound the chaos_tgt_pg_ step above carries.
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          LAZYVIEW_TEST_PG_DSNS: pg16=postgres://lv:lv@127.0.0.1:35432/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          # The PG target must be there (the blocking step above just ran targets_pg_ against it),
+          # and so must the multi-server run: both skips would fail instead of print.
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "1"
+          LAZYVIEW_TEST_STRICT: "rec_"
+        # --color never: the gate's greps read these lines as plain text; the runner's exit status
+        # (not tee's) is what the gate judges; the log joins $LV_TEST_LOGS for the skip guard.
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos_recovery -- \
+            --test-threads=1 --color never m1_kill_with_a_mysql_and_a_postgresql_target 2>&1 \
+            | tee chaos-recovery-pg.log "$LV_TEST_LOGS/chaos-recovery-pg.log"
+          scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "postgres target recovery" chaos-recovery-pg.log
       # #278/#358: the PostgreSQL legs of tests/indexes.rs, for real. The matrix's shard-D cells have
       # no PostgreSQL target, so every PG leg there only logs a skip note naming this step; here the
       # whole indexes binary runs against the baseline source mysql84 with a PostgreSQL target (pg16,
