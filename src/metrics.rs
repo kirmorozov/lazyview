@@ -163,6 +163,13 @@ counters!(
     // here means the lock session keeps going silent (an overloaded server, a flaky network): the
     // instance is not lost, but every entry is a stall of its refreshes worth seeing.
     leader_uncertain,
+    // Reports that arrived for a build whose version was no longer in flight: the build was
+    // abandoned (replaced by the rebuild a source DDL asked for, failed, or dropped for its byte
+    // budget) or its slot was retired before its report was read. An expected event, never a fault
+    // — the version that owed those changes had already given them back, and no version still in
+    // flight can be named by such a report (#429). One count per report; `on_build_done` says it at
+    // debug, and the soak's no-WARN oracle is what an operator compares this counter with.
+    late_build_reports,
 );
 
 /// Point-in-time values (may go down), maintained by the engine.

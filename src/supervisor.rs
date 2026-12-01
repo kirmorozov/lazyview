@@ -248,6 +248,39 @@ fn is_write_connect(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<WriteConnect>())
 }
 
+/// The zombie fence of §4.3 could not confirm that an earlier write of ours is gone, so this
+/// endpoint takes no new write until it can ([`Endpoint::fence`], [`Endpoint::settle_zombies`]).
+/// The fence is an edge of its own — a connect and a `KILL` (or `pg_terminate_backend`) under
+/// `Policy::STATEMENTS`, then the [`FENCE_WAIT`] poll — and the target's way back after it is the
+/// engine's lag retry (`retry_at`). So the statement retry of [`write_op`] must not repeat it, the
+/// rule [`WriteConnect`] already keeps for the write's connect: a repeat can only run the same
+/// fence again before the same refusal, and every repeat is time the flush holds every OTHER
+/// target's writes for (issue #439, CHAOS-mariadb106 at seed 849031396934: `t1` cut while a write
+/// was in flight, each write op to it ran 4 fences of 4 connects, about 12 s, and the first flush
+/// after the cut took 60 s — five views, two writes per target — with the healthy `t2` waiting).
+/// It carries the fence's own error, so the classifiers still see the cause underneath.
+#[derive(Debug)]
+pub(crate) struct Unfenced(anyhow::Error);
+
+impl std::fmt::Display for Unfenced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Unfenced {
+    /// The fence's own failure underneath, as [`WriteConnect`] keeps the connect's: only the
+    /// statement retry's decision changes, by [`is_unfenced`].
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.root_cause())
+    }
+}
+
+/// An error [`retrying`] must not repeat because the zombie fence owns it: see [`Unfenced`].
+fn is_unfenced(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Unfenced>())
+}
+
 /// Retry delay `base · 2^(attempt-1)`, capped at `cap`, with ± 50 % jitter when `jitter`.
 /// Also the engine's delay maths for `retry_at` parking (engine R3): the one shape.
 pub(crate) fn backoff(attempt: u32, base: Duration, cap: Duration, jitter: bool) -> Duration {
@@ -478,7 +511,7 @@ impl Endpoint {
                 pending.push(id);
             }
         }
-        r
+        r.map_err(|e| anyhow::Error::new(Unfenced(e)))
     }
 
     /// Fences the connections of earlier write ops that could not be fenced yet.
@@ -496,10 +529,10 @@ impl Endpoint {
         }
         *pending = left;
         match err {
-            Some(e) => Err(e.context(format!(
+            Some(e) => Err(anyhow::Error::new(Unfenced(e.context(format!(
                 "{}: an earlier write that timed out may still commit",
                 self.name
-            ))),
+            ))))),
             None => Ok(()),
         }
     }
@@ -997,9 +1030,10 @@ where
     let mut attempt = 0;
     loop {
         match op().await {
-            // Overload errors are retried; a write's failed connect is not one (one retry
-            // policy per edge, see [`is_write_connect`]).
-            Err(e) if is_overload(&e) && !is_write_connect(&e) => {
+            // Overload errors are retried; a write's failed connect is not one, and neither is
+            // a zombie fence that could not confirm (one retry policy per edge, see
+            // [`is_write_connect`] and [`is_unfenced`]).
+            Err(e) if is_overload(&e) && !is_write_connect(&e) && !is_unfenced(&e) => {
                 Metrics::add(&metrics.supervisor_overload_errors, 1);
                 if attempt >= policy.attempts {
                     return Err(e);
@@ -1639,6 +1673,51 @@ mod tests {
         assert_eq!(gate.asks.load(Ordering::Relaxed), 1);
         // The gate of a process with no leadership lock at all asks nothing and refuses nothing.
         ep.admit_write(&AlwaysLeader).await.expect("always allowed");
+    }
+
+    /// Issue #439: a write op refused because an earlier write's zombie could not be fenced is
+    /// tried ONCE by the statement retry, not `attempts + 1` times. The fence already spent its
+    /// own retries on the unreachable target (one retry policy per edge, §4.2), and every repeat
+    /// is time the flush holds the other targets' writes for: on main this op ran four times — four
+    /// fences of four connects each — before the target was reported behind. The refusal stays a
+    /// connection-class failure (the engine accounts the target lagging, as for any lost write)
+    /// and the zombie stays parked, so the target takes no write until it is fenced. The endpoint
+    /// at 127.0.0.1:1 refuses every fence connect at once, so no server is needed.
+    #[tokio::test]
+    async fn an_unfenced_zombie_refuses_the_write_once_not_per_statement_retry() {
+        let ep = write_endpoint();
+        ep.zombies.lock().await.push(77);
+        let metrics = Metrics::default();
+        let tries = AtomicUsize::new(0);
+        let e = retrying(
+            &metrics,
+            "writing to target items",
+            Policy::STATEMENTS,
+            || async {
+                tries.fetch_add(1, Ordering::SeqCst);
+                ep.admit_write(&AlwaysLeader).await
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            1,
+            "the statement edge repeated the zombie fence: {e:#}"
+        );
+        assert!(
+            format!("{e:#}").contains("an earlier write that timed out may still commit"),
+            "names why the write was refused: {e:#}"
+        );
+        assert!(
+            is_overload(&e),
+            "still a connection-class failure underneath: {e:#}"
+        );
+        assert_eq!(
+            *ep.zombies.lock().await,
+            vec![77],
+            "the zombie stays parked: no write to this target until it is fenced"
+        );
     }
 
     /// The order the two half-gates stand in: a parked zombie must not be what a gated instance

@@ -491,6 +491,39 @@ pub fn value_text(v: &Value) -> Option<String> {
     }
 }
 
+/// A connection for account work (`CREATE USER` / `GRANT` / `REVOKE` / `DROP USER`), with
+/// `lock_wait_timeout` bounded: these statements take the server-wide ACL / global DDL lock,
+/// so with the suite's 2 threads one can be queued behind another scenario's DDL, and the
+/// server default (a year) would let that eat the scenario's whole budget.
+pub async fn account_conn(db: &Db) -> Result<Conn> {
+    let mut c = db.conn().await?;
+    account_stmt(&mut c, "SET SESSION lock_wait_timeout = 120").await?;
+    Ok(c)
+}
+
+/// One account-management statement (`CREATE USER` / `GRANT` / `REVOKE` / `DROP USER`) or the session
+/// setting that makes waiting for them bounded. A statement queued behind a concurrent
+/// scenario's DDL comes back as a lock-wait timeout (1205) or a deadlock (1213): retried,
+/// with a short backoff. Any other error, or a timeout that survives every attempt, is
+/// returned with the statement in its context.
+pub async fn account_stmt(c: &mut Conn, sql: &str) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match c.query_drop(sql).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                if matches!(server_code(&e), Some(1205 | 1213)) && attempt < 12 {
+                    tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                    continue;
+                }
+                return Err(e).context(format!("account statement: {sql}"));
+            }
+        }
+    }
+}
+
 /// Server error code of a mysql_async error inside an anyhow chain.
 pub fn server_code(e: &anyhow::Error) -> Option<u16> {
     for cause in e.chain() {

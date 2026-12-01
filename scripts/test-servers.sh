@@ -15,7 +15,7 @@
 # Usage: scripts/test-servers.sh <command> [flavor...]
 #
 #   compose up [--pre] [flavor...]   start containers and wait until healthy (default: the
-#                                    12 blocking servers, which a developer host cannot hold at
+#                                    13 blocking servers, which a developer host cannot hold at
 #                                    once: name the ones you test; --pre adds the advisory
 #                                    pre-releases; --chaos activates the `chaos` profile, so
 #                                    `compose up --chaos toxiproxy` starts the chaos proxy)
@@ -43,9 +43,9 @@
 #
 # Test matrix (docs/server-setup.md "Supported servers"):
 #   blocking, LTS:          mysql84 mysql97 percona84 percona97 mariadb1011 mariadb114 mariadb118 mariadb123
-#   blocking, latest GA:    mysql2610 mariadb130
+#   blocking, latest GA:    mysql2610 mariadb130 mariadb131
 #   blocking, AWS-only:     mysql80 mariadb106 (community EOL, still run by RDS / Aurora)
-#   advisory, pre-release:  mariadb131-rc mariadb132-pre
+#   advisory, pre-release:  mariadb132-pre
 # Outside the matrix, on request only (name it): percona80 (EOL, tarball mode only).
 #
 # Every server binds 127.0.0.1 on a fixed port (= its server_id), has ROW binlogging with FULL
@@ -66,8 +66,8 @@ START_TIMEOUT=${LV_START_TIMEOUT:-180}
 COMPOSE_FILE_PATH=$REPO/docker-compose.test.yml
 COMPOSE_LOCAL_PATH=$REPO/docker-compose.local.yml
 
-BLOCKING_FLAVORS=(mysql80 mysql84 mysql97 mysql2610 percona84 percona97 mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb130)
-PRE_FLAVORS=(mariadb131-rc mariadb132-pre)
+BLOCKING_FLAVORS=(mysql80 mysql84 mysql97 mysql2610 percona84 percona97 mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb130 mariadb131)
+PRE_FLAVORS=(mariadb132-pre)
 MATRIX_FLAVORS=("${BLOCKING_FLAVORS[@]}" "${PRE_FLAVORS[@]}")
 OTHER_FLAVORS=()
 EOL_FLAVORS=(percona80)
@@ -76,7 +76,7 @@ port_of() {
   case $1 in
     mysql80) echo 33080 ;; mysql84) echo 33084 ;; mysql97) echo 33097 ;; mysql2610) echo 33261 ;;
     mariadb106) echo 33106 ;; mariadb1011) echo 33111 ;; mariadb114) echo 33114 ;; mariadb118) echo 33118 ;;
-    mariadb123) echo 33123 ;; mariadb130) echo 33130 ;; mariadb131-rc) echo 33131 ;; mariadb132-pre) echo 33132 ;;
+    mariadb123) echo 33123 ;; mariadb130) echo 33130 ;; mariadb131) echo 33131 ;; mariadb132-pre) echo 33132 ;;
     percona80) echo 33180 ;; percona84) echo 33184 ;; percona97) echo 33197 ;;
     *) echo "unknown flavor: $1" >&2; return 1 ;;
   esac
@@ -95,8 +95,11 @@ percona_url() {
 mariadb_url() { echo "https://archive.mariadb.org/mariadb-$1/bintar-linux-systemd-x86_64/mariadb-$1-linux-systemd-x86_64.tar.gz"; }
 
 # Pinned release per flavor: "<version> <sha256 of the tarball> <url> [fallback url]".
-# MariaDB and Percona checksums are the vendors' published sha256 sums; MySQL publishes MD5
-# only (the downloads matched it), the sha256 here is of that verified file.
+# MariaDB checksums are the vendor's published sha256 sums (sha256sums.txt next to the tarball on
+# archive.mariadb.org; a pre-release ships under the plain version directory, e.g. mariadb-13.2.1/
+# for the 13.2.1-rc build). Percona publishes no checksum for the glibc2.35-minimal tarball, so
+# those two sums are of the artifact downloaded from downloads.percona.com (the URL below). MySQL
+# publishes MD5 only (the downloads matched it), the sha256 here is of that verified file.
 # The image tags in docker-compose.test.yml pin the same builds.
 pin_of() {
   local v
@@ -106,16 +109,16 @@ pin_of() {
     mysql97) v=9.7.4; echo "$v 1b022d85e2901e85d6f4df5482a03b036b5b2cf55ad786c9a788f805c6687665 $(mysql_url $v glibc2.28) $(mysql_archive_url $v glibc2.28)" ;;
     mysql2610) v=26.10.0; echo "$v 292e196560614eb5966e5034aaa949dbd4dd69870d67f090186023e35d0e835d $(mysql_url $v glibc2.28) $(mysql_archive_url $v glibc2.28)" ;;
     percona80) v=8.0.46-37; echo "$v 9a76c3e9c71e3eb354bc066289086bd347cf24a3ac7c4fc2bc74788ec3ce0fa6 $(percona_url $v)" ;;
-    percona84) v=8.4.11-11; echo "$v a8048701a124737ca816d1c098146703d0387109dbf519a333873ddf0a53dde3 $(percona_url $v)" ;;
-    percona97) v=9.7.2-2; echo "$v 2e89167a066076efad6751add426826b6a157825eabef097fdd0e2acad6c59b9 $(percona_url $v)" ;;
+    percona84) v=8.4.11-12; echo "$v 2be38c317741449f94a498b394c2a97ae03114e82f899dea5c3e14c20ea0e7cd $(percona_url $v)" ;;
+    percona97) v=9.7.2-3; echo "$v e870d70554fdf4096bec5a05bdbdb178b0ee2befcc70b2868f44f8d29d273c92 $(percona_url $v)" ;;
     mariadb106) v=10.6.28; echo "$v 80ca39575e5dd9670d9015b674835cd1d37548576547425763694d1bcc686ce2 $(mariadb_url $v)" ;;
-    mariadb1011) v=10.11.19; echo "$v 7efb257927f31f4422f496246b32590d0b7617f3d9dd900e575de761b302d919 $(mariadb_url $v)" ;;
-    mariadb114) v=11.4.13; echo "$v 3cebf63914df3154b7cb6d548337eb2be42c773aeb641110446b72e2746cfed7 $(mariadb_url $v)" ;;
-    mariadb118) v=11.8.9; echo "$v 32f8871a2aa38b36aa418b7f4abc6fc0c6ef1ba5a45798cacb2afa52c8a6113b $(mariadb_url $v)" ;;
-    mariadb123) v=12.3.3; echo "$v a12bf7bce08a896cdd01f174f04b4ce1d5da43ec250a5e7fceb9972119514329 $(mariadb_url $v)" ;;
+    mariadb1011) v=10.11.20; echo "$v 3e28539f79de3ca9df72f4a4b93f9092eb4f05a9648391ddf37c44fb4ed84727 $(mariadb_url $v)" ;;
+    mariadb114) v=11.4.14; echo "$v 6fa13ea11d07a53ae4795c8c3736dc5aa99c2ef22ece754cff07363dc1faba0d $(mariadb_url $v)" ;;
+    mariadb118) v=11.8.10; echo "$v 15ca40274597af84fa8f89f8248b37740c5a712c003df80b4c7b32a4486e2027 $(mariadb_url $v)" ;;
+    mariadb123) v=12.3.4; echo "$v 26868ab54e3fffa822ffe433537e9c6dde0bdaa45f45a83ef43bd72e29b58baa $(mariadb_url $v)" ;;
     mariadb130) v=13.0.2; echo "$v e1b15581cfb2441fb7f3df2cc559998980406999e4c4a150ca303289f58b673c $(mariadb_url $v)" ;;
-    mariadb131-rc) v=13.1.1; echo "$v 6866f268d30fe286de54e75d3d494506c88d9ac8248b571fe141131453e1c63f $(mariadb_url $v)" ;;
-    mariadb132-pre) v=13.2.0; echo "$v 12879224974204f5218d8d272a141aea38517355c52777fd5e641971cd21bbeb $(mariadb_url $v)" ;;
+    mariadb131) v=13.1.2; echo "$v 649ae1ea36f381cdcb8e11694637eca3106ec81ac4cd7e3c813d6192b2d6de38 $(mariadb_url $v)" ;;
+    mariadb132-pre) v=13.2.1; echo "$v 88a2f60c62b8afa4e0b0f411e5a64df2d3081a91f61e09906a3ccaee056383e6 $(mariadb_url $v)" ;;
     *) echo "unknown flavor: $1" >&2; return 1 ;;
   esac
 }
@@ -143,7 +146,7 @@ if [[ -d $LIB_DIR ]]; then
   export LD_LIBRARY_PATH="$LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-# Version of the installed server binary (`8.4.11`, `8.4.11-11`, `11.4.13`), empty if none.
+# Version of the installed server binary (`8.4.11`, `8.4.11-12`, `11.4.14`), empty if none.
 installed_version() {
   available "$1" || return 0
   "$(server_bin "$1")" --no-defaults --version 2>/dev/null |
