@@ -223,6 +223,7 @@ the source plus 1 + `LAZYVIEW_MAX_TARGET_CONCURRENCY` on each other target, besi
 | `RUST_LOG` | `info` | log filter, for example `debug` or `lazyview=debug,warn`. `info` logs lifecycle events and problems only |
 | `LAZYVIEW_LOG_FORMAT` | `text` | `json` writes one JSON object per line |
 | `NO_COLOR` | — | set to anything to disable colored output (colors are only used on a terminal anyway) |
+| `OTEL_CONFIG_FILE` | — (off) | the standard declarative-configuration file: its path is the switch *and* the config. Unset is off; the path of an existing readable file turns telemetry on and that file says everything; any other value is off with one `WARN`. See [OpenTelemetry](#opentelemetry) |
 
 The endpoints are described in [operations](operations.md#health-endpoints).
 
@@ -235,6 +236,210 @@ Before 0.1.0 the default was `0.0.0.0:8080`. An endpoint that describes the work
 published by default, so it now binds loopback. Anything that scraped it from outside the container
 or the pod must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the Helm chart already does, through
 `config.LAZYVIEW_HEALTH_ADDR`).
+
+## OpenTelemetry
+
+Spans, opt-in, off by default, and with no bespoke name of our own anywhere in the surface: the
+standard declarative-configuration variable `OTEL_CONFIG_FILE` is the switch *and* the config source
+("why would we need explicit params if OTEL_CONFIG_FILE can have everything we need for otel").
+
+| `OTEL_CONFIG_FILE` | effect |
+|---|---|
+| unset, empty or whitespace-only | off. No tracer provider and no exporter are ever built, and the instrumented paths are one atomic load each and allocate nothing — `tests/otel_off_free.rs` counts the allocations and fails if that stops being true |
+| the path of an existing readable regular file | on, and **that file is the whole config**: resource, propagators, sampler, processors, exporters and limits all come from it |
+| anything else (a missing path, a directory, an unreadable file) | off, with one `WARN` naming the variable and the path — never a failed start, never a panic |
+
+| key | default | meaning |
+|---|---|---|
+| `file_format` | — (required) | the model version, `1.x`. Missing, or a major this build does not read, is off with one `WARN` |
+| `disabled` | `false` | `true` is off, silently: that is what the operator asked for |
+| `resource.attributes` | — | `[{name, value}]`, added to the resource |
+| `resource.attributes_list` | — | `"k1=v1,k2=v2"`. The recommended file puts `${OTEL_RESOURCE_ATTRIBUTES}` here, which is how `service.name` and `service.instance.id` are carried |
+| `propagator` | `tracecontext` | `tracecontext`, `baggage`; anything else is `WARN`ed and skipped, and `tracecontext` is always kept — the shared-core seam propagates W3C `traceparent` |
+| `tracer_provider.sampler` | `always_on` | `always_on`, `always_off`, `trace_id_ratio_based{ratio}` (`arg` is accepted for `ratio`, `traceid_ratio` is an alias), `parent_based{root, remote_parent_sampled, remote_parent_not_sampled, local_parent_sampled, local_parent_not_sampled}` (the `_parented` / `_unsampled` spellings are aliases). A sampler this build does not have (`jaeger_remote`, …) is `WARN`ed and the SDK's own default is used. A ratio sampler with no fraction in `0..=1` refuses the file: sampling everything because the operator wrote 5% wrong is a cost and a privacy incident, not a fallback |
+| `tracer_provider.enabled` | — | not a key of the 1.x model, but an operator who writes `false` means it: traces stay off |
+| `tracer_provider.processors[]` | one batch `otlp_grpc` | `batch{exporter, schedule_delay, export_timeout, max_queue_size, max_export_batch_size}` and `simple{exporter}`, built with the SDK's own builders so the values land in the real processor. Durations are `5s`, `200ms` or a number of seconds; a float-formatted whole number is that many seconds (`30.0` is 30) and a true fraction is refused with one `WARN` naming the key — the model's fraction form is the string `"1.5s"`, which is accepted. Numbers read the
+same in both `serde_json` feature sets the module is built under (the dev-only
+`copyset-serde-compat` feature, run in CI, is the second one). A `tracer_provider` that names
+processors and none of them usable is off with one `WARN`: falling back to the default exporter would
+send spans to a collector nobody chose |
+| `…exporter.otlp_grpc` | `endpoint` `http://localhost:4317`, `timeout` `10s` | `endpoint`, `headers` (`k1=v1,k2=v2`, **sent** as gRPC request metadata — see below), `timeout`, `insecure`. **gRPC only**: `otlp_http` and `otlp_http/json` are off with one `WARN`, as are `certificate`, `client_certificate` and `client_key` — the HTTP transport and TLS are not taken on for one signal |
+| `…exporter.otlp_grpc.compression` | none | `none` is the only value this build exports with: the exporter crate is compiled without `gzip-tonic` and `zstd-tonic`, so `gzip` or `zstd` leaves telemetry off with one `WARN`, and any other name is `WARN`ed with exports going uncompressed |
+| `…exporter.console` | — | one line per span on stdout |
+| `tracer_provider.limits` | the SDK's defaults | `attribute_count_limit`, `event_count_limit`, `link_count_limit`, `event_attribute_count_limit` and `link_attribute_count_limit`, honoured as the SDK's span limits. `attribute_value_length_limit` is recognised and `WARN`ed: this SDK build has no such limit |
+| `meter_provider`, `logger_provider` | — | recognised and reported as ignored, once each: each gets one `WARN` that it is not supported in this version |
+
+Unknown optional keys and components are `WARN`ed and skipped, as the model asks; something *required*
+that is missing (a processor with no exporter) is off with one `WARN`. Traces are the only signal
+this build carries, so a file that leaves `tracer_provider` out — or names no processor it can use —
+is off with one `WARN` rather than on with nothing to export through.
+
+The recommended starting file is the Helm chart's
+`deploy/helm/lazyview/files/otel-config.example.json`, and it is the fixture the reader's own tests
+read, so the file you deploy is the file CI checks:
+
+```json
+{
+  "file_format": "1.2",
+  "resource": {
+    "attributes_list": "${OTEL_RESOURCE_ATTRIBUTES}"
+  },
+  "propagator": ["tracecontext", "baggage"],
+  "tracer_provider": {
+    "sampler": "always_on",
+    "processors": [
+      {
+        "batch": {
+          "schedule_delay": "5s",
+          "export_timeout": "30s",
+          "max_queue_size": 2048,
+          "max_export_batch_size": 512,
+          "exporter": {
+            "otlp_grpc": {
+              "endpoint": "${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}",
+              "timeout": "10s"
+            }
+          }
+        }
+      }
+    ],
+    "limits": {
+      "attribute_count_limit": 128,
+      "event_count_limit": 128,
+      "link_count_limit": 128
+    }
+  }
+}
+```
+
+JSON is the encoding this build reads — the model's own, and a strict subset of YAML 1.2, so anything
+the model has to say is sayable, and no YAML parser (maintained or otherwise) enters the tree for
+syntax this configuration never uses.
+
+Two limits fall out of how the exporter crate is built, and both are worth knowing before you write
+an endpoint:
+
+* **No TLS on the wire.** No TLS feature is compiled into the exporter, so an `https://` endpoint
+  cannot be built: telemetry stays off with one `WARN` naming the endpoint. Since a scheme-less
+  endpoint without `insecure` is read as `https://` (`insecure: true` is what reads it as `http://`),
+  the way to a collector that speaks TLS is a collector or gateway you reach in the clear — the
+  endpoint lazyview dials is plaintext, and TLS is terminated there.
+* **No compression**, for the same reason (see the table's `compression` row).
+
+The file's `headers` are **sent**: each pair becomes gRPC request metadata on every export
+(`grpc_metadata` in `src/otel.rs`, handed to the exporter's `WithTonicConfig::with_metadata`), which
+is why `Cargo.toml` names `tonic` directly at the version the exporter already resolves —
+`WithTonicConfig` takes a `tonic::metadata::MetadataMap`, and that type cannot be spelled without the
+name. A pair this transport cannot carry (a name that is not a valid HTTP field name, a value with a
+control character) is dropped with one `WARN` naming the **header**, never its value — a header value
+is a credential, so no value of yours reaches the log.
+
+What the export itself costs the tree is said plainly, because an audit reads the lock, not this
+page's prose: `Cargo.toml` names the four official SDK crates at 0.33.1 and the `grpc-tonic` exporter
+pulls their gRPC set in transitively — `opentelemetry-proto`, `tonic`, `tonic-prost`, `tonic-types`,
+`prost`, `prost-derive`, `prost-types`, `tokio-stream`, `futures-executor`, `hyper-timeout`,
+`itertools`, `pin-project`, `pin-project-internal`, `portable-atomic`, `ppv-lite86`, `rand_chacha`,
+`sync_wrapper`, `zerocopy` and `zerocopy-derive` — 23 names new to `Cargo.lock` (`rand` and
+`rand_core` appear at a second, older version as well). They compile in every build: there is no
+`otel` feature to build them out, and `OTEL_CONFIG_FILE` is a runtime switch, not a compile-time one.
+
+### `${…}` substitution, and what else the environment does
+
+The reader resolves references inside the file, and that is the only environment access anywhere in
+the module: `${NAME}`, `${env:NAME}` and `${NAME:-default}`, with `$$` for a literal `$`. An unset
+name with no default is empty. Substitution happens in **values only, never in a key** — the
+environment must not be able to rename a section — and a value stays one string, so a value carrying
+`:` or a newline cannot add a member to the document.
+
+**When the file is set, no other `OTEL_*` variable is consulted** — which surprises people who arrive
+with a collector setup that worked for another language's SDK, so it is worth saying plainly.
+Identity travels *through the file*: `attributes_list: ${OTEL_RESOURCE_ATTRIBUTES}` and
+`endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}` are exactly why the recommended file
+looks the way it does. Every value the SDK is given is named by the builder call that takes it, which
+is why the flat `OTEL_BSP_*` and `OTEL_EXPORTER_OTLP_*` names change nothing about the queue, the
+delay, the batch size, the endpoint or the timeout. The few names the SDK still resolves inside
+itself, each for a knob this build cannot set programmatically, are here with exactly what they do:
+
+| variable | effect, with the file set |
+|---|---|
+| `OTEL_EXPORTER_OTLP_HEADERS` (and `OTEL_EXPORTER_OTLP_TRACES_HEADERS`) | the SDK appends these to the request **in addition to** the file's `headers`. For a name both set, both values go out: the variable can add a header, never remove or replace one the file wrote |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` (and `…_TRACES_COMPRESSION`) | consulted only when the file names no compressor — and in this build it cannot turn compression on either way |
+| `OTEL_EXPORTER_OTLP_INSECURE` (and `…_TRACES_INSECURE`) | nothing: the SDK consults it only for an endpoint without a scheme, and the reader hands it one that always has one (`http://` with `insecure: true`, `https://` without) |
+| `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | nothing: all three are always given to the SDK's builder, the file's own values or the model's defaults. A test pins it |
+| `OTEL_BSP_EXPORT_TIMEOUT` | nothing, and neither does the file's `export_timeout`: the thread-based batch processor this build uses has no export-timeout knob (the setter sits behind the SDK's experimental async-runtime feature). An export is bounded by the exporter's own `timeout`, and a forced flush by the processor's own 5 s wait |
+| `OTEL_BSP_MAX_CONCURRENT_EXPORTS` | nothing: that processor exports serially, so the value is read and ignored |
+
+### Two deliberate deviations from the specification
+
+1. The specification has the loader return an error for a missing or unreadable config file. Here it
+   is off with one `WARN` and a normal start (`gate` in `src/otel/config.rs`): telemetry must never be
+   able to stop a pipeline.
+2. The specification's model is larger than this build reads: only the keys in the table above are
+   implemented, and everything else is warn-and-skip rather than an error — except the components the
+   table marks, where something required cannot be carried and traces stay off.
+
+The resource carries `service.name` (the file's, or `lazyview`), `service.version` (the crate version,
+unless the file sets it), `lazyview.source.server` (the source's server identity — a name, never a
+DSN), whatever `resource` says, plus `telemetry.sdk.*`. Nothing in the telemetry path reads
+`LAZYVIEW_INSTANCE_ID`: that variable names the saved position row, the single-active-instance named
+lock and the fence counter, and it is not telemetry's to use.
+
+### What is traced
+
+Spans, one per unit of work, with the attributes a backend groups on. `lazyview.binlog.*` are opened
+by the copy-set reader ([`src/binlog/stream.rs`](https://github.com/kirmorozov/lazyview/blob/main/src/binlog/stream.rs));
+the rest by the engine and the coordinator.
+
+| span | one per | attributes |
+|---|---|---|
+| `lazyview.binlog.read_batch` | the events read between two flushes | `lazyview.source.position`, `lazyview.source.flavor` |
+| `lazyview.binlog.transaction` | one source transaction read | `lazyview.source.position`, `lazyview.source.gtid`, `lazyview.events`, `lazyview.rows` |
+| `lazyview.view.flush` | one engine flush | `lazyview.epoch`, `lazyview.links`, `lazyview.outcome` |
+| `lazyview.view.refresh` | one view brought up to date | `lazyview.view.id`, `lazyview.view.name`, `lazyview.mode`, `lazyview.keys`, `lazyview.targets`, `lazyview.forced`, `lazyview.links`, `lazyview.outcome` |
+| `lazyview.target.write_batch` | one batch of statements to one target | `lazyview.target.name`, `lazyview.rows`, `lazyview.keys`, `lazyview.outcome` |
+| `lazyview.position.persist` | one save of the replay position | `lazyview.epoch`, `lazyview.source.position`, `lazyview.outcome` |
+| `lazyview.epoch.takeover` | one leadership takeover | `lazyview.epoch`, `lazyview.outcome` |
+
+`lazyview.outcome` is `success` or `error`; the class of the failure — `timeout`, `target`, `meta`,
+`connect`, `flush`, `refresh` — goes into the span's status, which a failing span sets to error with
+that description, so a dashboard counts failures without matching on message text.
+
+**No span carries anything a customer wrote.** Attribute values are names, ids, counts, positions and
+outcomes: never a row value, never a key, never a statement, never a DSN or a credential. `Span::fail`
+takes a `&'static str` error class (`"timeout"`, `"target"`, `"meta"`) rather than an error's text for
+exactly that reason.
+
+A flush and a refresh **link** the source transactions whose rows they merged, they are not parented
+by them: `N` transactions merge into one delivery, and a parent–child relation would make a span of
+one row event the ancestor of everything that row ever touched. A batch links at most
+`otel::MAX_LINKS` (16) of them, which is why the parents live on the reader (one per transaction) and
+in a capped sidecar in the engine rather than in the dedup core's pending-key entry.
+
+Telemetry never breaks the pipeline: a file that is missing, unreadable, malformed or full of
+components this build does not have leaves telemetry off with one `WARN`, and an export that fails
+afterwards is counted (`otel::export_errors()`; that counter is not on `/metrics`) and `WARN`ed about
+at most once a minute. The last spans are flushed on the exit path, bounded
+by 3 s so a collector that has gone cannot hold a shutdown open.
+
+### Why an embedder sees the same traces
+
+`src/otel.rs`, `src/otel/**` and the binlog reader are copied verbatim by
+[lazy-wire-fire](https://github.com/kirmorozov/lazy-wire-fire) (its copy set). The `traceparent` of a
+source transaction is therefore stamped **inside the reader**, at read time, and handed out by
+`BinlogReader::tx_parent()`: a copied reader stamps it too, and the delivery it later merges those
+rows into can link back to the transaction — in the same process or another one. The module reads no
+`LAZYVIEW_*` variable and imports nothing outside the copy set: what the host knows (the resolved
+file, the service name and version, the source's identity) arrives as parameters of `otel::init`,
+which is how lazy-wire-fire feeds its own — its own switch, `LAZYWF_OTEL`, stays on its side of that
+seam.
+
+### Prometheus, and the other two signals
+
+`/metrics` is untouched: it stays the pull-based Prometheus endpoint it always was (see
+[health and logging](#health-and-logging)), and it does not depend on this switch. lazyview exports
+traces only: `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` are not read by this build, and nothing
+from the OTel path is registered with `/metrics`. For Kubernetes, see
+[kubernetes → OpenTelemetry](kubernetes.md#opentelemetry).
 
 ## TLS
 

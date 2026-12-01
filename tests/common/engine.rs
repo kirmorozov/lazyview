@@ -1137,7 +1137,9 @@ mod tests {
         match v {
             CatchUpVerdict::Failed(why) => {
                 assert!(why.contains("has not advanced"), "{why}");
-                assert!(why.contains("1841"), "{why}");
+                // The frozen position the message must name (#453: not a substring — a
+                // `Duration` Debug of `2.1841s` must not satisfy this either).
+                assert!(quotes_whole_number(&why, 1841), "{why}");
             }
             CatchUpVerdict::Waiting => panic!("a stall past the engine's own bound must fail"),
         }

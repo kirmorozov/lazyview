@@ -16,6 +16,9 @@ pub mod benchwork;
 pub mod engineproc;
 pub mod oracle;
 pub mod pg;
+// The kill-and-recover suite's machinery: kill-point waits, the recovery time table, the SQL-side
+// exactness check, the paced writer (plan tmp/out/lvs-perf/plan/breakdown.md §2, PR2).
+pub mod recovery;
 // The analyzer's test-only renamer (one implementation for unit and integration tests).
 #[path = "../../src/analyzer/rename.rs"]
 pub mod rename;
@@ -529,6 +532,68 @@ pub fn server_code(e: &anyhow::Error) -> Option<u16> {
         }
     }
     None
+}
+
+/// Whether `text` carries the server error `code` the way the server reports it (#453).
+/// The bare-substring form this replaces (a `contains` of `"1061"` over the whole log)
+/// matched the microseconds of `2026-12-01T15:51:27.106177Z` and failed at random; the code
+/// must instead appear as the server's own report:
+///
+/// - MySQL family (`code` is 1–4 digits): the `1061 (42000)` shape — `mysql_common` renders
+///   a server error as `ERROR <code> (<sqlstate>): …`, and `mysql_async` carries that
+///   rendering into every `format!("{e:#}")` lazyview logs or stores as `last_error`. The
+///   state parenthesis is required: a bare number is indistinguishable from data — a byte
+///   count, a binlog position, a timestamp's fraction — which is the whole #453 lesson.
+/// - PostgreSQL (a 5-character SQLSTATE, `23505`, `42P07`): the state as a whole token, the
+///   way our error text carries it (`(SQLSTATE 42P07)`, `code: Some("23505")`).
+///
+/// Never as digits inside a longer number. For the typed error there is [`server_code`];
+/// this is its text-side counterpart. A whole-log negative check pairs this with reading
+/// WARN/ERROR lines only (see `tests/indexes.rs` E7).
+pub fn carries_server_error(text: &str, code: &str) -> bool {
+    assert!(
+        (1..=4).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
+            || code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "not a server error code: {code:?} (MySQL family: 1-4 digits; PostgreSQL SQLSTATE: 5 alphanumeric)"
+    );
+    if code.len() == 5 {
+        return soakcheck::word(text, code);
+    }
+    number_occurrences(text, code)
+        .map(|end| &text[end..])
+        .any(|rest| {
+            let Some(rest) = rest.strip_prefix(" (") else {
+                return false;
+            };
+            match rest.find(')') {
+                Some(n) => {
+                    (1..=5).contains(&n) && rest[..n].bytes().all(|b| b.is_ascii_alphanumeric())
+                }
+                None => false,
+            }
+        })
+}
+
+/// Whether `n` occurs in `text` as a whole number — its own run of digits, never digits
+/// inside a longer number or the fraction of a timestamp or duration (`2.1841s` does not
+/// carry `1841`). For the assertions that match a number the text quotes as *data* (a byte
+/// count, a binlog position), where no `<code> (<sqlstate>)` report form exists.
+pub fn quotes_whole_number(text: &str, n: u64) -> bool {
+    number_occurrences(text, &n.to_string()).next().is_some()
+}
+
+/// The ends of every whole-number occurrence of `digits` in `text`: adjacent characters are
+/// no digit, letter, `_` or `.` — so `15:51:27.106177Z` holds no `1061` — while a
+/// [`lazyview::source::Position`]'s `file:pos` still holds its `pos` (a leading `:` is fine:
+/// a minutes/seconds field never reaches four digits, so `:` cannot hide a timestamp).
+fn number_occurrences<'a>(text: &'a str, digits: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let b = text.as_bytes();
+    let edge = |c: u8| !(c.is_ascii_alphanumeric() || c == b'.' || c == b'_');
+    text.match_indices(digits).filter_map(move |(i, _)| {
+        let before = i.checked_sub(1).is_none_or(|p| edge(b[p]));
+        let after = b.get(i + digits.len()).is_none_or(|c| edge(*c));
+        (before && after).then_some(i + digits.len())
+    })
 }
 
 /// The harness's one transient check: the product's own list (`lazyview::binlog::is_transient`,
@@ -1743,4 +1808,81 @@ pub async fn saved_cursor_bytes(c: &mut mysql_async::Conn, instance: &str) -> Re
         ),
     )
     .await? as usize)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server-error matcher of #453, scripted: no engine, no server, no sleep
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #453's own line: the whole-log substring check for `"1061"` died on this line's
+    /// microseconds (`.106177`), so the matcher must not. The position form (`file:1841`) and
+    /// a quoted byte count must still match: those are the data the lifecycle and catch-up
+    /// assertions name.
+    #[test]
+    fn a_timestamp_never_carries_a_server_error() {
+        let line = "2026-12-01T15:51:27.106177Z  INFO lazyview::engine: building view=v_ent";
+        assert!(
+            !carries_server_error(line, "1061"),
+            "the timestamp of {line:?} must not read as error 1061"
+        );
+        assert!(
+            !quotes_whole_number(line, 1061),
+            "the microseconds of {line:?} are not the number 1061"
+        );
+        // A `Duration`'s Debug fraction trims trailing zeros: `2.1841s` is a duration, not a
+        // position — and a real `file:pos` position, and a quoted byte count, are.
+        assert!(!quotes_whole_number(
+            "stalled for 2.1841s, past the bound",
+            1841
+        ));
+        assert!(quotes_whole_number(
+            "applied mariadb-bin.000011:1841 has not advanced",
+            1841
+        ));
+        assert!(quotes_whole_number(
+            "the server kept 1998 of the 2000 bytes of cursor",
+            2000
+        ));
+    }
+
+    /// The server's own report matches: this is exactly what `mysql_async` puts into every
+    /// `format!("{e:#}")` lazyview logs or stores as `last_error`.
+    #[test]
+    fn only_the_servers_own_report_matches() {
+        assert!(carries_server_error(
+            "Server error: `ERROR 1061 (42000): Duplicate key name 'i_total'`",
+            "1061",
+        ));
+        // The code only as a digit substring, or without the state, is not a server report.
+        assert!(!carries_server_error(
+            "Duplicate key name 'i_total' (errno: 106177)",
+            "1061"
+        ));
+        assert!(!carries_server_error(
+            "cannot drop i_total: 1061 without a state",
+            "1061"
+        ));
+    }
+
+    /// A PostgreSQL SQLSTATE is carried as a whole token — and a longer run of characters
+    /// that merely contains it is not a carry.
+    #[test]
+    fn a_pg_sqlstate_matches_as_a_whole_token() {
+        assert!(carries_server_error(
+            "db error: ERROR: relation \"v_ent_i_total\" already exists (SQLSTATE 42P07)",
+            "42P07",
+        ));
+        assert!(carries_server_error(
+            "db error: ERROR: duplicate key value violates unique constraint \"es_u\" (SQLSTATE 23505)",
+            "23505",
+        ));
+        assert!(
+            !carries_server_error("the schema lvt_42P07_eeynrh exists", "42P07"),
+            "a name containing the state is not the state"
+        );
+    }
 }
