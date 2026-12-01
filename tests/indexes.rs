@@ -286,68 +286,46 @@ async fn myf_idx(c: &mut Conn, t: &str) -> Result<Vec<Idx>> {
         .collect())
 }
 
-/// The PG twin of [`myf_idx`] — `pg_indexes.indexdef` (no such helper existed in `tests/`,
-/// facts.md: "a PG-side red test must add one"): name, columns, unique and kind, with
-/// `pg_index.indisvalid` folded into the kind as `INVALID` so the aftermath of a failed
-/// `CREATE INDEX CONCURRENTLY` (online-ddl-research.md item 3) is visible to an assertion.
+/// The PG twin of [`myf_idx`] (no such helper existed in `tests/`, facts.md: "a PG-side red test
+/// must add one"): name, key columns in key order, unique and kind, with `pg_index.indisvalid` folded
+/// into the kind as `INVALID` so the aftermath of a failed `CREATE INDEX CONCURRENTLY`
+/// (online-ddl-research.md item 3) is visible to an assertion.
+///
+/// Read from the catalogs under the query's own snapshot (`pg_index`, `pg_class`, `pg_am`,
+/// `pg_attribute`), never through `pg_indexes`: its `pg_get_indexdef(oid)` opens each index by OID
+/// outside that snapshot, so a probe that runs while the engine drops an index concurrently fails with
+/// `could not open relation with OID …` (measured: the PG-invalid case's probe, 0.8 s into the
+/// restarted engine's sweep of the INVALID `i_dup`).
 async fn pg_idx(client: &Client, schema: &str, table: &str) -> Result<Vec<Idx>> {
     let rows = client
         .query(
-            "SELECT c.relname, i.indexdef, COALESCE(ix.indisvalid, true) \
-             FROM pg_indexes i \
-             JOIN pg_class c ON c.relname = i.indexname \
-             JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = i.schemaname \
-             LEFT JOIN pg_index ix ON ix.indexrelid = c.oid \
-             WHERE i.schemaname = $1 AND i.tablename = $2 ORDER BY c.relname",
+            "SELECT c.relname::text, i.indisunique, i.indisvalid, am.amname::text, \
+                    ARRAY(SELECT a.attname::text \
+                          FROM unnest(i.indkey) WITH ORDINALITY x(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum \
+                          WHERE x.ord <= i.indnkeyatts ORDER BY x.ord) \
+             FROM pg_index i \
+             JOIN pg_class c ON c.oid = i.indexrelid \
+             JOIN pg_class t ON t.oid = i.indrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             JOIN pg_am am ON am.oid = c.relam \
+             WHERE n.nspname = $1 AND t.relname = $2 ORDER BY c.relname",
             &[&schema, &table],
         )
         .await
-        .with_context(|| format!("pg_indexes for {schema}.{table}"))?;
-    let mut out = Vec::new();
-    for r in rows {
-        let name: String = r.get(0);
-        let def: String = r.get(1);
-        let valid: bool = r.get(2);
-        let lower = def.to_ascii_lowercase();
-        let cols = match def.find('(') {
-            Some(a) if a + 1 < def.len() => {
-                let b = def.rfind(')').unwrap_or(def.len());
-                if b <= a + 1 {
-                    Vec::new()
-                } else {
-                    def[a + 1..b]
-                        .split(',')
-                        .map(|p| {
-                            p.trim()
-                                .trim_matches('"')
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or("")
-                                .to_string()
-                        })
-                        .filter(|p| !p.is_empty())
-                        .collect()
-                }
-            }
-            _ => Vec::new(),
-        };
-        let kind = if !valid {
-            "INVALID".to_string()
-        } else if lower.contains("using fulltext") {
-            "FULLTEXT".to_string()
-        } else {
-            match lower.find("using") {
-                Some(i) => def
-                    .get(i + 5..)
-                    .and_then(|s| s.split_whitespace().next())
-                    .unwrap_or("btree")
-                    .to_ascii_uppercase(),
-                None => "BTREE".to_string(),
-            }
-        };
-        out.push((name, cols, lower.contains("unique"), kind));
-    }
-    Ok(out)
+        .with_context(|| format!("the indexes of {schema}.{table} (pg_index)"))?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let valid: bool = r.get(2);
+            let kind = if valid {
+                r.get::<_, String>(3).to_ascii_uppercase()
+            } else {
+                "INVALID".to_string()
+            };
+            (r.get(0), r.get(4), r.get(1), kind)
+        })
+        .collect())
 }
 
 /// The names of the `INVALID` indexes of `t` on PostgreSQL (`pg_index.indisvalid = false`): what a
