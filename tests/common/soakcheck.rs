@@ -1339,7 +1339,8 @@ fn classify(line: &str) -> (Option<&'static str>, String) {
 }
 
 /// Whether `needle` occurs in `hay` as a whole word (not inside `WARNING` or `my_WARN_thing`).
-fn word(hay: &str, needle: &str) -> bool {
+/// Also the whole-token form of a PostgreSQL SQLSTATE in [`super::carries_server_error`].
+pub fn word(hay: &str, needle: &str) -> bool {
     let b = hay.as_bytes();
     let edge = |i: usize| i >= b.len() || !(b[i].is_ascii_alphanumeric() || b[i] == b'_');
     hay.match_indices(needle)
