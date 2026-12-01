@@ -922,3 +922,56 @@ fn cascade_grouped_by_a_stored_generated_column_is_maintained_where_images_omit_
         Ok(())
     });
 }
+
+/// A table the server never compacts (nothing generated, on every flavor) has no image layout
+/// to reconcile. A session's `binlog_row_image=NOBLOB` writes its UPDATE and DELETE images
+/// without the trailing TEXT column no view reads: a short image, which the reader takes by
+/// position as main does — the engine's prefix guard (review C-02) proves every column the
+/// view reads is there — so the change is applied exactly, with no image-layout refusal and no
+/// rebuild. Before the fix the reader held an identity map for such a table and refused every
+/// image narrower than the catalog, so each one cost the view a whole-source re-read.
+#[test]
+fn a_short_image_of_a_table_with_nothing_generated_is_read_by_position() {
+    scenario("vim_noblob", |ctx| async move {
+        let db = ctx.new_db("vim_noblob").await?;
+        let mut c = db.conn().await?;
+        exec(
+            &mut c,
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, note TEXT NULL)",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "INSERT INTO t (id, a, note) VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z')",
+        )
+        .await?;
+        let specs = vec![ViewSpec::new(
+            "v_noblob",
+            Kind::Incremental,
+            "SELECT a, COUNT(*) AS n FROM t GROUP BY a",
+        )];
+        let (mut eng, _ids) =
+            start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "100")]).await?;
+        verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+        let f0 = eng.snapshot();
+        exec(&mut c, "SET SESSION binlog_row_image=NOBLOB").await?;
+        exec(&mut c, "UPDATE t SET a = a + 10 WHERE id <= 2").await?;
+        exec(&mut c, "DELETE FROM t WHERE id = 3").await?;
+        exec(&mut c, "SET SESSION binlog_row_image=FULL").await?;
+        verify(&ctx, &mut eng, &db, &specs, "after NOBLOB images").await?;
+        let d = eng.snapshot().since(&f0);
+        ensure!(
+            d.image_refusals == 0 && d.full_rebuilds == 0,
+            "a short image of a table the server never compacts was refused as an image layout \
+             or cost a rebuild: {}",
+            fmt_snapshot(&d)
+        );
+        ctx.log(format!(
+            "NOBLOB images read by position on {}: {}",
+            ctx.flavor(),
+            fmt_snapshot(&d)
+        ));
+        eng.stop().await?;
+        Ok(())
+    });
+}

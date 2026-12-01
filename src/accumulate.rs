@@ -629,7 +629,9 @@ fn changed_mapped(
 /// [`ConstFilter::passes`] over image slots (C-01, #7): with no map it *is* the
 /// copy-set comparator, untouched; under a map the filtered column is read at the slot
 /// this layout puts it in, and a column the layout leaves out passes (the same
-/// conservative rule as a value missing from the image).
+/// conservative rule as a value missing from the image). The full image is the layout's
+/// width, not the catalog's: a compacted image is complete for its layout, and only a row
+/// that is not as wide as it passes unread, as a short image does unmapped.
 fn const_passes(
     filters: &[ConstFilter],
     row: &BinlogRow,
@@ -640,7 +642,7 @@ fn const_passes(
         return ConstFilter::passes(filters, row, table);
     };
     filters.is_empty()
-        || row.len() != table.columns.len()
+        || row.len() != m.len()
         || filters.iter().all(|f| match m.slot_of(f.col) {
             None => true,
             Some(s) => match row.as_ref(s) {
@@ -714,6 +716,57 @@ fn kept_mapped(
             complete,
         },
     ))
+}
+
+/// What a cascade feed can read of one image at the columns it decides with — #321's
+/// question ([`cascade::carries`]), asked on the layout the image is in (C-01, #7). Ordered by
+/// what each answer costs, so the worse of two images is their `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Readable {
+    /// Every needed column stands in the image, as a value.
+    Yes,
+    /// The layout the server compacted the image into has no slot for a needed column: a fact
+    /// of the layout, the same for every row of it, and refused at plan time where it is
+    /// permanent (`Dedup::map_refusal`). Not a short image, so #321's counter is not charged.
+    NoSlot,
+    /// The source wrote less than the image's layout holds at a needed column — a session's
+    /// non-FULL `binlog_row_image`, or a partial JSON diff whose value is not in the event:
+    /// #321's counted short image, whatever the layout.
+    Short,
+}
+
+/// [`Readable`] of image `r` of table `t` at the columns `need`. With no map it is #321's
+/// `carries`, verbatim. Under a map the image's width is the layout's own, so a row that is
+/// not as wide lost values (short), a needed column with no slot is the layout's (no slot), and
+/// a slot without a value is short — the rule `carries` applies to the catalog's positions.
+/// One length compare and one presence test per column read, as `carries` costs.
+fn readable(
+    t: &crate::catalog::TableInfo,
+    r: &BinlogRow,
+    image: Option<&ImageMap>,
+    need: impl Iterator<Item = usize>,
+) -> Readable {
+    let Some(im) = image else {
+        return if cascade::carries(t, r, need) {
+            Readable::Yes
+        } else {
+            Readable::Short
+        };
+    };
+    if r.len() != im.len() {
+        return Readable::Short;
+    }
+    let mut out = Readable::Yes;
+    for k in need {
+        match im.slot_of(k) {
+            None => out = Readable::NoSlot,
+            Some(s) if matches!(r.as_ref(s), None | Some(BinlogValue::JsonDiff(_))) => {
+                return Readable::Short
+            }
+            Some(_) => {}
+        }
+    }
+    out
 }
 
 fn project(row: &BinlogRow, image: Option<&ImageMap>, a: &AliasPlan, cols: &[usize]) -> Key {
@@ -872,10 +925,12 @@ pub(crate) fn feed_cascade_with_image(
         return Fed::Skipped;
     }
     // A key no alias of the child pins: none of its child rows is read, before or after (the
-    // new key of a CASCADE update, or NULL). A short image or an absent value may reach it.
+    // new key of a CASCADE update, or NULL). A short image or an absent value may reach it; a
+    // full image is as wide as its layout (the catalog's width unmapped, the map's under #7).
     if let Some((pc, values)) = &c.reach {
+        let width = image.map_or(c.parent.columns.len(), ImageMap::len);
         let reaches = |r: &BinlogRow| {
-            r.len() != c.parent.columns.len()
+            r.len() != width
                 || value_at(r, image, *pc).is_none()
                 || values.contains(&Datum::from_binlog(
                     value_at(r, image, *pc),
@@ -935,10 +990,7 @@ fn feed_derived_cascade(
     image: Option<&ImageMap>,
 ) -> Fed {
     // The parent columns the route reads: the key, the pinned ones, and the ones the partial
-    // unit keys are made of. Gated on `image`: #321's `carries` reads the row by catalog
-    // ordinal and treats its length as the width, true only for an identity image; where this
-    // PR's map is in force the reader has slot-compacted it, so the layout's own truth (a read
-    // column with no slot) is asked instead -- else `!readable` would fire on every mapped row.
+    // unit keys are made of, read on the layout the image is in ([`readable`]).
     let need: Vec<usize> = c
         .parent_cols
         .iter()
@@ -950,22 +1002,17 @@ fn feed_derived_cascade(
                 .flat_map(|(_, ps)| ps.iter().copied()),
         )
         .collect();
-    let readable = |r: &BinlogRow| match image {
-        // #321 verbatim (identity image == the catalog): `carries` reads it by index.
-        None => cascade::carries(&c.parent, r, need.iter().copied()),
-        // #7: a parent column this layout leaves out has no slot; `carries` would misread a
-        // slot-compacted image and refuse every row.
-        Some(im) => need.iter().copied().all(|k| im.slot_of(k).is_some()),
-    };
+    let read = |r: &BinlogRow| readable(&c.parent, r, image, need.iter().copied());
     // The children's FK after the change: the new key (CASCADE update) or NULL (SET NULL).
     let new_key = after.filter(|_| action == FkAction::Cascade);
-    if !readable(b) || new_key.is_some_and(|a| !readable(a)) {
-        // #321 charges the counted short-image on its source-side omission; a missing slot is
-        // a layout fact of this mechanism, so the mapped path pays a rebuild and nothing on
-        // #321's counter (four tests pin it to an exact number). The streamed rebuild is the
-        // answer both ways (`mark_all` is closed to new uses until the whole-view refresh
-        // lands: path-to-green step 1c, the owner's rule).
-        if image.is_none() {
+    let worst = read(b).max(new_key.map_or(Readable::Yes, read));
+    if worst != Readable::Yes {
+        // #321 charges the counted short image on a source-side omission; a missing slot is a
+        // layout fact of #7's map, so it pays the rebuild and nothing on #321's counter (four
+        // tests pin it to an exact number). The streamed rebuild is the answer both ways
+        // (`mark_all` is closed to new uses until the whole-view refresh lands: path-to-green
+        // step 1c, the owner's rule).
+        if worst == Readable::Short {
             partial_parent_image(&plan.name, &c.parent.name);
             dirty.short_image();
         }
@@ -1035,11 +1082,17 @@ fn feed_mapped_cascade(
     after: Option<&BinlogRow>,
     image: Option<&ImageMap>,
 ) -> Fed {
-    // The route reads the parent's key, and nothing else of it.
-    let readable = |r: &BinlogRow| cascade::carries(&c.parent, r, c.parent_cols.iter().copied());
-    if !readable(b) || after.is_some_and(|a| !readable(a)) {
-        partial_parent_image(&plan.name, &c.parent.name);
-        dirty.short_image();
+    // The route reads the parent's key, and nothing else of it — on the layout the image is in
+    // ([`readable`]): a compacted parent image whose key has a slot is read, not charged.
+    let read = |r: &BinlogRow| readable(&c.parent, r, image, c.parent_cols.iter().copied());
+    let worst = read(b).max(after.map_or(Readable::Yes, read));
+    if worst != Readable::Yes {
+        // A short image is #321's counted one; a key the layout has no slot for is the
+        // layout's, and costs the same distrust and rebuild without the count.
+        if worst == Readable::Short {
+            partial_parent_image(&plan.name, &c.parent.name);
+            dirty.short_image();
+        }
         // The change is not recorded, so the rows the map keeps under the parent's old key are
         // no longer known to belong to it: the map is distrusted until it is seeded again.
         dirty.cache.distrust = true;
@@ -1238,14 +1291,13 @@ fn expand(
 /// Records a change of a child row of cascade `ci` for its map (see `MapPlan`): the row entering
 /// or changing in the map, or leaving it (deleted, a new key, a NULL FK, or no alias's filters
 /// pass any more). An update of no stored column, or of a row the map does not keep, is
-/// skipped. Whether the image can be read at a column the map decides with is asked of the
-/// layout, gated on `image`: on a server that logs every catalog column into its images
-/// (`image` is `None`, `feed_map`'s path) an image #321's `carries` cannot read cannot be
-/// classified at all, so it costs one counted streamed rebuild (`ViewDirty::short_image`,
-/// `dirty.rebuild`, `dirty.cache.distrust`, as on main until the streamed whole-view refresh
-/// lands); on a server that logs a generated column out of its images (`image` is `Some`, #7 /
-/// C-01) the reader has slot-compacted the image, so `carries` would misread it and the layout's
-/// own truth is asked instead — a column the layout leaves out has no slot to read.
+/// skipped. Whether the image can be read at a column the map decides with is asked on the
+/// layout the image is in ([`readable`]): an image the source wrote short (a non-FULL session,
+/// a partial JSON diff) cannot be classified at all, so it costs one counted streamed rebuild
+/// (`ViewDirty::short_image`, `dirty.rebuild`, `dirty.cache.distrust`, as on main until the
+/// streamed whole-view refresh lands) on every layout; under a compacted layout (`image` is
+/// `Some`, #7 / C-01) a column the layout leaves out has no slot to read, which is the
+/// layout's own fact and answered as such below.
 pub(crate) fn feed_map_with_image(
     plan: &ViewPlan,
     ci: usize,
@@ -1258,70 +1310,63 @@ pub(crate) fn feed_map_with_image(
     let Some(m) = &c.map else {
         return Fed::Skipped;
     };
-    // C-01 (#7) and #321, gated on the image. #321's `carries` reads the physical row by catalog
-    // ordinal and treats its length as the image's width — true only while every layout logs
-    // every catalog column. Where this PR's map is in force the reader has slot-compacted the
-    // image (`ImageMap::column_of_slot`), so `carries` would misread it and `!readable` would
-    // fire on every mapped row: the map would never hold a row and #7 would die quietly while
-    // #321 stayed green. So each rule runs on the path where it is true.
-    match image {
-        // #321 verbatim: an image that cannot be read at a column the map decides with (the
-        // server left it out of a FULL image, or updated it as a partial JSON diff) cannot say
-        // whether the map keeps the row at all (its key may be absent too, so it cannot be
-        // recovered by key either). It costs one counted streamed rebuild, and what the map
-        // holds can no longer be trusted to name the units a parent change moves: distrusted
-        // until seeded again (the streamed rebuild is both the answer and that seeding).
-        None => {
-            let readable = |r: &BinlogRow| {
-                cascade::carries(
-                    &c.child_table,
-                    r,
-                    m.key
-                        .iter()
-                        .copied()
-                        .chain(c.child_cols.iter().copied())
-                        .chain(m.cols.iter().copied()),
-                )
-            };
-            if before.is_some_and(|r| !readable(r)) || after.is_some_and(|r| !readable(r)) {
-                incomplete_cascade_row(&plan.name, &c.child.1);
-                dirty.short_image();
-                dirty.cache.distrust = true;
-                dirty.rebuild = true;
-                return Fed::Recorded;
-            }
+    // #321, on every layout ([`readable`]): an image that cannot be read at a column the map
+    // decides with (the session left it out of the image, or updated it as a partial JSON
+    // diff) cannot say whether the map keeps the row at all (its key may be absent too, so it
+    // cannot be recovered by key either). It costs one counted streamed rebuild, and what the
+    // map holds can no longer be trusted to name the units a parent change moves: distrusted
+    // until seeded again (the streamed rebuild is both the answer and that seeding). Never a
+    // row filed with a value it does not have: with no charge and no distrust, a map whose
+    // parent changes the server logs itself (no `expand` ever reads `complete`) would vouch
+    // for it for good.
+    let short = |r: &BinlogRow| {
+        let need = m
+            .key
+            .iter()
+            .copied()
+            .chain(c.child_cols.iter().copied())
+            .chain(m.cols.iter().copied());
+        readable(&c.child_table, r, image, need) == Readable::Short
+    };
+    if before.is_some_and(short) || after.is_some_and(short) {
+        incomplete_cascade_row(&plan.name, &c.child.1);
+        dirty.short_image();
+        dirty.cache.distrust = true;
+        dirty.rebuild = true;
+        return Fed::Recorded;
+    }
+    // C-01 (#7): the layout's own facts — a needed column it has no slot for, the same for every
+    // row of the layout.
+    if let Some(im) = image {
+        // C-01 (#7), R1: the PLAN-TIME decision for this condition is `Dedup::map_refusal`
+        // (exec.rs, reached from the engine's `refuse_for_source`): a view whose map key or
+        // FK is a generated column is refused at plan time on a server that logs them out of
+        // its images, so this arm never decides a permanent condition per row. What can still
+        // arrive here is bounded: rows that reached the live version between an ALTER making
+        // a kept column generated and the view's re-plan refusing it. A key or FK this layout
+        // leaves out has no slot — the map cannot address the row. That is a layout fact of
+        // this mechanism, not a source-side omission #321 can prove from the image, so it
+        // costs a rebuild and nothing on #321's short-image counter (four tests pin that
+        // counter to an exact number).
+        if c.child_cols
+            .iter()
+            .chain(m.key.iter())
+            .any(|&k| im.slot_of(k).is_none())
+        {
+            dirty.rebuild = true;
+            return Fed::Recorded;
         }
-        Some(im) => {
-            // C-01 (#7), R1: the PLAN-TIME decision for this condition is `Dedup::map_refusal`
-            // (exec.rs, reached from the engine's `refuse_for_source`): a view whose map key or
-            // FK is a generated column is refused at plan time on a server that logs them out of
-            // its images, so this arm never decides a permanent condition per row. What can still
-            // arrive here is bounded: rows that reached the live version between an ALTER making
-            // a kept column generated and the view's re-plan refusing it. A key or FK this layout
-            // leaves out has no slot — the map cannot address the row. That is a layout fact of
-            // this mechanism, not a source-side omission #321 can prove from the image, so it
-            // costs a rebuild and nothing on #321's short-image counter (four tests pin that
-            // counter to an exact number).
-            if c.child_cols
-                .iter()
-                .chain(m.key.iter())
-                .any(|&k| im.slot_of(k).is_none())
-            {
-                dirty.rebuild = true;
-                return Fed::Recorded;
-            }
-            // A stored column the map replays that this layout leaves out (a STORED generated
-            // column) would be cached silently incomplete — the class #214 and #321 exist to
-            // catch, and #321's own `readable` counts `m.cols` too. `map_refusal` refuses such
-            // a plan at plan time; what reaches here is bounded to the window between an ALTER
-            // making the column generated and the view's re-plan. Refuse it on a named line,
-            // rebuild, and distrust the map; never cache a row the layout cannot fill.
-            if m.cols.iter().any(|&k| im.slot_of(k).is_none()) {
-                incomplete_cascade_row(&plan.name, &c.child.1);
-                dirty.cache.distrust = true;
-                dirty.rebuild = true;
-                return Fed::Recorded;
-            }
+        // A stored column the map replays that this layout leaves out (a STORED generated
+        // column) would be cached silently incomplete — the class #214 and #321 exist to
+        // catch, and #321's own `readable` counts `m.cols` too. `map_refusal` refuses such
+        // a plan at plan time; what reaches here is bounded to the window between an ALTER
+        // making the column generated and the view's re-plan. Refuse it on a named line,
+        // rebuild, and distrust the map; never cache a row the layout cannot fill.
+        if m.cols.iter().any(|&k| im.slot_of(k).is_none()) {
+            incomplete_cascade_row(&plan.name, &c.child.1);
+            dirty.cache.distrust = true;
+            dirty.rebuild = true;
+            return Fed::Recorded;
         }
     }
     if let (Some(b), Some(a)) = (before, after) {
@@ -4175,5 +4220,161 @@ mod tests {
             const_passes(&filters, &partial, &t, Some(&map)),
             "an image that is not the whole catalog passes, as before"
         );
+    }
+
+    /// The map route of the #321 regressions (`pinned::reg_cascade_*`): `ent` is the parent of
+    /// a map into `links` and no alias of the view, so only the map knows what a parent change
+    /// moves. The view groups by `pos` too, so the map stores it (a unit column; an aggregated
+    /// one would not be: `MapPlan::cols`), as the regression's view stores its JSON column.
+    /// `ent` carries a STORED generated column after its key, the shape MariaDB >= 11.4 logs out
+    /// of UPDATE/DELETE images. Returns the plan and the map's cascade.
+    fn links_map_plan() -> (ViewPlan, usize) {
+        use std::sync::Arc;
+
+        use crate::analyze::{parse_definition, plan};
+        use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo};
+
+        let col = |n: &str| Column::new(n, "int", "int unsigned", None, None, None, false);
+        let table = |name: &str, columns: Vec<Column>, pk: Vec<usize>, cascades| {
+            let t = TableInfo {
+                schema: "db".into(),
+                name: name.into(),
+                columns,
+                pk,
+                unique_keys: vec![],
+                cascades,
+                is_view: false,
+                view_bases: vec![],
+            };
+            (("db".to_string(), name.to_string()), Arc::new(t))
+        };
+        let mut s = col("s");
+        s.generated = Some(Generated {
+            expr: "(`eid` + 1)".into(),
+            stored: true,
+            deps: Some(vec![0]),
+        });
+        let tables: std::collections::HashMap<_, _> = [
+            table("ent", vec![col("eid"), s], vec![0], vec![]),
+            table(
+                "links",
+                vec![col("gid"), col("eid"), col("pos")],
+                vec![0, 1],
+                vec![ForeignKey {
+                    parent: ("db".into(), "ent".into()),
+                    child_cols: vec![1],
+                    parent_cols: vec!["eid".into()],
+                    on_delete: FkAction::Cascade,
+                    on_update: FkAction::Cascade,
+                }],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let p = plan(
+            &parse_definition(
+                "CREATE VIEW v AS SELECT l.gid, l.pos, COUNT(*) AS n FROM links l \
+                 GROUP BY l.gid, l.pos",
+            )
+            .unwrap(),
+            "db",
+            &tables,
+        )
+        .unwrap();
+        let ci = p
+            .cascades
+            .iter()
+            .position(|c| c.child.1 == "links")
+            .unwrap();
+        assert!(
+            p.cascades[ci]
+                .map
+                .as_ref()
+                .is_some_and(|m| m.cols.contains(&2)),
+            "a map route storing `pos`: {:?}",
+            p.cascades[ci]
+        );
+        (p, ci)
+    }
+
+    fn values_row(vals: Vec<BinlogValue<'static>>) -> BinlogRow {
+        use std::sync::Arc;
+
+        use mysql_async::consts::ColumnType;
+        let cols: Arc<[mysql_async::Column]> = (0..vals.len())
+            .map(|_| mysql_async::Column::new(ColumnType::MYSQL_TYPE_LONG))
+            .collect();
+        BinlogRow::new(vals.into_iter().map(Some).collect(), cols)
+    }
+
+    /// #321 x #7: a child row the map cannot read at a column it stores — a partial JSON diff,
+    /// whose value is not in the event — costs the counted short image, the map's distrust and
+    /// the streamed rebuild, and never replaces the row the map holds, on EVERY layout. The
+    /// reader once handed a MySQL-family table the identity map, and under a map the row was
+    /// filed with that column unread and nothing charged (`pinned::reg_cascade_partial_child_json`,
+    /// red on mysql97 / mysql2610 / percona97: the server logs the cascaded child changes itself
+    /// there, so no `expand` ever looked at the row's `complete`).
+    #[test]
+    fn a_child_row_the_map_cannot_read_is_charged_on_every_layout() {
+        use mysql_async::Value;
+        let (p, ci) = links_map_plan();
+        let int = |v: i64| BinlogValue::Value(Value::Int(v));
+        let full = values_row(vec![int(1), int(5), int(10)]);
+        // The variant is what the rule reads; which column type carries it does not matter.
+        let diff = values_row(vec![int(1), int(5), BinlogValue::JsonDiff(Vec::new())]);
+        let fk: Key = vec![Datum::Int(5)].into();
+        // `None`: what the reader hands a table it never compacts; the identity map: what it
+        // handed a MySQL-family table before.
+        let identity = ImageMap::new(vec![0, 1, 2]);
+        for image in [None, Some(&identity)] {
+            let mut d = ViewDirty::for_aliases(p.aliases.len());
+            feed_map_with_image(&p, ci, &mut d, None, Some(&full), image);
+            assert_eq!(
+                d.cache.under(ci, &fk).len(),
+                1,
+                "{image:?}: the row is kept"
+            );
+            assert_eq!(
+                feed_map_with_image(&p, ci, &mut d, Some(&full), Some(&diff), image),
+                Fed::Recorded,
+                "{image:?}: an unreadable row is recorded, never skipped"
+            );
+            assert!(
+                d.rebuild && d.cache.distrust && d.tally.cascade_short_images == 1,
+                "{image:?}: the counted short image, the distrust and the rebuild: {d:?}"
+            );
+            let kept = d.cache.under(ci, &fk);
+            assert!(
+                kept.len() == 1 && kept[0].complete,
+                "{image:?}: the map still holds the row it could read, not the diff's: {kept:?}"
+            );
+        }
+    }
+
+    /// C-01 (#7): a parent image the server compacted (MariaDB >= 11.4 leaves the STORED `s`
+    /// out of an UPDATE/DELETE image) is read through its map: the key has a slot, so the
+    /// parent change is followed like any other — no short image counted, no distrust, no
+    /// rebuild. Read by catalog positions (#321's `carries`), the same image cannot be told from
+    /// a short one: a STORED column rules every shortening out, so EVERY parent change of such a
+    /// table cost a counted rebuild.
+    #[test]
+    fn a_compacted_parent_image_is_read_through_its_map() {
+        let (p, ci) = links_map_plan();
+        let base_only = ImageMap::new(vec![0]);
+        let parent = image_slots(&[5]);
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        assert_eq!(
+            feed_cascade_with_image(&p, ci, &mut d, Some(&parent), None, Some(&base_only)),
+            Fed::Skipped,
+            "no kept child row under eid 5: nothing to move"
+        );
+        assert!(
+            !d.rebuild && !d.cache.distrust && d.tally.cascade_short_images == 0,
+            "read through the map: {d:?}"
+        );
+        // The same row with no map is a short image of the catalog: #321's answer, unchanged.
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        feed_cascade_with_image(&p, ci, &mut d, Some(&parent), None, None);
+        assert!(d.rebuild && d.cache.distrust && d.tally.cascade_short_images == 1);
     }
 }

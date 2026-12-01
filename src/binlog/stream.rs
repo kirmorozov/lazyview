@@ -160,13 +160,46 @@ impl ImageMap {
     }
 }
 
+/// How the image of one table's rows event is to be read (the answer of
+/// [`Tracker::image_map`]). A map exists only for an image the server slot-compacted: a
+/// catalog-order layout is never handed out as one, because a map tells every consumer the
+/// image was compacted and moves it off main's reading of a row by catalog ordinal — #321's
+/// `cascade::carries`, whose counted short image (`ViewDirty::short_image`) and
+/// `Cache::distrust` answer an image that cannot be read at a column a route reads (a partial
+/// JSON diff, a session's non-FULL `binlog_row_image`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageRead {
+    /// Read the image by plain positions, exactly as the reader did before #7. Either the
+    /// server never compacts this table's images — no entry was reconciled (a server whose
+    /// only layout is the catalog, or a table no view reads), or every layout of the table is
+    /// the catalog itself (nothing generated) — so an image narrower than the catalog is a
+    /// short image, main's question (the engine's C-02 prefix guard, #321's `carries`); or the
+    /// image is as wide as the catalog under a layout that keeps every column in its place.
+    Positional,
+    /// Apply this slot map: the layout compacted the image (it logged a generated column
+    /// out), so a catalog ordinal is not a slot and every reader of a decoded value must ask
+    /// the map.
+    Mapped(ImageMap),
+    /// The server can compact this table's images and no layout it logs has this width, or the
+    /// table could not be reconciled at all: refuse the rows, never guess them.
+    Refused,
+}
+
 /// One table's reconciled image layouts (issue #7 / C-01): one map per distinct
-/// image width the server can log for it. An empty `maps` is a poison entry: the
-/// image could not be reconciled with the catalog at all, and every rows event
-/// for the table must be refused rather than read by guessed positions.
+/// compacted image width the server can log for it, and whether the catalog-order layout
+/// is one of its layouts. A poison entry — `identity` false and `maps` empty — could not be
+/// reconciled with the catalog at all, and every rows event for the table must be refused
+/// rather than read by guessed positions.
 #[derive(Clone)]
 pub(crate) struct TableMaps {
+    /// The layouts that compact the image. The catalog-order one is not here (it needs no
+    /// map): it is `identity`.
     maps: Arc<[ImageMap]>,
+    /// Whether one of the candidate layouts keeps every catalog column (`Skip::None`, or any
+    /// candidate of a table with nothing generated): an image as wide as the catalog is then
+    /// read by positions. With no compacted layout besides it, the server never compacts this
+    /// table and every image of it is read by positions.
+    identity: bool,
     /// What this was reconciled from — the TABLE_MAP's declared width and the
     /// catalog's generated-column shape ([`Tracker::catalog_fingerprint`]) — so a
     /// TABLE_MAP of the same shape (every transaction re-sends one) recognizes an
@@ -177,10 +210,32 @@ pub(crate) struct TableMaps {
 }
 
 impl TableMaps {
-    /// The map for a decoded image of `width` slots; `None`: no layout has that
-    /// width, which the caller reads as an un-mappable image.
-    fn for_width(&self, width: usize) -> Option<ImageMap> {
-        self.maps.iter().find(|m| m.len() == width).cloned()
+    /// Whether this entry came from the catalog at all (as opposed to
+    /// [`Tracker::poison_image_maps`], which leaves it holding nothing).
+    fn reconciled(&self) -> bool {
+        self.identity || !self.maps.is_empty()
+    }
+
+    /// How an image of `width` slots is to be read.
+    fn for_width(&self, width: usize) -> ImageRead {
+        if let Some(m) = self.maps.iter().find(|m| m.len() == width) {
+            // A compacted layout, even one whose slots happen to stand in catalog order (a
+            // server that logs only TRAILING generated columns out): it leaves columns out,
+            // and its consumers must see that.
+            return ImageRead::Mapped(m.clone());
+        }
+        match (self.identity, self.maps.is_empty()) {
+            // Poisoned (or, in a test, no catalog-order candidate): never guess.
+            (false, _) => ImageRead::Refused,
+            // Every layout of the table is the catalog: nothing is ever compacted, so a
+            // narrower image is a short one, which main's guards answer by positions.
+            (true, true) => ImageRead::Positional,
+            // The catalog's own width under the catalog-order layout.
+            (true, false) if width as u64 == self.shape.0 => ImageRead::Positional,
+            // Neither a compacted layout nor the catalog: indistinguishable from a layout this
+            // server does not log, so refused.
+            (true, false) => ImageRead::Refused,
+        }
     }
 }
 
@@ -203,8 +258,9 @@ pub(super) struct Tracker {
     /// C-01 (#7): image slot maps keyed by table NAME — a TABLE_MAP event carries
     /// the name, so entries survive a log switch and `xa_committed` (which knows
     /// only names) resolves them. A table absent from this map was never
-    /// reconciled: its images are read by their plain positions (identity), which
-    /// is exactly what the pre-#7 reader did. The engine drops entries at DDL
+    /// reconciled — the engine reconciles only on a server that can compact a row
+    /// image — so its images are read by their plain positions, which is exactly
+    /// what the pre-#7 reader did. The engine drops entries at DDL
     /// boundaries; the next TABLE_MAP reconciles against the new catalog.
     image_maps: RefCell<HashMap<crate::catalog::TableRef, TableMaps>>,
     generation: u64,
@@ -243,19 +299,15 @@ impl Tracker {
         self.tables.get(&table_id).map(|(_, t, _)| t)
     }
 
-    /// The image slot maps for a table, resolved against a decoded image's slot
-    /// count: outer `None` — no entry was ever built for this table (identity);
-    /// `Some(None)` — an image of a width no candidate layout has (refuse, never
-    /// guess); `Some(Some(m))` — apply `m`.
-    pub(super) fn image_map(
-        &self,
-        table: &crate::catalog::TableRef,
-        width: usize,
-    ) -> Option<Option<ImageMap>> {
+    /// How a decoded image of `table`, `width` slots wide, is to be read — see
+    /// [`ImageRead`]. A table absent from the memo is [`ImageRead::Positional`]: it was never
+    /// reconciled, so its images are read by their plain positions, which is exactly what the
+    /// pre-#7 reader did.
+    pub(super) fn image_map(&self, table: &crate::catalog::TableRef, width: usize) -> ImageRead {
         self.image_maps
             .borrow()
             .get(table)
-            .map(|e| e.for_width(width))
+            .map_or(ImageRead::Positional, |e| e.for_width(width))
     }
 
     /// Reconcile and store the candidate layouts for one table — the cold path,
@@ -291,13 +343,24 @@ impl Tracker {
         }
         let shape = (table_map_columns, Self::catalog_fingerprint(info));
         if let Some(e) = self.image_maps.borrow().get(&table) {
-            if e.shape == shape && !e.maps.is_empty() {
+            if e.shape == shape && e.reconciled() {
                 return Ok(());
             }
         }
+        // The catalog-order layout is not stored: it is `identity`, read by plain positions
+        // ([`ImageRead::Positional`]). Stored as a map it would move every consumer of the
+        // table off main's #321 path: `carries` reads a row by catalog ordinal and takes
+        // `r.len()` for the image's width, which is true exactly while nothing was compacted.
         let mut maps: Vec<ImageMap> = Vec::with_capacity(cands.len());
+        let mut identity = false;
         for &skip in cands {
             let m = Self::build_image_map(info, skip);
+            // A layout keeping every column keeps them in catalog order (`build_image_map`
+            // filters, it never reorders): the catalog itself.
+            if m.len() == info.columns.len() {
+                identity = true;
+                continue;
+            }
             if let Some(prev) = maps.iter().find(|p| p.len() == m.len()) {
                 if prev != &m {
                     // Two layouts would decode identically and cannot be told
@@ -310,8 +373,8 @@ impl Tracker {
                         m.len()
                     ));
                 }
-                // The same map from another candidate (a table with no
-                // generated columns answers all three): one entry.
+                // The same map from another candidate (a table whose generated columns every
+                // candidate leaves out the same way): one entry.
                 continue;
             }
             maps.push(m);
@@ -320,6 +383,7 @@ impl Tracker {
             table,
             TableMaps {
                 maps: maps.into(),
+                identity,
                 shape,
             },
         );
@@ -347,7 +411,9 @@ impl Tracker {
     /// handler — no catalog lookup, no rebuild, for the every-transaction
     /// re-send of an unchanged table. A poison entry is not "reconciled": it
     /// retries at every TABLE_MAP, as it did before the memo (a catalog that
-    /// answers again un-poisons the table).
+    /// answers again un-poisons the table). An entry that stores no map is
+    /// reconciled too — a table the server logs in catalog order owes no map, only
+    /// the answer ([`ImageRead::Positional`]).
     pub(super) fn image_maps_reconciled(
         &self,
         table: &crate::catalog::TableRef,
@@ -356,7 +422,7 @@ impl Tracker {
         self.image_maps
             .borrow()
             .get(table)
-            .is_some_and(|e| !e.maps.is_empty() && e.shape.0 == table_map_columns)
+            .is_some_and(|e| e.reconciled() && e.shape.0 == table_map_columns)
     }
 
     /// What `table`'s stored layouts were reconciled from, or `(0, 0)` when the reader holds
@@ -406,6 +472,7 @@ impl Tracker {
             table,
             TableMaps {
                 maps: Arc::from(Vec::new()),
+                identity: false,
                 shape: (u64::MAX, u64::MAX),
             },
         );
@@ -648,11 +715,7 @@ impl BinlogReader {
 
     /// C-01 (#7): see [`Tracker::image_map`].
     #[allow(dead_code)] // engine-only hook: see the note above
-    pub(crate) fn image_map(
-        &self,
-        table: &crate::catalog::TableRef,
-        width: usize,
-    ) -> Option<Option<ImageMap>> {
+    pub(crate) fn image_map(&self, table: &crate::catalog::TableRef, width: usize) -> ImageRead {
         self.t.image_map(table, width)
     }
 

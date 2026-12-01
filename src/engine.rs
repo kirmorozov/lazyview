@@ -25,7 +25,7 @@ use crate::accumulate::{
     KeySet, UnitChunk, UnitSet, ViewDirty,
 };
 use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, Item, Position};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::cascade;
 use crate::catalog::{Catalog, TableInfo, TableRef};
 use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
@@ -2149,6 +2149,10 @@ struct Engine {
     caps: SourceCaps,
     /// The server's `VERSION()` (the source's planning rules read it, see `refuse_for_source`).
     server_version: String,
+    /// C-01 (#7): the layouts this server logs a row image in (`source::image_layouts` of
+    /// `flavor` and `server_version`, fixed for the run like them), read where the TABLE_MAP
+    /// handler decides whether a table owes the reader a reconciliation at all.
+    image_layouts: &'static [source::Skip],
     /// Source reads: lookups, refresh SELECTs, catalog.
     src: Conn,
     /// Metadata writes on the source.
@@ -3584,6 +3588,7 @@ impl Engine {
             flavor: info.flavor,
             caps: info.flavor.detect(),
             server_version: info.version.clone(),
+            image_layouts: source::image_layouts(info.flavor, &info.version),
             src,
             meta: meta_conn,
             targets,
@@ -4212,10 +4217,7 @@ impl Engine {
                 bail!("{why}");
             }
         }
-        if let Some(why) = crate::exec::Dedup::map_refusal(
-            plan,
-            source::image_layouts(self.flavor, &self.server_version),
-        ) {
+        if let Some(why) = crate::exec::Dedup::map_refusal(plan, self.image_layouts) {
             bail!("{why}");
         }
         Ok(())
@@ -7024,10 +7026,16 @@ impl Engine {
                 // map (identity), and the core never reads one it cannot index:
                 // `Dedup::layout_refusal` keeps a plan that reads past a generated
                 // column on the viewplan executor, which maps its images.
+                // Only a server that can compact an image owes a reconciliation: where
+                // every layout is the catalog (the MySQL family, MariaDB < 11.4) the
+                // reader stays main's positional reader — no catalog lookup, no memo,
+                // no refusal — and a short image is the C-02 guard's and #321's
+                // question, as it always was. One slice test of at most three entries.
                 if (route.is_some() || src.is_some())
+                    && self.image_layouts.iter().any(|&s| s != source::Skip::None)
                     && !reader.image_maps_reconciled(&key, columns)
                 {
-                    let cands = source::image_layouts(self.flavor, &self.server_version);
+                    let cands = self.image_layouts;
                     match self.table_info(&key).await {
                         Ok(Some(info)) => {
                             if let Err(e) =
@@ -7574,10 +7582,12 @@ impl Engine {
         );
     }
 
-    /// C-01 (#7): the image layout of one rows event — the slot map of `key`'s
-    /// table for this image's width (`None`: no map was built for the table, the
-    /// plain positional read), and an error — never a guess — when the width
-    /// matches no layout this server logs.
+    /// C-01 (#7): the image layout of one rows event — the slot map of `key`'s table for this
+    /// image's width, or `None` when the image is read by plain positions
+    /// ([`ImageRead::Positional`]: the server never compacts the table's images, or this one
+    /// is as wide as the catalog). `None` is main's path, #321's `carries` and counted short
+    /// image included; a map is handed out only for an image the server compacted. An error —
+    /// never a guess — when the width matches no layout a compacting server logs.
     fn rows_image(
         reader: &BinlogReader,
         key: &TableRef,
@@ -7591,9 +7601,9 @@ impl Engine {
             .and_then(|(b, a)| a.as_ref().or(b.as_ref()))
             .map_or(0, |r| r.len());
         match reader.image_map(key, width) {
-            None => Ok(None),
-            Some(Some(m)) => Ok(Some(m)),
-            Some(None) => Err(anyhow!(
+            ImageRead::Positional => Ok(None),
+            ImageRead::Mapped(m) => Ok(Some(m)),
+            ImageRead::Refused => Err(anyhow!(
                 "row images of `{}`.`{}` ({} columns) match no image layout this server logs \
                  (issue #7): refusing to read them by guessed positions; the catalog and the \
                  table's generated columns disagree — the view retries once they reconcile",

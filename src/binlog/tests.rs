@@ -1192,9 +1192,12 @@ fn image_layouts_matrix() {
 }
 
 /// One entry per distinct width, each naming the catalog column of every slot; a column the
-/// layout leaves out has no slot at all, so nothing resolves to it.
+/// layout leaves out has no slot at all, so nothing resolves to it. The layout that is the
+/// catalog in catalog order resolves to no map at all — see
+/// [`image_maps_of_a_catalog_order_image_are_read_by_position`].
 #[test]
 fn image_maps_by_layout() {
+    use crate::binlog::ImageRead;
     use crate::source::{image_layouts, Skip};
     let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
     let info = generated_table(&["id", "name", "g", "base", "extra"], &[2], &[3]);
@@ -1207,15 +1210,14 @@ fn image_maps_by_layout() {
     )
     .expect("reconciles");
 
-    let full = t.image_map(&key(), 5).unwrap().expect("the FULL layout");
-    assert_eq!(full.column_of(0), Some(0));
-    assert_eq!(full.column_of(4), Some(4));
+    // The full-catalog image is the catalog: the plain positional read, no map.
+    assert!(
+        matches!(t.image_map(&key(), 5), ImageRead::Positional),
+        "the FULL layout is the catalog in catalog order"
+    );
 
     // WORK/DELETE: the VIRTUAL column is gone, `base` shifts down one slot.
-    let nw = t
-        .image_map(&key(), 4)
-        .unwrap()
-        .expect("the no-virtual layout");
+    let nw = mapped(&t, &key(), 4, "the no-virtual layout");
     assert_eq!((nw.column_of(0), nw.column_of(1)), (Some(0), Some(1)));
     assert_eq!(
         (nw.column_of(2), nw.column_of(3)),
@@ -1225,22 +1227,23 @@ fn image_maps_by_layout() {
     assert_eq!(nw.column_of(4), None, "past the end of this layout");
 
     // WRITE_ROWS / PARTIAL_UPDATE / bulk: only the stored columns.
-    let base = t
-        .image_map(&key(), 3)
-        .unwrap()
-        .expect("the base-columns layout");
+    let base = mapped(&t, &key(), 3, "the base-columns layout");
     assert_eq!(
         (base.column_of(0), base.column_of(1), base.column_of(2)),
         (Some(0), Some(1), Some(4))
     );
     assert_eq!(base.column_of(3), None);
 
-    // An image of a width no layout has: `Some(None)`, read as "refuse", never guessed.
-    assert!(matches!(t.image_map(&key(), 2), Some(None)));
+    // An image of a width no layout has: refuse, never guess.
+    assert!(matches!(t.image_map(&key(), 2), ImageRead::Refused));
     // An unknown table stays the identity path (the pre-#7 reader).
-    assert!(t.image_map(&("db".into(), "other".into()), 5).is_none());
+    assert!(matches!(
+        t.image_map(&("db".into(), "other".into()), 5),
+        ImageRead::Positional
+    ));
 
-    // A table with nothing generated answers all three candidates identically: one entry.
+    // A table with nothing generated answers all three candidates identically: no map at all,
+    // and the table is still "reconciled" (the TABLE_MAP fast path must not retry the catalog).
     let plain = generated_table(&["id", "a", "b"], &[], &[]);
     t.set_image_maps(
         ("db".into(), "p".into()),
@@ -1249,13 +1252,101 @@ fn image_maps_by_layout() {
         &[Skip::None, Skip::NonVirtual, Skip::Base],
     )
     .expect("identical candidates collapse");
-    for w in [3, 3, 3] {
-        let m = t.image_map(&("db".into(), "p".into()), w).unwrap().unwrap();
-        assert_eq!(
-            (m.column_of(0), m.column_of(1), m.column_of(2)),
-            (Some(0), Some(1), Some(2))
+    assert!(
+        t.image_maps_reconciled(&("db".into(), "p".into()), 3),
+        "a table with no map to store is still reconciled (R3)"
+    );
+    {
+        let w = 3;
+        assert!(
+            matches!(
+                t.image_map(&("db".into(), "p".into()), w),
+                ImageRead::Positional
+            ),
+            "every candidate of a table with nothing generated is the catalog itself"
         );
     }
+}
+
+/// The map of one width, or a failure naming what was expected of it.
+fn mapped(t: &Tracker, table: &crate::catalog::TableRef, width: usize, why: &str) -> ImageMap {
+    use crate::binlog::ImageRead;
+    match t.image_map(table, width) {
+        ImageRead::Mapped(m) => m,
+        other => panic!("expected a map for {width} slots ({why}), got {other:?}"),
+    }
+}
+
+/// The catalog-order layout is not a map. A map tells every consumer the image was
+/// slot-compacted, which moves it off main's #321 path (`cascade::carries` reads a row by
+/// catalog ordinal; its counted short image and `Cache::distrust` answer an image that cannot
+/// be read at a column a route reads). Handed out for a MySQL-family table, the identity map
+/// made a `PARTIAL_JSON` child row look readable: the row was filed with the JSON column
+/// unread, uncharged and trusted (`pinned::reg_cascade_partial_child_json`, red on mysql97,
+/// mysql2610 and percona97, where the server logs the cascade and nothing expands the row).
+///
+/// So: where every layout of a table is the catalog, nothing is ever compacted and every
+/// width reads by positions — a narrower image is a short one, main's question, never a
+/// refusal. Where the server compacts, the catalog's own width reads by positions, a
+/// compacted width is a map (even one whose slots stand in catalog order: trailing generated
+/// columns), and any other width is refused.
+#[test]
+fn image_maps_of_a_catalog_order_image_are_read_by_position() {
+    use crate::binlog::ImageRead;
+    use crate::source::{image_layouts, Skip};
+    let positional =
+        |t: &Tracker, w: usize| matches!(t.image_map(&key(), w), ImageRead::Positional);
+
+    // The whole MySQL family: one candidate, the catalog (the engine does not even reconcile
+    // there; this is the reader's own answer for such a candidate set).
+    let t = Tracker::new(Flavor::MySql, &pos("mysql-bin.000001", 4));
+    let info = generated_table(&["id", "name", "g"], &[2], &[]);
+    t.set_image_maps(key(), &info, 3, image_layouts(Flavor::MySql, "8.4.0"))
+        .expect("reconciles");
+    assert!(
+        (0..=3).all(|w| positional(&t, w)),
+        "nothing is compacted: every width is main's positional read"
+    );
+    assert!(
+        t.image_maps_reconciled(&key(), 3) && t.image_map_shape(&key()) != (0, 0),
+        "and the memo still answers for it (R3) under a real shape (the R1 latch key)"
+    );
+
+    // The same table on MariaDB 11.4: the catalog's width reads by positions, the two
+    // candidates that leave the VIRTUAL column out are one map, any other width is refused.
+    let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
+    let maria = image_layouts(Flavor::MariaDb, "11.4.2-MariaDB");
+    t.set_image_maps(key(), &info, 3, maria)
+        .expect("reconciles");
+    assert!(positional(&t, 3));
+    assert!(matches!(t.image_map(&key(), 2), ImageRead::Mapped(_)));
+    assert!(matches!(t.image_map(&key(), 1), ImageRead::Refused));
+
+    // A table with nothing generated on the same server: nothing to compact, so no width of
+    // it is a layout question.
+    let plain = generated_table(&["id", "a", "b"], &[], &[]);
+    t.set_image_maps(key(), &plain, 3, maria)
+        .expect("reconciles");
+    assert!((0..=3).all(|w| positional(&t, w)));
+
+    // Trailing generated columns: the base layout stands in catalog order and is still
+    // narrower than the catalog — a layout fact a consumer must keep seeing, so it is a map.
+    let trailing = generated_table(&["id", "a", "b", "g"], &[3], &[]);
+    t.set_image_maps(key(), &trailing, 4, &[Skip::None, Skip::Base])
+        .expect("the two layouts");
+    let base = mapped(&t, &key(), 3, "the trailing-generated base layout");
+    assert_eq!(
+        (
+            base.column_of(0),
+            base.column_of(1),
+            base.column_of(2),
+            base.column_of(3)
+        ),
+        (Some(0), Some(1), Some(2), None),
+        "in catalog order, one column short"
+    );
+    assert!(positional(&t, 4), "the full-width image of the same table");
+    assert!(matches!(t.image_map(&key(), 2), ImageRead::Refused));
 }
 
 /// R3: the TABLE_MAP of every later transaction of an unchanged table must cost
@@ -1265,6 +1356,7 @@ fn image_maps_by_layout() {
 /// fingerprint moved) rebuilds the maps.
 #[test]
 fn image_maps_reconcile_once_per_table_shape() {
+    use crate::binlog::ImageRead;
     use crate::source::{image_layouts, Skip};
     let maria = image_layouts(Flavor::MariaDb, "11.4.2-MariaDB");
     let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
@@ -1283,7 +1375,10 @@ fn image_maps_reconcile_once_per_table_shape() {
     // width the rows resolve by is untouched).
     t.set_image_maps(key(), &info, 5, maria)
         .expect("idempotent");
-    assert!(t.image_map(&key(), 4).unwrap().is_some(), "same maps");
+    assert!(
+        matches!(t.image_map(&key(), 4), ImageRead::Mapped(_)),
+        "same maps"
+    );
 
     // The definition moves under the same width (STORED `base` turned VIRTUAL):
     // the fingerprint differs and the layouts are rebuilt.
@@ -1291,7 +1386,7 @@ fn image_maps_reconcile_once_per_table_shape() {
     t.set_image_maps(key(), &moved, 5, maria)
         .expect("re-reconciles");
     assert!(
-        matches!(t.image_map(&key(), 4), Some(None)),
+        matches!(t.image_map(&key(), 4), ImageRead::Refused),
         "the 4-slot layout of the old shape is gone: no layout has that width now"
     );
 
@@ -1301,7 +1396,10 @@ fn image_maps_reconcile_once_per_table_shape() {
         !t.image_maps_reconciled(&key(), 5),
         "forgotten is not reconciled"
     );
-    assert!(t.image_map(&key(), 5).is_none(), "and the map is gone");
+    assert!(
+        matches!(t.image_map(&key(), 5), ImageRead::Positional),
+        "and the map is gone"
+    );
 
     // A poisoned table never claims the fast path: it retries every TABLE_MAP
     // (a catalog that answers again un-poisons it).
@@ -1331,6 +1429,7 @@ fn image_maps_reconcile_once_per_table_shape() {
 /// poisoned (every rows event refused) rather than read by guessed positions.
 #[test]
 fn image_maps_of_an_unreconcilable_table_are_poisoned() {
+    use crate::binlog::ImageRead;
     let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
     let info = generated_table(&["id", "name", "g", "base", "extra"], &[2], &[]);
     let e = t
@@ -1340,7 +1439,7 @@ fn image_maps_of_an_unreconcilable_table_are_poisoned() {
     assert!(t.has_image_maps(&key()), "the refusal is remembered");
     for w in [0, 3, 4, 5, 9] {
         assert!(
-            matches!(t.image_map(&key(), w), Some(None)),
+            matches!(t.image_map(&key(), w), ImageRead::Refused),
             "a poisoned table resolves no width"
         );
     }
@@ -1349,12 +1448,12 @@ fn image_maps_of_an_unreconcilable_table_are_poisoned() {
     t.poison_image_maps(("db".into(), "gone".into()));
     assert!(matches!(
         t.image_map(&("db".into(), "gone".into()), 4),
-        Some(None)
+        ImageRead::Refused
     ));
     t.forget_image_maps(&key());
     assert!(!t.has_image_maps(&key()));
     assert!(
-        t.image_map(&key(), 4).is_none(),
+        matches!(t.image_map(&key(), 4), ImageRead::Positional),
         "no entry: the identity path"
     );
 }
