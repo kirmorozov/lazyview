@@ -148,6 +148,7 @@ All settings are environment variables. The most used ones are listed here. See
 | `LAZYVIEW_HEALTH_ADDR` | `127.0.0.1:8080` | `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`; `off` disables |
 | `LAZYVIEW_HEALTH_TOKEN` | — | with `…_TOKEN_FILE` as alternatives: `/metrics` and `/stats` then need `Authorization: Bearer <token>`; the probes stay open |
 | `RUST_LOG`, `LAZYVIEW_LOG_FORMAT` | `info`, `text` | log level; `json` for log shippers |
+| `OTEL_CONFIG_FILE` | — (off) | opt-in OpenTelemetry traces: the path of the standard declarative-config file is the switch *and* the whole config (resource, sampler, exporter); unset is off and costs nothing. See [OpenTelemetry](docs/configuration.md#opentelemetry) |
 
 **Secrets.** A password (source, target or the health token) is read from one of two variables and
 never needs to be an environment value: `LAZYVIEW_PASSWORD` holds the value or a reference,
