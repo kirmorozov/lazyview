@@ -389,8 +389,8 @@ impl Metrics {
     /// beside it needs only [`Self::set`]. `record` is a line, not a computation: it takes nothing
     /// and its result is discarded.
     pub fn set_and_report(g: &AtomicU64, v: u64, record: impl FnOnce()) {
-        Self::set(g, v);
         record();
+        Self::set(g, v);
     }
 
     /// The same rule as [`Self::set_and_report`] for a counter a line of the engine's names: a
@@ -398,8 +398,8 @@ impl Metrics {
     /// caught up` and `target_catchups`, whose two sites a scenario's witness line already reads
     /// beside the counter).
     pub fn add_and_report(c: &AtomicU64, n: u64, record: impl FnOnce()) {
-        Self::add(c, n);
         record();
+        Self::add(c, n);
     }
 
     /// Binlog position up to which every change has been applied to the views.
