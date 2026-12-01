@@ -1,15 +1,15 @@
 # Kubernetes
 
-Kustomize manifests live in [`deploy/k8s/`](../deploy/k8s):
-
-* `base/`: namespace-agnostic. It contains a Deployment, the ConfigMap `lazyview-config`
-  (generated from `base/config.env`), the Service `lazyview-metrics`, a PodDisruptionBudget and a
-  ServiceAccount without a token. Credentials come from a Secret `lazyview-db` that you create.
-* `overlays/example/`: namespace `lazyview` (Pod Security `restricted`), an example Secret, the
-  image tag and the NetworkPolicy component. Copy this directory to start.
-* `components/network-policy/`: lets only Prometheus (namespace `monitoring`) connect to port 8080.
-  Kubelet probes come from the pod's own node, which NetworkPolicy always allows.
-* `components/prometheus/`: a ServiceMonitor and a PrometheusRule (needs the Prometheus Operator).
+lazyview's Kubernetes deployment path of record is the Helm chart
+[`deploy/helm/lazyview`](../deploy/helm/lazyview): [`values.yaml`](../deploy/helm/lazyview/values.yaml)
+lists every knob and the [chart README](../deploy/helm/lazyview/README.md) walks through the install.
+It always renders the Deployment (with the `setup` initContainer), the ConfigMap `lazyview-config`
+and the metrics Service `lazyview-metrics`; the other four objects are values: the
+PodDisruptionBudget (`pdb`), the token-less ServiceAccount (`serviceAccount`), the NetworkPolicy
+that lets only Prometheus connect to port 8080 (`networkPolicy.enabled`, off by default; kubelet
+probes come from the pod's own node, which NetworkPolicy always allows) and the ServiceMonitor and
+PrometheusRule for the Prometheus Operator (`prometheus.enabled`, off; needs its CRDs). Credentials
+come from a Secret `lazyview-db` that you create: the chart takes its name and never a value.
 
 ## Replicas
 
@@ -22,44 +22,51 @@ Optional hot standby: a second replica waits for the active one's lock and takes
 seconds of it stopping, instead of waiting for a restart (after a node failure it takes longer,
 see [below](#rollouts-drains-and-standby)):
 
-```yaml
-# kustomization.yaml of your overlay
-replicas:
-  - name: lazyview
-    count: 2
+```sh
+helm install lazyview deploy/helm/lazyview -n lazyview --set replicas=2
 ```
+
+`instanceId` is a value on purpose: the pair shares it, because it names the MySQL named lock that
+makes one instance active, the row of the saved binlog position in `_lazyview_status` and
+`_lazyview_fence` — it is never derived from the pod name.
 
 ## Deploy
 
 ```sh
-cp -r deploy/k8s/overlays/example deploy/k8s/overlays/prod
-# Set `images:` in kustomization.yaml and the values in secret.yaml. Or drop secret.yaml from the
-# overlay and create the Secret yourself once the namespace exists:
-#   kubectl -n lazyview create secret generic lazyview-db --from-literal=LAZYVIEW_HOST=db.example.com \
-#     --from-literal=LAZYVIEW_USER=lazyview --from-literal=LAZYVIEW_PASSWORD='change-me' \
-#     --from-literal=LAZYVIEW_DATABASE=lazyview
-kubectl apply -k deploy/k8s/overlays/prod
+# The namespace, labelled once for the restricted Pod Security Standard (the chart creates none).
+kubectl create namespace lazyview --dry-run=client -o yaml \
+  | kubectl label --local -f - pod-security.kubernetes.io/enforce=restricted \
+      pod-security.kubernetes.io/warn=restricted --overwrite | kubectl apply -f -
+# The credentials: the chart never takes a credential value, only the name of this Secret.
+kubectl -n lazyview create secret generic lazyview-db \
+  --from-literal=LAZYVIEW_HOST=db.example.com --from-literal=LAZYVIEW_PORT=3306 \
+  --from-literal=LAZYVIEW_USER=lazyview --from-literal=LAZYVIEW_PASSWORD='change-me' \
+  --from-literal=LAZYVIEW_DATABASE=app
+helm install lazyview deploy/helm/lazyview -n lazyview
 kubectl -n lazyview get pods        # with 2 replicas, both READY 1/1: one active, one hot standby
 kubectl -n lazyview logs -l app.kubernetes.io/name=lazyview --prefix | grep -E 'standing by|took over|streaming'
 ```
 
-* The [base manifest](../deploy/k8s/base/deployment.yaml) runs both runs of
-  [one deployment](operations.md#the-two-runs): a `setup` initContainer with `args: ["setup"]`
-  creates and migrates lazyview's own tables and validates the definitions, then the service
-  container starts. It is idempotent and runs on every pod start, so a rollout with a new image is
-  also the upgrade step; a failing setup fails the pod, which the rollout reports
+`helm -n lazyview --create-namespace` creates the Namespace without those labels, and the
+`restricted` Pod Security Standard the workload is written for then rejects the pods: label the
+namespace once, as above.
+
+* The chart's [Deployment template](../deploy/helm/lazyview/templates/deployment.yaml) runs both
+  runs of [one deployment](operations.md#the-two-runs): a `setup` initContainer (`setup.enabled`,
+  `args: ["setup"]`) creates and migrates lazyview's own tables and validates the definitions, then
+  the service container starts. It is idempotent and runs on every pod start, so a rollout with a
+  new image is also the upgrade step; a failing setup fails the pod, which the rollout reports
   (`kubectl -n lazyview rollout undo deployment/lazyview`).
 * Simple setup: the initContainer reads the same Secret `lazyview-db` as the service, so the
-  install is the one `kubectl apply -k` above. Advanced setup (three accounts): give it a Secret of
-  its own with the setup account — the commented `lazyview-setup-db` Secret and patch in
-  `overlays/example/kustomization.yaml` ([server setup](server-setup.md#advanced-setup-recommended-for-production)).
-
-* The base uses `ghcr.io/kirmorozov/lazyview:edge`, built from every push to `main`; it may be
-  unstable, so use a release for production — pin one (`newTag: 0.1.0`, the first one), an exact
-  build (`newTag: sha-1234567`) or a digest with `images:` in the overlay. `newName:` switches to
-  your own registry.
-* With `components/network-policy`, set the namespace your Prometheus runs in (the example overlay
-  shows the patch), or scraping stops.
+  install is the one `helm install` above. Advanced setup (three accounts): give it a Secret of its
+  own with the setup account — `secret.setupSecret`
+  ([server setup](server-setup.md#advanced-setup-recommended-for-production)).
+* `image` follows the chart's `appVersion` (`ghcr.io/kirmorozov/lazyview:0.1.0`); `edge` is built
+  from every push to `main` and may be unstable, so for production pin a release tag (`image.tag`),
+  an exact build (`sha-<commit>`) or a digest, and use `image.repository` for your own registry.
+* With `networkPolicy.enabled`, point `networkPolicy.allowFromNamespaces` at the namespace your
+  Prometheus runs in (the default is the namespace labelled
+  `kubernetes.io/metadata.name: monitoring`), or scraping stops.
 * The Secret may hold `LAZYVIEW_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_DATABASE` or `LAZYVIEW_DSN`
   (values used verbatim), plus `LAZYVIEW_TLS` and target settings. A password can also come from a
   file the pod mounts, so it never appears in the environment of a `kubectl describe pod`:
@@ -72,51 +79,51 @@ kubectl -n lazyview logs -l app.kubernetes.io/name=lazyview --prefix | grep -E '
   `lazyview healthcheck`.
 * The Secret is read when the container starts. Run
   `kubectl -n lazyview rollout restart deployment/lazyview` after you change it.
-* Non-secret settings go into `base/config.env`, or are merged in the overlay with a
-  `configMapGenerator` (`behavior: merge`). The ConfigMap name carries a content hash, so a change
-  rolls the Deployment. All variables: [configuration](configuration.md).
+* Non-secret settings go under `config`; the chart renders them into the ConfigMap
+  `lazyview-config`. The name is stable, so a change rolls the pods through the pod template's
+  `checksum/config` annotation, not through a hashed name. A key whose name looks like a credential
+  fails the render instead of leaking into the ConfigMap — it belongs in the Secret. All variables:
+  [configuration](configuration.md).
 
 Mount the Secret as files instead of variables and point the two `_FILE` variables at them. Values
 that are not read by `envFrom` never enter the container's environment:
 
 ```yaml
-# overlays/prod/patch-files.yaml
-spec:
-  template:
-    spec:
-      securityContext:
-        fsGroup: 65532
-      containers:
-        - name: lazyview
-          volumeMounts:
-            - name: secrets
-              mountPath: /run/secrets
-              readOnly: true
-          env:
-            - name: LAZYVIEW_PASSWORD_FILE
-              value: /run/secrets/lazyview_password
-            - name: LAZYVIEW_HEALTH_TOKEN_FILE
-              value: /run/secrets/lazyview_health_token
-      volumes:
-        - name: secrets
-          projected:
-            sources:
-              - secret:
-                  name: lazyview-files
-                  defaultMode: 0440
+# values-prod.yaml
+podSecurityContext:
+  fsGroup: 65532
+config:
+  LAZYVIEW_PASSWORD_FILE: /run/secrets/lazyview_password
+  LAZYVIEW_HEALTH_TOKEN_FILE: /run/secrets/lazyview_health_token
+extraVolumes:
+  - name: secrets
+    projected:
+      sources:
+        - secret:
+            name: lazyview-files
+            defaultMode: 0440
+extraVolumeMounts:
+  - name: secrets
+    mountPath: /run/secrets
+    readOnly: true
 ```
 
 ```sh
 kubectl -n lazyview create secret generic lazyview-files \
   --from-file=lazyview_password=./password.txt \
   --from-literal=lazyview_health_token="$(openssl rand -hex 24)"
+helm install lazyview deploy/helm/lazyview -n lazyview -f values-prod.yaml
 ```
 
 The kubelet itself writes Secret volume files, as uid 0 with group `fsGroup`; the container user
-never owns them. That is why the patch adds `fsGroup: 65532` and uses `defaultMode: 0440`: without
-`fsGroup` a `0400` file stays `root:root` and unreadable (lazyview then exits at startup naming the
-unreadable `_FILE` variable), while `fsGroup: 65532` makes the kubelet set the volume's group to
-65532 and `0440` leaves the files readable by lazyview's group and by nothing else. Both files are
+never owns them. That is why `values-prod.yaml` sets `fsGroup: 65532` and the volume uses
+`defaultMode: 0440`: without `fsGroup` a `0400` file stays `root:root` and unreadable (lazyview
+then exits at startup naming the unreadable `_FILE` variable), while `fsGroup: 65532` makes the
+kubelet set the volume's group to 65532 and `0440` leaves the files readable by lazyview's group
+and by nothing else. Nothing sets `fsGroup` for you: the chart's own `podSecurityContext` ships
+`runAsNonRoot`, `runAsUser: 65532`, `runAsGroup: 65532` and `seccompProfile`, not `fsGroup`, so
+your values file must set `podSecurityContext.fsGroup` (a `-f` file merges into the shipped block,
+which is how the snippet above keeps the `runAs*` fields and adds only `fsGroup`). Both files are
 read at container start: after
 `kubectl -n lazyview create secret … --dry-run=client -o yaml | kubectl apply -f -`, run
 `kubectl -n lazyview rollout restart deployment/lazyview`.
@@ -166,7 +173,8 @@ read at container start: after
 
 * Replicas with the same `LAZYVIEW_INSTANCE_ID` share a MySQL named lock on the source. One is
   active. The others are hot standbys: connected, metadata checked, polling the lock every 5 s.
-  `base/config.env` sets `LAZYVIEW_INSTANCE_ID=default`; every replica must use the same value.
+  The chart's `instanceId` (default `default`) lands in the ConfigMap as `LAZYVIEW_INSTANCE_ID`;
+  every replica must use the same value.
 * How fast a standby takes over depends on how the active pod goes away:
   * It stops (SIGTERM, crash, OOM kill, pod deletion): its connection closes, the server releases
     the lock at once, and the standby takes over within about 5 s.
@@ -216,8 +224,8 @@ read at container start: after
 * Security: UID/GID 65532, read-only root filesystem, all capabilities dropped,
   `allowPrivilegeEscalation: false`, seccomp `RuntimeDefault`, no service account token. This
   meets the `restricted` Pod Security Standard.
-* The base pins `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` in `base/config.env` (the binary default is
-  loopback), and an unspecified address (`0.0.0.0` or `[::]:8080`) listens on IPv4 and IPv6, so
+* The chart's `config` pins `LAZYVIEW_HEALTH_ADDR: 0.0.0.0:8080` (the binary default is loopback),
+  and an unspecified address (`0.0.0.0` or `[::]:8080`) listens on IPv4 and IPv6, so
   probes work in IPv6-only and dual-stack clusters.
 
 ## AWS Secrets Manager (opt-in)
@@ -230,18 +238,15 @@ environment. Two things are needed, both deliberate:
   published image does not have it, and without it the reference fails at startup instead of being
   used as a password);
 * a pod identity: EKS Pod Identity (the agent, no token mount) or IRSA. IRSA needs the service
-  account token projected, which the base turns off because lazyview never calls the Kubernetes
-  API, so opt in in your overlay:
+  account token projected, which the chart turns off (`serviceAccount.automountServiceAccountToken`)
+  because lazyview never calls the Kubernetes API, so opt in in your values file:
 
   ```yaml
-  # overlays/prod/patch-irsa.yaml
-  spec:
-    template:
-      metadata:
-        annotations:
-          eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/lazyview-secrets
-      spec:
-        automountServiceAccountToken: true
+  # values-prod.yaml
+  serviceAccount:
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/lazyview-secrets
+    automountServiceAccountToken: true
   ```
 
   The role needs `secretsmanager:GetSecretValue` on that one secret ARN and nothing else.
@@ -318,9 +323,9 @@ building get scraped too. All metrics are listed in [operations](operations.md#m
 is 0 on a standby and before the first connect. `lazyview_liveness_limit_seconds` is the
 heartbeat age at which `/livez` fails (larger while booting).
 
-`components/prometheus` scrapes every pod every 30 s. Its alerts group by namespace and job (the
-scraped Service, including any name prefix of your overlay), so several deployments are told
-apart. They fire when:
+The chart's Prometheus objects (`prometheus.enabled`) scrape every pod every 30 s. Their alerts
+group by namespace and job (the metrics Service, whose name follows the release), so several
+deployments are told apart. They fire when:
 
 * pods exist but none can be scraped for 10 minutes (`LazyviewDown`);
 * the Deployment has no available pod for 10 minutes, e.g. unschedulable pods
@@ -333,21 +338,24 @@ apart. They fire when:
 kube-prometheus-stack only picks up ServiceMonitors that carry its `release: <name>` label by
 default. Add the label, or set `serviceMonitorSelectorNilUsesHelmValues=false`.
 
-To enable the component, add it to your overlay:
-
-```yaml
-components:
-  - ../../components/prometheus
-```
-
-Validate changed manifests offline:
+To render the objects (the Prometheus Operator CRDs must exist, or the install fails):
 
 ```sh
-kustomize build deploy/k8s/overlays/example | kubeconform -strict -summary
+helm install lazyview deploy/helm/lazyview -n lazyview --set prometheus.enabled=true
 ```
 
-A gated `/metrics` needs the token in the ServiceMonitor; the base manifest has no `authorization:`
-block, so add one in your overlay (or in `components/prometheus/servicemonitor.yaml`):
+Validate changed manifests offline (`scripts/helm-render-check.sh` is the CI gate: `helm lint
+--strict` plus `helm template` with the chart's contract assertions; the second line needs
+`kubeconform`):
+
+```sh
+scripts/helm-render-check.sh
+helm template lazyview deploy/helm/lazyview | kubeconform -strict -summary
+```
+
+A gated `/metrics` needs the token in the ServiceMonitor. The chart renders its ServiceMonitor
+without an `authorization:` block and has no value to add one, so keep
+`prometheus.serviceMonitor.enabled=false` and manage the ServiceMonitor yourself:
 
 ```yaml
 spec:
@@ -369,6 +377,8 @@ kubectl -n <prometheus-namespace> create secret generic lazyview-scrape-token \
      -o jsonpath='{.data.lazyview_health_token}' | base64 -d)"
 ```
 
-The NetworkPolicy in `components/network-policy` already allows the Prometheus namespace to reach
-8080; the token changes nothing about it. Keep `/metrics` gated even though the policy limits who
-can connect: a policy is a network fact, a token is an identity.
+The chart's NetworkPolicy (`networkPolicy.enabled`) already allows the Prometheus namespace to
+reach 8080 (its `allowFromNamespaces` default is the namespace labelled
+`kubernetes.io/metadata.name: monitoring`); the token changes nothing about it. Keep `/metrics`
+gated even though the policy limits who can connect: a policy is a network fact, a token is an
+identity.

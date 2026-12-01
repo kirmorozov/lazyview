@@ -228,7 +228,8 @@ The endpoints are described in [operations](operations.md#health-endpoints).
 
 Before 0.1.0 the default was `0.0.0.0:8080`. An endpoint that describes the workload should not be
 published by default, so it now binds loopback. Anything that scraped it from outside the container
-or the pod must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the manifests in `deploy/k8s` already do).
+or the pod must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the Helm chart already does, through
+`config.LAZYVIEW_HEALTH_ADDR`).
 
 ## OpenTelemetry
 

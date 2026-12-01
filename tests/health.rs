@@ -22,6 +22,33 @@ const STALL_SECS: u64 = lazyview::health::MIN_STALL_SECS;
 const BOOT_STALL_SECS: u64 = 600;
 const GRACE_SECS: u64 = 2;
 
+/// The bound on "`/readyz` says ready for a view the engine has already applied" (issue #431: every
+/// bound here names the `src/` number it comes from, never a round guess).
+///
+/// `wait_ready` has seen the engine apply the view, so what is left is the endpoint's own lag: the
+/// verdict a probe gets is the tracker's last sample, and the sample loop runs every
+/// [`lazyview::health::SAMPLE_EVERY`] (`src/health/server.rs`), so a verdict is at most that old.
+/// Nothing in the engine's configuration bounds how long a ready task waits for a CPU on the shared
+/// CI host, so that one term is the harness's measured [`SCHEDULING_SLACK`], once.
+fn readyz_bound() -> Duration {
+    lazyview::health::SAMPLE_EVERY + SCHEDULING_SLACK
+}
+
+/// The bound on "`/readyz` is green again after the database came back" (issue #431).
+///
+/// Where the binlog loop was when the proxy's listener returned is not knowable from the test: a
+/// try may still have been in flight (it burns its timeout, whichever timeout the loop applies to
+/// that connect), the run may have had tries left to fail fast (a refused connect answers at once)
+/// and a wholly failed run pays its inter-run cap wait before the loop starts again. All of those
+/// are one thing in the harness's reviewed arithmetic: [`engine_bounds::connect_cycle`], the engine's
+/// own `Policy::CONNECT` cycle (#248). On top of it the verdict can be one
+/// [`lazyview::health::SAMPLE_EVERY`] stale and the host one [`SCHEDULING_SLACK`] slow. Measured on
+/// percona97 and mysql84 the wait answers in a few seconds; the bound is what the engine's
+/// configuration allows, so a slow host costs time and a stuck one still fails.
+fn recovery_bound() -> Duration {
+    engine_bounds::connect_cycle() + lazyview::health::SAMPLE_EVERY + SCHEDULING_SLACK
+}
+
 fn init_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -39,7 +66,7 @@ fn init_env() {
     });
 }
 
-/// The readiness probe of deploy/k8s/base/deployment.yaml.
+/// The readiness probe of the Helm chart (deploy/helm/lazyview, values probes.readiness.path).
 const K8S_READY: &str = "/readyz?standby=ok&building=ok";
 
 async fn get(addr: &str, path: &str) -> Result<Resp> {
@@ -122,16 +149,12 @@ fn health_probe_transitions() {
         let mut c = setup(&db).await?;
 
         // 1. Database unreachable at boot: alive (the connect loop beats), started, not ready.
-        let dead = free_local_addr()?;
-        let dead_dsn = with_authority_host(&db.dsn, &dead);
-        let w = free_local_addr()?;
-        let waiting = ctx.start_engine(
-            &db,
-            &[
-                ("LAZYVIEW_DSN", dead_dsn.as_str()),
-                ("LAZYVIEW_HEALTH_ADDR", w.as_str()),
-            ],
-        )?;
+        // The dead address is a port the harness *holds* (accepted and closed at once), never a port
+        // it released and hoped nobody would take (issue #431, see `DeadEndpoint`).
+        let dead = DeadEndpoint::bind().await?;
+        let dead_dsn = with_authority_host(&db.dsn, dead.addr());
+        let (waiting, w) =
+            start_engine_with_health(&ctx, &db, &[("LAZYVIEW_DSN", dead_dsn.as_str())]).await?;
         wait_status(&w, "/livez", 200, Duration::from_secs(30)).await?;
         let r = get(&w, "/readyz?format=json").await?;
         ensure!(
@@ -213,8 +236,7 @@ fn health_probe_transitions() {
             .context("stop the engine waiting for the database")?;
 
         // 2. First engine: ready once the view is built.
-        let a_addr = free_local_addr()?;
-        let mut a = ctx.start_engine(&db, &[("LAZYVIEW_HEALTH_ADDR", a_addr.as_str())])?;
+        let (mut a, a_addr) = start_engine_with_health(&ctx, &db, &[]).await?;
         wait_status(&a_addr, "/livez", 200, Duration::from_secs(30)).await?;
         wait_ready(&mut c, &mut a, &["v_sum"], t_ready()).await?;
         let r = wait_status(&a_addr, "/readyz", 200, Duration::from_secs(60)).await?;
@@ -266,8 +288,7 @@ fn health_probe_transitions() {
         assert_alive(&a_addr, "with a view in error").await?;
 
         // 4. Second engine on the same schema: hot standby.
-        let b_addr = free_local_addr()?;
-        let mut b = ctx.start_engine(&db, &[("LAZYVIEW_HEALTH_ADDR", b_addr.as_str())])?;
+        let (mut b, b_addr) = start_engine_with_health(&ctx, &db, &[]).await?;
         wait_until("second engine in standby", Duration::from_secs(60), || {
             let b = b_addr.clone();
             async move {
@@ -537,16 +558,19 @@ fn health_database_outage() {
             "{dsn}{}prefer_socket=false",
             if dsn.contains('?') { '&' } else { '?' }
         );
-        let addr = free_local_addr()?;
-        let mut eng = ctx.start_engine(
-            &db,
-            &[
-                ("LAZYVIEW_DSN", dsn.as_str()),
-                ("LAZYVIEW_HEALTH_ADDR", addr.as_str()),
-            ],
-        )?;
+        // The address this engine's endpoint bound (`:0`, so the kernel's to choose — issue #431:
+        // the harness used to hand over a port it had just released, and another flavour's proxy
+        // could take it before the engine got there).
+        let (mut eng, addr) =
+            start_engine_with_health(&ctx, &db, &[("LAZYVIEW_DSN", dsn.as_str())]).await?;
         wait_ready(&mut c, &mut eng, &["v_sum"], t_ready()).await?;
-        wait_status(&addr, "/readyz", 200, Duration::from_secs(60)).await?;
+        let t0 = Instant::now();
+        wait_status(&addr, "/readyz", 200, readyz_bound()).await?;
+        ctx.log(format!(
+            "readyz: green {:?} after the view was applied (bound {:?})",
+            t0.elapsed(),
+            readyz_bound()
+        ));
 
         proxy.down();
         let outage = Duration::from_secs(STALL_SECS + 10);
@@ -585,16 +609,22 @@ fn health_database_outage() {
         );
 
         proxy.up();
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let recovery = recovery_bound();
+        let deadline = Instant::now() + recovery;
+        let t0 = Instant::now();
         loop {
             eng.check_alive()
                 .context("engine after the database came back")?;
             if matches!(get(&addr, "/readyz").await, Ok(r) if r.status == 200) {
+                ctx.log(format!(
+                    "readyz: green again {:?} after the database came back (bound {recovery:?})",
+                    t0.elapsed()
+                ));
                 break;
             }
             ensure!(
                 Instant::now() < deadline,
-                "not ready again within 90 s after the outage"
+                "not ready again within {recovery:?} after the outage (see the bound's derivation)"
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -681,17 +711,17 @@ fn lag_idle_source_stays_zero() {
     scenario("lag_idle", |ctx| async move {
         let db = ctx.new_db("lag_idle").await?;
         lag_seed(&db, 200).await?;
-        let addr = free_local_addr()?;
-        let (eng, _) = start_with_views(
+        let (mut eng, _) = start_with_views(
             &ctx,
             &db,
             &[lag_view()],
             &[
-                ("LAZYVIEW_HEALTH_ADDR", addr.as_str()),
+                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
                 ("LAZYVIEW_HEARTBEAT_MS", "500"),
             ],
         )
         .await?;
+        let addr = eng.wait_health_addr().await?;
         let key = format!("{}.vs_lag", db.name);
         lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
         // Keep the source idle with heartbeats flowing and assert the number stays 0 throughout.
@@ -797,19 +827,19 @@ fn lag_grows_while_the_reader_is_held() {
     scenario("lag_reader_held", |ctx| async move {
         let db = ctx.new_db("lag_reader_held").await?;
         lag_seed(&db, 200).await?;
-        let addr = free_local_addr()?;
         let (mut eng, _) = start_with_views(
             &ctx,
             &db,
             &[lag_view()],
             &[
-                ("LAZYVIEW_HEALTH_ADDR", addr.as_str()),
+                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
                 ("LAZYVIEW_HEARTBEAT_MS", "500"),
                 ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
                 ("LAZYVIEW_TEST_BUILD_DELAY", "/*hold_reader*/:45000"),
             ],
         )
         .await?;
+        let addr = eng.wait_health_addr().await?;
         let key = format!("{}.vs_lag", db.name);
         lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
         // The second view's build sleeps 45 s; every change queued for it during that time sits
@@ -918,17 +948,17 @@ fn lag_reports_the_gap_after_a_restart() {
     scenario("lag_gap_restart", |ctx| async move {
         let db = ctx.new_db("lag_gap_restart").await?;
         lag_seed(&db, 200).await?;
-        let addr1 = free_local_addr()?;
-        let (eng, _) = start_with_views(
+        let (mut eng, _) = start_with_views(
             &ctx,
             &db,
             &[lag_view()],
             &[
-                ("LAZYVIEW_HEALTH_ADDR", addr1.as_str()),
+                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
                 ("LAZYVIEW_HEARTBEAT_MS", "500"),
             ],
         )
         .await?;
+        let addr1 = eng.wait_health_addr().await?;
         let key = format!("{}.vs_lag", db.name);
         lag_wait_zero(&addr1, &key, Duration::from_secs(90)).await?;
         eng.stop().await?;
@@ -948,15 +978,15 @@ fn lag_reports_the_gap_after_a_restart() {
             "lag_gap_restart: {gap} s of writes in the gap with the engine down; restarting \
              over it (LAZYVIEW_TEST_LAG_HOLD_BYTES=256)"
         ));
-        let addr2 = free_local_addr()?;
-        let mut eng = ctx.start_engine(
+        let (mut eng, addr2) = start_engine_with_health(
+            &ctx,
             &db,
             &[
-                ("LAZYVIEW_HEALTH_ADDR", addr2.as_str()),
                 ("LAZYVIEW_HEARTBEAT_MS", "500"),
                 ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "256"),
             ],
-        )?;
+        )
+        .await?;
         let mut c = db.conn().await?;
         wait_ready(&mut c, &mut eng, &["vs_lag"], t_ready()).await?;
         // Sample the replay: the figure is the age of the gap, not the idle 0. (Samples that
@@ -1300,13 +1330,12 @@ fn alert_rules_behind_source_and_paused_reader() {
         let db = ctx.new_db("alert_behind").await?;
         lag_seed(&db, 200).await?;
         let behind = behind_source_threshold()?;
-        let addr = free_local_addr()?;
         let (mut eng, _) = start_with_views(
             &ctx,
             &db,
             &[lag_view()],
             &[
-                ("LAZYVIEW_HEALTH_ADDR", addr.as_str()),
+                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
                 ("LAZYVIEW_HEARTBEAT_MS", "500"),
                 ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
                 // Longer than the threshold plus the test's margin: the hold must outlast the
@@ -1315,6 +1344,7 @@ fn alert_rules_behind_source_and_paused_reader() {
             ],
         )
         .await?;
+        let addr = eng.wait_health_addr().await?;
         let key = format!("{}.vs_lag", db.name);
         lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
         let before = eng.snapshot();
@@ -1428,13 +1458,12 @@ fn alert_rules_target_behind_and_view_metric_absent() {
     scenario("alert_target_behind", |ctx| async move {
         let db = ctx.new_db("alert_target").await?;
         lag_seed(&db, 200).await?;
-        let addr = free_local_addr()?;
-        let (eng, _) = start_with_views(
+        let (mut eng, _) = start_with_views(
             &ctx,
             &db,
             &[lag_view()],
             &[
-                ("LAZYVIEW_HEALTH_ADDR", addr.as_str()),
+                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
                 ("LAZYVIEW_HEARTBEAT_MS", "500"),
                 // The failure here is a target that will not take writes, not congestion: the
                 // supervisor must not read it as load (the setting the regression's down-target
@@ -1444,6 +1473,7 @@ fn alert_rules_target_behind_and_view_metric_absent() {
             ],
         )
         .await?;
+        let addr = eng.wait_health_addr().await?;
         let key = format!("{}.vs_lag", db.name);
         lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
         // `LazyviewViewMetricAbsent` on the healthy instance first, while every view is known to
@@ -1559,18 +1589,18 @@ fn alert_rules_stream_undecodable() {
     scenario("alert_undecodable", |ctx| async move {
         let db = ctx.new_db("alert_undecodable").await?;
         lag_seed(&db, 100).await?;
-        let addr = free_local_addr()?;
         let (mut eng, _) = start_with_views(
             &ctx,
             &db,
             &[lag_view()],
             &[
-                ("LAZYVIEW_HEALTH_ADDR", addr.as_str()),
+                ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
                 ("LAZYVIEW_HEARTBEAT_MS", "500"),
                 ("LAZYVIEW_TEST_UNDECODABLE_ROWS", "6"),
             ],
         )
         .await?;
+        let addr = eng.wait_health_addr().await?;
         let key = format!("{}.vs_lag", db.name);
         lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
         let base = counter_of(&addr, "lazyview_stream_reconnect_undecodable_total").await?;

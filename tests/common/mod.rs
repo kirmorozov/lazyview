@@ -488,6 +488,39 @@ pub fn value_text(v: &Value) -> Option<String> {
     }
 }
 
+/// A connection for account work (`CREATE USER` / `GRANT` / `REVOKE` / `DROP USER`), with
+/// `lock_wait_timeout` bounded: these statements take the server-wide ACL / global DDL lock,
+/// so with the suite's 2 threads one can be queued behind another scenario's DDL, and the
+/// server default (a year) would let that eat the scenario's whole budget.
+pub async fn account_conn(db: &Db) -> Result<Conn> {
+    let mut c = db.conn().await?;
+    account_stmt(&mut c, "SET SESSION lock_wait_timeout = 120").await?;
+    Ok(c)
+}
+
+/// One account-management statement (`CREATE USER` / `GRANT` / `REVOKE` / `DROP USER`) or the session
+/// setting that makes waiting for them bounded. A statement queued behind a concurrent
+/// scenario's DDL comes back as a lock-wait timeout (1205) or a deadlock (1213): retried,
+/// with a short backoff. Any other error, or a timeout that survives every attempt, is
+/// returned with the statement in its context.
+pub async fn account_stmt(c: &mut Conn, sql: &str) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match c.query_drop(sql).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                if matches!(server_code(&e), Some(1205 | 1213)) && attempt < 12 {
+                    tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                    continue;
+                }
+                return Err(e).context(format!("account statement: {sql}"));
+            }
+        }
+    }
+}
+
 /// Server error code of a mysql_async error inside an anyhow chain.
 pub fn server_code(e: &anyhow::Error) -> Option<u16> {
     for cause in e.chain() {
@@ -871,7 +904,14 @@ impl Ctx {
         // `LAZYVIEW_TEST_SKIP_SETUP=1` (via `overrides`) leaves the schema untouched: those
         // tests drive the setup themselves.
         if env.get("LAZYVIEW_TEST_SKIP_SETUP").map(|v| v.as_str()) != Some("1") {
-            run_setup_step(&db.dsn, &db.name)?;
+            // The advanced setup's second schema: when a test sets LAZYVIEW_DEFINITIONS_DATABASE,
+            // its `_lazyview` is created and migrated there by the setup step, as the setup
+            // account (the schema owner), never as the engine's restricted user.
+            let defs = env
+                .get("LAZYVIEW_DEFINITIONS_DATABASE")
+                .cloned()
+                .unwrap_or_else(|| db.name.clone());
+            run_setup_step(&db.dsn, &db.name, &defs)?;
         }
         let e = Engine::spawn(cfg, label, log_path)?;
         self.engines
@@ -886,21 +926,28 @@ impl Ctx {
     }
 }
 
-/// The setup run's table work: create/migrate lazyview's own tables in `db` (`meta::ensure`,
-/// what `lazyview setup` does) and write nothing else. Tests that need the metadata without
-/// starting an engine call this; `Ctx::start_engine` calls it automatically.
-pub async fn setup_run(db: &Db) -> Result<()> {
+/// The setup run's table work: create/migrate lazyview's own tables in `db`, and `_lazyview` in
+/// `defs_schema` (`meta::ensure`, what `lazyview setup` does) and write nothing else. Tests that
+/// need the metadata without starting an engine call this; `Ctx::start_engine` calls it
+/// automatically.
+pub async fn setup_run_in(db: &Db, defs_schema: &str) -> Result<()> {
     let mut c = db.conn().await?;
-    lazyview::meta::ensure(&mut c, &db.name).await?;
+    lazyview::meta::ensure(&mut c, &db.name, defs_schema).await?;
     c.disconnect().await.ok();
     Ok(())
 }
 
+/// [`setup_run_in`] with the definitions in the test's own schema (the simple setup).
+pub async fn setup_run(db: &Db) -> Result<()> {
+    setup_run_in(db, &db.name).await
+}
+
 /// [`setup_run`] from synchronous code: `Ctx::start_engine` is sync and often called from
 /// inside a runtime, so the setup step runs on its own thread with its own runtime.
-fn run_setup_step(dsn: &str, schema: &str) -> Result<()> {
+fn run_setup_step(dsn: &str, schema: &str, defs_schema: &str) -> Result<()> {
     let dsn = dsn.to_string();
     let schema = schema.to_string();
+    let defs_schema = defs_schema.to_string();
     std::thread::Builder::new()
         .name("lv-setup-step".into())
         .spawn(move || {
@@ -910,7 +957,7 @@ fn run_setup_step(dsn: &str, schema: &str) -> Result<()> {
                 .context("setup runtime")?;
             rt.block_on(async move {
                 let mut c = connect(&dsn).await?;
-                lazyview::meta::ensure(&mut c, &schema).await?;
+                lazyview::meta::ensure(&mut c, &schema, &defs_schema).await?;
                 c.disconnect().await.ok();
                 Ok::<(), anyhow::Error>(())
             })
@@ -1197,7 +1244,15 @@ async fn finish_run(ctx: &Ctx, res: Result<()>) -> std::result::Result<(), Strin
                         db.name
                     );
                 }
-                std::fs::remove_dir_all(logs_root().join(&db.name)).ok();
+                // Evidence, not leftovers: `LAZYVIEW_TEST_KEEP_LOGS=1` keeps the engine's log dir on
+                // a GREEN run too, the way a red one already keeps it (the `kept schema … engine
+                // logs:` line). A scenario's witness line — the config it actually ran with, the
+                // decision it saw — lives in that log, so without this a green run leaves libtest's
+                // `ok` as its whole record. The schema is still dropped either way: what the opt-in
+                // keeps is the local log, never server state.
+                if std::env::var_os("LAZYVIEW_TEST_KEEP_LOGS").is_none() {
+                    std::fs::remove_dir_all(logs_root().join(&db.name)).ok();
+                }
             }
             ctx.log(format!("OK in {:.1}s", ctx.elapsed().as_secs_f64()));
             Ok(())

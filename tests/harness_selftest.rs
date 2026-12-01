@@ -329,7 +329,11 @@ fn selftest_multi_skip_or_fail() {
     );
 }
 
-/// Child of `selftest_multi_skip_or_fail` (never runs on its own: `--ignored`).
+/// Child of `selftest_multi_skip_or_fail`: the parent spawns it as its own process (`--exact
+/// --ignored` at the call site above), so it stays `#[ignore]`d — a plan that ran it on its own
+/// would report the very SKIP or failure the parent is asserting on. No plan asks for it:
+/// `scripts/ci-run-binaries.sh` passes `--skip selftest_multi_skip_probe` to this suite in every
+/// tier, from the data in `tests/harness-children.txt`. The parent runs for real everywhere.
 #[test]
 #[ignore]
 fn selftest_multi_skip_probe() {
@@ -1398,6 +1402,178 @@ fn selftest_engineproc_applies_changes() {
             e.spawned_at.elapsed()
         ));
         EngineProc::wait_pid_gone(e.pid(), Duration::from_secs(10))?;
+        Ok(())
+    });
+}
+
+// ── Issue #431: the harness never hands out a port it has released ──────────────────────────────
+// `health_database_outage` failed on main at seed 492910921413 (CI job 141397841478, percona97):
+// the `/readyz` poll was answered by *another flavour's* MySQL server. The polled engine had been
+// told to serve a port the harness allocated by binding `:0`, reading the port and **dropping the
+// listener** (`free_local_addr`, `engineproc::free_port`), and the engine bound that number later —
+// after `run_setup_step`'s round trips and the thread spawn. Six flavours run in one process and
+// each holds its own `bind(":0")` database forwarder, so one flavour took another's released port;
+// `src/health/server.rs` then retried the dead bind every 5 s while the test polled a port that
+// answered with a `26.10.0` greeting packet. The fix is the rule these two tests hold: **whoever
+// must bind a port allocates it** — engines get `LAZYVIEW_HEALTH_ADDR=127.0.0.1:0` and read the
+// port back from the line the endpoint logs when it binds (`Engine::wait_health_addr`).
+
+/// The rule of issue #431, checked in the source: no test and no harness file hands an engine a
+/// health port it computed itself. Every `LAZYVIEW_HEALTH_ADDR` the suites set names
+/// `HEALTH_ADDR_ANY` (port `0`, so the kernel picks it in the instant the engine binds) or turns the
+/// endpoint off, and the two allocators that released a port before handing it over are gone.
+///
+/// Red on main, where `free_local_addr()` and `engineproc::free_port()` were the harness's way of
+/// choosing a health port. Green after the fix, and green for as long as it stays fixed: a future
+/// `let addr = some_port(); ("LAZYVIEW_HEALTH_ADDR", addr)` is a red test, not a flake three months
+/// later.
+#[test]
+fn selftest_health_ports_are_the_engines_to_allocate() -> anyhow::Result<()> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut files: Vec<PathBuf> = Vec::new();
+    for sub in ["", "common", "regressions"] {
+        let d = if sub.is_empty() {
+            dir.clone()
+        } else {
+            dir.join(sub)
+        };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        files.extend(
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|e| e == "rs")),
+        );
+    }
+    files.sort();
+    ensure!(files.len() > 10, "the scan found {:#?}", files);
+    let mut problems: Vec<String> = Vec::new();
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap_or_default();
+        let rel = f.file_name().unwrap().to_string_lossy().into_owned();
+        // (1) the give-away allocators, by name: they are the bug, not just one way to write it.
+        // Built from parts, so that this file — the one that bans them — does not contain them and
+        // report its own list of banned words.
+        let banned = [
+            ["free", "local", "addr"].join("_"),
+            ["free", "port"].join("_"),
+        ];
+        for banned in &banned {
+            for (i, line) in text.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                if t.contains(banned.as_str()) {
+                    problems.push(format!(
+                        "{rel}:{}: {banned} released a port the engine had to bind \
+                                          later (issue #431)",
+                        i + 1
+                    ));
+                }
+            }
+        }
+        // (2) every health address the suites set: port `0`, or the endpoint off. The window is the
+        // three lines around it, because the override lists wrap.
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") || !line.contains("\"LAZYVIEW_HEALTH_ADDR\"") {
+                continue;
+            }
+            let lo = i.saturating_sub(3);
+            let hi = (i + 3).min(lines.len().saturating_sub(1));
+            let around = lines[lo..=hi].join("\n");
+            if !around.contains("HEALTH_ADDR_ANY") && !around.contains("\"off\"") {
+                problems.push(format!(
+                    "{rel}:{}: a health address the harness picked itself (issue #431): {}",
+                    i + 1,
+                    t
+                ));
+            }
+        }
+    }
+    ensure!(
+        problems.is_empty(),
+        "the harness allocates health ports it does not hold (issue #431):\n{}",
+        problems.join("\n")
+    );
+    Ok(())
+}
+
+/// The invariant #431 broke, checked where it broke: several engines in **one process**, each with
+/// the harness's health endpoint, while other components allocate loopback ports and keep them — the
+/// shape of `tests/health.rs`'s per-flavour database forwarder, which is what took the port in CI.
+///
+/// Each engine must answer on the address it reported: the answer is the engine's own endpoint (the
+/// `/livez` body), on a port no component of the harness ever held, and no two engines share one.
+/// Under the released-port allocator this raced — the ports were free for exactly the window between
+/// the harness choosing one and the engine binding it, and anything binding `:0` in that window won.
+#[test]
+fn selftest_engines_answer_on_the_ports_they_report() {
+    scenario("selftest_health_ports", |ctx| async move {
+        let db = ctx.new_db("selftest_health_ports").await?;
+        let mut c = db.conn().await?;
+        exec(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)").await?;
+        exec(
+            &mut c,
+            "INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)",
+        )
+        .await?;
+        ensure_lazyview_table(&mut c).await?;
+        add_definition(
+            &mut c,
+            "CREATE VIEW v_sum AS SELECT g, SUM(v) AS s FROM t GROUP BY g",
+            None,
+        )
+        .await?;
+        drop(c);
+
+        // The neighbours that keep their ports: 24 forwarders, bound and held, while the engines are
+        // started — the CI process had six of these, one per flavour, each one a chance to win a
+        // port the harness had just let go.
+        let mut held = Vec::new();
+        for _ in 0..24 {
+            held.push(tokio::net::TcpListener::bind("127.0.0.1:0").await?);
+        }
+        // And one that allocates while the engines bind: `Ctx::start_engine` runs the setup step's
+        // round trips and spawns the engine thread before the endpoint binds, which is the window.
+        let mut engines = Vec::new();
+        let mut addrs: Vec<String> = Vec::new();
+        for i in 0..3 {
+            let racer = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let (eng, a) = start_engine_with_health(&ctx, &db, &[]).await?;
+            // The engine was asked to serve an ephemeral port — the assertion that makes this test
+            // fail on its own, not only in CI: a harness that hands out a number it chose would have
+            // a `LAZYVIEW_HEALTH_ADDR` with a real port in the config.
+            ensure!(
+                eng.cfg.health_addr.is_some_and(|x| x.port() == 0),
+                "engine #{i} was started with a health port the harness picked: {:?}",
+                eng.cfg.health_addr
+            );
+            // The address is the engine's: its own endpoint answers there, not a forwarded MySQL.
+            let (code, body) = http_get(&a, "/livez").await?;
+            ensure!(
+                code == 200,
+                "engine #{i} did not answer /livez on the address it reported ({a}): {code} {body:?}"
+            );
+            ensure!(
+                !a.ends_with(":0") && !addrs.contains(&a),
+                "engine #{i} reported {a}: not a bound port, or the address of an engine started \
+                 before it"
+            );
+            ctx.log(format!(
+                "health port: engine {} serves {a} with {} forwarder ports held",
+                eng.label,
+                held.len()
+            ));
+            drop(racer);
+            addrs.push(a);
+            engines.push(eng);
+        }
+        for e in engines {
+            e.stop().await?;
+        }
         Ok(())
     });
 }

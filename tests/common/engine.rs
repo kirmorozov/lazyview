@@ -13,6 +13,9 @@ pub struct Engine {
     pub metrics: Arc<Metrics>,
     pub cfg: Config,
     pub log_path: PathBuf,
+    /// What the engine's health endpoint logged as its own address, read back by
+    /// [`Engine::wait_health_addr`] (issue #431: the harness never knows the port in advance).
+    served_health: Option<String>,
     shutdown: watch::Sender<bool>,
     kill: Option<oneshot::Sender<()>>,
     done: oneshot::Receiver<std::result::Result<(), String>>,
@@ -32,10 +35,18 @@ impl Engine {
         let filter = std::env::var("LAZYVIEW_TEST_LOG")
             .or_else(|_| std::env::var("RUST_LOG"))
             .unwrap_or_else(|_| "lazyview=debug,warn".into());
+        // The harness reads the endpoint's bind line back to learn the port the engine bound
+        // (`Engine::wait_health_addr`, issue #431), so that one line does not depend on what the CI
+        // leg set the filter to: `lazyview::health` is heard at `info` whatever the rest is.
+        let env_filter = tracing_subscriber::EnvFilter::new(filter).add_directive(
+            "lazyview::health=info"
+                .parse()
+                .expect("valid log directive"),
+        );
         let subscriber = tracing_subscriber::fmt()
             .with_writer(file)
             .with_ansi(false)
-            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_env_filter(env_filter)
             .finish();
         let dispatch = tracing::Dispatch::new(subscriber);
         let m = metrics.clone();
@@ -79,6 +90,7 @@ impl Engine {
             metrics,
             cfg,
             log_path,
+            served_health: None,
             shutdown: sd_tx,
             kill: Some(kill_tx),
             done: done_rx,
@@ -178,7 +190,10 @@ impl Engine {
     }
 
     /// Waits until a line of this engine's log contains `needle`, checking every turn that the
-    /// engine is still alive, and returns the tail of the log last read.
+    /// engine is still alive, and returns that line. The log is read forward from its first byte
+    /// ([`engineproc::first_line_with`]), each turn going on where the last one stopped: the lines
+    /// waited for here are written once per run, and a tail of the log loses them as soon as the
+    /// engine has logged past them (issue #438).
     ///
     /// This belongs to the engine rather than to a leg: `Engine` owns the log path and the exit
     /// status, and a test that polls either from its own closure would have to hold `&mut self`
@@ -186,17 +201,17 @@ impl Engine {
     /// as [`Self::wait_exit`] and [`Self::wait_applied`]: one bounded deadline, 50 ms a turn.
     pub async fn wait_log_line(&mut self, needle: &str, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
+        let mut from = 0;
         loop {
             self.check_alive()?;
-            let log = engineproc::tail_lines(&self.log_path, 400);
-            if log.contains(needle) {
-                return Ok(log);
+            if let Some(line) = engineproc::first_line_with(&self.log_path, needle, &mut from) {
+                return Ok(line);
             }
             if Instant::now() > deadline {
                 bail!(
                     "engine {} did not log {needle:?} within {timeout:?} — log tail:\n{}",
                     self.label,
-                    super::clip(&log, 2000),
+                    super::clip(&engineproc::tail_lines(&self.log_path, 400), 2000),
                 );
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -649,12 +664,163 @@ pub async fn quiesce(engine: &mut Engine, db: &Db) -> Result<()> {
 
 pub use lazyview::stats::ViewSnapshot as ViewStats;
 
-/// A free local TCP address for an engine's `LAZYVIEW_HEALTH_ADDR`.
-pub fn free_local_addr() -> Result<String> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
-    Ok(format!("127.0.0.1:{port}"))
+/// The health address the harness gives an engine: port `0`, so the **kernel** picks the port in the
+/// instant the engine binds it.
+///
+/// The harness used to pick the number itself — bind `127.0.0.1:0`, read the port, **drop the
+/// listener**, hand the number over — and that released port sat there free for exactly as long as
+/// the engine still needed to get there (`Ctx::start_engine` runs the setup step's round trips and
+/// starts the engine thread first). Anything binding `:0` in that window could take it, and on main
+/// it did: another flavour's in-test database proxy bound the port percona97's engine had been told
+/// to serve, so that flavour's `/readyz` poll was answered by *the other* flavour's MySQL server —
+/// the "bad HTTP response" of issue #431 was a `26.10.0` greeting packet ending in `Got packets out
+/// of order`, and the engine's own endpoint never listened because its bind failed and
+/// [`lazyview::health::REBIND_EVERY`] retried the same dead address forever. The rule the fix rests
+/// on: whoever must bind a port is the one who allocates it, so there is no window in which to lose
+/// it.
+pub const HEALTH_ADDR_ANY: &str = "127.0.0.1:0";
+
+/// The one slack term of the harness's derived bounds: what a loaded shared host (every agent, every
+/// server and this suite's own engines on 12 GiB) may take to run a future that is already ready to
+/// run. No configuration of the engine bounds it, so a bound that needs it carries exactly one of
+/// these — and the wait that uses the bound logs what it actually measured, so a slack that stops
+/// being enough shows up in the next red instead of being guessed at.
+pub const SCHEDULING_SLACK: Duration = Duration::from_secs(10);
+
+/// What [`lazyview::health`] logs the moment its endpoint starts serving
+/// (`src/health/server.rs`): the address **of the socket the engine holds**, port included, which is
+/// the address a test must poll.
+pub const HEALTH_BIND_LINE: &str = "health endpoint on http://";
+
+/// The address a health endpoint logged as its own, or `None` when `log` holds no such line yet.
+pub fn logged_health_addr(log: &str) -> Option<std::net::SocketAddr> {
+    // The last occurrence: a bind that failed and was retried logs the line again, and the last one
+    // is the socket that is accepting today.
+    let at = log.rfind(HEALTH_BIND_LINE)? + HEALTH_BIND_LINE.len();
+    let shown = log[at..].split_whitespace().next()?;
+    shown.parse().ok()
+}
+
+/// How long a wait for that line gives the endpoint. `engine::run` spawns `health::serve` before it
+/// touches the database (`src/engine.rs`), so the first bind attempt is one scheduling step from the
+/// spawn; a failed attempt is retried every `REBIND_EVERY`, and two intervals cover a bind that raced
+/// something leaving the port. The `:0` port itself cannot be taken — that is the point of
+/// [`HEALTH_ADDR_ANY`].
+pub fn health_bind_bound() -> Duration {
+    2 * lazyview::health::REBIND_EVERY + SCHEDULING_SLACK
+}
+
+impl Engine {
+    /// The address this engine's health endpoint reported, as read from its own log by
+    /// [`Self::wait_health_addr`]: `None` while it has not been read and for an engine started with
+    /// `LAZYVIEW_HEALTH_ADDR=off`. It is the only address a test may poll — the harness does not know
+    /// the port any more (issue #431, see [`HEALTH_ADDR_ANY`]).
+    pub fn health_addr(&self) -> Option<&str> {
+        self.served_health.as_deref()
+    }
+
+    /// Reads the address the health endpoint of this engine bound (issue #431: the engine binds
+    /// `:0`, so the endpoint's own log is the authority on the port) and remembers it on the handle,
+    /// which makes every later ask free. The wait is the engine's own bounded 50 ms log wait.
+    ///
+    /// The engine must have been started with [`HEALTH_ADDR_ANY`].
+    pub async fn wait_health_addr(&mut self) -> Result<String> {
+        if let Some(a) = &self.served_health {
+            return Ok(a.clone());
+        }
+        let log = self
+            .wait_log_line(HEALTH_BIND_LINE, health_bind_bound())
+            .await
+            .with_context(|| {
+                format!(
+                    "engine {} never reported its health address (started with {HEALTH_ADDR_ANY}?)",
+                    self.label
+                )
+            })?;
+        let addr = logged_health_addr(&log).with_context(|| {
+            format!(
+                "no address after {HEALTH_BIND_LINE:?} in engine {}'s log {}",
+                self.label,
+                self.log_path.display()
+            )
+        })?;
+        let shown = addr.to_string();
+        self.served_health = Some(shown.clone());
+        Ok(shown)
+    }
+}
+
+/// Starts an engine with the harness's defaults and its health endpoint on a port of the kernel's
+/// choosing, and returns the address that endpoint is actually serving (issue #431, see
+/// [`HEALTH_ADDR_ANY`]). `overrides` must not name `LAZYVIEW_HEALTH_ADDR`: the harness does not pick
+/// health ports any more.
+pub async fn start_engine_with_health(
+    ctx: &Ctx,
+    db: &Db,
+    overrides: &[(&str, &str)],
+) -> Result<(Engine, String)> {
+    ensure!(
+        !overrides.iter().any(|(k, _)| *k == "LAZYVIEW_HEALTH_ADDR"),
+        "the harness allocates the health port (issue #431): {HEALTH_ADDR_ANY} is what the engine \
+         gets, and `Engine::wait_health_addr` reads back what it bound"
+    );
+    let mut eng = ctx.start_engine(
+        db,
+        &[&[("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY)][..], overrides].concat(),
+    )?;
+    let addr = eng.wait_health_addr().await?;
+    Ok((eng, addr))
+}
+
+/// A loopback address that answers nothing, held by the harness until the guard is dropped: the
+/// database an engine must *not* be able to reach.
+///
+/// The old shape of this was a port the harness allocated and released, hoping nobody would take it
+/// — the same give-away as issue #431, and a test whose "dead" port had become somebody else's MySQL
+/// server failed for a reason that had nothing to do with what it tests. This one keeps the port:
+/// every connection is accepted and dropped at once, which is what a database whose process died
+/// mid-handshake does (the peer's connect succeeds and its first read is EOF).
+pub struct DeadEndpoint {
+    addr: String,
+    accept: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DeadEndpoint {
+    pub async fn bind() -> Result<DeadEndpoint> {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind the dead database endpoint")?;
+        let addr = l
+            .local_addr()
+            .context("local_addr of the dead database endpoint")?
+            .to_string();
+        let accept = tokio::spawn(async move {
+            loop {
+                // Accepted and dropped on the spot: no bytes ever answer, the peer sees EOF.
+                if l.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(DeadEndpoint {
+            addr,
+            accept: Some(accept),
+        })
+    }
+
+    /// The `host:port` to put in a DSN that must not connect.
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+}
+
+impl Drop for DeadEndpoint {
+    fn drop(&mut self) {
+        // Cancelling the accept loop drops the listener, which is what frees the port.
+        if let Some(h) = self.accept.take() {
+            h.abort();
+        }
+    }
 }
 
 /// An HTTP response read off one short-lived connection to an engine's health endpoint.
@@ -824,6 +990,54 @@ pub fn t_catchup() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #438: a line an engine writes ONCE per run is found wherever it sits in that run's
+    /// log. `soak_smoke_30m` first asked for the health address at its first check, a minute in,
+    /// when the bind line was line 1 of 5,271 — and the reader looked at the last 400 only. This
+    /// log is that shape: the bind line first, a thousand lines after it, and a last line its
+    /// writer has not finished.
+    #[test]
+    fn a_once_per_run_line_is_found_however_much_the_engine_logged_after_it() {
+        let dir = super::super::logs_root().join("harness-selftest");
+        std::fs::create_dir_all(&dir).expect("the harness's own log dir");
+        let path = dir.join(format!("first-line-with-{}.log", std::process::id()));
+        let mut text = String::from(
+            "2026-11-30T00:00:00Z  INFO lazyview::health::server: health endpoint on \
+             http://127.0.0.1:41234 (/livez /readyz /startupz /metrics)\n",
+        );
+        for i in 0..1000 {
+            text.push_str(&format!(
+                "2026-11-30T00:00:01Z DEBUG lazyview::supervisor: refreshed concurrently view=v{i}\n"
+            ));
+        }
+        let unfinished = "2026-11-30T00:00:02Z DEBUG lazyview::engine: still being writ";
+        text.push_str(unfinished);
+        std::fs::write(&path, &text).expect("write the scripted log");
+
+        // What the harness read before: a bounded tail, which cannot see line 1 of 1,001.
+        assert_eq!(
+            logged_health_addr(&engineproc::tail_lines(&path, 400)),
+            None,
+            "the tail reader would have found the bind line: the shape of #438 is not reproduced"
+        );
+        let mut from = 0;
+        let line = engineproc::first_line_with(&path, HEALTH_BIND_LINE, &mut from)
+            .expect("the bind line, read forward from the first byte");
+        assert_eq!(
+            logged_health_addr(&line),
+            Some("127.0.0.1:41234".parse().expect("an address")),
+            "the address of the line found: {line}"
+        );
+        // A line that is not there yet: every complete line is read once and passed over, and the
+        // unfinished last one is left for the next turn of the poll.
+        let mut from = 0;
+        assert_eq!(
+            engineproc::first_line_with(&path, "ready:", &mut from),
+            None
+        );
+        assert_eq!(from as usize, text.len() - unfinished.len());
+        std::fs::remove_file(&path).ok();
+    }
 
     fn pos(file: &str, pos: u64) -> Position {
         Position {

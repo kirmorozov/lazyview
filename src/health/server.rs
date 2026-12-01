@@ -28,8 +28,12 @@ const MAX_CONNECTIONS: usize = 512;
 const SILENT_GRACE: Duration = Duration::from_millis(100);
 /// Accept queue length (the kernel caps it at `net.core.somaxconn`).
 const LISTEN_BACKLOG: u32 = 4096;
-const SAMPLE_EVERY: Duration = Duration::from_secs(1);
-const REBIND_EVERY: Duration = Duration::from_secs(5);
+/// How often [`serve_ctx`] hands the engine's state to the tracker: the newest probe answer is at
+/// most this old, so every bound on "how long until `/readyz` says what the engine already knows"
+/// carries it (`tests/health.rs` derives its readiness waits from it).
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+/// A health endpoint whose bind failed is tried again this often; it never stops the engine.
+pub const REBIND_EVERY: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BUSY: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";

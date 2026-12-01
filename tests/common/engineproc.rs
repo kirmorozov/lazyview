@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
+use tokio::net::TcpStream;
 
 /// Seconds per `/proc/<pid>/stat` tick: the kernel's `USER_HZ` is 100 on every Linux architecture
 /// lazyview runs on. A wrong value would show up as a CPU error in `selftest_engineproc_sampler`.
@@ -583,62 +584,124 @@ impl Scraped {
 // Health endpoints
 // ---------------------------------------------------------------------------------------------
 
-/// One `GET` on a short-lived connection (`Connection: close`, as `src/health/server.rs` answers),
-/// with the bearer token when the endpoint is gated: `/metrics` and `/stats` answer 401 without it,
-/// `/livez`, `/startupz` and `/readyz` are open (`src/health/mod.rs`, "Who may look").
-pub async fn http_get(addr: &str, path: &str, token: Option<&str>) -> Result<(u16, String)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// Opens a short-lived connection (`Connection: close`, as `src/health/server.rs` answers), writes
+/// one `GET`, and returns the connection **without reading the answer**. The two halves of
+/// [`http_get`] kept apart, for [`EngineProc::arm_scrapes`]: it puts the request in front of a
+/// process that cannot answer yet and reads what comes back later. `what` names the request in
+/// every error, so a trip still says exactly which endpoint died (`GET <addr><path>`).
+async fn send_get(addr: &str, path: &str, token: Option<&str>, what: &str) -> Result<TcpStream> {
+    use tokio::io::AsyncWriteExt;
     let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
-    let mut s = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr))
+    let mut s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
         .await
-        .with_context(|| format!("GET {addr}{path}: connect timeout"))?
-        .with_context(|| format!("GET {addr}{path}: connect"))?;
+        .with_context(|| format!("{what}: connect timeout"))?
+        .with_context(|| format!("{what}: connect"))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{auth}\r\n");
     tokio::time::timeout(Duration::from_secs(5), s.write_all(req.as_bytes()))
         .await
-        .with_context(|| format!("GET {addr}{path}: write timeout"))?
-        .with_context(|| format!("GET {addr}{path}: write"))?;
-    // Bounded read (MAX_RESPONSE_BYTES): chunk by chunk so a server that streams forever can grow
-    // the buffer to the cap and no further; `read_to_end` had no such ceiling.
+        .with_context(|| format!("{what}: write timeout"))?
+        .with_context(|| format!("{what}: write"))?;
+    Ok(s)
+}
+
+/// Reads one answer to its end and splits it into status and body. Bounded by
+/// [`MAX_RESPONSE_BYTES`], chunk by chunk so a server that streams forever can grow the buffer to
+/// the cap and no further; `read_to_end` had no such ceiling.
+async fn read_response(s: &mut TcpStream, what: &str) -> Result<(u16, String)> {
+    use tokio::io::AsyncReadExt;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut chunk))
             .await
-            .with_context(|| format!("GET {addr}{path}: read timeout"))?
-            .with_context(|| format!("GET {addr}{path}: read"))?;
+            .with_context(|| format!("{what}: read timeout"))?
+            .with_context(|| format!("{what}: read"))?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
         ensure!(
             buf.len() <= MAX_RESPONSE_BYTES,
-            "GET {addr}{path}: answer passed the {MAX_RESPONSE_BYTES} B cap (at {} B): a health \
-             endpoint must answer and close on Connection: close — reading on would OOM the harness",
+            "{what}: answer passed the {MAX_RESPONSE_BYTES} B cap (at {} B): a health endpoint \
+             must answer and close on Connection: close — reading on would OOM the harness",
             buf.len()
         );
     }
     let text = String::from_utf8_lossy(&buf).to_string();
     let (head, body) = text
         .split_once("\r\n\r\n")
-        .with_context(|| format!("GET {addr}{path}: no header terminator in {text}"))?;
+        .with_context(|| format!("{what}: no header terminator in {text}"))?;
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
-        .with_context(|| format!("GET {addr}{path}: unparsable status line: {head}"))?;
+        .with_context(|| format!("{what}: unparsable status line: {head}"))?;
     Ok((status, body.to_string()))
 }
 
-/// A free loopback port for a spawned engine's health endpoint (bind `:0`, read it, release it). The
-/// race it leaves costs a spawned engine a failed bind, which `src/health/server.rs` retries every
-/// 5 s and the startup wait outlives.
-pub fn free_port() -> Result<u16> {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").context("bind a free loopback port")?;
-    Ok(l.local_addr()
-        .context("local_addr of the free port")?
-        .port())
+/// One `GET` on a short-lived connection (`Connection: close`, as `src/health/server.rs` answers),
+/// with the bearer token when the endpoint is gated: `/metrics` and `/stats` answer 401 without it,
+/// `/livez`, `/startupz` and `/readyz` are open (`src/health/mod.rs`, "Who may look").
+pub async fn http_get(addr: &str, path: &str, token: Option<&str>) -> Result<(u16, String)> {
+    let what = format!("GET {addr}{path}");
+    let mut s = send_get(addr, path, token, &what).await?;
+    read_response(&mut s, &what).await
+}
+
+/// One `GET /metrics` written in front of a **stopped** engine, its answer not yet read
+/// ([`EngineProc::arm_scrapes`]).
+///
+/// Why the wake window needs this (#417): the frozen-instance scenario thaws an instance with
+/// `SIGCONT` and has to read its counters before it leaves. An instance that notices the takeover on
+/// its first beat is gone in a millisecond and two — on the main red it had already logged
+/// `another lazyview instance took over (epoch Some(2), ours 1); stopping` 1.6 ms after the signal,
+/// and all three `GET`s the loop started *after* the wake met a closed port: zero samples, and a bar
+/// with nothing to judge. A request that is already sitting in the socket when the process wakes
+/// does not have to win that race, because the connect does not need the process at all:
+/// `src/health/server.rs` listens with a deep accept backlog, so the kernel completes the handshake
+/// and buffers the request bytes while the task that would `accept()` them is still stopped. Two
+/// things follow, and both are the point:
+///
+///  * the request is in front of it at the instant of the wake, answered by its first own I/O
+///    instead of waiting for another process to open a connection in that same instant; and
+///  * an answer written before the exit is already ours — those bytes sit in *our* receive queue
+///    and survive the peer, so the sample can still be read after the process is gone.
+///
+/// An armed request is a chance at a sample, never a sample: [`ArmedScrape::read`] says which it
+/// was. It cannot fake one either — its counters are rendered when the stopped process runs, after
+/// the `SIGCONT`, and [`EngineProc::arm_scrapes`] refuses to arm anything unless `/proc` says the
+/// process is stopped, so an "armed" answer can never be a pre-freeze read counted as a wake one.
+pub struct ArmedScrape {
+    sock: TcpStream,
+    what: String,
+    armed_at: Instant,
+}
+
+impl ArmedScrape {
+    /// Reads the answer within `timeout` of *now* and parses it the way [`EngineProc::scrape`]
+    /// does. The two ways to come back empty are named apart — nothing answered, or it answered
+    /// wrong — because a scenario counts both as a refused sample and reports the count.
+    pub async fn read(mut self, timeout: Duration) -> Result<Scraped> {
+        let (code, body) =
+            match tokio::time::timeout(timeout, read_response(&mut self.sock, &self.what)).await {
+                Ok(r) => r.with_context(|| format!("{}: answer", self.what))?,
+                Err(_) => bail!(
+                "{}: no answer within {timeout:?} of the request being armed ({} ms since): the \
+                 process left without answering it",
+                self.what,
+                self.armed_at.elapsed().as_millis()
+            ),
+            };
+        ensure!(code == 200, "{} answered {code}", self.what);
+        Scraped::parse(Instant::now(), &body)
+    }
+
+    /// When the request was written, for a measurement line that says how long the process took to
+    /// answer something it was asked before it woke.
+    pub fn waited(&self) -> Duration {
+        self.armed_at.elapsed()
+    }
 }
 
 /// A per-engine metrics token, so a spawned process proves the `LAZYVIEW_HEALTH_TOKEN` gate instead
@@ -676,6 +739,36 @@ pub fn tail_lines(path: &Path, lines: usize) -> String {
     let text = String::from_utf8_lossy(&buf);
     let v: Vec<&str> = text.lines().rev().take(lines).collect();
     v.into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+/// The first line of `path` that contains `needle`, read forward from byte `*from` one line at a
+/// time (never the whole file in memory). `*from` moves past every complete line that did not match,
+/// so a caller polling a growing log reads each byte once; a last line still missing its newline is
+/// left for the next call, because its writer has not finished it.
+///
+/// This is how a test finds a line an engine writes ONCE per run — its health bind, `ready: …`, the
+/// position its stream opened at. A bounded tail ([`tail_lines`]) loses such a line the moment the
+/// run has logged past it, and how fast that happens is the engine's log volume, not the test's
+/// timing: `soak_smoke_30m` first asked for the health address a minute and thousands of lines
+/// after the bind, and read nothing (issue #438). Every engine handle logs to a file of its own
+/// (`Ctx::start_engine`, [`EngineProc`]), so "anywhere in the file" is "in this run".
+pub fn first_line_with(path: &Path, needle: &str, from: &mut u64) -> Option<String> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut r = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    r.seek(SeekFrom::Start(*from)).ok()?;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = r.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 || buf.last() != Some(&b'\n') {
+            return None;
+        }
+        *from += n as u64;
+        let line = String::from_utf8_lossy(&buf);
+        if line.contains(needle) {
+            return Some(line.trim_end().to_string());
+        }
+    }
 }
 
 /// The harness process's own peak RSS (`VmHWM` of `/proc/self/status`), in MiB. The engineproc
@@ -847,7 +940,10 @@ impl KillPointPlan {
 /// leaves an engine holding the instance lock on a server every suite shares.
 pub struct EngineProc {
     pub label: String,
-    pub health_addr: String,
+    /// What the endpoint logged as its own address, read once by [`Self::health_addr`] from the
+    /// process's log (issue #431: the harness asks the kernel for the port by making the child bind
+    /// `:0`, so it cannot know the number before the child does).
+    served_health: std::sync::Mutex<Option<String>>,
     pub token: String,
     pub log_path: PathBuf,
     /// When the process was created. Every duration a recovery table prints is measured from here
@@ -883,19 +979,29 @@ impl EngineProc {
             Ok(u) if !u.is_empty() => dsn_with_user(&db.dsn, &u),
             _ => db.dsn.clone(),
         };
-        let port = free_port()?;
         let token = health_token(ctx.sub_seed(&format!("token-{}", db.name)));
         env.insert("LAZYVIEW_DSN".into(), dsn);
         env.insert("LAZYVIEW_SERVER_ID".into(), unique_server_id().to_string());
         env.insert("LAZYVIEW_INSTANCE_ID".into(), "test".into());
         env.insert("LAZYVIEW_BATCH_WINDOW_MS".into(), "50".into());
         env.insert("LAZYVIEW_HEARTBEAT_MS".into(), "1000".into());
-        env.insert("LAZYVIEW_HEALTH_ADDR".into(), format!("127.0.0.1:{port}"));
+        // Port `0`, so the kernel picks it when the child binds: the harness used to hand over a
+        // port it had released, and anything binding `:0` in that window could take it (issue #431).
+        // [`EngineProc::health_addr`] reads back what the endpoint got from its own log.
+        env.insert(
+            "LAZYVIEW_HEALTH_ADDR".into(),
+            super::engine::HEALTH_ADDR_ANY.into(),
+        );
         env.insert("LAZYVIEW_HEALTH_TOKEN".into(), token.clone());
         env.insert("LAZYVIEW_LOG_FORMAT".into(), "text".into());
         env.insert(
             "RUST_LOG".into(),
-            std::env::var("LAZYVIEW_TEST_LOG").unwrap_or_else(|_| "lazyview=info,warn".into()),
+            // `lazyview::health=info` is the line the address is read from, so the leg's filter can
+            // never take it away.
+            format!(
+                "{},lazyview::health=info",
+                std::env::var("LAZYVIEW_TEST_LOG").unwrap_or_else(|_| "lazyview=info,warn".into())
+            ),
         );
         // The CI leg's supervisor mode reaches every engine unless a test sets its own.
         if let Ok(v) = std::env::var("LAZYVIEW_SUPERVISOR") {
@@ -916,9 +1022,11 @@ impl EngineProc {
         let file = std::fs::File::create(&log_path)
             .with_context(|| format!("create {}", log_path.display()))?;
         ctx.log(format!(
-            "start engine-as-process {}#{seq} bin={} health=127.0.0.1:{port} args={:?} {} log={}",
+            "start engine-as-process {}#{seq} bin={} health={} (the endpoint reports its own port) \
+             args={:?} {} log={}",
             db.flavor,
             bin.display(),
+            super::engine::HEALTH_ADDR_ANY,
             args,
             overrides
                 .iter()
@@ -950,7 +1058,7 @@ impl EngineProc {
             .with_context(|| format!("spawn {} {:?}", bin.display(), args))?;
         Ok(EngineProc {
             label: format!("{}#{}", db.flavor, seq),
-            health_addr: format!("127.0.0.1:{port}"),
+            served_health: std::sync::Mutex::new(None),
             token,
             log_path,
             spawned_at: Instant::now(),
@@ -977,9 +1085,69 @@ impl EngineProc {
 
     // ---- endpoints --------------------------------------------------------------------------
 
+    /// The address this process's health endpoint reported as its own, read from the child's log the
+    /// first time it is asked for and remembered (issue #431: the child binds port `0`, so the number
+    /// is the endpoint's to know, not the harness's — see [`super::engine::HEALTH_ADDR_ANY`]).
+    ///
+    /// The wait for the line is the harness's bounded 50 ms poll; a process that never got there
+    /// (killed during boot, or a bind that failed) trips with the log tail, which is the same
+    /// evidence the old released-port failure had and one more thing it could not have had: the port.
+    pub async fn health_addr(&self) -> Result<String> {
+        if let Some(a) = self
+            .served_health
+            .lock()
+            .expect("served_health lock")
+            .clone()
+        {
+            return Ok(a);
+        }
+        // Same bounded shape as [`super::engine::Engine::wait_log_line`]: one deadline, 50 ms a
+        // turn, the log read forward from where the last turn stopped ([`first_line_with`]) —
+        // never its tail, which loses the bind line once the child has logged past it (#438). A polling closure through
+        // `wait_until` cannot hold `&mut self` across its `FnMut` boundary, which is why the wait
+        // belongs to the handle.
+        let deadline = Instant::now() + super::engine::health_bind_bound();
+        let mut from = 0;
+        loop {
+            if let Some(addr) =
+                first_line_with(&self.log_path, super::engine::HEALTH_BIND_LINE, &mut from)
+                    .as_deref()
+                    .and_then(super::engine::logged_health_addr)
+            {
+                let shown = addr.to_string();
+                *self.served_health.lock().expect("served_health lock") = Some(shown.clone());
+                return Ok(shown);
+            }
+            // Gone, or dead and waiting to be reaped: no line will ever arrive.
+            if !matches!(
+                proc_state(self.pid()),
+                Some('R') | Some('S') | Some('D') | Some('T')
+            ) {
+                bail!(
+                    "{} (pid {}) is not running ({:?}) and never reported a health address; log tail:\n{}",
+                    self.label,
+                    self.pid(),
+                    proc_state(self.pid()),
+                    self.log_tail(15)
+                );
+            }
+            if Instant::now() > deadline {
+                bail!(
+                    "{} never reported a health address within {:?} (started with {}); log tail:\n{}",
+                    self.label,
+                    super::engine::health_bind_bound(),
+                    super::engine::HEALTH_ADDR_ANY,
+                    self.log_tail(15)
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub async fn get(&self, path: &str, authorized: bool) -> Result<(u16, String)> {
+        let addr = self.health_addr().await?;
         http_get(
-            &self.health_addr,
+            &addr,
             path,
             if authorized { Some(&self.token) } else { None },
         )
@@ -989,17 +1157,20 @@ impl EngineProc {
     /// Polls an open probe until it answers 200 and returns the time **from the spawn**. The wait
     /// ends on the observable, never on a pause; a trip names the last verdict and the log tail.
     pub async fn wait_probe(&self, path: &str, timeout: Duration) -> Result<Duration> {
+        // Resolved before the poll starts: the address of the socket to knock on comes from the
+        // endpoint itself (`Self::health_addr`), and that log wait is not part of the measured time.
+        let addr = self.health_addr().await?;
         let t0 = Instant::now();
         let mut last;
         loop {
-            match self.get(path, false).await {
+            match http_get(&addr, path, None).await {
                 Ok((200, _)) => return Ok(self.spawned_at.elapsed()),
                 Ok((code, body)) => last = format!("{code} {}", body.lines().next().unwrap_or("")),
                 Err(e) => last = format!("{e:#}"),
             }
             ensure!(
                 t0.elapsed() < timeout,
-                "{path} never answered on {} within {timeout:?} (last: {last}); log tail:\n{}",
+                "{path} never answered on {} at {addr} within {timeout:?} (last: {last}); log tail:\n{}",
                 self.label,
                 self.log_tail(15)
             );
@@ -1019,6 +1190,47 @@ impl EngineProc {
         let (code, body) = self.get("/metrics", true).await?;
         ensure!(code == 200, "/metrics answered {code} on {}", self.label);
         Scraped::parse(Instant::now(), &body)
+    }
+
+    /// Writes `n` authorized `GET /metrics` requests in front of this process **while it is stopped**
+    /// and hands back the ones that got through, their answers not yet read ([`ArmedScrape`]).
+    ///
+    /// It refuses unless `/proc` says the process is in state `T` ([`proc_state`]) — see the type. A
+    /// request armed to a *running* engine is answered on the spot, and a counter read taken before
+    /// the freeze, counted afterwards as a sample of the window after the wake, would make that
+    /// window look measured when nothing was measured in it. A request that cannot be written (the
+    /// endpoint is not listening, the accept backlog is full) is simply missing from the returned
+    /// `Vec`: arming is one more chance at the sample, never the only one, and the caller keeps its
+    /// ordinary scrape loop either way — the count it got back is what it reports.
+    pub async fn arm_scrapes(&self, n: usize) -> Result<Vec<ArmedScrape>> {
+        let state = proc_state(self.pid());
+        ensure!(
+            state == Some('T'),
+            "{}: not stopped (state {state:?}): a scrape armed to a running engine is answered \
+             before the wake and leaves the wake window unmeasured",
+            self.label
+        );
+        let addr = self.health_addr().await?;
+        let mut out = Vec::with_capacity(n);
+        for i in 1..=n {
+            let what = format!("GET {addr} /metrics armed#{i}");
+            // One bounded connect per request. While the process is stopped the handshake is the
+            // kernel's work and answers at once, so anything slow here is an endpoint that is not
+            // listening — and the ordinary scrape loop is the one that has to say so.
+            let armed = tokio::time::timeout(
+                Duration::from_millis(250),
+                send_get(&addr, "/metrics", Some(&self.token), &what),
+            )
+            .await;
+            if let Ok(Ok(sock)) = armed {
+                out.push(ArmedScrape {
+                    sock,
+                    what,
+                    armed_at: Instant::now(),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Captures the source's binlog end and waits until the engine applied it, `rounds` times: the
