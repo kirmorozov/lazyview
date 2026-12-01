@@ -38,5 +38,5 @@ services:
   mariadb118: *mariadb-local
   mariadb123: *mariadb-local
   mariadb130: *mariadb-local
-  mariadb131-rc: *mariadb-local
+  mariadb131: *mariadb-local
   mariadb132-pre: *mariadb-local

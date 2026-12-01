@@ -2742,16 +2742,21 @@ trait LockBeat: Send {
     fn rejoin(&mut self) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// [`coord::LockSession`] seen as the two calls the beat task makes.
-struct LockSessionBeat {
-    session: coord::LockSession,
+/// [`coord::LockSession`] seen as the two calls the beat task makes, for any lock backend: the
+/// MySQL named lock today, the control store's PostgreSQL advisory lock (`open_control_store`)
+/// once it is wired in. Generic so that every backend's session is beaten by [`run_lock_beat`],
+/// the one driver, and keeps its rules — the lock goes at the engine's `stop`, never at the
+/// shutdown signal, and a panic in the beat closes the gates and ends the writes before the
+/// session goes (#438, #444). A second driver for a second backend is where those would be lost.
+struct LockSessionBeat<B: coord::LockBackend = coord::MysqlLock> {
+    session: coord::LockSession<B>,
     instance_id: String,
     /// For the fenced message: what this instance believed when it took the lock.
     epoch: u64,
     lock_name: String,
 }
 
-impl LockBeat for LockSessionBeat {
+impl<B: coord::LockBackend> LockBeat for LockSessionBeat<B> {
     async fn beat(&mut self) -> Result<Beat> {
         if self.session.beat().await? {
             Ok(Beat::Held)
@@ -14218,6 +14223,63 @@ mod lock_task_tests {
     /// [`drive`], with the process's shutdown signal raised before the task's first beat when
     /// `shutdown` is set (the shape of a stop that arrives while the engine is still writing, #438).
     fn drive_signalled(beats: &[Script], rejoins: &[Rejoin], shutdown: bool) -> Run {
+        drive_on(beats, rejoins, shutdown, |d| d)
+    }
+
+    /// The same script one layer down, as a [`coord::LockBackend`]: the run then goes through the
+    /// engine's own [`LockSessionBeat`] and [`coord::LockSession`], the composition every backend's
+    /// session is beaten by — the MySQL named lock, and the control store's PostgreSQL advisory
+    /// lock once it is wired in (#444) — with no server behind it.
+    struct Backend(Scripted);
+
+    impl coord::LockBackend for Backend {
+        type Session = ();
+
+        fn lease_statements(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        async fn open(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn try_hold(&mut self, _: &mut ()) -> Result<coord::Take> {
+            Ok(coord::Take::Held)
+        }
+
+        async fn beat(&mut self, _: &mut ()) -> Result<bool> {
+            Ok(matches!(self.0.beat().await?, Beat::Held))
+        }
+
+        async fn rejoin(&mut self, _: &mut (), _: &coord::Leadership, _: &str) -> Result<()> {
+            self.0.rejoin().await
+        }
+    }
+
+    /// [`drive_signalled`] through a lock session on the scripted [`Backend`].
+    fn drive_session(beats: &[Script], shutdown: bool) -> Run {
+        drive_on(beats, &[], shutdown, |d| LockSessionBeat {
+            session: coord::LockSession::held(
+                Backend(d),
+                (),
+                Duration::from_millis(20),
+                coord::Leadership {
+                    lock_name: "lazyview:7".to_string(),
+                    epoch: 2,
+                },
+            ),
+            instance_id: "i7".to_string(),
+            epoch: 2,
+            lock_name: "lazyview:7".to_string(),
+        })
+    }
+
+    fn drive_on<D: LockBeat + 'static>(
+        beats: &[Script],
+        rejoins: &[Rejoin],
+        shutdown: bool,
+        wrap: impl FnOnce(Scripted) -> D,
+    ) -> Run {
         let (stop_tx, stop_rx) = watch::channel(false);
         let (beats_done, rejoins_done) =
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -14263,7 +14325,7 @@ mod lock_task_tests {
                 let r = tokio::time::timeout(
                     Duration::from_secs(5),
                     run_lock_beat(
-                        d,
+                        wrap(d),
                         Duration::from_millis(5),
                         metrics.clone(),
                         tx,
@@ -14356,55 +14418,70 @@ mod lock_task_tests {
     /// `GET_LOCK` (no "standing by"), and engine #0's save read the epoch it no longer owned. In a
     /// rolling restart the same release lets a standby write the targets beside a leader whose
     /// final flush is still running. The task beats on through the signal and ends only with
-    /// `stop`, the engine's word that its last write is done.
+    /// `stop`, the engine's word that its last write is done. The same holds through a lock
+    /// session on any backend (#444), the way the engine beats one.
     #[test]
     fn the_shutdown_signal_keeps_the_lock_until_the_engine_has_written_its_last() {
-        let r = drive_signalled(&[Script::Held, Script::Held, Script::Held], &[], true);
-        assert!(
-            r.released.after_stop,
-            "the session, and the named lock with it, went before the engine's stop: {:?}",
-            r.released
-        );
-        assert_eq!(
-            r.beats, 4,
-            "the lock session must be beaten through the shutdown signal until the engine's stop \
-             (three scripted beats and the one that ends the script); a task that returned at the \
-             signal dropped the session, and the named lock with it"
-        );
-        assert!(
-            matches!(r.state, LeaderState::Active),
-            "nothing was taken from us: {:?}",
-            r.state
-        );
-        assert_eq!(r.fences, 0, "and nothing was fenced");
+        let script = [Script::Held, Script::Held, Script::Held];
+        for (via, r) in [
+            ("the beat seam", drive_signalled(&script, &[], true)),
+            ("a lock session", drive_session(&script, true)),
+        ] {
+            assert!(
+                r.released.after_stop,
+                "{via}: the session, and the named lock with it, went before the engine's stop: \
+                 {:?}",
+                r.released
+            );
+            assert_eq!(
+                r.beats, 4,
+                "{via}: the lock session must be beaten through the shutdown signal until the \
+                 engine's stop (three scripted beats and the one that ends the script); a task \
+                 that returned at the signal dropped the session, and the named lock with it"
+            );
+            assert!(
+                matches!(r.state, LeaderState::Active),
+                "{via}: nothing was taken from us: {:?}",
+                r.state
+            );
+            assert_eq!(r.fences, 0, "{via}: and nothing was fenced");
+        }
     }
 
     /// The beat task's one way out that leaves the engine running: a panic in the task. It keeps
     /// the order a takeover keeps — the gates close, the writes in flight are ended, and only then
     /// does the session go — so the lock is never free while this instance can still write. The
-    /// state is `Fenced`, so the engine stops at its next check with the panic named.
+    /// state is `Fenced`, so the engine stops at its next check with the panic named. The same
+    /// holds for a panic inside a lock session's backend (#444), the way the engine beats one.
     #[test]
     fn a_panic_in_the_lock_task_closes_the_gates_and_ends_the_writes_before_the_lock_goes() {
-        let r = drive(&[Script::Held, Script::Panic], &[]);
-        let why = match &r.state {
-            LeaderState::Fenced(why) => why.clone(),
-            other => panic!("a panicked lock task must leave the gates closed for good: {other:?}"),
-        };
-        assert!(
-            why.contains("panicked") && why.contains("a bug in the lock's beat"),
-            "the engine's fatal error names the panic: {why}"
-        );
-        assert_eq!(
-            r.fences, 1,
-            "the writes in flight are ended before the lock goes"
-        );
-        assert!(
-            matches!(r.released.gate, LeaderState::Fenced(_)),
-            "the session went while the gates still read {:?}: a free lock under an engine that \
-             still writes",
-            r.released.gate
-        );
-        assert_eq!(r.beats, 2);
+        let script = [Script::Held, Script::Panic];
+        for (via, r) in [
+            ("the beat seam", drive(&script, &[])),
+            ("a lock session", drive_session(&script, false)),
+        ] {
+            let why = match &r.state {
+                LeaderState::Fenced(why) => why.clone(),
+                other => {
+                    panic!("{via}: a panicked lock task must leave the gates closed for good: {other:?}")
+                }
+            };
+            assert!(
+                why.contains("panicked") && why.contains("a bug in the lock's beat"),
+                "{via}: the engine's fatal error names the panic: {why}"
+            );
+            assert_eq!(
+                r.fences, 1,
+                "{via}: the writes in flight are ended before the lock goes"
+            );
+            assert!(
+                matches!(r.released.gate, LeaderState::Fenced(_)),
+                "{via}: the session went while the gates still read {:?}: a free lock under an \
+                 engine that still writes",
+                r.released.gate
+            );
+            assert_eq!(r.beats, 2, "{via}");
+        }
     }
 
     /// The beat answers and the lock is someone else's: fenced at once, counted, and the reason
