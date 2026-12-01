@@ -1326,6 +1326,11 @@ fn idx_declared_later_online() {
 /// E7 (c)'s subject, not this case's. A target that is down does not block the others (the fan-out
 /// rule tests/targets.rs already asserts).
 ///
+/// The view declares `pg` only when the cell publishes a PostgreSQL target (`b,pg,down`), and
+/// `b,down` otherwise: a cell without one (shard D) runs the MySQL-family fan-out, and CI's
+/// `indexes (postgres target)` step runs the PostgreSQL seat. Declaring `pg` unconditionally put
+/// the view in `error` ("unknown target `pg`") in every cell without a PostgreSQL server.
+///
 /// CASE fix (deputy H7, 2026-11-24): (id, name) is **not** unique in corpus `B` — `items`
 /// (1,1,10.50) and (2,1,20.25) both carry `owner_id = 1`, so `SEL_LINKS` projects `(1, 'alpha')`
 /// twice and a `UNIQUE` over (id, name) is refused by the server (`ERROR 1062 '1-alpha'`, verified
@@ -1340,8 +1345,31 @@ fn idx_fanout_all_targets_converge() {
         let mut c = src.conn().await?;
         exec_all(&mut c, B).await?;
         ensure_lazyview_table(&mut c).await?;
+        let tb = ctx.new_db_on(1, "idx_h7_b").await?;
+        // The PostgreSQL seat, when one is published; the `down` seat is a closed port either way.
+        let pgdb = match pg::pg_servers().and_then(|v| v.into_iter().next()) {
+            Some(server) => {
+                let pgdb = pg::new_pg_db(&server, "idx_h7_pg").await?;
+                pg_leg_ran(&ctx.test, "H7", &server);
+                Some(pgdb)
+            }
+            None => {
+                ctx.log("H7: PostgreSQL seat skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the integration-pg job, step `indexes (postgres target)`)");
+                None
+            }
+        };
+        // One seat list is both the view's `targets` and the engine's `LAZYVIEW_TARGETS`: the view
+        // names a target only when this cell publishes it (`with_pg`'s rule). A view naming a
+        // target the engine does not know is refused as a configuration error, so a `pg` the cell
+        // has no server for would put the view in `error` before any index is declared.
+        let mut seats: Vec<(&str, &str)> = vec![("b", &tb.dsn)];
+        if let Some(p) = pgdb.as_ref() {
+            seats.push(("pg", &p.dsn));
+        }
+        seats.push(("down", "mysql://lv:lv@127.0.0.1:1/nowhere"));
+        let names: Vec<&str> = seats.iter().map(|s| s.0).collect();
         let mut spec =
-            ViewSpec::new("links", Kind::Incremental, SEL_LINKS).with_targets("b,pg,down");
+            ViewSpec::new("links", Kind::Incremental, SEL_LINKS).with_targets(&names.join(","));
         spec.definition = script(
             "links",
             SEL_LINKS,
@@ -1351,32 +1379,7 @@ fn idx_fanout_all_targets_converge() {
             ],
         );
         add_views(&mut c, std::slice::from_ref(&spec)).await?;
-        let tb = ctx.new_db_on(1, "idx_h7_b").await?;
-        // The PostgreSQL seat, when one is published; the `down` seat is a closed port either way.
-        let (env, pgdb) = match pg::pg_servers().and_then(|v| v.into_iter().next()) {
-            Some(server) => {
-                let pgdb = pg::new_pg_db(&server, "idx_h7_pg").await?;
-                pg_leg_ran(&ctx.test, "H7", &server);
-                (
-                    target_env(&[
-                        ("b", &tb.dsn),
-                        ("pg", &pgdb.dsn),
-                        ("down", "mysql://lv:lv@127.0.0.1:1/nowhere"),
-                    ]),
-                    Some(pgdb),
-                )
-            }
-            None => {
-                ctx.log("H7: PostgreSQL seat skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the integration-pg job, step `indexes (postgres target)`)");
-                (
-                    target_env(&[
-                        ("b", &tb.dsn),
-                        ("down", "mysql://lv:lv@127.0.0.1:1/nowhere"),
-                    ]),
-                    None,
-                )
-            }
-        };
+        let env = target_env(&seats);
         let mut eng = ctx.start_engine(&src, &ov_refs(&env))?;
         // (c) the MySQL-family seat converges to the declared set, and the unreachable target does
         // not block it (the fan-out rule tests/targets.rs already asserts).

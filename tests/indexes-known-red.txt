@@ -66,12 +66,15 @@
 #     attempt at the second half used `INNODB_TABLES.TABLE_ID` (right idea: `TABLES.CREATE_TIME`, which
 #     the case used, moves under an in-place `ADD INDEX`), and MariaDB 10.11 has no such table.
 #   idx_declared_during_inflight_build (E4), idx_drift_reconverges_without_report_only (E6),
-#     idx_fanout_all_targets_converge (H6), idx_reconciles_same_name_different_columns (E1) — red only
+#     idx_fanout_all_targets_converge (H7), idx_reconciles_same_name_different_columns (E1) — red only
 #     because the suite never delivered a declaration at all: it addressed the definition row by
 #     `name`, which #320 made the management user's column that the service never writes, so the
 #     UPDATE changed zero rows, produced no binlog event, and the reload and reconcile pass never ran
-#     (`def_id` in tests/indexes.rs). E1/E4/E6 and H6 also read the index set once after
+#     (`def_id` in tests/indexes.rs). E1/E4/E6 and H7 also read the index set once after
 #     `settle("ready")`, which never waits for the async pass: they use `wait_myf_idx` now.
+#     H7 had one more defect of its own, seen only in a cell without a PostgreSQL target (shard D,
+#     run 46545316051): its view named target `pg` even when the cell published none, so the engine
+#     refused it ("unknown target `pg`"). It now names only the seats the cell publishes.
 #   idx_unique_violated_reports_and_survives (E12) and idx_mdl_wait_does_not_stall_writes (MDL) — the
 #     one defect of this push: the reconcile pass must never take the flush loop down with it, however
 #     it waits (`DDL_RETRY` really sends its statement once now, because `Policy::attempts` counts the
