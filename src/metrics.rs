@@ -388,8 +388,14 @@ impl Metrics {
     /// Use it for every line that reports a gauge's change of state; a gauge written with no line
     /// beside it needs only [`Self::set`]. `record` is a line, not a computation: it takes nothing
     /// and its result is discarded.
+    ///
+    /// The store is a `Release`: what the caller published before it comes with it, for a reader
+    /// that loads the gauge with `Acquire`. The engine lowers `starting` before it raises
+    /// `streaming` this way, and the health tracker reads `streaming` first with `Acquire`, so no
+    /// reading says both (#455). On x86 it is the same plain store; elsewhere an ordered one, once
+    /// per state change, never per event.
     pub fn set_and_report(g: &AtomicU64, v: u64, record: impl FnOnce()) {
-        Self::set(g, v);
+        g.store(v, Ordering::Release);
         record();
     }
 

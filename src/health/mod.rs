@@ -294,7 +294,9 @@ impl Tracker {
     pub(super) fn observe(&self, m: &Metrics) -> Observed {
         let g = &m.gauges;
         let now = unix_now();
-        let streaming = Metrics::get(&g.streaming) != 0;
+        // First, with `Acquire` ([`Metrics::set_and_report`]): a reading that sees the stream open
+        // also sees `starting` lowered, which the engine publishes before it (#455).
+        let streaming = g.streaming.load(Ordering::Acquire) != 0;
         if streaming {
             self.stream_seen.fetch_max(now, Ordering::Relaxed);
         }

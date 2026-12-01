@@ -6281,6 +6281,14 @@ impl Engine {
             // a loaded runner for `/metrics` to answer `streaming = 0` to someone who has just
             // read the line saying it is streaming. Nothing between here and there changes the
             // fact: the dump is open from the moment `get_binlog_stream` answered.
+            //
+            // `starting` goes to 0 here too, and FIRST (#455): it means "the binlog stream has not
+            // been connected yet", so it is false from the same instant. Lowered after that round
+            // trip, it left `/metrics` saying `streaming 1` and `starting 1` at once for a whole
+            // source round trip, and `/readyz` refusing an engine that was streaming. Lowered
+            // first, a reading that sees `streaming = 1` sees `starting = 0` with it
+            // ([`Metrics::set_and_report`] publishes, the health tracker reads `streaming` first).
+            Metrics::set(&self.metrics.gauges.starting, 0);
             let _streamed = StreamingGauge(self.metrics.clone());
             Metrics::set_and_report(
                 &self.metrics.gauges.streaming,
@@ -6302,7 +6310,6 @@ impl Engine {
                 ..Default::default()
             };
             self.refresh_source_clock().await;
-            Metrics::set(&self.metrics.gauges.starting, 0);
             let mut last_event = Instant::now();
             let mut delivered = false;
             // Why this round ends, once it breaks (A-02); `None` is a round that ended because the
