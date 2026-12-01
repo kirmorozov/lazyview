@@ -109,6 +109,14 @@ counters!(
     // Counted per event; the WARN line is rate-limited (review S-08). For the alert work
     // (03-obs-plan).
     short_row_images,
+    // C-01 (#7): decisions made for row images that match no layout this server logs (a table
+    // outside every candidate layout: a DDL in flight, a catalog that has not caught up, a
+    // replay across an ALTER). The rows of every such event are dropped and the views reading
+    // the table re-read their source; the decision — the re-read marking and the WARN — is
+    // latched per (table, reconciled shape), so this counts how often the engine had to
+    // answer, NOT how many rows were dropped: one per stream of refused images, not one per
+    // event (`Engine::drop_unreadable`). The WARN line is rate-limited per table.
+    image_refusals,
     // Child rows a mapped cascade changed, replayed from the in-memory cascade cache
     // (src/cascade.rs): the global sum over views, added in publish_stats.
     cascade_rows,

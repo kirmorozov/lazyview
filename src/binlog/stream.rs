@@ -359,6 +359,22 @@ impl Tracker {
             .is_some_and(|e| !e.maps.is_empty() && e.shape.0 == table_map_columns)
     }
 
+    /// What `table`'s stored layouts were reconciled from, or `(0, 0)` when the reader holds
+    /// no entry for it — never reconciled, so its images are the plain positional read, which
+    /// is never refused. C-01 (#7), R1: this is the memo's identity, and the engine's refusal
+    /// latch ([`crate::engine`]) keys on it: a stream of images the memo has no layout for is
+    /// ONE disagreement, decided once, while a table whose `TABLE_MAP` width or catalog
+    /// generated-column shape moved carries a new `shape` and is decided again. A poison
+    /// entry answers with the sentinel shape of [`Tracker::poison_image_maps`]: every image of
+    /// it is refused, so it is one disagreement whatever the width, and the engine releases
+    /// its latch when the re-read that refusal was answered with has been taken.
+    pub(super) fn image_map_shape(&self, table: &crate::catalog::TableRef) -> (u64, u64) {
+        self.image_maps
+            .borrow()
+            .get(table)
+            .map_or((0, 0), |e| e.shape)
+    }
+
     /// The map for one layout: slot `i` names the i-th catalog column the image
     /// keeps, so a skipped column has no entry at all.
     fn build_image_map(info: &crate::catalog::TableInfo, skip: Skip) -> ImageMap {
@@ -625,7 +641,7 @@ impl BinlogReader {
         self.t.rows(table_id, event)
     }
 
-    // The four image-map hooks below answer a caller that lives in `engine.rs`, outside
+    // The five image-map hooks below answer a caller that lives in `engine.rs`, outside
     // this copy-set file: lazy-wire-fire copies this file byte for byte and has no such
     // call site yet, so each carries the allow that keeps the copy unedited (the
     // arrangement `lib.rs` records for the `dialect` and `source` seams).
@@ -678,6 +694,12 @@ impl BinlogReader {
     #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn forget_all_image_maps(&self) {
         self.t.forget_all_image_maps();
+    }
+
+    /// C-01 (#7), R1: see [`Tracker::image_map_shape`].
+    #[allow(dead_code)] // engine-only hook: see the note above
+    pub(crate) fn image_map_shape(&self, table: &crate::catalog::TableRef) -> (u64, u64) {
+        self.t.image_map_shape(table)
     }
 
     pub async fn close(self) -> Result<()> {
