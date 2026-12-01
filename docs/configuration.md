@@ -267,7 +267,7 @@ send spans to a collector nobody chose |
 | `…exporter.otlp_grpc.compression` | none | `none` is the only value this build exports with: the exporter crate is compiled without `gzip-tonic` and `zstd-tonic`, so `gzip` or `zstd` leaves telemetry off with one `WARN`, and any other name is `WARN`ed with exports going uncompressed |
 | `…exporter.console` | — | one line per span on stdout |
 | `tracer_provider.limits` | the SDK's defaults | `attribute_count_limit`, `event_count_limit`, `link_count_limit`, `event_attribute_count_limit` and `link_attribute_count_limit`, honoured as the SDK's span limits. `attribute_value_length_limit` is recognised and `WARN`ed: this SDK build has no such limit |
-| `meter_provider`, `logger_provider` | — | recognised and reported as ignored, once each: metrics and logs arrive in their own changes, on this same file and the same gate |
+| `meter_provider`, `logger_provider` | — | recognised and reported as ignored, once each: each gets one `WARN` that it is not supported in this version |
 
 Unknown optional keys and components are `WARN`ed and skipped, as the model asks; something *required*
 that is missing (a processor with no exporter) is off with one `WARN`. Traces are the only signal
@@ -417,8 +417,8 @@ in a capped sidecar in the engine rather than in the dedup core's pending-key en
 
 Telemetry never breaks the pipeline: a file that is missing, unreadable, malformed or full of
 components this build does not have leaves telemetry off with one `WARN`, and an export that fails
-afterwards is counted (`otel::export_errors()`, and it will be on `/metrics` when the metrics change
-lands) and `WARN`ed about at most once a minute. The last spans are flushed on the exit path, bounded
+afterwards is counted (`otel::export_errors()`; that counter is not on `/metrics`) and `WARN`ed about
+at most once a minute. The last spans are flushed on the exit path, bounded
 by 3 s so a collector that has gone cannot hold a shutdown open.
 
 ### Why an embedder sees the same traces
@@ -436,10 +436,10 @@ seam.
 ### Prometheus, and the other two signals
 
 `/metrics` is untouched: it stays the pull-based Prometheus endpoint it always was (see
-[health and logging](#health-and-logging)), and it does not depend on this switch. OTLP *metrics* (over
-the same fields `/metrics` and `/stats` read) and the `tracing` → OTLP *logs* bridge arrive in their
-own changes on this module's once-cell and resource; `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER`
-will be read there. For Kubernetes, see [kubernetes → OpenTelemetry](kubernetes.md#opentelemetry).
+[health and logging](#health-and-logging)), and it does not depend on this switch. lazyview exports
+traces only: `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` are not read by this build, and nothing
+from the OTel path is registered with `/metrics`. For Kubernetes, see
+[kubernetes → OpenTelemetry](kubernetes.md#opentelemetry).
 
 ## TLS
 

@@ -319,8 +319,7 @@ is consulted directly.
   named lock and the fence counter. `lazyview.epoch.takeover` still marks the moment the fencing epoch
   moved to a replica (see [rollouts, drains and standby](#rollouts-drains-and-standby)).
 * No collector ships with the chart: point the endpoint at the cluster's own (the OpenTelemetry
-  Operator, or a collector Deployment of yours). Until a collector component lands, the endpoint in
-  the file is the whole wiring.
+  Operator, or a collector Deployment of yours). The endpoint in the file is the whole wiring.
 * A collector that is away costs a `WARN` at most once a minute: it never blocks a flush, a probe or a
   rollout, and the last spans are flushed on exit within 3 s. `/metrics` and the chart's Prometheus
   objects (`prometheus.enabled`) are unchanged and do not depend on telemetry being on.
