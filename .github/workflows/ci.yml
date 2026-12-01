@@ -1006,6 +1006,17 @@ jobs:
         # see the cfg(test) cases at all). Same command as the roaring step above; the feature's
         # build and unit tests stay in `features` (S-09).
         run: cargo clippy --locked --all-targets --features aws-secrets -- -D warnings
+      - name: cargo test (copy set under the embedder's serde_json)
+        # The permanent guard of lv-super's ruling of 2026-11-30 (PR #315): lazy-wire-fire vendors
+        # serde_json with preserve_order + arbitrary_precision, and Cargo unifies features per
+        # build, so the copied reader (src/otel/config.rs) must read numbers and map order the
+        # same in both feature sets. The dev-only `copyset-serde-compat` feature (Cargo.toml)
+        # turns lazywf's exact set on for this one run; it is never on in a release build, and
+        # `--locked` here is also the check that the guard moves no lockfile entry (both features
+        # belong to a crate already in the lock). Not the `features` job matrix: the ruling keeps
+        # this to the one step beside the other lint-level cargo runs, and the unit-tests job
+        # compiles nothing (it runs the build-tests artifact).
+        run: 'cargo test --locked --lib --features copyset-serde-compat otel::'
       - name: chaos-gate self-test
         # scripts/chaos-gate.sh gates the chaos and integration steps of this workflow: a failing
         # chaos test that tests/chaos-known-red.txt (or tests/integration-known-red.txt) does not
@@ -1120,6 +1131,44 @@ jobs:
             || { echo "::error::analyzer::tests::catalog_formulations::plan_renderings_formulations did not run and pass: the plan renderings test must run here"; exit 1; }
           grep -q "^test result: ok\. 1 passed; 0 failed; 0 ignored" "$LV_TEST_LOGS/lib-show-plans.log" \
             || { echo "::error::plan_renderings_formulations: this step must run exactly that one test, nothing failing or ignored"; exit 1; }
+      - name: otel off is free (the allocation-counting proof, by name, no database)
+        # C4, no allowlist (PR #315 item 4, lv-super): the claim this PR exists to make -- "off is
+        # free" (src/otel.rs's header, lwf agreement §3) -- is proved by ONE suite,
+        # tests/otel_off_free.rs, and no step named it. Shard D's catch-all happened to pick the
+        # binary up, but only inside a cell that carries a database group's DSNs, and a suite no
+        # step names is the "runs nowhere" class: proof by accident is proof nobody can point to.
+        # So the suite gets its own named step in the job that runs the no-server binaries from the
+        # build-tests artifact. It asks the harness for no server (the assertion below is what
+        # "no database" means here: this job never sets LAZYVIEW_TEST_DSNS), which is also what
+        # makes its number mean something -- the counting allocator is this process's own, so the
+        # zero it asserts is the cost of the hot path and nothing else's.
+        # Strict the way the two steps above are: every test is named and must be seen `ok`, and the
+        # summary line must report exactly that list -- nothing failing, nothing ignored, nothing
+        # filtered out. A test renamed, deleted, or moved to tests/slow-tier.txt (whose --skip would
+        # show up as "filtered out") fails here instead of quietly shrinking the proof; a FIFTH test
+        # means adding its name to `tests` below, which is the point of pinning the count.
+        # --test-threads=1 because the suite writes to its own process environment (std::env::set_var
+        # of OTEL_CONFIG_FILE) and counts its own allocator: one test at a time is how every other
+        # tests/*.rs binary runs in CI (the shard steps pass the same flag), and 4 cheap tests pay
+        # nothing for a number that cannot depend on how the runner scheduled them.
+        if: needs.scope.outputs.code == 'true'
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          log="$LV_TEST_LOGS/otel-off-free.log"
+          [ -z "${LAZYVIEW_TEST_DSNS:-}" ] \
+            || { echo "::error::otel_off_free must run with no database: this job sets LAZYVIEW_TEST_DSNS, so the suite is no longer the off-is-free proof"; exit 1; }
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv otel_off_free -- --test-threads=1 --color never 2>&1 \
+            | tee "$log"
+          tests=(off_leaves_no_provider_and_no_exporter a_path_that_is_not_a_file_is_off_and_free
+                 a_file_that_says_off_is_off_and_free a_stamped_parent_is_inline_and_copy)
+          for t in "${tests[@]}"; do
+            grep -q "^test ${t} \.\.\. ok$" "$log" \
+              || { echo "::error::otel_off_free::${t} did not run and pass: the off-is-free proof must run here"; exit 1; }
+          done
+          grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in " "$log" \
+            || { echo "::error::otel_off_free: this step must run exactly these ${#tests[@]} tests, nothing failing, ignored or filtered out (a new test means a new name in the list above)"; exit 1; }
+          echo "otel off is free: ${#tests[@]} tests ran and passed in this job, with no server and no DSN" | tee -a "$GITHUB_STEP_SUMMARY"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

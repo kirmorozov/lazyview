@@ -1036,7 +1036,9 @@ fn reg_cascade_restart_gap() {
         exec_all(&mut sc, &["DELETE FROM ent WHERE eid = 5"]).await?;
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
-        let f0 = eng.snapshot();
+        // A new engine counts from zero, so its baseline is its start (#426): a read after
+        // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
+        let f0 = lazyview::Snapshot::default();
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         // /stats is published at the end of a flush; after the resume the only event is the
         // skipped childless delete, so wait for the periodic flush (position save, 5 s).
@@ -1139,7 +1141,9 @@ fn reg_cascade_window_parent_update() {
         exec_all(&mut sc, &["UPDATE entities SET eid = 9 WHERE eid = 5"]).await?;
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
-        let f0 = eng.snapshot();
+        // A new engine counts from zero, so its baseline is its start (#426): a read after
+        // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
+        let f0 = lazyview::Snapshot::default();
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         // /stats is published at the end of a flush; after the resume nothing else writes, so
         // wait for the periodic flush (position save, 5 s) to publish the gap of the replay.
@@ -1223,7 +1227,9 @@ fn reg_cascade_window_parent_delete() {
         exec_all(&mut sc, &["DELETE FROM entities WHERE eid = 6"]).await?;
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
-        let f0 = eng.snapshot();
+        // A new engine counts from zero, so its baseline is its start (#426): a read after
+        // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
+        let f0 = lazyview::Snapshot::default();
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         // /stats is published at the end of a flush, and the whole-view refresh of the window is
         // applied by that same flush; nothing else writes after the resume, so wait for the
@@ -1316,7 +1322,9 @@ fn reg_cascade_window_parent_delete_named() {
         exec_all(&mut sc, &["DELETE FROM entities WHERE eid = 6"]).await?;
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
-        let f0 = eng.snapshot();
+        // A new engine counts from zero, so its baseline is its start (#426): a read after
+        // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
+        let f0 = lazyview::Snapshot::default();
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         // /stats is published at the end of a flush; nothing else writes after the resume, so wait
         // for the periodic flush (position save, 5 s) to publish the gap of the replay. Polls at the
@@ -1418,7 +1426,9 @@ async fn gap_named_branch(
     exec_all(&mut sc, &["DELETE FROM entities WHERE eid = 6"]).await?;
     let mut eng = ctx.start_engine(&db, &[])?;
     wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
-    let f0 = eng.snapshot();
+    // A new engine counts from zero, so its baseline is its start (#426): a read after
+    // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
+    let f0 = lazyview::Snapshot::default();
     eng.wait_caught_up(&mut sc, t_catchup()).await?;
     // /stats is published at the end of a flush; nothing else writes after the resume, so wait
     // for the periodic flush (position save, 5 s) to publish the gap of the replay. Polls at the
@@ -1865,7 +1875,9 @@ fn reg_cascade_window_named_branch_two_col() {
         .await?;
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
-        let f0 = eng.snapshot();
+        // A new engine counts from zero, so its baseline is its start (#426): a read after
+        // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
+        let f0 = lazyview::Snapshot::default();
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         wait_until(
             "the replayed two-column parent delete counted as a gap in /stats",
@@ -2131,7 +2143,9 @@ fn reg_cascade_window_ends_at_seed() {
             began.elapsed().as_millis()
         ));
         wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
-        let f0 = eng.snapshot();
+        // A new engine counts from zero, so its baseline is its start (#426): a read after
+        // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
+        let f0 = lazyview::Snapshot::default();
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let s = eng.stats_of(&db, "r_seed_pos")?;
@@ -2186,7 +2200,9 @@ fn reg_cascade_window_ends_at_seed() {
         .await?;
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
-        let f0 = eng.snapshot();
+        // A new engine counts from zero, so its baseline is its start (#426): a read after
+        // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
+        let f0 = lazyview::Snapshot::default();
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         // /stats is published at the end of a flush and nothing else writes after the replay, so
         // wait for the periodic flush (position save, 5 s) to publish the gap of the replay.

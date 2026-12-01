@@ -71,17 +71,28 @@ never creates a Secret.
 
 ## OpenTelemetry
 
-`otel.enabled` (default **false**) mounts an operator-provided configuration file at
+`otel.enabled` (default **false**) mounts a declarative-config file at
 `/etc/lazyview/otel/config.yaml` and sets `OTEL_CONFIG_FILE` to it — the standard way to get that
 file into a pod, by lv-super's ruling (not an owner ruling). **An unset `OTEL_CONFIG_FILE` is
 the contract for "telemetry off"**, so with `otel.enabled: false` the pods get no such variable at
-all, no volume and no telemetry path initialised. The chart deliberately ships no example of the
-file's contents (and names no extension in stone: `otel.fileName` and `otel.key` are values): the
-document belongs to the OpenTelemetry declarative-configuration model that the
-otel program's phase 1 implements (`tmp/out/lvs-otel-expert/PROGRAM.md`), and its keys and format are
-documented in [docs/configuration.md](../../../docs/configuration.md). Put your own file in
-`otel.config`, or keep it outside the chart and name it with `otel.existingConfigMap` /
-`otel.existingSecret` (the latter when the file embeds an exporter header or a client certificate).
+all, no volume and no telemetry path initialised. The chart ships a recommended starting document
+at [`files/otel-config.example.json`](files/otel-config.example.json): JSON in the official
+OpenTelemetry declarative-configuration schema — the format the reader (`src/otel/config.rs`)
+reads, and the same bytes its golden test fixture reads, so the file you deploy is the file CI
+checks. Enable it with
+
+```sh
+helm install lazyview deploy/helm/lazyview \
+  --set otel.enabled=true \
+  --set-file otel.config=deploy/helm/lazyview/files/otel-config.example.json
+```
+
+or keep your own document in `otel.config` (a `|`-style block scalar), or keep it outside the
+chart and name it with `otel.existingConfigMap` / `otel.existingSecret` (the latter when the file
+embeds an exporter header or a client certificate — header values are credentials). No extension
+is in stone (`otel.fileName` and `otel.key` are values); the content is JSON whatever name it is
+mounted under. The keys, the `${…}` substitution rules and what each component costs are documented
+in [docs/configuration.md → OpenTelemetry](../../../docs/configuration.md#opentelemetry).
 
 Identity comes from the standard resource attributes, not from a lazyview variable (`LAZYVIEW_INSTANCE_ID`
 is lazyview's own instance name and the otel path must not read it). The variables the file can
@@ -104,7 +115,9 @@ extraEnv:
 
 `POD_NAME` must come first in the list: `$(POD_NAME)` is expanded by kubelet from the variables
 defined before it, and the pod name is unique per replica, so the active pod and its standby are told
-apart in the backend. There is no collector in this chart: the otel program's phase 3 owns it.
+apart in the backend. There is no collector in this chart: point the endpoint (in the file, or via
+`OTEL_EXPORTER_OTLP_ENDPOINT`) at the cluster's own — the OpenTelemetry Operator, or a collector
+Deployment of yours.
 
 ## Checks
 
