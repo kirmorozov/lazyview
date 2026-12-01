@@ -350,12 +350,12 @@ otel:
   # creates no ConfigMap for it).
   existingConfigMap: ""
   # -- The config itself, rendered into a ConfigMap of this release unless existingSecret /
-  # existingConfigMap names another source. There is deliberately NO example of it here: the
-  # document's keys and its format belong to the OpenTelemetry declarative-configuration model that
-  # the otel program's phase 1 implements (tmp/out/lvs-otel-expert/PROGRAM.md; the reader is what
-  # decides the format), and they are documented in docs/configuration.md. Ship your own file with
-  # `config: |`-style block scalar, or keep it outside this chart and name the object. It must be
-  # non-empty when otel.enabled is true, or the render fails.
+  # existingConfigMap names another source. The chart ships a recommended starting document at
+  # files/otel-config.example.json: JSON in the official OpenTelemetry declarative-configuration
+  # schema, which is the format the reader (`src/otel/config.rs`) reads — it is also that reader's
+  # golden test fixture. Pass it with `--set-file otel.config=<path>/files/otel-config.example.json`
+  # or keep your own with a `config: |`-style block scalar; the content is JSON whatever name
+  # `fileName` / `key` give it. It must be non-empty when otel.enabled is true, or the render fails.
   config: ""
 
 # -- Extra volumes on the pod (EnvVar-free additions; the otel config volume is added by the

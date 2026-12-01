@@ -39,6 +39,41 @@ thiserror = "2"
 sha2 = "0.11"
 hex = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Opt-in OpenTelemetry (`OTEL_CONFIG_FILE`, src/otel.rs, docs/configuration.md "OpenTelemetry").
+# The official SDK (owner 2026-11-14; the naming and the copy-set terms are the lwf agreement in
+# tmp/out/lwf-coordination/otel-agreement.md), with the standard declarative-configuration file as
+# the only switch and the only config source — there is no bespoke telemetry name. Versions are
+# pinned here and announced to lwf, whose verbatim copy of `src/otel.rs` aligns on them; OTLP/gRPC
+# rides the same tonic/prost lazy-wire-fire uses. `default-features = false` everywhere: the OTLP
+# http/* transports (reqwest + prost) are not taken on — a file that asks for `otlp_http` is refused
+# with one WARN — and `metrics` / `logs` arrive with their own PRs. `rt-tokio` is not needed: the
+# SDK's batch processor runs on its own thread (`futures_executor::block_on`), the provider is built
+# inside the engine's runtime, as tonic requires.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic"] }
+opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
+# The declarative-config reader (`src/otel/config.rs`) reads the standard file's JSON encoding with
+# the `serde_json` this crate already depends on above: no YAML crate and no bespoke parser, so the
+# reader adds no dependency of its own. The gRPC export does: these four crates pull in
+# `opentelemetry-proto`, `tonic`, `tonic-prost`, `tonic-types`, `prost`, `prost-derive`,
+# `prost-types`, `tokio-stream`, `futures-executor`, `hyper-timeout`, `itertools`, `pin-project`,
+# `pin-project-internal`, `portable-atomic`, `ppv-lite86`, `rand_chacha`, `sync_wrapper`, `zerocopy`
+# and `zerocopy-derive` (23 crates new to the lock, `rand`/`rand_core` a second version each), which
+# compile in every build — there is no `otel` feature, the switch is the runtime
+# `OTEL_CONFIG_FILE`. Owner ruling 2026-11-25: "for otel grpc i am fine to have nessesary
+# dependencies". The file's `headers` are sent as gRPC request metadata (`grpc_metadata` in
+# src/otel.rs, through the exporter's `WithTonicConfig::with_metadata`) — lv-super's ruling of
+# 2026-11-30: an auth header to a hosted collector is a normal production need, so they are sent,
+# not merely reported; a header VALUE is never logged, the names at most.
+# The direct `tonic` name exists for that metadata: `WithTonicConfig::with_metadata` takes a
+# `tonic::metadata::MetadataMap`, which this crate can only spell through a direct dependency.
+# lv-super's grant of 2026-11-30: the exact version already resolved through `opentelemetry-otlp`'s
+# `grpc-tonic` (0.14.9, so the `Cargo.lock` package graph does not move) and
+# `default-features = false` — the exporter needs `tonic::metadata` only, which sits behind no
+# feature of its own, and the channel/transport features belong to `opentelemetry-otlp` (feature
+# unification builds one tonic for the tree anyway).
+tonic = { version = "0.14.9", default-features = false }
 # Resolved secret references (`src/secrets.rs`) are cleared when the last handle drops. The
 # crate is already in the tree (rustls, tls_codec), so this names an existing dependency.
 zeroize = "1"
@@ -60,6 +95,14 @@ roaring = ["dep:roaring"]
 # configuration). Off by default: a build without it refuses such a reference loudly
 # instead of treating the URI as a password, and pays no aws-config / aws-sdk cost.
 aws-secrets = ["dep:aws-config", "dep:aws-sdk-secretsmanager"]
+# The permanent copy-set guard (lv-super's ruling of 2026-11-30): lazy-wire-fire vendors
+# `serde_json` with `preserve_order` and `arbitrary_precision`, and Cargo unifies features per
+# build, so once `src/otel/config.rs` is vendored its `serde_json::Value` is NOT the one our
+# plain-feature tests exercise — unless this feature is on. It enables lazywf's exact set so one
+# CI run (`cargo test --locked --lib --features copyset-serde-compat otel::`, the `lint` job)
+# proves the copied reader reads numbers and maps the same in both hosts. Never on in a release
+# build; both features belong to a crate already in `Cargo.lock`, so the lock does not move.
+copyset-serde-compat = ["serde_json/preserve_order", "serde_json/arbitrary_precision"]
 
 [dev-dependencies]
 rand = "0.10"
