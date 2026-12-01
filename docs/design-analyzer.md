@@ -251,12 +251,16 @@ pushdown (MySQL 8.0.22+, MariaDB 10.2+) only affects rebuild speed. Naming diffe
 
 ## 7. Tests
 
-* Unit (`src/analyzer/tests.rs`): **differential** — every statement of the `analyze.rs` corpus:
-  incremental plans must be identical (Debug-equal ViewPlan), Full plans identical or listed as an
-  improvement with the expected new mode; **metamorphic** — CTE/derived form vs. hand-inlined
-  form produce identical plans (modulo `full_select`/`hash`); **per class** — strategy and exact
-  reason text, including every refusal.
-* Integration (`tests/cte.rs`, `tests/shapes.rs`; all 6 flavors, `LAZYVIEW_FULL_REFRESH_MS=0`,
+* Unit (`src/analyzer/tests.rs` and its files): **differential**
+  (`src/analyzer/tests/differential.rs`) — every statement of the shared view corpus
+  (`VIEW_CORPUS`, `src/catalog.rs`): incremental plans must be identical (Debug-equal ViewPlan),
+  Full plans identical or listed as an improvement with the expected new mode; **metamorphic**
+  (`src/analyzer/tests/cte_inlining.rs`) — CTE/derived form vs. hand-inlined form produce
+  identical plans (modulo `full_select`/`hash`); **per class** — strategy and exact reason text,
+  including every refusal.
+* Integration (`tests/cte.rs` and its `cte/` files — the definitions of the taxonomy classes,
+  `edge.rs`, `routes.rs`, `semi_joins.rs`, `virtuals.rs`, `json_keys.rs`; all 6 flavors,
+  `LAZYVIEW_FULL_REFRESH_MS=0`,
   several seeds): ≥ 12 CTE/derived views (one per class) plus the edge-case corpus (NULL join/
   group/DISTINCT keys, NOT IN with NULLs, NULL-extended rows feeding DISTINCT/GROUP BY, PK-less
   duplicates appearing/disappearing, key moves and key swaps in one transaction, delete+reinsert,
@@ -265,10 +269,11 @@ pushdown (MySQL 8.0.22+, MariaDB 10.2+) only affects rebuild speed. Naming diffe
   shared CTE text across definitions, window ties and partition moves, top-N ties at the
   boundary, 30× hammering, big transactions, groups becoming empty, HAVING crossed both ways).
   Each view asserts mode/detail and MV == oracle (rows and column names).
-* State: `cargo test --lib` 136 tests; the differential is strict (an incremental plan that
+* State: the differential is strict (an incremental plan that
   changes, or a Full plan that changes without an `improvements()` entry naming the new mode,
-  fails). `tests/cte.rs`: 45 main cases and 19 edge cases; the mode/detail asserted is the
-  engine's own (from `_lazyview_overview` after start) and equals the analyzer's plan.
+  fails; the corpus is asserted to hold more than 60 statements). `tests/cte.rs` runs the taxonomy
+  classes and the edge-case corpus on every flavor; the mode/detail asserted is the
+  engine's own (read from `_lazyview_state` after start) and equals the analyzer's plan.
 
 ## 8. Rollout
 
@@ -316,11 +321,12 @@ should take. Risk: **W** = wrong results possible, **M** = missed incremental op
 ## 10. AccessPlan
 
 One public per-source-table projection of a `ViewPlan` — `src/access.rs`, plain data, the copy
-set, depends only on `analyze`, `catalog` and `datum`: `AccessPlan::of(&ViewPlan)`, computed
-on demand at build time. Step 5 logs it once per plan build, right after the `building` line
-(`engine.rs`); nothing acts on the route until step 6. No behaviour change: `feed_rows` never
-consults the plan, and the `building` line keeps its format (the rename-invariance harness
-compares it).
+set, depends only on `analyze`, `catalog` and `datum`: `AccessPlan::of(&ViewPlan)`, computed on
+demand at build time and logged once per plan build with its route and fingerprint (`access plan
+…`, `src/engine.rs`). The route decides who maintains a live version: `dedup` is fed by the
+de-duplication core (`src/dedup`), every other route and every plan the core declines is fed by
+the viewplan executor ([views.md](views.md#access-plan)). The `building` line keeps its format
+(the rename-invariance harness compares it).
 
 ### Types
 
@@ -399,3 +405,46 @@ Column sets print 0-based ordinals in step 5; the three places the plan stores n
 (the materialized lineage columns, `Lineage.cols`, the hop's `partner` columns and the derived
 `presence` names) print those names. Values are typed integer literals. The `fp` hashes only
 the id, occurrence and cascade lines: it changes when any of them changes, and only then.
+
+### Embedding
+
+An embedding program that plans its own statements through this analyzer does not wrap them in a
+synthetic `CREATE VIEW` and does not strip its own key filter before planning: the analyzer's and
+the access layer's own entry points do both.
+
+* `analyze::parse_select(sql, name)` (`src/analyze/parse.rs`) parses a bare SELECT as the
+  definition of a view called `name`: the same checks and the same plan as
+  `CREATE VIEW name AS <sql>`, with `hash` the definition hash of `sql` itself. A `CREATE`
+  statement is refused (``expected a SELECT statement, found CREATE``), and so is anything after
+  the one definition (a trailing `WITH … CHECK OPTION` and semicolon aside).
+* `analyze::set_reserved(names, prefixes)` (`src/analyze/vocab.rs`) registers the embedding
+  program's own tables — exact names and name prefixes, compared case-insensitively — refused as
+  view sources like lazyview's metadata tables (``reserved table `x` cannot be a view source``).
+  It is one process-wide `OnceLock`: only the first call takes effect, and its answer says whether
+  this call was that one. lazyview itself never calls it.
+* `access::plan_access(sql, id, default_schema, tables)` (`src/access.rs`) plans a bare SELECT or a
+  `CREATE VIEW` with the target id `id` — with `IdSpec::Unit` it plans what lazyview itself plans
+  for that definition — and returns `Planned { plan, access }`: the comprehensive `ViewPlan` and
+  its `AccessPlan` (`AccessPlan::of` of that same plan). `tables` must hold every table
+  `access::access_tables(sql, id, default_schema)` lists — the same list as `referenced_tables` of
+  the statement's query, keys marker removed. Every failure is an `Err`, never a panic; a statement
+  the planner cannot trace is an `Ok` whose route is `Full { reason }`, as a refused view's is.
+* `IdSpec::Unit` keeps the view's own unit. `IdSpec::Outputs { names }` (in
+  `ParsedDef::id_outputs`) makes the named output columns the target id, in that order:
+  `AccessPlan.id.parts[i].output` is the projection index that already yields part `i` (`None`: the
+  hidden column `_lv_u<i>`), and a partial or hop position indexes into `names`. A name matches a
+  `CREATE VIEW` column-list name, an output alias, or the column name of an unaliased column
+  reference, case-insensitively; no match is ``id output `x` is not an output column of the
+  SELECT``, two of them ``id output `x` names 2 output columns``. Each named column must be a
+  `GROUP BY` key of a grouped SELECT, or a `PARTITION BY` key shared by every window of a windowed
+  one (``id output `x` is not a GROUP BY or shared PARTITION BY key``), and a single-row aggregate
+  has no id to name (``a single-row aggregate has no id outputs``). A chosen id is the caller's: it
+  is not reduced and it is not known to be unique (`TargetId::unique` stays false).
+* `IdSpec::Outputs { keys_marker: Some(m) }` is for an executor that appends its own key filter:
+  the top-level `WHERE` conjunct `<expr> IN (<m>)` is removed before planning and `query_sql` is
+  re-rendered from the remaining query. `<expr>` must be a column equal to an id part on every row
+  — held by the alias's direct unit or partial columns — or the plan is refused
+  (``the keys marker filters `<expr>`, which is not an id column``; a `Full` plan, which has no id
+  columns, is not asked). A marker that is no such conjunct is ``keys marker `<m>` not found as
+  `<expr> IN (<m>)` in the WHERE``, and a statement whose body is not a plain SELECT cannot carry
+  one (``the keys marker needs a plain SELECT``).

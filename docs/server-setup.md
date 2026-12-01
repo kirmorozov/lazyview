@@ -667,6 +667,15 @@ replication right either. `targets` names the target in the definition; see
 [targets: one source, many servers](views.md#targets-one-source-many-servers) and
 [configuration](configuration.md#targets).
 
+Every path of a view's life runs over that one connection: on a restart the check of the table's
+columns and its unique row-key index, read from the catalog, decides whether the existing table is
+kept rather than rebuilt; a whole-view refresh reads the current rows, diffs and writes the chunk in
+one transaction (`LAZYVIEW_SUPERVISOR=off` takes that path directly, the supervisor through its
+pool); the lookup reads of incremental maintenance and of a pinned cascade child ask the target
+which units a changed row holds, one statement per chunk of keys in the target's own SQL; and the
+shadow table of an interrupted build or the table of a removed target goes with
+`DROP TABLE IF EXISTS` (`LAZYVIEW_DROP_REMOVED`).
+
 TLS is the target's own `LAZYVIEW_TARGET_<NAME>_TLS`, mapped onto `sslmode`: `required` or
 `verify-full`, the latter with `LAZYVIEW_TARGET_<NAME>_TLS_CA` naming the CA bundle (`verify-ca`,
 which skips the host-name check, is refused for a PostgreSQL target: the driver has no such mode).

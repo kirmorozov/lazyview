@@ -104,8 +104,10 @@
 * **Online changes.** New or changed definitions, renames, and an `ALTER`, `TRUNCATE` or `RENAME`
   of a source table all build a new table next to the live one. The new table then replaces the
   old one with an atomic `RENAME TABLE`. Readers never see a missing or half-built table.
-* **Targets.** A view can also be materialized on other servers (`_lazyview.targets`). Sources are
-  read once, and the result is written to each target.
+* **Targets.** A view can also be materialized on other servers (`_lazyview.targets`). A refresh
+  reads each chunk's sources once and writes the targets independently, so one that fails is
+  skipped from then on and reported while the others keep their changes (`refresh`,
+  `src/engine.rs`).
 * **Crash, restart, resume.** The binlog position is saved in `_lazyview_status`. On a fatal error
   lazyview exits non-zero. After a restart it resumes from the saved position and re-applies the
   changes since then, which is safe to do twice. Each `_lazyview_state` row also carries `route`

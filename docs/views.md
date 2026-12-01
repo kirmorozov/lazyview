@@ -303,10 +303,18 @@ occ k db.kinds read (0, 1) -> hop 0 = `i`.`kind_id` -> id[0] (2 tables)
 The `route` is how the view's changes will be maintained: `dedup` (the row images give the
 units straight away), `viewplan` (the view plan's refresh queries; the reason names the first
 occurrence or cascade that cannot be derived from an image), `recompute` (a single row,
-recomputed per batch) or `full` (rebuilt; the reason is the planner's). Step 5 reports the
-route but nothing acts on it: `dedup` views are still maintained by the view plan until step
-6. (The `route` and `access` overview columns and the `LAZYVIEW_SYNC=false` comparison arrive
-with PR 5D.)
+recomputed per batch) or `full` (rebuilt; the reason is the planner's). A live view on the
+`dedup` route is maintained by the **dedup core**: a table's row events go to the targets that
+read that table, each row is buffered as the exact ids it gives those targets, and a flush runs
+the core's due items as the same refresh reads the view plan runs. A building version, and a plan
+the core declines, stay on the view plan: `core_refusal` (`src/exec.rs`) declines a plan with a
+cascade of any kind — a traced one, which the core cannot follow its parent's changes for, and
+any cascade at all while the core lacks #167's replay-window fixes — and a plan whose occurrence
+resolves its units through a hop, whose answers the core keeps in a cache a same-window partner
+change cannot invalidate. Each refused definition is reported once while it stays refused, at
+INFO, naming the view and the core's reason (`rebuild_routes`, `src/engine.rs`). `route` and
+`access` are also columns of [`_lazyview_overview`](#metadata-tables); the plan comparison of the
+setup run is in [configuration](configuration.md#behaviour).
 
 The `hop` line (`hop <link columns> = <partner columns> -> id[<positions>] (<n> tables)`) says
 the occurrence's id is read through `n - 1` link hops: `<partner columns>` are the chain's
@@ -439,7 +447,13 @@ warning; `binlog_backpressure`): every view lags meanwhile.
 
 Rows of an XA transaction are held back until `XA COMMIT`, including a commit from another session
 after the preparing session disconnected, and `XA COMMIT … ONE PHASE`. `XA ROLLBACK` discards
-them. Prepared but unresolved XA data never appears in a view. lazyview never saves a position
+them. Prepared but unresolved XA data never appears in a view. Its rows are kept for every table
+of the source, so a view *defined* while the transaction is prepared is fed from them at the
+commit rather than rebuilt (the rows of a table some view already reads are always kept). Only if
+one prepared transaction holds more than its XA-hold budget (256 MiB where nothing derives it from
+`LAZYVIEW_MEMORY_BUDGET_BYTES`) of rows of tables no view read are those rows dropped: a view
+reading such a table is then rebuilt online, and a warning names it and the transaction's xid.
+lazyview never saves a position
 inside an open `XA PREPARE`. If it still sees an `XA COMMIT` for a transaction prepared before the
 current run, it logs a warning and rebuilds all views.
 
