@@ -372,6 +372,11 @@ fn reg_deleted_state_row_is_written_back() {
         eng.stop().await?;
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        // The state rows were `ready` before this start, so the wait above can return before the
+        // start decided anything (#426). The line that closes `load_slots` comes after every
+        // rebuild decision of this start (and after such a build), and the counter follows it.
+        eng.wait_log_line("ready: 1 view(s) live", t_ready())
+            .await?;
         let d = eng.snapshot();
         ensure!(
             d.full_rebuilds == 0,
@@ -503,6 +508,10 @@ fn reg_rebuild_flag_rebuilds_one_view() {
             "rebuild set without a request"
         );
         for restart in [false, true] {
+            // The baseline comes before anything this leg does (#426): the engine counts a
+            // rebuild when it starts it, which can be before a read made right after the request,
+            // and the delta then lost the very rebuild it is about.
+            let mut before = eng.snapshot();
             // A hand edit lazyview cannot notice.
             exec(&mut c, "DELETE FROM r_counts WHERE customer_id = 1").await?;
             let updated_sql =
@@ -514,12 +523,14 @@ fn reg_rebuild_flag_rebuilds_one_view() {
                 request_rebuild(&mut c, "r_counts").await?;
                 let u = typed_first(&mut c, updated_sql).await?;
                 eng = ctx.start_engine(&db, &[])?;
+                // A new engine counts from zero: its baseline is its start, and the whole of its
+                // life is this leg.
+                before = lazyview::Snapshot::default();
                 u
             } else {
                 request_rebuild(&mut c, "r_counts").await?;
                 typed_first(&mut c, updated_sql).await?
             };
-            let before = eng.snapshot();
             wait_rebuild_served(&mut c, &mut eng, "r_counts").await?;
             wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
             let what = if restart { "restart" } else { "running" };
@@ -531,6 +542,8 @@ fn reg_rebuild_flag_rebuilds_one_view() {
                 &format!("rebuild flag ({what})"),
             )
             .await?;
+            // Served (above) means r_counts was rebuilt, and a rebuild is counted when it starts:
+            // the one rebuild in all is r_counts's, and r_names had none.
             let d = eng.snapshot().since(&before);
             ensure!(
                 d.full_rebuilds == 1,

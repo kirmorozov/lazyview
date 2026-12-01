@@ -587,8 +587,10 @@ fn reg_saved_position_from_another_server() {
         let eng = ctx.start_engine(&db, &[])?;
         if carries_set {
             // Resume by GTID on the "other" server: no stop, no rebuild, and the row written
-            // during the switch arrives through the stream.
-            let before = eng.snapshot();
+            // during the switch arrives through the stream. A new engine counts from zero, so
+            // its baseline is its start (#426): a read after it may already hold a rebuild of
+            // this start.
+            let before = lazyview::Snapshot::default();
             let mut eng = eng;
             wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
             verify(
