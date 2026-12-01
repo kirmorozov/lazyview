@@ -1644,7 +1644,8 @@ fn idx_reconciles_same_name_different_columns() {
             .await?;
             let err = row.last_error.clone().unwrap_or_default();
             ensure!(
-                !err.contains("1061") && !err.to_ascii_lowercase().contains("duplicate key name"),
+                !carries_server_error(&err, "1061")
+                    && !err.to_ascii_lowercase().contains("duplicate key name"),
                 "E1 (c): error 1061 reached the user: {err:?}",
             );
             eng.stop().await
@@ -2093,9 +2094,22 @@ fn idx_name_collision_two_views() {
             &myf_idx(&mut c, "v_ent").await?,
             &[decl("i_total", &["status"])],
         )?;
+        // #453: a collision *surfaces* on WARN/ERROR lines — an INFO line quoting the server's
+        // answer is the recovery path talking — and the bare substring check over the whole
+        // file even matched a timestamp's microseconds (`.106177Z`), which is how this check
+        // failed at random. Read the level lines only, and the code only as reported.
         let log = std::fs::read_to_string(&eng.log_path)?;
+        let surfaced: String = log
+            .lines()
+            .filter(|l| {
+                let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+                soakcheck::word(head, "WARN") || soakcheck::word(head, "ERROR")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         ensure!(
-            !log.contains("1061") && !log.to_ascii_lowercase().contains("duplicate key name"),
+            !carries_server_error(&surfaced, "1061")
+                && !surfaced.to_ascii_lowercase().contains("duplicate key name"),
             "E7 (c) MYF: a per-table index name collision surfaced as an error",
         );
         eng.stop().await?;
@@ -2550,7 +2564,10 @@ fn idx_unique_violated_reports_and_survives() {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             ensure!(
-            msg.contains("duplicate") || msg.contains("1062") || msg.contains("unique") || msg.contains("23505"),
+            msg.contains("duplicate")
+                || carries_server_error(&msg, "1062")
+                || msg.contains("unique")
+                || carries_server_error(&msg, "23505"),
             "E12 (c): the server's refusal (MYF 1062 / PG 23505) must be surfaced as last_error; \
              it says: {:?}",
             row.last_error,
@@ -2742,7 +2759,7 @@ fn idx_fulltext_declared_later_never_blocks_writes() {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             ensure!(
-            !msg.contains("1846") && !msg.contains("requires a lock"),
+            !carries_server_error(&msg, "1846") && !msg.contains("requires a lock"),
             "FT-live (c): the reconcile surfaced MySQL's 1846 (`Fulltext index creation requires a \
              lock`) instead of taking the shadow path: {msg:?}",
         );

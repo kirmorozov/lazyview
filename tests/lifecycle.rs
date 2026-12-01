@@ -2203,7 +2203,7 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
                 Err(e) => {
                     let why = format!("{e:#}");
                     ensure!(
-                        why.contains("1406") || why.contains("Data too long"),
+                        carries_server_error(&why, "1406") || why.contains("Data too long"),
                         "narrowing the cursor column failed on attempt {attempt}: {why}"
                     );
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2230,7 +2230,7 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
             .unwrap_or_else(|| "it is still running".to_string());
         ctx.log(format!("the engine met the narrow column saying: {died}"));
         ensure!(
-            died.contains("the server kept") && died.contains("2000"),
+            died.contains("the server kept") && quotes_whole_number(&died, 2000),
             "the engine kept running with a column that cannot hold its cursor ({died:?})"
         );
         let (kept, stored) = saved_cursor_row(&mut c, &instance).await?;
@@ -2413,7 +2413,7 @@ fn lifecycle_a_cursor_past_the_column_is_refused_and_nothing_is_stored() {
         let msg = format!("{err:#}");
         ctx.log(format!("the narrow column answered: {msg}"));
         ensure!(
-            msg.contains("the server kept") && msg.contains("2000"),
+            msg.contains("the server kept") && quotes_whole_number(&msg, 2000),
             "the round-trip check says {msg:?}, which does not name what the server kept"
         );
         // And `lazyview setup` is the fix it names: after the migration the same cursor rides the
