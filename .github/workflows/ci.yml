@@ -214,6 +214,17 @@ jobs:
         # see the cfg(test) cases at all). Same command as the roaring step above; the feature's
         # build and unit tests stay in `features` (S-09).
         run: cargo clippy --locked --all-targets --features aws-secrets -- -D warnings
+      - name: cargo test (copy set under the embedder's serde_json)
+        # The permanent guard of lv-super's ruling of 2026-11-30 (PR #315): lazy-wire-fire vendors
+        # serde_json with preserve_order + arbitrary_precision, and Cargo unifies features per
+        # build, so the copied reader (src/otel/config.rs) must read numbers and map order the
+        # same in both feature sets. The dev-only `copyset-serde-compat` feature (Cargo.toml)
+        # turns lazywf's exact set on for this one run; it is never on in a release build, and
+        # `--locked` here is also the check that the guard moves no lockfile entry (both features
+        # belong to a crate already in the lock). Not the `features` job matrix: the ruling keeps
+        # this to the one step beside the other lint-level cargo runs, and the unit-tests job
+        # compiles nothing (it runs the build-tests artifact).
+        run: cargo test --locked --lib --features copyset-serde-compat otel::
       - name: chaos-gate self-test
         # scripts/chaos-gate.sh gates the chaos and integration steps of this workflow: a failing
         # chaos test that tests/chaos-known-red.txt (or tests/integration-known-red.txt) does not

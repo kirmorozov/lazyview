@@ -518,7 +518,11 @@ fn numbers_read_the_same_in_both_serde_json_feature_sets() {
         r#"{"processors":[{"batch":{"max_queue_size":4096.0,"max_export_batch_size":1e3,"exporter":{"console":{}}}}]}"#,
     ));
     assert_eq!(batch(&p).max_queue_size, 4096);
-    assert_eq!(batch(&p).max_export_batch_size, 1000, "`1e3` is the number 1000");
+    assert_eq!(
+        batch(&p).max_export_batch_size,
+        1000,
+        "`1e3` is the number 1000"
+    );
     // A true fraction is refused with the one sentence that names the key — never accepted as a
     // truncation. `Reading::Off` carries exactly one reason, which is what `init` says once.
     for (key, value) in [
@@ -553,14 +557,21 @@ fn an_invalid_header_name_or_value_costs_one_warn_and_never_its_value() {
         vec![("authorization".to_owned(), "Bearer s3cret-value".to_owned())],
         "the valid header survives exactly"
     );
-    let notes: Vec<&String> = p.warnings.iter().filter(|w| w.contains("headers")).collect();
+    let notes: Vec<&String> = p
+        .warnings
+        .iter()
+        .filter(|w| w.contains("headers"))
+        .collect();
     assert_eq!(
         notes.len(),
         1,
         "one WARN for the one bad name: {:?}",
         p.warnings
     );
-    assert!(notes[0].contains("x bad name"), "the WARN names the header: {notes:?}");
+    assert!(
+        notes[0].contains("x bad name"),
+        "the WARN names the header: {notes:?}"
+    );
     for w in &p.warnings {
         assert!(
             !w.contains("s3cret-value") && !w.contains("the-ignored-value"),
@@ -579,14 +590,15 @@ fn an_invalid_header_name_or_value_costs_one_warn_and_never_its_value() {
         vec![("x-ok".to_owned(), "fine".to_owned())],
         "the sendable header survives exactly"
     );
-    let notes: Vec<&String> = p.warnings.iter().filter(|w| w.contains("headers")).collect();
+    let notes: Vec<&String> = p
+        .warnings
+        .iter()
+        .filter(|w| w.contains("headers"))
+        .collect();
     assert_eq!(notes.len(), 1, "one WARN: {:?}", p.warnings);
     assert!(notes[0].contains("authorization"), "it names the header");
     for w in &p.warnings {
-        assert!(
-            !w.contains("S3cret"),
-            "a header VALUE reached a WARN: {w}"
-        );
+        assert!(!w.contains("S3cret"), "a header VALUE reached a WARN: {w}");
     }
 }
 

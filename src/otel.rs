@@ -326,20 +326,14 @@ fn build_exporter(exporter: &Exporter) -> Result<Built, String> {
     match exporter {
         Exporter::Console => Ok(Built::Console),
         Exporter::OtlpGrpc(g) => {
-            if !g.headers.is_empty() {
-                // Read, reported, and deliberately not applied: the official gRPC exporter sends
-                // per-request headers only as `tonic` metadata (`WithTonicConfig::with_metadata`),
-                // and that setter is reachable only through a direct `tonic` dependency, which this
-                // crate does not name — `tonic` is in the lock only as a transitive of
-                // `opentelemetry-otlp`'s `grpc-tonic` feature, which the export itself needs.
-                // Saying so once is the whole difference between a collector that rejects the
-                // exports in silence and an operator who knows why.
-                warn_once(&format!(
-                    "{}: the file's `headers` are read but not sent — this build's OTLP/gRPC \
-                         exporter sets no per-request headers without a direct tonic dependency; \
-                         serve them at the collector or the network path",
-                    g.endpoint
-                ));
+            // The file's `headers` are *sent*: they become gRPC request metadata here and leave
+            // through the exporter's `with_metadata` (lv-super's ruling of 2026-11-30 — an auth
+            // header to a hosted collector is a normal production need, so this is not a
+            // "fix later"). A pair this transport cannot carry is said once, naming the header
+            // and never its value: header values are credentials.
+            let (metadata, notes) = grpc_metadata(&g.headers);
+            for note in notes {
+                warn_once(&format!("{}: {note}", g.endpoint));
             }
             let b = opentelemetry_otlp::SpanExporter::builder()
                 .with_tonic()
@@ -349,6 +343,11 @@ fn build_exporter(exporter: &Exporter) -> Result<Built, String> {
                 Some(c) => b.with_compression(c),
                 None => b,
             };
+            let b = if metadata.is_empty() {
+                b
+            } else {
+                b.with_metadata(metadata)
+            };
             b.build().map(|e| Built::Otlp(Box::new(e))).map_err(|e| {
                 format!(
                     "the OTLP/gRPC exporter for {} cannot be built ({e})",
@@ -357,6 +356,37 @@ fn build_exporter(exporter: &Exporter) -> Result<Built, String> {
             })
         }
     }
+}
+
+/// The file's `headers` as gRPC request metadata — the place they become bytes on the wire.
+///
+/// Every pair is validated before insertion because `MetadataMap::insert` **panics** on an invalid
+/// name, and telemetry never panics a start: a pair the transport cannot carry is dropped with one
+/// note instead. A note names the header and never its value — a header value is a credential, and
+/// notes reach `warn_once`'s log line. The config reader applies the same rules at read time, so
+/// the normal path is validated twice and stays panic-free even when a host hands `OtlpGrpc` to
+/// the builder directly, as the embedder's copy may.
+fn grpc_metadata(headers: &[(String, String)]) -> (tonic::metadata::MetadataMap, Vec<String>) {
+    use tonic::metadata::{AsciiMetadataKey, AsciiMetadataValue, MetadataMap};
+    let mut map = MetadataMap::new();
+    let mut notes = Vec::new();
+    for (name, value) in headers {
+        let Ok(key) = AsciiMetadataKey::from_bytes(name.as_bytes()) else {
+            notes.push(format!(
+                "the header `{name}` is not a valid gRPC metadata name and was not sent"
+            ));
+            continue;
+        };
+        match AsciiMetadataValue::try_from(value.as_str()) {
+            Ok(val) => {
+                map.insert(key, val);
+            }
+            Err(_) => notes.push(format!(
+                "the header `{name}` has a value this transport cannot carry and was not sent"
+            )),
+        }
+    }
+    (map, notes)
 }
 
 /// Installs a provider with one processor per entry, each holding `exporter`. Split out of [`init`]

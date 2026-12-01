@@ -308,7 +308,91 @@ fn the_files_headers_are_sent_and_no_value_reaches_the_log() {
         !log.contains("s3cret-value"),
         "a header VALUE reached the log: {log}"
     );
-    assert!(!log.contains("abc123"), "a header VALUE reached the log: {log}");
+    assert!(
+        !log.contains("abc123"),
+        "a header VALUE reached the log: {log}"
+    );
+}
+
+/// The ruling's other half: the metadata the file's `headers` *become*, built through the same
+/// reader `init` runs — a real config file with **two headers**, checked by name and by exact
+/// value. Not a `contains` on a substring, and not an empty map that could pass.
+#[test]
+fn the_files_headers_become_grpc_metadata_exactly() {
+    let file = write_scratch(
+        "headers-metadata.json",
+        r#"{"file_format":"1.2","tracer_provider":{"processors":[{"batch":{"exporter":{"otlp_grpc":{"endpoint":"http://127.0.0.1:4398","headers":{"authorization":"Bearer s3cret-value","x-otlp-token":"abc123"}}}}}]}}"#,
+    );
+    let plan = match crate::otel::config::read_file(&file) {
+        crate::otel::config::Reading::On(p) => *p,
+        crate::otel::config::Reading::Off { reason, warn } => {
+            panic!("the file must read on, got off ({reason}, warn={warn})")
+        }
+    };
+    let traces = plan.traces.expect("traces");
+    let e = match &traces.processors[0] {
+        Processor::Batch {
+            exporter: Exporter::OtlpGrpc(e),
+            ..
+        } => e,
+        other => panic!("expected the batch otlp_grpc processor, got {other:?}"),
+    };
+    assert_eq!(e.headers.len(), 2, "the file named two headers");
+    let (map, notes) = grpc_metadata(&e.headers);
+    assert!(notes.is_empty(), "valid headers cost no notes: {notes:?}");
+    assert_eq!(map.len(), 2, "both headers reach the metadata");
+    assert_eq!(
+        map.get("authorization")
+            .expect("authorization is in the metadata")
+            .to_str()
+            .unwrap(),
+        "Bearer s3cret-value",
+        "the name arrives lower-cased and the value exactly as the file wrote it"
+    );
+    assert_eq!(
+        map.get("x-otlp-token")
+            .expect("x-otlp-token is in the metadata")
+            .to_str()
+            .unwrap(),
+        "abc123"
+    );
+}
+
+/// `init` is not the only caller: the embedder's copy hands `OtlpGrpc` to the builder with headers
+/// of its own, bypassing the reader's validation. `MetadataMap::insert` panics on an invalid name,
+/// and telemetry never panics — so `grpc_metadata` validates and drops with one note per pair,
+/// naming the header and **never** its value.
+#[test]
+fn an_unsendable_header_is_dropped_with_one_note_that_never_names_the_value() {
+    let (map, notes) = grpc_metadata(&[
+        ("x-bad name".to_owned(), "the-kept-value".to_owned()),
+        (
+            "authorization".to_owned(),
+            "Bearer B4d-S3cret\nToken".to_owned(),
+        ),
+        ("x-ok".to_owned(), "fine".to_owned()),
+    ]);
+    assert_eq!(notes.len(), 2, "one note per unsendable pair: {notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("x-bad name")),
+        "the bad name is said: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("authorization")),
+        "the unsendable value is reported by header name: {notes:?}"
+    );
+    for n in &notes {
+        assert!(
+            !n.contains("B4d-S3cret") && !n.contains("the-kept-value"),
+            "a note named a value: {n}"
+        );
+    }
+    assert_eq!(map.len(), 1, "only the sendable pair is in the metadata");
+    assert_eq!(
+        map.get("x-ok").expect("x-ok").to_str().unwrap(),
+        "fine",
+        "and it is there exactly"
+    );
 }
 
 #[test]

@@ -199,7 +199,9 @@ pub enum Exporter {
 pub struct OtlpGrpc {
     pub endpoint: String,
     /// `k1=v1,k2=v2`, the form the model and the flat variable both use; a pair without `=` is
-    /// dropped with a `WARN`.
+    /// dropped with a `WARN`, as is a name or value the transport cannot carry (the `WARN` names
+    /// the header, never its value — header values are credentials). What survives is *sent*: it
+    /// becomes gRPC request metadata in `crate::otel`'s `grpc_metadata`.
     pub headers: Vec<(String, String)>,
     pub compression: Option<Compression>,
     pub timeout: Duration,
@@ -329,8 +331,35 @@ fn text(y: &Value) -> Option<String> {
     match y {
         Value::String(s) => Some(s.clone()),
         Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(n.to_string()),
+        Value::Number(n) => number_text(n),
         _ => None,
+    }
+}
+
+/// A `Number` as text, the **same text in both `serde_json` feature sets** the copy set runs
+/// under. lazy-wire-fire vendors `serde_json` with `preserve_order,arbitrary_precision`, which
+/// makes `Number` keep its raw source text, so `Number::to_string()` alone answers differently in
+/// the two hosts for one JSON number (the probe recorded `1e3` rendering `1000.0` in ours and
+/// `1e+3` in theirs; a float-formatted whole number keeps its `.0` in both). So the number is
+/// *read*, not echoed: plain digit notation within `u64` keeps its digits exactly (no `f64` in
+/// the way, no precision loss at `9007199254740993`), and every other form goes through one
+/// parsed `f64` and our own `Display` — which answers identically in both hosts, `30.0` included:
+/// the number 30, never the text `30.0`. `src/otel/config/tests.rs` pins this both ways, and the
+/// CI step `cargo test --locked --lib --features copyset-serde-compat otel::` runs it under
+/// lazywf's set (lv-super's ruling of 2026-11-30).
+fn number_text(n: &serde_json::Number) -> Option<String> {
+    let raw = n.to_string();
+    if !raw.is_empty() && raw.len() <= 19 && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(raw);
+    }
+    match raw.parse::<f64>() {
+        Ok(v) if v.is_finite() && v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 => {
+            Some(format!("{}", v as i64))
+        }
+        Ok(v) if v.is_finite() => Some(format!("{v}")),
+        // Not a finite `f64` (an absurd exponent at worst): the source text, as `to_string()` has
+        // always returned it — nothing gained, nothing panics.
+        _ => Some(raw),
     }
 }
 
@@ -816,6 +845,21 @@ fn one_entry<'a>(
     }
 }
 
+/// The gRPC metadata-name rule, `tonic`'s own (`tonic` applies exactly this on insert, so what the
+/// reader accepts is what the exporter can send). A name that fails is warn-and-skip, naming the
+/// header — never its value.
+fn metadata_name_ok(k: &str) -> bool {
+    tonic::metadata::AsciiMetadataKey::from_bytes(k.as_bytes()).is_ok()
+}
+
+/// The gRPC metadata-value rule, `tonic`'s own (ASCII with no control characters — which excludes
+/// what a `${…}` substitution could bring in from the environment). Checked at read time so a bad
+/// value is one `WARN` here and no panic is reachable at export time; the `WARN` names the header
+/// and never the value, because a header value is a credential.
+fn metadata_value_ok(v: &str) -> bool {
+    tonic::metadata::AsciiMetadataValue::try_from(v).is_ok()
+}
+
 fn headers(
     bm: &[(String, &Value)],
     here: &str,
@@ -830,6 +874,18 @@ fn headers(
         let k = k.trim().to_ascii_lowercase();
         if k.is_empty() {
             cfg.warn(format!("{here}.headers has an empty name and was ignored"));
+            return;
+        }
+        if !metadata_name_ok(&k) {
+            cfg.warn(format!(
+                "{here}.headers entry `{k}` is not a valid gRPC metadata name and was ignored"
+            ));
+            return;
+        }
+        if !metadata_value_ok(&v) {
+            cfg.warn(format!(
+                "{here}.headers entry `{k}` has a value this transport cannot carry and was ignored"
+            ));
             return;
         }
         match out.iter_mut().find(|(ek, _)| *ek == k) {
@@ -1005,8 +1061,12 @@ fn want_u32(m: &[(String, &Value)], key: &str, path: &str) -> Result<Option<u32>
 fn want_usize(m: &[(String, &Value)], key: &str, path: &str) -> Result<Option<usize>, String> {
     match field(m, key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => match n.as_u64() {
-            Some(v) => Ok(Some(v as usize)),
+        // Read through `number_text`, not `as_u64`: an integer-valued float (`30.0`, `1e3`) is the
+        // number 30 / 1000 in both serde_json feature sets, and a true fraction stays the one
+        // `WARN` that names the key. `as_u64` answers `None` for `30.0` in both hosts — the same
+        // answer, but not the one the operator wrote.
+        Some(Value::Number(n)) => match number_text(n).and_then(|s| s.parse::<usize>().ok()) {
+            Some(v) => Ok(Some(v)),
             None => Err(format!("{path} must be a whole number")),
         },
         Some(y) => match text(y).and_then(|s| s.trim().parse::<usize>().ok()) {
@@ -1019,10 +1079,12 @@ fn want_usize(m: &[(String, &Value)], key: &str, path: &str) -> Result<Option<us
 fn want_f64(m: &[(String, &Value)], key: &str, path: &str) -> Result<Option<f64>, String> {
     match field(m, key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => n
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| format!("{path} must be a number")),
+        // The same reading as `want_usize`: `number_text` then one `f64` parse, so a ratio written
+        // `0.25` or `25e-2` means the same fraction in both hosts.
+        Some(Value::Number(n)) => match number_text(n).and_then(|s| s.parse::<f64>().ok()) {
+            Some(v) => Ok(Some(v)),
+            None => Err(format!("{path} must be a number")),
+        },
         Some(y) => match text(y).and_then(|s| s.trim().parse::<f64>().ok()) {
             Some(v) => Ok(Some(v)),
             None => Err(format!("{path} must be a number")),
@@ -1038,7 +1100,10 @@ fn want_duration(
 ) -> Result<Option<Duration>, String> {
     match field(m, key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => match n.as_u64() {
+        // A bare number through `number_text`, so `30.0` and `30` are the same 30 seconds in both
+        // serde_json feature sets; a true fraction stays the one refusal that names the key (the
+        // model's fraction form is the string `"1.5s"`).
+        Some(Value::Number(n)) => match number_text(n).and_then(|s| s.parse::<u64>().ok()) {
             Some(v) => Ok(Some(Duration::from_secs(v))),
             None => Err(format!("{path} must be a duration like `\"5s\"`")),
         },
