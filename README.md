@@ -1,6 +1,6 @@
 # lazyview
 
-Materialized views for MySQL, Percona Server and MariaDB, with PostgreSQL 14–18 as a target. You
+Materialized views for MySQL, Percona Server and MariaDB, with PostgreSQL 14–19 as a target. You
 store a view definition (a `SELECT`) in a table. lazyview, a small Rust service that reads the
 binlog as a replica, materializes it as a real table — an InnoDB table on the source server or on
 another MySQL-family one, a plain table in a PostgreSQL target's schema — and keeps it up to date
@@ -174,15 +174,15 @@ view can be materialized on several targets at once
 
 | role | families and versions, each tested on every change |
 |---|---|
-| source | MySQL 8.0, 8.4, 9.7, 26.10; Percona Server 8.4, 9.7; MariaDB 10.6, 10.11, 11.4, 11.8, 12.3, 13.0 |
-| target | the same families and versions, plus PostgreSQL 14–18 |
+| source | MySQL 8.0, 8.4, 9.7, 26.10; Percona Server 8.4, 9.7; MariaDB 10.6, 10.11, 11.4, 11.8, 12.3, 13.0 and 13.1 |
+| target | the same families and versions, plus PostgreSQL 14–19 |
 
 Every major line a vendor supports is in the source list (the oldest included) plus the latest GA;
 MySQL 8.0 and MariaDB 10.6 are community-EOL and kept because AWS still runs them. The MySQL-family
-lines are tested on Amazon RDS and Aurora MySQL as well. The published pre-releases (MariaDB 13.1
-RC, 13.2 preview, PostgreSQL 19 RC) are tested as advisory: tested, not supported. PostgreSQL is a
-target only: the source stays MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is
-refused at startup. Details and dates: [Server setup](docs/server-setup.md#supported-servers); for
+lines are tested on Amazon RDS and Aurora MySQL as well. The published pre-release (MariaDB 13.2
+RC) is tested as advisory: tested, not supported. PostgreSQL is a target only: the source stays
+MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is refused at startup. Details
+and dates: [Server setup](docs/server-setup.md#supported-servers); for
 a view whose tables live in PostgreSQL, the target's user and grants:
 [Server setup](docs/server-setup.md#postgresql-as-a-target).
 

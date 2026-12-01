@@ -28,7 +28,7 @@ test harness do not care which one runs a flavor):
 
   ```sh
   scripts/test-servers.sh compose up mysql84 mariadb130   # the flavors you test (or: make compose-up SERVICES=...)
-  scripts/test-servers.sh compose up --pre         # the 12 blocking servers plus the 2 advisory ones: too much for one host
+  scripts/test-servers.sh compose up --pre         # the 13 blocking servers plus the advisory pre-release: too much for one host
   scripts/test-servers.sh compose up mysql2610     # one flavor
   scripts/test-servers.sh status                   # mode, state, port, version per flavor
   scripts/test-servers.sh dsns                     # LAZYVIEW_TEST_DSNS for the servers that are up
@@ -37,7 +37,7 @@ test harness do not care which one runs a flavor):
   ```
 
   Plain `docker compose -f docker-compose.test.yml ...` works too (`--profile prerelease` for
-  the advisory flavors). Every image is on a public registry; the MariaDB 13.2 preview is pinned by
+  the advisory flavor). Every image is on a public registry; the MariaDB 13.2 RC is pinned by
   digest because its tag moves.
 
 * **From official tarballs**, without Docker: `scripts/test-servers.sh fetch [flavor...]`
@@ -58,7 +58,7 @@ test harness do not care which one runs a flavor):
 Flavors and ports (blocking): `mysql80` 33080 (AWS-only), `mysql84` 33084, `mysql97` 33097,
 `mysql2610` 33261, `percona84` 33184, `percona97` 33197, `mariadb106` 33106 (AWS-only),
 `mariadb1011` 33111, `mariadb114` 33114, `mariadb118` 33118, `mariadb123` 33123, `mariadb130`
-33130; advisory: `mariadb131-rc` 33131, `mariadb132-pre` 33132. The twelve blocking servers do not
+33130, `mariadb131` 33131; advisory: `mariadb132-pre` 33132. The thirteen blocking servers do not
 fit one developer host (a heavy suite takes 1-3 GiB per server): start one to three at a time and
 `compose down` them afterwards.
 Every server listens on 127.0.0.1, has ROW binlogs with FULL row images (GTIDs on MySQL and
@@ -329,9 +329,9 @@ one at a time (as CI runs them), merged and exported with `llvm-profdata` / `llv
 Workflows in `.github/workflows/`:
 
 * `ci.yml` runs lint, unit tests, the integration matrix (every service of
-  `docker-compose.test.yml`, one server per job: the twelve blocking servers (and one more
-  `mariadb1011` job with `LAZYVIEW_SUPERVISOR=off`), plus the two
-  pre-releases with `continue-on-error`, which only annotate the run when they fail; the tier
+  `docker-compose.test.yml`, one server per job: the thirteen blocking servers (and one more
+  `mariadb1011` job with `LAZYVIEW_SUPERVISOR=off`), plus the one pre-release with
+  `continue-on-error`, which only annotates the run when it fails; the tier
   (LTS, GA, AWS-only, pre-release) is in each job's title), `integration-multi`
   (the multi-server scenarios against `mysql84`, `percona97` and `mariadb130` together, with
   `LAZYVIEW_TEST_REQUIRE_MULTI=1`; the single-server jobs set it to `0`) and the image smoke and
@@ -352,7 +352,7 @@ Workflows in `.github/workflows/`:
   QEMU). An end-to-end run of `docker-compose.example.yml` against MySQL 8.4 (amd64) follows.
 * `publish-image.yml` is called by `ci.yml`. Pushes to `main` publish `edge` once lint, unit and
   end-to-end tests pass. `v*` tags publish a release, which additionally needs the integration
-  tests on the twelve blocking servers and `integration-multi` (the advisory pre-releases cannot
+  tests on the thirteen blocking servers and `integration-multi` (the advisory pre-release cannot
   block it). Pull requests never get registry credentials and never push.
 * `ghcr-cleanup.yml` deletes untagged images and `sha-*` images beyond the newest 20. It runs
   after each publish, daily, and on demand (dry run by default). It never touches the platform and
