@@ -7,6 +7,7 @@ use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
 
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
+use crate::binlog::ImageMap;
 use crate::cascade;
 pub use crate::cascade::{kept_image, KeptRow};
 use crate::catalog::FkAction;
@@ -354,6 +355,12 @@ pub struct ViewDirty {
     pub units: UnitSet,
     /// Per alias: row images (membership columns) whose units still need a lookup query.
     pub images: Vec<KeySet>,
+    /// Per derivation site ([`derive_site`]): rows of base-column values ([`derive_cols`]) of
+    /// images whose layout left out a STORED generated column the site reads (a unit, an image
+    /// column, a cascade's parent unit; C-01, #7). The refresh computes the missing values from
+    /// them with one chunked statement per chunk (`Engine::derive_pending`) and then marks the
+    /// units, or looks the images up, as usual. One `Key` per row, as every other set holds.
+    pub derive: Vec<KeySet>,
     /// Per set of `ViewPlan::partial`: partial unit keys (every unit matching one is refreshed).
     pub partial: Vec<UnitSet>,
     /// Pinned cascade children (see `CascadeRoute::pinned`) whose parent key changed, as
@@ -399,6 +406,7 @@ impl ViewDirty {
             && !self.rebuild
             && self.units.is_empty()
             && self.images.iter().all(HashSet::is_empty)
+            && self.derive.iter().all(HashSet::is_empty)
             && self.partial.iter().all(UnitSet::is_empty)
             && self.marks.is_empty()
             && self.holds.is_empty()
@@ -408,6 +416,7 @@ impl ViewDirty {
     pub fn key_count(&self) -> usize {
         self.units.len()
             + self.images.iter().map(HashSet::len).sum::<usize>()
+            + self.derive.iter().map(HashSet::len).sum::<usize>()
             + self.partial.iter().map(UnitSet::len).sum::<usize>()
             + self.marks.len()
             + self.holds.len()
@@ -432,6 +441,12 @@ impl ViewDirty {
             self.images.resize(other.images.len(), KeySet::default());
         }
         for (mine, theirs) in self.images.iter_mut().zip(other.images) {
+            mine.extend(theirs);
+        }
+        if self.derive.len() < other.derive.len() {
+            self.derive.resize(other.derive.len(), KeySet::default());
+        }
+        for (mine, theirs) in self.derive.iter_mut().zip(other.derive) {
             mine.extend(theirs);
         }
         extend_partial(&mut self.partial, other.partial);
@@ -533,17 +548,8 @@ pub enum Fed {
     Recorded,
 }
 
-fn value_at(row: &BinlogRow, c: usize) -> Option<&BinlogValue<'_>> {
-    row.as_ref(c)
-}
-
-fn project(row: &BinlogRow, a: &AliasPlan, cols: &[usize]) -> Key {
-    cols.iter()
-        .map(|&c| Datum::from_binlog(value_at(row, c), &a.table.columns[c]))
-        .collect()
-}
-
-/// Records the effect of one row change of `alias` on `plan`.
+/// The identity entry point of [`feed_with_image`] (issue #7 / C-01): the image carries
+/// every catalog column, so each value is read at its own position.
 pub fn feed(
     plan: &ViewPlan,
     alias: usize,
@@ -551,17 +557,579 @@ pub fn feed(
     before: Option<&BinlogRow>,
     after: Option<&BinlogRow>,
 ) -> Fed {
+    feed_with_image(plan, alias, dirty, before, after, None)
+}
+
+/// The identity entry point of [`feed_cascade_with_image`] (issue #7 / C-01).
+pub fn feed_cascade(
+    plan: &ViewPlan,
+    ci: usize,
+    dirty: &mut ViewDirty,
+    before: Option<&BinlogRow>,
+    after: Option<&BinlogRow>,
+) -> Fed {
+    feed_cascade_with_image(plan, ci, dirty, before, after, None)
+}
+
+/// The identity entry point of [`feed_map_with_image`] (issue #7 / C-01).
+pub fn feed_map(
+    plan: &ViewPlan,
+    ci: usize,
+    dirty: &mut ViewDirty,
+    before: Option<&BinlogRow>,
+    after: Option<&BinlogRow>,
+) -> Fed {
+    feed_map_with_image(plan, ci, dirty, before, after, None)
+}
+
+/// The identity entry point of [`replay_with_image`] (issue #7 / C-01): a row re-read from
+/// the source, or one [`crate::cascade::kept_image`] synthesizes, is laid out at catalog
+/// positions.
+pub fn replay(
+    plan: &ViewPlan,
+    table: &crate::catalog::TableRef,
+    dirty: &mut ViewDirty,
+    before: Option<&BinlogRow>,
+    after: Option<&BinlogRow>,
+) -> Fed {
+    replay_with_image(plan, table, dirty, before, after, None)
+}
+
+/// The value of catalog column `c` of a row image. `row.as_ref()` returns `None`
+/// for both "missing" and "NULL", so the two are deliberately not distinguished.
+///
+/// C-01 (#7): a server that logs generated columns out of the image shifts every
+/// column after the first generated one — the map, built once per (table, image
+/// layout) in the binlog reader, turns the catalog ordinal into the slot that
+/// actually holds the value. One array index per value, no allocation; `None`
+/// keeps the plain positional read (an unmapped table, or the identity layout).
+fn value_at<'a>(
+    row: &'a BinlogRow,
+    image: Option<&ImageMap>,
+    c: usize,
+) -> Option<&'a BinlogValue<'a>> {
+    match image {
+        None => row.as_ref(c),
+        Some(m) => m.slot_of(c).and_then(|s| row.as_ref(s)),
+    }
+}
+
+/// [`crate::dedup::consumer::changed`] over image slots (C-01, #7): with no map it *is*
+/// the copy-set comparator, untouched; under a map a column the image does not carry
+/// could have changed without the change being visible, so its absence counts as
+/// changed. Mirrored only for the mapped case, so the consumer keeps its untouched
+/// status.
+pub(crate) fn changed_mapped(
+    before: &BinlogRow,
+    after: &BinlogRow,
+    mask: &[bool],
+    image: Option<&ImageMap>,
+) -> bool {
+    let Some(m) = image else {
+        return changed(before, after, mask);
+    };
+    mask.iter().enumerate().any(|(c, &on)| {
+        on && match m.slot_of(c) {
+            Some(s) => {
+                before.as_ref(s) != after.as_ref(s)
+                    || matches!(after.as_ref(s), Some(BinlogValue::JsonDiff(_)))
+            }
+            // The column is in no image of this layout: invisible either way.
+            None => true,
+        }
+    })
+}
+
+/// [`ConstFilter::passes`] over image slots (C-01, #7): with no map it *is* the
+/// copy-set comparator, untouched; under a map the filtered column is read at the slot
+/// this layout puts it in, and a column the layout leaves out passes (the same
+/// conservative rule as a value missing from the image). The full image is the layout's
+/// width, not the catalog's: a compacted image is complete for its layout, and only a row
+/// that is not as wide as it passes unread, as a short image does unmapped.
+fn const_passes(
+    filters: &[ConstFilter],
+    row: &BinlogRow,
+    table: &crate::catalog::TableInfo,
+    image: Option<&ImageMap>,
+) -> bool {
+    let Some(m) = image else {
+        return ConstFilter::passes(filters, row, table);
+    };
+    filters.is_empty()
+        || row.len() != m.len()
+        || filters.iter().all(|f| match m.slot_of(f.col) {
+            None => true,
+            Some(s) => match row.as_ref(s) {
+                None => true,
+                v => f
+                    .values
+                    .contains(&Datum::from_binlog(v, &table.columns[f.col])),
+            },
+        })
+}
+
+/// [`crate::analyze::MapPlan::keeps`] over image slots (C-01, #7): a row is kept when it
+/// passes some alias's constant filters, compared at the slots this layout uses.
+fn map_keeps(
+    m: &crate::analyze::MapPlan,
+    row: &BinlogRow,
+    table: &crate::catalog::TableInfo,
+    image: Option<&ImageMap>,
+) -> bool {
+    m.filters.is_empty() || m.filters.iter().any(|f| const_passes(f, row, table, image))
+}
+
+/// [`crate::cascade::kept`] over image slots (C-01, #7): with no map it *is* the
+/// copy-set comparator, untouched; under a map the kept key, FK and stored columns are
+/// read at the slots this layout uses, and a stored column the layout leaves out marks
+/// the row incomplete (the documented safety net: a parent cascade over it rebuilds)
+/// instead of reading its neighbour's value.
+fn kept_mapped(
+    c: &CascadeRoute,
+    r: &BinlogRow,
+    image: Option<&ImageMap>,
+) -> Option<(Key, KeptRow)> {
+    let Some(im) = image else {
+        return cascade::kept(c, r);
+    };
+    let m = c.map.as_ref()?;
+    let t = &c.child_table;
+    // A nested fn (not a closure): the returned borrow is tied to the row, which a
+    // closure's elided lifetimes cannot express.
+    fn value<'r>(r: &'r BinlogRow, im: &ImageMap, k: usize) -> Option<&'r BinlogValue<'r>> {
+        im.slot_of(k).and_then(|s| r.as_ref(s))
+    }
+    let datum = |r: &BinlogRow, k: usize| Datum::from_binlog(value(r, im, k), &t.columns[k]);
+    if !map_keeps(m, r, t, Some(im)) {
+        return None;
+    }
+    let fk: Key = c.child_cols.iter().map(|&k| datum(r, k)).collect();
+    if fk.iter().any(Datum::is_null) {
+        return None;
+    }
+    // A stored column this layout leaves out is not carried: the row is incomplete, so
+    // a parent cascade over it rebuilds instead of propagating a neighbour's value.
+    let mut complete = true;
+    let values = m
+        .cols
+        .iter()
+        .map(|&k| match value(r, im, k) {
+            None | Some(BinlogValue::JsonDiff(_)) => {
+                complete = false;
+                None
+            }
+            v => Some(Datum::from_binlog(v, &t.columns[k])),
+        })
+        .collect();
+    let key = m.key.iter().map(|&k| datum(r, k)).collect();
+    Some((
+        key,
+        KeptRow {
+            fk,
+            values,
+            complete,
+        },
+    ))
+}
+
+/// What a cascade feed can read of one image at the columns it decides with — #321's
+/// question ([`cascade::carries`]), asked on the layout the image is in (C-01, #7). Ordered by
+/// what each answer costs, so the worse of two images is their `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Readable {
+    /// Every needed column stands in the image, as a value.
+    Yes,
+    /// The layout the server compacted the image into has no slot for a needed column: a fact
+    /// of the layout, the same for every row of it, and refused at plan time where it is
+    /// permanent (`Dedup::map_refusal`). Not a short image, so #321's counter is not charged.
+    NoSlot,
+    /// The source wrote less than the image's layout holds at a needed column — a session's
+    /// non-FULL `binlog_row_image`, or a partial JSON diff whose value is not in the event:
+    /// #321's counted short image, whatever the layout.
+    Short,
+}
+
+/// [`Readable`] of image `r` of table `t` at the columns `need`. With no map it is #321's
+/// `carries`, verbatim. Under a map the image's width is the layout's own, so a row that is
+/// not as wide lost values (short), a needed column with no slot is the layout's (no slot), and
+/// a slot without a value is short — the rule `carries` applies to the catalog's positions.
+/// One length compare and one presence test per column read, as `carries` costs.
+fn readable(
+    t: &crate::catalog::TableInfo,
+    r: &BinlogRow,
+    image: Option<&ImageMap>,
+    need: impl Iterator<Item = usize>,
+) -> Readable {
+    let Some(im) = image else {
+        return if cascade::carries(t, r, need) {
+            Readable::Yes
+        } else {
+            Readable::Short
+        };
+    };
+    if r.len() != im.len() {
+        return Readable::Short;
+    }
+    let mut out = Readable::Yes;
+    for k in need {
+        match im.slot_of(k) {
+            None => out = Readable::NoSlot,
+            Some(s) if matches!(r.as_ref(s), None | Some(BinlogValue::JsonDiff(_))) => {
+                return Readable::Short
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// C-01 (#7): whether catalog column `c` of `t`, which layout `m` leaves out of its images, can
+/// be computed from what the layout carries: a STORED generated column whose expression reads
+/// base columns only, each in a slot of `m`. The feed then buffers those base values
+/// ([`derive_cols`]) and the refresh computes the column from them ([`Derivation`]), never
+/// reading a neighbour's value. Setup refuses every plan that would need anything else
+/// ([`derive_refusal`]), so `false` here is the window between an ALTER and the view's re-plan.
+/// A few integer compares, no allocation.
+fn derivable(t: &crate::catalog::TableInfo, c: usize, m: &ImageMap) -> bool {
+    t.columns[c].generated.as_ref().is_some_and(|g| {
+        g.stored
+            && g.deps.as_ref().is_some_and(|d| {
+                d.iter().all(|&k| {
+                    t.columns.get(k).is_some_and(|x| x.generated.is_none())
+                        && m.slot_of(k).is_some()
+                })
+            })
+    })
+}
+
+/// The base columns, in catalog order, whose values give the values of `cols` of `t`: each
+/// column of `cols` that is not generated, and each column a generated one of `cols` reads. The
+/// feed buffers an image at these ([`buffer_derived`]) and the refresh binds them in the same
+/// order ([`Derivation`]). Duplicate-free by construction; no allocation.
+pub(crate) fn derive_cols<'a>(
+    t: &'a crate::catalog::TableInfo,
+    cols: &'a [usize],
+) -> impl Iterator<Item = usize> + 'a {
+    (0..t.columns.len()).filter(move |&k| {
+        cols.iter().any(|&c| match &t.columns[c].generated {
+            None => c == k,
+            Some(g) => g.deps.as_ref().is_some_and(|d| d.contains(&k)),
+        })
+    })
+}
+
+/// Where the rows a derivation site buffers go once the refresh has computed them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeriveSink {
+    /// The computed values are units ([`ViewDirty::units`]).
+    Units,
+    /// The computed values are images of this alias ([`ViewDirty::images`]), looked up as usual.
+    Images(usize),
+}
+
+/// Derivation site `site` of `plan` (see [`ViewDirty::derive`]): the table, the columns whose
+/// values the site computes, and where they go. Alias `a` is site `a`: its unit columns or,
+/// without them, its image columns. Cascade `ci` is site `aliases.len() + ci`: the parent's
+/// unit columns (`CascadeRoute::unit_from_parent`). `None`: no such site.
+pub(crate) fn derive_site(
+    plan: &ViewPlan,
+    site: usize,
+) -> Option<(&crate::catalog::TableInfo, &[usize], DeriveSink)> {
+    match plan.aliases.get(site) {
+        Some(a) => Some(match &a.direct_unit {
+            Some(cols) => (&*a.table, cols.as_slice(), DeriveSink::Units),
+            None => (&*a.table, a.image_cols.as_slice(), DeriveSink::Images(site)),
+        }),
+        None => {
+            let c = plan.cascades.get(site - plan.aliases.len())?;
+            Some((
+                &*c.parent,
+                c.unit_from_parent.as_deref()?,
+                DeriveSink::Units,
+            ))
+        }
+    }
+}
+
+/// The derived table's alias in a [`Derivation`] statement.
+const DERIVE_ALIAS: &str = "_lv_d";
+
+/// The statement that computes the values of some columns of a table (the targets) from rows
+/// of their base values ([`derive_cols`]): `SELECT <targets> FROM (SELECT ? AS b1, ... UNION ALL
+/// SELECT ?, ...) AS _lv_d`, one output row per input row. A generated target is its expression
+/// over the bound base values, converted to the column's type by the inliner's exactness rule
+/// ([`crate::analyze::virtual_expansion`]: the conversion the server applies when it stores the
+/// value); every other target is its bound value. No table is read: one round trip per chunk of
+/// rows, on the source, which evaluates the expression as it did when it stored the column.
+#[derive(Debug)]
+pub(crate) struct Derivation {
+    /// `SELECT <targets> FROM (SELECT `
+    head: String,
+    /// The first row's placeholders, named after the base columns.
+    first: String,
+    /// The placeholders of every further row.
+    rest: String,
+    /// The bound base columns, in order: what each buffered row holds.
+    pub(crate) cols: Vec<usize>,
+}
+
+impl Derivation {
+    /// The derivation of `targets` of `t`. `Err`: why a target cannot be computed exactly from
+    /// base values (its expression reads another generated column, or the inliner has no exact
+    /// conversion for it) — setup refuses such a plan ([`derive_refusal`]).
+    pub(crate) fn of(
+        t: &crate::catalog::TableInfo,
+        targets: &[usize],
+    ) -> std::result::Result<Derivation, String> {
+        use crate::analyze::quote_ident;
+        let alias = quote_ident(DERIVE_ALIAS);
+        let mut exprs = Vec::with_capacity(targets.len());
+        for &c in targets {
+            let col = &t.columns[c];
+            let Some(g) = &col.generated else {
+                exprs.push(format!("{alias}.{}", quote_ident(&col.name)));
+                continue;
+            };
+            if let Some(&k) = g
+                .deps
+                .iter()
+                .flatten()
+                .find(|&&k| t.columns.get(k).is_none_or(|x| x.generated.is_some()))
+            {
+                return Err(format!(
+                    "its expression reads the generated column `{}`, which the images leave out too",
+                    t.columns.get(k).map_or("?", |x| x.name.as_str())
+                ));
+            }
+            // The inliner words its reasons for the VIRTUAL columns it serves; the rule is the
+            // same for a STORED one.
+            let e = crate::analyze::virtual_expansion(DERIVE_ALIAS, t, c)
+                .map_err(|r| r.replacen("VIRTUAL generated column", "generated column", 1))?;
+            exprs.push(e.to_string());
+        }
+        let cols: Vec<usize> = derive_cols(t, targets).collect();
+        // A constant expression reads no column: one literal stands for each row.
+        let (first, rest) = if cols.is_empty() {
+            ("1 AS `_lv_r`".to_string(), "1".to_string())
+        } else {
+            (
+                cols.iter()
+                    .map(|&k| {
+                        let c = &t.columns[k];
+                        format!("{} AS {}", c.param, quote_ident(&c.name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                cols.iter()
+                    .map(|&k| t.columns[k].param.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
+        Ok(Derivation {
+            head: format!("SELECT {} FROM (SELECT ", exprs.join(", ")),
+            first,
+            rest,
+            cols,
+        })
+    }
+
+    /// The statement for `n` (>= 1) rows.
+    pub(crate) fn sql(&self, n: usize) -> String {
+        let mut s = String::with_capacity(
+            self.head.len() + self.first.len() + n * (self.rest.len() + 18) + 16,
+        );
+        s.push_str(&self.head);
+        s.push_str(&self.first);
+        for _ in 1..n {
+            s.push_str(" UNION ALL SELECT ");
+            s.push_str(&self.rest);
+        }
+        s.push_str(") AS ");
+        s.push_str(&crate::analyze::quote_ident(DERIVE_ALIAS));
+        s
+    }
+
+    /// The parameters of `rows` (each the values at [`Self::cols`]), as each column's
+    /// placeholder takes them ([`crate::catalog::Column::bind`]).
+    pub(crate) fn params<'k>(
+        &self,
+        t: &crate::catalog::TableInfo,
+        rows: impl Iterator<Item = &'k Key>,
+    ) -> Vec<mysql_async::Value> {
+        rows.flat_map(|k| k.iter().zip(&self.cols).map(|(d, &c)| t.columns[c].bind(d)))
+            .collect()
+    }
+}
+
+/// C-01 (#7), the setup decision for [`Derivation`]: why `plan` must be refused on a server
+/// whose layouts leave STORED generated columns out of some images (`any_stored_omitted`), or
+/// `None`. A site the feed derives at refresh ([`derive_site`]) must be computable exactly; a
+/// lineage alias's key and a cascade map's parent key are read per row with no refresh in
+/// between (the lineage lookup binds the key as it is, the map is addressed by it as the event
+/// arrives), so a STORED column there has no keyed answer and is refused. `server` names the
+/// server in the reason. One decision per plan, never per row.
+pub(crate) fn derive_refusal(
+    plan: &ViewPlan,
+    any_stored_omitted: bool,
+    server: &str,
+) -> Option<String> {
+    if !any_stored_omitted || !matches!(plan.mode, Mode::Spj | Mode::Grouped) {
+        return None;
+    }
+    let stored = |t: &crate::catalog::TableInfo, c: usize| {
+        t.columns[c].generated.as_ref().is_some_and(|g| g.stored)
+    };
+    let refuse = |t: &crate::catalog::TableInfo, c: usize, why: &str| {
+        Some(format!(
+            "view `{}` reads `{}`.`{}`, a STORED generated column that {server} may leave out of its \
+             UPDATE and DELETE row images (issue #7), {why}: the view is refused",
+            plan.name, t.name, t.columns[c].name
+        ))
+    };
+    for (ai, a) in plan.aliases.iter().enumerate() {
+        if plan.lineage_of(ai).is_some() {
+            if let Some(&c) = a.image_cols.iter().find(|&&c| stored(&a.table, c)) {
+                return refuse(
+                    &a.table,
+                    c,
+                    "as part of the key that traces its rows into the view (no image names an \
+                     old row by it)",
+                );
+            }
+            continue;
+        }
+        // The images arm is reached by aliases with neither units nor partial units.
+        let targets = match &a.direct_unit {
+            Some(cols) => cols.as_slice(),
+            None if plan.partial_of(ai).is_none() => a.image_cols.as_slice(),
+            None => continue,
+        };
+        for &c in targets.iter().filter(|&&c| stored(&a.table, c)) {
+            if let Err(why) = Derivation::of(&a.table, &[c]) {
+                return refuse(
+                    &a.table,
+                    c,
+                    &format!(
+                        "and its value cannot be computed exactly from the base columns: {why}"
+                    ),
+                );
+            }
+        }
+    }
+    for c in &plan.cascades {
+        let Some(&k) = c.parent_cols.iter().find(|&&k| stored(&c.parent, k)) else {
+            continue;
+        };
+        match &c.unit_from_parent {
+            Some(pcols) if !c.derived => {
+                for &p in pcols.iter().filter(|&&p| stored(&c.parent, p)) {
+                    if let Err(why) = Derivation::of(&c.parent, &[p]) {
+                        return refuse(
+                            &c.parent,
+                            p,
+                            &format!(
+                                "and the parent key of the cascade into `{}` cannot be computed \
+                                 exactly from the base columns: {why}",
+                                c.child.1
+                            ),
+                        );
+                    }
+                }
+            }
+            _ if c.map.is_some() && !c.derived => {
+                return refuse(
+                    &c.parent,
+                    k,
+                    &format!(
+                        "as the parent key the cascade map into `{}` is addressed by as each \
+                         event arrives",
+                        c.child.1
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// C-01 (#7): records one row change of a site whose image leaves out a column the site reads,
+/// as rows of base values ([`derive_cols`]) the refresh computes the site's values from. The
+/// old row is kept when `keep_old` says it can name another unit or image than the new one.
+/// One `Key` per buffered row; counted as an image (`Tally::image`): the refresh resolves it, as
+/// a lookup resolves an image, and the units it yields count as resolved.
+#[allow(clippy::too_many_arguments)]
+fn buffer_derived(
+    dirty: &mut ViewDirty,
+    site: usize,
+    t: &crate::catalog::TableInfo,
+    cols: &[usize],
+    m: &ImageMap,
+    before: Option<&BinlogRow>,
+    after: Option<&BinlogRow>,
+    keep_old: impl FnOnce(&Key, Option<&Key>) -> bool,
+) -> Fed {
+    let row = |r: &BinlogRow| -> Key {
+        derive_cols(t, cols)
+            .map(|k| Datum::from_binlog(value_at(r, Some(m), k), &t.columns[k]))
+            .collect()
+    };
+    let new = after.map(row);
+    let old = before.map(row).filter(|o| keep_old(o, new.as_ref()));
+    if dirty.derive.len() <= site {
+        dirty.derive.resize(site + 1, KeySet::default());
+    }
+    for k in [old, new].into_iter().flatten() {
+        let fresh = dirty.derive[site].insert(k);
+        dirty.tally.image(fresh);
+    }
+    Fed::Recorded
+}
+
+/// C-01 (#7): a column the image's layout leaves out that the feed cannot compute
+/// ([`derivable`]) — only between an ALTER and the view's re-plan, since setup refuses every plan
+/// that would meet one for good ([`derive_refusal`]). The streamed rebuild reads the source,
+/// with a WARN at most once a minute; nothing is guessed from a neighbour's slot.
+fn underivable(plan: &ViewPlan, table: &str, dirty: &mut ViewDirty) -> Fed {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    warn_throttled(&LAST, || {
+        tracing::warn!(
+            view = %plan.name,
+            table,
+            "a row image left out a column the view reads that cannot be computed from the columns it carries (issue #7; a table altered under a live view): rebuilding the view from the source until it is planned again"
+        );
+    });
+    dirty.rebuild = true;
+    Fed::Recorded
+}
+
+fn project(row: &BinlogRow, image: Option<&ImageMap>, a: &AliasPlan, cols: &[usize]) -> Key {
+    cols.iter()
+        .map(|&c| Datum::from_binlog(value_at(row, image, c), &a.table.columns[c]))
+        .collect()
+}
+
+/// Records the effect of one row change of `alias` on `plan`.
+pub(crate) fn feed_with_image(
+    plan: &ViewPlan,
+    alias: usize,
+    dirty: &mut ViewDirty,
+    before: Option<&BinlogRow>,
+    after: Option<&BinlogRow>,
+    image: Option<&ImageMap>,
+) -> Fed {
     let a = &plan.aliases[alias];
     if let (Some(b), Some(af)) = (before, after) {
-        if !changed(b, af, &a.referenced) {
+        if !changed_mapped(b, af, &a.referenced, image) {
             return Fed::Skipped;
         }
     }
     // A side failing the alias's constant filters is never its row (an alias pinned by constant
     // filters ignores the rows of the others): the change is an insert, a delete, or nothing to it.
     let filters = plan.filters_of(alias);
-    let before = before.filter(|r| ConstFilter::passes(filters, r, &a.table));
-    let after = after.filter(|r| ConstFilter::passes(filters, r, &a.table));
+    let before = before.filter(|r| const_passes(filters, r, &a.table, image));
+    let after = after.filter(|r| const_passes(filters, r, &a.table, image));
     if before.is_none() && after.is_none() {
         return Fed::Skipped;
     }
@@ -570,9 +1138,28 @@ pub fn feed(
         return Fed::Recorded;
     }
     if let Some(cols) = &a.direct_unit {
+        // C-01 (#7): a unit column the layout leaves out of the image (a STORED generated
+        // column under a base-only layout, which a server that writes one does for every UPDATE
+        // and DELETE: MariaDB 13.0.2 and 11.4.13, measured). The image carries the base
+        // columns it is computed from, old and new, so those are
+        // buffered and the refresh computes the units from them (`Engine::derive_pending`) —
+        // the old unit of an UPDATE and of a DELETE included, which no re-read could name.
+        if let Some(m) = image.filter(|m| cols.iter().any(|&c| m.slot_of(c).is_none())) {
+            if !cols
+                .iter()
+                .all(|&c| m.slot_of(c).is_some() || derivable(&a.table, c, m))
+            {
+                return underivable(plan, &a.table.name, dirty);
+            }
+            // An update that keeps every base value keeps its units: one row.
+            return buffer_derived(dirty, alias, &a.table, cols, m, before, after, |o, n| {
+                n != Some(o)
+            });
+        }
         if let [c] = cols[..] {
             // One-column unit: compare the Datums, an integer never builds a `Key`.
-            let datum = |row: &BinlogRow| Datum::from_binlog(value_at(row, c), &a.table.columns[c]);
+            let datum =
+                |row: &BinlogRow| Datum::from_binlog(value_at(row, image, c), &a.table.columns[c]);
             let new = after.map(datum);
             let old = before.map(datum).filter(|o| new.as_ref() != Some(o));
             for x in [old, new].into_iter().flatten() {
@@ -582,9 +1169,9 @@ pub fn feed(
             return Fed::Recorded;
         }
         // An update that keeps its unit marks it once.
-        let new = after.map(|row| project(row, a, cols));
+        let new = after.map(|row| project(row, image, a, cols));
         let old = before
-            .map(|row| project(row, a, cols))
+            .map(|row| project(row, image, a, cols))
             .filter(|o| new.as_ref() != Some(o));
         for key in [old, new].into_iter().flatten() {
             dirty.mark(key);
@@ -592,12 +1179,23 @@ pub fn feed(
         return Fed::Recorded;
     }
     if let Some((set, cols)) = plan.partial_of(alias) {
+        // C-01 (#7): every partial unit column has a slot in every layout. The analyzer builds
+        // partial units from columns that are not generated (`partial_units`:
+        // `col.generated.is_none()`, see `analyze::filter_or_key_column` for the cascade side),
+        // and a layout leaves out generated columns only (`source::Skip`): no slot can be
+        // missing here, so no fallback is kept for it.
+        debug_assert!(
+            image.is_none_or(|m| cols.iter().all(|&c| m.slot_of(c).is_some())),
+            "a partial unit column of `{}` has no slot: partial units never use a generated column",
+            a.table.name
+        );
         if dirty.partial.len() <= set {
             dirty.partial.resize_with(set + 1, UnitSet::default);
         }
         if let [c] = cols[..] {
             // One-column partial unit: as above, but into the partial set.
-            let datum = |row: &BinlogRow| Datum::from_binlog(value_at(row, c), &a.table.columns[c]);
+            let datum =
+                |row: &BinlogRow| Datum::from_binlog(value_at(row, image, c), &a.table.columns[c]);
             let new = after.map(datum);
             let old = before.map(datum).filter(|o| new.as_ref() != Some(o));
             for x in [old, new].into_iter().flatten() {
@@ -607,9 +1205,9 @@ pub fn feed(
             return Fed::Recorded;
         }
         // As for units: an update that keeps its key marks it once.
-        let new = after.map(|row| project(row, a, cols));
+        let new = after.map(|row| project(row, image, a, cols));
         let old = before
-            .map(|row| project(row, a, cols))
+            .map(|row| project(row, image, a, cols))
             .filter(|o| new.as_ref() != Some(o));
         for key in [old, new].into_iter().flatten() {
             let fresh = dirty.partial[set].insert(key);
@@ -617,18 +1215,43 @@ pub fn feed(
         }
         return Fed::Recorded;
     }
+    let membership_changed = match (before, after) {
+        (Some(b), Some(af)) => changed_mapped(b, af, &a.membership, image),
+        _ => true,
+    };
+    // C-01 (#7): an image column the layout leaves out (a STORED membership column of a lookup
+    // alias): its value is computed at refresh from the base columns the image carries (they
+    // are membership too: `Usage::mark`), and the computed image is looked up as any other. A
+    // lineage alias's key never gets here for good: setup refuses a STORED key part
+    // (`derive_refusal`).
+    if let Some(m) = image.filter(|m| a.image_cols.iter().any(|&c| m.slot_of(c).is_none())) {
+        if !a
+            .image_cols
+            .iter()
+            .all(|&c| m.slot_of(c).is_some() || derivable(&a.table, c, m))
+        {
+            return underivable(plan, &a.table.name, dirty);
+        }
+        // As below: the old image also when only its membership changed.
+        return buffer_derived(
+            dirty,
+            alias,
+            &a.table,
+            &a.image_cols,
+            m,
+            before,
+            after,
+            |o, n| membership_changed || n != Some(o),
+        );
+    }
     if dirty.images.len() <= alias {
         dirty.images.resize(plan.aliases.len(), KeySet::default());
     }
-    let membership_changed = match (before, after) {
-        (Some(b), Some(af)) => changed(b, af, &a.membership),
-        _ => true,
-    };
-    let new = after.map(|af| project(af, a, &a.image_cols));
+    let new = after.map(|af| project(af, image, a, &a.image_cols));
     if let Some(b) = before {
         // Also when only the image changed: a lineage image is the primary key, and the
         // materialized rows still carry the old one.
-        let old = project(b, a, &a.image_cols);
+        let old = project(b, image, a, &a.image_cols);
         if membership_changed || new.as_ref() != Some(&old) {
             let fresh = dirty.images[alias].insert(old);
             dirty.tally.image(fresh);
@@ -643,23 +1266,20 @@ pub fn feed(
 
 /// Records the effect of a parent-row change that the storage engine cascades into a child
 /// table the view reads (cascade `ci` of the plan).
-pub fn feed_cascade(
+pub(crate) fn feed_cascade_with_image(
     plan: &ViewPlan,
     ci: usize,
     dirty: &mut ViewDirty,
     before: Option<&BinlogRow>,
     after: Option<&BinlogRow>,
+    image: Option<&ImageMap>,
 ) -> Fed {
     let c = &plan.cascades[ci];
     let Some(b) = before else { return Fed::Skipped };
     let action = match after {
         None => c.on_delete,
         Some(a) => {
-            let changed = c
-                .parent_cols
-                .iter()
-                .any(|&p| value_at(b, p) != value_at(a, p));
-            if !changed {
+            if !key_moved(&c.parent, &c.parent_cols, b, a, image) {
                 return Fed::Skipped;
             }
             c.on_update
@@ -669,13 +1289,15 @@ pub fn feed_cascade(
         return Fed::Skipped;
     }
     // A key no alias of the child pins: none of its child rows is read, before or after (the
-    // new key of a CASCADE update, or NULL). A short image or an absent value may reach it.
+    // new key of a CASCADE update, or NULL). A short image or an absent value may reach it; a
+    // full image is as wide as its layout (the catalog's width unmapped, the map's under #7).
     if let Some((pc, values)) = &c.reach {
+        let width = image.map_or(c.parent.columns.len(), ImageMap::len);
         let reaches = |r: &BinlogRow| {
-            r.len() != c.parent.columns.len()
-                || value_at(r, *pc).is_none()
+            r.len() != width
+                || value_at(r, image, *pc).is_none()
                 || values.contains(&Datum::from_binlog(
-                    value_at(r, *pc),
+                    value_at(r, image, *pc),
                     &c.parent.columns[*pc],
                 ))
         };
@@ -689,39 +1311,90 @@ pub fn feed_cascade(
         return Fed::Recorded;
     }
     if c.derived {
-        return feed_derived_cascade(plan, c, action, dirty, b, after);
+        return feed_derived_cascade(plan, c, action, dirty, b, after, image);
     }
     let Some(pcols) = &c.unit_from_parent else {
         if c.map.is_some() {
-            return feed_mapped_cascade(plan, c, ci, action, dirty, b, after);
+            return feed_mapped_cascade(plan, c, ci, action, dirty, b, after, image);
         }
         dirty.rebuild = true;
         return Fed::Recorded;
     };
+    // The children's FK after the change is NULL (SET NULL, or an update the action does not
+    // carry into them): their units hold NULL there.
+    let nulls = match after {
+        Some(_) => action != FkAction::Cascade,
+        None => action == FkAction::SetNull,
+    };
+    // C-01 (#7): a parent unit column the layout leaves out (a STORED key column under a
+    // base-only layout): as for an alias's unit, the old and the new key are computed at
+    // refresh from the base columns the image carries (derivation site `aliases.len() + ci`).
+    if let Some(m) = image.filter(|m| pcols.iter().any(|&p| m.slot_of(p).is_none())) {
+        if !pcols
+            .iter()
+            .all(|&p| m.slot_of(p).is_some() || derivable(&c.parent, p, m))
+        {
+            return underivable(plan, &c.parent.name, dirty);
+        }
+        let moved = after.filter(|_| action == FkAction::Cascade);
+        let site = plan.aliases.len() + ci;
+        buffer_derived(dirty, site, &c.parent, pcols, m, Some(b), moved, |o, n| {
+            n != Some(o)
+        });
+        if nulls {
+            dirty.mark(pcols.iter().map(|_| Datum::Null).collect());
+        }
+        return Fed::Recorded;
+    }
     let unit = |row: &BinlogRow| -> Key {
         pcols
             .iter()
-            .map(|&p| Datum::from_binlog(value_at(row, p), &c.parent.columns[p]))
+            .map(|&p| Datum::from_binlog(value_at(row, image, p), &c.parent.columns[p]))
             .collect()
     };
     dirty.mark(unit(b));
-    if let Some(a) = after {
-        match action {
-            FkAction::Cascade => dirty.mark(unit(a)),
-            _ => dirty.mark(pcols.iter().map(|_| Datum::Null).collect()),
-        }
-    } else if action == FkAction::SetNull {
+    if let Some(a) = after.filter(|_| action == FkAction::Cascade) {
+        dirty.mark(unit(a));
+    }
+    if nulls {
         dirty.mark(pcols.iter().map(|_| Datum::Null).collect());
     }
     Fed::Recorded
 }
 
+/// Whether an UPDATE moved the parent key `cols` of `t` (C-01, #7). A key column the layout
+/// leaves out moved exactly when a base column it is computed from moved ([`derivable`]: the
+/// value is a function of them); one that cannot be computed counts as moved. A few compares,
+/// no allocation.
+fn key_moved(
+    t: &crate::catalog::TableInfo,
+    cols: &[usize],
+    b: &BinlogRow,
+    a: &BinlogRow,
+    image: Option<&ImageMap>,
+) -> bool {
+    let moved = |k: usize| value_at(b, image, k) != value_at(a, image, k);
+    cols.iter().any(|&p| match image {
+        Some(m) if m.slot_of(p).is_none() => {
+            !derivable(t, p, m)
+                || t.columns[p]
+                    .generated
+                    .iter()
+                    .flat_map(|g| g.deps.iter().flatten())
+                    .any(|&k| moved(k))
+        }
+        _ => moved(p),
+    })
+}
+
 /// A derived cascade (see `CascadeRoute::derived`): partial unit keys from the parent's old key
 /// (and its new key, or NULLs, as the action sets the children's FK), and for each pinned alias
 /// whose values hold the old or new key, the presence lookups that give the units of those
-/// child rows. A parent row the view cannot read (an image that omits a column the route reads,
-/// or a partial JSON update of one) takes one counted streamed rebuild ([`ViewDirty::rebuild`]),
-/// with a warning: those units are unknown, and a build from the source is exact for all of them.
+/// child rows. A parent row the view cannot read (a short image that omits a column the route
+/// reads, or a partial JSON update of one) takes one counted streamed rebuild
+/// ([`ViewDirty::rebuild`]), with a warning: those units are unknown, and a build from the source
+/// is exact for all of them. A key column the layout leaves out (C-01, #7) is not such a row: the
+/// route reads no value of it (see below).
 fn feed_derived_cascade(
     plan: &ViewPlan,
     c: &CascadeRoute,
@@ -729,36 +1402,53 @@ fn feed_derived_cascade(
     dirty: &mut ViewDirty,
     b: &BinlogRow,
     after: Option<&BinlogRow>,
+    image: Option<&ImageMap>,
 ) -> Fed {
     // The parent columns the route reads: the key, the pinned ones, and the ones the partial
-    // unit keys are made of.
-    let readable = |r: &BinlogRow| {
-        cascade::carries(
-            &c.parent,
-            r,
-            c.parent_cols
-                .iter()
-                .copied()
-                .chain(c.pinned.iter().map(|p| p.parent_col))
-                .chain(
-                    c.partial_from_parent
-                        .iter()
-                        .flat_map(|(_, ps)| ps.iter().copied()),
-                ),
-        )
+    // unit keys are made of, read on the layout the image is in ([`readable`]).
+    // Built lazily per image read, as main passed it to `cascade::carries`: no allocation per
+    // parent row event (guard R3).
+    let need = || {
+        c.parent_cols
+            .iter()
+            .copied()
+            .chain(c.pinned.iter().map(|p| p.parent_col))
+            .chain(
+                c.partial_from_parent
+                    .iter()
+                    .flat_map(|(_, ps)| ps.iter().copied()),
+            )
     };
+    let read = |r: &BinlogRow| readable(&c.parent, r, image, need());
     // The children's FK after the change: the new key (CASCADE update) or NULL (SET NULL).
     let new_key = after.filter(|_| action == FkAction::Cascade);
-    if !readable(b) || new_key.is_some_and(|a| !readable(a)) {
+    let worst = read(b).max(new_key.map_or(Readable::Yes, read));
+    if worst == Readable::Short {
+        // #321's counted short image, answered by the streamed rebuild (`mark_all` is closed to
+        // new uses until the whole-view refresh lands: path-to-green step 1c, the owner's rule).
         partial_parent_image(&plan.name, &c.parent.name);
         dirty.short_image();
-        // The streamed rebuild, as on main: the units the change moves are unknown, and the
-        // in-memory whole-view read (`mark_all`) is closed to new uses until the streamed
-        // whole-view refresh lands (path-to-green step 1c, the owner's rule).
         dirty.rebuild = true;
         return Fed::Recorded;
     }
-    let datum = |r: &BinlogRow, p: usize| Datum::from_binlog(value_at(r, p), &c.parent.columns[p]);
+    if let (Readable::NoSlot, Some(m)) = (worst, image) {
+        // C-01 (#7): a parent key column the layout leaves out (a STORED one). The route reads
+        // values only at the pinned and partial-unit columns, which the analyzer never takes
+        // from a generated column (`analyze::filter_or_key_column`), and whether the key moved
+        // was settled from the base columns it is computed from (`key_moved`): the route stays
+        // keyed by what the image carries. A value column with no slot is the residual of an
+        // ALTER under a live view.
+        let mut values = c.pinned.iter().map(|p| p.parent_col).chain(
+            c.partial_from_parent
+                .iter()
+                .flat_map(|(_, ps)| ps.iter().copied()),
+        );
+        if values.any(|p| m.slot_of(p).is_none()) {
+            return underivable(plan, &c.parent.name, dirty);
+        }
+    }
+    let datum =
+        |r: &BinlogRow, p: usize| Datum::from_binlog(value_at(r, image, p), &c.parent.columns[p]);
     let mut fed = Fed::Skipped;
     for pin in &c.pinned {
         let key = |r: &BinlogRow| {
@@ -818,24 +1508,35 @@ fn feed_mapped_cascade(
     dirty: &mut ViewDirty,
     b: &BinlogRow,
     after: Option<&BinlogRow>,
+    image: Option<&ImageMap>,
 ) -> Fed {
-    // The route reads the parent's key, and nothing else of it.
-    let readable = |r: &BinlogRow| cascade::carries(&c.parent, r, c.parent_cols.iter().copied());
-    if !readable(b) || after.is_some_and(|a| !readable(a)) {
-        partial_parent_image(&plan.name, &c.parent.name);
-        dirty.short_image();
+    // The route reads the parent's key, and nothing else of it — on the layout the image is in
+    // ([`readable`]): a compacted parent image whose key has a slot is read, not charged.
+    let read = |r: &BinlogRow| readable(&c.parent, r, image, c.parent_cols.iter().copied());
+    let worst = read(b).max(after.map_or(Readable::Yes, read));
+    if worst != Readable::Yes {
         // The change is not recorded, so the rows the map keeps under the parent's old key are
         // no longer known to belong to it: the map is distrusted until it is seeded again.
         dirty.cache.distrust = true;
-        // The streamed rebuild, as on main (see the derived-cascade site for why `mark_all`
-        // is closed to new uses until step 1c).
-        dirty.rebuild = true;
-        return Fed::Recorded;
+        // A short image is #321's counted one, answered by the streamed rebuild as on main (see
+        // the derived-cascade site for why `mark_all` is closed to new uses until step 1c).
+        if worst == Readable::Short {
+            partial_parent_image(&plan.name, &c.parent.name);
+            dirty.short_image();
+            dirty.rebuild = true;
+            return Fed::Recorded;
+        }
+        // C-01 (#7): a parent key the layout has no slot for (a STORED key column). The map is
+        // addressed by that key as the event arrives, so no refresh can compute it in time:
+        // setup refuses such a plan (`derive_refusal`), and what still gets here is the window
+        // between an ALTER and the re-plan — the same distrust and rebuild, with its WARN and
+        // without #321's count.
+        return underivable(plan, &c.parent.name, dirty);
     }
     let key = |r: &BinlogRow| -> Key {
         c.parent_cols
             .iter()
-            .map(|&p| Datum::from_binlog(value_at(r, p), &c.parent.columns[p]))
+            .map(|&p| Datum::from_binlog(value_at(r, image, p), &c.parent.columns[p]))
             .collect()
     };
     let new = match (after, action) {
@@ -1008,7 +1709,11 @@ fn expand(
         }
         let before = kept_image(c, row, None);
         let after = new.map(|fk| kept_image(c, row, Some(fk)));
-        if replay(plan, &c.child, dirty, Some(&before), after.as_ref()) == Fed::Recorded {
+        // The kept rows are re-laid out at catalog positions by `kept_image`,
+        // so they replay unmapped (identity) whatever layout the live images use.
+        if replay_with_image(plan, &c.child, dirty, Some(&before), after.as_ref(), None)
+            == Fed::Recorded
+        {
             fed = Fed::Recorded;
         }
     }
@@ -1018,64 +1723,100 @@ fn expand(
 /// Records a change of a child row of cascade `ci` for its map (see `MapPlan`): the row entering
 /// or changing in the map, or leaving it (deleted, a new key, a NULL FK, or no alias's filters
 /// pass any more). An update of no stored column, or of a row the map does not keep, is
-/// skipped. A row whose image cannot be read at a column the map decides with (the server left
-/// it out of the image, or updated it as a partial JSON diff) cannot be classified at all, so
-/// it costs one counted streamed rebuild (`ViewDirty::short_image`, `dirty.rebuild`, as on main
-/// until the streamed whole-view refresh lands).
-pub fn feed_map(
+/// skipped. Whether the image can be read at a column the map decides with is asked on the
+/// layout the image is in ([`readable`]): an image the source wrote short (a non-FULL session,
+/// a partial JSON diff) cannot be classified at all, so it costs one counted streamed rebuild
+/// (`ViewDirty::short_image`, `dirty.rebuild`, `dirty.cache.distrust`, as on main until the
+/// streamed whole-view refresh lands) on every layout; under a compacted layout (`image` is
+/// `Some`, #7 / C-01) a column the layout leaves out has no slot to read, which is the
+/// layout's own fact and answered as such below.
+pub(crate) fn feed_map_with_image(
     plan: &ViewPlan,
     ci: usize,
     dirty: &mut ViewDirty,
     before: Option<&BinlogRow>,
     after: Option<&BinlogRow>,
+    image: Option<&ImageMap>,
 ) -> Fed {
     let c = &plan.cascades[ci];
     let Some(m) = &c.map else {
         return Fed::Skipped;
     };
-    // The columns the map decides with: the key it addresses the row by, the FK that groups the
-    // row under a parent, and the stored columns it replays. An image that cannot be read at one
-    // of them cannot say whether the map keeps the row at all (`kept` reads the FK, the filters
-    // and the stored columns), so neither keeping it nor dropping it is provable — and a row
-    // whose key is not in the image cannot be recovered from the source by key either. Such a
-    // row costs one counted streamed rebuild.
-    let readable = |r: &BinlogRow| {
-        cascade::carries(
-            &c.child_table,
-            r,
-            m.key
-                .iter()
-                .copied()
-                .chain(c.child_cols.iter().copied())
-                .chain(m.cols.iter().copied()),
-        )
+    // #321, on every layout ([`readable`]): an image that cannot be read at a column the map
+    // decides with (the session left it out of the image, or updated it as a partial JSON
+    // diff) cannot say whether the map keeps the row at all (its key may be absent too, so it
+    // cannot be recovered by key either). It costs one counted streamed rebuild, and what the
+    // map holds can no longer be trusted to name the units a parent change moves: distrusted
+    // until seeded again (the streamed rebuild is both the answer and that seeding). Never a
+    // row filed with a value it does not have: with no charge and no distrust, a map whose
+    // parent changes the server logs itself (no `expand` ever reads `complete`) would vouch
+    // for it for good.
+    let short = |r: &BinlogRow| {
+        let need = m
+            .key
+            .iter()
+            .copied()
+            .chain(c.child_cols.iter().copied())
+            .chain(m.cols.iter().copied());
+        readable(&c.child_table, r, image, need) == Readable::Short
     };
-    if before.is_some_and(|r| !readable(r)) || after.is_some_and(|r| !readable(r)) {
+    if before.is_some_and(short) || after.is_some_and(short) {
         incomplete_cascade_row(&plan.name, &c.child.1);
         dirty.short_image();
-        // The row is not classified into the map (its key may be absent too), and what the map
-        // does hold can no longer be trusted to name the units a parent change moves: the route
-        // is distrusted until the cache is seeded again. The streamed rebuild is both the
-        // answer and that seeding (as on main; see the derived-cascade site for why `mark_all`
-        // is closed to new uses until step 1c).
         dirty.cache.distrust = true;
         dirty.rebuild = true;
         return Fed::Recorded;
     }
+    // C-01 (#7): the layout's own facts — a needed column it has no slot for, the same for every
+    // row of the layout.
+    if let Some(im) = image {
+        // C-01 (#7), R1: the PLAN-TIME decision for this condition is `Dedup::map_refusal`
+        // (exec.rs, reached from the engine's `refuse_for_source`): a view whose map key or
+        // FK is a generated column is refused at plan time on a server that logs them out of
+        // its images, so this arm never decides a permanent condition per row. What can still
+        // arrive here is bounded: rows that reached the live version between an ALTER making
+        // a kept column generated and the view's re-plan refusing it. A key or FK this layout
+        // leaves out has no slot — the map cannot address the row. That is a layout fact of
+        // this mechanism, not a source-side omission #321 can prove from the image, so it
+        // costs a rebuild and nothing on #321's short-image counter (four tests pin that
+        // counter to an exact number).
+        if c.child_cols
+            .iter()
+            .chain(m.key.iter())
+            .any(|&k| im.slot_of(k).is_none())
+        {
+            dirty.rebuild = true;
+            return Fed::Recorded;
+        }
+        // A stored column the map replays that this layout leaves out (a STORED generated
+        // column) would be cached silently incomplete — the class #214 and #321 exist to
+        // catch, and #321's own `readable` counts `m.cols` too. `map_refusal` refuses such
+        // a plan at plan time; what reaches here is bounded to the window between an ALTER
+        // making the column generated and the view's re-plan. Refuse it on a named line,
+        // rebuild, and distrust the map; never cache a row the layout cannot fill.
+        if m.cols.iter().any(|&k| im.slot_of(k).is_none()) {
+            incomplete_cascade_row(&plan.name, &c.child.1);
+            dirty.cache.distrust = true;
+            dirty.rebuild = true;
+            return Fed::Recorded;
+        }
+    }
     if let (Some(b), Some(a)) = (before, after) {
-        // Both images are readable here (an unreadable one returned above), so they may be
-        // compared for "nothing stored changed": an image that omits a column packs the values
-        // it does carry, so equal values at a position would be an accident of it, not the row's
-        // own, and a row the map keeps must not keep its old value.
-        if !m.cols.iter().any(|&k| {
-            value_at(b, k) != value_at(a, k)
-                || matches!(value_at(a, k), Some(BinlogValue::JsonDiff(_)))
-        }) {
+        // Under a layout that does not carry every stored column, an update of a
+        // stored column could be invisible in the image: compare only a layout
+        // that carries the whole catalog, and never skip on a partial one.
+        let invisible = image.is_some_and(|im| im.len() != c.child_table.columns.len());
+        if !invisible
+            && !m.cols.iter().any(|&k| {
+                value_at(b, image, k) != value_at(a, image, k)
+                    || matches!(value_at(a, image, k), Some(BinlogValue::JsonDiff(_)))
+            })
+        {
             return Fed::Skipped;
         }
     }
-    let old = before.and_then(|r| cascade::kept(c, r));
-    let new = after.and_then(|r| cascade::kept(c, r));
+    let old = before.and_then(|r| kept_mapped(c, r, image));
+    let new = after.and_then(|r| kept_mapped(c, r, image));
     if old.is_none() && new.is_none() {
         return Fed::Skipped;
     }
@@ -1100,18 +1841,19 @@ pub fn feed_map(
 /// does for a logged row (`Engine::rebuild_routes`): its aliases, the cascades out of it, and the
 /// maps that keep its rows. Replays the child rows a mapped cascade changed (`crate::cascade`).
 /// `Recorded` when some route buffered the change for a refresh.
-pub fn replay(
+pub(crate) fn replay_with_image(
     plan: &ViewPlan,
     table: &(String, String),
     dirty: &mut ViewDirty,
     before: Option<&BinlogRow>,
     after: Option<&BinlogRow>,
+    image: Option<&ImageMap>,
 ) -> Fed {
     let is = |schema: &str, name: &str| (schema, name) == (table.0.as_str(), table.1.as_str());
     let mut fed = Fed::Skipped;
     for (ai, a) in plan.aliases.iter().enumerate() {
         if is(&a.table.schema, &a.table.name)
-            && feed(plan, ai, dirty, before, after) == Fed::Recorded
+            && feed_with_image(plan, ai, dirty, before, after, image) == Fed::Recorded
         {
             fed = Fed::Recorded;
         }
@@ -1119,13 +1861,13 @@ pub fn replay(
     for (ci, c) in plan.cascades.iter().enumerate() {
         if !c.traced
             && is(&c.parent.schema, &c.parent.name)
-            && feed_cascade(plan, ci, dirty, before, after) == Fed::Recorded
+            && feed_cascade_with_image(plan, ci, dirty, before, after, image) == Fed::Recorded
         {
             fed = Fed::Recorded;
         }
         if c.map.is_some()
             && c.child == *table
-            && feed_map(plan, ci, dirty, before, after) == Fed::Recorded
+            && feed_map_with_image(plan, ci, dirty, before, after, image) == Fed::Recorded
         {
             fed = Fed::Recorded;
         }
@@ -1341,12 +2083,15 @@ mod tests {
         let mut dirty = ViewDirty::for_aliases(p.aliases.len());
         let (before, after) = (row(-1, "x"), row(-3, "x"));
         assert_eq!(
-            feed(&p, 1, &mut dirty, Some(&before), Some(&after)),
+            feed_with_image(&p, 1, &mut dirty, Some(&before), Some(&after), None),
             Fed::Recorded
         );
         // Both images are buffered (one entry when they are equal).
         let images = |b: &BinlogRow, af: &BinlogRow| {
-            [project(b, a, &a.image_cols), project(af, a, &a.image_cols)]
+            [
+                project(b, None, a, &a.image_cols),
+                project(af, None, a, &a.image_cols),
+            ]
         };
         let [old, new] = images(&before, &after);
         assert!(dirty.images[1].contains(&old) && dirty.images[1].contains(&new));
@@ -1354,7 +2099,7 @@ mod tests {
         // A membership column changes (the key stays): both images again.
         let mut dirty = ViewDirty::for_aliases(p.aliases.len());
         let moved = row(-1, "y");
-        feed(&p, 1, &mut dirty, Some(&before), Some(&moved));
+        feed_with_image(&p, 1, &mut dirty, Some(&before), Some(&moved), None);
         let [old, new] = images(&before, &moved);
         assert!(dirty.images[1].contains(&old) && dirty.images[1].contains(&new));
         // Each buffered image is counted, a repeat as absorbed.
@@ -1363,7 +2108,7 @@ mod tests {
             (dirty.tally.images_marked, dirty.tally.images_absorbed),
             (2, same)
         );
-        feed(&p, 1, &mut dirty, Some(&before), Some(&moved));
+        feed_with_image(&p, 1, &mut dirty, Some(&before), Some(&moved), None);
         assert_eq!(
             (dirty.tally.images_marked, dirty.tally.images_absorbed),
             (4, 2 + same)
@@ -1373,10 +2118,31 @@ mod tests {
         // by the buffer, an update that moves it marks the old and the new unit.
         assert!(p.aliases[0].direct_unit.is_some());
         let mut dirty = ViewDirty::for_aliases(p.aliases.len());
-        feed(&p, 0, &mut dirty, Some(&row(1, "x")), Some(&row(1, "y")));
-        feed(&p, 0, &mut dirty, Some(&row(1, "y")), Some(&row(1, "z")));
-        feed(&p, 0, &mut dirty, None, Some(&row(2, "x")));
-        feed(&p, 0, &mut dirty, Some(&row(2, "x")), Some(&row(3, "x")));
+        feed_with_image(
+            &p,
+            0,
+            &mut dirty,
+            Some(&row(1, "x")),
+            Some(&row(1, "y")),
+            None,
+        );
+        feed_with_image(
+            &p,
+            0,
+            &mut dirty,
+            Some(&row(1, "y")),
+            Some(&row(1, "z")),
+            None,
+        );
+        feed_with_image(&p, 0, &mut dirty, None, Some(&row(2, "x")), None);
+        feed_with_image(
+            &p,
+            0,
+            &mut dirty,
+            Some(&row(2, "x")),
+            Some(&row(3, "x")),
+            None,
+        );
         assert_eq!((dirty.tally.ids_marked, dirty.tally.ids_absorbed), (5, 2));
         assert_eq!(dirty.units.len(), 3);
         // The counters stay with the buffer when its changes are taken, and a merge (a failed
@@ -1444,9 +2210,23 @@ mod tests {
             )
         };
         let mut dirty = ViewDirty::for_aliases(p.aliases.len());
-        feed(&p, 0, &mut dirty, None, Some(&row(1, "x")));
-        feed(&p, 0, &mut dirty, Some(&row(1, "x")), Some(&row(1, "y")));
-        feed(&p, 0, &mut dirty, Some(&row(1, "y")), Some(&row(2, "y")));
+        feed_with_image(&p, 0, &mut dirty, None, Some(&row(1, "x")), None);
+        feed_with_image(
+            &p,
+            0,
+            &mut dirty,
+            Some(&row(1, "x")),
+            Some(&row(1, "y")),
+            None,
+        );
+        feed_with_image(
+            &p,
+            0,
+            &mut dirty,
+            Some(&row(1, "y")),
+            Some(&row(2, "y")),
+            None,
+        );
         assert_eq!((dirty.tally.ids_marked, dirty.tally.ids_absorbed), (4, 2));
         assert_eq!(dirty.units.ints.len(), 2);
         assert!(dirty.units.keys.is_empty());
@@ -1481,7 +2261,7 @@ mod tests {
             )
         };
         let mut dirty = ViewDirty::for_aliases(p.aliases.len());
-        feed(&p, 0, &mut dirty, None, Some(&row("a", 1)));
+        feed_with_image(&p, 0, &mut dirty, None, Some(&row("a", 1)), None);
         assert_eq!((dirty.tally.ids_marked, dirty.tally.ids_absorbed), (1, 0));
         assert!(dirty.units.ints.is_empty());
         assert!(dirty
@@ -1586,7 +2366,7 @@ mod tests {
                 && p.partial_of(2).is_none()
         );
         let a = &p.aliases[2];
-        let img = |r: &BinlogRow| project(r, a, &a.image_cols);
+        let img = |r: &BinlogRow| project(r, None, a, &a.image_cols);
         // (before, after, expected images; None: skipped)
         let cases: [(Option<&BinlogRow>, Option<&BinlogRow>, Option<Vec<Key>>); 9] = [
             (
@@ -1605,7 +2385,7 @@ mod tests {
         ];
         for (i, (b, af, want)) in cases.iter().enumerate() {
             let mut d = ViewDirty::for_aliases(p.aliases.len());
-            let fed = feed(&p, 2, &mut d, *b, *af);
+            let fed = feed_with_image(&p, 2, &mut d, *b, *af, None);
             match want {
                 None => {
                     assert_eq!(fed, Fed::Skipped, "case {i}");
@@ -1626,14 +2406,17 @@ mod tests {
         );
         assert!(p.lineage_of(1).is_some());
         let mut d = ViewDirty::for_aliases(p.aliases.len());
-        assert_eq!(feed(&p, 1, &mut d, Some(&other), Some(&null)), Fed::Skipped);
         assert_eq!(
-            feed(&p, 1, &mut d, Some(&pass2), Some(&other)),
+            feed_with_image(&p, 1, &mut d, Some(&other), Some(&null), None),
+            Fed::Skipped
+        );
+        assert_eq!(
+            feed_with_image(&p, 1, &mut d, Some(&pass2), Some(&other), None),
             Fed::Skipped
         );
         assert!(d.is_empty());
         assert_eq!(
-            feed(&p, 1, &mut d, Some(&pass), Some(&other)),
+            feed_with_image(&p, 1, &mut d, Some(&pass), Some(&other), None),
             Fed::Recorded
         );
         assert_eq!(
@@ -1643,7 +2426,7 @@ mod tests {
         );
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed(&p, 1, &mut d, Some(&other_scope), Some(&pass)),
+            feed_with_image(&p, 1, &mut d, Some(&other_scope), Some(&pass), None),
             Fed::Recorded
         );
         assert_eq!(d.images[1], KeySet::from_iter([Key::from([Datum::Int(1)])]));
@@ -1655,16 +2438,22 @@ mod tests {
         assert!(p.aliases[1].direct_unit.is_some());
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed(&p, 1, &mut d, Some(&other), Some(&other_scope)),
+            feed_with_image(&p, 1, &mut d, Some(&other), Some(&other_scope), None),
             Fed::Skipped
         );
-        assert_eq!(feed(&p, 1, &mut d, None, Some(&null)), Fed::Skipped);
+        assert_eq!(
+            feed_with_image(&p, 1, &mut d, None, Some(&null), None),
+            Fed::Skipped
+        );
         assert!(d.is_empty());
         assert_eq!(
-            feed(&p, 1, &mut d, Some(&other), Some(&pass)),
+            feed_with_image(&p, 1, &mut d, Some(&other), Some(&pass), None),
             Fed::Recorded
         );
-        assert_eq!(feed(&p, 1, &mut d, Some(&pass2), None), Fed::Skipped);
+        assert_eq!(
+            feed_with_image(&p, 1, &mut d, Some(&pass2), None, None),
+            Fed::Skipped
+        );
         assert_eq!(
             (d.units.len(), d.units.contains(&[Datum::Int(1)])),
             (1, true),
@@ -1677,14 +2466,17 @@ mod tests {
                 .map(|_| mysql_async::Column::new(ColumnType::MYSQL_TYPE_LONG))
                 .collect(),
         );
-        assert_eq!(feed(&p, 1, &mut d, None, Some(&short)), Fed::Recorded);
+        assert_eq!(
+            feed_with_image(&p, 1, &mut d, None, Some(&short), None),
+            Fed::Recorded
+        );
         // Without filters nothing changes: every alias of the table sees every row.
         let p =
             view("SELECT e.id, MAX(a.v) AS v FROM ent e JOIN attrs a ON a.e = e.id GROUP BY e.id");
         assert!(p.filters_of(1).is_empty());
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed(&p, 1, &mut d, Some(&other), Some(&null)),
+            feed_with_image(&p, 1, &mut d, Some(&other), Some(&null), None),
             Fed::Recorded
         );
     }
@@ -1786,16 +2578,37 @@ mod tests {
         };
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed(&p, 2, &mut d, Some(&row(1, 7, 9)), Some(&row(1, 7, 8))),
+            feed_with_image(
+                &p,
+                2,
+                &mut d,
+                Some(&row(1, 7, 9)),
+                Some(&row(1, 7, 8)),
+                None
+            ),
             Fed::Skipped
         );
         assert!(d.is_empty());
         assert_eq!(
-            feed(&p, 2, &mut d, Some(&row(1, 7, 7)), Some(&row(1, 8, 7))),
+            feed_with_image(
+                &p,
+                2,
+                &mut d,
+                Some(&row(1, 7, 7)),
+                Some(&row(1, 8, 7)),
+                None
+            ),
             Fed::Recorded
         );
         assert_eq!(
-            feed(&p, 2, &mut d, Some(&row(2, 9, 9)), Some(&row(2, 10, 7))),
+            feed_with_image(
+                &p,
+                2,
+                &mut d,
+                Some(&row(2, 9, 9)),
+                Some(&row(2, 10, 7)),
+                None
+            ),
             Fed::Recorded
         );
         assert!(d.units.is_empty() && d.images.iter().all(HashSet::is_empty));
@@ -1808,7 +2621,7 @@ mod tests {
         assert_eq!(got, vec![7, 8, 10], "entity 9 only had another key");
         // Each partial key counts as a marked id.
         assert_eq!((d.tally.ids_marked, d.tally.ids_absorbed), (3, 0));
-        feed(&p, 2, &mut d, None, Some(&row(3, 8, 7)));
+        feed_with_image(&p, 2, &mut d, None, Some(&row(3, 8, 7)), None);
         assert_eq!((d.tally.ids_marked, d.tally.ids_absorbed), (4, 1));
     }
 
@@ -1912,18 +2725,18 @@ mod tests {
         // A key no alias reads: nothing to do.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_cascade(&p, kind, &mut d, Some(&row(50)), None),
+            feed_cascade_with_image(&p, kind, &mut d, Some(&row(50)), None, None),
             Fed::Skipped
         );
         assert_eq!(
-            feed_cascade(&p, kind, &mut d, Some(&row(50)), Some(&row(51))),
+            feed_cascade_with_image(&p, kind, &mut d, Some(&row(50)), Some(&row(51)), None),
             Fed::Skipped
         );
         assert!(d.is_empty());
         // The pinned key: the units the presence column marks; a key update into it: the
         // units holding such rows now; out of it: the marked ones. Never a rebuild.
         assert_eq!(
-            feed_cascade(&p, kind, &mut d, Some(&row(7)), None),
+            feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), None, None),
             Fed::Recorded
         );
         assert_eq!(
@@ -1931,13 +2744,13 @@ mod tests {
             (vec![(0, Datum::Int(7))], vec![])
         );
         let mut d = ViewDirty::for_aliases(p.aliases.len());
-        feed_cascade(&p, kind, &mut d, Some(&row(50)), Some(&row(7)));
+        feed_cascade_with_image(&p, kind, &mut d, Some(&row(50)), Some(&row(7)), None);
         assert_eq!(
             (d.marks.clone(), d.holds.clone()),
             (vec![], vec![(0, Datum::Int(7))])
         );
-        feed_cascade(&p, kind, &mut d, Some(&row(7)), Some(&row(51)));
-        feed_cascade(&p, kind, &mut d, Some(&row(7)), None);
+        feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), Some(&row(51)), None);
+        feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), None, None);
         assert_eq!(
             d.marks,
             vec![(0, Datum::Int(7))],
@@ -1947,10 +2760,10 @@ mod tests {
         // The partial unit from the parent's key: deleted key, old and new key on an update.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_cascade(&p, obj, &mut d, Some(&row(5)), None),
+            feed_cascade_with_image(&p, obj, &mut d, Some(&row(5)), None, None),
             Fed::Recorded
         );
-        feed_cascade(&p, obj, &mut d, Some(&row(6)), Some(&row(9)));
+        feed_cascade_with_image(&p, obj, &mut d, Some(&row(6)), Some(&row(9)), None);
         assert!(!d.rebuild && d.units.is_empty());
         let got: Vec<i64> = d.partial[0]
             .ints
@@ -1982,11 +2795,11 @@ mod tests {
         assert!(!p.cascades[kind].derived && p.cascades[kind].reach.is_some());
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_cascade(&p, kind, &mut d, Some(&row(50)), None),
+            feed_cascade_with_image(&p, kind, &mut d, Some(&row(50)), None, None),
             Fed::Skipped
         );
         assert_eq!(
-            feed_cascade(&p, kind, &mut d, Some(&row(50)), Some(&row(51))),
+            feed_cascade_with_image(&p, kind, &mut d, Some(&row(50)), Some(&row(51)), None),
             Fed::Skipped
         );
         assert!(d.is_empty() && !d.rebuild);
@@ -1997,7 +2810,7 @@ mod tests {
             (row(8), Some(row(50))),
         ] {
             let mut d = ViewDirty::for_aliases(p.aliases.len());
-            feed_cascade(&p, kind, &mut d, Some(&b), a.as_ref());
+            feed_cascade_with_image(&p, kind, &mut d, Some(&b), a.as_ref(), None);
             assert!(!d.rebuild && d.cache.rows(kind).is_none(), "{b:?} -> {a:?}");
         }
         // A parent image the view cannot read costs one counted streamed rebuild: the answer
@@ -2115,12 +2928,12 @@ mod tests {
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         let r1 = row(&[1, 10, 7, 5]);
         assert_eq!(
-            feed_map(&p, to_attrs, &mut d, None, Some(&r1)),
+            feed_map_with_image(&p, to_attrs, &mut d, None, Some(&r1), None),
             Fed::Skipped
         );
         assert!(d.is_empty() && d.cache.under(to_attrs, &fk10).len() == 1);
         assert_eq!(
-            feed_map(&p, to_attrs, &mut d, None, Some(&row(&[2, 10, 8, 5]))),
+            feed_map_with_image(&p, to_attrs, &mut d, None, Some(&row(&[2, 10, 8, 5])), None),
             Fed::Skipped
         );
         let kept = d.cache.under(to_attrs, &fk10)[0].clone();
@@ -2130,24 +2943,39 @@ mod tests {
         );
         // An update of a column no route takes values from: skipped, the kept row stands.
         assert_eq!(
-            feed_map(&p, to_attrs, &mut d, Some(&r1), Some(&row(&[1, 10, 7, 6]))),
+            feed_map_with_image(
+                &p,
+                to_attrs,
+                &mut d,
+                Some(&r1),
+                Some(&row(&[1, 10, 7, 6])),
+                None
+            ),
             Fed::Skipped
         );
         assert_eq!(d.cache.under(to_attrs, &fk10).len(), 1);
         // A new FK: kept under it (same key, no removal); out of the filter: removed; deleted:
         // removed.
-        feed_map(&p, to_attrs, &mut d, Some(&r1), Some(&row(&[1, 11, 7, 5])));
+        feed_map_with_image(
+            &p,
+            to_attrs,
+            &mut d,
+            Some(&r1),
+            Some(&row(&[1, 11, 7, 5])),
+            None,
+        );
         assert!(d.cache.under(to_attrs, &fk10).is_empty());
         assert_eq!(d.cache.under(to_attrs, &fk11)[0].fk, fk11);
-        feed_map(
+        feed_map_with_image(
             &p,
             to_attrs,
             &mut d,
             Some(&row(&[1, 11, 7, 5])),
             Some(&row(&[1, 11, 9, 5])),
+            None,
         );
         assert!(d.cache.under(to_attrs, &fk11).is_empty());
-        feed_map(&p, to_attrs, &mut d, Some(&row(&[3, 12, 7, 5])), None);
+        feed_map_with_image(&p, to_attrs, &mut d, Some(&row(&[3, 12, 7, 5])), None, None);
         assert!(d.cache.under(to_attrs, &fk12).is_empty());
         // A short image cannot say whether the map keeps the row at all: the row is not
         // classified, and the view takes one counted streamed rebuild.
@@ -2189,15 +3017,22 @@ mod tests {
         );
         // The parent's delete / key update on a ready cache: kept children resolve, no rebuild.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
-        feed_map(&p, to_attrs, &mut d, None, Some(&r1));
+        feed_map_with_image(&p, to_attrs, &mut d, None, Some(&r1), None);
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut d, Some(&row(&[10])), None),
+            feed_cascade_with_image(&p, to_attrs, &mut d, Some(&row(&[10])), None, None),
             Fed::Recorded
         );
         assert!(!d.rebuild && d.cache.rows(to_attrs).unwrap().rows.is_empty());
         // A parent with no kept children: irrelevant, so it holds no replay position.
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut d, Some(&row(&[20])), Some(&row(&[21]))),
+            feed_cascade_with_image(
+                &p,
+                to_attrs,
+                &mut d,
+                Some(&row(&[20])),
+                Some(&row(&[21])),
+                None
+            ),
             Fed::Skipped
         );
         assert!(!d.rebuild && d.cache.rows(to_attrs).unwrap().rows.is_empty());
@@ -2209,13 +3044,13 @@ mod tests {
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut d, Some(&row(&[10])), None),
+            feed_cascade_with_image(&p, to_attrs, &mut d, Some(&row(&[10])), None, None),
             Fed::Recorded
         );
         assert!(d.all && !d.rebuild && d.units.is_empty());
         assert_eq!(d.tally.cascade_gaps, 1);
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut d, Some(&row(&[11])), None),
+            feed_cascade_with_image(&p, to_attrs, &mut d, Some(&row(&[11])), None, None),
             Fed::Recorded
         );
         assert!(d.all && d.tally.cascade_gaps == 2);
@@ -2225,10 +3060,10 @@ mod tests {
         // the vanished ones left. The kept row is marked and the whole view is marked too — a
         // refresh of the view, never a rebuild.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
-        feed_map(&p, to_attrs, &mut d, None, Some(&r1));
+        feed_map_with_image(&p, to_attrs, &mut d, None, Some(&r1), None);
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut d, Some(&row(&[10])), None),
+            feed_cascade_with_image(&p, to_attrs, &mut d, Some(&row(&[10])), None, None),
             Fed::Recorded
         );
         assert!(
@@ -2238,7 +3073,7 @@ mod tests {
         assert_eq!(d.tally.cascade_gaps, 1);
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut d, Some(&row(&[10])), None),
+            feed_cascade_with_image(&p, to_attrs, &mut d, Some(&row(&[10])), None, None),
             Fed::Skipped
         );
         assert!(d.is_empty() && d.cache.rows(to_attrs).is_none());
@@ -2246,18 +3081,18 @@ mod tests {
         let mut s = ViewDirty::for_aliases(p.aliases.len());
         s.cache = crate::cascade::Cache::seeding();
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut s, Some(&row(&[10])), None),
+            feed_cascade_with_image(&p, to_attrs, &mut s, Some(&row(&[10])), None, None),
             Fed::Recorded
         );
         // Replayed: the same images (and cache removal) as the logged delete of that row.
         let c = &p.cascades[to_attrs];
         let mut logged = ViewDirty::for_aliases(p.aliases.len());
-        feed_map(&p, to_attrs, &mut logged, None, Some(&r1));
-        replay(&p, &c.child, &mut logged, Some(&r1), None);
+        feed_map_with_image(&p, to_attrs, &mut logged, None, Some(&r1), None);
+        replay_with_image(&p, &c.child, &mut logged, Some(&r1), None, None);
         let mut replayed = ViewDirty::for_aliases(p.aliases.len());
-        feed_map(&p, to_attrs, &mut replayed, None, Some(&r1));
+        feed_map_with_image(&p, to_attrs, &mut replayed, None, Some(&r1), None);
         let image = kept_image(c, &kept, None);
-        replay(&p, &c.child, &mut replayed, Some(&image), None);
+        replay_with_image(&p, &c.child, &mut replayed, Some(&image), None, None);
         assert!(!logged.images[a].is_empty());
         assert_eq!(replayed.images, logged.images);
         assert!(logged.cache.under(to_attrs, &fk10).is_empty());
@@ -2269,21 +3104,22 @@ mod tests {
         let mut moved = ViewDirty::for_aliases(p.aliases.len());
         let new_fk: Key = vec![Datum::Int(30)].into();
         let after = kept_image(c, &kept, Some(&new_fk));
-        replay(&p, &c.child, &mut moved, Some(&image), Some(&after));
+        replay_with_image(&p, &c.child, &mut moved, Some(&image), Some(&after), None);
         assert_eq!(moved.images[a].len(), 2);
         assert!(moved.cache.under(to_attrs, &fk10).is_empty());
         assert_eq!(moved.cache.under(to_attrs, &new_fk)[0].fk, new_fk);
         // The link table's kept row replays to its unit (the group) directly.
         let l = &p.cascades[to_link];
         let mut d = ViewDirty::for_aliases(p.aliases.len());
-        feed_map(&p, to_link, &mut d, None, Some(&row(&[4, 10])));
+        feed_map_with_image(&p, to_link, &mut d, None, Some(&row(&[4, 10])), None);
         let kept = d.cache.under(to_link, &fk10)[0].clone();
         let mut r = ViewDirty::for_aliases(p.aliases.len());
-        replay(
+        replay_with_image(
             &p,
             &l.child,
             &mut r,
             Some(&kept_image(l, &kept, None)),
+            None,
             None,
         );
         assert!(
@@ -2408,23 +3244,23 @@ mod tests {
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         // A new row of the level the view does not read: kept, nothing to refresh, skipped.
         assert_eq!(
-            feed_map(&p, to_mid, &mut d, None, Some(&row(&[5, 1]))),
+            feed_map_with_image(&p, to_mid, &mut d, None, Some(&row(&[5, 1])), None),
             Fed::Skipped
         );
         assert!(d.is_empty() && d.cache.rows(to_mid).is_some_and(|r| r.rows.len() == 1));
         // Its parent deleted: the kept mid row replays, but no leaf row is kept under it, so
         // nothing is buffered: skipped, not rebuilt.
         assert_eq!(
-            feed_cascade(&p, to_mid, &mut d, Some(&row(&[1])), None),
+            feed_cascade_with_image(&p, to_mid, &mut d, Some(&row(&[1])), None, None),
             Fed::Skipped
         );
         assert!(d.is_empty() && d.cache.rows(to_mid).unwrap().rows.is_empty());
         // With a kept leaf row below: its units are buffered, recorded.
-        feed_map(&p, to_mid, &mut d, None, Some(&row(&[6, 2])));
-        feed_map(&p, to_leaf, &mut d, None, Some(&row(&[6, 1, 3])));
+        feed_map_with_image(&p, to_mid, &mut d, None, Some(&row(&[6, 2])), None);
+        feed_map_with_image(&p, to_leaf, &mut d, None, Some(&row(&[6, 1, 3])), None);
         assert!(d.is_empty());
         assert_eq!(
-            feed_cascade(&p, to_mid, &mut d, Some(&row(&[2])), None),
+            feed_cascade_with_image(&p, to_mid, &mut d, Some(&row(&[2])), None, None),
             Fed::Recorded
         );
         assert!(!d.is_empty() && !d.rebuild);
@@ -2432,7 +3268,7 @@ mod tests {
         let mut s = ViewDirty::for_aliases(p.aliases.len());
         s.cache = crate::cascade::Cache::seeding();
         assert_eq!(
-            feed_map(&p, to_mid, &mut s, None, Some(&row(&[5, 1]))),
+            feed_map_with_image(&p, to_mid, &mut s, None, Some(&row(&[5, 1])), None),
             Fed::Recorded
         );
     }
@@ -3062,7 +3898,7 @@ mod tests {
         let nulls: Key = vec![Datum::Null].into();
         let kept = |p: &ViewPlan, d: &mut ViewDirty| {
             assert_eq!(
-                feed_map(p, notes, d, None, Some(&full_row(&[1, 10, 5]))),
+                feed_map_with_image(p, notes, d, None, Some(&full_row(&[1, 10, 5])), None),
                 Fed::Skipped,
                 "the child is kept under the old FK (a ready cache is in memory only)"
             );
@@ -3072,12 +3908,13 @@ mod tests {
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         kept(&p, &mut d);
         assert_eq!(
-            feed_cascade(
+            feed_cascade_with_image(
                 &p,
                 notes,
                 &mut d,
                 Some(&full_row(&[10, 1])),
-                Some(&full_row(&[11, 1]))
+                Some(&full_row(&[11, 1])),
+                None,
             ),
             Fed::Recorded
         );
@@ -3091,7 +3928,7 @@ mod tests {
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         kept(&p, &mut d);
         assert_eq!(
-            feed_cascade(&p, notes, &mut d, Some(&full_row(&[10, 1])), None),
+            feed_cascade_with_image(&p, notes, &mut d, Some(&full_row(&[10, 1])), None, None),
             Fed::Recorded
         );
         assert!(
@@ -3140,17 +3977,25 @@ mod tests {
         // left behind.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, subs, &mut d, None, Some(&full_row(&[1, 10, 2, 5]))),
+            feed_map_with_image(
+                &p,
+                subs,
+                &mut d,
+                None,
+                Some(&full_row(&[1, 10, 2, 5])),
+                None
+            ),
             Fed::Skipped
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(
+            feed_cascade_with_image(
                 &p,
                 subs,
                 &mut d,
                 Some(&full_row(&[10, 2])),
-                Some(&null_row(&[None, None]))
+                Some(&null_row(&[None, None])),
+                None,
             ),
             Fed::Recorded
         );
@@ -3163,17 +4008,25 @@ mod tests {
         // kept rows heal them and the whole view must NOT be refreshed.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, subs, &mut d, None, Some(&full_row(&[1, 10, 2, 5]))),
+            feed_map_with_image(
+                &p,
+                subs,
+                &mut d,
+                None,
+                Some(&full_row(&[1, 10, 2, 5])),
+                None
+            ),
             Fed::Skipped
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(
+            feed_cascade_with_image(
                 &p,
                 subs,
                 &mut d,
                 Some(&full_row(&[10, 2])),
-                Some(&null_row(&[Some(11), None]))
+                Some(&null_row(&[Some(11), None])),
+                None,
             ),
             Fed::Recorded
         );
@@ -3187,17 +4040,25 @@ mod tests {
         // vanish, and refreshing the whole view for it would be a spurious cost.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, subs, &mut d, None, Some(&full_row(&[1, 11, 2, 5]))),
+            feed_map_with_image(
+                &p,
+                subs,
+                &mut d,
+                None,
+                Some(&full_row(&[1, 11, 2, 5])),
+                None
+            ),
             Fed::Skipped
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(
+            feed_cascade_with_image(
                 &p,
                 subs,
                 &mut d,
                 Some(&full_row(&[10, 2])),
-                Some(&full_row(&[11, 2]))
+                Some(&full_row(&[11, 2])),
+                None,
             ),
             Fed::Recorded
         );
@@ -3626,6 +4487,819 @@ mod tests {
         assert!(
             d.name_pending.is_empty(),
             "a non-nameable route records nothing to name from the target: {d:?}"
+        );
+    }
+
+    /// A row image of INTEGER slots, all NOT NULL: the shape the layout probes of
+    /// C-01 (#7) measure on the server.
+    fn image_slots(slots: &[i64]) -> BinlogRow {
+        use std::sync::Arc;
+
+        use mysql_async::consts::ColumnType;
+        let cols: Arc<[mysql_async::Column]> = (0..slots.len())
+            .map(|_| mysql_async::Column::new(ColumnType::MYSQL_TYPE_LONG))
+            .collect();
+        BinlogRow::new(
+            slots
+                .iter()
+                .map(|v| Some(BinlogValue::Value(mysql_async::Value::Int(*v))))
+                .collect(),
+            cols,
+        )
+    }
+
+    /// A table of INTEGER columns with column `gen` STORED generated (a VIRTUAL column
+    /// is the same shape with `stored: false`): the catalog shape a MariaDB 11.4+ image
+    /// leaves out.
+    fn generated_table(names: &[&str], gen: usize) -> crate::catalog::TableInfo {
+        use crate::catalog::{Column, Generated};
+        let mut columns = names
+            .iter()
+            .map(|n| Column::simple(n, "int"))
+            .collect::<Vec<_>>();
+        columns[gen].generated = Some(Generated {
+            expr: format!("(`{}` + 1)", names[gen - 1]),
+            stored: false,
+            deps: None,
+        });
+        crate::catalog::TableInfo {
+            schema: "db".into(),
+            name: "t".into(),
+            columns,
+            pk: vec![0],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        }
+    }
+
+    fn slot_value(
+        row: &BinlogRow,
+        image: Option<&ImageMap>,
+        c: usize,
+    ) -> Option<mysql_async::Value> {
+        value_at(row, image, c).and_then(|v| match v {
+            BinlogValue::Value(v) => Some(v.clone()),
+            _ => None,
+        })
+    }
+
+    /// C-01 (#7), the acceptance case: a real column after a VIRTUAL one reads its own
+    /// value through the map. The catalog is (id, name, g VIRTUAL, base, extra) and the
+    /// image carries (id, name, base, extra): the positional read finds `extra` where
+    /// `base` lives, the mapped read finds `base`.
+    #[test]
+    fn value_at_reads_through_the_image_map() {
+        use mysql_async::Value;
+        let t = generated_table(&["id", "name", "g", "base", "extra"], 2);
+        assert_eq!(t.columns.len(), 5);
+        // The image of a MariaDB 11.4+ WORK/DELETE event: id, name, base, extra.
+        let row = image_slots(&[1, 9, 42, 7]);
+        let map = ImageMap::new(vec![0, 1, 3, 4]);
+
+        assert_eq!(
+            Some(Value::Int(42)),
+            slot_value(&row, Some(&map), 3),
+            "base column after a VIRTUAL reads its own value, not the neighbor's"
+        );
+        assert_eq!(
+            Some(Value::Int(7)),
+            slot_value(&row, Some(&map), 4),
+            "the last column keeps its own value too"
+        );
+        assert_eq!(
+            None,
+            slot_value(&row, Some(&map), 2),
+            "the VIRTUAL column is in no image: nothing is read for it"
+        );
+        // Without the map the same read is the neighbour's value or nothing at all:
+        // that is C-01 (#7).
+        assert_eq!(
+            Some(Value::Int(7)),
+            slot_value(&row, None, 3),
+            "unmapped, the positional read is one slot off"
+        );
+        assert_eq!(
+            None,
+            slot_value(&row, None, 4),
+            "and past the end for the column after it"
+        );
+        assert_eq!(t.columns[3].name, "base");
+    }
+
+    /// A column the layout leaves out of the image could have changed without the change
+    /// being visible, so under a map its absence counts as changed (C-01, #7).
+    #[test]
+    fn a_column_the_image_omits_counts_as_changed() {
+        let a = image_slots(&[1, 9, 42, 7]);
+        let b = image_slots(&[1, 9, 42, 7]);
+        let map = ImageMap::new(vec![0, 1, 3, 4]);
+        // Catalog column 2 (the VIRTUAL one) is in no image of this layout.
+        let reads_it = [true, true, true, true, true];
+        let skips_it = [true, true, false, true, true];
+        assert!(
+            !changed_mapped(&b, &a, &skips_it, None),
+            "an identical pair is unchanged when nothing hidden is read"
+        );
+        assert!(
+            !changed_mapped(&b, &a, &skips_it, Some(&map)),
+            "the omitted column is not read: its absence changes nothing"
+        );
+        assert!(
+            !changed_mapped(&b, &a, &reads_it, None),
+            "unmapped, every column is visible: an identical pair is unchanged"
+        );
+        assert!(
+            changed_mapped(&b, &a, &reads_it, Some(&map)),
+            "catalog column 2 is in no image: it could have changed"
+        );
+        let full = ImageMap::new(vec![0, 1, 2, 3, 4]);
+        assert!(
+            !changed_mapped(&b, &a, &reads_it, Some(&full)),
+            "a layout carrying every column compares like the positional one"
+        );
+        let moved = image_slots(&[1, 9, 43, 7]);
+        assert!(
+            changed_mapped(&b, &moved, &skips_it, Some(&map)),
+            "a visible change is still a change"
+        );
+    }
+
+    /// Constant filters are compared at the slots the image really uses (C-01, #7). A
+    /// row that is not a full image passes, as [`ConstFilter::passes`] does.
+    #[test]
+    fn const_filters_read_mapped_slots() {
+        use crate::datum::Datum;
+        let t = generated_table(&["id", "a", "b", "c", "k"], 2);
+        let filters = [ConstFilter {
+            col: 4,
+            values: vec![Datum::Int(42)],
+        }];
+        // A full-width image whose slots the map reorders: catalog 4 lives in slot 3.
+        let row = image_slots(&[1, 5, 6, 42, 9]);
+        let map = ImageMap::new(vec![0, 1, 2, 4, 3]);
+        assert!(
+            const_passes(&filters, &row, &t, Some(&map)),
+            "slot 3 holds the filtered column"
+        );
+        assert!(
+            !const_passes(&filters, &row, &t, None),
+            "unmapped, the same read finds 9 and drops the row"
+        );
+        let partial = image_slots(&[1, 5, 42, 9]);
+        assert!(
+            const_passes(&filters, &partial, &t, Some(&map)),
+            "an image that is not the whole catalog passes, as before"
+        );
+    }
+
+    /// The map route of the #321 regressions (`pinned::reg_cascade_*`): `ent` is the parent of
+    /// a map into `links` and no alias of the view, so only the map knows what a parent change
+    /// moves. The view groups by `pos` too, so the map stores it (a unit column; an aggregated
+    /// one would not be: `MapPlan::cols`), as the regression's view stores its JSON column.
+    /// `ent` carries a STORED generated column after its key, the shape MariaDB >= 11.4 logs out
+    /// of UPDATE/DELETE images. Returns the plan and the map's cascade.
+    fn links_map_plan() -> (ViewPlan, usize) {
+        use std::sync::Arc;
+
+        use crate::analyze::{parse_definition, plan};
+        use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo};
+
+        let col = |n: &str| Column::new(n, "int", "int unsigned", None, None, None, false);
+        let table = |name: &str, columns: Vec<Column>, pk: Vec<usize>, cascades| {
+            let t = TableInfo {
+                schema: "db".into(),
+                name: name.into(),
+                columns,
+                pk,
+                unique_keys: vec![],
+                cascades,
+                is_view: false,
+                view_bases: vec![],
+            };
+            (("db".to_string(), name.to_string()), Arc::new(t))
+        };
+        let mut s = col("s");
+        s.generated = Some(Generated {
+            expr: "(`eid` + 1)".into(),
+            stored: true,
+            deps: Some(vec![0]),
+        });
+        let tables: std::collections::HashMap<_, _> = [
+            table("ent", vec![col("eid"), s], vec![0], vec![]),
+            table(
+                "links",
+                vec![col("gid"), col("eid"), col("pos")],
+                vec![0, 1],
+                vec![ForeignKey {
+                    parent: ("db".into(), "ent".into()),
+                    child_cols: vec![1],
+                    parent_cols: vec!["eid".into()],
+                    on_delete: FkAction::Cascade,
+                    on_update: FkAction::Cascade,
+                }],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let p = plan(
+            &parse_definition(
+                "CREATE VIEW v AS SELECT l.gid, l.pos, COUNT(*) AS n FROM links l \
+                 GROUP BY l.gid, l.pos",
+            )
+            .unwrap(),
+            "db",
+            &tables,
+        )
+        .unwrap();
+        let ci = p
+            .cascades
+            .iter()
+            .position(|c| c.child.1 == "links")
+            .unwrap();
+        assert!(
+            p.cascades[ci]
+                .map
+                .as_ref()
+                .is_some_and(|m| m.cols.contains(&2)),
+            "a map route storing `pos`: {:?}",
+            p.cascades[ci]
+        );
+        (p, ci)
+    }
+
+    fn values_row(vals: Vec<BinlogValue<'static>>) -> BinlogRow {
+        use std::sync::Arc;
+
+        use mysql_async::consts::ColumnType;
+        let cols: Arc<[mysql_async::Column]> = (0..vals.len())
+            .map(|_| mysql_async::Column::new(ColumnType::MYSQL_TYPE_LONG))
+            .collect();
+        BinlogRow::new(vals.into_iter().map(Some).collect(), cols)
+    }
+
+    /// #321 x #7: a child row the map cannot read at a column it stores — a partial JSON diff,
+    /// whose value is not in the event — costs the counted short image, the map's distrust and
+    /// the streamed rebuild, and never replaces the row the map holds, on EVERY layout. The
+    /// reader once handed a MySQL-family table the identity map, and under a map the row was
+    /// filed with that column unread and nothing charged (`pinned::reg_cascade_partial_child_json`,
+    /// red on mysql97 / mysql2610 / percona97: the server logs the cascaded child changes itself
+    /// there, so no `expand` ever looked at the row's `complete`).
+    #[test]
+    fn a_child_row_the_map_cannot_read_is_charged_on_every_layout() {
+        use mysql_async::Value;
+        let (p, ci) = links_map_plan();
+        let int = |v: i64| BinlogValue::Value(Value::Int(v));
+        let full = values_row(vec![int(1), int(5), int(10)]);
+        // The variant is what the rule reads; which column type carries it does not matter.
+        let diff = values_row(vec![int(1), int(5), BinlogValue::JsonDiff(Vec::new())]);
+        let fk: Key = vec![Datum::Int(5)].into();
+        // `None`: what the reader hands a table it never compacts; the identity map: what it
+        // handed a MySQL-family table before.
+        let identity = ImageMap::new(vec![0, 1, 2]);
+        for image in [None, Some(&identity)] {
+            let mut d = ViewDirty::for_aliases(p.aliases.len());
+            feed_map_with_image(&p, ci, &mut d, None, Some(&full), image);
+            assert_eq!(
+                d.cache.under(ci, &fk).len(),
+                1,
+                "{image:?}: the row is kept"
+            );
+            assert_eq!(
+                feed_map_with_image(&p, ci, &mut d, Some(&full), Some(&diff), image),
+                Fed::Recorded,
+                "{image:?}: an unreadable row is recorded, never skipped"
+            );
+            assert!(
+                d.rebuild && d.cache.distrust && d.tally.cascade_short_images == 1,
+                "{image:?}: the counted short image, the distrust and the rebuild: {d:?}"
+            );
+            let kept = d.cache.under(ci, &fk);
+            assert!(
+                kept.len() == 1 && kept[0].complete,
+                "{image:?}: the map still holds the row it could read, not the diff's: {kept:?}"
+            );
+        }
+    }
+
+    /// C-01 (#7): a parent image the server compacted (MariaDB >= 11.4 leaves the STORED `s`
+    /// out of an UPDATE/DELETE image) is read through its map: the key has a slot, so the
+    /// parent change is followed like any other — no short image counted, no distrust, no
+    /// rebuild. Read by catalog positions (#321's `carries`), the same image cannot be told from
+    /// a short one: a STORED column rules every shortening out, so EVERY parent change of such a
+    /// table cost a counted rebuild.
+    #[test]
+    fn a_compacted_parent_image_is_read_through_its_map() {
+        let (p, ci) = links_map_plan();
+        let base_only = ImageMap::new(vec![0]);
+        let parent = image_slots(&[5]);
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        assert_eq!(
+            feed_cascade_with_image(&p, ci, &mut d, Some(&parent), None, Some(&base_only)),
+            Fed::Skipped,
+            "no kept child row under eid 5: nothing to move"
+        );
+        assert!(
+            !d.rebuild && !d.cache.distrust && d.tally.cascade_short_images == 0,
+            "read through the map: {d:?}"
+        );
+        // The same row with no map is a short image of the catalog: #321's answer, unchanged.
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        feed_cascade_with_image(&p, ci, &mut d, Some(&parent), None, None);
+        assert!(d.rebuild && d.cache.distrust && d.tally.cascade_short_images == 1);
+    }
+
+    /// R4 (C-01, #7): tables whose generated columns sit BEFORE the columns the views read. `t`
+    /// is `a`, the STORED `g`, a composite key `(k1, k2)`, a BIGINT UNSIGNED `big`, a DECIMAL
+    /// `amount`, the STORED `s = a + 2` and the STORED `s2 = s + 1`; `u` is a plain partner. A
+    /// base-only UPDATE/DELETE image of `t` (MariaDB 13.0.2 writes them) carries (a, k1, k2,
+    /// big, amount), so every column after `g` sits one slot left of its catalog position, and
+    /// `s` / `s2` are in no slot at all. Returns the plan of `def`.
+    fn shifted_plan(def: &str) -> ViewPlan {
+        use std::sync::Arc;
+
+        use crate::analyze::{parse_definition, plan};
+        use crate::catalog::{Column, Generated, TableInfo};
+
+        let col = |n: &str, dt: &str, ct: &str| Column::new(n, dt, ct, None, None, None, false);
+        let stored = |n: &str, expr: &str, deps: Vec<usize>| {
+            let mut c = col(n, "int", "int");
+            c.generated = Some(Generated {
+                expr: expr.into(),
+                stored: true,
+                deps: Some(deps),
+            });
+            c
+        };
+        let table = |name: &str, columns: Vec<Column>, pk: Vec<usize>| {
+            let t = TableInfo {
+                schema: "db".into(),
+                name: name.into(),
+                columns,
+                pk,
+                unique_keys: vec![],
+                cascades: vec![],
+                is_view: false,
+                view_bases: vec![],
+            };
+            (("db".to_string(), name.to_string()), Arc::new(t))
+        };
+        let tables: std::collections::HashMap<_, _> = [
+            table(
+                "t",
+                vec![
+                    col("a", "int", "int"),
+                    stored("g", "(`a` * 2)", vec![0]),
+                    col("k1", "int", "int"),
+                    col("k2", "int", "int"),
+                    col("big", "bigint", "bigint unsigned"),
+                    col("amount", "decimal", "decimal(10,2)"),
+                    stored("s", "(`a` + 2)", vec![0]),
+                    stored("s2", "(`s` + 1)", vec![6]),
+                ],
+                vec![2, 3],
+            ),
+            table(
+                "u",
+                vec![col("id", "int", "int"), col("name", "int", "int")],
+                vec![0],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        plan(&parse_definition(def).unwrap(), "db", &tables).unwrap()
+    }
+
+    /// The base-only layout of `shifted_plan`'s `t`: (a, k1, k2, big, amount).
+    fn shifted_map() -> ImageMap {
+        ImageMap::new(vec![0, 2, 3, 4, 5])
+    }
+
+    /// A base-only image of `t`: `big` as the binlog decodes a BIGINT UNSIGNED (the bits of an
+    /// i64), `amount` as DECIMAL text.
+    fn shifted_image(a: i64, k1: i64, k2: i64, big: u64, amount: &str) -> BinlogRow {
+        use mysql_async::Value;
+        values_row(vec![
+            BinlogValue::Value(Value::Int(a)),
+            BinlogValue::Value(Value::Int(k1)),
+            BinlogValue::Value(Value::Int(k2)),
+            BinlogValue::Value(Value::Int(big as i64)),
+            BinlogValue::Value(Value::Bytes(amount.as_bytes().to_vec())),
+        ])
+    }
+
+    /// R4: a composite unit positioned after a generated column is read at the slots the map
+    /// gives; by catalog position the same image names `(k2, big)` instead.
+    #[test]
+    fn a_composite_unit_after_a_gap_is_read_through_the_map() {
+        let p =
+            shifted_plan("CREATE VIEW v AS SELECT k1, k2, COUNT(*) AS n FROM t GROUP BY k1, k2");
+        assert_eq!(p.aliases[0].direct_unit.as_deref(), Some(&[2, 3][..]));
+        let (b, a) = (
+            shifted_image(3, 7, 8, 1, "1.00"),
+            shifted_image(3, 7, 9, 1, "1.00"),
+        );
+        let key = |x: i64, y: i64| -> Key { vec![Datum::Int(x), Datum::Int(y)].into() };
+        let mut d = ViewDirty::for_aliases(1);
+        let map = shifted_map();
+        feed_with_image(&p, 0, &mut d, Some(&b), Some(&a), Some(&map));
+        assert!(
+            d.units.len() == 2 && d.units.contains(&key(7, 8)) && d.units.contains(&key(7, 9)),
+            "the old and the new key: {:?}",
+            d.units
+        );
+        assert!(!d.all && !d.rebuild && d.derive.iter().all(KeySet::is_empty));
+        let mut wrong = ViewDirty::for_aliases(1);
+        feed_with_image(&p, 0, &mut wrong, Some(&b), Some(&a), None);
+        assert!(
+            !wrong.units.contains(&key(7, 8)) && !wrong.units.contains(&key(7, 9)),
+            "by position the slots are one off: {:?}",
+            wrong.units
+        );
+    }
+
+    /// R4: a BIGINT UNSIGNED unit past the gap keeps its full range through the map (2^64 - 1
+    /// and 2^63 arrive as the bits of a negative i64); by position the slot is `amount`'s.
+    #[test]
+    fn a_bigint_unsigned_unit_after_a_gap_is_read_through_the_map() {
+        let p = shifted_plan("CREATE VIEW v AS SELECT big, COUNT(*) AS n FROM t GROUP BY big");
+        assert_eq!(p.aliases[0].direct_unit.as_deref(), Some(&[4][..]));
+        let (b, a) = (
+            shifted_image(1, 1, 1, u64::MAX, "1.00"),
+            shifted_image(1, 1, 1, 1 << 63, "1.00"),
+        );
+        let unit = |v: u64| -> Key { vec![Datum::uint(v)].into() };
+        let mut d = ViewDirty::for_aliases(1);
+        feed_with_image(&p, 0, &mut d, Some(&b), Some(&a), Some(&shifted_map()));
+        assert!(
+            d.units.len() == 2
+                && d.units.contains(&unit(u64::MAX))
+                && d.units.contains(&unit(1 << 63)),
+            "{:?}",
+            d.units
+        );
+        let mut wrong = ViewDirty::for_aliases(1);
+        feed_with_image(&p, 0, &mut wrong, Some(&b), Some(&a), None);
+        assert!(!wrong.units.contains(&unit(u64::MAX)), "{:?}", wrong.units);
+    }
+
+    /// R4: a DECIMAL unit, the last base column, is read through the map; by position its slot
+    /// is past the end of the image (NULL).
+    #[test]
+    fn a_decimal_unit_after_a_gap_is_read_through_the_map() {
+        let p =
+            shifted_plan("CREATE VIEW v AS SELECT amount, COUNT(*) AS n FROM t GROUP BY amount");
+        assert_eq!(p.aliases[0].direct_unit.as_deref(), Some(&[5][..]));
+        let (b, a) = (
+            shifted_image(1, 1, 1, 1, "12.50"),
+            shifted_image(1, 1, 1, 1, "0.05"),
+        );
+        let unit = |v: &str| -> Key { vec![Datum::Bytes(v.as_bytes().to_vec())].into() };
+        let mut d = ViewDirty::for_aliases(1);
+        feed_with_image(&p, 0, &mut d, Some(&b), Some(&a), Some(&shifted_map()));
+        assert!(
+            d.units.len() == 2
+                && d.units.contains(&unit("12.50"))
+                && d.units.contains(&unit("0.05")),
+            "{:?}",
+            d.units
+        );
+        let mut wrong = ViewDirty::for_aliases(1);
+        feed_with_image(&p, 0, &mut wrong, Some(&b), Some(&a), None);
+        assert!(
+            wrong.units.is_empty(),
+            "by position the slot is past the image, so the change is not even seen: {:?}",
+            wrong.units
+        );
+    }
+
+    /// C-01 (#7), option 2: a STORED unit no slot holds (`GROUP BY s`, `s = a + 2`) is derived,
+    /// never marked as the whole view. An UPDATE of `a` from 3 to 15 owes groups 5 and 17; the
+    /// image names neither, but it carries `a` before and after, which is what is buffered. A
+    /// DELETE buffers the old `a`. The refresh computes `s` from them with the column's own
+    /// expression and conversion, one statement per chunk.
+    #[test]
+    fn a_stored_unit_the_image_leaves_out_is_derived_from_its_base_columns() {
+        use mysql_async::Value;
+        let p = shifted_plan("CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM t GROUP BY s");
+        assert_eq!(p.aliases[0].direct_unit.as_deref(), Some(&[6][..]));
+        let map = shifted_map();
+        let row = |a: i64| shifted_image(a, 1, 1, 1, "1.00");
+        let base = |a: i64| -> Key { vec![Datum::Int(a)].into() };
+        let mut d = ViewDirty::for_aliases(1);
+        assert_eq!(
+            feed_with_image(&p, 0, &mut d, Some(&row(3)), Some(&row(15)), Some(&map)),
+            Fed::Recorded
+        );
+        assert!(
+            !d.all && !d.rebuild && d.units.is_empty(),
+            "keyed, no whole-view refresh: {d:?}"
+        );
+        assert_eq!(
+            d.derive[0],
+            [base(3), base(15)].into_iter().collect::<KeySet>()
+        );
+        assert_eq!(
+            d.tally.images_marked, 2,
+            "counted as images the refresh resolves"
+        );
+        let mut del = ViewDirty::for_aliases(1);
+        feed_with_image(&p, 0, &mut del, Some(&row(3)), None, Some(&map));
+        assert!(!del.all && !del.rebuild);
+        assert_eq!(del.derive[0], [base(3)].into_iter().collect::<KeySet>());
+        // An update that keeps `a` keeps `s`: one row.
+        let mut same = ViewDirty::for_aliases(1);
+        let moved_key = shifted_image(3, 1, 2, 1, "1.00");
+        feed_with_image(
+            &p,
+            0,
+            &mut same,
+            Some(&row(3)),
+            Some(&moved_key),
+            Some(&map),
+        );
+        assert_eq!(same.derive[0].len(), 1);
+        // The full-catalog INSERT image carries `s` itself and is read as before.
+        let full = values_row(
+            [3, 6, 1, 1, 1, 0, 5, 6]
+                .into_iter()
+                .map(|v| BinlogValue::Value(Value::Int(v)))
+                .collect(),
+        );
+        let mut ins = ViewDirty::for_aliases(1);
+        feed_with_image(&p, 0, &mut ins, None, Some(&full), None);
+        assert!(ins.units.contains(&[Datum::Int(5)]) && ins.derive.iter().all(KeySet::is_empty));
+        // What the refresh runs for the buffered rows.
+        let t = &p.aliases[0].table;
+        let dv = Derivation::of(t, &[6]).unwrap();
+        assert_eq!(dv.cols, vec![0]);
+        let sql = dv.sql(2);
+        let ph = &t.columns[0].param;
+        assert!(
+            sql.starts_with("SELECT ")
+                && sql.contains("`_lv_d`.`a` + 2")
+                && sql.contains("AS SIGNED")
+                && sql.ends_with(&format!(
+                    " FROM (SELECT {ph} AS `a` UNION ALL SELECT {ph}) AS `_lv_d`"
+                )),
+            "{sql}"
+        );
+        let rows = [base(3), base(15)];
+        assert_eq!(
+            dv.params(t, rows.iter()),
+            vec![Value::Int(3), Value::Int(15)]
+        );
+        // A composite target binds its base columns in catalog order, once each.
+        let both = Derivation::of(t, &[6, 2]).unwrap();
+        assert_eq!(both.cols, vec![0, 2]);
+        assert!(both.sql(1).ends_with(&format!(
+            " FROM (SELECT {ph} AS `a`, {ph} AS `k1`) AS `_lv_d`"
+        )));
+        assert_eq!(derive_site(&p, 0).map(|s| s.2), Some(DeriveSink::Units));
+    }
+
+    /// C-01 (#7), option 2 for a lookup alias: a STORED membership column (`ON t.s = u.id`) no
+    /// slot holds is derived with the base columns it reads (membership too), and the computed
+    /// images are looked up as any other.
+    #[test]
+    fn a_stored_membership_column_the_image_leaves_out_is_derived() {
+        let p = shifted_plan(
+            "CREATE VIEW v AS SELECT u.name, COUNT(*) AS n FROM u JOIN t ON t.s = u.id \
+             GROUP BY u.name",
+        );
+        let ti = p.aliases.iter().position(|a| a.table.name == "t").unwrap();
+        let a = &p.aliases[ti];
+        assert!(
+            a.direct_unit.is_none() && p.partial_of(ti).is_none() && p.lineage_of(ti).is_none()
+        );
+        assert_eq!(a.image_cols, vec![0, 6], "`s` and the `a` it reads");
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        let row = |a: i64| shifted_image(a, 1, 1, 1, "1.00");
+        feed_with_image(
+            &p,
+            ti,
+            &mut d,
+            Some(&row(3)),
+            Some(&row(15)),
+            Some(&shifted_map()),
+        );
+        assert!(
+            !d.all && !d.rebuild && d.images.iter().all(KeySet::is_empty),
+            "{d:?}"
+        );
+        let base = |a: i64| -> Key { vec![Datum::Int(a)].into() };
+        assert_eq!(
+            d.derive[ti],
+            [base(3), base(15)].into_iter().collect::<KeySet>()
+        );
+        assert_eq!(
+            derive_site(&p, ti).map(|s| s.2),
+            Some(DeriveSink::Images(ti))
+        );
+        let dv = Derivation::of(&a.table, &a.image_cols).unwrap();
+        let sql = dv.sql(1);
+        assert!(
+            sql.starts_with("SELECT `_lv_d`.`a`, (CAST(")
+                && sql.contains("`_lv_d`.`a` + 2")
+                && sql.ends_with(&format!(
+                    "(SELECT {} AS `a`) AS `_lv_d`",
+                    a.table.columns[0].param
+                )),
+            "the image over (a, s): {sql}"
+        );
+    }
+
+    /// C-01 (#7), option 2 at setup: a STORED column the feed would derive is checked once per
+    /// plan. Computable: built. Read through another generated column, or a lineage key part:
+    /// refused, naming the view, the table, the column and the server. Where no layout leaves a
+    /// STORED column out, nothing is refused.
+    #[test]
+    fn derive_refusal_names_what_cannot_be_derived() {
+        let server = "the server (11.4.8-MariaDB)";
+        let by_s = shifted_plan("CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM t GROUP BY s");
+        assert_eq!(derive_refusal(&by_s, true, server), None);
+        let by_s2 = shifted_plan("CREATE VIEW v2 AS SELECT s2, COUNT(*) AS n FROM t GROUP BY s2");
+        let why = derive_refusal(&by_s2, true, server).expect("s2 reads s");
+        for part in ["`v2`", "`t`.`s2`", server, "#7", "generated column `s`"] {
+            assert!(why.contains(part), "{part} in: {why}");
+        }
+        assert_eq!(derive_refusal(&by_s2, false, server), None);
+        // `t`'s key is (k1, k2), base columns: a select/join view traces `t` by them.
+        let lineage =
+            shifted_plan("CREATE VIEW vl AS SELECT u.id, t.s FROM u JOIN t ON t.k1 = u.name");
+        let ti = lineage
+            .aliases
+            .iter()
+            .position(|a| a.table.name == "t")
+            .unwrap();
+        assert!(lineage.lineage_of(ti).is_some());
+        assert_eq!(derive_refusal(&lineage, true, server), None);
+    }
+
+    /// A lineage alias whose primary key holds a STORED column is refused at setup: no image of
+    /// a base-only layout names the old row's key (no runtime fallback).
+    #[test]
+    fn derive_refusal_refuses_a_stored_lineage_key() {
+        use std::sync::Arc;
+
+        use crate::analyze::{parse_definition, plan};
+        use crate::catalog::{Column, Generated, TableInfo};
+        let col = |n: &str| Column::new(n, "int", "int", None, None, None, false);
+        let mut id = col("id");
+        id.generated = Some(Generated {
+            expr: "(`a` + 1)".into(),
+            stored: true,
+            deps: Some(vec![0]),
+        });
+        let table = |name: &str, columns: Vec<Column>, pk: Vec<usize>| {
+            let t = TableInfo {
+                schema: "db".into(),
+                name: name.into(),
+                columns,
+                pk,
+                unique_keys: vec![],
+                cascades: vec![],
+                is_view: false,
+                view_bases: vec![],
+            };
+            (("db".to_string(), name.to_string()), Arc::new(t))
+        };
+        let tables: std::collections::HashMap<_, _> = [
+            table("w", vec![col("a"), id, col("v")], vec![1]),
+            table("u", vec![col("id"), col("name")], vec![0]),
+        ]
+        .into_iter()
+        .collect();
+        let p = plan(
+            &parse_definition("CREATE VIEW vw AS SELECT u.id, w.v FROM u JOIN w ON w.v = u.name")
+                .unwrap(),
+            "db",
+            &tables,
+        )
+        .unwrap();
+        let wi = p.aliases.iter().position(|a| a.table.name == "w").unwrap();
+        assert!(p.lineage_of(wi).is_some(), "{p:?}");
+        let why = derive_refusal(&p, true, "the server (11.4.8-MariaDB)").expect("refused");
+        for part in ["`vw`", "`w`.`id`", "11.4.8-MariaDB", "key"] {
+            assert!(why.contains(part), "{part} in: {why}");
+        }
+    }
+
+    /// The parent of a cascade whose key is a STORED column (`p.id = a + 1`), and a grouped
+    /// view over the child by its FK: the parent's unit is `id`. Returns the plan and the route.
+    fn stored_parent_plan() -> (ViewPlan, usize) {
+        use std::sync::Arc;
+
+        use crate::analyze::{parse_definition, plan};
+        use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo};
+        let col = |n: &str| Column::new(n, "int", "int", None, None, None, false);
+        let mut id = col("id");
+        id.generated = Some(Generated {
+            expr: "(`a` + 1)".into(),
+            stored: true,
+            deps: Some(vec![0]),
+        });
+        let table = |name: &str, columns: Vec<Column>, pk: Vec<usize>, cascades| {
+            let t = TableInfo {
+                schema: "db".into(),
+                name: name.into(),
+                columns,
+                pk,
+                unique_keys: vec![],
+                cascades,
+                is_view: false,
+                view_bases: vec![],
+            };
+            (("db".to_string(), name.to_string()), Arc::new(t))
+        };
+        let tables: std::collections::HashMap<_, _> = [
+            table("p", vec![col("a"), id, col("note")], vec![1], vec![]),
+            table(
+                "c",
+                vec![col("cid"), col("pid")],
+                vec![0],
+                vec![ForeignKey {
+                    parent: ("db".into(), "p".into()),
+                    child_cols: vec![1],
+                    parent_cols: vec!["id".into()],
+                    on_delete: FkAction::Cascade,
+                    on_update: FkAction::Cascade,
+                }],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let p = plan(
+            &parse_definition("CREATE VIEW vc AS SELECT pid, COUNT(*) AS n FROM c GROUP BY pid")
+                .unwrap(),
+            "db",
+            &tables,
+        )
+        .unwrap();
+        let ci = p
+            .cascades
+            .iter()
+            .position(|c| c.parent.name == "p")
+            .unwrap();
+        (p, ci)
+    }
+
+    /// C-01 (#7), option 2 for a cascade: the parent's STORED key is in no slot of its base-only
+    /// images, so the old key of a DELETE and both keys of a key UPDATE are buffered as `a` and
+    /// computed at refresh; an UPDATE that keeps `a` keeps the key and moves nothing (exact,
+    /// from the base column the key is computed from). Never NULL read from an absent slot.
+    #[test]
+    fn a_stored_parent_key_is_derived_for_its_cascade() {
+        let (p, ci) = stored_parent_plan();
+        let c = &p.cascades[ci];
+        assert!(
+            !c.derived && c.unit_from_parent.as_deref() == Some(&[1][..]),
+            "{c:?}"
+        );
+        let site = p.aliases.len() + ci;
+        assert_eq!(derive_site(&p, site).map(|s| s.2), Some(DeriveSink::Units));
+        assert_eq!(derive_refusal(&p, true, "the server"), None);
+        let map = ImageMap::new(vec![0, 2]);
+        let base = |a: i64| -> Key { vec![Datum::Int(a)].into() };
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        feed_cascade_with_image(
+            &p,
+            ci,
+            &mut d,
+            Some(&image_slots(&[4, 0])),
+            None,
+            Some(&map),
+        );
+        assert!(!d.all && !d.rebuild && d.units.is_empty(), "{d:?}");
+        assert_eq!(d.derive[site], [base(4)].into_iter().collect::<KeySet>());
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        assert_eq!(
+            feed_cascade_with_image(
+                &p,
+                ci,
+                &mut d,
+                Some(&image_slots(&[4, 0])),
+                Some(&image_slots(&[4, 9])),
+                Some(&map)
+            ),
+            Fed::Skipped,
+            "`a` kept: the key did not move"
+        );
+        assert_eq!(
+            feed_cascade_with_image(
+                &p,
+                ci,
+                &mut d,
+                Some(&image_slots(&[4, 0])),
+                Some(&image_slots(&[6, 0])),
+                Some(&map)
+            ),
+            Fed::Recorded
+        );
+        assert_eq!(
+            d.derive[site],
+            [base(4), base(6)].into_iter().collect::<KeySet>()
         );
     }
 }

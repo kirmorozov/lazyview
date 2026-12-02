@@ -3076,10 +3076,12 @@ fn reg_cascade_partial_child_json() {
         ensure!(
             d.full_rebuilds <= want + 1
                 && s.cascade_short_images - s0.cascade_short_images == want
-                && s.whole_view_refreshes - s0.whole_view_refreshes <= want + 2,
+                && s.whole_view_refreshes - s0.whole_view_refreshes <= want + 2
+                && d.image_refusals == 0,
             "a partial JSON child update cost more rebuilds than the two its unreadable row and \
-             its distrusted parent change pay, was not counted, or refreshed the whole view \
-             beyond one per flush: {s:?} {}",
+             its distrusted parent change pay, was not counted, refreshed the whole view beyond \
+             one per flush, or was refused as an image layout (#7: a table whose images are the \
+             catalog has none to refuse): {s:?} {}",
             fmt_snapshot(&d)
         );
         ctx.log(format!(
@@ -3140,10 +3142,11 @@ fn reg_cascade_short_image_minimal() {
         ensure!(
             d.full_rebuilds <= 1
                 && s.cascade_short_images - s0.cascade_short_images >= 1
-                && s.whole_view_refreshes - s0.whole_view_refreshes <= 3,
+                && s.whole_view_refreshes - s0.whole_view_refreshes <= 3
+                && d.image_refusals == 0,
             "a MINIMAL child update and the parent delete that took it cost more than the one \
-             counted short image and the one rebuild its distrusted map pays, or more than one \
-             whole-view refresh per flush: {s:?} {}",
+             counted short image and the one rebuild its distrusted map pays, more than one \
+             whole-view refresh per flush, or an image-layout refusal: {s:?} {}",
             fmt_snapshot(&d)
         );
         // (2) A cascade parent in a MINIMAL image: its key is there and the rest is not, so the
@@ -3166,9 +3169,10 @@ fn reg_cascade_short_image_minimal() {
         ensure!(
             d.full_rebuilds <= 1
                 && s.cascade_short_images - s0.cascade_short_images >= 2
-                && s.whole_view_refreshes - s0.whole_view_refreshes <= 6,
-            "a MINIMAL parent key update cost a rebuild, went uncounted, or cost more than one \
-             whole-view refresh per flush: {s:?} {}",
+                && s.whole_view_refreshes - s0.whole_view_refreshes <= 6
+                && d.image_refusals == 0,
+            "a MINIMAL parent key update cost a rebuild, went uncounted, cost more than one \
+             whole-view refresh per flush, or an image-layout refusal: {s:?} {}",
             fmt_snapshot(&d)
         );
         // (3) NOBLOB: the image of a child update leaves the TEXT column out, which no route
@@ -3197,10 +3201,12 @@ fn reg_cascade_short_image_minimal() {
         ensure!(
             d.full_rebuilds <= 1
                 && s.cascade_short_images - s0.cascade_short_images >= 3
-                && s.whole_view_refreshes - s0.whole_view_refreshes <= 9,
+                && s.whole_view_refreshes - s0.whole_view_refreshes <= 9
+                && d.image_refusals == 0,
             "a NOBLOB child update and the parent delete that took it cost more than the one \
-             counted short image and the one rebuild its distrusted map pays, or more than one \
-             whole-view refresh per flush: {s:?} {}",
+             counted short image and the one rebuild its distrusted map pays, more than one \
+             whole-view refresh per flush, or an image-layout refusal (#7: an image that leaves \
+             a TEXT column out is a short image, not a layout): {s:?} {}",
             fmt_snapshot(&d)
         );
         ctx.log(format!(

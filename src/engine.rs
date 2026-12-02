@@ -21,10 +21,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::accumulate::{
-    self, extend_partial, feed, feed_cascade, feed_map, Fed, KeySet, UnitChunk, UnitSet, ViewDirty,
+    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
+    KeySet, UnitChunk, UnitSet, ViewDirty,
 };
 use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, Item, Position};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::cascade;
 use crate::catalog::{Catalog, TableInfo, TableRef};
 use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
@@ -41,7 +42,6 @@ use crate::supervisor::{self, Supervisor};
 use crate::target;
 use mysql_async::binlog::events::{Event, EventData};
 use mysql_async::binlog::row::BinlogRow;
-use mysql_async::binlog::value::BinlogValue;
 
 /// The once-a-minute clocks of the `Engine::core_events` warnings (guard R1 c; one per warning).
 static LAST_UNKNOWN: AtomicU64 = AtomicU64::new(0);
@@ -1606,6 +1606,11 @@ struct TableNeed {
     /// presence lets an `Alias` feed's unit keys be read from the image (both images of an
     /// UPDATE) — `None` where a short image can only be answered with the whole-view refresh.
     units: Box<[Option<Box<[u16]>>]>,
+    /// C-01 (#7): per catalog column, whether a layout this server logs leaves it out (its
+    /// generated columns, `source::image_layouts`); `None` where no layout leaves anything out.
+    /// An image side whose absent columns are all such is a layout compaction, which the
+    /// reader's image map reconciles and the feeds read through: not a short image.
+    omittable: Option<Box<[bool]>>,
 }
 
 /// `rebuild_routes`' accumulator per table; its `units` is pushed exactly where the table's
@@ -1614,9 +1619,31 @@ struct TableNeed {
 struct NeedAcc {
     reads: Option<usize>,
     units: Vec<Option<Box<[u16]>>>,
+    /// See [`TableNeed::omittable`]; `Some(None)` once two plans disagreed on the table's shape
+    /// (an ALTER between their catalog reads): then no column counts as omittable.
+    omittable: Option<Option<Box<[bool]>>>,
 }
 
 impl NeedAcc {
+    /// C-01 (#7): records which columns of the table (as one plan's catalog read describes it) a
+    /// layout of this server leaves out. Plans that disagree on the shape keep none.
+    fn omits(&mut self, columns: &[crate::catalog::Column], layouts: &[source::Skip]) {
+        let base = layouts.contains(&source::Skip::Base);
+        let non_virtual = layouts.contains(&source::Skip::NonVirtual);
+        if !base && !non_virtual {
+            return;
+        }
+        let mask: Box<[bool]> = columns
+            .iter()
+            .map(|c| c.generated.as_ref().is_some_and(|g| base || !g.stored))
+            .collect();
+        match &self.omittable {
+            None => self.omittable = Some(Some(mask)),
+            Some(Some(m)) if *m == mask => {}
+            Some(_) => self.omittable = Some(None),
+        }
+    }
+
     /// Widens the read prefix to `c`: an image that stops below it cannot be read by position.
     fn read(&mut self, c: usize) {
         self.reads = Some(self.reads.map_or(c, |r| r.max(c)));
@@ -1688,7 +1715,15 @@ fn unit_cols(plan: &ViewPlan, ai: usize) -> Option<Box<[u16]>> {
         .then(|| cols.iter().map(|&c| c as u16).collect())
 }
 
-type XaRow = (TableRef, Option<BinlogRow>, Option<BinlogRow>);
+/// C-01 (#7): the row kind travels with the staged row: at XA COMMIT the image
+/// layout is resolved per (table, kind), the same resolution the live rows event
+/// got (an INSERT's full image and an UPDATE's base-only image differ).
+type XaRow = (
+    TableRef,
+    binlog::RowsKind,
+    Option<BinlogRow>,
+    Option<BinlogRow>,
+);
 /// An XA transaction read from the binlog; its rows are applied at XA COMMIT.
 struct XaTxn {
     /// The cursor before it (replaying from there re-reads its rows); `Cursor::is_some`
@@ -1713,6 +1748,185 @@ struct XaTxn {
 /// An XA transaction left prepared longer than this stops holding back the saved position
 /// (with a warning): its rows stay in memory, but a restart cannot re-read them anymore.
 const XA_PIN_MAX: Duration = Duration::from_secs(3600);
+
+/// One table's refused-row-image decision (C-01 #7, guard R1): the engine's side of the
+/// reader's `TableMaps` memo (src/binlog/stream.rs), which it mirrors on purpose.
+struct ImageRefusal {
+    /// The shape the reader had reconciled this table's layouts from when the decision was
+    /// made — `(TABLE_MAP width, catalog fingerprint)`,
+    /// [`crate::binlog::BinlogReader::image_map_shape`] — or `None` once the re-read that
+    /// decision owed has been taken ([`ImageRefusals::release`]): the same table refusing
+    /// again is then a new decision. Under one shape the memo answers every width it has no
+    /// layout for the same way (refuse the rows, re-read the source), which is why the width
+    /// of the image is not part of this key: the question is the shape, not the width.
+    shape: Option<(u64, u64)>,
+    /// The clock behind this table's one-a-minute WARN (`accumulate::warn_throttled`). It
+    /// survives a release on purpose: a table that keeps being refused keeps one line a
+    /// minute, not one line per re-read.
+    warned: AtomicU64,
+}
+
+/// The refused-row-image latch of [`Engine::drop_unreadable`]: one entry per table whose
+/// images the reader answers with no layout. Bounded by the tables of the run that sit
+/// outside every candidate layout — in practice none, and one entry is two `String`s and a
+/// few bytes — because the decision it carries must outlive the event that asked for it:
+/// rows events keep arriving for a table the catalog has not caught up with, and each of
+/// them would otherwise pay the WARN and the marking again (the owner's rule: nothing added
+/// per binlog event, and an incremental view never falls back to a rebuild per event).
+#[derive(Default)]
+struct ImageRefusals {
+    decided: HashMap<TableRef, ImageRefusal>,
+}
+
+impl ImageRefusals {
+    /// Whether refusing `key`'s images under `shape` is a question this run has already
+    /// answered and is still owed the answer for: the versions that read the table were
+    /// marked for their re-read and none has taken it yet. `true` means the caller drops this
+    /// event's rows and decides, counts and logs nothing (R1).
+    fn holds(&self, key: &TableRef, shape: (u64, u64)) -> bool {
+        self.decided
+            .get(key)
+            .is_some_and(|r| r.shape == Some(shape))
+    }
+
+    /// Records that `key`'s refusal under `shape` has been answered, keeping the WARN clock an
+    /// earlier answer of this table left behind. An entry under another `shape` is a new
+    /// disagreement — a DDL reconciled the table against another catalog, or a catalog that
+    /// answered again un-poisoned it — and this is where it replaces the old one.
+    fn latch(&mut self, key: &TableRef, shape: (u64, u64)) {
+        match self.decided.get_mut(key) {
+            Some(r) => r.shape = Some(shape),
+            None => {
+                self.decided.insert(
+                    key.clone(),
+                    ImageRefusal {
+                        shape: Some(shape),
+                        warned: AtomicU64::new(0),
+                    },
+                );
+            }
+        }
+    }
+
+    /// The refused-image WARN of one table, at most one a minute on its own clock. A refused
+    /// table that keeps streaming is one line, not one per rows event.
+    fn warn(&self, key: &TableRef, why: &str) {
+        if let Some(r) = self.decided.get(key) {
+            crate::accumulate::warn_throttled(&r.warned, || {
+                warn!(
+                    table = %format!("{}.`{}`", key.0, key.1),
+                    "row images refused: {why}; the views that read the table re-read their source"
+                );
+            });
+        }
+    }
+
+    /// Opens the latch of every table `plan` reads: the version that began its round IS the
+    /// re-read those refusals were answered with, so the next refused event of such a table is
+    /// a new decision — its rows are changes that fresh read did not see. Only the answer is
+    /// cleared, never the entry: the WARN clock stays, so a table that keeps being refused
+    /// stays at one line a minute. Called from the two sites that take a version's dirty
+    /// buffer (`live_begin`, `finish_next`); free while nothing is latched.
+    fn release(&mut self, plan: &ViewPlan) {
+        if self.decided.is_empty() {
+            return;
+        }
+        for (t, r) in self.decided.iter_mut() {
+            if plan_reads_table(plan, t) {
+                r.shape = None;
+            }
+        }
+    }
+
+    /// The latch of one table, for the unit test that pins one decision per stream: `None` =
+    /// nothing latched (no entry, or released and waiting for the next refused event).
+    #[cfg(test)]
+    fn latched(&self, key: &TableRef) -> Option<(u64, u64)> {
+        self.decided.get(key).and_then(|r| r.shape)
+    }
+
+    /// The time of `key`'s last refused-image WARN, `0` where none has been logged: one
+    /// advance is one line (the test's way of counting the throttled WARN).
+    #[cfg(test)]
+    fn warned_at(&self, key: &TableRef) -> u64 {
+        self.decided
+            .get(key)
+            .map_or(0, |r| r.warned.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Whether `plan` reads `t` — as a source table or as the parent of a cascade: the two ways a
+/// view loses a change when the rows events of one table stop being applied to it.
+fn plan_reads_table(plan: &ViewPlan, t: &TableRef) -> bool {
+    plan.tables.contains(t)
+        || plan.cascades.iter().any(|c| {
+            (c.parent.schema.as_str(), c.parent.name.as_str()) == (t.0.as_str(), t.1.as_str())
+        })
+}
+
+/// C-01 (#7): mark every version that reads `key` — live or building — for a whole-source
+/// re-read: the rows of the refused event are lost to it, and only a fresh read of the source
+/// recovers the change (the same re-read an unreliable source or a DDL window already costs a
+/// view, and the same one `accumulate` charges an image it cannot read). Returns how many
+/// versions the marking charged.
+fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Position) -> usize {
+    let mut marked = 0;
+    for s in slots.iter_mut() {
+        for (p, d, v) in s
+            .live
+            .iter_mut()
+            .map(|l| (&l.plan, &mut l.dirty, &mut l.since))
+            .chain(
+                s.next
+                    .iter_mut()
+                    .map(|n| (&n.plan, &mut n.dirty, &mut n.since)),
+            )
+        {
+            if plan_reads_table(p, key) {
+                d.rebuild = true;
+                d.all = true;
+                v.get_or_insert_with(|| since.clone());
+                marked += 1;
+            }
+        }
+    }
+    marked
+}
+
+/// C-01 (#7): the answer one refused rows event earns — decide once, warn throttled, mark the
+/// readers for their one re-read. Free over the four things it touches so the unit test drives
+/// N refused events through the same code [`Engine::drop_unreadable`] runs. Returns whether
+/// this event asked a question that had not been asked yet.
+fn answer_refusal(
+    refusals: &mut ImageRefusals,
+    slots: &mut [Slot],
+    metrics: &Metrics,
+    first_dirty: &mut Option<Instant>,
+    key: &TableRef,
+    shape: (u64, u64),
+    why: &str,
+    since: &Position,
+) -> bool {
+    if refusals.holds(key, shape) {
+        // The same disagreement, still owed the re-read that answered it: the rows of this
+        // event are dropped (never read by guessed positions) and that is the whole cost.
+        return false;
+    }
+    if mark_reads_table(slots, key, since) == 0 {
+        // Nothing of this run reads the table (a route that outlived its view, say): nothing
+        // is owed, so nothing is latched, counted or logged — the next refused event asks
+        // again, rather than being swallowed by a latch that never marked anyone.
+        return false;
+    }
+    refusals.latch(key, shape);
+    refusals.warn(key, why);
+    // One count per decision, never per event: the operator's signal that a table's images sit
+    // outside every layout this server logs, counted as the engine had to answer it — not as
+    // the rows it dropped.
+    Metrics::add(&metrics.image_refusals, 1);
+    first_dirty.get_or_insert_with(Instant::now);
+    true
+}
 
 /// A chained view reads a lazyview table that another definition will create but that is not
 /// built yet: the view is planned once that upstream table is swapped in.
@@ -2030,6 +2244,10 @@ struct Engine {
     caps: SourceCaps,
     /// The server's `VERSION()` (the source's planning rules read it, see `refuse_for_source`).
     server_version: String,
+    /// C-01 (#7): the layouts this server logs a row image in (`source::image_layouts` of
+    /// `flavor` and `server_version`, fixed for the run like them), read where the TABLE_MAP
+    /// handler decides whether a table owes the reader a reconciliation at all.
+    image_layouts: &'static [source::Skip],
     /// Source reads: lookups, refresh SELECTs, catalog.
     src: Conn,
     /// Metadata writes on the source.
@@ -2074,6 +2292,12 @@ struct Engine {
     /// rows between that DDL and the next one were decoded with a layout that may be a later
     /// one's. Empty (and free per event) outside such a window; see [`Engine::swap_in_place`].
     readahead: HashMap<TableRef, bool>,
+    /// C-01 (#7), R1: the refused-row-image decisions made so far, one entry per table whose
+    /// images sit outside every layout this server logs — the engine's mirror of the reader's
+    /// `TableMaps` memo, so a stream of such images costs one decision instead of one per rows
+    /// event (see [`Engine::drop_unreadable`]). Empty, and one `HashMap` check per refusal, on
+    /// the path that reads an image it *can* read.
+    image_refusals: ImageRefusals,
     /// XA transaction being read: (xid, position before it, rows of routed tables).
     xa_current: Option<(String, XaTxn)>,
     /// Prepared XA transactions awaiting XA COMMIT / ROLLBACK.
@@ -2348,6 +2572,7 @@ fn units_bytes(units: &UnitSet, partial: &[UnitSet]) -> usize {
 fn buffer_bytes(d: &ViewDirty) -> usize {
     units_bytes(&d.units, &d.partial)
         + (d.images.iter().map(HashSet::len).sum::<usize>()
+            + d.derive.iter().map(HashSet::len).sum::<usize>()
             + d.marks.len()
             + d.holds.len()
             + d.name_pending.len())
@@ -2722,14 +2947,21 @@ async fn server_identity(
 
 /// Whether an UPDATE changed any column marked in `cols`. Images that are not full rows
 /// (`binlog_row_image` other than FULL) count as changed; so do partial JSON updates.
-fn columns_changed(before: &BinlogRow, after: &BinlogRow, cols: &[bool]) -> bool {
-    if before.len() != cols.len() || after.len() != cols.len() {
-        return true;
-    }
-    cols.iter().enumerate().any(|(c, &read)| {
-        read && (before.as_ref(c) != after.as_ref(c)
-            || matches!(after.as_ref(c), Some(BinlogValue::JsonDiff(_))))
-    })
+/// C-01 (#7): a full image is as wide as its layout — the catalog unmapped, the map under a
+/// compacted layout — and the columns are compared by the feeds' one comparator,
+/// [`accumulate::changed_mapped`]: by position with no map (main's comparator), at the slots
+/// the image really uses under one, where a marked column the layout leaves out counts as
+/// changed (its change could be invisible in the image).
+fn columns_changed(
+    before: &BinlogRow,
+    after: &BinlogRow,
+    cols: &[bool],
+    image: Option<&ImageMap>,
+) -> bool {
+    let width = image.map_or(cols.len(), ImageMap::len);
+    before.len() != width
+        || after.len() != width
+        || accumulate::changed_mapped(before, after, cols, image)
 }
 
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
@@ -3483,7 +3715,7 @@ impl Engine {
         // The one total every byte budget was derived from, and where it came from (the line an
         // operator reads when comparing the container's limit with the buffers, review N-06).
         info!("{}", cfg.mem.summary());
-        let dedup = crate::exec::Dedup::new(
+        let mut dedup = crate::exec::Dedup::new(
             zero.clone(),
             cfg.batch_max_keys.max(1),
             cfg.query_chunk.max(1),
@@ -3491,11 +3723,17 @@ impl Engine {
             // reading (dedup::over_bound), never allocates past it.
             cfg.mem.dedup_max_bytes,
         );
+        // C-01 (#7): on a server that logs generated columns out of its row images, a plan
+        // reading past the first of them cannot be served by the core, whose consumer indexes
+        // an image by catalog position: `Dedup::layout_refusal` keeps such a plan on the
+        // viewplan executor, which reads the images through the reader's image map.
+        dedup.set_image_layouts(source::image_layouts(info.flavor, &info.version));
         // The lag bound's policy travels to the executor with the other budgets: the arm
         // `LAZYVIEW_LAG_OVER_BUDGET` names, what ONE target behind may hold, and how long the
         // engine holds a behind target's keys at all. The binlog reader loop has no branch on it
         // (guard S4); `lag_overflow` is the only place that reads the arm.
-        let mut dedup = dedup;
+        // (The merge kept HEAD's `let mut dedup` binding, so main's `let mut dedup = dedup;`
+        // rebind is not needed: both setters run on the same mutable binding.)
         dedup.set_lag_policy(crate::exec::LagPolicy {
             arm: cfg.lag_over_budget,
             target_bytes: cfg.mem.lag_target_bytes,
@@ -3517,6 +3755,7 @@ impl Engine {
             flavor: info.flavor,
             caps: info.flavor.detect(),
             server_version: info.version.clone(),
+            image_layouts: source::image_layouts(info.flavor, &info.version),
             src,
             meta: meta_conn,
             targets,
@@ -3532,6 +3771,7 @@ impl Engine {
             table_ids: HashMap::new(),
             shapes: HashMap::new(),
             readahead: HashMap::new(),
+            image_refusals: ImageRefusals::default(),
             xa_current: None,
             xa_pending: HashMap::new(),
             defs_dirty: false,
@@ -4144,7 +4384,9 @@ impl Engine {
 
     /// Refuses an incremental plan that the source cannot maintain from its row images
     /// ([`source::plan_refusal`], per flavor and server version). Full-refresh plans re-read the
-    /// source and are never refused here.
+    /// source and are never refused here. C-01 (#7) adds the cascade-map arm
+    /// ([`crate::exec::Dedup::map_refusal`]): one decision per plan, beside the layout decision
+    /// that keeps core plans off positional image reads, never re-decided per row.
     fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
@@ -4155,6 +4397,21 @@ impl Engine {
             {
                 bail!("{why}");
             }
+        }
+        if let Some(why) = crate::exec::Dedup::map_refusal(plan, self.image_layouts) {
+            bail!("{why}");
+        }
+        // C-01 (#7): a STORED generated column a layout leaves out is computed at refresh from
+        // the base columns the image carries (`accumulate::Derivation`); a plan that would need
+        // it where no exact computation exists, or where no refresh comes in between (a lineage
+        // key, a cascade map's parent key), is refused here, once, naming the column.
+        let stored_omitted = self.image_layouts.contains(&source::Skip::Base);
+        if let Some(why) = crate::accumulate::derive_refusal(
+            plan,
+            stored_omitted,
+            &format!("the server ({})", self.server_version),
+        ) {
+            bail!("{why}");
         }
         Ok(())
     }
@@ -5770,7 +6027,9 @@ impl Engine {
                     for (ai, a) in plan.aliases.iter().enumerate() {
                         let t = (a.table.schema.clone(), a.table.name.clone());
                         core_reads.entry(t.clone()).or_default().push((si, next));
-                        needs.entry(t).or_default().read_alias(plan, ai);
+                        let nd = needs.entry(t).or_default();
+                        nd.read_alias(plan, ai);
+                        nd.omits(&a.table.columns, self.image_layouts);
                     }
                     continue;
                 }
@@ -5796,6 +6055,7 @@ impl Engine {
                             .entry((a.table.schema.clone(), a.table.name.clone()))
                             .or_default();
                         nd.read_alias(plan, ai);
+                        nd.omits(&a.table.columns, self.image_layouts);
                         // Only a unit-based (incremental) Alias feed can name its units from
                         // the image; a Global view's answer to any short image is its single
                         // whole-view refresh (`mark_all`).
@@ -5846,6 +6106,7 @@ impl Engine {
                     // (copy-set code): require every stored one, and answer a short image with
                     // the whole-view refresh.
                     nd.read_shape(&c.parent.columns);
+                    nd.omits(&c.parent.columns, self.image_layouts);
                     nd.units.push(None);
                 }
                 for (ci, c) in plan
@@ -5861,6 +6122,7 @@ impl Engine {
                     });
                     let nd = needs.entry(c.child.clone()).or_default();
                     nd.read_shape(&c.child_table.columns);
+                    nd.omits(&c.child_table.columns, self.image_layouts);
                     nd.units.push(None);
                 }
             }
@@ -5883,6 +6145,7 @@ impl Engine {
                     Arc::new(TableNeed {
                         reads: a.reads,
                         units: a.units.into_boxed_slice(),
+                        omittable: a.omittable.flatten(),
                     }),
                 )
             })
@@ -7246,6 +7509,43 @@ impl Engine {
                         src = self.dedup.core.source(&key, Some(columns as usize));
                     }
                 }
+                // C-01 (#7): reconcile this table's image layouts against the
+                // catalog — cold path, once per (table, layout): the reader turns
+                // image slots into catalog ordinals for every slot-indexed reader
+                // (`accumulate::value_at` and friends). The TABLE_MAP of every
+                // later transaction of an unchanged table hits the reader's memo
+                // and passes here without the catalog lookup or a rebuild (R3):
+                // only a DDL (which drops the entry) or a new table-map shape
+                // reaches the catalog again. A table no view reads gets no
+                // map (identity), and the core never reads one it cannot index:
+                // `Dedup::layout_refusal` keeps a plan that reads past a generated
+                // column on the viewplan executor, which maps its images.
+                // Only a server that can compact an image owes a reconciliation: where
+                // every layout is the catalog (the MySQL family, MariaDB < 11.4) the
+                // reader stays main's positional reader — no catalog lookup, no memo,
+                // no refusal — and a short image is the C-02 guard's and #321's
+                // question, as it always was. One slice test of at most three entries.
+                if (route.is_some() || src.is_some())
+                    && self.image_layouts.iter().any(|&s| s != source::Skip::None)
+                    && !reader.image_maps_reconciled(&key, columns)
+                {
+                    let cands = self.image_layouts;
+                    match self.table_info(&key).await {
+                        Ok(Some(info)) => {
+                            if let Err(e) =
+                                reader.set_image_maps(key.clone(), &info, columns, cands)
+                            {
+                                warn!(
+                                    "row image map for `{}`.`{}` refused: {e} (issue #7): its rows \
+                                   events are refused until the table reconciles",
+                                    key.0, key.1
+                                );
+                            }
+                        }
+                        // No catalog: the rows are refused rather than guessed.
+                        Ok(None) | Err(_) => reader.poison_image_maps(key.clone()),
+                    }
+                }
                 self.table_ids.insert(table_id, (key, route, src, need));
             }
             Item::Rows {
@@ -7305,7 +7605,7 @@ impl Engine {
                             let rows = reader.rows(table_id, &event)?;
                             xa.bytes += rows.len() * KEY_BYTES;
                             xa.rows
-                                .extend(rows.into_iter().map(|(b, a)| (key.clone(), b, a)));
+                                .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
                         } else {
                             xa.other_tables.insert(key);
                         }
@@ -7379,15 +7679,35 @@ impl Engine {
                     }
                 }
                 let rows = reader.rows(table_id, &event)?;
+                // C-01 (#7): resolve the image layout once per rows event; an image of a
+                // width no layout the server can log has is never read by guessed positions
+                // — by either executor, since both would be wrong — and the views that read
+                // the table re-read their source rather than lose the change: once per
+                // (table, reconciled shape), not once per event (see `Self::drop_unreadable`).
+                let image = if route.is_some() || src.is_some() {
+                    match Self::rows_image(reader, &key, &rows) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            self.drop_unreadable(reader, &key, &e.to_string(), &since);
+                            if let Some((_, xa)) = self.xa_current.as_mut() {
+                                // The buffered rows must not be re-fed at COMMIT either.
+                                xa.other_tables.insert(key.clone());
+                            }
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Some(route) = &route {
-                    self.feed_rows(route, &rows, &since);
+                    self.feed_rows(route, &rows, image.as_ref(), &since);
                 }
                 if let Some(s) = &src {
                     self.feed_core(s, &rows, None, route.is_none());
                 }
                 if let Some((_, xa)) = self.xa_current.as_mut() {
                     xa.rows
-                        .extend(rows.into_iter().map(|(b, a)| (key.clone(), b, a)));
+                        .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
                 }
             }
             Item::XaStart { xid } => {
@@ -7443,7 +7763,7 @@ impl Engine {
                             // rows waited for the next transaction to end, which an idle source
                             // never sends: the view never showed the commit and the position it
                             // reports stayed pinned at the transaction's start (#319).
-                            self.xa_committed(&xid, xa);
+                            self.xa_committed(reader, &xid, xa)?;
                         }
                         self.end_txn(pos);
                     }
@@ -7529,6 +7849,18 @@ impl Engine {
                 let tables = effects.tables;
                 if !tables.is_empty() {
                     tracing::trace!(%query, "statement affects tables {tables:?}");
+                    // C-01 (#7): a DDL boundary — a layout reconciled against the
+                    // old catalog must never be applied to the new one; the next
+                    // TABLE_MAP reconciles against the new catalog. A `(db, "*")`
+                    // effect (a dropped or unanalysable database) drops the memo
+                    // entirely, the way `on_tables_changed` clears the catalog.
+                    for t in &tables {
+                        if t.1 == "*" {
+                            reader.forget_all_image_maps();
+                            break;
+                        }
+                        reader.forget_image_maps(t);
+                    }
                     self.on_tables_changed(&tables, effects.rows_kept, &before)
                         .await;
                     if first_keyword(&query).eq_ignore_ascii_case("TRUNCATE") {
@@ -7638,18 +7970,35 @@ impl Engine {
     }
 
     /// XA COMMIT of a transaction read in this run: its rows become visible now.
-    fn xa_committed(&mut self, xid: &str, xa: XaTxn) {
-        let mut by_table: Vec<(TableRef, Vec<(Option<BinlogRow>, Option<BinlogRow>)>)> = Vec::new();
-        for (t, b, a) in xa.rows {
+    fn xa_committed(&mut self, reader: &BinlogReader, xid: &str, xa: XaTxn) -> Result<()> {
+        let mut by_table: Vec<(
+            TableRef,
+            binlog::RowsKind,
+            Vec<(Option<BinlogRow>, Option<BinlogRow>)>,
+        )> = Vec::new();
+        for (t, kind, b, a) in xa.rows {
             match by_table.last_mut() {
-                Some((lt, v)) if *lt == t => v.push((b, a)),
-                _ => by_table.push((t, vec![(b, a)])),
+                Some((lt, lk, v)) if *lt == t && *lk == kind => v.push((b, a)),
+                _ => by_table.push((t, kind, vec![(b, a)])),
             }
         }
-        for (t, rows) in by_table {
+        for (t, _kind, rows) in by_table {
             if let Some(route) = self.routes.get(&t).cloned() {
                 self.mark_any(&route, &xa.start.to_position());
-                self.feed_rows(&route, &rows, &xa.start.to_position());
+                // C-01 (#7): the staged rows decode under the layout they were
+                // read with; resolve it again (the map outlives the transaction). Rows
+                // whose image cannot be read are dropped as a whole, and the disagreement
+                // costs the views that read the table ONE re-read of their source (latched
+                // per table and shape, see [`Self::drop_unreadable`]) — never a read by
+                // guessed positions.
+                match Self::rows_image(reader, &t, &rows) {
+                    Ok(image) => {
+                        self.feed_rows(&route, &rows, image.as_ref(), &xa.start.to_position())
+                    }
+                    Err(e) => {
+                        self.drop_unreadable(reader, &t, &e.to_string(), &xa.start.to_position())
+                    }
+                }
             }
             if let Some(s) = self.dedup.core.source(&t, None) {
                 self.feed_core(
@@ -7663,7 +8012,7 @@ impl Engine {
         // Only the tables whose rows were dropped (past `Config::mem.xa_hold_bytes`) still cost a view a
         // rebuild: say so, it is the one case this run could not trace the change.
         if xa.other_tables.is_empty() {
-            return;
+            return Ok(());
         }
         for s in self.slots.iter_mut() {
             for (p, d, since) in s
@@ -7690,6 +8039,90 @@ impl Engine {
             }
         }
         self.first_dirty.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
+    /// C-01 (#7): a rows event whose image cannot be read at all (its width matches no
+    /// layout this server logs, or its table's map was refused): the rows are not applied
+    /// by guessed positions, so the views that read the table have lost that change and
+    /// re-read their source instead — the whole-view refresh an unreadable image earns
+    /// elsewhere. #321's [`crate::cascade::provable_omission`] answers the *provable* half
+    /// of the same fact (an image omitting exactly the VIRTUAL columns) on the identity
+    /// path: a counted `ViewDirty::short_image` plus `Cache::distrust`, throttled WARN;
+    /// this is the unreadable half, where no layout explains the image at all (the two
+    /// reasonings are follow-up #445).
+    ///
+    /// What it triggers, and what it does not: one decision per `(table, reconciled shape)`
+    /// — a counted `image_refusals`, one throttled WARN, and the versions that read the
+    /// table marked `rebuild`/`all` for their one re-read. The rows of every later refused
+    /// event are still dropped (an image is never read by guessed positions), and that one
+    /// re-read covers them: it reads the source as of the round that takes it, which already
+    /// holds every change the dropped events carried. So a stream of short images of one
+    /// table costs ONE decision, not one per rows event (R1, the owner's rules: nothing added
+    /// per binlog event, an incremental view never falls back to a rebuild per event,
+    /// warnings throttled). The latch is the reader's own — [`ImageRefusals`], keyed on the
+    /// same `shape` the `TableMaps` memo carries — and [`ImageRefusals::release`] clears it
+    /// when the round that owed the re-read begins, so a table *still* refusing after its
+    /// views were re-read earns one more decision instead of being silently believed.
+    ///
+    /// The cases this path is for are the bounded ones: a DDL in flight, or rows replayed
+    /// from before the catalog was read, put an image of the *other* side of the change next
+    /// to a catalog that has moved; the next TABLE_MAP of the table reconciles it (the
+    /// reader's `image_maps_reconciled` fast path) and the table leaves this path. A table
+    /// permanently outside every layout is refused at plan time (`Dedup::layout_refusal`,
+    /// [`crate::exec::Dedup::map_refusal`]) — that keeps such a plan off the path that reads
+    /// images at all; it is not what bounds this path, because the refused table's rows
+    /// events keep arriving whatever any plan decided, and any *other* view reading the same
+    /// table would otherwise pay a WARN and a marking for each of them.
+    fn drop_unreadable(
+        &mut self,
+        reader: &BinlogReader,
+        key: &TableRef,
+        why: &str,
+        since: &Position,
+    ) {
+        answer_refusal(
+            &mut self.image_refusals,
+            &mut self.slots,
+            &self.metrics,
+            &mut self.first_dirty,
+            key,
+            reader.image_map_shape(key),
+            why,
+            since,
+        );
+    }
+
+    /// C-01 (#7): the image layout of one rows event — the slot map of `key`'s table for this
+    /// image's width, or `None` when the image is read by plain positions
+    /// ([`ImageRead::Positional`]: the server never compacts the table's images, or this one
+    /// is as wide as the catalog). `None` is main's path, #321's `carries` and counted short
+    /// image included; a map is handed out only for an image the server compacted. An error —
+    /// never a guess — when the width matches no layout a compacting server logs.
+    fn rows_image(
+        reader: &BinlogReader,
+        key: &TableRef,
+        rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
+    ) -> Result<Option<ImageMap>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let width = rows
+            .first()
+            .and_then(|(b, a)| a.as_ref().or(b.as_ref()))
+            .map_or(0, |r| r.len());
+        match reader.image_map(key, width) {
+            ImageRead::Positional => Ok(None),
+            ImageRead::Mapped(m) => Ok(Some(m)),
+            ImageRead::Refused => Err(anyhow!(
+                "row images of `{}`.`{}` ({} columns) match no image layout this server logs \
+                 (issue #7): refusing to read them by guessed positions; the catalog and the \
+                 table's generated columns disagree — the view retries once they reconcile",
+                key.0,
+                key.1,
+                width
+            )),
+        }
     }
 
     fn update_gauges(&mut self) {
@@ -7918,6 +8351,7 @@ impl Engine {
         &mut self,
         route: &[RouteT],
         rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
+        image: Option<&ImageMap>,
         since: &Position,
     ) {
         let (mut seen, mut skipped) = (0u64, 0u64);
@@ -7940,7 +8374,9 @@ impl Engine {
                     continue;
                 };
                 let fed = match r.kind {
-                    RouteKind::Alias(a) => feed(plan, a, dirty, before.as_ref(), after.as_ref()),
+                    RouteKind::Alias(a) => {
+                        feed_with_image(plan, a, dirty, before.as_ref(), after.as_ref(), image)
+                    }
                     RouteKind::Cascade(c) => {
                         if let Some(gap_until) = dirty.cache.gap_until.clone() {
                             let gap = since < &gap_until;
@@ -7950,7 +8386,14 @@ impl Engine {
                             }
                         }
                         if !blind[ri] {
-                            feed_cascade(plan, c, dirty, before.as_ref(), after.as_ref())
+                            feed_cascade_with_image(
+                                plan,
+                                c,
+                                dirty,
+                                before.as_ref(),
+                                after.as_ref(),
+                                image,
+                            )
                         } else {
                             dirty.rebuild = true;
                             ver_since.get_or_insert_with(|| since.clone());
@@ -7959,7 +8402,14 @@ impl Engine {
                     }
                     RouteKind::MapChild(c) => {
                         if !blind[ri] {
-                            feed_map(plan, c, dirty, before.as_ref(), after.as_ref())
+                            feed_map_with_image(
+                                plan,
+                                c,
+                                dirty,
+                                before.as_ref(),
+                                after.as_ref(),
+                                image,
+                            )
                         } else {
                             dirty.rebuild = true;
                             ver_since.get_or_insert_with(|| since.clone());
@@ -7967,7 +8417,7 @@ impl Engine {
                         }
                     }
                     RouteKind::All(ti) => match (before, after, &plan.table_columns[ti]) {
-                        (Some(b), Some(a), Some(cols)) if !columns_changed(b, a, cols) => {
+                        (Some(b), Some(a), Some(cols)) if !columns_changed(b, a, cols, image) => {
                             Fed::Skipped
                         }
                         _ => {
@@ -8009,9 +8459,19 @@ impl Engine {
                 // Short when an image side the event writes does not carry the whole prefix. A
                 // side it does not write (an insert has no before-image) is covered, and so is
                 // one that carries every column up to the last one the feeds read.
-                sides
-                    .into_iter()
-                    .any(|bits| !bits.is_none_or(|b| b.get(..=hi).is_some_and(|s| s.all())))
+                // C-01 (#7): a side whose absent columns are all ones a layout of this server
+                // leaves out (generated columns) is that layout, which the reader's image map
+                // reconciles: the feeds read it through the map, never by position. Asked only
+                // of a side that misses part of the prefix, so a full image pays nothing more.
+                sides.into_iter().any(|bits| {
+                    bits.is_some_and(|b| {
+                        !b.get(..=hi).is_some_and(|s| s.all())
+                            && !need
+                                .omittable
+                                .as_ref()
+                                .is_some_and(|om| b.iter_zeros().all(|i| om.get(i) == Some(&true)))
+                    })
+                })
             }
             _ => false,
         }
@@ -10394,6 +10854,10 @@ impl Engine {
         let shadow = target::shadow_name(&n.name);
         let mut dirty = n.dirty.take();
         let since = n.since.take();
+        // C-01 (#7), R1: the build read the source and applies what it buffered since, so a
+        // refused row image of one of its tables is answered too: its latch opens again and
+        // the next refused event of that table earns its own decision (see `live_begin`).
+        self.image_refusals.release(&n.plan);
         let full_again = matches!(n.plan.mode, Mode::Full(_)) && dirty.all;
         if !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty() {
             let pending: Vec<String> = n.targets.clone();
@@ -10953,6 +11417,11 @@ impl Engine {
         }
         let dirty = l.dirty.take();
         let (plan, layout, name) = (l.plan.clone(), l.layout.clone(), l.name.clone());
+        // C-01 (#7), R1: this round IS the re-read a refused row image was answered with, so
+        // the latch of every table it reads opens again: rows refused from here on are changes
+        // this read did not see and earn their own decision (see [`ImageRefusals::release`]).
+        // Free while nothing is refused — the map is empty; never per binlog event.
+        self.image_refusals.release(&plan);
         // Two kinds of excluded target, and they are not alike. `lag` holds the ones whose WRITES
         // failed: the round must not hand them another connection. `behind` holds the ones that
         // answered every write they were given and are only slow against the byte budget; they are
@@ -12378,9 +12847,13 @@ impl Engine {
             });
         }
         // `dirty` is only cleared once everything succeeded, so a failure can be retried.
+        let resolve = (
+            dirty.units.len(),
+            Metrics::get(&self.metrics.lookup_queries),
+        );
+        self.derive_pending(plan, dirty).await?;
         let mut units = dirty.units.clone();
         let rebuild = dirty.rebuild;
-        let resolve = (units.len(), Metrics::get(&self.metrics.lookup_queries));
         self.lookups(
             plan,
             layout,
@@ -12513,9 +12986,13 @@ impl Engine {
             Metrics::add(&self.metrics.units_refreshed, 1);
         } else {
             // `dirty` is only cleared once everything succeeded, so a failure can be retried.
+            let resolve = (
+                dirty.units.len(),
+                Metrics::get(&self.metrics.lookup_queries),
+            );
+            self.derive_pending(plan, dirty).await?;
             p.rebuild |= dirty.rebuild;
             let mut units = dirty.units.clone();
-            let resolve = (units.len(), Metrics::get(&self.metrics.lookup_queries));
             self.lookups(
                 plan,
                 layout,
@@ -13213,6 +13690,78 @@ impl Engine {
             recent.remember(until, from, &plain, images);
         }
         recent.prune(&self.boundary.to_position());
+        Ok(())
+    }
+
+    /// C-01 (#7): computes the values the feed could not read from its images (see
+    /// `ViewDirty::derive`): per derivation site, ONE `SELECT <targets> FROM (SELECT ? AS b ...
+    /// UNION ALL ...)` per chunk of buffered rows ([`accumulate::Derivation`]), reading no table.
+    /// The computed units join `dirty.units` and the computed images `dirty.images`, which the
+    /// lookups then resolve as any other — so the refresh stays keyed, with no whole-view read.
+    /// A chunk's rows leave the buffer only once its values are in, so a retry after a failure
+    /// computes what is left, and what was added is exact either way. A site setup would have
+    /// refused (`accumulate::derive_refusal`; reachable only after an ALTER under the live view)
+    /// takes the streamed rebuild, with a WARN, instead.
+    async fn derive_pending(&mut self, plan: &ViewPlan, dirty: &mut ViewDirty) -> Result<()> {
+        for site in 0..dirty.derive.len() {
+            if dirty.derive[site].is_empty() {
+                continue;
+            }
+            let Some((t, targets, sink)) = accumulate::derive_site(plan, site) else {
+                bail!(
+                    "internal: view `{}` has no derivation site {site}",
+                    plan.name
+                );
+            };
+            let d = match accumulate::Derivation::of(t, targets) {
+                Ok(d) => d,
+                Err(why) => {
+                    warn!(view = %plan.name, table = %t.name, reason = %why,
+                        "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
+                    dirty.derive[site].clear();
+                    dirty.rebuild = true;
+                    continue;
+                }
+            };
+            let per = (MAX_FILTER_PARAMS / d.cols.len().max(1)).clamp(1, self.cfg.query_chunk);
+            let mut rows: Vec<Key> = std::mem::take(&mut dirty.derive[site])
+                .into_iter()
+                .collect();
+            while !rows.is_empty() {
+                self.metrics.beat();
+                let from = rows.len() - rows.len().min(per);
+                let chunk = &rows[from..];
+                let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
+                let fresh = self.caps.fresh_snapshot;
+                let out: Vec<mysql_async::Row> =
+                    match mv::exec_source(&mut self.src, sql, params, fresh).await {
+                        Ok(out) => out,
+                        Err(e) => {
+                            dirty.derive[site].extend(rows);
+                            return Err(e.context(format!(
+                                "computing the generated values of `{}` for view `{}`",
+                                t.name, plan.name
+                            )));
+                        }
+                    };
+                Metrics::add(&self.metrics.lookup_queries, 1);
+                for r in out {
+                    let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
+                    match sink {
+                        accumulate::DeriveSink::Units => {
+                            dirty.units.insert(key);
+                        }
+                        accumulate::DeriveSink::Images(a) => {
+                            if dirty.images.len() <= a {
+                                dirty.images.resize(plan.aliases.len(), KeySet::default());
+                            }
+                            dirty.images[a].insert(key);
+                        }
+                    }
+                }
+                rows.truncate(from);
+            }
+        }
         Ok(())
     }
 
@@ -17389,6 +17938,267 @@ mod tests {
             Some(1),
             "a quiet interval reports one event"
         );
+    }
+
+    /// C-01 (#7): the short-image guard's view of a layout compaction. Where the server logs a
+    /// base-only layout, every generated column may be absent from an image without the image
+    /// being short; where it logs only the non-virtual one, the VIRTUAL ones; where it logs the
+    /// full catalog only, none. Two plans that read the table under different shapes (an ALTER
+    /// between their catalog reads) leave no column omittable.
+    #[test]
+    fn the_guard_omits_only_what_a_layout_of_this_server_leaves_out() {
+        use crate::catalog::{Column, Generated};
+        let generated = |n: &str, stored: bool| {
+            let mut c = Column::simple(n, "int");
+            c.generated = Some(Generated {
+                expr: "(`a` + 1)".into(),
+                stored,
+                deps: Some(vec![1]),
+            });
+            c
+        };
+        let cols = vec![
+            Column::simple("id", "int"),
+            Column::simple("a", "int"),
+            generated("g", false),
+            generated("s", true),
+            Column::simple("x", "int"),
+        ];
+        let all = [
+            source::Skip::None,
+            source::Skip::NonVirtual,
+            source::Skip::Base,
+        ];
+        let mut none = NeedAcc::default();
+        none.omits(&cols, &[source::Skip::None]);
+        assert_eq!(none.omittable, None, "a full-catalog server omits nothing");
+        let mut base = NeedAcc::default();
+        base.omits(&cols, &all);
+        base.omits(&cols, &all);
+        assert_eq!(
+            base.omittable.clone().flatten().as_deref(),
+            Some(&[false, false, true, true, false][..])
+        );
+        let mut nv = NeedAcc::default();
+        nv.omits(&cols, &[source::Skip::None, source::Skip::NonVirtual]);
+        assert_eq!(
+            nv.omittable.flatten().as_deref(),
+            Some(&[false, false, true, false, false][..])
+        );
+        base.omits(&cols[..4], &all);
+        assert_eq!(base.omittable, Some(None), "two shapes: nothing omittable");
+    }
+
+    /// A full-refresh view's table route (`RouteKind::All`) skips an UPDATE only when no column
+    /// the view reads changed. With no map (every MySQL-family table, MariaDB < 11.4, and a
+    /// full-width image on MariaDB >= 11.4) the image is read by position, as on main; under a
+    /// compacted layout (C-01, #7) at the slots its map names, where a read column the layout
+    /// leaves out counts as changed. The unmapped arm once compared nothing, so every UPDATE of
+    /// a full-refresh view's table was skipped and the view stayed stale.
+    #[test]
+    fn columns_changed_reads_a_positional_and_a_mapped_image() {
+        use crate::dedup::testkit::row;
+
+        // Catalog (id, a, g, b), the view reads `a` and `b`; `g` is generated.
+        let reads = [false, true, false, true];
+        let full = |a, g, b| row(&[Some(1), Some(a), Some(g), Some(b)]);
+        let unmapped = |b: &BinlogRow, a: &BinlogRow| columns_changed(b, a, &reads, None);
+        // Positional: a read column that changed is a change, an unread one is not.
+        assert!(unmapped(&full(1, 5, 2), &full(7, 5, 2)));
+        assert!(unmapped(&full(1, 5, 2), &full(1, 5, 9)));
+        assert!(!unmapped(&full(1, 5, 2), &full(1, 6, 2)));
+        assert!(!unmapped(&full(1, 5, 2), &full(1, 5, 2)));
+        // A row narrower than the catalog is a short image: changed, whatever it carries.
+        let short = row(&[Some(1), Some(1), Some(5)]);
+        assert!(unmapped(&short, &short));
+
+        // Base-only layout (id, a, b): the slots shift past the generated column.
+        let base_only = ImageMap::new(vec![0, 1, 3]);
+        let base = |a, b| row(&[Some(1), Some(a), Some(b)]);
+        let mapped = |b: &BinlogRow, a: &BinlogRow, reads: &[bool]| {
+            columns_changed(b, a, reads, Some(&base_only))
+        };
+        assert!(mapped(&base(1, 2), &base(1, 9), &reads));
+        assert!(!mapped(&base(1, 2), &base(1, 2), &reads));
+        // A catalog-wide row under the compacted layout is not as wide as it: changed.
+        assert!(mapped(&full(1, 5, 2), &full(1, 5, 2), &reads));
+        // A read column the layout has no slot for could have changed unseen.
+        assert!(mapped(
+            &base(1, 2),
+            &base(1, 2),
+            &[false, false, true, false]
+        ));
+    }
+
+    /// C-01 (#7), guard R1: the answer to a refused row image is latched per
+    /// `(table, reconciled shape)` — the engine's mirror of the reader's `TableMaps` memo. A
+    /// stream of refused rows events of one table is ONE decision: one `image_refusals` count,
+    /// one latch entry, one WARN line (its clock advances once), and the versions that read the
+    /// table — as a source or as a cascade parent, live or building — marked for their one
+    /// re-read. A view that does not read the table is not touched at all. The latch is not a
+    /// way to stop owing the re-read: when the round that takes it begins (`release`), the next
+    /// refused event is a new decision again, because the rows it drops are changes that fresh
+    /// read did not see.
+    #[test]
+    fn a_stream_of_refused_row_images_is_one_decision_one_count_and_one_line() {
+        use crate::analyze::CascadeRoute;
+        use crate::catalog::{test_catalog::table, FkAction};
+        use crate::metrics::unix_now;
+
+        // The refused table, the view that reads it as a cascade parent's table, and a view of
+        // another table entirely. Generic names, as everywhere here (guard H1).
+        let items: TableRef = ("db".into(), "items".to_string());
+        let (_, items_info) = table("items", &[("id", "int"), ("kind_id", "int")], &[0]);
+        let (_, kinds_info) = table("kinds", &[("id", "int"), ("name", "varchar")], &[0]);
+        let reads_items = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut parent_of_a_cascade = plan("CREATE VIEW w AS SELECT k.id FROM kinds k");
+        parent_of_a_cascade.cascades.push(CascadeRoute {
+            parent: items_info,
+            parent_cols: vec![0],
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::Cascade,
+            unit_from_parent: None,
+            child: ("db".into(), "kinds".to_string()),
+            child_cols: vec![1],
+            traced: false,
+            untraced: None,
+            derived: false,
+            partial_from_parent: vec![],
+            pinned: vec![],
+            reach: None,
+            child_table: kinds_info,
+            map: None,
+            name_cols: None,
+        });
+        let parent_of_a_cascade = Arc::new(parent_of_a_cascade);
+        let unrelated = Arc::new(plan("CREATE VIEW u AS SELECT o.id FROM owners o"));
+        let mut slots = vec![
+            slot(
+                Some(live(&reads_items, false, None)),
+                Some(next(&reads_items, pos("binlog.000001", 100), None)),
+            ),
+            slot(Some(live(&parent_of_a_cascade, false, None)), None),
+            slot(Some(live(&unrelated, false, None)), None),
+        ];
+
+        let m = Metrics::default();
+        let mut refusals = ImageRefusals::default();
+        let mut first_dirty = None;
+        let since = pos("binlog.000001", 4242);
+        // What the reader reconciled this table's layouts from (TABLE_MAP width, catalog
+        // fingerprint) — fixed, which is the permanent-disagreement case the finding was about.
+        let shape = (7u64, 99u64);
+        let why = "row images of `db`.`items` (4 columns) match no image layout this server logs";
+        let ask = |r: &mut ImageRefusals,
+                   slots: &mut [Slot],
+                   first_dirty: &mut Option<Instant>,
+                   shape: (u64, u64)| {
+            answer_refusal(r, slots, &m, first_dirty, &items, shape, why, &since)
+        };
+
+        let asked: Vec<bool> = (0..200)
+            .map(|_| ask(&mut refusals, &mut slots, &mut first_dirty, shape))
+            .collect();
+        assert_eq!(
+            asked.iter().filter(|a| **a).count(),
+            1,
+            "200 refused rows events of one table under one shape ask ONE question"
+        );
+        assert_eq!(
+            m.snapshot().image_refusals,
+            1,
+            "the decision is counted once, never per binlog event"
+        );
+        assert_eq!(
+            refusals.decided.len(),
+            1,
+            "one entry, for the refused table"
+        );
+        assert_eq!(
+            refusals.latched(&items),
+            Some(shape),
+            "latched under the reader's own shape, so the memo deciding again re-opens it"
+        );
+        let line = refusals.warned_at(&items);
+        assert!(line > 0, "the one line logged its table and its reason");
+        assert!(
+            first_dirty.is_some(),
+            "the re-read the decision owed is a flush owed"
+        );
+        for (i, s) in slots.iter().enumerate() {
+            let l = s.live.as_ref().unwrap();
+            if i < 2 {
+                assert!(
+                    l.dirty.all && l.dirty.rebuild,
+                    "the view that reads the table as {} owes the whole-source re-read",
+                    if i == 0 {
+                        "its source"
+                    } else {
+                        "a cascade parent"
+                    }
+                );
+                assert_eq!(
+                    l.since,
+                    Some(since.clone()),
+                    "from the refused event's position"
+                );
+            } else {
+                assert!(
+                    l.dirty.is_empty() && l.since.is_none(),
+                    "a view that reads nothing of the table is not touched"
+                );
+            }
+            if let Some(n) = s.next.as_ref() {
+                assert!(
+                    n.dirty.all && n.dirty.rebuild,
+                    "the building version is owed the re-read too"
+                );
+            }
+        }
+
+        // The same stream again, with the latch closed: nothing is decided, counted, marked or
+        // logged. The refused rows are still dropped (the caller's `return`), which is all the
+        // event costs now.
+        for _ in 0..50 {
+            assert!(
+                !ask(&mut refusals, &mut slots, &mut first_dirty, shape),
+                "an event of an already-answered disagreement decides nothing"
+            );
+        }
+        assert_eq!(m.snapshot().image_refusals, 1, "and costs no second count");
+        assert_eq!(refusals.warned_at(&items), line, "nor a second line");
+
+        // The round that owed the re-read begins: the latch opens again.
+        refusals.release(&reads_items);
+        assert!(
+            ask(&mut refusals, &mut slots, &mut first_dirty, shape),
+            "a table still refusing after its view was re-read earns a new decision, \
+             not silence: these rows are changes the fresh read never saw"
+        );
+        assert_eq!(m.snapshot().image_refusals, 2);
+        assert_eq!(refusals.latched(&items), Some(shape));
+        assert_eq!(
+            refusals.warned_at(&items),
+            line,
+            "under a minute has passed ({} s), so the stream still costs one line",
+            unix_now().saturating_sub(line)
+        );
+        assert!(unix_now().saturating_sub(line) < 60);
+
+        // A round of a view that does not read the table does not open it; the table's own
+        // shape moving (a DDL reconciled it against another catalog) does.
+        refusals.release(&unrelated);
+        assert_eq!(
+            refusals.latched(&items),
+            Some(shape),
+            "the re-read of an unrelated view answers nothing"
+        );
+        assert!(
+            ask(&mut refusals, &mut slots, &mut first_dirty, (7, 100)),
+            "the same table outside a new shape is a new disagreement"
+        );
+        assert_eq!(m.snapshot().image_refusals, 3);
+        assert_eq!(refusals.latched(&items), Some((7, 100)));
     }
 }
 
