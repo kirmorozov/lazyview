@@ -15561,6 +15561,9 @@ mod lock_task_tests {
         Lost,
         /// The beat panics: a bug in the task, with the lock still ours.
         Panic,
+        /// No answer yet: the beat is still waiting on a link that says nothing (the real beat's
+        /// bound has not run out). The task stays in it until the run ends.
+        Silent,
     }
 
     /// What a rejoin after a lost session answers.
@@ -15627,6 +15630,7 @@ mod lock_task_tests {
                     "the lock session did not answer a beat within 20 ms"
                 )),
                 Some(Script::Panic) => panic!("a bug in the lock's beat"),
+                Some(Script::Silent) => std::future::pending().await,
             }
         }
 
@@ -15993,6 +15997,73 @@ mod lock_task_tests {
             !leader_holds(&rx),
             "and the beat that answers opens the gate again"
         );
+    }
+
+    /// #472: a frozen process — `SIGSTOP`, a paused VM, a host whose plug was pulled — wakes with
+    /// every task runnable at once, and the scheduler picks which of them runs first. The flush can
+    /// ask its gate before the lock task has said a word about the time that passed, so the gate
+    /// cannot wait for the task to say it: two periods without an answered beat close it on the
+    /// clock alone (ruling 1). On the paused clock: the first beat answers, the clock jumps far past
+    /// the lease in one step (the freeze), and the beat after the wake has not been answered yet.
+    /// While the task's last word is still `Active`, both gates — the engine's and the refresh
+    /// supervisor's — must already refuse.
+    #[test]
+    fn a_woken_instance_writes_nothing_before_its_lock_task_has_spoken() {
+        let heartbeat = Duration::from_millis(5);
+        let (tx, rx) = watch::channel(LeaderState::Active);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (_signal, signal_rx) = watch::channel(false);
+        let beats = Arc::new(AtomicUsize::new(0));
+        let d = Scripted {
+            beats: [Script::Held, Script::Silent].into_iter().collect(),
+            rejoins: VecDeque::new(),
+            stop: Some(stop_tx),
+            beats_done: beats.clone(),
+            rejoins_done: Arc::new(AtomicUsize::new(0)),
+            gate: rx.clone(),
+            released: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _task = tokio::spawn(run_lock_beat(
+                d,
+                heartbeat,
+                Arc::new(Metrics::default()),
+                tx,
+                Arc::new(ScriptedFence {
+                    stops: Arc::new(AtomicUsize::new(0)),
+                }),
+                signal_rx,
+                stop_rx,
+            ));
+            tokio::task::yield_now().await;
+            assert_eq!(beats.load(Ordering::Relaxed), 1, "the first beat ran");
+            assert!(!leader_holds(&rx), "the answered leader writes");
+            // The freeze: M2's lease is four beats; the clock moves over forty in one step.
+            tokio::time::advance(40 * heartbeat).await;
+            assert!(
+                matches!(*rx.borrow(), LeaderState::Active { .. }),
+                "the premise: the lock task has not spoken since the wake, its last word stands: \
+                 {:?}",
+                *rx.borrow()
+            );
+            assert!(
+                leader_holds(&rx),
+                "a woken instance passed its write gate on a beat answered {:?} ago — far past the \
+                 lease another instance has taken the lock on — because its lock task had not run \
+                 yet: the flush, the state rows and the position save all start from here",
+                40 * heartbeat
+            );
+            let gate = LeaderWriteGate { state: rx.clone() };
+            let e = gate
+                .check("items")
+                .expect_err("the supervisor's write ops ask the same proof");
+            assert!(e.to_string().contains("leadership lock"), "{e}");
+        });
     }
 
     /// Our own gate refusing is not a peer that does not answer, and the difference is policy, not
