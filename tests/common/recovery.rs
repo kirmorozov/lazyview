@@ -736,6 +736,227 @@ impl WriteCounters {
 }
 
 // ---------------------------------------------------------------------------------------------
+// M2's lever: control-store links that go silent with the host behind them (#472)
+// ---------------------------------------------------------------------------------------------
+
+type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
+
+/// A TCP forwarder in front of one of an engine's control-store sessions (`LAZYVIEW_TEST_LOCK_DSN`,
+/// `LAZYVIEW_TEST_META_DSN`). It passes bytes both ways until [`SilentLink::silence`]; from then on
+/// every connection open at that moment stays open and carries nothing more in either direction,
+/// not even its close: what a host whose packets are lost sees — no answer, no FIN, no RST. A
+/// connection opened after the silence passes bytes as before, so a session the engine opens anew
+/// (the lock's rejoin) reaches the server.
+///
+/// What the engine sends into a silenced connection never reaches the server, so the link is the
+/// only witness of it: every MySQL command it swallows is kept, worded, for [`SilentLink::heard`]
+/// — whether or not the process that sent it is still alive to be scraped.
+///
+/// Why M2 needs it: `SIGSTOP` alone freezes the process but not its kernel, which still takes the
+/// server's close of the expired lock session and hands it over at `SIGCONT`, so the woken beat fails
+/// within microseconds and the window in which only the write gate can stop a flush is a scheduler's
+/// coin toss (#472 needed CI's sixth flavor to lose it once). With the lock link silent the woken
+/// beat waits out its whole bound (one heartbeat): the window a woken host behind a slow or lossy
+/// path to its control store really has.
+///
+/// One task per direction per connection, and nothing per byte beyond the copy until the silence;
+/// every task is aborted with the link (`Drop`), so no path leaves a forwarder running.
+pub struct SilentLink {
+    listen: u16,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    heard: Shared<Vec<String>>,
+    conns: Shared<Vec<tokio::task::JoinHandle<()>>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl SilentLink {
+    /// Listens on a loopback port and forwards each connection to `db`'s server.
+    pub async fn start(db: &Db) -> Result<SilentLink> {
+        use std::sync::atomic::Ordering;
+        let o = mysql_async::Opts::from_url(&db.dsn).context("the DSN the link forwards to")?;
+        let upstream = format!("{}:{}", o.ip_or_hostname(), o.tcp_port());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind the silent link's listener")?;
+        let listen = l.local_addr().context("the silent link's port")?.port();
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let heard: Shared<Vec<String>> = Default::default();
+        let conns: Shared<Vec<tokio::task::JoinHandle<()>>> = Default::default();
+        let (g, h, c) = (generation.clone(), heard.clone(), conns.clone());
+        let accept = tokio::spawn(async move {
+            while let Ok((client, _)) = l.accept().await {
+                // The generation this connection belongs to: a silence ends it, not the ones after.
+                let born = g.load(Ordering::SeqCst);
+                let (g, h, upstream) = (g.clone(), h.clone(), upstream.clone());
+                let task = tokio::spawn(async move {
+                    let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
+                        return;
+                    };
+                    let (cr, cw) = client.into_split();
+                    let (sr, sw) = server.into_split();
+                    let wire: Shared<Wire> = Default::default();
+                    tokio::join!(
+                        silent_pipe(cr, sw, born, g.clone(), wire.clone(), Some(h)),
+                        silent_pipe(sr, cw, born, g, wire, None)
+                    );
+                });
+                c.lock().unwrap().push(task);
+            }
+        });
+        Ok(SilentLink {
+            listen,
+            generation,
+            heard,
+            conns,
+            accept,
+        })
+    }
+
+    /// The DSN an engine's control-store session uses through this link: the engine's own (its
+    /// least-privilege user, as [`EngineProc`] gives it), over TCP only — `mysql_async` would
+    /// otherwise switch a `127.0.0.1` connection to the server's unix socket and bypass the link.
+    pub fn dsn(&self, db: &Db) -> Result<String> {
+        let own = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
+            Ok(u) if !u.trim().is_empty() => dsn_with_user(&db.dsn, u.trim()),
+            _ => db.dsn.clone(),
+        };
+        let d = super::toxi::dsn_via_proxy(&own, self.listen)?;
+        let sep = if d.contains('?') { '&' } else { '?' };
+        Ok(format!("{d}{sep}prefer_socket=false"))
+    }
+
+    /// From now on, every connection open through the link carries nothing more, either way.
+    pub fn silence(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The commands the engine sent into the silenced connections, in order and worded (a
+    /// `COM_QUIT` is a goodbye, not a command, and is left out).
+    pub fn heard(&self) -> Vec<String> {
+        self.heard.lock().unwrap().clone()
+    }
+}
+
+impl Drop for SilentLink {
+    fn drop(&mut self) {
+        self.accept.abort();
+        for h in self.conns.lock().unwrap().drain(..) {
+            h.abort();
+        }
+    }
+}
+
+/// What one [`SilentLink`] connection has said, as far as its witness needs it: the SQL of every
+/// statement the client prepared, by the id the server gave it, so an execute swallowed after the
+/// silence is worded by what it runs rather than by a number.
+#[derive(Default)]
+struct Wire {
+    /// The text of a `COM_STMT_PREPARE` whose answer has not come back yet.
+    asked: Option<String>,
+    prepared: std::collections::HashMap<u32, String>,
+}
+
+/// One direction of a [`SilentLink`] connection; `heard` is set on the client's. Until the silence
+/// it forwards every byte and reads the MySQL packets as they pass (a 3-byte length, a sequence id,
+/// the payload) for the [`Wire`]. After it, what arrives — bytes or the close — is lost on the way
+/// and both ends are held open: the peer reads nothing, ever. The client's direction still reads
+/// the lost bytes, and every command in them is kept, worded, in `heard`.
+async fn silent_pipe(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    born: u64,
+    now: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wire: Shared<Wire>,
+    heard: Option<Shared<Vec<String>>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut unread = Vec::new();
+    loop {
+        let n = from.read(&mut buf).await.unwrap_or(0);
+        let silenced = now.load(std::sync::atomic::Ordering::SeqCst) != born;
+        if n > 0 && (heard.is_some() || !silenced) {
+            unread.extend_from_slice(&buf[..n]);
+            let mut w = wire.lock().unwrap();
+            for (seq, payload) in mysql_packets(&mut unread) {
+                match &heard {
+                    Some(h) if silenced && seq == 0 => {
+                        if let Some(said) = command_words(&payload, &w) {
+                            h.lock().unwrap().push(said);
+                        }
+                    }
+                    Some(_) if seq == 0 && payload.first() == Some(&0x16) => {
+                        w.asked = Some(sql_text(&payload[1..]));
+                    }
+                    // The first answer to a prepare: `0x00`, then the statement id.
+                    None if seq == 1 && w.asked.is_some() => {
+                        let sql = w.asked.take().unwrap_or_default();
+                        if payload.len() >= 5 && payload[0] == 0x00 {
+                            let id = u32::from_le_bytes([
+                                payload[1], payload[2], payload[3], payload[4],
+                            ]);
+                            w.prepared.insert(id, sql);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if silenced {
+            if heard.is_some() && n > 0 {
+                continue;
+            }
+            std::future::pending::<()>().await;
+        }
+        if n == 0 || to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The packets complete in `bytes`, drained as `(sequence id, payload)`; a packet that has not fully
+/// arrived stays for the next read.
+fn mysql_packets(bytes: &mut Vec<u8>) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while bytes.len() >= at + 4 {
+        let len = usize::from(bytes[at])
+            | usize::from(bytes[at + 1]) << 8
+            | usize::from(bytes[at + 2]) << 16;
+        if bytes.len() < at + 4 + len {
+            break;
+        }
+        out.push((bytes[at + 3], bytes[at + 4..at + 4 + len].to_vec()));
+        at += 4 + len;
+    }
+    bytes.drain(..at);
+    out
+}
+
+fn sql_text(p: &[u8]) -> String {
+    String::from_utf8_lossy(p).chars().take(160).collect()
+}
+
+/// A client command, worded for [`SilentLink::heard`]; `None` for `COM_QUIT`, a goodbye.
+fn command_words(payload: &[u8], w: &Wire) -> Option<String> {
+    let c = *payload.first()?;
+    Some(match c {
+        0x01 => return None,
+        0x03 => format!("COM_QUERY `{}`", sql_text(&payload[1..])),
+        0x16 => format!("COM_STMT_PREPARE `{}`", sql_text(&payload[1..])),
+        0x17 if payload.len() >= 5 => {
+            let id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            match w.prepared.get(&id) {
+                Some(sql) => format!("COM_STMT_EXECUTE `{sql}`"),
+                None => format!("COM_STMT_EXECUTE of statement {id}"),
+            }
+        }
+        c => format!("command 0x{c:02x}"),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
 // The R1 proof: a whole-view build is allowed, a rebuild of an incrementally maintained view is not
 // ---------------------------------------------------------------------------------------------
 

@@ -18,7 +18,7 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Level};
 
 use crate::accumulate::{
     self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
@@ -1611,6 +1611,12 @@ struct TableNeed {
     /// An image side whose absent columns are all such is a layout compaction, which the
     /// reader's image map reconciles and the feeds read through: not a short image.
     omittable: Option<Box<[bool]>>,
+    /// C-01 (#7): per catalog column, whether the layout this release is not measured to write
+    /// (`source::refused_layout`) leaves it out; `None` where there is no such layout, where it
+    /// leaves no STORED column of the table out (it is then the non-virtual image main's guards
+    /// answer, #321's provable omission), or where two plans disagree on the table's shape. A
+    /// side whose absent columns are exactly these is that layout ([`Engine::event_refused`]).
+    refused: Option<Box<[bool]>>,
 }
 
 /// `rebuild_routes`' accumulator per table; its `units` is pushed exactly where the table's
@@ -1622,25 +1628,44 @@ struct NeedAcc {
     /// See [`TableNeed::omittable`]; `Some(None)` once two plans disagreed on the table's shape
     /// (an ALTER between their catalog reads): then no column counts as omittable.
     omittable: Option<Option<Box<[bool]>>>,
+    /// See [`TableNeed::refused`]: the refused layout's mask and whether it leaves a STORED
+    /// column out, folded the same way.
+    refused: Option<Option<(Box<[bool]>, bool)>>,
+}
+
+/// Folds one plan's reading of a per-table fact into `acc`: equal readings keep it, two different
+/// ones (an ALTER between the plans' catalog reads) keep nothing.
+fn agree<T: PartialEq>(acc: &mut Option<Option<T>>, v: T) {
+    match acc {
+        None => *acc = Some(Some(v)),
+        Some(Some(m)) if *m == v => {}
+        Some(_) => *acc = Some(None),
+    }
 }
 
 impl NeedAcc {
     /// C-01 (#7): records which columns of the table (as one plan's catalog read describes it) a
-    /// layout of this server leaves out. Plans that disagree on the shape keep none.
-    fn omits(&mut self, columns: &[crate::catalog::Column], layouts: &[source::Skip]) {
-        let base = layouts.contains(&source::Skip::Base);
-        let non_virtual = layouts.contains(&source::Skip::NonVirtual);
-        if !base && !non_virtual {
-            return;
+    /// layout of this server leaves out, and which the layout it refuses (`refused`,
+    /// `source::refused_layout`) would. Plans that disagree on the shape keep none.
+    fn omits(
+        &mut self,
+        columns: &[crate::catalog::Column],
+        layouts: &[source::Skip],
+        refused: Option<source::Skip>,
+    ) {
+        if layouts.iter().any(|&s| s != source::Skip::None) {
+            let mask: Box<[bool]> = columns
+                .iter()
+                .map(|c| layouts.iter().any(|s| s.omits(c)))
+                .collect();
+            agree(&mut self.omittable, mask);
         }
-        let mask: Box<[bool]> = columns
-            .iter()
-            .map(|c| c.generated.as_ref().is_some_and(|g| base || !g.stored))
-            .collect();
-        match &self.omittable {
-            None => self.omittable = Some(Some(mask)),
-            Some(Some(m)) if *m == mask => {}
-            Some(_) => self.omittable = Some(None),
+        if let Some(r) = refused {
+            let mask: Box<[bool]> = columns.iter().map(|c| r.omits(c)).collect();
+            let stored = columns
+                .iter()
+                .any(|c| r.omits(c) && c.generated.as_ref().is_some_and(|g| g.stored));
+            agree(&mut self.refused, (mask, stored));
         }
     }
 
@@ -1749,6 +1774,25 @@ struct XaTxn {
 /// (with a warning): its rows stay in memory, but a restart cannot re-read them anymore.
 const XA_PIN_MAX: Duration = Duration::from_secs(3600);
 
+/// Whether an image side's absent columns (`zeros`, its present-bitmap's clear bits in order) are
+/// exactly the ones `mask` marks: the side is in the layout the mask describes.
+fn absent_exactly(zeros: impl Iterator<Item = usize>, mask: &[bool]) -> bool {
+    zeros.eq(mask
+        .iter()
+        .enumerate()
+        .filter(|(_, &out)| out)
+        .map(|(i, _)| i))
+}
+
+/// The log name of a rows event's kind.
+fn rows_kind_name(kind: binlog::RowsKind) -> &'static str {
+    match kind {
+        binlog::RowsKind::Insert => "insert",
+        binlog::RowsKind::Update => "update",
+        binlog::RowsKind::Delete => "delete",
+    }
+}
+
 /// One table's refused-row-image decision (C-01 #7, guard R1): the engine's side of the
 /// reader's `TableMaps` memo (src/binlog/stream.rs), which it mirrors on purpose.
 struct ImageRefusal {
@@ -1808,15 +1852,25 @@ impl ImageRefusals {
         }
     }
 
-    /// The refused-image WARN of one table, at most one a minute on its own clock. A refused
-    /// table that keeps streaming is one line, not one per rows event.
-    fn warn(&self, key: &TableRef, why: &str) {
+    /// The refused-image line of one table, at most one a minute on its own clock. A refused
+    /// table that keeps streaming is one line, not one per rows event. `level`: WARN for the
+    /// bounded windows (a DDL in flight, a catalog behind the stream), ERROR for a layout the
+    /// release is not measured to write (`source::refused_layout`), which only the operator ends.
+    fn report(&self, key: &TableRef, why: &str, level: Level) {
         if let Some(r) = self.decided.get(key) {
             crate::accumulate::warn_throttled(&r.warned, || {
-                warn!(
-                    table = %format!("{}.`{}`", key.0, key.1),
-                    "row images refused: {why}; the views that read the table re-read their source"
-                );
+                let table = format!("{}.`{}`", key.0, key.1);
+                if level == Level::ERROR {
+                    error!(
+                        table = %table,
+                        "row images refused: {why}; the views that read the table re-read their source"
+                    );
+                } else {
+                    warn!(
+                        table = %table,
+                        "row images refused: {why}; the views that read the table re-read their source"
+                    );
+                }
             });
         }
     }
@@ -1905,6 +1959,7 @@ fn answer_refusal(
     key: &TableRef,
     shape: (u64, u64),
     why: &str,
+    level: Level,
     since: &Position,
 ) -> bool {
     if refusals.holds(key, shape) {
@@ -1919,7 +1974,7 @@ fn answer_refusal(
         return false;
     }
     refusals.latch(key, shape);
-    refusals.warn(key, why);
+    refusals.report(key, why, level);
     // One count per decision, never per event: the operator's signal that a table's images sit
     // outside every layout this server logs, counted as the engine had to answer it — not as
     // the rows it dropped.
@@ -2248,6 +2303,10 @@ struct Engine {
     /// `flavor` and `server_version`, fixed for the run like them), read where the TABLE_MAP
     /// handler decides whether a table owes the reader a reconciliation at all.
     image_layouts: &'static [source::Skip],
+    /// C-01 (#7): the layout this release is not measured to write but its family can
+    /// (`source::refused_layout`): an image side in it is refused at the event
+    /// ([`Engine::event_refused`]), never read by position.
+    refused_layout: Option<source::Skip>,
     /// Source reads: lookups, refresh SELECTs, catalog.
     src: Conn,
     /// Metadata writes on the source.
@@ -2951,7 +3010,10 @@ async fn server_identity(
 /// compacted layout — and the columns are compared by the feeds' one comparator,
 /// [`accumulate::changed_mapped`]: by position with no map (main's comparator), at the slots
 /// the image really uses under one, where a marked column the layout leaves out counts as
-/// changed (its change could be invisible in the image).
+/// changed (its change could be invisible in the image). A full view's route carries no catalog
+/// entry, so it does not compare such a column through its base columns: on a release measured
+/// to write base-only images, an UPDATE of a table whose read STORED column is in no slot costs
+/// the full view its refresh, as it does on main (where that image is short).
 fn columns_changed(
     before: &BinlogRow,
     after: &BinlogRow,
@@ -2961,7 +3023,7 @@ fn columns_changed(
     let width = image.map_or(cols.len(), ImageMap::len);
     before.len() != width
         || after.len() != width
-        || accumulate::changed_mapped(before, after, cols, image)
+        || accumulate::changed_mapped(before, after, cols, image, None)
 }
 
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
@@ -2989,13 +3051,17 @@ fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
 // `LAZYVIEW_LOCK_HEARTBEAT_MS` (~0.2 QPS at the default), whatever the event rate.
 
 /// What this instance's own lock task knows about its leadership. Read through a
-/// [`watch`]: a gate pays an atomic read and no round-trip, so checking it can never become work
-/// on the event path.
+/// [`watch`]: a gate pays an atomic read, a clock read and no round-trip, so checking it can never
+/// become work on the event path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaderState {
     /// The lock session answered its last beat and holds the named lock: this instance is the
-    /// active one.
-    Active,
+    /// active one — until `until`, two periods after that answer ([`proof_window`]). Past it the
+    /// gates read this as `Uncertain` on their own clock, before the lock task has said anything:
+    /// a process that was frozen (`SIGSTOP`, a paused VM, a host whose plug was pulled) wakes with
+    /// every task runnable at once, and a flush that runs before the lock task would otherwise
+    /// start on a proof older than the lease another instance has taken the lock on (#472).
+    Active { until: tokio::time::Instant },
     /// No beat has been answered for `2 x LAZYVIEW_LOCK_HEARTBEAT_MS`, so the lease this instance's
     /// lock lives on may be running out and another instance may take the lock at any moment
     /// (lv-super ruling 1, 2026-11-16). It closes the same gates as `Fenced` — no *new* write
@@ -3006,6 +3072,28 @@ pub enum LeaderState {
     /// Another session holds the lock, or the fencing epoch moved while our session was away:
     /// this instance is the replaced one. `why` names the epochs for the log and the fatal error.
     Fenced(String),
+}
+
+impl LeaderState {
+    /// `Active`, proven by an answer of the lock session at `answered` (or the lock just taken).
+    fn active(answered: tokio::time::Instant, heartbeat: Duration) -> LeaderState {
+        LeaderState::Active {
+            until: answered + proof_window(heartbeat),
+        }
+    }
+
+    /// Whether a new write may start now: `Active`, with its proof not yet run out. The clock read
+    /// is `tokio`'s, the beat loop's own (#375); outside a paused test clock it is `std`'s.
+    fn allows_writes(&self) -> bool {
+        matches!(self, LeaderState::Active { until } if tokio::time::Instant::now() < *until)
+    }
+}
+
+/// How long an answered beat proves the lock (lv-super ruling 1, 2026-11-16): two periods. The
+/// lock task enters `Uncertain` at the same bound, and `Lease::new` keeps the lease at four periods
+/// or more, so a gate that opens on a proof inside this window opens on a lease that still holds.
+fn proof_window(heartbeat: Duration) -> Duration {
+    2 * heartbeat
 }
 
 /// What one beat of the lock session said.
@@ -3094,8 +3182,8 @@ impl WriteFence for Writes {
 }
 
 /// The same leadership state, seen by the refresh supervisor's write ops
-/// ([`supervisor::LeaderGate`]): one `watch` borrow per write op, so the gate that keeps a replaced
-/// — or no-longer-provable — instance off the targets costs an atomic read and nothing else.
+/// ([`supervisor::LeaderGate`]): one `watch` borrow and one clock read per write op, so the gate
+/// that keeps a replaced — or no-longer-provable — instance off the targets costs nothing else.
 struct LeaderWriteGate {
     state: watch::Receiver<LeaderState>,
 }
@@ -3103,11 +3191,12 @@ struct LeaderWriteGate {
 impl supervisor::LeaderGate for LeaderWriteGate {
     fn check(&self, endpoint: &str) -> Result<()> {
         match &*self.state.borrow() {
-            LeaderState::Active => Ok(()),
-            LeaderState::Uncertain => Err(anyhow!(
+            LeaderState::Fenced(why) => Err(anyhow!("fenced: {why}")),
+            s if s.allows_writes() => Ok(()),
+            // `Uncertain`, or an `Active` whose proof ran out before the lock task could say so.
+            _ => Err(anyhow!(
                 "{endpoint}: the leadership lock has not answered a beat; no new writes until it is confirmed again"
             )),
-            LeaderState::Fenced(why) => Err(anyhow!("fenced: {why}")),
         }
     }
 }
@@ -3138,14 +3227,15 @@ impl Drop for LockTask {
 
 /// The one leadership gate every write path asks (lv-super ruling 1, A-06): `true` means no *new*
 /// write may start here, because this instance is either the replaced one (`Fenced`) or the one
-/// whose beats have stopped being answered (`Uncertain`). It is an atomic `watch` read — no
-/// allocation, no round trip — so calling it from every write path (flush, the position save, the
-/// meta writes, the target DDL: `drop_shadow`, `drop_table`, the swap and its rename) costs nothing
-/// on the event path, and there is a single predicate to keep correct rather than a check copied to
-/// each site. The refresh supervisor's write ops reach the same predicate through
-/// [`supervisor::LeaderGate`] ([`LeaderWriteGate`]).
+/// whose beats have stopped being answered (`Uncertain`, or an `Active` whose proof has run out by
+/// the clock: the gate does not wait for the lock task to say so, #472). It is an atomic `watch`
+/// read and a clock read — no allocation, no round trip — so calling it from every write path
+/// (flush, the position save, the meta writes, the target DDL: `drop_shadow`, `drop_table`, the swap
+/// and its rename) costs nothing on the event path, and there is a single predicate to keep correct
+/// rather than a check copied to each site. The refresh supervisor's write ops reach the same
+/// predicate through [`supervisor::LeaderGate`] ([`LeaderWriteGate`]).
 fn leader_holds(state: &watch::Receiver<LeaderState>) -> bool {
-    !matches!(*state.borrow(), LeaderState::Active)
+    !state.borrow().allows_writes()
 }
 
 /// The words every path the leadership gate holds says, so a caller can tell "this instance is not
@@ -3160,14 +3250,20 @@ fn is_leader_hold(e: &anyhow::Error) -> bool {
 }
 
 /// Publishes the state unless it already says that, so a beat that changes nothing wakes nobody.
+/// A beat that renews an `Active` proof stores the new deadline without a notification (`watch`'s
+/// documented silent modification): the gates read it on their next borrow, and only a change of
+/// verdict wakes a receiver.
 fn publish_leader(state: &watch::Sender<LeaderState>, next: LeaderState) {
     state.send_if_modified(|cur| {
         if *cur == next {
-            false
-        } else {
-            *cur = next;
-            true
+            return false;
         }
+        let renewal = matches!(
+            (&*cur, &next),
+            (LeaderState::Active { .. }, LeaderState::Active { .. })
+        );
+        *cur = next;
+        !renewal
     });
 }
 
@@ -3196,7 +3292,7 @@ fn hold_writes<F: WriteFence>(
     fencing: &mut Option<JoinHandle<usize>>,
     uncertain_after: Duration,
 ) {
-    if !matches!(*state.borrow(), LeaderState::Active) {
+    if !matches!(*state.borrow(), LeaderState::Active { .. }) {
         return;
     }
     Metrics::add(&metrics.leader_uncertain, 1);
@@ -3308,7 +3404,7 @@ async fn beat_until_stop<D: LockBeat, F: WriteFence>(
     mut shutdown: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let uncertain_after = 2 * heartbeat;
+    let uncertain_after = proof_window(heartbeat);
     // The loop's own clock is `tokio::time`'s, not `std`'s, because the two windows below and the
     // sleeps that bound them must be measured by the same clock (#375): with a `std::time::Instant`
     // here, the beats' progress depended on the runner's scheduler as well as on the beats, and a
@@ -3323,7 +3419,7 @@ async fn beat_until_stop<D: LockBeat, F: WriteFence>(
             Ok(Beat::Held) => {
                 metrics.leader_beat_ok();
                 last_ok = tokio::time::Instant::now();
-                publish_leader(state, LeaderState::Active);
+                publish_leader(state, LeaderState::active(last_ok, heartbeat));
             }
             Ok(Beat::Taken(why)) => {
                 quarantine_writes(&mut fencing, fence).await;
@@ -3351,7 +3447,7 @@ async fn beat_until_stop<D: LockBeat, F: WriteFence>(
                     Ok(Ok(())) => {
                         metrics.leader_beat_ok();
                         last_ok = tokio::time::Instant::now();
-                        publish_leader(state, LeaderState::Active);
+                        publish_leader(state, LeaderState::active(last_ok, heartbeat));
                         info!("leadership lock: session re-opened, the lock and epoch confirmed; still the active instance");
                     }
                     // The lock server is away (or a rejoin statement went unanswered): the lease is
@@ -3570,9 +3666,10 @@ impl Engine {
         }
         // The leadership state, published by the beat task below and read by every write gate
         // (ruling 1): the engine holds the receiver, the task the sender. Open before the
-        // supervisor, which is gated by it, and before the lock session: an instance that never
-        // gets the lock never publishes anything, and `Active` is what a fresh session means.
-        let (leader_tx, leader_rx) = watch::channel(LeaderState::Active);
+        // supervisor, which is gated by it, and before the lock session. Nothing is proven before
+        // the lock is taken, so the gates start shut; taking the lock is the first proof, published
+        // the moment `LockSession::open` returns, below.
+        let (leader_tx, leader_rx) = watch::channel(LeaderState::Uncertain);
         // The refresh supervisor, and the two ends of its leadership gate: the write ops ask the
         // `watch` before they are issued, and the lock task ends the ops already running the moment
         // the lease stops being provable. `Arc` because both of them share it.
@@ -3612,6 +3709,12 @@ impl Engine {
         else {
             return Ok(None);
         };
+        // The lock was just taken: that is the first proof, good for one window like an answered
+        // beat's, and the beat task renews it from its first beat on.
+        publish_leader(
+            &leader_tx,
+            LeaderState::active(tokio::time::Instant::now(), cfg.lock_heartbeat),
+        );
         let leader = coord::Leadership {
             lock_name: session.leadership.lock_name.clone(),
             epoch: session.leadership.epoch,
@@ -3756,6 +3859,7 @@ impl Engine {
             caps: info.flavor.detect(),
             server_version: info.version.clone(),
             image_layouts: source::image_layouts(info.flavor, &info.version),
+            refused_layout: source::refused_layout(info.flavor, &info.version),
             src,
             meta: meta_conn,
             targets,
@@ -4386,7 +4490,9 @@ impl Engine {
     /// ([`source::plan_refusal`], per flavor and server version). Full-refresh plans re-read the
     /// source and are never refused here. C-01 (#7) adds the cascade-map arm
     /// ([`crate::exec::Dedup::map_refusal`]): one decision per plan, beside the layout decision
-    /// that keeps core plans off positional image reads, never re-decided per row.
+    /// that keeps core plans off positional image reads, never re-decided per row. Both C-01
+    /// arms decide on `image_layouts`, which offers the base-only layout only to a release
+    /// measured to write it (`source::image_layouts`): everywhere else they refuse nothing.
     fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
@@ -6029,7 +6135,7 @@ impl Engine {
                         core_reads.entry(t.clone()).or_default().push((si, next));
                         let nd = needs.entry(t).or_default();
                         nd.read_alias(plan, ai);
-                        nd.omits(&a.table.columns, self.image_layouts);
+                        nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
                     }
                     continue;
                 }
@@ -6055,7 +6161,7 @@ impl Engine {
                             .entry((a.table.schema.clone(), a.table.name.clone()))
                             .or_default();
                         nd.read_alias(plan, ai);
-                        nd.omits(&a.table.columns, self.image_layouts);
+                        nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
                         // Only a unit-based (incremental) Alias feed can name its units from
                         // the image; a Global view's answer to any short image is its single
                         // whole-view refresh (`mark_all`).
@@ -6106,7 +6212,7 @@ impl Engine {
                     // (copy-set code): require every stored one, and answer a short image with
                     // the whole-view refresh.
                     nd.read_shape(&c.parent.columns);
-                    nd.omits(&c.parent.columns, self.image_layouts);
+                    nd.omits(&c.parent.columns, self.image_layouts, self.refused_layout);
                     nd.units.push(None);
                 }
                 for (ci, c) in plan
@@ -6122,7 +6228,11 @@ impl Engine {
                     });
                     let nd = needs.entry(c.child.clone()).or_default();
                     nd.read_shape(&c.child_table.columns);
-                    nd.omits(&c.child_table.columns, self.image_layouts);
+                    nd.omits(
+                        &c.child_table.columns,
+                        self.image_layouts,
+                        self.refused_layout,
+                    );
                     nd.units.push(None);
                 }
             }
@@ -6146,6 +6256,10 @@ impl Engine {
                         reads: a.reads,
                         units: a.units.into_boxed_slice(),
                         omittable: a.omittable.flatten(),
+                        refused: a
+                            .refused
+                            .flatten()
+                            .and_then(|(mask, stored)| stored.then_some(mask)),
                     }),
                 )
             })
@@ -7520,11 +7634,14 @@ impl Engine {
                 // map (identity), and the core never reads one it cannot index:
                 // `Dedup::layout_refusal` keeps a plan that reads past a generated
                 // column on the viewplan executor, which maps its images.
-                // Only a server that can compact an image owes a reconciliation: where
-                // every layout is the catalog (the MySQL family, MariaDB < 11.4) the
-                // reader stays main's positional reader — no catalog lookup, no memo,
-                // no refusal — and a short image is the C-02 guard's and #321's
-                // question, as it always was. One slice test of at most three entries.
+                // Only a server measured to compact an image owes a reconciliation:
+                // where every layout is the catalog (the MySQL family, and every
+                // MariaDB release not measured to write base-only images,
+                // `source::image_layouts`) the reader stays main's positional reader —
+                // no catalog lookup, no memo — and a short image is the C-02 guard's
+                // and #321's question, as it always was, except the base-only layout
+                // such a release is not measured to write, which the guard refuses
+                // (`Self::event_refused`). One slice test of at most three entries.
                 if (route.is_some() || src.is_some())
                     && self.image_layouts.iter().any(|&s| s != source::Skip::None)
                     && !reader.image_maps_reconciled(&key, columns)
@@ -7661,16 +7778,31 @@ impl Engine {
                 // image would land on another column's value: nothing of this event is applied.
                 if let Some(nd) = &need {
                     if Self::event_short(&event, nd) {
-                        self.note_short_image(
-                            reader,
-                            table_id,
-                            &event,
-                            kind,
-                            &key,
-                            nd,
-                            route.as_ref().map(|r| r.as_slice()),
-                            &since,
-                        )?;
+                        if Self::event_refused(&event, nd) {
+                            // C-01 (#7): the base-only layout of a release not measured to write
+                            // it (`source::refused_layout`): the image map's refusal, once per
+                            // table and shape — never a positional read, never the per-event
+                            // whole-view refresh below.
+                            let why = format!(
+                                "a {} image leaves out the table's generated columns (STORED \
+                                 included), a layout this server ({}) is not measured to write \
+                                 (issue #7, `source::image_layouts`)",
+                                rows_kind_name(kind),
+                                self.server_version
+                            );
+                            self.drop_unreadable(reader, &key, &why, Level::ERROR, &since);
+                        } else {
+                            self.note_short_image(
+                                reader,
+                                table_id,
+                                &event,
+                                kind,
+                                &key,
+                                nd,
+                                route.as_ref().map(|r| r.as_slice()),
+                                &since,
+                            )?;
+                        }
                         if let Some((_, xa)) = self.xa_current.as_mut() {
                             // The compacted rows must not be re-fed at COMMIT either (above).
                             xa.other_tables.insert(key);
@@ -7688,7 +7820,7 @@ impl Engine {
                     match Self::rows_image(reader, &key, &rows) {
                         Ok(m) => m,
                         Err(e) => {
-                            self.drop_unreadable(reader, &key, &e.to_string(), &since);
+                            self.drop_unreadable(reader, &key, &e.to_string(), Level::WARN, &since);
                             if let Some((_, xa)) = self.xa_current.as_mut() {
                                 // The buffered rows must not be re-fed at COMMIT either.
                                 xa.other_tables.insert(key.clone());
@@ -7995,9 +8127,13 @@ impl Engine {
                     Ok(image) => {
                         self.feed_rows(&route, &rows, image.as_ref(), &xa.start.to_position())
                     }
-                    Err(e) => {
-                        self.drop_unreadable(reader, &t, &e.to_string(), &xa.start.to_position())
-                    }
+                    Err(e) => self.drop_unreadable(
+                        reader,
+                        &t,
+                        &e.to_string(),
+                        Level::WARN,
+                        &xa.start.to_position(),
+                    ),
                 }
             }
             if let Some(s) = self.dedup.core.source(&t, None) {
@@ -8050,7 +8186,8 @@ impl Engine {
     /// of the same fact (an image omitting exactly the VIRTUAL columns) on the identity
     /// path: a counted `ViewDirty::short_image` plus `Cache::distrust`, throttled WARN;
     /// this is the unreadable half, where no layout explains the image at all (the two
-    /// reasonings are follow-up #445).
+    /// reasonings are follow-up #445), and the base-only image of a release not measured to
+    /// write it (`source::refused_layout`, [`Self::event_refused`]; logged as ERROR, `level`).
     ///
     /// What it triggers, and what it does not: one decision per `(table, reconciled shape)`
     /// — a counted `image_refusals`, one throttled WARN, and the versions that read the
@@ -8079,6 +8216,7 @@ impl Engine {
         reader: &BinlogReader,
         key: &TableRef,
         why: &str,
+        level: Level,
         since: &Position,
     ) {
         answer_refusal(
@@ -8089,6 +8227,7 @@ impl Engine {
             key,
             reader.image_map_shape(key),
             why,
+            level,
             since,
         );
     }
@@ -8477,6 +8616,27 @@ impl Engine {
         }
     }
 
+    /// C-01 (#7): whether a short rows event ([`Self::event_short`]) is in the layout this
+    /// release is not measured to write ([`TableNeed::refused`], `source::refused_layout`): an
+    /// image side whose absent columns are exactly the ones that layout leaves out. Asked only of
+    /// an event the guard already found short, so a full image pays nothing; one pass over the
+    /// two bitmaps, no row decode.
+    fn event_refused(event: &Event, need: &TableNeed) -> bool {
+        let Some(mask) = &need.refused else {
+            return false;
+        };
+        match event.read_data() {
+            Ok(Some(EventData::RowsEvent(re))) => {
+                let sides = [re.columns_before_image(), re.columns_after_image()];
+                sides
+                    .into_iter()
+                    .flatten()
+                    .any(|b| absent_exactly(b.iter_zeros(), mask))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether both images of a rows event carry every column the event names (review C-02).
     /// The rule for a table no view reads yet, where the prefix its feeds would need is not
     /// known: rows of anything less than a full image are not kept for a view defined inside an
@@ -8499,11 +8659,7 @@ impl Engine {
         static LAST: AtomicU64 = AtomicU64::new(0);
         crate::accumulate::warn_throttled(&LAST, || {
             warn!(
-                kind = match kind {
-                    binlog::RowsKind::Insert => "insert",
-                    binlog::RowsKind::Update => "update",
-                    binlog::RowsKind::Delete => "delete",
-                },
+                kind = rows_kind_name(kind),
                 schema = %key.0,
                 table = %key.1,
                 at = %at,
@@ -15446,6 +15602,9 @@ mod lock_task_tests {
         Lost,
         /// The beat panics: a bug in the task, with the lock still ours.
         Panic,
+        /// No answer yet: the beat is still waiting on a link that says nothing (the real beat's
+        /// bound has not run out). The task stays in it until the run ends.
+        Silent,
     }
 
     /// What a rejoin after a lost session answers.
@@ -15458,6 +15617,26 @@ mod lock_task_tests {
         Replaced(&'static str),
         /// The lock and the same epoch came back: still the leader.
         Held,
+    }
+
+    /// `Active` with a proof no test outlives: the gates read the clock now, and a test that only
+    /// means "the answered leader" must not depend on how fast the runner reaches its assert. The
+    /// lock task replaces it with its own proof at its first answered beat.
+    fn proven() -> LeaderState {
+        LeaderState::active(tokio::time::Instant::now(), Duration::from_secs(3600))
+    }
+
+    /// What a published state says, without the deadline an `Active` carries.
+    fn verdict(s: &LeaderState) -> &'static str {
+        match s {
+            LeaderState::Active { .. } => "active",
+            LeaderState::Uncertain => "uncertain",
+            LeaderState::Fenced(_) => "fenced",
+        }
+    }
+
+    fn verdicts(states: &[LeaderState]) -> Vec<&'static str> {
+        states.iter().map(verdict).collect()
     }
 
     /// The [`LockBeat`] seam driven by a script: the lock task's whole state machine, with no
@@ -15512,6 +15691,7 @@ mod lock_task_tests {
                     "the lock session did not answer a beat within 20 ms"
                 )),
                 Some(Script::Panic) => panic!("a bug in the lock's beat"),
+                Some(Script::Silent) => std::future::pending().await,
             }
         }
 
@@ -15633,7 +15813,7 @@ mod lock_task_tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let (beats_done, rejoins_done) =
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (tx, rx) = watch::channel(LeaderState::Active);
+        let (tx, rx) = watch::channel(proven());
         let released = Arc::new(std::sync::Mutex::new(None));
         let d = Scripted {
             beats: beats.iter().copied().collect(),
@@ -15746,7 +15926,7 @@ mod lock_task_tests {
     #[test]
     fn a_beat_answers_and_we_stay_the_leader() {
         let r = drive(&[Script::Held, Script::Held, Script::Held], &[]);
-        assert_eq!(r.state, LeaderState::Active);
+        assert_eq!(verdict(&r.state), "active");
         assert_eq!(
             r.beats, 4,
             "the script's three beats, plus the one that finds it through and ends the task"
@@ -15790,7 +15970,7 @@ mod lock_task_tests {
                  that returned at the signal dropped the session, and the named lock with it"
             );
             assert!(
-                matches!(r.state, LeaderState::Active),
+                matches!(r.state, LeaderState::Active { .. }),
                 "{via}: nothing was taken from us: {:?}",
                 r.state
             );
@@ -15864,7 +16044,7 @@ mod lock_task_tests {
     /// what it refuses and what it allows is decided here.
     #[test]
     fn the_leadership_gate_closes_on_anything_but_an_answered_lease() {
-        let (tx, rx) = watch::channel(LeaderState::Active);
+        let (tx, rx) = watch::channel(proven());
         assert!(!leader_holds(&rx), "the answered leader writes");
         tx.send_replace(LeaderState::Uncertain);
         assert!(
@@ -15873,11 +16053,85 @@ mod lock_task_tests {
         );
         tx.send_replace(LeaderState::Fenced("epoch 3 > 2".into()));
         assert!(leader_holds(&rx), "the replaced instance writes nothing");
-        tx.send_replace(LeaderState::Active);
+        tx.send_replace(proven());
         assert!(
             !leader_holds(&rx),
             "and the beat that answers opens the gate again"
         );
+        tx.send_replace(LeaderState::Active {
+            until: tokio::time::Instant::now(),
+        });
+        assert!(
+            leader_holds(&rx),
+            "an answer two periods old proves nothing, whatever the lock task last said (#472)"
+        );
+    }
+
+    /// #472: a frozen process — `SIGSTOP`, a paused VM, a host whose plug was pulled — wakes with
+    /// every task runnable at once, and the scheduler picks which of them runs first. The flush can
+    /// ask its gate before the lock task has said a word about the time that passed, so the gate
+    /// cannot wait for the task to say it: two periods without an answered beat close it on the
+    /// clock alone (ruling 1). On the paused clock: the first beat answers, the clock jumps far past
+    /// the lease in one step (the freeze), and the beat after the wake has not been answered yet.
+    /// While the task's last word is still `Active`, both gates — the engine's and the refresh
+    /// supervisor's — must already refuse.
+    #[test]
+    fn a_woken_instance_writes_nothing_before_its_lock_task_has_spoken() {
+        let heartbeat = Duration::from_millis(5);
+        let (tx, rx) = watch::channel(proven());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (_signal, signal_rx) = watch::channel(false);
+        let beats = Arc::new(AtomicUsize::new(0));
+        let d = Scripted {
+            beats: [Script::Held, Script::Silent].into_iter().collect(),
+            rejoins: VecDeque::new(),
+            stop: Some(stop_tx),
+            beats_done: beats.clone(),
+            rejoins_done: Arc::new(AtomicUsize::new(0)),
+            gate: rx.clone(),
+            released: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _task = tokio::spawn(run_lock_beat(
+                d,
+                heartbeat,
+                Arc::new(Metrics::default()),
+                tx,
+                Arc::new(ScriptedFence {
+                    stops: Arc::new(AtomicUsize::new(0)),
+                }),
+                signal_rx,
+                stop_rx,
+            ));
+            tokio::task::yield_now().await;
+            assert_eq!(beats.load(Ordering::Relaxed), 1, "the first beat ran");
+            assert!(!leader_holds(&rx), "the answered leader writes");
+            // The freeze: M2's lease is four beats; the clock moves over forty in one step.
+            tokio::time::advance(40 * heartbeat).await;
+            assert!(
+                matches!(*rx.borrow(), LeaderState::Active { .. }),
+                "the premise: the lock task has not spoken since the wake, its last word stands: \
+                 {:?}",
+                *rx.borrow()
+            );
+            assert!(
+                leader_holds(&rx),
+                "a woken instance passed its write gate on a beat answered {:?} ago — far past the \
+                 lease another instance has taken the lock on — because its lock task had not run \
+                 yet: the flush, the state rows and the position save all start from here",
+                40 * heartbeat
+            );
+            let gate = LeaderWriteGate { state: rx.clone() };
+            let e = gate
+                .check("items")
+                .expect_err("the supervisor's write ops ask the same proof");
+            assert!(e.to_string().contains("leadership lock"), "{e}");
+        });
     }
 
     /// Our own gate refusing is not a peer that does not answer, and the difference is policy, not
@@ -15913,7 +16167,7 @@ mod lock_task_tests {
     #[test]
     fn a_lost_session_rejoined_on_the_same_epoch_keeps_us_active() {
         let r = drive(&[Script::Held, Script::Lost, Script::Held], &[Rejoin::Held]);
-        assert_eq!(r.state, LeaderState::Active);
+        assert_eq!(verdict(&r.state), "active");
         assert_eq!(Metrics::get(&r.metrics.leader_beat_failures), 1);
         assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
         assert_eq!(r.rejoins, 1);
@@ -15952,8 +16206,8 @@ mod lock_task_tests {
             &[Rejoin::Away, Rejoin::Away, Rejoin::Held],
         );
         assert_eq!(
-            r.state,
-            LeaderState::Active,
+            verdict(&r.state),
+            "active",
             "an unreachable lock server is not a takeover"
         );
         assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
@@ -15977,11 +16231,11 @@ mod lock_task_tests {
             &[Rejoin::Away, Rejoin::Away],
         );
         assert_eq!(
-            r.published,
-            vec![LeaderState::Uncertain, LeaderState::Active],
+            verdicts(&r.published),
+            ["uncertain", "active"],
             "closed by two unanswered beats, opened by the beat that answered"
         );
-        assert_eq!(r.state, LeaderState::Active, "the lock was ours throughout");
+        assert_eq!(verdict(&r.state), "active", "the lock was ours throughout");
         assert_eq!(
             Metrics::get(&r.metrics.leader_uncertain),
             1,
@@ -16002,7 +16256,7 @@ mod lock_task_tests {
     fn one_unanswered_beat_closes_nothing() {
         let r = drive(&[Script::Held, Script::Lost, Script::Held], &[Rejoin::Held]);
         assert_eq!(r.published, Vec::new(), "never left `Active`");
-        assert_eq!(r.state, LeaderState::Active);
+        assert_eq!(verdict(&r.state), "active");
         assert_eq!(Metrics::get(&r.metrics.leader_uncertain), 0);
         assert_eq!(r.fences, 0, "nothing was in flight to end");
     }
@@ -16016,8 +16270,8 @@ mod lock_task_tests {
             &[Rejoin::Away, Rejoin::Away, Rejoin::Held],
         );
         assert_eq!(
-            r.published,
-            vec![LeaderState::Uncertain, LeaderState::Active],
+            verdicts(&r.published),
+            ["uncertain", "active"],
             "the confirmed rejoin, not the next beat, is what reopened them"
         );
         assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
@@ -16049,18 +16303,31 @@ mod lock_task_tests {
 
     /// The gate the refresh supervisor asks before issuing a write op: `Active` lets it through, and
     /// both states that are not `Active` refuse it — `Uncertain` with the reason an operator needs
-    /// (the beat, not a takeover), `Fenced` with the epochs.
+    /// (the beat, not a takeover), `Fenced` with the epochs — and so does an `Active` whose proof
+    /// has run out, with `Uncertain`'s reason, before the lock task has said so (#472).
     #[test]
     fn the_write_gate_refuses_every_state_but_active() {
-        let (tx, rx) = watch::channel(LeaderState::Active);
+        let (tx, rx) = watch::channel(proven());
         let gate = LeaderWriteGate { state: rx };
         gate.check("items").expect("the active instance writes");
-        tx.send_replace(LeaderState::Uncertain);
-        let e = gate.check("items").unwrap_err().to_string();
-        assert!(
-            e.contains("items") && e.contains("leadership lock") && e.contains("confirmed again"),
-            "{e}"
-        );
+        for (closed, how) in [
+            (LeaderState::Uncertain, "uncertain"),
+            (
+                LeaderState::Active {
+                    until: tokio::time::Instant::now(),
+                },
+                "a proof run out",
+            ),
+        ] {
+            tx.send_replace(closed);
+            let e = gate.check("items").unwrap_err().to_string();
+            assert!(
+                e.contains("items")
+                    && e.contains("leadership lock")
+                    && e.contains("confirmed again"),
+                "{how}: {e}"
+            );
+        }
         tx.send_replace(LeaderState::Fenced("epoch 3, ours 2".to_string()));
         let e = gate.check("items").unwrap_err().to_string();
         assert!(e.contains("epoch 3, ours 2"), "{e}");
@@ -17970,28 +18237,71 @@ mod tests {
             source::Skip::Base,
         ];
         let mut none = NeedAcc::default();
-        none.omits(&cols, &[source::Skip::None]);
+        none.omits(&cols, &[source::Skip::None], None);
         assert_eq!(none.omittable, None, "a full-catalog server omits nothing");
         let mut base = NeedAcc::default();
-        base.omits(&cols, &all);
-        base.omits(&cols, &all);
+        base.omits(&cols, &all, None);
+        base.omits(&cols, &all, None);
         assert_eq!(
             base.omittable.clone().flatten().as_deref(),
             Some(&[false, false, true, true, false][..])
         );
         let mut nv = NeedAcc::default();
-        nv.omits(&cols, &[source::Skip::None, source::Skip::NonVirtual]);
+        nv.omits(&cols, &[source::Skip::None, source::Skip::NonVirtual], None);
         assert_eq!(
             nv.omittable.flatten().as_deref(),
             Some(&[false, false, true, false, false][..])
         );
-        base.omits(&cols[..4], &all);
+        base.omits(&cols[..4], &all, None);
         assert_eq!(base.omittable, Some(None), "two shapes: nothing omittable");
+
+        // r3c, R1: a release not measured to write base-only images (`source::refused_layout`)
+        // logs the full catalog — nothing omittable — and refuses the base-only layout, whose
+        // mask is every generated column, kept only while it leaves a STORED one out.
+        let mut unmeasured = NeedAcc::default();
+        unmeasured.omits(&cols, &[source::Skip::None], Some(source::Skip::Base));
+        assert_eq!(unmeasured.omittable, None);
+        let refused = unmeasured.refused.clone().flatten();
+        assert_eq!(
+            refused,
+            Some((
+                vec![false, false, true, true, false].into_boxed_slice(),
+                true
+            ))
+        );
+        let virtual_only = vec![
+            Column::simple("id", "int"),
+            Column::simple("a", "int"),
+            generated("g", false),
+        ];
+        let mut nv_only = NeedAcc::default();
+        nv_only.omits(
+            &virtual_only,
+            &[source::Skip::None],
+            Some(source::Skip::Base),
+        );
+        assert_eq!(
+            nv_only.refused.flatten().map(|(_, stored)| stored),
+            Some(false),
+            "nothing STORED to leave out: the non-virtual image main's guards answer"
+        );
+        let mut two = NeedAcc::default();
+        two.omits(&cols, &[source::Skip::None], Some(source::Skip::Base));
+        two.omits(&cols[..4], &[source::Skip::None], Some(source::Skip::Base));
+        assert_eq!(two.refused, Some(None), "two shapes: nothing refused");
+        // The side test: absent exactly the generated columns (`g`, `s`) is the base-only
+        // layout; a MINIMAL non-virtual INSERT (only `g` absent), a before-image of the key
+        // alone, and a full image are not.
+        let mask = [false, false, true, true, false];
+        assert!(absent_exactly([2, 3].into_iter(), &mask));
+        assert!(!absent_exactly([2].into_iter(), &mask));
+        assert!(!absent_exactly([1, 2, 3, 4].into_iter(), &mask));
+        assert!(!absent_exactly(std::iter::empty(), &mask));
     }
 
     /// A full-refresh view's table route (`RouteKind::All`) skips an UPDATE only when no column
-    /// the view reads changed. With no map (every MySQL-family table, MariaDB < 11.4, and a
-    /// full-width image on MariaDB >= 11.4) the image is read by position, as on main; under a
+    /// the view reads changed. With no map (every MySQL-family table, every MariaDB release
+    /// not measured to compact, and a full-width image on one that is) the image is read by position, as on main; under a
     /// compacted layout (C-01, #7) at the slots its map names, where a read column the layout
     /// leaves out counts as changed. The unmapped arm once compared nothing, so every UPDATE of
     /// a full-refresh view's table was skipped and the view stayed stale.
@@ -18093,7 +18403,17 @@ mod tests {
                    slots: &mut [Slot],
                    first_dirty: &mut Option<Instant>,
                    shape: (u64, u64)| {
-            answer_refusal(r, slots, &m, first_dirty, &items, shape, why, &since)
+            answer_refusal(
+                r,
+                slots,
+                &m,
+                first_dirty,
+                &items,
+                shape,
+                why,
+                Level::WARN,
+                &since,
+            )
         };
 
         let asked: Vec<bool> = (0..200)
