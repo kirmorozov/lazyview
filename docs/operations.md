@@ -181,6 +181,30 @@ curl -s -H "Authorization: Bearer $(cat /run/secrets/lazyview_health_token)" \
 #   WWW-Authenticate: Bearer realm="lazyview"
 ```
 
+How long a catch-up may take. `applied` moves only when a flush finishes, so two of the engine's
+own retry bounds say how long a healthy instance can stand still. Both numbers are the harness's
+own public bounds, `statement_op` and `connect_cycle` (`tests/common/engine.rs:457` and `:445`),
+which is also how the suites size their waits. One statement of a refresh, on a target that
+answers nothing until the timeout, costs `LAZYVIEW_TARGET_TIMEOUT_MS` (60 s) for every try the
+statement policy allows: `Policy::STATEMENTS` is 3 retries on top of the first try
+(`src/supervisor.rs:59-65`), and `retrying` runs the operation once per `attempt` up to
+`policy.attempts` (`src/supervisor.rs:1030-1043`), so `STATEMENT_ATTEMPTS + 1` tries — what the
+constant's own comment prices as `(STATEMENT_ATTEMPTS + 1) × target_timeout`
+(`src/supervisor.rs:136-141`) — plus the waits between them, `base · 2^(n−1)` capped and jittered
+±50 % (`backoff`, `src/supervisor.rs:284-297`): about 240.5 s. One failed reconnect round of the
+binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
+`src/engine.rs:2303`), the waits between them (1 s doubling, capped at 30 s;
+`src/supervisor.rs:75-81`) and the one cap wait that follows a run which failed entirely
+(`src/engine.rs:6270-6275`): about 152.5 s. That bound counts the policy's attempts as tries; the
+stream loop runs the same policy through `retrying` (`src/engine.rs:6236-6256`), so a run that
+goes to its widest is one timeout and one wait longer. The two can follow one another — a flush
+whose statement times out, then the stream's own reconnect — so an engine can go a little over
+393 s by these bounds without advancing `applied` and be perfectly healthy: the retry loop beats
+the liveness heartbeat every round, so `/livez` stays up while it retries. The constants are
+public (`supervisor::STATEMENT_*`, `supervisor::CONNECT_*`, `engine::BINLOG_CONNECT_TIMEOUT`,
+`config::DEFAULT_TARGET_TIMEOUT_MS`), so a dashboard can compute the same bound instead of
+hard-coding a number.
+
 ## Metrics
 
 `/metrics` in Prometheus format. With `LAZYVIEW_HEALTH_TOKEN` set, Prometheus needs the same token:
@@ -214,11 +238,28 @@ for [concurrent refreshes](configuration.md#concurrent-refreshes)
 flush runs, up to 100,000 events or 32 MiB queued: `flushes_overlapped` counts the flushes during
 which it was read, `binlog_backpressure` those during which the queue was full (the stream then
 waits). `binlog_backpressure` also counts the pauses while the changes buffered for building views
-exceed their 256 MiB budget (logged as `binlog reading paused until a build is applied`): every
-view lags meanwhile. `cascade_rows` sums over the views the child rows a mapped cascade changed,
-replayed from the in-memory cascade cache. `short_row_images` counts the rows events lazyview
-refused because an image left out a column a view reading that table needs by position
+exceed their byte budget (derived from `LAZYVIEW_MEMORY_BUDGET_BYTES`; logged as
+`binlog reading paused until a build is applied`): every view lags meanwhile. `cascade_rows` sums
+over the views the child rows a mapped cascade changed, replayed from the in-memory cascade cache.
+`short_row_images` counts the rows events lazyview refused because an image left out a column a
+view reading that table needs by position
 ([a session that writes short row images](server-setup.md#a-session-that-writes-short-row-images)).
+
+The keys kept for a target that is behind have their own counters, and with the two gauges below
+they tell a behind target's whole story: the keys are kept (their estimate is
+`lazyview_lag_bytes_held`), a crossing of the aggregate byte budget is reported once
+(`lag_over_budget`, a WARN naming the view and the target), at the `LAZYVIEW_LAG_HOLD_MAX_MS`
+deadline the target's keys are shed and it is reported (`lag_keys_dropped` — what it is owed from
+then on is the whole view, which the streamed catch-up build fills), and if even that build never
+lands the behind target is released (`lag_targets_released`): the reported position stops waiting
+for it and its state row tells the operator to bring its rows back with `_lazyview.rebuild = 1`.
+None of these states holds the binlog reader. A target that stops accepting writes reports the
+failure in its `_lazyview_state` row — `state` and `last_error` on that `(name, target)` — while
+the view's other targets stay current; what it is owed is kept and retried, never dropped and
+never answered by a rebuild of the view. A behind target caught up from its kept keys counts
+one `target_catchups`. Failed writes to PostgreSQL-family targets are counted per error class in
+`target_write_err_reset`, `_closed`, `_terminated`, `_server`, `_connect` and `_other` (per failed
+write attempt, never per row); `lazyview_target_down` below says whether the target is down now.
 
 The leadership lock ([duplicate instances](#duplicate-instances-and-hot-standby)) keeps its own
 counters: `leader_beat_failures` (beats of the lock's own session that were not answered: the
@@ -228,6 +269,22 @@ which every write gate was closed and the writes in flight ended through the zom
 lock was confirmed again — the instance is not lost, but each entry is a stall of its refreshes)
 and `leader_fenced` (this instance was replaced: another session holds the lock or the fencing epoch
 moved while its session was away).
+
+The binlog stream reports why one round of the binlog loop ended and the reader reconnected:
+`stream_reconnect_undecodable`, `_transient`, `_closed` and `_silence` (each counted per round,
+never per event), so `/metrics` tells a reader stuck on one event (`stream_reconnect_undecodable`
+rising while the applied position does not move) from a source that keeps cutting the connection.
+`events_undecodable` counts events the decoder could not map, once per event. A reconnecting round
+re-reads from the saved boundary, so none of these counters means a change was lost. DML that
+arrives as a statement-format `QUERY` event (a session whose `binlog_format` was moved away from
+`ROW`) never reaches the stream with its rows: `statement_events_ignored` counts those events, and
+the views reading the table stay stale until a rebuild (the WARN line is rate-limited per table).
+`refresh_errors` counts failed refresh attempts of live views — each is retried with backoff and
+never re-plans or rebuilds, so the per-view streak is `lazyview_view_refresh_failures` below.
+`late_build_reports` counts reports that arrived for a build already abandoned or retired: an
+expected event, never a fault. `cascade_children_named` and `cascade_gap_mark_all` count gap-window
+parent changes whose vanished children the cascade cache could, respectively could not, name from
+the materialized table — the latter is the fallback that costs a whole-view refresh.
 
 Per connection pool of concurrent refreshes, labelled
 `{pool="read|write", endpoint="source|<target>"}`: `lazyview_supervisor_limit`, `_max` (pool
@@ -251,21 +308,41 @@ Gauges:
 | `lazyview_binlog_disconnected_seconds` | seconds an instance that streamed before has been without a connected binlog stream (0 while streaming, on standby and before the first connect) |
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
 | `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied |
+| `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
+| `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |
 | `lazyview_build_info{version}` | always 1 |
 
 Per view, labelled `{view="<schema>.<view>"}`: the counters of
 [`/stats`](#per-view-update-statistics) as `lazyview_view_<name>_total` (`source_rows`,
 `source_rows_skipped`, `ids_marked`, `ids_absorbed`, `images_marked`, `images_absorbed`,
-`cascade_rows`, `cascade_gaps`, `entities_updated`,
+`cascade_rows`, `cascade_gaps`, `xa_unknown_commits`, `cascade_short_images`, `entities_updated`,
 `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_unchanged`,
 `whole_view_refreshes`, `builds`, `source_queries`, `lookup_queries`, `flushes`) and the gauges
-`lazyview_view_ids_pending`, `lazyview_view_cascade_cached_rows` and
-`lazyview_view_last_flush_timestamp_seconds`.
+`lazyview_view_ids_pending`, `lazyview_view_cascade_cached_rows`,
+`lazyview_view_last_flush_timestamp_seconds`, `lazyview_view_refresh_failures` (failed refreshes
+in a row, the next success resets it — the alert signal for a view that keeps failing its refresh
+while staying `ready`) and `lazyview_view_source_lag_seconds` (seconds this view is behind the
+source's clock, 0 once it has applied everything the reader has seen; both sides of the number
+are the source's own clock, so it reads 0 for a caught-up view while the source is idle — unlike
+`lazyview_applied_position_age_seconds`, which also grows then and stays a diagnostic).
 
 Alerts worth having: `lazyview_streaming == 0` for 10 minutes, `lazyview_views_error > 0`, and
 views without a live table for a long time (`lazyview_views - lazyview_views_ready -
 lazyview_views_error > 0` for 2 h). [docs/kubernetes.md](kubernetes.md#metrics) has these as a
-PrometheusRule. An incremental view rebuilt as a whole (`increase(lazyview_view_whole_view_refreshes_total[1h]) > 0`
+PrometheusRule. Four more cover the stall states, where the process runs and the probes stay green
+while something stops advancing: a view whose refresh fails on every attempt while it keeps its live
+version and still reads `ready` (`lazyview_view_refresh_failures >= 3` for 2 min, the streak at
+which `_lazyview_state.last_error` starts naming the reason); a view behind its source while the
+stream runs (`lazyview_view_source_lag_seconds` above 300 s for 10 min — 300 s is the shipped
+default and a per-deployment setting, not a code constant: a deployment whose refresh cadence is
+normally slower overrides it under `prometheus.rules.groups` together with the engine's own cadence
+knobs); binlog reading repeatedly held by a building view over its byte budget (any
+`increase(lazyview_binlog_backpressure_total[30m]) > 0` sustained 30 min is a pattern to look at,
+sustained 2 h is a build that never gets applied); and a target that stays past its lag budget
+(`increase(lazyview_lag_over_budget_total[30m]) > 0` for 30 min). Two more rules keep those honest
+instance-wide: `lazyview_refresh_errors_total` rising across two 30-minute windows, and the
+per-view series being gone at all while views exist, which blinds the per-view rules.
+An incremental view rebuilt as a whole (`increase(lazyview_view_whole_view_refreshes_total[1h]) > 0`
 on a view whose `_lazyview_state.mode` is `incremental`) is worth a look too: row changes never
 cause that, so its reason (in `/stats`) says what did. Of the lock's own counters,
 `lazyview_leader_fenced_total` rising on an instance you did not restart says a second instance
@@ -305,6 +382,8 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `images_marked`, `images_absorbed` | row images of tables that do not carry the target id, buffered for a lookup at the flush, and of those the ones already buffered |
 | `cascade_rows` | child rows replayed from the in-memory cascade cache for a parent delete or key update ([mapped cascade routes](views.md#foreign-key-cascades)) |
 | `cascade_gaps` | parent changes replayed from before the cache's startup seed: counted and warned about at most once a minute, no recovery — the rows heal on their next change |
+| `xa_unknown_commits` | unknown `XA COMMIT`s (prepared before this run) that refreshed the whole view |
+| `cascade_short_images` | flushes that refreshed the whole view because a row image left out a column the view reads of a kept child row or a cascade parent image |
 | `cascade_cached_rows` | child rows kept in the live version's in-memory cascade cache; the view holds one entry per kept row |
 | `entities_updated` | target ids refreshed after deduplication (each id once per flush), summed over flushes |
 | `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_unchanged` | view rows written by refreshes (summed over targets): new, replaced in place, deleted, and compared but equal (not written) |
@@ -312,6 +391,8 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `builds` | first builds (no live version yet) |
 | `source_queries`, `lookup_queries` | source reads and lookups the view's refreshes ran |
 | `flushes`, `last_flush_unix` | refreshes of the view, and the last one's time |
+| `refresh_failures` | consecutive failed refreshes at the last flush (the next success resets it to 0). A view whose refresh fails on every attempt keeps its live version and stays `ready` — a failed refresh is retried with backoff, never re-planned or rebuilt — so this gauge, not `lazyview_views_error`, is its alert signal; from the third failure the streak also fills `_lazyview_state.last_error` |
+| `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change the reader has seen (an idle caught-up source is exactly 0, however long it has been idle), the age of the newest applied change during a backlog. Both sides are the source's own clock, so no host clock skew enters it |
 | `balanced` | `ids_marked == ids_absorbed + entities_updated + ids_pending` |
 
 Every mark either finds its id pending or adds it to the buffer, from which the next flush
@@ -398,6 +479,33 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   while nothing is written: after a binlog rotation (`FLUSH BINARY LOGS`, a server restart) the
   saved and reported position follow the server into the new file at the next heartbeat
   (`LAZYVIEW_HEARTBEAT_MS`, 5 s).
+* The saved position stays `file:pos` (`binlog.000012:1234`), plus, on a source that reports
+  GTIDs, its GTID state in brackets: `binlog.000012:1234[g=3e11fa47-…:1-5:10]` on MySQL and
+  Percona, a domain-server-seq list on MariaDB (`[g=0-1-100,1-2-50]`). The bracketed part is
+  optional — every cursor written without it still parses and loads unchanged, nothing needs
+  converting — and the ordering coordinate stays `file:pos`.
+* When the saved position carries a set, the binlog dump is **anchored on that set**: the server is
+  asked to start after the transactions lazyview proved it had applied (`COM_BINLOG_DUMP_GTID` on
+  the MySQL family, MariaDB's own GTID start on MariaDB), so that server's file names and offsets
+  need not mean anything to lazyview. That survives a binlog rotation, a lost file, and a source
+  that has been promoted from a replica. Without a set — GTIDs off, nothing consumed yet, a cursor
+  written before GTIDs — the request is the ordinary file-and-offset one, exactly as before.
+  A set that cannot be used is refused, never guessed with: the message names it
+  (`the saved GTID set "…" leaves no transaction to resume after`, MariaDB says
+  `the saved GTID list …`) and the fix is the same as for a purged position below.
+* Five things can hold one run back from the set to file-and-offset, each named in the startup line
+  `binlog dump anchored on the consumed GTID set` / `… the file and position` (its `held_back`
+  field says which): the seeding read's high-water mark is not consumed through yet, so the set
+  would skip transactions; the seed's over-claim cannot be proven for this run; an XA `COMMIT`
+  arrived without its prepared transaction, so part of the set is unattributable; the MySQL-family
+  set does not yet contain everything the server has purged (the server would refuse such a dump
+  outright, while the file-and-offset request fails with the error
+  [`LAZYVIEW_ON_MISSING_BINLOG`](configuration.md#behaviour) is written to speak); and, on
+  MariaDB, the set never saw a `domain-server` pair the server's own state carries, so no dump could
+  be located on it. A run held back resumes from file and offset instead — slower, never wrong.
+* The set is also what lets a reader resume on another server of the same topology: at startup it
+  asks the candidate source whether the saved GTID state is covered there and can be waited for
+  before it streams (the CI failover lane proves exactly this question on async pairs).
 * After a fatal error, lazyview exits non-zero. Lost connections are not fatal: the binlog stream
   reconnects with backoff, and the source connection is re-established. That includes a server
   shutting down or restarting (`Server shutdown in progress`) and sessions killed by an admin or a
@@ -495,6 +603,7 @@ position for the views of its own instance.
 | `TLS to source database at … failed` | set `LAZYVIEW_TLS_CA` to the server's CA bundle, or use `LAZYVIEW_TLS=required`; see [TLS](configuration.md#tls) |
 | `fatal: TLS CA file … not found` (exit 1) | the path in `LAZYVIEW_TLS_CA` does not exist in the container (mount it) |
 | `saved binlog position … is no longer available on the server` (also in `last_error` of every view) | binlogs were purged while lazyview was down; see [restart and resume](#restart-and-resume) |
+| `the saved GTID set "…" leaves no transaction to resume after`, `the saved GTID set names a source id that is not a uuid: …` | the saved set is unusable, and lazyview refused to ask the server rather than silently restart the stream from its oldest binlog; start once with `LAZYVIEW_START_MODE=rebuild` to begin fresh, or report the row of `_lazyview_status` |
 | `another replica connected with the same server_id N` | give every lazyview instance and every real replica a unique `LAZYVIEW_SERVER_ID` |
 | `Amazon RDS/Aurora binlog retention is …` (warning) | `CALL mysql.rds_set_configuration('binlog retention hours', 24);` |
 | a view in `error`: ``name `x` already used by row #N`` | the view name of its `CREATE VIEW` statement belongs to row N; rename one of the two views |
