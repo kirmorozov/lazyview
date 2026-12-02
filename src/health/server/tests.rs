@@ -271,25 +271,34 @@ async fn get_livez(addr: SocketAddr) -> Result<(Duration, String)> {
 async fn idle_connections_do_not_starve_probes() {
     let m = Arc::new(Metrics::default());
     m.beat();
-    let addr: SocketAddr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    // The same hand-off as `tcp_serve_bind_and_probe` (#386 r2): the old body passed an allocated
+    // `bind(":0")` number straight to `serve_ctx`, so between the drop and the serve's own bind
+    // any process binding `:0` could be handed that port — and then every request below is
+    // answered by *that* endpoint, not by the serve the test started. The port now comes from
+    // below the kernel's allocation range, where the kernel allocates nothing, and the per-run
+    // token on `/metrics` proves the endpoint that came up is the one this test spawned (the
+    // probes ignore the token, so no assertion below asks anything else of it).
+    let (blocker, addr) = held_loopback_port();
+    let token = unique_token();
     let ctx = Arc::new(Ctx {
         max_conns: 16,
         head_timeout: Duration::from_secs(30),
-        ..Ctx::new(m, Settings::default())
+        ..Ctx::with_token(
+            m,
+            Settings::default(),
+            Some(crate::secrets::resolve_secret(&token).expect("a plain token resolves")),
+        )
     });
+    // Spawned while the blocker still holds the port; the task binds on its first poll, which
+    // happens after the `drop` below (no await between), so there is no window to lose the port.
     let server = tokio::spawn(serve_ctx(addr, ctx.clone()));
-    let mut up = false;
-    for _ in 0..50 {
-        if probe(addr).await {
-            up = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(up);
+    drop(blocker);
+    wait_until(
+        "our health endpoint to answer /metrics",
+        REBIND_EVERY + SCHEDULING_SLACK,
+        || our_endpoint(addr, &token),
+    )
+    .await;
     // 40 idle connections from 127.0.0.1 and 40 from 127.0.0.2 (limit 16)
     let mut idle = Vec::new();
     for i in 0..80 {
@@ -303,21 +312,60 @@ async fn idle_connections_do_not_starve_probes() {
         sock.bind(SocketAddr::new(src, 0)).unwrap();
         idle.push(sock.connect(addr).await.unwrap());
     }
-    tokio::time::sleep(SILENT_GRACE * 2).await;
+    // The old body slept `SILENT_GRACE * 2` here so that every connection the server still held
+    // was an eviction candidate before a probe could take a slot instead. Wait for that very
+    // condition: every connection the server holds is either already speaking or silent past
+    // the grace.
+    wait_until(
+        "the held connections to be idle past the grace",
+        SILENT_GRACE * 10 + SCHEDULING_SLACK,
+        || async {
+            let now = Instant::now();
+            lock(&ctx.conns).conns.values().all(|e| {
+                e.state.load(Ordering::Relaxed) != SILENT
+                    || now.saturating_duration_since(e.accepted) >= SILENT_GRACE
+            })
+        },
+    )
+    .await;
     for _ in 0..10 {
         let (took, resp) = get_livez(addr).await.unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 "), "{resp:?}");
         assert!(took < Duration::from_secs(1), "probe took {took:?}");
     }
     assert!(lock(&ctx.conns).conns.len() <= 16);
-    // the oldest idle connections were closed by the server
-    let mut closed = 0;
-    for s in &mut idle {
-        let mut b = [0u8; 1];
-        if let Ok(Ok(0)) = tokio::time::timeout(Duration::from_millis(20), s.read(&mut b)).await {
-            closed += 1;
+    // The oldest idle connections were closed by the server. Each admit past the limit evicts
+    // one, but the close reaches the client only when the evicted connection's task runs, so the
+    // old body's single uncounted pass over the sockets could read the table before the closes
+    // landed: wait until the count converges, then make the same assertion.
+    // `wait_until`'s own shape over the sockets (the helper takes an `FnMut`, and the counting
+    // pass needs `&mut` on the streams): the same 50 ms beat, one deadline, a named condition.
+    // The count only moves forward — a socket seen at EOF stays seen.
+    let mut seen = vec![false; idle.len()];
+    let close_bound = SILENT_GRACE * 10 + SCHEDULING_SLACK;
+    let until = tokio::time::Instant::now() + close_bound;
+    loop {
+        for (i, s) in idle.iter_mut().enumerate() {
+            if seen[i] {
+                continue;
+            }
+            let mut b = [0u8; 1];
+            if let Ok(Ok(0)) = tokio::time::timeout(Duration::from_millis(20), s.read(&mut b)).await
+            {
+                seen[i] = true;
+            }
         }
+        let closed = seen.iter().filter(|c| **c).count();
+        if closed >= 60 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "timed out after {close_bound:?} with only {closed} idle connections closed by the server"
+        );
+        tokio::time::sleep(POLL).await;
     }
+    let closed = seen.iter().filter(|c| **c).count();
     assert!(closed >= 60, "only {closed} idle connections were closed");
     server.abort();
 }
@@ -717,19 +765,30 @@ async fn wire(addr: SocketAddr, request: &str) -> String {
 
 #[tokio::test]
 async fn the_gate_holds_on_a_real_connection() {
-    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = blocker.local_addr().unwrap();
-    drop(blocker);
+    // The same hand-off as `tcp_serve_bind_and_probe` (#386 r2): the old body passed an allocated
+    // `bind(":0")` number to `serve_with` and gated it on the fixed `TOKEN`, which every gated
+    // test endpoint shares — so when a sibling test's endpoint took the free port in the window,
+    // its 401s and 200s answered this test's four requests and looked like its own. The port now
+    // comes from below the kernel's allocation range and the serve is gated on a token only this
+    // run knows: the up-wait below waits for *this test's* endpoint, and only then do the four
+    // assertions run — unchanged in what they ask.
+    let (blocker, addr) = held_loopback_port();
     let m = Arc::new(Metrics::default());
     m.beat();
-    let token = crate::secrets::resolve_secret(TOKEN).unwrap();
-    let server = tokio::spawn(serve_with(addr, m, Settings::default(), Some(token)));
-    for _ in 0..100 {
-        if TcpStream::connect(addr).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let token = unique_token();
+    let server = tokio::spawn(serve_with(
+        addr,
+        m,
+        Settings::default(),
+        Some(crate::secrets::resolve_secret(&token).expect("a plain token resolves")),
+    ));
+    drop(blocker);
+    wait_until(
+        "our health endpoint to answer /metrics",
+        REBIND_EVERY + SCHEDULING_SLACK,
+        || our_endpoint(addr, &token),
+    )
+    .await;
     let ask = |path: &str, auth: Option<&str>| {
         let auth = auth
             .map(|a| format!("Authorization: {a}\r\n"))
@@ -739,7 +798,7 @@ async fn the_gate_holds_on_a_real_connection() {
     };
     assert_eq!(status(&ask("/metrics", None).await), 401);
     assert_eq!(
-        status(&ask("/metrics", Some(&format!("Bearer {TOKEN}"))).await),
+        status(&ask("/metrics", Some(&format!("Bearer {token}"))).await),
         200
     );
     assert_eq!(status(&ask("/stats", Some("Bearer wrong")).await), 401);
