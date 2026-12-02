@@ -3051,13 +3051,17 @@ fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
 // `LAZYVIEW_LOCK_HEARTBEAT_MS` (~0.2 QPS at the default), whatever the event rate.
 
 /// What this instance's own lock task knows about its leadership. Read through a
-/// [`watch`]: a gate pays an atomic read and no round-trip, so checking it can never become work
-/// on the event path.
+/// [`watch`]: a gate pays an atomic read, a clock read and no round-trip, so checking it can never
+/// become work on the event path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaderState {
     /// The lock session answered its last beat and holds the named lock: this instance is the
-    /// active one.
-    Active,
+    /// active one — until `until`, two periods after that answer ([`proof_window`]). Past it the
+    /// gates read this as `Uncertain` on their own clock, before the lock task has said anything:
+    /// a process that was frozen (`SIGSTOP`, a paused VM, a host whose plug was pulled) wakes with
+    /// every task runnable at once, and a flush that runs before the lock task would otherwise
+    /// start on a proof older than the lease another instance has taken the lock on (#472).
+    Active { until: tokio::time::Instant },
     /// No beat has been answered for `2 x LAZYVIEW_LOCK_HEARTBEAT_MS`, so the lease this instance's
     /// lock lives on may be running out and another instance may take the lock at any moment
     /// (lv-super ruling 1, 2026-11-16). It closes the same gates as `Fenced` — no *new* write
@@ -3068,6 +3072,28 @@ pub enum LeaderState {
     /// Another session holds the lock, or the fencing epoch moved while our session was away:
     /// this instance is the replaced one. `why` names the epochs for the log and the fatal error.
     Fenced(String),
+}
+
+impl LeaderState {
+    /// `Active`, proven by an answer of the lock session at `answered` (or the lock just taken).
+    fn active(answered: tokio::time::Instant, heartbeat: Duration) -> LeaderState {
+        LeaderState::Active {
+            until: answered + proof_window(heartbeat),
+        }
+    }
+
+    /// Whether a new write may start now: `Active`, with its proof not yet run out. The clock read
+    /// is `tokio`'s, the beat loop's own (#375); outside a paused test clock it is `std`'s.
+    fn allows_writes(&self) -> bool {
+        matches!(self, LeaderState::Active { until } if tokio::time::Instant::now() < *until)
+    }
+}
+
+/// How long an answered beat proves the lock (lv-super ruling 1, 2026-11-16): two periods. The
+/// lock task enters `Uncertain` at the same bound, and `Lease::new` keeps the lease at four periods
+/// or more, so a gate that opens on a proof inside this window opens on a lease that still holds.
+fn proof_window(heartbeat: Duration) -> Duration {
+    2 * heartbeat
 }
 
 /// What one beat of the lock session said.
@@ -3156,8 +3182,8 @@ impl WriteFence for Writes {
 }
 
 /// The same leadership state, seen by the refresh supervisor's write ops
-/// ([`supervisor::LeaderGate`]): one `watch` borrow per write op, so the gate that keeps a replaced
-/// — or no-longer-provable — instance off the targets costs an atomic read and nothing else.
+/// ([`supervisor::LeaderGate`]): one `watch` borrow and one clock read per write op, so the gate
+/// that keeps a replaced — or no-longer-provable — instance off the targets costs nothing else.
 struct LeaderWriteGate {
     state: watch::Receiver<LeaderState>,
 }
@@ -3165,11 +3191,12 @@ struct LeaderWriteGate {
 impl supervisor::LeaderGate for LeaderWriteGate {
     fn check(&self, endpoint: &str) -> Result<()> {
         match &*self.state.borrow() {
-            LeaderState::Active => Ok(()),
-            LeaderState::Uncertain => Err(anyhow!(
+            LeaderState::Fenced(why) => Err(anyhow!("fenced: {why}")),
+            s if s.allows_writes() => Ok(()),
+            // `Uncertain`, or an `Active` whose proof ran out before the lock task could say so.
+            _ => Err(anyhow!(
                 "{endpoint}: the leadership lock has not answered a beat; no new writes until it is confirmed again"
             )),
-            LeaderState::Fenced(why) => Err(anyhow!("fenced: {why}")),
         }
     }
 }
@@ -3200,14 +3227,15 @@ impl Drop for LockTask {
 
 /// The one leadership gate every write path asks (lv-super ruling 1, A-06): `true` means no *new*
 /// write may start here, because this instance is either the replaced one (`Fenced`) or the one
-/// whose beats have stopped being answered (`Uncertain`). It is an atomic `watch` read — no
-/// allocation, no round trip — so calling it from every write path (flush, the position save, the
-/// meta writes, the target DDL: `drop_shadow`, `drop_table`, the swap and its rename) costs nothing
-/// on the event path, and there is a single predicate to keep correct rather than a check copied to
-/// each site. The refresh supervisor's write ops reach the same predicate through
-/// [`supervisor::LeaderGate`] ([`LeaderWriteGate`]).
+/// whose beats have stopped being answered (`Uncertain`, or an `Active` whose proof has run out by
+/// the clock: the gate does not wait for the lock task to say so, #472). It is an atomic `watch`
+/// read and a clock read — no allocation, no round trip — so calling it from every write path
+/// (flush, the position save, the meta writes, the target DDL: `drop_shadow`, `drop_table`, the swap
+/// and its rename) costs nothing on the event path, and there is a single predicate to keep correct
+/// rather than a check copied to each site. The refresh supervisor's write ops reach the same
+/// predicate through [`supervisor::LeaderGate`] ([`LeaderWriteGate`]).
 fn leader_holds(state: &watch::Receiver<LeaderState>) -> bool {
-    !matches!(*state.borrow(), LeaderState::Active)
+    !state.borrow().allows_writes()
 }
 
 /// The words every path the leadership gate holds says, so a caller can tell "this instance is not
@@ -3222,14 +3250,20 @@ fn is_leader_hold(e: &anyhow::Error) -> bool {
 }
 
 /// Publishes the state unless it already says that, so a beat that changes nothing wakes nobody.
+/// A beat that renews an `Active` proof stores the new deadline without a notification (`watch`'s
+/// documented silent modification): the gates read it on their next borrow, and only a change of
+/// verdict wakes a receiver.
 fn publish_leader(state: &watch::Sender<LeaderState>, next: LeaderState) {
     state.send_if_modified(|cur| {
         if *cur == next {
-            false
-        } else {
-            *cur = next;
-            true
+            return false;
         }
+        let renewal = matches!(
+            (&*cur, &next),
+            (LeaderState::Active { .. }, LeaderState::Active { .. })
+        );
+        *cur = next;
+        !renewal
     });
 }
 
@@ -3258,7 +3292,7 @@ fn hold_writes<F: WriteFence>(
     fencing: &mut Option<JoinHandle<usize>>,
     uncertain_after: Duration,
 ) {
-    if !matches!(*state.borrow(), LeaderState::Active) {
+    if !matches!(*state.borrow(), LeaderState::Active { .. }) {
         return;
     }
     Metrics::add(&metrics.leader_uncertain, 1);
@@ -3370,7 +3404,7 @@ async fn beat_until_stop<D: LockBeat, F: WriteFence>(
     mut shutdown: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let uncertain_after = 2 * heartbeat;
+    let uncertain_after = proof_window(heartbeat);
     // The loop's own clock is `tokio::time`'s, not `std`'s, because the two windows below and the
     // sleeps that bound them must be measured by the same clock (#375): with a `std::time::Instant`
     // here, the beats' progress depended on the runner's scheduler as well as on the beats, and a
@@ -3385,7 +3419,7 @@ async fn beat_until_stop<D: LockBeat, F: WriteFence>(
             Ok(Beat::Held) => {
                 metrics.leader_beat_ok();
                 last_ok = tokio::time::Instant::now();
-                publish_leader(state, LeaderState::Active);
+                publish_leader(state, LeaderState::active(last_ok, heartbeat));
             }
             Ok(Beat::Taken(why)) => {
                 quarantine_writes(&mut fencing, fence).await;
@@ -3413,7 +3447,7 @@ async fn beat_until_stop<D: LockBeat, F: WriteFence>(
                     Ok(Ok(())) => {
                         metrics.leader_beat_ok();
                         last_ok = tokio::time::Instant::now();
-                        publish_leader(state, LeaderState::Active);
+                        publish_leader(state, LeaderState::active(last_ok, heartbeat));
                         info!("leadership lock: session re-opened, the lock and epoch confirmed; still the active instance");
                     }
                     // The lock server is away (or a rejoin statement went unanswered): the lease is
@@ -3632,9 +3666,10 @@ impl Engine {
         }
         // The leadership state, published by the beat task below and read by every write gate
         // (ruling 1): the engine holds the receiver, the task the sender. Open before the
-        // supervisor, which is gated by it, and before the lock session: an instance that never
-        // gets the lock never publishes anything, and `Active` is what a fresh session means.
-        let (leader_tx, leader_rx) = watch::channel(LeaderState::Active);
+        // supervisor, which is gated by it, and before the lock session. Nothing is proven before
+        // the lock is taken, so the gates start shut; taking the lock is the first proof, published
+        // the moment `LockSession::open` returns, below.
+        let (leader_tx, leader_rx) = watch::channel(LeaderState::Uncertain);
         // The refresh supervisor, and the two ends of its leadership gate: the write ops ask the
         // `watch` before they are issued, and the lock task ends the ops already running the moment
         // the lease stops being provable. `Arc` because both of them share it.
@@ -3674,6 +3709,12 @@ impl Engine {
         else {
             return Ok(None);
         };
+        // The lock was just taken: that is the first proof, good for one window like an answered
+        // beat's, and the beat task renews it from its first beat on.
+        publish_leader(
+            &leader_tx,
+            LeaderState::active(tokio::time::Instant::now(), cfg.lock_heartbeat),
+        );
         let leader = coord::Leadership {
             lock_name: session.leadership.lock_name.clone(),
             epoch: session.leadership.epoch,
@@ -15561,6 +15602,9 @@ mod lock_task_tests {
         Lost,
         /// The beat panics: a bug in the task, with the lock still ours.
         Panic,
+        /// No answer yet: the beat is still waiting on a link that says nothing (the real beat's
+        /// bound has not run out). The task stays in it until the run ends.
+        Silent,
     }
 
     /// What a rejoin after a lost session answers.
@@ -15573,6 +15617,26 @@ mod lock_task_tests {
         Replaced(&'static str),
         /// The lock and the same epoch came back: still the leader.
         Held,
+    }
+
+    /// `Active` with a proof no test outlives: the gates read the clock now, and a test that only
+    /// means "the answered leader" must not depend on how fast the runner reaches its assert. The
+    /// lock task replaces it with its own proof at its first answered beat.
+    fn proven() -> LeaderState {
+        LeaderState::active(tokio::time::Instant::now(), Duration::from_secs(3600))
+    }
+
+    /// What a published state says, without the deadline an `Active` carries.
+    fn verdict(s: &LeaderState) -> &'static str {
+        match s {
+            LeaderState::Active { .. } => "active",
+            LeaderState::Uncertain => "uncertain",
+            LeaderState::Fenced(_) => "fenced",
+        }
+    }
+
+    fn verdicts(states: &[LeaderState]) -> Vec<&'static str> {
+        states.iter().map(verdict).collect()
     }
 
     /// The [`LockBeat`] seam driven by a script: the lock task's whole state machine, with no
@@ -15627,6 +15691,7 @@ mod lock_task_tests {
                     "the lock session did not answer a beat within 20 ms"
                 )),
                 Some(Script::Panic) => panic!("a bug in the lock's beat"),
+                Some(Script::Silent) => std::future::pending().await,
             }
         }
 
@@ -15748,7 +15813,7 @@ mod lock_task_tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let (beats_done, rejoins_done) =
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (tx, rx) = watch::channel(LeaderState::Active);
+        let (tx, rx) = watch::channel(proven());
         let released = Arc::new(std::sync::Mutex::new(None));
         let d = Scripted {
             beats: beats.iter().copied().collect(),
@@ -15861,7 +15926,7 @@ mod lock_task_tests {
     #[test]
     fn a_beat_answers_and_we_stay_the_leader() {
         let r = drive(&[Script::Held, Script::Held, Script::Held], &[]);
-        assert_eq!(r.state, LeaderState::Active);
+        assert_eq!(verdict(&r.state), "active");
         assert_eq!(
             r.beats, 4,
             "the script's three beats, plus the one that finds it through and ends the task"
@@ -15905,7 +15970,7 @@ mod lock_task_tests {
                  that returned at the signal dropped the session, and the named lock with it"
             );
             assert!(
-                matches!(r.state, LeaderState::Active),
+                matches!(r.state, LeaderState::Active { .. }),
                 "{via}: nothing was taken from us: {:?}",
                 r.state
             );
@@ -15979,7 +16044,7 @@ mod lock_task_tests {
     /// what it refuses and what it allows is decided here.
     #[test]
     fn the_leadership_gate_closes_on_anything_but_an_answered_lease() {
-        let (tx, rx) = watch::channel(LeaderState::Active);
+        let (tx, rx) = watch::channel(proven());
         assert!(!leader_holds(&rx), "the answered leader writes");
         tx.send_replace(LeaderState::Uncertain);
         assert!(
@@ -15988,11 +16053,85 @@ mod lock_task_tests {
         );
         tx.send_replace(LeaderState::Fenced("epoch 3 > 2".into()));
         assert!(leader_holds(&rx), "the replaced instance writes nothing");
-        tx.send_replace(LeaderState::Active);
+        tx.send_replace(proven());
         assert!(
             !leader_holds(&rx),
             "and the beat that answers opens the gate again"
         );
+        tx.send_replace(LeaderState::Active {
+            until: tokio::time::Instant::now(),
+        });
+        assert!(
+            leader_holds(&rx),
+            "an answer two periods old proves nothing, whatever the lock task last said (#472)"
+        );
+    }
+
+    /// #472: a frozen process — `SIGSTOP`, a paused VM, a host whose plug was pulled — wakes with
+    /// every task runnable at once, and the scheduler picks which of them runs first. The flush can
+    /// ask its gate before the lock task has said a word about the time that passed, so the gate
+    /// cannot wait for the task to say it: two periods without an answered beat close it on the
+    /// clock alone (ruling 1). On the paused clock: the first beat answers, the clock jumps far past
+    /// the lease in one step (the freeze), and the beat after the wake has not been answered yet.
+    /// While the task's last word is still `Active`, both gates — the engine's and the refresh
+    /// supervisor's — must already refuse.
+    #[test]
+    fn a_woken_instance_writes_nothing_before_its_lock_task_has_spoken() {
+        let heartbeat = Duration::from_millis(5);
+        let (tx, rx) = watch::channel(proven());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (_signal, signal_rx) = watch::channel(false);
+        let beats = Arc::new(AtomicUsize::new(0));
+        let d = Scripted {
+            beats: [Script::Held, Script::Silent].into_iter().collect(),
+            rejoins: VecDeque::new(),
+            stop: Some(stop_tx),
+            beats_done: beats.clone(),
+            rejoins_done: Arc::new(AtomicUsize::new(0)),
+            gate: rx.clone(),
+            released: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _task = tokio::spawn(run_lock_beat(
+                d,
+                heartbeat,
+                Arc::new(Metrics::default()),
+                tx,
+                Arc::new(ScriptedFence {
+                    stops: Arc::new(AtomicUsize::new(0)),
+                }),
+                signal_rx,
+                stop_rx,
+            ));
+            tokio::task::yield_now().await;
+            assert_eq!(beats.load(Ordering::Relaxed), 1, "the first beat ran");
+            assert!(!leader_holds(&rx), "the answered leader writes");
+            // The freeze: M2's lease is four beats; the clock moves over forty in one step.
+            tokio::time::advance(40 * heartbeat).await;
+            assert!(
+                matches!(*rx.borrow(), LeaderState::Active { .. }),
+                "the premise: the lock task has not spoken since the wake, its last word stands: \
+                 {:?}",
+                *rx.borrow()
+            );
+            assert!(
+                leader_holds(&rx),
+                "a woken instance passed its write gate on a beat answered {:?} ago — far past the \
+                 lease another instance has taken the lock on — because its lock task had not run \
+                 yet: the flush, the state rows and the position save all start from here",
+                40 * heartbeat
+            );
+            let gate = LeaderWriteGate { state: rx.clone() };
+            let e = gate
+                .check("items")
+                .expect_err("the supervisor's write ops ask the same proof");
+            assert!(e.to_string().contains("leadership lock"), "{e}");
+        });
     }
 
     /// Our own gate refusing is not a peer that does not answer, and the difference is policy, not
@@ -16028,7 +16167,7 @@ mod lock_task_tests {
     #[test]
     fn a_lost_session_rejoined_on_the_same_epoch_keeps_us_active() {
         let r = drive(&[Script::Held, Script::Lost, Script::Held], &[Rejoin::Held]);
-        assert_eq!(r.state, LeaderState::Active);
+        assert_eq!(verdict(&r.state), "active");
         assert_eq!(Metrics::get(&r.metrics.leader_beat_failures), 1);
         assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
         assert_eq!(r.rejoins, 1);
@@ -16067,8 +16206,8 @@ mod lock_task_tests {
             &[Rejoin::Away, Rejoin::Away, Rejoin::Held],
         );
         assert_eq!(
-            r.state,
-            LeaderState::Active,
+            verdict(&r.state),
+            "active",
             "an unreachable lock server is not a takeover"
         );
         assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
@@ -16092,11 +16231,11 @@ mod lock_task_tests {
             &[Rejoin::Away, Rejoin::Away],
         );
         assert_eq!(
-            r.published,
-            vec![LeaderState::Uncertain, LeaderState::Active],
+            verdicts(&r.published),
+            ["uncertain", "active"],
             "closed by two unanswered beats, opened by the beat that answered"
         );
-        assert_eq!(r.state, LeaderState::Active, "the lock was ours throughout");
+        assert_eq!(verdict(&r.state), "active", "the lock was ours throughout");
         assert_eq!(
             Metrics::get(&r.metrics.leader_uncertain),
             1,
@@ -16117,7 +16256,7 @@ mod lock_task_tests {
     fn one_unanswered_beat_closes_nothing() {
         let r = drive(&[Script::Held, Script::Lost, Script::Held], &[Rejoin::Held]);
         assert_eq!(r.published, Vec::new(), "never left `Active`");
-        assert_eq!(r.state, LeaderState::Active);
+        assert_eq!(verdict(&r.state), "active");
         assert_eq!(Metrics::get(&r.metrics.leader_uncertain), 0);
         assert_eq!(r.fences, 0, "nothing was in flight to end");
     }
@@ -16131,8 +16270,8 @@ mod lock_task_tests {
             &[Rejoin::Away, Rejoin::Away, Rejoin::Held],
         );
         assert_eq!(
-            r.published,
-            vec![LeaderState::Uncertain, LeaderState::Active],
+            verdicts(&r.published),
+            ["uncertain", "active"],
             "the confirmed rejoin, not the next beat, is what reopened them"
         );
         assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
@@ -16164,18 +16303,31 @@ mod lock_task_tests {
 
     /// The gate the refresh supervisor asks before issuing a write op: `Active` lets it through, and
     /// both states that are not `Active` refuse it — `Uncertain` with the reason an operator needs
-    /// (the beat, not a takeover), `Fenced` with the epochs.
+    /// (the beat, not a takeover), `Fenced` with the epochs — and so does an `Active` whose proof
+    /// has run out, with `Uncertain`'s reason, before the lock task has said so (#472).
     #[test]
     fn the_write_gate_refuses_every_state_but_active() {
-        let (tx, rx) = watch::channel(LeaderState::Active);
+        let (tx, rx) = watch::channel(proven());
         let gate = LeaderWriteGate { state: rx };
         gate.check("items").expect("the active instance writes");
-        tx.send_replace(LeaderState::Uncertain);
-        let e = gate.check("items").unwrap_err().to_string();
-        assert!(
-            e.contains("items") && e.contains("leadership lock") && e.contains("confirmed again"),
-            "{e}"
-        );
+        for (closed, how) in [
+            (LeaderState::Uncertain, "uncertain"),
+            (
+                LeaderState::Active {
+                    until: tokio::time::Instant::now(),
+                },
+                "a proof run out",
+            ),
+        ] {
+            tx.send_replace(closed);
+            let e = gate.check("items").unwrap_err().to_string();
+            assert!(
+                e.contains("items")
+                    && e.contains("leadership lock")
+                    && e.contains("confirmed again"),
+                "{how}: {e}"
+            );
+        }
         tx.send_replace(LeaderState::Fenced("epoch 3, ours 2".to_string()));
         let e = gate.check("items").unwrap_err().to_string();
         assert!(e.contains("epoch 3, ours 2"), "{e}");
