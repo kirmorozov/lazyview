@@ -30,6 +30,8 @@ fn fold(view: &str, tally: Tally, flush: Flush, pending: u64) -> Fold {
         cascade_cached_rows: 0,
         refresh_failures: 0,
         source_lag_seconds: 0,
+        // The tests below count rows and flushes, not the record of owed indexes.
+        pending_indexes: Arc::default(),
     }
 }
 

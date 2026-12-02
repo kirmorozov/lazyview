@@ -2980,6 +2980,362 @@ fn idx_mdl_wait_does_not_stall_writes() {
     });
 }
 
+/// One sample of the PR-4 poll: the view's state row and "is the engine's `ALTER` for this table in
+/// flight on the server right now", read in ONE statement so the two always describe the same
+/// instant. A sample whose read failed says so rather than being dropped: a missing
+/// `pending_indexes` column is exactly what a run of the code before the fix looks like.
+#[derive(Debug, Clone)]
+struct RprSample {
+    at_ms: u128,
+    state: String,
+    pending: Option<String>,
+    alter_in_flight: bool,
+    read_err: Option<String>,
+}
+
+/// The one statement behind [`RprSample`]. `information_schema.PROCESSLIST` is how a test sees what
+/// the server is executing: the engine cannot ask it (its own read of the table's metadata queues
+/// behind the `ALTER`'s pending exclusive lock, which is why the record has to be written first).
+fn rpr_poll_sql(view: &str, target: &str) -> String {
+    format!(
+        "SELECT s.`state`, CAST(s.`pending_indexes` AS CHAR), \
+                (SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+                  WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'ALTER TABLE%' \
+                    AND p.`INFO` LIKE {} AND p.`DB` = DATABASE()) \
+           FROM `_lazyview_state` s WHERE s.`name` = {} AND s.`target` = {}",
+        q(&format!("%`{view}`%")),
+        q(view),
+        q(target),
+    )
+}
+
+/// Reads one view's persisted pending record (`_lazyview_state.pending_indexes`), or `None` when the
+/// column is not there at all (a build without the feature) — the caller says which promise that
+/// breaks.
+async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option<Option<String>>> {
+    let has = scalar_i64(
+        c,
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE `TABLE_SCHEMA` = DATABASE() \
+             AND `TABLE_NAME` = '_lazyview_state' AND `COLUMN_NAME` = 'pending_indexes'",
+    )
+    .await?;
+    if has == 0 {
+        return Ok(None);
+    }
+    let r = rows(
+        c,
+        &format!(
+            "SELECT CAST(`pending_indexes` AS CHAR) FROM `_lazyview_state` \
+             WHERE `name` = {} AND `target` = {}",
+            q(view),
+            q(target)
+        ),
+    )
+    .await?;
+    let mut rec: Option<String> = None;
+    if let Some(mut cols) = r.into_iter().next() {
+        if let Some(v) = cols.pop() {
+            rec = v;
+        }
+    }
+    Ok(Some(rec))
+}
+
+/// #278 (PR-4) — an index pass records what the view runs without; it does not move the view out of
+/// `ready`, and it does not share the writer's connection. `edge · MYF` (mysql, percona, mariadb).
+///
+/// The owner's rule (2026-12-02, "recording error and let view operate with degradation"; lv-super's
+/// ruling of the same day, binding for both the live and the resume pass): an index is an
+/// optimisation, so the view stays `ready` while a declaration is pending, being built, or refused.
+/// What the view operates without is a record — `_lazyview_state.pending_indexes`, `/stats` and the
+/// per-view gauge — beside the failed list of #278 PR-1.
+///
+/// The seam this pins is the resume pass ([`Engine::try_resume`]), the one place the live pass's two
+/// protections did not reach:
+///
+/// * **The record.** It names the indexes the online pass owes the table, and it is written BEFORE
+///   the `ALTER` is sent — while the statement waits for the table's exclusive metadata lock the
+///   engine cannot read the table to find out (its read queues behind that pending lock), so
+///   asking afterwards is asking a question that has no answer. A test that polls the row from
+///   before the start sees `pending` and `ready` together, which is the promise.
+/// * **The connection.** The pass runs on the DDL connection of its own ([`Engine::decl_conn`],
+///   whose session waits `MDL_WAIT_S` = 2 s), not on the flush thread's write connection, whose
+///   session pays the general `lock_wait_timeout` (`Config::lock_wait_s`, 60 s here). On the shared
+///   connection one parked `ALTER` at startup held the whole service from serving for the length of
+///   that wait — leg (c) is that measurement, and it is the leg that is red without the fix.
+///
+/// The device is the MDL case's (an idle transaction on the view table), held here across a restart
+/// so the resume pass's `ALTER` is provably in flight and provably stuck while every assertion
+/// reads. Nothing in this case waits on a fixed pause: the window is bounded by the config's own
+/// numbers, and each wait ends on an observable.
+#[test]
+fn idx_resume_pending_record_keeps_ready() {
+    scenario("idx_resume_pending_record_keeps_ready", |ctx| async move {
+        // The general session lock wait of the engine's own connections, and the budget leg (c)
+        // gives the service to come up with the blocker parked. The fixed pass waits `MDL_WAIT_S`
+        // (2 s, src/target/decls.rs) on a connection of its own and serves a few seconds after the
+        // spawn; the bug waits out the 60 s general wait on the write connection with the flush
+        // thread stopped. 40 s separates the two by more than a loaded host's jitter.
+        const LOCK_WAIT_S: &str = "60";
+        const SERVE_BUDGET: Duration = Duration::from_secs(40);
+        let spec = ViewSpec::new("item_totals", Kind::Incremental, SEL_TOTALS);
+        let (db, mut eng, mut sc) = open(&ctx, "idx_rpr", B, &spec, &[]).await?;
+        settle(
+            &mut eng,
+            &mut sc,
+            "RPR",
+            "item_totals",
+            "source",
+            "ready",
+            t_ready(),
+        )
+        .await?;
+        expect_idx(
+            "RPR",
+            "item_totals",
+            &myf_idx(&mut sc, "item_totals").await?,
+            &[],
+        )?;
+        // (a) the device, then the declaration behind it: no online `ALTER` can get the table's
+        // exclusive metadata lock while the idle transaction holds it.
+        let mut blocker = db.conn().await?;
+        exec(&mut blocker, "START TRANSACTION").await?;
+        exec(&mut blocker, "SELECT COUNT(*) FROM item_totals").await?;
+        append_statement(
+            &mut sc,
+            "item_totals",
+            "CREATE INDEX i_total ON item_totals (total)",
+        )
+        .await?;
+        drop(sc);
+        eng.stop().await?;
+
+        // (b) the restart, watched at one instant per sample from BEFORE the process exists: the
+        // row the run above left says `ready`, so a poller that started earlier would only be
+        // proving the row's old value — what the samples pair with it is the point.
+        let mut poller = db.conn().await?;
+        // Insurance for the one read that could ever queue: this session asks for a metadata lock
+        // only of `_lazyview_state`, never of the view table, but a session that could wait a year
+        // (the server's default) for one is a test that hangs instead of one that reports.
+        exec(&mut poller, "SET SESSION lock_wait_timeout = 5").await?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let samples: Arc<std::sync::Mutex<Vec<RprSample>>> =
+            Arc::new(std::sync::Mutex::new(vec![]));
+        let h = {
+            let (stop, samples) = (stop.clone(), samples.clone());
+            tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let sql = rpr_poll_sql("item_totals", "source");
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match rows(&mut poller, &sql).await {
+                        Ok(r) => match r.into_iter().next() {
+                            Some(cols) => samples.lock().unwrap().push(RprSample {
+                                at_ms: t0.elapsed().as_millis(),
+                                state: cols.first().and_then(|v| v.clone()).unwrap_or_default(),
+                                pending: cols.get(1).and_then(|v| v.clone()),
+                                alter_in_flight: cols
+                                    .get(2)
+                                    .and_then(|v| v.clone())
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .unwrap_or(0)
+                                    > 0,
+                                read_err: None,
+                            }),
+                            None => samples.lock().unwrap().push(RprSample {
+                                at_ms: t0.elapsed().as_millis(),
+                                state: String::new(),
+                                pending: None,
+                                alter_in_flight: false,
+                                read_err: Some("no state row".into()),
+                            }),
+                        },
+                        Err(e) => samples.lock().unwrap().push(RprSample {
+                            at_ms: t0.elapsed().as_millis(),
+                            state: String::new(),
+                            pending: None,
+                            alter_in_flight: false,
+                            read_err: Some(format!("{e:#}")),
+                        }),
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        let mut p = engineproc::EngineProc::start_with(
+            &ctx,
+            &db,
+            &[
+                ("LAZYVIEW_POSITION_PERSIST_MS", "200"),
+                ("LAZYVIEW_TEST_LOCK_WAIT_S", LOCK_WAIT_S),
+            ],
+            &[],
+        )
+        .await?;
+
+        // (c) the shared-DDL-connection half, measured while the `ALTER` is still parked: the
+        // service must come up on the pass's own short wait, not on the general one. This is the
+        // leg that is red on the code before the fix, where the resume pass sent the `ALTER` on the
+        // flush's write connection and the whole engine waited 60 s to serve anything.
+        let served = p.wait_ready(SERVE_BUDGET).await.with_context(|| {
+            format!(
+                "RPR (c): the service did not come up within {SERVE_BUDGET:?} while an idle \
+                 transaction held the view table's metadata lock and the resume pass's `ALTER` for \
+                 the declared `i_total` was parked behind it (the general session lock wait is \
+                 {LOCK_WAIT_S} s). The resume pass must run on the DDL connection of its own \
+                 (`Engine::decl_conn`, `MDL_WAIT_S`), the way the live pass already does: an index \
+                 a table does not carry yet is what the view runs without, not a reason for the \
+                 service to answer nothing."
+            )
+        })?;
+        ensure!(
+            engineproc::pid_alive(p.pid()),
+            "RPR (c): the engine died on the resume pass's metadata-lock wait; log tail:\n{}",
+            p.log_tail(20),
+        );
+        println!(
+            "MEASURED RPR (c): serving {} ms after the spawn, resume ALTER parked behind an idle \
+             transaction (general session wait {LOCK_WAIT_S} s, MDL_WAIT_S 2 s)",
+            served.as_millis()
+        );
+
+        // (d) the record half, on the samples taken across the whole window.
+        let got = samples.lock().unwrap().clone();
+        let errs: Vec<&str> = got.iter().filter_map(|s| s.read_err.as_deref()).collect();
+        let premise = got.iter().any(|s| s.alter_in_flight);
+        ensure!(
+            premise,
+            "RPR (d): the resume pass's `ALTER TABLE item_totals` was never seen in flight on the \
+             server in {} samples, so this case proved nothing about the window it exists for \
+             (the blocker did not hold the lock, or the pass never ran); {} read error(s), last: \
+             {:?}; log tail:\n{}",
+            got.len(),
+            errs.len(),
+            errs.last(),
+            p.log_tail(20),
+        );
+        let pending_seen = got.iter().any(|s| {
+            s.alter_in_flight
+                && s.state == "ready"
+                && s.pending.as_deref().unwrap_or("").contains("i_total")
+        });
+        ensure!(
+            pending_seen,
+            "RPR (d): while the `ALTER` for `i_total` was in flight, no sample paired the view's \
+             `ready` row with a `pending_indexes` record naming `i_total` — an index pass must say \
+             what the view runs without in the record (the persisted `_lazyview_state.\\\
+             pending_indexes`, `/stats`, the gauge), which it can only do by asking the table \
+             before it sends the statement; samples: {:?}; log tail:\n{}",
+            got.iter().take(12).collect::<Vec<_>>(),
+            p.log_tail(20),
+        );
+        // The state half of the same rule, in the direction a poller can always observe: nothing
+        // that owes an index may move the row. (The row's value before the engine writes anything
+        // is the previous run's `ready`, so the promise can only be broken in this direction.)
+        if let Some(bad) = got.iter().find(|s| s.alter_in_flight && s.state != "ready") {
+            bail!(
+                "RPR (d): the row said `{}` at {} ms while the `ALTER` was in flight — an index \
+                 pass never changes the view's state: the table serves its rows without the \
+                 declared index, so the view is `ready` and the owed index is the record \
+                 (lv-super ruling 2026-12-02); samples: {:?}; log tail:\n{}",
+                bad.state,
+                bad.at_ms,
+                got.iter().take(12).collect::<Vec<_>>(),
+                p.log_tail(20),
+            );
+        }
+
+        // (e) release the lock: the pass converges, and the record goes empty with it. The record
+        // first — reading it needs no lock on the view table, while reading the table's index set
+        // queues behind the `ALTER`'s pending exclusive one, which is why the index itself is
+        // waited for afterwards and with a poll that asks again rather than failing when the read
+        // has to wait.
+        exec(&mut blocker, "COMMIT").await?;
+        drop(blocker);
+        // Shared by the two waits below, whose conditions are polled from one connection: `wait_
+        // until` asks for an `FnMut`, so the connection has to live behind a lock rather than be
+        // borrowed out of the enclosing scope.
+        let c = Arc::new(tokio::sync::Mutex::new(db.conn().await?));
+        {
+            let mut s = c.lock().await;
+            exec(&mut s, "SET SESSION lock_wait_timeout = 5").await?;
+        }
+        let cleared = {
+            let c = c.clone();
+            move || {
+                let c = c.clone();
+                async move {
+                    let mut s = c.lock().await;
+                    let rec = pending_record(&mut s, "item_totals", "source").await?;
+                    Ok(rec.flatten().is_none())
+                }
+            }
+        };
+        wait_until(
+            "RPR (e): the pending record cleared, the pass having converged the declared set",
+            Duration::from_secs(120),
+            cleared,
+        )
+        .await?;
+        let rec = {
+            let mut s = c.lock().await;
+            pending_record(&mut s, "item_totals", "source").await?
+        }
+        .context(
+            "RPR (e): `_lazyview_state` has no `pending_indexes` column, so an index pass has \
+             no way to say what the view runs without",
+        )?;
+        ensure!(
+            rec.as_deref().unwrap_or("").is_empty(),
+            "RPR (e): the pass reported the set converged and the record still says {:?}",
+            rec,
+        );
+        let carries = {
+            let c = c.clone();
+            move || {
+                let c = c.clone();
+                async move {
+                    let mut s = c.lock().await;
+                    match myf_idx(&mut s, "item_totals").await {
+                        Ok(got) => Ok(got.iter().any(|i| i.0 == "i_total")),
+                        // The read itself queued behind a metadata lock: the observable has not
+                        // settled, ask again rather than calling it a failure.
+                        Err(_) => Ok(false),
+                    }
+                }
+            }
+        };
+        wait_until(
+            "RPR (e): the declared i_total on the resumed table",
+            Duration::from_secs(120),
+            carries,
+        )
+        .await?;
+        let state = {
+            let mut s = c.lock().await;
+            view_state(&mut s, "item_totals").await?
+        };
+        ensure!(
+            state.iter().any(|s| s.state == "ready"),
+            "RPR (e): the resumed view is not `ready`: {state:?}",
+        );
+        // (f) and none of this rebuilt the view: an index is an optimisation, so a missing one is
+        // never a reason to hand the table to a whole-view build (E5's promise, here with a
+        // declaration the table has never carried).
+        let scraped = p.scrape().await?;
+        ensure!(
+            scraped.counter("full_rebuilds") == 0,
+            "RPR (f): the restart with a declared index missing rebuilt the view \
+             (full_rebuilds {}); log tail:\n{}",
+            scraped.counter("full_rebuilds"),
+            p.log_tail(20),
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(h.await);
+        p.stop()?;
+        Ok(())
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The per-flavor Kind split (#332) — E9's unit half, promoted into this integration suite so it is
 // declared through the known-red gate. The lib suite is never red (owner rule 4e; lv-super
