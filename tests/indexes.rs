@@ -2949,25 +2949,30 @@ async fn apply_violation(
     Ok(())
 }
 
-/// lv-super's ruling on #463, case 2: a unique value that moves between rows inside one flush is
-/// unique at convergence, so it is never a violation. `edge · MYF · PG`
+/// The owner's rule for the data (2026-12-02: "for data, upsert + delete. creating broken index
+/// fails which is fine, user problem"): a unique value that moves between rows inside one flush is
+/// written in the one order every table keeps (upserts, then new keys, then the vanished keys), so
+/// the declared UNIQUE refuses it, and that is the declared index failing, not the view.
+/// `edge · MYF · PG`
 /// (a) H2's view with `u_status_grp (status, grp)` declared and built; (b) corpus `A`, then ONE
-/// source transaction in which rows 10 and 11 trade their `status` (both keys replaced in place)
-/// and `('new',2)` moves from a deleted row 12 to a new row 15; (c) the view reaches the source's
-/// rows exactly, the index is KEPT, nothing is recorded and nothing is logged as ERROR.
+/// source transaction in which rows 10 and 11 trade their `status` (both keys upserted in place:
+/// row 10's new value is still row 11's) and `('new',2)` moves from a deleted row 12 to a new row
+/// 15; (c) no row is overwritten through the UNIQUE (the upsert of an existing key fails instead):
+/// the view reaches the source's rows exactly, the index is dropped and recorded once, nothing is
+/// rebuilt.
 #[test]
-fn idx_unique_swap_within_flush_keeps_the_index() {
+fn idx_unique_move_within_flush_drops_the_index() {
     scenario(
-        "idx_unique_swap_within_flush_keeps_the_index",
+        "idx_unique_move_within_flush_drops_the_index",
         |ctx| async move {
             let case: &'static Case = Box::leak(Box::new(Case {
-                id: "E12-swap",
-                tag: "idx_e12_swap",
+                id: "E12-move",
+                tag: "idx_e12_move",
                 ..CASE_E12_APPLY
             }));
             let (_db, mut eng, mut sc) =
                 open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
-            swap_kept(&mut eng, &mut sc, "source", None).await?;
+            move_dropped(&mut eng, &mut sc, "source", None).await?;
             eng.stop().await?;
             with_pg(
                 &ctx,
@@ -2975,7 +2980,7 @@ fn idx_unique_swap_within_flush_keeps_the_index() {
                 Some("pg"),
                 &[],
                 |client, schema, mut eng, mut sc| async move {
-                    swap_kept(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
+                    move_dropped(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
                     eng.stop().await
                 },
             )
@@ -2984,14 +2989,14 @@ fn idx_unique_swap_within_flush_keeps_the_index() {
     );
 }
 
-/// [`idx_unique_swap_within_flush_keeps_the_index`] on one target.
-async fn swap_kept(
+/// [`idx_unique_move_within_flush_drops_the_index`] on one target.
+async fn move_dropped(
     eng: &mut Engine,
     sc: &mut Conn,
     target: &str,
     pg: Option<(&Client, &str)>,
 ) -> Result<()> {
-    let id = "E12-swap";
+    let id = "E12-move";
     settle(eng, sc, id, "entity_status", target, "ready", t_ready()).await?;
     unique_built(eng, sc, id, pg).await?;
     let snap = eng.snapshot();
@@ -3004,26 +3009,32 @@ async fn swap_kept(
     ] {
         exec(sc, sql).await?;
     }
+    // (c) at convergence the view is the source: no row replaced another through the UNIQUE.
     converged(eng, sc, id, pg).await?;
+    expect_recorded(
+        eng,
+        sc,
+        id,
+        "entity_status",
+        target,
+        &["u_status_grp"],
+        &["duplicate"],
+    )
+    .await?;
     let got = status_idx(sc, pg).await?;
     ensure!(
-        got.iter().any(|n| n == "u_status_grp"),
-        "{id} (c): a unique value that moved inside one flush dropped the index: {got:?}",
-    );
-    let rec = failed_record(sc, "entity_status", target).await?;
-    ensure!(
-        rec.is_empty(),
-        "{id} (c): nothing may be recorded, the record is {rec:?}"
+        got.is_empty(),
+        "{id} (c): the UNIQUE the write broke must be dropped; the table carries {got:?}",
     );
     let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
     ensure!(
-        n == 0,
-        "{id} (c): nothing may be logged as a failure, {n} ERROR lines"
+        n == 1,
+        "{id} (c): the failure must be ONE ERROR line, it is {n}"
     );
     let d = eng.snapshot().since(&snap);
     ensure!(
         d.full_rebuilds == 0,
-        "{id} (c): the swap rebuilt the view ({})",
+        "{id} (c): the move rebuilt the view ({})",
         d.full_rebuilds
     );
     Ok(())

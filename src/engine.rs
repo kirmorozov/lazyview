@@ -15020,8 +15020,8 @@ impl Slot {
     }
 
     /// Brings the live layout's [`mv::Layout::declared_unique`] in line with what the view wants:
-    /// a declared UNIQUE that one of its targets still wants (built or not yet: the writes must
-    /// stop upserting before the index exists, not after).
+    /// a declared UNIQUE that one of its targets still wants (built or not yet: rows with a new
+    /// key must stop being upserted before the index exists, not after).
     fn sync_declared_unique(&mut self) {
         let Some(targets) = self.live.as_ref().map(|l| l.targets.clone()) else {
             return;
@@ -15498,8 +15498,9 @@ async fn build_task(
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
         layout.key_budget = target::min_key_budget(targets.iter().map(|s| s.kind));
-        // #278, #463: the rows of a table that carries a declared UNIQUE are written without the
-        // upsert (`mv::Layout::declared_unique`). The specs hold what each target still wants.
+        // #278, #463: the rows with a new key of a table that carries a declared UNIQUE are
+        // written without the upsert (`mv::Layout::declared_unique`). The specs hold what each
+        // target still wants.
         layout.declared_unique = targets.iter().any(|s| s.decls.iter().any(|d| d.unique));
         let mut refused: Vec<(String, target::decls::Refusal)> = Vec::new();
         // The cascade cache is read on the source before the table is filled, so that no

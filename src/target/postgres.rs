@@ -1200,7 +1200,7 @@ impl PgConn {
         let out = Applied {
             units_changed: d.changed.len() as u64,
             deleted: d.deleted_rows,
-            inserted: d.inserts.len() as u64,
+            inserted: (d.inserts.len() + d.inserts_new.len()) as u64,
             updated: d.updated_rows,
             unchanged: d.unchanged_rows,
         };
@@ -1261,21 +1261,13 @@ impl PgConn {
             let mut replaced = d.delete_keys.clone();
             replaced.sort_unstable();
             delete_keys_on(c, schema, table, layout, &replaced, w, metrics).await?;
-            // #278: with a declared UNIQUE, the vanished keys of units that get no new row go
-            // before the inserts (see [`crate::mv::Diff::delete_vanished_first`]; empty
-            // otherwise). The upsert stays: its `ON CONFLICT` names the row key alone, so a
-            // collision on a declared index is the server's 23505, never an overwrite.
-            delete_keys_on(
-                c,
-                schema,
-                table,
-                layout,
-                &d.delete_vanished_first,
-                w,
-                metrics,
-            )
-            .await?;
             insert_rows_on(c, schema, table, layout, rows, w, true, metrics).await?;
+            // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): the rows
+            // whose key is new to the table, which the MySQL family writes as plain INSERTs
+            // ([`crate::mv::Diff::inserts_new`], already in row-key order). The upsert serves
+            // here: its `ON CONFLICT` names the row key alone, so a collision through a declared
+            // index is the server's 23505 naming it, never an overwrite of the other row.
+            insert_rows_on(c, schema, table, layout, &d.inserts_new, w, true, metrics).await?;
             let mut gone = d.delete_vanished.clone();
             gone.sort_unstable();
             delete_keys_on(c, schema, table, layout, &gone, w, metrics).await?;
