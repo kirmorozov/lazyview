@@ -6,24 +6,22 @@
 
 mod common;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use common::oracle::fingerprint;
 use common::soakchaos::{plan, run_event, soak_chaos_per_h, ChaosRun};
 use common::soakcheck::{
-    quiesce_and_check, run_dir, scan_warns, set_writers, soak_check_s, Attribution, Check,
-    CheckRow, Ledger, Report, Window,
+    quiesce_and_check, run_dir, scan_warns, soak_check_s, Attribution, Check, CheckRow, Ledger,
+    Report, Window,
 };
 use common::soakwork::{
-    run_paced, run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, SoakIds,
-    SoakWorkload, SOAK_TABLES,
+    run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters, SoakWorkload,
+    SOAK_TABLES,
 };
 use common::workload::{Sizes, XA_ROLLED_BACK_RETRIES};
 use common::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
 
 /// The neutral set plans, builds and equals its oracle, and the generator is deterministic: the
 /// same seed in two independent schemas writes the same rows into every table. Guards F8–F10
@@ -83,6 +81,64 @@ fn soak_workload_is_deterministic() {
         cb.disconnect().await.ok();
         Ok(())
     });
+}
+
+/// #478: the writers' pause is a level and a join, never a pulse. The 30-minute smoke hung for its
+/// 60-minute cap when a check (34-71 ms on mariadb1011) raised and lowered the writers' stop flag
+/// between two reads of a writer that paces in 100 ms steps: that writer never stopped, and the
+/// join after the event waited with the load still running. `pause` straight after `start` is
+/// shorter than any pacing step; it must return with every writer exited and nothing writing,
+/// and `resume` must bring the load back (a lowered flag never restarted an exited writer, so the
+/// anchored crash event replayed its gap with no traffic).
+#[test]
+fn soak_writers_pause_joins_every_writer() {
+    scenario("soak_pause", |ctx| async move {
+        let seed = ctx.sub_seed("seed");
+        let db = ctx.new_db("soak_pause").await?;
+        let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+        let mut w = PacedWriters::start(&db, &ids, seed, soak_writers(), 10);
+        let first = w.pause().await?;
+        ensure!(!w.running(), "a writer is still running after the pause");
+        // Nothing writes while paused: the same fingerprint on every one of five reads.
+        let quiet = soak_fingerprint(&db).await?;
+        for i in 0..5 {
+            let again = soak_fingerprint(&db).await?;
+            ensure!(
+                again == quiet,
+                "the schema changed while the writers were paused (read {i}): {again:?} vs \
+                 {quiet:?}"
+            );
+        }
+        // Resume restarts the load: the schema moves again (bounded wait for that change).
+        w.resume();
+        ensure!(w.running(), "resume started no writer");
+        wait_until("the resumed writers to write", t_catchup(), || async {
+            Ok(soak_fingerprint(&db).await? != quiet)
+        })
+        .await?;
+        let second = w.pause().await?;
+        ensure!(
+            second > 0 && w.txns() == first + second,
+            "the resumed set wrote {second} transactions, the handle counts {} (first set {first})",
+            w.txns()
+        );
+        ctx.log(format!(
+            "pause at start: {first} txns; resumed set: {second} txns; total {}",
+            w.txns()
+        ));
+        Ok(())
+    });
+}
+
+/// The `(rows, hash)` fingerprint of every soak table of `db`, in [`SOAK_TABLES`] order.
+async fn soak_fingerprint(db: &Db) -> Result<Vec<(usize, u64)>> {
+    let mut c = db.conn().await?;
+    let mut out = Vec::with_capacity(SOAK_TABLES.len());
+    for t in SOAK_TABLES {
+        out.push(fingerprint(&mut c, t).await?);
+    }
+    c.disconnect().await.ok();
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -305,7 +361,7 @@ async fn soak_run(
 
     let n_writers = soak_writers();
     let per_writer = ((usize::try_from(soak_rate()).unwrap_or(1)) / n_writers).max(1) as u32;
-    let mut writers = start_writers(&db, &ids, seed, n_writers, per_writer);
+    let mut writers = PacedWriters::start(&db, &ids, seed, n_writers, per_writer);
     let began = Instant::now();
     let deadline = began + Duration::from_secs(u64::from(minutes) * 60);
     let events = plan(seed, minutes, per_hour, network);
@@ -337,14 +393,13 @@ async fn soak_run(
         {
             done += 1;
             // §3: the event runs while the paced writers keep going; the exactness check that ends
-            // it pauses them, and a paced writer exits when its watch turns (`soakwork.rs:1561`) —
-            // so they are joined after the event and started again.
+            // it pauses them (every writer joined, #478) and resumes them after it.
             let mut run = ChaosRun {
                 ctx,
                 src: &db,
                 targets: &targets,
                 specs: &specs,
-                writers: &writers.0,
+                writers: &mut writers,
                 ov: &ov,
                 logs,
                 approved: &mut approved,
@@ -381,11 +436,6 @@ async fn soak_run(
                 pass: row.check.pass,
                 detail: row.check.detail,
             });
-            match join_writers(&mut writers.1).await {
-                Ok(n) => report.txns += n,
-                Err(e) => break Err(e).context("joining the writers after the chaos event"),
-            }
-            writers = start_writers(&db, &ids, seed, n_writers, per_writer);
             continue;
         }
         let soon = events
@@ -409,14 +459,9 @@ async fn soak_run(
                 *totals.entry(*name).or_default() += *value;
             }
         }
-        // The check pauses the load, so a new batch starts with it.
-        set_writers(&writers.0, true);
-        match join_writers(&mut writers.1).await {
-            Ok(n) => report.txns += n,
-            Err(e) => break Err(e).context("joining the writers before the scheduled check"),
-        }
-        // The scheduled check of §4, in its own order (S2.3). A failed check ends the run: the
-        // report names it, and a schema that disagrees with its oracle is not worth 40 more hours.
+        // The scheduled check of §4, in its own order (S2.3): it pauses the load (every writer
+        // joined) and resumes it afterwards. A failed check ends the run: the report names it, and
+        // a schema that disagrees with its oracle is not worth 40 more hours.
         // `break`, not `?` — see the chaos event above: the run's numbers belong in the report
         // even when the check that ends it is the one that failed.
         let row = match quiesce_and_check(
@@ -426,7 +471,7 @@ async fn soak_run(
             &db,
             &targets,
             &specs,
-            &writers.0,
+            &mut writers,
             &mut approved,
             &mut attribution,
             &format!("scheduled @+{}s", began.elapsed().as_secs()),
@@ -437,12 +482,12 @@ async fn soak_run(
             Err(e) => break Err(e),
         };
         fold(report, &row, began);
-        writers = start_writers(&db, &ids, seed, n_writers, per_writer);
     };
     // The load never outlives the run, and its transactions are the report's.
-    set_writers(&writers.0, true);
-    match join_writers(&mut writers.1).await {
-        Ok(n) => report.txns += n,
+    let paused = writers.pause().await;
+    report.txns += writers.txns();
+    match paused {
+        Ok(_) => {}
         Err(e) if out.is_ok() => return Err(e),
         Err(_) => {}
     }
@@ -477,53 +522,6 @@ fn fold(report: &mut Report, row: &CheckRow, began: Instant) {
         .rss
         .push((began.elapsed().as_secs_f64(), row.mem.rss_kib));
     report.views = row.views.clone();
-}
-
-/// (Re)starts the paced writers of S1.6: one task per writer, each with its own stop watch, so a
-/// check can pause the load and the run start it again; each writer owns its share of the TPS.
-fn start_writers(
-    db: &Db,
-    ids: &Arc<SoakIds>,
-    seed: u64,
-    n: usize,
-    per_writer: u32,
-) -> (
-    Vec<watch::Sender<bool>>,
-    Vec<tokio::task::JoinHandle<Result<usize>>>,
-) {
-    let mut senders = Vec::with_capacity(n);
-    let mut handles = Vec::with_capacity(n);
-    for w in 0..n {
-        let (tx, rx) = watch::channel(false);
-        let db = db.clone();
-        let ids = ids.clone();
-        handles.push(tokio::spawn(async move {
-            run_paced(
-                &db,
-                ids,
-                derive_seed(seed, &format!("writer{w}")),
-                1,
-                per_writer,
-                rx,
-            )
-            .await
-        }));
-        senders.push(tx);
-    }
-    (senders, handles)
-}
-
-/// Joins the writer tasks and adds up their transactions (they exit when their watch turns).
-async fn join_writers(handles: &mut Vec<tokio::task::JoinHandle<Result<usize>>>) -> Result<u64> {
-    let mut total = 0u64;
-    for h in handles.drain(..) {
-        let n = h
-            .await
-            .context("a paced writer task was cancelled")?
-            .context("a paced writer failed")?;
-        total += n as u64;
-    }
-    Ok(total)
 }
 
 /// Writes `report.md` / `report.json` and copies the engine logs next to them: `finish_run`

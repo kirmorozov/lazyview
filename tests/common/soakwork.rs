@@ -1634,6 +1634,121 @@ pub async fn run_paced(
     Ok(total)
 }
 
+/// The paced writers of a soak run (S1.6) as one handle: `n` tasks of [`run_paced`], each with
+/// its own stop watch and its share of the TPS, seeds derived as `writer{w}` over the run seed.
+///
+/// [`Self::pause`] is the one way to stop them, and it returns once every task has *exited*:
+/// the stop is a level the writers read between two batches, never a pulse. #478: the checks
+/// raised the watches for the length of the check and lowered them again; a check shorter than a
+/// writer's 100 ms pacing step (34-71 ms on mariadb1011) came and went between two reads, that
+/// writer never stopped, and the join after the chaos event waited out the run's 60-minute cap
+/// with the load still running. [`Self::resume`] starts a fresh set; [`Self::txns`] adds up
+/// every set the handle has joined.
+pub struct PacedWriters {
+    db: Db,
+    ids: Arc<SoakIds>,
+    seed: u64,
+    n: usize,
+    per_writer: u32,
+    stops: Vec<watch::Sender<bool>>,
+    tasks: Vec<tokio::task::JoinHandle<Result<usize>>>,
+    txns: u64,
+}
+
+impl PacedWriters {
+    /// Starts `n` writers of `per_writer` transactions per second each.
+    pub fn start(db: &Db, ids: &Arc<SoakIds>, seed: u64, n: usize, per_writer: u32) -> Self {
+        let mut w = Self {
+            db: db.clone(),
+            ids: ids.clone(),
+            seed,
+            n,
+            per_writer,
+            stops: Vec::with_capacity(n),
+            tasks: Vec::with_capacity(n),
+            txns: 0,
+        };
+        w.resume();
+        w
+    }
+
+    /// Whether a set is running: started or resumed, and not paused since.
+    pub fn running(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
+    /// Starts a fresh set of writers; nothing while a set is running.
+    pub fn resume(&mut self) {
+        if self.running() {
+            return;
+        }
+        for w in 0..self.n {
+            let (tx, rx) = watch::channel(false);
+            let db = self.db.clone();
+            let ids = self.ids.clone();
+            let seed = super::derive_seed(self.seed, &format!("writer{w}"));
+            let per_writer = self.per_writer;
+            self.tasks.push(tokio::spawn(async move {
+                run_paced(&db, ids, seed, 1, per_writer, rx).await
+            }));
+            self.stops.push(tx);
+        }
+    }
+
+    /// Stops every writer and returns once each one has exited, with the transactions this set
+    /// wrote: from here nothing writes until [`Self::resume`]. A writer stops after the batch it
+    /// is in, so the wait is bounded by the harness's source bound ([`super::t_catchup`]); a
+    /// writer still inside a batch past it is aborted and named. A writer that failed is the
+    /// error; the others are still joined first. Nothing to stop returns `Ok(0)`.
+    pub async fn pause(&mut self) -> Result<u64> {
+        for s in &self.stops {
+            let _ = s.send(true);
+        }
+        let bound = super::t_catchup();
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut joined = 0u64;
+        let mut first: Option<anyhow::Error> = None;
+        for (w, mut h) in self.tasks.drain(..).enumerate() {
+            let err = match tokio::time::timeout_at(deadline, &mut h).await {
+                Ok(Ok(Ok(n))) => {
+                    joined += n as u64;
+                    continue;
+                }
+                Ok(Ok(Err(e))) => e.context(format!("paced writer {w} failed")),
+                Ok(Err(e)) => anyhow::anyhow!("paced writer {w} panicked or was cancelled: {e}"),
+                Err(_) => {
+                    h.abort();
+                    anyhow::anyhow!("paced writer {w} did not stop within {bound:?} of its stop")
+                }
+            };
+            if first.is_none() {
+                first = Some(err);
+            }
+        }
+        self.stops.clear();
+        self.txns += joined;
+        match first {
+            Some(e) => Err(e),
+            None => Ok(joined),
+        }
+    }
+
+    /// The transactions of every set [`Self::pause`] has joined.
+    pub fn txns(&self) -> u64 {
+        self.txns
+    }
+}
+
+impl Drop for PacedWriters {
+    /// A handle dropped on an error path still stops its writers (a dropped sender alone leaves
+    /// the last value, `false`, in the watch, and the writer running).
+    fn drop(&mut self) {
+        for s in &self.stops {
+            let _ = s.send(true);
+        }
+    }
+}
+
 /// `LAZYVIEW_TEST_SOAK_TPS` (default 40), in the style of `mod.rs:89 scale()`.
 pub fn soak_rate() -> u32 {
     std::env::var("LAZYVIEW_TEST_SOAK_TPS")
