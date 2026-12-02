@@ -115,6 +115,239 @@ impl Kind {
     }
 }
 
+/// Which MySQL-family **product** a target's server is (#332).
+///
+/// [`Kind`] is the SQL *family*: the discriminator [`crate::dialect::Family`] defines and the
+/// tokenizer and parser profiles branch on (`src/dialect/mod.rs:36-61`). A product must not become
+/// one of its variants — splitting `Mysql` into `Mysql | MariaDb | Percona` would fork the SQL
+/// dialect the two products share, and `src/dialect/**` is on lazy-wire-fire's copy set, so the
+/// fork would be copied into a second tree. The product is therefore its own answer, carried by a
+/// connection as [`ServerInfo`] and read by the index-kind gate and the online clauses of
+/// [`decls`](crate::target::decls): the two products answer `FULLTEXT` and `LOCK=NONE` differently
+/// (`tmp/out/lvs-indexes/plan/online-ddl-research.md` items 1 and 2), and the family alone cannot
+/// tell them apart — which is exactly what the red case of #332 asserted.
+///
+/// There is no `Percona` variant: Percona Server for MySQL is a drop-in fork of MySQL with MySQL's
+/// index kinds and MySQL's online DDL (its `VERSION()` carries the MySQL version it forked from and
+/// only `version_comment` says Percona), so it answers `Mysql` with its version. That is lv-super's
+/// ruling on the shape of #332 (`tmp/out/lvsuper/idx-rungs-plan.md` §5 ruling 3: add a `Percona`
+/// variant *only* where its index-kind answers differ from MySQL's, and none do).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Product {
+    /// MySQL, and Percona Server for MySQL with it (`ALGORITHM=INPLACE` with `LOCK=NONE`).
+    Mysql,
+    /// MariaDB: `ALGORITHM=NOCOPY`, one `FULLTEXT` per statement, and no `LOCK=NONE` at all on a
+    /// table that already carries a `FULLTEXT` (online-ddl-research.md items 1 and 2).
+    MariaDb,
+}
+
+impl Product {
+    /// The product a target DSN's scheme **declares**: `mysql://` names MySQL, `mariadb://` names
+    /// MariaDB. Only the scheme decides here, and a scheme is only a claim — the server's own answer
+    /// of `VERSION()` at connect is authoritative ([`ServerInfo::detect`], and the resolution rule
+    /// [`ServerInfo::disagreement`] pins). Anything else is refused: `postgres://` names no
+    /// MySQL-family product (the family is [`Kind`]'s seam), and `clickhouse://` stays refused while
+    /// no target module exists for it (D2).
+    pub fn from_dsn(dsn: &str) -> Result<Product> {
+        let scheme = dsn
+            .split_once("://")
+            .map(|(s, _)| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        match scheme.as_str() {
+            "mysql" => Ok(Product::Mysql),
+            "mariadb" => Ok(Product::MariaDb),
+            "postgres" | "postgresql" => bail!(
+                "invalid target DSN: scheme `{scheme}` names a PostgreSQL target, which has no \
+                 MySQL-family product to name (`Kind::from_dsn` is the family's seam)"
+            ),
+            _ => bail!(
+                "invalid target DSN: scheme `{scheme}` is not mysql://, mariadb:// or postgres://"
+            ),
+        }
+    }
+
+    /// The product a server reports about itself. The *word* is the discriminator, never the
+    /// version number: MariaDB's `VERSION()` embeds the MySQL it is compatible with (a pinned
+    /// MariaDB 10.11 answers `10.11.x-MariaDB-1:10.11.x+maria~ubu2204`), while MySQL's never says
+    /// MariaDB. This is the **only** place a version text is read as a product; every gate then
+    /// consumes the connection's [`ServerInfo`], so no statement path sniffs the string again.
+    pub fn from_version(version: &str) -> Product {
+        if version.to_ascii_lowercase().contains("mariadb") {
+            Product::MariaDb
+        } else {
+            Product::Mysql
+        }
+    }
+}
+
+/// What one target's server is, as the **server** said: the family, and inside the MySQL family the
+/// [`Product`] with the exact version text it was read out of.
+///
+/// **One answer per connection**, asked once at connect and carried by it: `Engine::target_conn`
+/// reads it with the write options (the `@@version` read they already make), and `Engine::decl_conn`
+/// and the build's own connect read it with [`ServerInfo::detect`]. It replaces the two per-statement
+/// sniffs this layer used to keep (#332): the reconcile's `SELECT CAST(VERSION() AS CHAR)` before
+/// every DDL statement, and the `@@version` test that chose the upsert form. The index-kind gate and
+/// the online clauses of [`decls`](crate::target::decls) read this answer and nothing else, so the
+/// shape of a statement can never disagree with the connection it rides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerInfo {
+    /// A MySQL-family server: its product, and the `VERSION()` text that named it.
+    Mysql {
+        /// What the server says it is — authoritative over the DSN's [`Self::Mysql::declared`]
+        /// claim, because a `mysql://` endpoint can be running MariaDB.
+        product: Product,
+        /// The server's own version text, for the *capability* gates that need a number (the
+        /// `AS new` row alias from MySQL 8.0.19, and PR-3's `STORED` gate). Never re-read for the
+        /// product. Empty on a [`ServerInfo::declared`] answer, which no server was ever asked.
+        version: String,
+        /// What the DSN's scheme declared, when it named a product at all; `None` where no DSN was
+        /// in hand (a connection a test opened from parsed options).
+        declared: Option<Product>,
+    },
+    /// A PostgreSQL server: there is no MySQL-family product to name, and the family alone answers
+    /// every kind gate there (PostgreSQL has no `FULLTEXT` index type at all).
+    Postgres,
+}
+
+impl ServerInfo {
+    /// The MySQL-family answer for a server reporting `version`, resolved against what the DSN's
+    /// scheme declared. **The server wins** (lv-super, 2026-12-02, on the shape of #332): the DSN is
+    /// a declaration, `VERSION()` at connect is the answer, so `mysql://` aimed at a MariaDB server
+    /// is gated as MariaDB. A disagreement is reported by [`ServerInfo::disagreement`] for the one
+    /// WARN a connect site makes ([`ServerInfo::warn_disagreement`]).
+    pub fn mysql(declared: Option<Product>, version: impl Into<String>) -> ServerInfo {
+        let version = version.into();
+        let product = Product::from_version(&version);
+        ServerInfo::Mysql {
+            product,
+            version,
+            declared,
+        }
+    }
+
+    /// The answer of a target no server has been asked yet: the DSN's claim is then the best answer
+    /// (the build's pre-flight validation of a declaration runs before any connect, and it must gate
+    /// a `mariadb://` target as MariaDB — the whole point of #332), and [`ServerInfo::disagreement`]
+    /// stays silent because no server has contradicted it. An unclaimed MySQL-family answer is the
+    /// family's own product: only a *source* DSN can be unclaimed (`Kind::from_source_dsn` takes any
+    /// scheme the MySQL parser reads), and a source carries no declared indexes to gate — the
+    /// source's product is [`crate::config::Flavor`], which no gate here reads.
+    pub fn declared(kind: Kind, declared: Option<Product>) -> ServerInfo {
+        match (kind, declared) {
+            (Kind::Mysql, Some(p)) => ServerInfo::Mysql {
+                product: p,
+                version: String::new(),
+                declared: Some(p),
+            },
+            (Kind::Mysql, None) => ServerInfo::Mysql {
+                product: Product::Mysql,
+                version: String::new(),
+                declared: None,
+            },
+            (Kind::Postgres, None) => ServerInfo::Postgres,
+            (Kind::Postgres, Some(_)) => {
+                unreachable!("internal: a PostgreSQL target names no MySQL-family product")
+            }
+        }
+    }
+
+    /// The one product answer of one MySQL-family connection, asked of the server at connect.
+    /// `declared` is what the DSN's scheme claimed ([`Product::from_dsn`], or `None` where no DSN
+    /// string was in hand); the server's answer wins and a disagreement costs one WARN
+    /// ([`ServerInfo::warn_disagreement`]). `what` names the connection in that WARN. `pub`: the
+    /// engine's connect sites and the integration tests ask a connection they opened themselves.
+    pub async fn detect(
+        conn: &mut mysql_async::Conn,
+        declared: Option<Product>,
+        what: &str,
+    ) -> Result<ServerInfo> {
+        let srv = ServerInfo::mysql(declared, mysql::server_version(conn).await?);
+        srv.warn_disagreement(what);
+        Ok(srv)
+    }
+
+    /// The family whose statements this server takes.
+    pub fn family(&self) -> Kind {
+        match self {
+            ServerInfo::Mysql { .. } => Kind::Mysql,
+            ServerInfo::Postgres => Kind::Postgres,
+        }
+    }
+
+    /// The product, for the gates that need one: `None` for a PostgreSQL target, whose family alone
+    /// answers every kind gate.
+    pub fn product(&self) -> Option<Product> {
+        match self {
+            ServerInfo::Mysql { product, .. } => Some(*product),
+            ServerInfo::Postgres => None,
+        }
+    }
+
+    /// What the DSN's scheme claimed, which a connect hands to [`ServerInfo::detect`] (and to the
+    /// write options' one `@@version` read) so that the server's answer can be measured against the
+    /// claim: `None` where no DSN named a product. (The answer itself, claim included, is what
+    /// [`ServerInfo::declared`] builds.)
+    pub fn claimed(&self) -> Option<Product> {
+        match self {
+            ServerInfo::Mysql { declared, .. } => *declared,
+            ServerInfo::Postgres => None,
+        }
+    }
+
+    /// The DSN declared a different product than the server reported: `Some((declared, detected))`.
+    /// There is no disagreement until a server has answered — a [`ServerInfo::declared`] answer, whose
+    /// `version` is empty, has never been contradicted, so it stays `None` and says nothing. The
+    /// detected answer is the one every gate uses, so a disagreement changes no behaviour and is
+    /// worth exactly one WARN — [`ServerInfo::warn_disagreement`] — naming both, never a second
+    /// opinion. A unit case pins this resolution in `src/target/mod.rs`'s tests.
+    pub fn disagreement(&self) -> Option<(Product, Product)> {
+        match self {
+            ServerInfo::Mysql {
+                product,
+                declared,
+                version,
+            } if !version.is_empty() => declared.filter(|d| *d != *product).map(|d| (d, *product)),
+            ServerInfo::Mysql { .. } | ServerInfo::Postgres => None,
+        }
+    }
+
+    /// The one WARN of a connection whose DSN and server disagree about the product, naming both and
+    /// the version text that decided. Called by each of the two connect sites, so a
+    /// `mysql://`-declared MariaDB says so once per connection and is then gated as MariaDB.
+    pub fn warn_disagreement(&self, what: &str) {
+        if let Some((declared, detected)) = self.disagreement() {
+            let version = match self {
+                ServerInfo::Mysql { version, .. } => version.as_str(),
+                ServerInfo::Postgres => "",
+            };
+            tracing::warn!(
+                "{what}: the target's DSN declares {declared:?} but the server reports \
+                 {detected:?} (`{version}`); lazyview gates this connection's indexes and online \
+                 clauses with the server's answer"
+            );
+        }
+    }
+}
+
+/// The family **and** the declared product of one target DSN, both read from the same scheme, so
+/// the two facts a target carries can never disagree ([`ServerInfo::declared`] depends on it).
+pub fn product_of_dsn(dsn: &str) -> Result<(Kind, Option<Product>)> {
+    match Kind::from_dsn(dsn)? {
+        Kind::Mysql => Ok((Kind::Mysql, Some(Product::from_dsn(dsn)?))),
+        Kind::Postgres => Ok((Kind::Postgres, None)),
+    }
+}
+
+/// The declared [`ServerInfo`] of one target DSN — the answer before any server has been asked.
+/// `Engine::new` gives every target this, and its two connect sites replace it with the server's own
+/// answer ([`ServerInfo::detect`], and the `@@version` read of the write connection), so a `mysql://`
+/// endpoint running MariaDB is gated as MariaDB (#332).
+pub fn server_of_dsn(dsn: &str) -> Result<ServerInfo> {
+    let (kind, declared) = product_of_dsn(dsn)?;
+    Ok(ServerInfo::declared(kind, declared))
+}
+
 /// A target connection. One variant per family: no trait object, no allocation, and the
 /// family is chosen here, once, not per statement below this point.
 pub enum Conn {
@@ -647,20 +880,39 @@ pub async fn write_opts(
     batch_rows: usize,
     batch_bytes: usize,
 ) -> Result<WriteOpts> {
-    write_opts_with(conn, kind, batch_rows, batch_bytes, &Metrics::default()).await
+    Ok(write_opts_with(
+        conn,
+        kind,
+        batch_rows,
+        batch_bytes,
+        &Metrics::default(),
+        None,
+    )
+    .await?
+    .0)
 }
 
-/// [`write_opts`] with the [`Metrics`] the shared retry policy counts on (the engine's sites).
+/// [`write_opts`] with the [`Metrics`] the shared retry policy counts on (the engine's sites) and
+/// with the product the target's DSN declared. The `@@version` read that picks the upsert form is
+/// the same read the connection's single [`ServerInfo`] answer is made of (#332), so a MySQL-family
+/// write connection asks the server what it is once, not twice. The tuple's second half is that
+/// answer: the engine stores it beside the connection and the declared-index gate reads it.
 pub(crate) async fn write_opts_with(
     conn: &mut mysql_async::Conn,
     kind: Kind,
     batch_rows: usize,
     batch_bytes: usize,
     metrics: &Metrics,
-) -> Result<WriteOpts> {
+    declared: Option<Product>,
+) -> Result<(WriteOpts, ServerInfo)> {
     match kind {
-        Kind::Mysql => mysql::write_opts(conn, kind, batch_rows, batch_bytes, metrics).await,
-        Kind::Postgres => postgres::write_opts(conn, kind, batch_rows, batch_bytes).await,
+        Kind::Mysql => {
+            mysql::write_opts(conn, kind, batch_rows, batch_bytes, metrics, declared).await
+        }
+        Kind::Postgres => Ok((
+            postgres::write_opts(conn, kind, batch_rows, batch_bytes).await?,
+            ServerInfo::Postgres,
+        )),
     }
 }
 
@@ -1422,5 +1674,90 @@ mod tests {
              budget seam on the PostgreSQL widths too; fit_key answered {:?}",
             decided_pg(MAX_KEY_PARTS + 1),
         );
+    }
+
+    /// #332, the resolution the red case `tests/indexes.rs::index_kind_supported_per_flavor` asserts
+    /// from outside and this pins from inside: a DSN **declares** a product, the server's `VERSION()`
+    /// at connect is authoritative, and the two meet only in [`ServerInfo::disagreement`] — one WARN
+    /// naming both, never a second opinion (lv-super, 2026-12-02, §5 ruling 3 of
+    /// `tmp/out/lvsuper/idx-rungs-plan.md`).
+    #[test]
+    fn the_product_answer_is_the_servers_and_the_dsn_only_claims() {
+        // (a) the two schemes name two products, which is exactly what `Kind` cannot say: both are
+        // one SQL family, and the gate that decides FULLTEXT needs more than that family.
+        assert_eq!(Product::from_dsn("mysql://u@h/db").unwrap(), Product::Mysql);
+        assert_eq!(
+            Product::from_dsn("mariadb://u@h/db").unwrap(),
+            Product::MariaDb,
+            "D5: MariaDB is IN as a target, so its scheme must name a product"
+        );
+        for dsn in ["mysql://u@h/db", "mariadb://u@h/db"] {
+            assert_eq!(
+                server_of_dsn(dsn).unwrap().family(),
+                Kind::Mysql,
+                "{dsn}: both products write the family's SQL — the product sits below `Kind`, \
+                 beside nothing"
+            );
+        }
+        // (b) the server's word decides, in both directions. The pinned MariaDB 10.11 carries the
+        // MySQL it is compatible with in its version text; MySQL's never says MariaDB; Percona
+        // Server answers with the MySQL version it forked from (`Product`'s note), so it is gated
+        // as MySQL with its version — no `Percona` variant, lv-super's ruling.
+        let mislabelled = ServerInfo::mysql(
+            Some(Product::Mysql),
+            "10.11.14-MariaDB-1:10.11.14+maria~ubu2204",
+        );
+        assert_eq!(
+            mislabelled.product(),
+            Some(Product::MariaDb),
+            "a `mysql://` endpoint running MariaDB is gated as MariaDB: the DSN is a claim"
+        );
+        assert_eq!(
+            mislabelled.disagreement(),
+            Some((Product::Mysql, Product::MariaDb)),
+            "the one WARN this connection makes names the claim and the answer"
+        );
+        assert_eq!(
+            ServerInfo::mysql(Some(Product::Mysql), "8.4.13").disagreement(),
+            None
+        );
+        assert_eq!(
+            ServerInfo::mysql(Some(Product::Mysql), "8.0.36-37").product(),
+            Some(Product::Mysql)
+        );
+        let flipped = ServerInfo::mysql(Some(Product::MariaDb), "8.4.13");
+        assert_eq!(
+            flipped.product(),
+            Some(Product::Mysql),
+            "and the same rule the other way: the server's answer wins, never the scheme's"
+        );
+        assert_eq!(
+            flipped.disagreement(),
+            Some((Product::MariaDb, Product::Mysql))
+        );
+        // (c) an answer no server has given yet contradicts nothing, and gates as its claim: this is
+        // what `build_task` validates its declarations against before any connect.
+        let declared = ServerInfo::declared(Kind::Mysql, Some(Product::MariaDb));
+        assert_eq!(
+            declared.product(),
+            Some(Product::MariaDb),
+            "before the connect, the claim IS the answer — `mariadb://` is never pre-gated as MySQL"
+        );
+        assert_eq!(
+            declared.disagreement(),
+            None,
+            "nothing has been contradicted: a claim nobody tested says nothing in a log"
+        );
+        // (d) the refused schemes: PostgreSQL names no MySQL-family product (`Kind` is that seam),
+        // and ClickHouse stays refused while no target module exists for it (D2).
+        assert!(Product::from_dsn("postgres://u@h/db").is_err());
+        assert!(Product::from_dsn("clickhouse://u@h/db").is_err());
+        let pg = server_of_dsn("postgres://u@h/db").unwrap();
+        assert_eq!(
+            pg.product(),
+            None,
+            "the family answers every kind gate there"
+        );
+        assert_eq!(pg.family(), Kind::Postgres);
     }
 }

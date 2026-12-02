@@ -22,9 +22,14 @@
 # green AND the issue it cites is actually closed. None of them may be weakened, skipped, renamed or
 # deleted to make CI pass: this file is the specification, never a place to park a regression.
 #
-# The two entries that cite #332 ("indexes: per-flavor Kind split (closes
+# The one entry that cites #332 ("indexes: per-flavor Kind split (closes
 # index_kind_supported_per_flavor and idx_on_declared_virtual_column)", lv-super msg_bf0f022918d7)
-# rather than #278 are `idx_on_declared_virtual_column` and `index_kind_supported_per_flavor`.
+# rather than #278 is `idx_on_declared_virtual_column`: #332 stays OPEN for it, and lv-super's ruling
+# of 2026-12-02 (§5 ruling 3) keeps it red until the STORED/virtual-column answer lands.
+# `index_kind_supported_per_flavor` left this file in the per-product PR (the `Product`/`ServerInfo`
+# seam of `src/target/mod.rs`, lv-super msg_1d16d86172e5): its two assertions are green at that
+# head, and the issue it cites is #332's *other* half, so this line went while the entry above and
+# the issue itself stayed.
 # `idx_pg_concurrently_invalid_swept` left this file in #358 (lv-super msg_4f3de6bdd7a4). It was
 # kept here under ruling 3 as "the reconciler never sweeps an INVALID index", which was not true: the
 # sweep is implemented (`index_set` reads `pg_index.indisvalid`, and an invalid index never matches a
@@ -82,4 +87,3 @@
 #     had not had its next bounded attempt yet, MDL waited for a `COUNT(*)` a `GROUP BY` view can
 #     never return — and both now assert what the case says it asserts.
 idx_on_declared_virtual_column by-design #332
-index_kind_supported_per_flavor by-design #332

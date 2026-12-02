@@ -14,7 +14,7 @@ use crate::mv::{Layout, MvCol, Upsert, WriteOpts, ROW_INDEX};
 use crate::supervisor::{Timeout, CONNECT_TIMEOUT, FENCE_WAIT};
 use crate::target::{
     lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, KeyPart,
-    KeyPlan, Kind, MvFilter, RowIndex, MARKER_PREFIX,
+    KeyPlan, Kind, MvFilter, Product, RowIndex, ServerInfo, MARKER_PREFIX,
 };
 
 /// Row alias of upserts (`INSERT ... AS <alias> ON DUPLICATE KEY UPDATE`).
@@ -543,14 +543,26 @@ pub(crate) async fn init_session(
     .await
 }
 
-/// [`WriteOpts`] for the server `conn` is connected to.
+/// The server's own answer about what product it is: `SELECT CAST(VERSION() AS CHAR)`, the one
+/// read whose result becomes a connection's [`ServerInfo`] (#332). It replaces the reconcile's
+/// per-statement sniff, which asked the same question again before every DDL statement.
+pub(crate) async fn server_version(conn: &mut Conn) -> Result<String> {
+    Ok(conn
+        .query_first::<String, _>("SELECT CAST(VERSION() AS CHAR)")
+        .await?
+        .unwrap_or_default())
+}
+
+/// [`WriteOpts`] for the server `conn` is connected to, and the [`ServerInfo`] the same read of
+/// the server's version gives the target layer (#332: one product answer per connection).
 pub(crate) async fn write_opts(
     conn: &mut Conn,
     kind: Kind,
     batch_rows: usize,
     batch_bytes: usize,
     metrics: &crate::metrics::Metrics,
-) -> Result<WriteOpts> {
+    declared: Option<Product>,
+) -> Result<(WriteOpts, ServerInfo)> {
     // The read is idempotent (R4.2).
     let (version, packet): (String, u64) = super::with_retry_mut(
         metrics,
@@ -569,10 +581,20 @@ pub(crate) async fn write_opts(
     )
     .await?
     .context("reading @@version and @@max_allowed_packet")?;
-    Ok(for_server(kind, &version, packet, batch_rows, batch_bytes))
+    let w = for_server(kind, &version, packet, batch_rows, batch_bytes);
+    // The same version text the upsert form was chosen from becomes the connection's one product
+    // answer; `for_server` reads it through `Product::from_version` too, so both are the same
+    // answer by construction and the server was asked once.
+    let srv = ServerInfo::mysql(declared, version);
+    srv.warn_disagreement("the target's write connection");
+    Ok((w, srv))
 }
 
 /// For a server reporting `version` (`@@version`) and `max_packet` (`@@max_allowed_packet`).
+/// The upsert form is a *capability* question about the version: `AS new` needs MySQL 8.0.19, and
+/// MariaDB has no row alias at all — the last half is the product's answer, and it is asked through
+/// [`Product::from_version`], the one place a version text is read as a product (the connection's
+/// own answer is [`ServerInfo`], and the gate reads that).
 pub(crate) fn for_server(
     kind: Kind,
     version: &str,
@@ -586,7 +608,7 @@ pub(crate) fn for_server(
         .map(|p| p.parse().unwrap_or(0))
         .collect();
     let mysql_alias = num.len() == 3 && (num[0], num[1], num[2]) >= (8, 0, 19);
-    let upsert = if version.to_ascii_lowercase().contains("mariadb") || !mysql_alias {
+    let upsert = if Product::from_version(version) == Product::MariaDb || !mysql_alias {
         Upsert::Values
     } else {
         Upsert::RowAlias
