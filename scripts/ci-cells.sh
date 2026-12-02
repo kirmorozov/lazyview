@@ -94,7 +94,7 @@ tests/common/*                           base groups soak chaos2 pg multi
 tests/chaos.rs                           base chaos pgall
 # the kill-recovery suite (#307): the cells take its three MySQL-only kills (their `* cells` leg),
 # the chaos cells take m3 (its toxiproxy cut) and integration-pg takes m1 (the two-family kill)
-tests/chaos_recovery.rs                  base lts chaos pg
+tests/chaos_recovery.rs                  base lts chaos pgall
 tests/soak.rs                            base lts slow soak soak30
 tests/targets.rs                         base lts slow multi pgall
 tests/regressions.rs                     base lts slow multi
@@ -167,9 +167,10 @@ src/lib.rs                               base lts
 # The two chaos_recovery kills are legs of their own, not the binary's `* cells`: a group cell has
 # no toxiproxy daemon (m3_connection_crash_mid_flush's cut has no link to arm) and no PostgreSQL
 # target (m1_kill_with_a_mysql_and_a_postgresql_target has no second family), so in a cell each would
-# only print a SKIP, which #285's skip guard turns red. As legs of `chaos` and `pg` they fall into the
-# cells' --skip args by the rule above, and run for real where ci.yml runs them: m3 in the chaos
-# cells' step "recovery kills", m1 in integration-pg's "recovery kill on a PostgreSQL target".
+# only print a SKIP, which #285's skip guard turns red. As legs of `chaos` and `pgall` they fall into
+# the cells' --skip args by the rule above, and run for real where ci.yml runs them: m3 in the chaos
+# cells' step "recovery kills", m1 in integration-pg's "recovery kill on a PostgreSQL target" (that
+# step needs the comprehensive set's pg16, so the leg is `pgall`, tests/chaos.rs's shape).
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -184,7 +185,7 @@ chaos               selftest_toxi_                                  chaos
 chaos               chaos_tgt_pg_                                   pgall
 chaos               common::                                        none tests/common unit tests, compiled into every suite: the cells run them in all the others
 chaos_recovery      m3_connection_crash_mid_flush                   chaos
-chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pg
+chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
@@ -442,7 +443,7 @@ explain() {
   echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs"
-  echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job `soak-smoke`: the nightly's and a manual run's, never a pull request's (rule 6)"
+  echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\`: the nightly's and a manual run's, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::) + pgsrc_replication on pg14-pg19"
