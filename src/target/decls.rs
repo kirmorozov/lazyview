@@ -66,7 +66,13 @@ pub(crate) async fn prepare_session(conn: &mut Conn, metrics: &Metrics) -> Resul
 /// family's DDL renders it, produced by [`super::fit_key`] and therefore already budget-checked.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Wanted {
+    /// The physical name on the target (PostgreSQL may prefix it, [`Naming`]).
     pub(crate) name: String,
+    /// The name the declaration wrote: what a [`Refusal`] and the record name.
+    pub(crate) declared: String,
+    /// The statements this index stands for: one, or several identical in shape (E2). A refusal
+    /// of the index is a refusal of each, so none of them is tried again.
+    pub(crate) stmts: Vec<String>,
     /// The declared columns, in the declared order: what `SEQ_IN_INDEX` must read back (H4).
     pub(crate) cols: Vec<String>,
     pub(crate) parts: String,
@@ -190,123 +196,189 @@ impl Naming {
     }
 }
 
+/// A declaration one target cannot take (#278, owner 2026-12-01: "if we cant get index in first
+/// time, log error, forget about it"): refused by the checks of [`desired`], or by the server's
+/// own answer to its statement ([`is_refusal`]). It never fails the view: the engine logs it once,
+/// records it, and the view is maintained without it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Refusal {
+    /// The declared name.
+    pub(crate) name: String,
+    /// The statements refused (see [`Wanted::stmts`]): what the engine's record is keyed by.
+    pub(crate) stmts: Vec<String>,
+    pub(crate) reason: String,
+}
+
+impl Refusal {
+    fn of(d: &IndexDecl, e: &anyhow::Error) -> Refusal {
+        Refusal {
+            name: d.name.clone(),
+            stmts: vec![d.stmt.clone()],
+            reason: format!("{e:#}"),
+        }
+    }
+
+    /// The server's refusal of `w`'s own statement.
+    pub(crate) fn of_wanted(w: &Wanted, e: &anyhow::Error) -> Refusal {
+        Refusal {
+            name: w.declared.clone(),
+            stmts: w.stmts.clone(),
+            reason: format!("{e:#}"),
+        }
+    }
+}
+
 /// The declared set of one target family: every statement validated (its columns are columns of
 /// the view, its kind exists on this family, its key fits this family's budget) and deduplicated
 /// by name — E2: the same statement written twice is one index — while the same name with a
-/// different shape is refused rather than applied in some arbitrary order.
+/// different shape is refused rather than applied in some arbitrary order. A statement that fails
+/// a check is refused alone ([`Refusal`]); the others are still wanted.
 pub(crate) fn desired(
     view: &str,
     decls: &[IndexDecl],
     layout: &Layout,
     kind: Kind,
     naming: &Naming,
-) -> Result<Vec<Wanted>> {
+) -> (Vec<Wanted>, Vec<Refusal>) {
     let plan = KeyPlan::for_layout(layout, kind);
     let mut want: Vec<Wanted> = Vec::with_capacity(decls.len());
+    let mut refused = Vec::new();
     for d in decls {
-        ensure!(!d.cols.is_empty(), "index `{}` declares no column", d.name);
-        ensure!(
-            !is_engine_key(view, &d.name),
-            "index name `{}` is in lazyview's own index namespace (`PRIMARY`, `_lv_*`, \
-             `{view}_pkey` — the name PostgreSQL gives this view's own primary-key index), which a \
-             declaration may not use",
+        match wanted(view, d, layout, kind, naming, &plan, &want) {
+            Ok(Some(w)) => want.push(w),
+            // E2: the same index written twice is one index, and refused or kept as one.
+            Ok(None) => {
+                if let Some(w) = want
+                    .iter_mut()
+                    .find(|w| w.declared.eq_ignore_ascii_case(&d.name))
+                {
+                    w.stmts.push(d.stmt.clone());
+                }
+            }
+            Err(e) => refused.push(Refusal::of(d, &e)),
+        }
+    }
+    (want, refused)
+}
+
+/// One declaration of [`desired`] in the shape the target must carry, `None` when `want` already
+/// holds it (E2), or the check it fails.
+fn wanted(
+    view: &str,
+    d: &IndexDecl,
+    layout: &Layout,
+    kind: Kind,
+    naming: &Naming,
+    plan: &KeyPlan,
+    want: &[Wanted],
+) -> Result<Option<Wanted>> {
+    let plan = *plan;
+    ensure!(!d.cols.is_empty(), "index `{}` declares no column", d.name);
+    ensure!(
+        !is_engine_key(view, &d.name),
+        "index name `{}` is in lazyview's own index namespace (`PRIMARY`, `_lv_*`, \
+         `{view}_pkey` — the name PostgreSQL gives this view's own primary-key index), which a \
+         declaration may not use",
+        d.name
+    );
+    let mut parts = Vec::with_capacity(d.cols.len());
+    for c in &d.cols {
+        let col = visible(layout, c).ok_or_else(|| {
+            anyhow!(
+                "index `{}` of view `{view}` is over `{c}`, which the view does not project; \
+                 its columns are {}{}",
+                d.name,
+                layout
+                    .cols
+                    .iter()
+                    .take(layout.n_visible)
+                    .map(|c| format!("`{}`", c.name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if d.fulltext {
+                    ""
+                } else {
+                    "; a generated column must be declared too"
+                }
+            )
+        })?;
+        if d.fulltext && matches!(kind, Kind::Mysql) {
+            ensure!(
+                fulltext_capable(col),
+                "index kind FULLTEXT is not supported on target mysql for `{view}.{}`: the \
+                 column is `{}`, and InnoDB builds FULLTEXT indexes only over character and \
+                 text columns; index a text column instead",
+                col.name,
+                col.column_type
+            );
+        }
+        parts.push((col, whole_part(col, plan.part(col))));
+    }
+    if d.fulltext && matches!(kind, Kind::Postgres) {
+        bail!(
+            "index kind FULLTEXT is not supported on target postgres: PostgreSQL has no \
+             FULLTEXT index type; use a B-tree index for prefix matches or GIN/trigram \
+             (`CREATE INDEX … USING GIN`) for text search — the declaration of `{}` is refused",
             d.name
         );
-        let mut parts = Vec::with_capacity(d.cols.len());
-        for c in &d.cols {
-            let col =
-                visible(layout, c).ok_or_else(|| {
-                    anyhow!(
-                    "index `{}` of view `{view}` is over `{c}`, which the view does not project; \
-                     its columns are {}{}",
-                    d.name,
-                    layout
-                        .cols
-                        .iter()
-                        .take(layout.n_visible)
-                        .map(|c| format!("`{}`", c.name))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if d.fulltext { "" } else { "; a generated column must be declared too" }
-                )
-                })?;
-            if d.fulltext && matches!(kind, Kind::Mysql) {
-                ensure!(
-                    fulltext_capable(col),
-                    "index kind FULLTEXT is not supported on target mysql for `{view}.{}`: the \
-                     column is `{}`, and InnoDB builds FULLTEXT indexes only over character and \
-                     text columns; index a text column instead",
-                    col.name,
-                    col.column_type
-                );
-            }
-            parts.push((col, whole_part(col, plan.part(col))));
-        }
-        if d.fulltext && matches!(kind, Kind::Postgres) {
-            bail!(
-                "index kind FULLTEXT is not supported on target postgres: PostgreSQL has no \
-                 FULLTEXT index type; use a B-tree index for prefix matches or GIN/trigram \
-                 (`CREATE INDEX … USING GIN`) for text search — the declaration of `{}` is refused",
+    }
+    let parts = fit_or_err(view, d, &parts, &plan)?;
+    // The key parts are the family's rendering; the compared shape stays the declared columns.
+    let cols = d.cols.clone();
+    // PG: index names are schema-wide, so two views of one schema that both declare `i_total`
+    // collide at the server — the raw 42P07 death E7 (c) forbids. The engine, the only party
+    // that can see both views, says which names must carry the table prefix ([`Naming`]); those
+    // are created as `{view}_{name}`, exactly as `postgres.rs` names the engine's own keys
+    // (`{table}_pkey`), and a name this view alone declares keeps the spelling the user wrote,
+    // so a view alone in its schema is indistinguishable from a MySQL-family one (H1, H2 (c) PG
+    // read them back under the declared name). The comparison below is made on the physical
+    // name, so one declaration is still one index (E2) under either spelling.
+    let name = match kind {
+        Kind::Postgres => {
+            let name = if naming.shared_for(&d.name) {
+                format!("{view}_{}", d.name)
+            } else {
+                d.name.clone()
+            };
+            ensure!(
+                name.len() <= 63,
+                "index `{}` of view `{view}` cannot be named on PostgreSQL: its physical name \
+                 `{name}` is longer than PostgreSQL's 63-byte identifier limit, and a name the \
+                 server truncates could never be recognised on the next pass. Shorten the index \
+                 name; the view's columns are not affected.",
                 d.name
             );
-        }
-        let parts = fit_or_err(view, d, &parts, &plan)?;
-        // The key parts are the family's rendering; the compared shape stays the declared columns.
-        let cols = d.cols.clone();
-        // PG: index names are schema-wide, so two views of one schema that both declare `i_total`
-        // collide at the server — the raw 42P07 death E7 (c) forbids. The engine, the only party
-        // that can see both views, says which names must carry the table prefix ([`Naming`]); those
-        // are created as `{view}_{name}`, exactly as `postgres.rs` names the engine's own keys
-        // (`{table}_pkey`), and a name this view alone declares keeps the spelling the user wrote,
-        // so a view alone in its schema is indistinguishable from a MySQL-family one (H1, H2 (c) PG
-        // read them back under the declared name). The comparison below is made on the physical
-        // name, so one declaration is still one index (E2) under either spelling.
-        let name = match kind {
-            Kind::Postgres => {
-                let name = if naming.shared_for(&d.name) {
-                    format!("{view}_{}", d.name)
-                } else {
-                    d.name.clone()
-                };
-                ensure!(
-                    name.len() <= 63,
-                    "index `{}` of view `{view}` cannot be named on PostgreSQL: its physical name \
-                     `{name}` is longer than PostgreSQL's 63-byte identifier limit, and a name the \
-                     server truncates could never be recognised on the next pass. Shorten the index \
-                     name; the view's columns are not affected.",
-                    d.name
-                );
-                ensure!(
-                    !naming.taken_for(&name),
-                    "index `{}` of view `{view}` cannot be named `{name}` on PostgreSQL: another \
-                     view of the same schema already owns that name (PostgreSQL names indexes per \
-                     schema, not per table). Rename the index in one of the two declarations.",
-                    d.name
-                );
-                name
-            }
-            _ => d.name.clone(),
-        };
-        if let Some(prev) = want.iter().find(|w| w.name.eq_ignore_ascii_case(&name)) {
             ensure!(
-                prev.cols == cols && prev.unique == d.unique && prev.fulltext == d.fulltext,
-                "index `{}` of view `{view}` is declared twice with different shapes: ({}) and \
-                 ({}); one name must mean one index",
-                d.name,
-                prev.cols.join(", "),
-                cols.join(", ")
+                !naming.taken_for(&name),
+                "index `{}` of view `{view}` cannot be named `{name}` on PostgreSQL: another \
+                 view of the same schema already owns that name (PostgreSQL names indexes per \
+                 schema, not per table). Rename the index in one of the two declarations.",
+                d.name
             );
-            continue; // E2: the same declaration written twice is one index, no warning needed.
+            name
         }
-        want.push(Wanted {
-            name,
-            cols,
-            parts,
-            unique: d.unique,
-            fulltext: d.fulltext,
-        });
+        _ => d.name.clone(),
+    };
+    if let Some(prev) = want.iter().find(|w| w.name.eq_ignore_ascii_case(&name)) {
+        ensure!(
+            prev.cols == cols && prev.unique == d.unique && prev.fulltext == d.fulltext,
+            "index `{}` of view `{view}` is declared twice with different shapes: ({}) and \
+             ({}); one name must mean one index",
+            d.name,
+            prev.cols.join(", "),
+            cols.join(", ")
+        );
+        return Ok(None); // E2: the same declaration written twice is one index, no warning needed.
     }
-    Ok(want)
+    Ok(Some(Wanted {
+        name,
+        declared: d.name.clone(),
+        stmts: vec![d.stmt.clone()],
+        cols,
+        parts,
+        unique: d.unique,
+        fulltext: d.fulltext,
+    }))
 }
 
 /// The key of one declared index, or the budget error that names the seam's numbers.
@@ -544,7 +616,9 @@ async fn mysql_stmt(
 
 /// The whole MySQL-family pass: `SET lock_wait_timeout`, the drops, then the adds, each statement
 /// its own online DDL. MariaDB's `NOCOPY` is tried first and `INPLACE` is the fallback (a clause
-/// the server refuses is an error, never a silent copy).
+/// the server refuses is an error, never a silent copy). An add the server refuses
+/// ([`is_refusal`]) is that declaration's [`Refusal`] and the next add still runs; a lock wait or
+/// a lost link ends the pass with the error, for the engine to retry.
 async fn mysql_apply(
     conn: &mut mysql_async::Conn,
     schema: &str,
@@ -553,9 +627,10 @@ async fn mysql_apply(
     adds: &[Wanted],
     online: bool,
     metrics: &Metrics,
-) -> Result<()> {
+) -> Result<Vec<Refusal>> {
+    let mut refused = Vec::new();
     if drops.is_empty() && adds.is_empty() {
-        return Ok(());
+        return Ok(refused);
     }
     let product = product(conn).await?;
     let session = format!("SET SESSION lock_wait_timeout = {MDL_WAIT_S}");
@@ -594,8 +669,7 @@ async fn mysql_apply(
     }
     for w in adds {
         let sql = add_sql(schema, table, w, clauses);
-        match mysql_stmt(conn, "creating a declared index", sql.clone(), metrics).await {
-            Ok(()) => {}
+        let r = match mysql_stmt(conn, "creating a declared index", sql.clone(), metrics).await {
             Err(e)
                 if online
                     && matches!(product, Product::MariaDb)
@@ -607,18 +681,69 @@ async fn mysql_apply(
                     add_sql(schema, table, w, ", ALGORITHM=INPLACE, LOCK=NONE"),
                     metrics,
                 )
-                .await?;
+                .await
             }
+            r => r,
+        };
+        match r {
+            Ok(()) => {}
+            Err(e) if is_refusal(&e) => refused.push(Refusal::of_wanted(w, &e)),
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// Whether a failed statement is a metadata-lock wait the caller should retry quietly rather
 /// than report (MDL, online-ddl-research.md item 5).
 pub(crate) fn is_mdl_wait(e: &anyhow::Error) -> bool {
     super::is_lock_wait_timeout(e)
+}
+
+/// Whether the target's answer to a declaration's own statement is a verdict about the
+/// declaration — the owner's failure rule applies ([`Refusal`]) — rather than about the moment:
+/// the server answered with an error code, and the code is not one of the transient classes (a
+/// lock wait, a deadlock, a server or connection going away, too many connections), which the
+/// pass retries. No answer at all (a timeout, a dropped link) is never a verdict.
+pub(crate) fn is_refusal(e: &anyhow::Error) -> bool {
+    if is_mdl_wait(e) || crate::source::is_transient(e) {
+        return false;
+    }
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<mysql_async::Error>(),
+            Some(mysql_async::Error::Server(_))
+        ) || c
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(|p| p.code())
+            .is_some_and(|code| {
+                let s = code.code();
+                !["08", "40", "53", "57"].iter().any(|k| s.starts_with(k)) && s != "55P03"
+            })
+    })
+}
+
+/// The index a duplicate-key error names: MySQL-family 1062 (`Duplicate entry '…' for key
+/// 'table.name'`; MySQL 8.0.19+ qualifies the key, MariaDB does not), PostgreSQL 23505 (the
+/// constraint the server reports). `None` for any other error. The engine compares it with the
+/// view's declared UNIQUE indexes: a collision on one of them is the data refusing the
+/// declaration, a collision on the engine's own keys is not.
+pub(crate) fn collision_index(e: &anyhow::Error) -> Option<String> {
+    e.chain().find_map(|c| {
+        if let Some(mysql_async::Error::Server(se)) = c.downcast_ref::<mysql_async::Error>() {
+            if se.code != 1062 {
+                return None;
+            }
+            let at = se.message.rfind("for key '")? + "for key '".len();
+            let key = se.message[at..].strip_suffix('\'')?;
+            return Some(key.rsplit('.').next().unwrap_or(key).to_string());
+        }
+        let db = c.downcast_ref::<tokio_postgres::Error>()?.as_db_error()?;
+        if db.code() != &tokio_postgres::error::SqlState::UNIQUE_VIOLATION {
+            return None;
+        }
+        db.constraint().map(str::to_string)
+    })
 }
 
 /// What one pass over a live table ended in.
@@ -648,7 +773,7 @@ pub(crate) async fn shape_matches(
     decls: &[IndexDecl],
     naming: &Naming,
 ) -> Result<bool> {
-    let want = desired(view, decls, layout, kind, naming)?;
+    let (want, _) = desired(view, decls, layout, kind, naming);
     let drops = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
@@ -665,6 +790,8 @@ pub(crate) async fn shape_matches(
 /// Converges the index set of the live table `schema`.`table` to `E ∪ declared` with the family's
 /// online DDL. Idempotent: a table that already matches answers [`Outcome::Current`] without
 /// sending any statement (E2 (c): "the statement is not re-applied once the shape matches").
+/// The declarations this target refused — by a check or by the server's answer — come back
+/// beside the outcome; they are not part of the table's set (see [`Refusal`]).
 pub(crate) async fn converge(
     conn: &mut Conn,
     kind: Kind,
@@ -675,43 +802,51 @@ pub(crate) async fn converge(
     decls: &[IndexDecl],
     metrics: &Metrics,
     naming: &Naming,
-) -> Result<Outcome> {
-    let want = desired(view, decls, layout, kind, naming)?;
-    match conn {
+) -> Result<(Outcome, Vec<Refusal>)> {
+    let (want, mut refused) = desired(view, decls, layout, kind, naming);
+    let (outcome, more) = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
             let (drops, adds, shadow) = plan_changes(table, &want, &have, true, kind);
             if drops.is_empty() && adds.is_empty() {
-                return Ok(if shadow {
+                let o = if shadow {
                     Outcome::Shadow
                 } else {
                     Outcome::Current
-                });
+                };
+                return Ok((o, refused));
             }
-            mysql_apply(c, schema, table, &drops, &adds, true, metrics).await?;
-            Ok(if shadow {
+            let more = mysql_apply(c, schema, table, &drops, &adds, true, metrics).await?;
+            let o = if shadow {
                 Outcome::Shadow
             } else {
                 Outcome::Changed
-            })
+            };
+            (o, more)
         }
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
             let (drops, adds, _) = plan_changes(table, &want, &have, true, kind);
             if drops.is_empty() && adds.is_empty() {
-                return Ok(Outcome::Current);
+                return Ok((Outcome::Current, refused));
             }
-            c.converge_declarations(schema, table, &drops, &adds)
+            let more = c
+                .converge_declarations(schema, table, &drops, &adds)
                 .await?;
-            Ok(Outcome::Changed)
+            (Outcome::Changed, more)
         }
-    }
+    };
+    refused.extend(more);
+    Ok((outcome, refused))
 }
 
-/// Converges the index set of the **shadow** table of a build, before it is filled: the table is
-/// empty and nobody reads it, so no online clause is needed and this is where a FULLTEXT index
-/// belongs. A declaration the target cannot take fails the build here, with the view still
-/// serving its previous version.
+/// Converges the index set of the **shadow** table of a build, once it is filled and before it is
+/// swapped in: nobody reads it, so no online clause is needed and this is where a FULLTEXT index
+/// belongs. After the fill, not before (owner 2026-12-01): a UNIQUE declaration the rows do not
+/// satisfy is then the server's refusal of that one index (1062/23505, with the example duplicate
+/// key the server names), never a fill that dies on its first duplicate row and takes the build
+/// down with it. A declaration the target cannot take is returned as a [`Refusal`]: the build goes
+/// on without it.
 ///
 /// PostgreSQL is the one family that cannot always do this: index names are schema-wide there, and
 /// the live table of the same view is still in that schema while its shadow is built (the swap
@@ -730,26 +865,29 @@ pub(crate) async fn apply_shadow(
     decls: &[IndexDecl],
     metrics: &Metrics,
     naming: &Naming,
-) -> Result<()> {
+) -> Result<Vec<Refusal>> {
     if matches!(kind, Kind::Postgres) && conn.table_kind(schema, view).await?.is_some() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let want = desired(view, decls, layout, kind, naming)?;
+    let (want, mut refused) = desired(view, decls, layout, kind, naming);
     if want.is_empty() {
-        return Ok(());
+        return Ok(refused);
     }
-    match conn {
+    let more = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
             let (drops, adds, _) = plan_changes(table, &want, &have, false, kind);
-            mysql_apply(c, schema, table, &drops, &adds, false, metrics).await
+            mysql_apply(c, schema, table, &drops, &adds, false, metrics).await?
         }
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
             let (drops, adds, _) = plan_changes(table, &want, &have, false, kind);
-            c.converge_declarations(schema, table, &drops, &adds).await
+            c.converge_declarations(schema, table, &drops, &adds)
+                .await?
         }
-    }
+    };
+    refused.extend(more);
+    Ok(refused)
 }
 
 #[cfg(test)]
@@ -785,6 +923,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: MY_KEY_BYTES,
+            declared_unique: false,
         }
     }
 
@@ -888,19 +1027,18 @@ mod tests {
         // (a) declared: the user's spelling survives on both families (MySQL names per table; on
         // PostgreSQL this name is not shared, so `Naming` leaves it alone).
         for kind in [Kind::Mysql, Kind::Postgres] {
-            let w = desired(
+            let (w, refused) = desired(
                 "orders",
                 &[decl("orders_pkey_hist", &["total"])],
                 &l,
                 kind,
                 &naming(),
-            )
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{kind:?}: a declaration named `orders_pkey_hist` is not in the engine's \
-                        namespace and must be accepted as the user's own: {e:#}"
-                )
-            });
+            );
+            assert!(
+                refused.is_empty(),
+                "{kind:?}: a declaration named `orders_pkey_hist` is not in the engine's \
+                 namespace and must be accepted as the user's own: {refused:?}"
+            );
             assert_eq!(w.len(), 1, "one declaration is one index");
             assert_eq!(
                 w[0].name, "orders_pkey_hist",
@@ -909,15 +1047,18 @@ mod tests {
         }
         // (b) the name the engine DOES own on this view's table stays refused, so the tightening
         // did not open that door.
-        let e = desired(
+        let (w, refused) = desired(
             "orders",
             &[decl("orders_pkey", &["total"])],
             &l,
             Kind::Postgres,
             &naming(),
-        )
-        .expect_err("the view's own `{view}_pkey` belongs to lazyview, not to a declaration");
-        let msg = format!("{e:#}");
+        );
+        assert!(
+            w.is_empty() && refused.len() == 1,
+            "the view's own `{{view}}_pkey` belongs to lazyview, not to a declaration"
+        );
+        let msg = &refused[0].reason;
         assert!(
             msg.contains("orders_pkey") && msg.contains("namespace"),
             "the refusal must name the refused name and the namespace: {msg}"
@@ -926,14 +1067,13 @@ mod tests {
         // (c) reconciled per the declared set: kept while declared and matching, created when
         // missing, dropped when no longer declared — and an engine key is never in any of the three
         // lists. A suffix match would have made all three silently do nothing.
-        let want = desired(
+        let (want, _) = desired(
             "orders",
             &[decl("orders_pkey_hist", &["total"])],
             &l,
             Kind::Mysql,
             &naming(),
-        )
-        .unwrap();
+        );
         let mine = || {
             vec![Actual {
                 name: "orders_pkey_hist".to_string(),
@@ -980,5 +1120,58 @@ mod tests {
             drops.is_empty(),
             "and with nothing declared, nothing of the engine's own set is dropped; drops={drops:?}"
         );
+    }
+
+    /// The owner's failure rule at the check seam (2026-12-01): a declaration the target cannot
+    /// take is refused ALONE, under its declared name and with the check's reason, and every other
+    /// declaration of the view is still wanted — one bad statement never takes the set down.
+    #[test]
+    fn a_refused_declaration_leaves_the_others_wanted() {
+        let l = layout(&[col("id", "int"), col("total", "decimal(10,2)")]);
+        let (want, refused) = desired(
+            "orders",
+            &[
+                decl("i_total", &["total"]),
+                decl("i_nope", &["nope"]),
+                decl("i_id", &["id"]),
+            ],
+            &l,
+            Kind::Mysql,
+            &naming(),
+        );
+        assert_eq!(
+            want.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
+            ["i_total", "i_id"]
+        );
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].name, "i_nope");
+        assert!(refused[0].reason.contains("nope"), "{:?}", refused[0]);
+    }
+
+    /// A server's answer is a verdict on the declaration only when it is not about the moment: a
+    /// duplicate key is one (and names its index, MySQL 8's `table.key` and MariaDB's bare `key`
+    /// alike), a lock wait or a deadlock is not, and an error with no server code never is.
+    #[test]
+    fn refusals_and_collisions_are_told_from_retries() {
+        let server = |code: u16, message: &str| {
+            anyhow::Error::from(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: message.to_string(),
+                state: "23000".to_string(),
+            }))
+        };
+        let dup = server(
+            1062,
+            "Duplicate entry 'new-1' for key 'entity_status.u_status_grp'",
+        );
+        assert!(is_refusal(&dup));
+        assert_eq!(collision_index(&dup).as_deref(), Some("u_status_grp"));
+        let maria = server(1062, "Duplicate entry 'it''s-1' for key 'u_a'");
+        assert_eq!(collision_index(&maria).as_deref(), Some("u_a"));
+        for transient in [1205u16, 1213, 2013] {
+            assert!(!is_refusal(&server(transient, "later")), "{transient}");
+        }
+        assert!(collision_index(&server(1205, "for key 'u_a'")).is_none());
+        assert!(!is_refusal(&anyhow!("timed out after 5s")));
     }
 }

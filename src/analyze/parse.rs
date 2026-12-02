@@ -26,6 +26,9 @@ pub struct ParsedDef {
     /// rendering is what the RED-TEST list probes). The last field on purpose: the probe reads the
     /// declaration *after* the query, as the script is written.
     pub decls: Vec<Decl>,
+    /// The follow-up statements the view does not take ([`RefusedDecl`]): refused one by one, so
+    /// the view itself still parses and is maintained without them.
+    pub refused: Vec<RefusedDecl>,
 }
 
 /// A definition script as the view's own statement and its follow-up statements (#278). A
@@ -265,8 +268,9 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
     };
     let name = parts.pop().unwrap();
     // #278 (D1): the rest of the script is the view's follow-up statements — the declarations.
-    // Each is refused here, at parse, if it is not one of the two forms the grammar allows (E8).
-    let mut decls: Vec<Decl> = Vec::new();
+    // Each is refused here, at parse, if it is not one of the two forms the grammar allows (E8);
+    // a refused declaration is that statement's failure, never the view's (owner 2026-12-01).
+    let mut parsed: Vec<(String, Result<Decl>)> = Vec::new();
     for s in super::decls::split_statements(def)?
         .into_iter()
         .skip(1)
@@ -281,13 +285,10 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         if !(up.starts_with("CREATE ") || up.starts_with("ALTER ")) {
             bail!("the definition contains {statements} statements: {SINGLE_SELECT}");
         }
-        decls.push(
-            super::decls::parse_decl(&s)
-                .with_context(|| format!("the follow-up statement `{s}`"))?,
-        );
+        let d = super::decls::parse_decl(&s);
+        parsed.push((s, d));
     }
-    let cols = super::decls::view_columns(&query, &decls);
-    super::decls::check(&name, &cols, &decls)?;
+    let (decls, refused) = super::decls::accept(&name, &query, parsed);
     Ok(ParsedDef {
         schema: parts.pop(),
         name,
@@ -298,6 +299,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         item_sql,
         id_outputs: Vec::new(),
         decls,
+        refused,
     })
 }
 

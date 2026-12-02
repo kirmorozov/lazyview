@@ -452,10 +452,17 @@ fn kept(def: &str) -> String {
     }
 }
 
-/// The error text of a refused definition, or `""` when it parses.
+/// The error text of a refused definition or of its refused follow-up statements, or `""` when
+/// everything parses. A refused declaration is that statement's refusal alone (owner 2026-12-01:
+/// the view is maintained without it), so it is read off `ParsedDef::refused`, not off an error.
 fn refusal(def: &str) -> String {
     match crate::analyze::parse_definition(def) {
-        Ok(_) => String::new(),
+        Ok(p) => p
+            .refused
+            .iter()
+            .map(|r| r.reason.as_str())
+            .collect::<Vec<_>>()
+            .join("; "),
         Err(e) => format!("{e:#}"),
     }
 }

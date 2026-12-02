@@ -988,8 +988,9 @@ impl PgConn {
         table: &str,
         drops: &[String],
         adds: &[crate::target::decls::Wanted],
-    ) -> Result<()> {
+    ) -> Result<Vec<crate::target::decls::Refusal>> {
         let s = format!("{}.{}", quote_ident(schema), quote_ident(table));
+        let mut refused = Vec::new();
         for name in drops {
             self.client
                 .batch_execute(&format!(
@@ -1007,12 +1008,28 @@ impl PgConn {
                 quote_ident(&w.name),
                 w.parts,
             );
+            let e = match self.client.batch_execute(&sql).await {
+                Ok(()) => continue,
+                Err(e) => anyhow::Error::from(e)
+                    .context(format!("creating declared index `{}` of {s}", w.name)),
+            };
+            if !crate::target::decls::is_refusal(&e) {
+                return Err(e);
+            }
+            // A refused `CONCURRENTLY` build leaves its INVALID index behind: it goes now, with
+            // the declaration it belonged to (the owner's rule: recorded, never retried).
+            let drop = format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+                quote_ident(schema),
+                quote_ident(&w.name)
+            );
             self.client
-                .batch_execute(&sql)
+                .batch_execute(&drop)
                 .await
-                .with_context(|| format!("creating declared index `{}` of {s}", w.name))?;
+                .with_context(|| format!("dropping the refused index `{}` of {s}", w.name))?;
+            refused.push(crate::target::decls::Refusal::of_wanted(w, &e));
         }
-        Ok(())
+        Ok(refused)
     }
 
     /// The ownership marker (see [`crate::target::marker`]) of an existing table, if its
@@ -1244,6 +1261,20 @@ impl PgConn {
             let mut replaced = d.delete_keys.clone();
             replaced.sort_unstable();
             delete_keys_on(c, schema, table, layout, &replaced, w, metrics).await?;
+            // #278: with a declared UNIQUE, the vanished keys of units that get no new row go
+            // before the inserts (see [`crate::mv::Diff::delete_vanished_first`]; empty
+            // otherwise). The upsert stays: its `ON CONFLICT` names the row key alone, so a
+            // collision on a declared index is the server's 23505, never an overwrite.
+            delete_keys_on(
+                c,
+                schema,
+                table,
+                layout,
+                &d.delete_vanished_first,
+                w,
+                metrics,
+            )
+            .await?;
             insert_rows_on(c, schema, table, layout, rows, w, true, metrics).await?;
             let mut gone = d.delete_vanished.clone();
             gone.sort_unstable();
@@ -2256,6 +2287,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
+            declared_unique: false,
         }
     }
 

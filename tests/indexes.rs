@@ -499,11 +499,10 @@ struct Case {
     decls: &'static [&'static str],
     /// (c) the declared set the view table must carry.
     declared: &'static [Decl],
-    /// (c) when the case must be refused: `_lazyview_state.state` is `error` and `last_error`
-    /// mentions every one of these; empty means the view must be `ready`.
+    /// (c) when the declaration must be refused (owner 2026-12-01, 2026-12-02): the view is still
+    /// `ready`, and the recorded reason (`_lazyview_state.failed_indexes`) mentions every one of
+    /// these; empty means the declaration must be built.
     err: &'static [&'static str],
-    /// (c) a first-time refused view has no table at all (E10).
-    no_table: bool,
     /// the PostgreSQL leg runs too (D2/D5: postgres is a target; ClickHouse is not in this ladder).
     pg: bool,
 }
@@ -593,23 +592,10 @@ async fn append_statement(c: &mut Conn, view: &str, decl: &str) -> Result<()> {
 }
 
 /// The state-row wait. The wait is bounded and a timeout is reported as the expectation it is
-/// blocking.
-///
-/// `fail_on_error` is the difference between the two promises a `ready` wait can carry. For a
-/// declaration that must be refused (E3, E10, E11) the row is not going to move by waiting, so an
-/// `error` row answers in a moment with its `last_error` instead of burning the budget. For a view
-/// the case has already seen refused and expects to come back (E12 (c): the user fixed the data,
-/// the reconcile's bounded retry converges it) the row LEGITIMATELY stays `error` between the fix
-/// and the pass that repairs it — `reconcile_declarations` retries on `supervisor::backoff`, and
-/// the case's promise is that this gap is bounded, not absent. There the fast answer is a false
-/// red: measured at `13cc180`, `idx_unique_violated_reports_and_survives` failed after 6.7 s on a
-/// row that had not had its next pass yet (`lvt_idx_e12_doucvh`: three attempts 2 s apart, then the
-/// test quit at its first sight of `error`).
-///
-/// The eight arguments are this loop's, not the suite's: [`settle`] and [`settle_recovers`] are the
-/// two callers use, and they name which of the two promises the case is making.
-#[allow(clippy::too_many_arguments)]
-async fn settle_state(
+/// blocking. A view that must be `ready` and sits in `error` answers at once with its
+/// `last_error`: no declaration ever puts its view there (owner 2026-12-01), so the row is not
+/// going to move by waiting.
+async fn settle(
     eng: &mut Engine,
     c: &mut Conn,
     case: &str,
@@ -617,7 +603,6 @@ async fn settle_state(
     target: &str,
     want: &str,
     budget: Duration,
-    fail_on_error: bool,
 ) -> Result<StateRow> {
     let deadline = std::time::Instant::now() + budget;
     loop {
@@ -630,8 +615,8 @@ async fn settle_state(
         if let Some(row) = mine.iter().find(|s| s.state == want) {
             return Ok(row.clone());
         }
-        // A view that is meant to be refused must not be sitting in `ready`, and vice versa.
-        if want == "ready" && fail_on_error {
+        // A view that is meant to be `ready` must not be sitting in `error`.
+        if want == "ready" {
             if let Some(e) = mine.iter().find(|s| s.state == "error") {
                 bail!(
                     "{case} (c): the view is in `error`, so (c) can never hold: last_error = {:?}; \
@@ -650,33 +635,158 @@ async fn settle_state(
     }
 }
 
-/// [`settle_state`] with the fast answer on `error`: the wait for a view that is meant to be
-/// `ready` all along.
-async fn settle(
-    eng: &mut Engine,
-    c: &mut Conn,
-    case: &str,
-    view: &str,
-    target: &str,
-    want: &str,
-    budget: Duration,
-) -> Result<StateRow> {
-    settle_state(eng, c, case, view, target, want, budget, true).await
+/// One entry of a view's failure record (#278, owner 2026-12-02: "recording error and let view
+/// operate with degradation"): `_lazyview_state.failed_indexes` as the engine writes it.
+#[derive(Debug, Clone)]
+struct Failed {
+    index: String,
+    reason: String,
 }
 
-/// [`settle_state`] without it: the wait for a view the case has already seen refused, whose
-/// promise is that it converges on the next bounded pass. The timeout still names the last rows it
-/// saw, `error` and its `last_error` included.
-async fn settle_recovers(
+/// The failure record of `view` on `target`: empty while nothing is recorded (the column is NULL).
+async fn failed_record(c: &mut Conn, view: &str, target: &str) -> Result<Vec<Failed>> {
+    let r = rows(
+        c,
+        &format!(
+            "SELECT CAST(failed_indexes AS CHAR) FROM _lazyview_state WHERE name = {} AND target \
+             = {}",
+            q(view),
+            q(target)
+        ),
+    )
+    .await?;
+    let Some(text) = r
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next().flatten())
+    else {
+        return Ok(Vec::new());
+    };
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("`_lazyview_state.failed_indexes` is not JSON: {text}"))?;
+    let items = v
+        .as_array()
+        .with_context(|| format!("not a list: {text}"))?;
+    Ok(items
+        .iter()
+        .map(|i| Failed {
+            index: i["index"].as_str().unwrap_or_default().to_string(),
+            reason: i["reason"].as_str().unwrap_or_default().to_string(),
+        })
+        .collect())
+}
+
+/// The ERROR lines of an engine log that say declared index `index` failed: the level read off
+/// the line's head (an INFO line quoting a server error is not one, #453).
+fn failed_error_lines(log: &std::path::Path, index: &str) -> Result<usize> {
+    let needle = format!("declared index `{index}`");
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            soakcheck::word(head, "ERROR") && l.contains(&needle)
+        })
+        .count())
+}
+
+/// The view's `/stats` entry as the in-process engine published it last (`<schema>.<view>`).
+fn stats_in(eng: &Engine, schema: &str, view: &str) -> Option<ViewStats> {
+    eng.metrics.view_stats.view(&format!("{schema}.{view}"))
+}
+
+/// (c) of a refused declaration under the owner's failure rule (2026-12-01, 2026-12-02): the view
+/// stays `ready` with no `last_error`, and the refusal is RECORDED where operators look —
+/// `_lazyview_state.failed_indexes` names every one of `names` (any entry when `names` is empty)
+/// with a reason carrying every one of `words`, GET /stats lists it and its gauge counts it — and
+/// it is logged exactly once as ERROR. Every wait is bounded and polls at 50 ms. Returns the record.
+async fn expect_recorded(
     eng: &mut Engine,
     c: &mut Conn,
     case: &str,
     view: &str,
     target: &str,
-    want: &str,
-    budget: Duration,
-) -> Result<StateRow> {
-    settle_state(eng, c, case, view, target, want, budget, false).await
+    names: &[&str],
+    words: &[&str],
+) -> Result<Vec<Failed>> {
+    settle(eng, c, case, view, target, "ready", t_ready()).await?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let rec = loop {
+        eng.check_alive()?;
+        let rec = failed_record(c, view, target).await?;
+        if !rec.is_empty() && names.iter().all(|n| rec.iter().any(|f| f.index == *n)) {
+            break rec;
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c): the refused declaration was never recorded: \
+             `_lazyview_state.failed_indexes` of `{view}` on `{target}` must name {names:?}, it \
+             holds {rec:?}; state rows: {:?}",
+            view_state(c, view).await.unwrap_or_default(),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let row = settle(eng, c, case, view, target, "ready", t_ready()).await?;
+    ensure!(
+        row.last_error.is_none(),
+        "{case} (c): a refused declaration must not be its view's `last_error` (the view operates \
+         without it); it says {:?}",
+        row.last_error,
+    );
+    for w in words {
+        ensure!(
+            rec.iter().any(|f| f
+                .reason
+                .to_ascii_lowercase()
+                .contains(&w.to_ascii_lowercase())),
+            "{case} (c): the recorded reason must name `{w}` (the expectation's own error \
+             taxonomy); the record is {rec:?}",
+        );
+    }
+    // One ERROR line per recorded declaration, and not repeated.
+    for f in &rec {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let n = loop {
+            let n = failed_error_lines(&eng.log_path, &f.index)?;
+            if n > 0 || std::time::Instant::now() >= deadline {
+                break n;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        ensure!(
+            n == 1,
+            "{case} (c): the failure of `{}` must be ONE ERROR line in the engine log, it is {n}",
+            f.index,
+        );
+    }
+    // GET /stats lists them, and the gauge an alert reads counts them.
+    let schema = rows(c, "SELECT DATABASE()")
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next().flatten())
+        .context("SELECT DATABASE()")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = stats_in(eng, &schema, view);
+        let listed = st.as_ref().is_some_and(|s| {
+            rec.iter().all(|f| {
+                s.failed_indexes
+                    .iter()
+                    .any(|g| g.index == f.index && g.target == target)
+            }) && s.failed_index_count as usize >= rec.len()
+        });
+        if listed {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c): GET /stats must list the failed declarations of `{view}` on `{target}` \
+             ({rec:?}) and count them in `failed_index_count`; it shows {:?}",
+            st.map(|s| (s.failed_index_count, s.failed_indexes)),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(rec)
 }
 
 /// Waits (bounded) for the MySQL-family index set of `view` on `target` to become
@@ -734,8 +844,8 @@ async fn wait_myf_idx(
 }
 
 /// (c) on a MySQL-family target: the state row, then the resulting DDL — either the view is
-/// `ready` and `IDX = E ∪ declared`, or the case is a refusal and `last_error` names what it must
-/// name while the target's index set stays exactly `E`.
+/// `ready` and `IDX = E ∪ declared`, or the case is a refusal: the view is `ready` all the same,
+/// the refusal is recorded ([`expect_recorded`]) and the target's index set stays exactly `E`.
 async fn check_myf(eng: &mut Engine, c: &mut Conn, case: &Case, target: &str) -> Result<()> {
     if case.err.is_empty() {
         settle(eng, c, case.id, case.view, target, "ready", t_ready()).await?;
@@ -754,33 +864,10 @@ async fn check_myf(eng: &mut Engine, c: &mut Conn, case: &Case, target: &str) ->
         }
         return Ok(());
     }
-    let row = settle(
-        eng,
-        c,
-        case.id,
-        case.view,
-        target,
-        "error",
-        Duration::from_secs(60),
-    )
-    .await?;
-    let msg = row.last_error.clone().unwrap_or_default();
-    for want in case.err {
-        ensure!(
-            msg.to_ascii_lowercase().contains(&want.to_ascii_lowercase()),
-            "{} (c): last_error must name `{want}` (the expectation's own error taxonomy); it says: {msg:?}",
-            case.id,
-        );
-    }
-    if case.no_table {
-        ensure!(
-            !table_exists(c, case.view).await?,
-            "{} (c): a first-time refused view must have no table at all, `{}` exists",
-            case.id,
-            case.view,
-        );
-        return Ok(());
-    }
+    // The owner's failure rule (2026-12-01, 2026-12-02): a refused declaration never takes its view
+    // down — recorded, logged once, and the view is maintained without it.
+    let names: Vec<&str> = case.declared.iter().map(|d| d.name).collect();
+    expect_recorded(eng, c, case.id, case.view, target, &names, case.err).await?;
     let got = myf_idx(c, case.view).await?;
     for d in case.declared {
         ensure!(
@@ -870,25 +957,18 @@ async fn case_both(ctx: &Arc<Ctx>, case: &'static Case) -> Result<()> {
                     let got = pg_idx(&client, &schema, case.view).await?;
                     expect_idx(case.id, case.view, &got, case.declared)
                 } else {
-                    let row = settle(
-                        &mut eng,
-                        &mut sc,
-                        case.id,
-                        case.view,
-                        "pg",
-                        "error",
-                        Duration::from_secs(60),
+                    let names: Vec<&str> = case.declared.iter().map(|d| d.name).collect();
+                    expect_recorded(
+                        &mut eng, &mut sc, case.id, case.view, "pg", &names, case.err,
                     )
                     .await?;
-                    let msg = row.last_error.clone().unwrap_or_default();
-                    for want in case.err {
-                        ensure!(
-                            msg.to_ascii_lowercase()
-                                .contains(&want.to_ascii_lowercase()),
-                            "{} (c) PG: last_error must name `{want}`; it says: {msg:?}",
-                            case.id,
-                        );
-                    }
+                    let got = pg_idx(&client, &schema, case.view).await?;
+                    ensure!(
+                        got.iter()
+                            .all(|(n, ..)| !names.iter().any(|d| n.ends_with(d))),
+                        "{} (c) PG: the refused declaration reached the target: {got:?}",
+                        case.id,
+                    );
                     Ok(())
                 }
             },
@@ -922,7 +1002,6 @@ const CASE_H1: Case = Case {
     decls: &["CREATE INDEX i_total ON item_totals (total)"],
     declared: &[decl("i_total", &["total"])],
     err: &[],
-    no_table: false,
     pg: true,
 };
 
@@ -947,7 +1026,6 @@ const CASE_H2: Case = Case {
     decls: &["CREATE UNIQUE INDEX u_status_grp ON entity_status (status, grp)"],
     declared: &[unique("u_status_grp", &["status", "grp"])],
     err: &[],
-    no_table: false,
     pg: true,
 };
 
@@ -1032,7 +1110,6 @@ const CASE_H3: Case = Case {
     decls: &["CREATE FULLTEXT INDEX ft_name ON entity_names (name)"],
     declared: &[fulltext("ft_name", &["name"])],
     err: &[],
-    no_table: false,
     pg: false,
 };
 
@@ -1045,7 +1122,6 @@ const CASE_H4: Case = Case {
     decls: &["CREATE INDEX i_tot_ent ON item_totals (total, owner_id)"],
     declared: &[decl("i_tot_ent", &["total", "owner_id"])],
     err: &[],
-    no_table: false,
     pg: true,
 };
 
@@ -1069,7 +1145,6 @@ const CASE_H6: Case = Case {
     decls: &["CREATE INDEX i_amount ON links (amount)"],
     declared: &[decl("i_amount", &["amount"])],
     err: &[],
-    no_table: false,
     pg: true,
 };
 
@@ -1205,7 +1280,6 @@ fn idx_declared_later_online() {
             decls: own_strs(vec!["CREATE INDEX i_total ON item_totals (total)"]),
             declared: own_decls(vec![decl("i_total", &["total"])]),
             err: own_strs(vec![]),
-            no_table: false,
             pg: false,
         };
         let case: &'static Case = Box::leak(Box::new(case));
@@ -1535,7 +1609,6 @@ const CASE_H8: Case = Case {
     decls: &[H8_COLUMN, "CREATE INDEX i_sig ON entity_status (sig)"],
     declared: &[decl("i_sig", &["sig"])],
     err: &[],
-    no_table: false,
     pg: false,
 };
 
@@ -1626,7 +1699,6 @@ fn idx_reconciles_same_name_different_columns() {
                 decls: own_strs(vec![CASE_E1_NEW]),
                 declared: own_decls(vec![decl("i_total", &["n"])]),
                 err: own_strs(vec![]),
-                no_table: false,
                 pg: false,
             };
             let c: &'static Case = Box::leak(Box::new(c));
@@ -1673,7 +1745,6 @@ fn idx_declared_twice_is_idempotent() {
             ]),
             declared: own_decls(vec![decl("i_total", &["total"])]),
             err: own_strs(vec![]),
-            no_table: false,
             pg: false,
         };
         let case: &'static Case = Box::leak(Box::new(case));
@@ -1738,15 +1809,14 @@ const CASE_E3: Case = Case {
     decls: &["CREATE INDEX i_sig ON entity_status (sig)"],
     declared: &[decl("i_sig", &["sig"])],
     err: &["sig"],
-    no_table: false,
     pg: true,
 };
 
 /// E3 — an index over a virtual generated column that was **not** declared. `edge · MYF · PG`
 /// (a) H8's script with the `ADD COLUMN sig …` statement removed, leaving `CREATE INDEX i_sig ON
-/// entity_status (sig);`; (b) corpus `A`; (c) no index appears, the view goes to `state = 'error'`
-/// with a named error naming the column and the missing declaration, and the previous version keeps
-/// serving rows. D4 requires the explicit column statement, so the engine must not invent the
+/// entity_status (sig);`; (b) corpus `A`; (c) no index appears, the refusal is recorded with a named
+/// error naming the column and the missing declaration, and the view is `ready` and keeps serving
+/// rows (owner 2026-12-01). D4 requires the explicit column statement, so the engine must not invent the
 /// column.
 #[test]
 fn idx_over_undeclared_column_errors() {
@@ -2175,9 +2245,9 @@ const SEL_V_ITEMS: &str = "SELECT owner_id, SUM(amount) AS total FROM items GROU
 /// (a) each of `((UPPER(total)))`, `(total(4))`, `USING HASH`, `WITH (fillfactor=70)`,
 /// `CREATE SPATIAL INDEX`, `WHERE total > 0`, appended to H1's view in turn; (b) corpus `B` (no data
 /// is written — they must never reach the target); (c) no `CREATE INDEX` is ever sent to the target
-/// (the resulting DDL is exactly `E`: no partial index, no `_lv_`-prefixed surprise), and the view
-/// goes to `state = 'error'` with an error that names the statement, the offending construct and the
-/// supported subset. The rule is deterministic across flavors (MySQL 8.0 would take the functional
+/// (the resulting DDL is exactly `E`: no partial index, no `_lv_`-prefixed surprise), and the refusal
+/// names the statement, the offending construct and the supported subset. Owner 2026-12-01: the
+/// refused statement is recorded as failed and forgotten, the view stays `ready` and maintained. The rule is deterministic across flavors (MySQL 8.0 would take the functional
 /// index, MariaDB would not): refuse all of them at parse on every flavor. Trailing garbage after the
 /// statement is refused the way `parse_sql` refuses anything that does not end at EOF
 /// (src/analyze.rs:52-58).
@@ -2209,7 +2279,6 @@ fn idx_unsupported_forms_fail_at_parse() {
                 // (c) the target must show nothing of it: no declared index at all.
                 declared: own_decls(vec![]),
                 err: own_strs(vec!["CREATE INDEX"]),
-                no_table: false,
                 pg: true,
             }));
             case_both(&ctx, case).await?;
@@ -2217,14 +2286,14 @@ fn idx_unsupported_forms_fail_at_parse() {
             // was, the target's index set stayed exactly the engine's own.
             let (_db, mut eng, mut sc) =
                 open(&ctx, "idx_e8_check", B, &spec_of(case, None), &[]).await?;
-            settle(
+            expect_recorded(
                 &mut eng,
                 &mut sc,
                 "E8",
                 "item_totals",
                 "source",
-                "error",
-                Duration::from_secs(60),
+                &[],
+                case.err,
             )
             .await?;
             let got = myf_idx(&mut sc, "item_totals").await?;
@@ -2269,7 +2338,6 @@ const CASE_E9_PG: Case = Case {
     decls: &["CREATE FULLTEXT INDEX ft_name ON entity_names (name)"],
     declared: &[fulltext("ft_name", &["name"])],
     err: &["FULLTEXT"],
-    no_table: false,
     pg: true,
 };
 
@@ -2278,9 +2346,9 @@ const CASE_E9_PG: Case = Case {
 /// (a) H3's script declared for a PG target; and on MYF a FULLTEXT index over a column the family
 /// will not index (`CREATE FULLTEXT INDEX ft_amt ON item_totals (total);` over `DECIMAL`); (b) corpus
 /// `B`; (c) a **named, decided error** — one taxonomy entry per unsupported combination, e.g.
-/// `index kind FULLTEXT is not supported on target <flavor>: <what to write instead>` — written to
-/// `_lazyview_state.last_error` with `state = 'error'`, the live table and its existing indexes
-/// untouched, the other targets unaffected (today `create_index` renders no method clause at all,
+/// `index kind FULLTEXT is not supported on target <flavor>: <what to write instead>` — recorded in
+/// `_lazyview_state.failed_indexes` with the view `ready` (owner 2026-12-01), the live table and its
+/// existing indexes untouched, the other targets unaffected (today `create_index` renders no method clause at all,
 /// src/target/postgres.rs:754-762). Whether a capability gate is consulted per target product/version
 /// is Q5/OPEN (facts.md: `Kind` has no MariaDB/Percona distinction); the per-flavor capability split
 /// itself is the `index_kind_supported_per_flavor` case in this file (#332), the case lv-super filed
@@ -2293,20 +2361,31 @@ fn idx_fulltext_refused_on_pg() {
             pg: true,
             ..CASE_E9_PG
         }));
-        with_pg(&ctx, case, Some("pg"), &[], |client, schema, mut eng, mut sc| async move {
-            let row = settle(&mut eng, &mut sc, "E9", "entity_names", "pg", "error", Duration::from_secs(60)).await?;
-            let msg = row.last_error.clone().unwrap_or_default();
-            ensure!(
-                msg.to_ascii_lowercase().contains("fulltext"),
-                "E9 (c) PG: last_error must name FULLTEXT as unsupported on this target; it says: {msg:?}",
-            );
-            let got = pg_idx(&client, &schema, "entity_names").await?;
-            ensure!(
-                got.iter().all(|(n, ..)| !n.contains("ft_name")),
-                "E9 (c) PG: the refused FULLTEXT index reached the target: {got:?}",
-            );
-            Ok(())
-        })
+        with_pg(
+            &ctx,
+            case,
+            Some("pg"),
+            &[],
+            |client, schema, mut eng, mut sc| async move {
+                // The refusal names FULLTEXT as unsupported on this target, in the record.
+                expect_recorded(
+                    &mut eng,
+                    &mut sc,
+                    "E9",
+                    "entity_names",
+                    "pg",
+                    &["ft_name"],
+                    &["fulltext"],
+                )
+                .await?;
+                let got = pg_idx(&client, &schema, "entity_names").await?;
+                ensure!(
+                    got.iter().all(|(n, ..)| !n.contains("ft_name")),
+                    "E9 (c) PG: the refused FULLTEXT index reached the target: {got:?}",
+                );
+                Ok(())
+            },
+        )
         .await?;
         // The MYF leg of the same row: FULLTEXT over a column the family will not index.
         let case2 = Case {
@@ -2318,7 +2397,6 @@ fn idx_fulltext_refused_on_pg() {
             decls: own_strs(vec!["CREATE FULLTEXT INDEX ft_amt ON item_totals (total)"]),
             declared: own_decls(vec![fulltext("ft_amt", &["total"])]),
             err: own_strs(vec!["FULLTEXT"]),
-            no_table: false,
             pg: false,
         };
         let case2: &'static Case = Box::leak(Box::new(case2));
@@ -2338,15 +2416,14 @@ const CASE_E10: Case = Case {
     decls: &["CREATE INDEX i_nope ON item_totals (nope)"],
     declared: &[decl("i_nope", &["nope"])],
     err: &["nope"],
-    no_table: true,
     pg: true,
 };
 
 /// E10 — the declared column is not a column of the view. `edge · MYF · PG`
 /// (a) H1's script with `CREATE INDEX i_nope ON item_totals (nope);`; (b) corpus `B`; (c) it never
-/// reaches the target: `IDX = E`, the view is `state = 'error'`, the error names `nope` and lists the
-/// view's columns; the previously live version (if any) keeps serving, and a first-time view reports
-/// the error and has no table, as a planning failure does today (src/engine.rs:3002's path).
+/// reaches the target: `IDX = E`, the recorded refusal names `nope` and lists the view's columns,
+/// and the view itself is built, `ready` and maintained without it (owner 2026-12-01: an index
+/// never takes its view down).
 #[test]
 fn idx_unknown_column_errors() {
     scenario("idx_unknown_column_errors", |ctx| async move {
@@ -2393,7 +2470,6 @@ fn idx_over_budget_errors_with_reason() {
                 decls: own_strs(vec![decl]),
                 declared: own_decls(vec![decl_(name)]),
                 err: own_strs(vec![name]),
-                no_table: false,
                 pg: true,
             }));
             // (c) on every target the view has, the declared index is refused, not created.
@@ -2430,7 +2506,6 @@ fn idx_over_budget_errors_with_reason() {
                 } else {
                     &[][..]
                 },
-                no_table: false,
                 // myf-only, for the reason in the comment above.
                 pg: false,
             }));
@@ -2450,17 +2525,21 @@ fn idx_over_budget_errors_with_reason() {
 /// and no partial index of the declared key is created on the source.
 async fn budget_refusal(ctx: &Ctx, tag: &str, case: &Case, name: &str) -> Result<()> {
     let (_db, mut eng, mut sc) = open(ctx, tag, case.ddl, &spec_of(case, None), &[]).await?;
-    let row = settle(
+    let rec = expect_recorded(
         &mut eng,
         &mut sc,
         case.id,
         case.view,
         "source",
-        "error",
-        Duration::from_secs(60),
+        &[name],
+        &[],
     )
     .await?;
-    let msg = row.last_error.clone().unwrap_or_default();
+    let msg = rec
+        .iter()
+        .find(|f| f.index == name)
+        .map(|f| f.reason.clone())
+        .unwrap_or_default();
     let quoted = ["3072", "2704", "16", "key", "budget"];
     ensure!(
         quoted.iter().any(|w| msg.to_ascii_lowercase().contains(w)),
@@ -2487,14 +2566,104 @@ async fn budget_refusal(ctx: &Ctx, tag: &str, case: &Case, name: &str) -> Result
     Ok(())
 }
 
+/// The UNIQUE declaration of the E12 cases, over H2's view.
+const UNIQUE_STATUS: &str = "CREATE UNIQUE INDEX u_status_grp ON entity_status (status, grp)";
+const UNIQUE_STATUS_DECL: Decl = unique("u_status_grp", &["status", "grp"]);
+
+/// The view's rows on its target (`(id, grp, status)` as text, by `id`): the MySQL-family table on
+/// the source, or the PostgreSQL one when `pg` names the client and schema.
+async fn status_rows(
+    c: &mut Conn,
+    pg: Option<(&Client, &str)>,
+) -> Result<Vec<Vec<Option<String>>>> {
+    match pg {
+        None => rows(c, "SELECT id, grp, status FROM entity_status ORDER BY id").await,
+        Some((client, schema)) => Ok(client
+            .query(
+                &format!(
+                    "SELECT id::text, grp::text, status::text FROM \"{schema}\".entity_status \
+                     ORDER BY id"
+                ),
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (0..3).map(|i| r.get::<_, Option<String>>(i)).collect())
+            .collect()),
+    }
+}
+
+/// The view's declared (non-engine) index names on its target.
+async fn status_idx(c: &mut Conn, pg: Option<(&Client, &str)>) -> Result<Vec<String>> {
+    let got = match pg {
+        None => myf_idx(c, "entity_status").await?,
+        Some((client, schema)) => pg_idx(client, schema, "entity_status").await?,
+    };
+    Ok(got
+        .into_iter()
+        .map(|(n, ..)| n)
+        .filter(|n| !engine_key(n))
+        .collect())
+}
+
+/// Waits (bounded, 50 ms) until the view holds exactly the source's rows. The callers write and
+/// then stop, so this compares at convergence — the only comparison that proves anything.
+async fn converged(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        eng.check_alive()?;
+        let want = rows(c, "SELECT id, grp, status FROM entities ORDER BY id").await?;
+        let got = status_rows(c, pg).await?;
+        if got == want {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c): the view never reached the source's rows (the flush must never stall on a \
+             declared index, and a row must never replace another): view {got:?}, source {want:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits (bounded, 50 ms) until the declared `u_status_grp` is on the view's table.
+async fn unique_built(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        let got = status_idx(c, pg).await?;
+        if got.iter().any(|n| n == UNIQUE_STATUS_DECL.name) {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c): the satisfiable UNIQUE `u_status_grp` was never built: the table carries \
+             {got:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// E12 — a declared UNIQUE index the data does not satisfy. `edge · MYF · PG`
-/// (a) H2's view but seeded so two rows share `(status, grp)`, the declaration appended **after** the
-/// view is live; (b) corpus `A` plus `INSERT INTO entities VALUES (14, 1, 'new')` through the binlog
-/// (a second `('new',1)`); (c) the server's refusal (MYF 1062 / PG 23505) is surfaced as the view's
-/// `last_error` with `state = 'error'`; the live table keeps its current rows and its previous index
-/// set, and the view is not rebuilt in a loop (the reconcile retries on a bounded schedule, cf.
-/// `LAG_MAX_FAILURES` src/engine.rs:7601 and `supervisor::Policy`); the user fixing the definition
-/// (or the data) converges it on the next pass.
+/// (a) H2's view, the UNIQUE declaration appended **after** the view is live; (b) corpus `A` plus
+/// `INSERT INTO entities VALUES (14, 1, 'new')` through the binlog (a second `('new',1)`); (c) the
+/// owner's failure rule (2026-12-01, 2026-12-02): the server's refusal (MYF 1062 with the duplicate
+/// it names, PG 23505) is ONE ERROR line and the record (`_lazyview_state.failed_indexes`, GET
+/// /stats and its gauge); the view stays `ready`, keeps its rows and its previous index set and is
+/// not rebuilt. The declaration is FORGOTTEN: once the data would allow it, neither the passes, nor
+/// a reload, nor a restart build it — no retry, no repair (a re-attempt would succeed now, so the
+/// index staying absent is the proof that none was made). A CHANGED declaration gets its one new
+/// attempt, and is built.
 #[test]
 fn idx_unique_violated_reports_and_survives() {
     scenario(
@@ -2502,129 +2671,362 @@ fn idx_unique_violated_reports_and_survives() {
         |ctx| async move {
             let spec = ViewSpec::new("entity_status", Kind::Incremental, SEL_STATUS);
             let (db, mut eng, mut sc) = open(&ctx, "idx_e12", A, &spec, &[]).await?;
-            settle(
+            unique_refused(&mut eng, &mut sc, "source", None).await?;
+            // (c) forgotten: the user fixes the data, and nothing builds the index any more.
+            exec(&mut sc, "DELETE FROM entities WHERE id = 14").await?;
+            converged(&mut eng, &mut sc, "E12", None).await?;
+            for round in 0..2u32 {
+                // A restart: the record is read back, and the resume's converge skips it.
+                eng.stop().await?;
+                eng = ctx.start_engine(&db, &[])?;
+                settle(
+                    &mut eng,
+                    &mut sc,
+                    "E12",
+                    "entity_status",
+                    "source",
+                    "ready",
+                    t_ready(),
+                )
+                .await?;
+                // A reload of the row, then writes applied after it: the resume's converge and the
+                // passes of the flushes that applied them all ran with the declaration in place.
+                touch_definition(&mut sc, "entity_status").await?;
+                for k in 0..2u32 {
+                    let id = 20 + 2 * round + k;
+                    exec(
+                        &mut sc,
+                        &format!("INSERT INTO entities VALUES ({id}, 7, 'r{id}')"),
+                    )
+                    .await?;
+                    converged(&mut eng, &mut sc, "E12", None).await?;
+                }
+                let got = status_idx(&mut sc, None).await?;
+                ensure!(
+                    got.is_empty(),
+                    "E12 (c) round {round}: the failed declaration was tried again (no retry, no \
+                     repair: owner 2026-12-01): the table carries {got:?}",
+                );
+                ensure!(
+                    failed_record(&mut sc, "entity_status", "source")
+                        .await?
+                        .iter()
+                        .any(|f| f.index == "u_status_grp"),
+                    "E12 (c) round {round}: the record did not survive the restart",
+                );
+                let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
+                ensure!(
+                    n == 0,
+                    "E12 (c) round {round}: the restarted engine logged the forgotten failure again \
+                     ({n} ERROR lines)",
+                );
+                let rebuilt = eng.snapshot().full_rebuilds;
+                ensure!(
+                    rebuilt == 0,
+                    "E12 (c) round {round}: the restart rebuilt the view ({rebuilt})",
+                );
+            }
+            // (c) a CHANGED declaration gets its one new attempt — built, now that the data
+            // allows it — and its record is gone.
+            set_definition(
+                &mut sc,
+                "entity_status",
+                &script(
+                    "entity_status",
+                    SEL_STATUS,
+                    &["CREATE UNIQUE INDEX u_status_grp ON entity_status (grp, status)"],
+                ),
+            )
+            .await?;
+            wait_myf_idx(
                 &mut eng,
                 &mut sc,
                 "E12",
                 "entity_status",
                 "source",
-                "ready",
+                &[unique("u_status_grp", &["grp", "status"])],
                 t_ready(),
             )
             .await?;
-            // (b) a second ('new',1) through the binlog, so the UNIQUE the user is about to declare is
-            // already violated by the data.
-            exec(&mut sc, "INSERT INTO entities VALUES (14, 1, 'new')").await?;
-            // (b) has to be IN the view before (c) samples the rows it promises to keep. The row
-            // travels through the binlog, and no `settle` can wait for it: the state row never
-            // leaves `ready` while a projection takes one more row, so `settle` would return at
-            // once. Sampling first compared the count against a number from before the INSERT, which
-            // no implementation can satisfy (the failing run's engine log has
-            // `refreshed concurrently view=entity_status chunks=1` five milliseconds after the
-            // sample: `rows_before` = 4, the table 5). `SEL_STATUS` is a plain projection of
-            // `entities`, so the source's own count is the exact target of this wait.
-            let catch_up = std::time::Instant::now() + Duration::from_secs(60);
-            loop {
-                eng.check_alive()?;
-                let src = scalar_i64(&mut sc, "SELECT COUNT(*) FROM entities").await?;
-                let live = scalar_i64(&mut sc, "SELECT COUNT(*) FROM entity_status").await?;
-                if src == live {
-                    break;
-                }
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !failed_record(&mut sc, "entity_status", "source")
+                .await?
+                .is_empty()
+            {
                 ensure!(
-                    std::time::Instant::now() < catch_up,
-                    "E12 (b): the second ('new',1) never reached the view table \
-                     (`entities` = {src}, `entity_status` = {live}), so (c) has no rows to preserve",
+                    std::time::Instant::now() < deadline,
+                    "E12 (c): the changed declaration was built but its old record stayed",
                 );
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let before = myf_idx(&mut sc, "entity_status").await?;
-            let rows_before = scalar_i64(&mut sc, "SELECT COUNT(*) FROM entity_status").await?;
-            let snap = eng.snapshot();
-            // (a) the UNIQUE declaration is appended after the view is live.
-            append_statement(
-                &mut sc,
-                "entity_status",
-                "CREATE UNIQUE INDEX u_status_grp ON entity_status (status, grp)",
-            )
-            .await?;
-            let row = settle(
-                &mut eng,
-                &mut sc,
-                "E12",
-                "entity_status",
-                "source",
-                "error",
-                Duration::from_secs(60),
-            )
-            .await?;
-            let msg = row
-                .last_error
-                .clone()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            ensure!(
-            msg.contains("duplicate")
-                || carries_server_error(&msg, "1062")
-                || msg.contains("unique")
-                || carries_server_error(&msg, "23505"),
-            "E12 (c): the server's refusal (MYF 1062 / PG 23505) must be surfaced as last_error; \
-             it says: {:?}",
-            row.last_error,
-        );
-            // (c) the live table keeps its rows and its previous index set.
-            let after = myf_idx(&mut sc, "entity_status").await?;
-            ensure!(
-            after == before,
-            "E12 (c): the refused UNIQUE changed the live table's index set: {before:?} → {after:?}",
-        );
-            ensure!(
-                scalar_i64(&mut sc, "SELECT COUNT(*) FROM entity_status").await? == rows_before,
-                "E12 (c): the refused UNIQUE lost rows from the live table",
-            );
-            // (c) no rebuild loop: the reconcile retries on a bounded schedule.
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let d = eng.snapshot().since(&snap);
-            ensure!(
-                d.full_rebuilds <= 1,
-                "E12 (c): the refused UNIQUE put the view into a rebuild loop (full_rebuilds {})",
-                d.full_rebuilds,
-            );
-            // (c) the user fixes the data: the next pass converges.
-            exec(&mut sc, "DELETE FROM entities WHERE id = 14").await?;
-            let c = Case {
-                id: "E12",
-                tag: "idx_e12",
-                ddl: A,
-                view: "entity_status",
-                select: SEL_STATUS,
-                decls: own_strs(vec![
-                    "CREATE UNIQUE INDEX u_status_grp ON entity_status (status, grp)",
-                ]),
-                declared: own_decls(vec![unique("u_status_grp", &["status", "grp"])]),
-                err: own_strs(vec![]),
-                no_table: false,
-                pg: false,
-            };
-            let c: &'static Case = Box::leak(Box::new(c));
-            // The row is in `error` right now (that was (c)'s first half); the promise of this leg
-            // is the bounded gap to the pass that repairs it, so this wait does not answer early
-            // on an `error` row (`settle_state`'s `fail_on_error`).
-            settle_recovers(
-                &mut eng,
-                &mut sc,
-                "E12",
-                "entity_status",
-                "source",
-                "ready",
-                Duration::from_secs(120),
-            )
-            .await?;
-            check_myf(&mut eng, &mut sc, c, "source").await?;
             drop(db);
-            eng.stop().await
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                &CASE_E12_PG,
+                Some("pg"),
+                &[],
+                |client, schema, mut eng, mut sc| async move {
+                    unique_refused(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
+                    let invalid = pg_invalid(&client, &schema, "entity_status").await?;
+                    ensure!(
+                        invalid.is_empty(),
+                        "E12 (c) PG: the refused CONCURRENTLY build left an INVALID index: \
+                         {invalid:?}",
+                    );
+                    eng.stop().await
+                },
+            )
+            .await
         },
     );
+}
+
+/// E12's PostgreSQL leg: the same view, nothing declared at create.
+const CASE_E12_PG: Case = Case {
+    id: "E12",
+    tag: "idx_e12_pg",
+    ddl: A,
+    view: "entity_status",
+    select: SEL_STATUS,
+    decls: &[],
+    declared: &[],
+    err: &[],
+    pg: true,
+};
+
+/// E12 (b)+(c) on one target: the duplicate goes in through the binlog, the UNIQUE is appended,
+/// and the refusal is recorded while the view stays `ready` with its rows and its index set, with
+/// no rebuild.
+async fn unique_refused(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    settle(eng, sc, "E12", "entity_status", target, "ready", t_ready()).await?;
+    // (b) a second ('new',1) through the binlog, in the view before (c) samples what it keeps.
+    exec(sc, "INSERT INTO entities VALUES (14, 1, 'new')").await?;
+    converged(eng, sc, "E12", pg).await?;
+    let before = status_idx(sc, pg).await?;
+    let rows_before = status_rows(sc, pg).await?;
+    let snap = eng.snapshot();
+    // (a) the UNIQUE declaration is appended after the view is live.
+    append_statement(sc, "entity_status", UNIQUE_STATUS).await?;
+    // (c) one ERROR, the record naming the server's refusal and, on MySQL, the duplicate itself.
+    let words: &[&str] = if pg.is_some() {
+        &["duplicate"]
+    } else {
+        &["duplicate", "new-1"]
+    };
+    expect_recorded(
+        eng,
+        sc,
+        "E12",
+        "entity_status",
+        target,
+        &["u_status_grp"],
+        words,
+    )
+    .await?;
+    // (c) the live table keeps its rows and its previous index set, and is not rebuilt.
+    let after = status_idx(sc, pg).await?;
+    ensure!(
+        after == before,
+        "E12 (c): the refused UNIQUE changed the live table's index set: {before:?} → {after:?}",
+    );
+    ensure!(
+        status_rows(sc, pg).await? == rows_before,
+        "E12 (c): the refused UNIQUE changed the live table's rows",
+    );
+    let d = eng.snapshot().since(&snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "E12 (c): the refused UNIQUE rebuilt the view ({})",
+        d.full_rebuilds,
+    );
+    Ok(())
+}
+
+/// The view of the apply-time cases: H2's, with the UNIQUE declared at create (corpus `A` allows
+/// it, so it is built).
+const CASE_E12_APPLY: Case = Case {
+    id: "E12-apply",
+    tag: "idx_e12_apply",
+    ddl: A,
+    view: "entity_status",
+    select: SEL_STATUS,
+    decls: &[UNIQUE_STATUS],
+    declared: &[UNIQUE_STATUS_DECL],
+    err: &[],
+    pg: true,
+};
+
+/// E12, at apply time (owner 2026-12-01: "a later violation drops the index the same way"; #463).
+/// `edge · MYF · PG`
+/// (a) H2's view with `u_status_grp (status, grp)` declared and built; (b) corpus `A`, then a
+/// second `('new',1)` through the binlog; (c) the write the UNIQUE refuses does not stall the flush
+/// and does not replace another row (MySQL's `ON DUPLICATE KEY UPDATE` fires on ANY unique index,
+/// so an upsert overwrote row 10 with row 14 — #463): the view reaches the source's rows exactly,
+/// the index is dropped, the failure is recorded and logged once, and later writes neither build it
+/// again nor log it again; nothing is rebuilt.
+#[test]
+fn idx_unique_violated_at_apply_drops_the_index() {
+    scenario(
+        "idx_unique_violated_at_apply_drops_the_index",
+        |ctx| async move {
+            let case = &CASE_E12_APPLY;
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            apply_violation(&mut eng, &mut sc, "source", None).await?;
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                case,
+                Some("pg"),
+                &[],
+                |client, schema, mut eng, mut sc| async move {
+                    apply_violation(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
+/// [`idx_unique_violated_at_apply_drops_the_index`] on one target.
+async fn apply_violation(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    let id = "E12-apply";
+    settle(eng, sc, id, "entity_status", target, "ready", t_ready()).await?;
+    unique_built(eng, sc, id, pg).await?;
+    let snap = eng.snapshot();
+    // (b) the duplicate, through the binlog; then the writer stops.
+    exec(sc, "INSERT INTO entities VALUES (14, 1, 'new')").await?;
+    // (c) at convergence the view is the source, row 10 and row 14 both.
+    converged(eng, sc, id, pg).await?;
+    expect_recorded(
+        eng,
+        sc,
+        id,
+        "entity_status",
+        target,
+        &["u_status_grp"],
+        &["duplicate"],
+    )
+    .await?;
+    let got = status_idx(sc, pg).await?;
+    ensure!(
+        got.is_empty(),
+        "{id} (c): the UNIQUE the data broke must be dropped; the table carries {got:?}",
+    );
+    // (c) forgotten: later writes are applied, the index is not built again, the ERROR not repeated.
+    for k in [15, 16] {
+        exec(sc, &format!("INSERT INTO entities VALUES ({k}, 8, 'w{k}')")).await?;
+        converged(eng, sc, id, pg).await?;
+    }
+    let got = status_idx(sc, pg).await?;
+    ensure!(
+        got.is_empty(),
+        "{id} (c): the dropped UNIQUE came back: {got:?}"
+    );
+    let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
+    ensure!(
+        n == 1,
+        "{id} (c): the failure must be ONE ERROR line, it is {n}"
+    );
+    let d = eng.snapshot().since(&snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{id} (c): the violation rebuilt the view ({})",
+        d.full_rebuilds,
+    );
+    Ok(())
+}
+
+/// lv-super's ruling on #463, case 2: a unique value that moves between rows inside one flush is
+/// unique at convergence, so it is never a violation. `edge · MYF · PG`
+/// (a) H2's view with `u_status_grp (status, grp)` declared and built; (b) corpus `A`, then ONE
+/// source transaction in which rows 10 and 11 trade their `status` (both keys replaced in place)
+/// and `('new',2)` moves from a deleted row 12 to a new row 15; (c) the view reaches the source's
+/// rows exactly, the index is KEPT, nothing is recorded and nothing is logged as ERROR.
+#[test]
+fn idx_unique_swap_within_flush_keeps_the_index() {
+    scenario(
+        "idx_unique_swap_within_flush_keeps_the_index",
+        |ctx| async move {
+            let case: &'static Case = Box::leak(Box::new(Case {
+                id: "E12-swap",
+                tag: "idx_e12_swap",
+                ..CASE_E12_APPLY
+            }));
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            swap_kept(&mut eng, &mut sc, "source", None).await?;
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                case,
+                Some("pg"),
+                &[],
+                |client, schema, mut eng, mut sc| async move {
+                    swap_kept(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
+/// [`idx_unique_swap_within_flush_keeps_the_index`] on one target.
+async fn swap_kept(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    let id = "E12-swap";
+    settle(eng, sc, id, "entity_status", target, "ready", t_ready()).await?;
+    unique_built(eng, sc, id, pg).await?;
+    let snap = eng.snapshot();
+    for sql in [
+        "START TRANSACTION",
+        "UPDATE entities SET status = CASE id WHEN 10 THEN 'paid' ELSE 'new' END WHERE id IN (10, 11)",
+        "DELETE FROM entities WHERE id = 12",
+        "INSERT INTO entities VALUES (15, 2, 'new')",
+        "COMMIT",
+    ] {
+        exec(sc, sql).await?;
+    }
+    converged(eng, sc, id, pg).await?;
+    let got = status_idx(sc, pg).await?;
+    ensure!(
+        got.iter().any(|n| n == "u_status_grp"),
+        "{id} (c): a unique value that moved inside one flush dropped the index: {got:?}",
+    );
+    let rec = failed_record(sc, "entity_status", target).await?;
+    ensure!(
+        rec.is_empty(),
+        "{id} (c): nothing may be recorded, the record is {rec:?}"
+    );
+    let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
+    ensure!(
+        n == 0,
+        "{id} (c): nothing may be logged as a failure, {n} ERROR lines"
+    );
+    let d = eng.snapshot().since(&snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{id} (c): the swap rebuilt the view ({})",
+        d.full_rebuilds
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2643,7 +3045,6 @@ const CASE_FT_LIVE: Case = Case {
     decls: &["CREATE FULLTEXT INDEX ft_name ON entity_names (name)"],
     declared: &[fulltext("ft_name", &["name"])],
     err: &[],
-    no_table: false,
     pg: false,
 };
 

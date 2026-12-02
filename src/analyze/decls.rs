@@ -73,6 +73,49 @@ impl Decl {
     }
 }
 
+/// A follow-up statement this view cannot take (#278, the owner's failure rule of 2026-12-01: "if
+/// we cant get index in first time, log error, forget about it"): the grammar refused it, or it
+/// names another table, the engine's namespace or a column the view does not define. It is not a
+/// declaration of the view, so the view is planned and maintained without it; the engine records
+/// the refusal once, under [`RefusedDecl::name`], and never retries it while the statement stands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedDecl {
+    /// The index (or column) the statement names, as far as its words say: the record's key.
+    pub name: String,
+    /// The statement as written.
+    pub stmt: String,
+    pub reason: String,
+}
+
+impl RefusedDecl {
+    fn new(stmt: &str, reason: String) -> RefusedDecl {
+        // `CREATE [UNIQUE|FULLTEXT|…] INDEX <name>` / `ALTER TABLE t ADD [COLUMN] <name>`: the word
+        // after the keyword; a statement too broken to have one is recorded under its own text.
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        let after = |k: &str| {
+            let i = words.iter().position(|w| w.eq_ignore_ascii_case(k))?;
+            let next = words.get(i + 1)?;
+            let next = if k == "ADD" && next.eq_ignore_ascii_case("COLUMN") {
+                words.get(i + 2)?
+            } else {
+                next
+            };
+            Some(
+                next.trim_matches(|c| c == '`' || c == '"' || c == '(')
+                    .to_string(),
+            )
+        };
+        RefusedDecl {
+            name: after("INDEX")
+                .or_else(|| after("ADD"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| stmt.to_string()),
+            stmt: stmt.to_string(),
+            reason,
+        }
+    }
+}
+
 /// The subset the user grammar accepts, quoted in every refusal. The plain `CREATE INDEX` spelling
 /// comes first and verbatim: E8 (c) asks that a refusal name the statement type it refuses
 /// (`last_error must name "CREATE INDEX"`), and a refusal that only ever spells the bracketed form
@@ -499,56 +542,87 @@ fn needs_space(before: &str, after: &str) -> bool {
     )
 }
 
-/// The cross-checks a parsed script must pass before it reaches the planner: the declaration
-/// names its own view, stays out of the engine's `_lv_*` namespace, and only indexes columns the
-/// view actually defines (E3, E10). `cols` is empty when the view's columns cannot be named
-/// statically (`SELECT *`, an expression without an alias): the check then cannot be honest and
-/// is skipped — the engine re-checks it against the layout of the real build.
-pub(crate) fn check(view: &str, cols: &[String], decls: &[Decl]) -> Result<()> {
-    for d in decls {
-        if !d.table().eq_ignore_ascii_case(view) {
-            bail!(
-                "{} names table `{}`, but the definition creates view `{view}`: a follow-up \
-                 statement must name the view itself",
-                d.stmt(),
-                d.table(),
-            );
-        }
-        let Decl::Index(i) = d else { continue };
-        if i.name.starts_with("_lv_") {
+/// The cross-checks one declaration must pass before it reaches the planner: it names its own
+/// view, stays out of the engine's `_lv_*` namespace, and only indexes columns the view actually
+/// defines (E3, E10). `cols` is empty when the view's columns cannot be named statically
+/// (`SELECT *`, an expression without an alias): the check then cannot be honest and is skipped —
+/// the engine re-checks it against the layout of the real build. A failure refuses this
+/// declaration alone ([`RefusedDecl`]), never the view.
+fn check(view: &str, cols: &[String], d: &Decl) -> Result<()> {
+    if !d.table().eq_ignore_ascii_case(view) {
+        bail!(
+            "{} names table `{}`, but the definition creates view `{view}`: a follow-up \
+             statement must name the view itself",
+            d.stmt(),
+            d.table(),
+        );
+    }
+    let Decl::Index(i) = d else { return Ok(()) };
+    if i.name.starts_with("_lv_") {
+        return Err(refusal(
+            &i.stmt,
+            &format!(
+                "the index name `{}` is in the engine's reserved `_lv_*` namespace (its keys \
+                 are the engine's own)",
+                i.name
+            ),
+        ));
+    }
+    for col in &i.cols {
+        if col.starts_with("_lv_") {
             return Err(refusal(
                 &i.stmt,
                 &format!(
-                    "the index name `{}` is in the engine's reserved `_lv_*` namespace (its keys \
-                     are the engine's own)",
-                    i.name
+                    "the column `{col}` is in the engine's reserved `_lv_*` namespace \
+                     (its columns are invisible and not the user's to index)"
                 ),
             ));
         }
-        for col in &i.cols {
-            if col.starts_with("_lv_") {
-                return Err(refusal(
-                    &i.stmt,
-                    &format!(
-                        "the column `{col}` is in the engine's reserved `_lv_*` namespace \
-                         (its columns are invisible and not the user's to index)"
-                    ),
-                ));
-            }
-            if !cols.is_empty() && !cols.iter().any(|v| v.eq_ignore_ascii_case(col)) {
-                return Err(refusal(
-                    &i.stmt,
-                    &format!(
-                        "the view `{view}` does not define column `{col}`; its columns are ({}) \
-                         (a generated column must be declared with its own ALTER TABLE … ADD \
-                         COLUMN statement first)",
-                        cols.join(", "),
-                    ),
-                ));
-            }
+        if !cols.is_empty() && !cols.iter().any(|v| v.eq_ignore_ascii_case(col)) {
+            return Err(refusal(
+                &i.stmt,
+                &format!(
+                    "the view `{view}` does not define column `{col}`; its columns are ({}) \
+                     (a generated column must be declared with its own ALTER TABLE … ADD \
+                     COLUMN statement first)",
+                    cols.join(", "),
+                ),
+            ));
         }
     }
     Ok(())
+}
+
+/// The follow-up statements of a script split into the declarations the view takes and the ones
+/// it refuses (#278, owner 2026-12-01): `parsed` holds each statement's parse, the view's columns
+/// come from `query` and the accepted column declarations, and every failure — the grammar's or a
+/// cross-check's — refuses its own statement only.
+pub(crate) fn accept(
+    view: &str,
+    query: &Query,
+    parsed: Vec<(String, Result<Decl>)>,
+) -> (Vec<Decl>, Vec<RefusedDecl>) {
+    let mut refused = Vec::new();
+    let mut decls = Vec::with_capacity(parsed.len());
+    for (s, r) in parsed {
+        match r {
+            Ok(d) => decls.push(d),
+            Err(e) => refused.push(RefusedDecl::new(
+                &s,
+                format!("{:#}", e.context(format!("the follow-up statement `{s}`"))),
+            )),
+        }
+    }
+    let cols = view_columns(query, &decls);
+    let (mut kept, mut checked) = (Vec::with_capacity(decls.len()), Vec::new());
+    for d in decls {
+        match check(view, &cols, &d) {
+            Ok(()) => kept.push(d),
+            Err(e) => checked.push(RefusedDecl::new(d.stmt(), format!("{e:#}"))),
+        }
+    }
+    refused.append(&mut checked);
+    (kept, refused)
 }
 
 /// The columns the view defines, as far as they can be named statically: an alias, or a bare

@@ -72,6 +72,13 @@ pub struct Layout {
     /// saw a target (a probe on the source, a test) carries the MySQL family's 3072, which is
     /// what every build used before PostgreSQL targets existed.
     pub key_budget: u64,
+    /// The table carries a declared UNIQUE index besides the engine's keys (#278, #463). The
+    /// upsert cannot write such a table: MySQL's `ON DUPLICATE KEY UPDATE` fires on a collision in
+    /// ANY unique index and overwrites the other row, keys included, so a row the declaration
+    /// refuses would silently replace another one. Rows are then written delete-then-insert
+    /// ([`write_diff`]), where a collision is the server's refusal naming the index. `false` (the
+    /// usual case) changes nothing. `crate::engine` sets it from the view's declarations.
+    pub declared_unique: bool,
 }
 
 impl Layout {
@@ -440,6 +447,7 @@ fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         identity,
         partial: plan.partial.sets.clone(),
         key_budget: crate::target::MY_KEY_BYTES,
+        declared_unique: false,
     })
 }
 
@@ -1543,6 +1551,11 @@ pub struct Diff {
     pub delete_keys: Vec<Key>,
     /// Row keys that vanished (no new row carries them), deleted after the upserts (#399).
     pub delete_vanished: Vec<Key>,
+    /// Of the vanished keys, those of units this chunk writes no row for, when the table carries
+    /// a declared UNIQUE ([`Layout::declared_unique`]): deleted BEFORE the inserts, so a unique
+    /// value that moves to another unit's new row finds its old holder gone. #399 holds: nothing
+    /// replaces them, so no unit loses a row before the rows that replace it are written.
+    pub delete_vanished_first: Vec<Key>,
     /// Surplus old rows of a keyless diff, deleted after the inserts: per row value equal to
     /// neither an old nor a new copy in full, its whole-row datums, the copies to delete and the
     /// copies the new state keeps (multiset, one row per copy, see [`write_tx_mysql`]).
@@ -1774,7 +1787,7 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
                     }
                 }
             }
-            Some(key) => diff_rows(key, o, n, &mut d, &mut ins),
+            Some(key) => diff_rows(key, o, n, layout.declared_unique, &mut d, &mut ins),
         }
     }
     // One order for every writer: two chunks that touch the same keys take their row locks in
@@ -1793,6 +1806,7 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
     d.inserts = ins.iter().map(|r| r.1.clone()).collect();
     d.delete_keys.sort_unstable();
     d.delete_vanished.sort_unstable();
+    d.delete_vanished_first.sort_unstable();
     // The same unit-first order for the surplus deletes, so [`row_deletes`] sees one unit per
     // run and its statements take their locks in that order.
     d.delete_rows.sort_unstable_by(|a, b| {
@@ -1807,11 +1821,15 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
     d
 }
 
-/// The rows of one changed unit, compared per row key (see [`diff`]).
+/// The rows of one changed unit, compared per row key (see [`diff`]). `unique`: the table carries
+/// a declared UNIQUE ([`Layout::declared_unique`]), so every replaced key is deleted before the
+/// inserts (they are plain INSERTs there) and a vanished key of a unit that gets no new row goes
+/// before them too ([`Diff::delete_vanished_first`]).
 fn diff_rows<'a>(
     key: &[usize],
     old: Vec<&Row2>,
     new: Vec<&'a Row2>,
+    unique: bool,
     d: &mut Diff,
     ins: &mut Vec<&'a Row2>,
 ) {
@@ -1825,6 +1843,7 @@ fn diff_rows<'a>(
         m
     }
     let mut old = by_key(key, old);
+    let written = ins.len();
     for (k, n) in by_key(key, new) {
         let o = old.remove(&k).unwrap_or_default();
         if same_rows(&o, &n) {
@@ -1842,16 +1861,27 @@ fn diff_rows<'a>(
         // table holds it more than once): those are deleted before the upsert (the new row
         // carries the same identity, lineage values included). A vanished key is deleted after
         // the upserts instead, in `delete_vanished` (#399).
+        // A declared UNIQUE (#463) takes every replaced key the same way: its row is not upserted
+        // there, and two rows that swap a unique value in one chunk must both be gone before
+        // either is written back. The new row carries the same identity (the argument above).
         if !o.is_empty() && (null || o.len() > 1) {
             d.delete_keys.push(k);
             d.deleted_rows += o.len() as u64;
         } else if !o.is_empty() {
+            if unique {
+                d.delete_keys.push(k);
+            }
             d.updated_rows += 1;
         }
         ins.extend(n.iter().copied());
     }
+    let first = unique && ins.len() == written;
     for (k, o) in old {
-        d.delete_vanished.push(k);
+        if first {
+            d.delete_vanished_first.push(k);
+        } else {
+            d.delete_vanished.push(k);
+        }
         d.deleted_rows += o.len() as u64;
     }
 }
@@ -1978,7 +2008,27 @@ async fn write_tx_mysql(
             metrics,
         )
         .await?;
-        insert_rows(tx, schema, table, layout, &d.inserts, w, true, metrics).await?;
+        // #278, #463: a declared UNIQUE besides the row key. `ON DUPLICATE KEY UPDATE` fires on a
+        // collision in ANY unique index and would overwrite the row holding the value — keys
+        // included, so a row of the view silently replaced another one. The rows go as plain
+        // INSERTs there: the replaced keys are already gone (above), the vanished keys of units
+        // that get no new row go now, and a collision that is still left is the server's 1062
+        // naming the index, which the engine answers (`Engine::declared_collision`). Cost: one
+        // DELETE per chunk for such views only, never per event; every other view is unchanged.
+        delete_vanished_keys(
+            tx,
+            schema,
+            table,
+            layout,
+            key,
+            &d.delete_vanished_first,
+            w.kind,
+            w,
+            metrics,
+        )
+        .await?;
+        let upsert = !layout.declared_unique;
+        insert_rows(tx, schema, table, layout, &d.inserts, w, upsert, metrics).await?;
         delete_vanished_keys(
             tx,
             schema,
@@ -2138,6 +2188,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
+            declared_unique: false,
         }
     }
 

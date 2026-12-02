@@ -19,6 +19,7 @@ use mysql_async::Conn;
 use mysql_async::Params;
 
 use crate::source::{Cursor, Flavor};
+use crate::stats::FailedIndex;
 
 pub const DEFS: &str = "_lazyview";
 pub const STATE: &str = "_lazyview_state";
@@ -82,6 +83,7 @@ const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `managed` TINYINT(1) NOT NULL DEFAULT 0,
   `rebuild_served` BIGINT UNSIGNED NOT NULL DEFAULT 0,
   `last_error` TEXT NULL,
+  `failed_indexes` TEXT NULL,
   `refreshed_at` TIMESTAMP(3) NULL,
   `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`name`, `target`)
@@ -156,6 +158,14 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         "rebuild_served",
         "BIGINT UNSIGNED NOT NULL DEFAULT 0 AFTER `managed`",
     ),
+    (
+        // #278 (owner 2026-12-02): the declared indexes this view and target operate without —
+        // refused or broken, recorded once so a restart does not try them again
+        // ([`set_failed_indexes`]). The view stays `ready`; this column is its degraded mark.
+        STATE,
+        "failed_indexes",
+        "TEXT NULL AFTER `last_error`",
+    ),
 ];
 
 /// The definitions table, always schema-qualified: in the advanced setup it lives in a schema of
@@ -178,7 +188,7 @@ fn create_overview(defs_schema: &str) -> String {
     format!(
         "CREATE OR REPLACE SQL SECURITY INVOKER VIEW `_lazyview_overview` AS
 SELECT d.`id`, COALESCE(d.`name`, s.`name`, CONCAT('#', d.`id`)) AS `name`, s.`target`, d.`enabled`, s.`state`, s.`mode`,
-       s.`detail`, s.`route`, s.`access`, s.`last_error`, s.`refreshed_at`, d.`updated_at` AS `definition_updated_at`, d.`definition`
+       s.`detail`, s.`route`, s.`access`, s.`last_error`, s.`failed_indexes`, s.`refreshed_at`, d.`updated_at` AS `definition_updated_at`, d.`definition`
 FROM {} d LEFT JOIN `_lazyview_state` s ON s.`definition_id` = d.`id`",
         defs_table(defs_schema)
     )
@@ -232,6 +242,7 @@ const REQUIRED: &[(&str, &[&str])] = &[
             "managed",
             "rebuild_served",
             "last_error",
+            "failed_indexes",
             "refreshed_at",
             "updated_at",
         ],
@@ -685,15 +696,19 @@ pub struct StateRow {
     /// counter differs from it asks for one rebuild (see [`serve_rebuild`], and
     /// `Engine::served_sofar` for the rows that decide at a start).
     pub rebuild_served: u64,
+    /// The declared indexes recorded as failed on this view and target ([`set_failed_indexes`]).
+    pub failed_indexes: Vec<FailedIndex>,
 }
 
 pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
-    let rows: Vec<(String, String, u64, String, String, i64, Option<String>, i64)> = conn
-        .query("SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, `access`, `rebuild_served` FROM `_lazyview_state`")
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, String, u64, String, String, i64, Option<String>, i64, Option<String>)> = conn
+        .query("SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, `access`, `rebuild_served`, CAST(`failed_indexes` AS CHAR) FROM `_lazyview_state`")
         .await?;
     Ok(rows
         .into_iter()
-        .map(|(n, t, id, hash, state, managed, access, served)| {
+        .map(|(n, t, id, hash, state, managed, access, served, failed)| {
+            let failed_indexes = parse_failed_indexes(&t, failed.as_deref());
             (
                 (n, t),
                 StateRow {
@@ -703,10 +718,71 @@ pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), Sta
                     managed: managed != 0,
                     access,
                     rebuild_served: served.max(0) as u64,
+                    failed_indexes,
                 },
             )
         })
         .collect())
+}
+
+/// `_lazyview_state.failed_indexes`: a JSON array of `{index, fingerprint, reason, since_unix}`
+/// (the row names the target), NULL when the view and target run with every declaration.
+pub fn render_failed_indexes(list: &[FailedIndex]) -> Option<String> {
+    if list.is_empty() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = list
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "index": f.index,
+                "fingerprint": f.fingerprint,
+                "reason": f.reason,
+                "since_unix": f.since_unix,
+            })
+        })
+        .collect();
+    Some(serde_json::Value::Array(items).to_string())
+}
+
+/// The record [`render_failed_indexes`] wrote, for `target`. A value that is not that shape (an
+/// operator's hand edit) records nothing: the declarations it named get one attempt again.
+pub fn parse_failed_indexes(target: &str, text: Option<&str>) -> Vec<FailedIndex> {
+    let Some(serde_json::Value::Array(items)) =
+        text.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|i| {
+            Some(FailedIndex {
+                target: target.to_string(),
+                index: i.get("index")?.as_str()?.to_string(),
+                fingerprint: i.get("fingerprint")?.as_str()?.to_string(),
+                reason: i.get("reason")?.as_str().unwrap_or_default().to_string(),
+                since_unix: i.get("since_unix").and_then(|v| v.as_u64()).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Writes the failed declared indexes of one view and target (#278, owner 2026-12-02): the
+/// persisted record a restart reads back, so nothing it names is tried again, and the view's
+/// degraded mark next to its `ready` state. Only this column is written; a row that does not
+/// exist yet is not created here (the engine writes the record after the row's own write).
+pub async fn set_failed_indexes(
+    conn: &mut Conn,
+    name: &str,
+    target: &str,
+    list: &[FailedIndex],
+) -> Result<()> {
+    conn.exec_drop(
+        "UPDATE `_lazyview_state` SET `failed_indexes` = ? WHERE `name` = ? AND `target` = ?",
+        (render_failed_indexes(list), name, target),
+    )
+    .await?;
+    Ok(())
 }
 
 pub struct StateUpdate<'a> {
@@ -1449,5 +1525,25 @@ mod tests {
         assert_eq!(parse_targets(None), vec!["source"]);
         assert_eq!(parse_targets(Some(" ")), vec!["source"]);
         assert_eq!(parse_targets(Some("c, b,c")), vec!["b", "c"]);
+    }
+
+    /// The failed-index record reads back exactly what was written (a restart must not try a
+    /// recorded declaration again), an empty list is NULL, and a value that is not the record's
+    /// shape records nothing rather than stopping the start.
+    #[test]
+    fn failed_indexes_round_trip() {
+        let f = FailedIndex {
+            target: "pg".into(),
+            index: "u_a".into(),
+            fingerprint: "0123456789abcdef".into(),
+            reason: "Duplicate entry 'x\"y' for key 'u_a'".into(),
+            since_unix: 1_764_633_600,
+        };
+        assert_eq!(render_failed_indexes(&[]), None);
+        let text = render_failed_indexes(std::slice::from_ref(&f)).unwrap();
+        assert_eq!(parse_failed_indexes("pg", Some(&text)), vec![f]);
+        assert!(parse_failed_indexes("pg", None).is_empty());
+        assert!(parse_failed_indexes("pg", Some("u_a")).is_empty());
+        assert!(parse_failed_indexes("pg", Some("[{\"index\": 1}]")).is_empty());
     }
 }
