@@ -586,7 +586,7 @@ pub(crate) async fn write_opts(
     // answer; `for_server` reads it through `Product::from_version` too, so both are the same
     // answer by construction and the server was asked once.
     let srv = ServerInfo::mysql(declared, version);
-    srv.warn_disagreement("the target's write connection");
+    srv.note_disagreement("the target's write connection");
     Ok((w, srv))
 }
 

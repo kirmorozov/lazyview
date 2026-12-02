@@ -215,7 +215,7 @@ impl ServerInfo {
     /// scheme declared. **The server wins** (lv-super, 2026-12-02, on the shape of #332): the DSN is
     /// a declaration, `VERSION()` at connect is the answer, so `mysql://` aimed at a MariaDB server
     /// is gated as MariaDB. A disagreement is reported by [`ServerInfo::disagreement`] for the one
-    /// WARN a connect site makes ([`ServerInfo::warn_disagreement`]).
+    /// INFO line a connect site makes ([`ServerInfo::note_disagreement`]).
     pub fn mysql(declared: Option<Product>, version: impl Into<String>) -> ServerInfo {
         let version = version.into();
         let product = Product::from_version(&version);
@@ -254,8 +254,8 @@ impl ServerInfo {
 
     /// The one product answer of one MySQL-family connection, asked of the server at connect.
     /// `declared` is what the DSN's scheme claimed ([`Product::from_dsn`], or `None` where no DSN
-    /// string was in hand); the server's answer wins and a disagreement costs one WARN
-    /// ([`ServerInfo::warn_disagreement`]). `what` names the connection in that WARN. `pub`: the
+    /// string was in hand); the server's answer wins and a disagreement costs one INFO line
+    /// ([`ServerInfo::note_disagreement`]). `what` names the connection in that line. `pub`: the
     /// engine's connect sites and the integration tests ask a connection they opened themselves.
     pub async fn detect(
         conn: &mut mysql_async::Conn,
@@ -263,7 +263,7 @@ impl ServerInfo {
         what: &str,
     ) -> Result<ServerInfo> {
         let srv = ServerInfo::mysql(declared, mysql::server_version(conn).await?);
-        srv.warn_disagreement(what);
+        srv.note_disagreement(what);
         Ok(srv)
     }
 
@@ -299,7 +299,7 @@ impl ServerInfo {
     /// There is no disagreement until a server has answered — a [`ServerInfo::declared`] answer, whose
     /// `version` is empty, has never been contradicted, so it stays `None` and says nothing. The
     /// detected answer is the one every gate uses, so a disagreement changes no behaviour and is
-    /// worth exactly one WARN — [`ServerInfo::warn_disagreement`] — naming both, never a second
+    /// worth exactly one INFO line — [`ServerInfo::note_disagreement`] — naming both, never a second
     /// opinion. A unit case pins this resolution in `src/target/mod.rs`'s tests.
     pub fn disagreement(&self) -> Option<(Product, Product)> {
         match self {
@@ -312,16 +312,16 @@ impl ServerInfo {
         }
     }
 
-    /// The one WARN of a connection whose DSN and server disagree about the product, naming both and
+    /// The one INFO line of a connection whose DSN and server disagree about the product, naming both and
     /// the version text that decided. Called by each of the two connect sites, so a
     /// `mysql://`-declared MariaDB says so once per connection and is then gated as MariaDB.
-    pub fn warn_disagreement(&self, what: &str) {
+    pub fn note_disagreement(&self, what: &str) {
         if let Some((declared, detected)) = self.disagreement() {
             let version = match self {
                 ServerInfo::Mysql { version, .. } => version.as_str(),
                 ServerInfo::Postgres => "",
             };
-            tracing::warn!(
+            tracing::info!(
                 "{what}: the target's DSN declares {declared:?} but the server reports \
                  {detected:?} (`{version}`); lazyview gates this connection's indexes and online \
                  clauses with the server's answer"
@@ -1678,7 +1678,7 @@ mod tests {
 
     /// #332, the resolution the red case `tests/indexes.rs::index_kind_supported_per_flavor` asserts
     /// from outside and this pins from inside: a DSN **declares** a product, the server's `VERSION()`
-    /// at connect is authoritative, and the two meet only in [`ServerInfo::disagreement`] — one WARN
+    /// at connect is authoritative, and the two meet only in [`ServerInfo::disagreement`] — one INFO line
     /// naming both, never a second opinion (lv-super, 2026-12-02, §5 ruling 3 of
     /// `tmp/out/lvsuper/idx-rungs-plan.md`).
     #[test]
@@ -1715,7 +1715,7 @@ mod tests {
         assert_eq!(
             mislabelled.disagreement(),
             Some((Product::Mysql, Product::MariaDb)),
-            "the one WARN this connection makes names the claim and the answer"
+            "the one INFO line this connection makes names the claim and the answer"
         );
         assert_eq!(
             ServerInfo::mysql(Some(Product::Mysql), "8.4.13").disagreement(),
