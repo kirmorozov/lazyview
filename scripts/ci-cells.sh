@@ -106,7 +106,8 @@ tests/pgsrc_replication.rs               base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 tests/*                                  base lts slow
-# PostgreSQL
+# PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
+# kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
 src/target/postgres*                     base lts pgall
 src/dialect/postgres.rs                  base lts pgall pgsrc
 src/pgsrc/*                              base pgsrc
@@ -142,10 +143,14 @@ src/main.rs                              base lts e2e
 src/health/*                             base lts slow soak
 src/metrics.rs                           base lts slow soak
 src/stats*                               base lts slow
-# cores with their own unit tests (the copy set), crate glue
-src/dedup/*                              base lts pg
-src/intset.rs                            base lts pg
-# tracing: spans, the exporter, the OTLP config (the copy set) and the propagation headers
+# the shared dedup core and the key-buffer sets: they run under EVERY view on EVERY flavor, so a
+# change to them selects at least the latest-LTS cells of every family AND the slow tier (lv-super
+# ruling 2026-12-02, after the #449 guard PASS noted these routes skipped the flavor matrix; rule 7
+# pins it). Their unit tests are the copy set, kept in `lint` (base) as before.
+src/dedup/*                              base lts slow pg
+src/intset.rs                            base lts slow pg
+# tracing: spans, the exporter, the OTLP config (the copy set) and the propagation headers. Off by
+# default and unit-proven, so it skips the MySQL flavor matrix (lv-super ruling 2026-12-02: kept)
 src/otel*                                base lts
 src/otel/*                               base lts
 src/alloc_measure.rs                     base lts
@@ -655,6 +660,31 @@ self_test() {
   [ -n "$sm_if" ] || err "ci.yml's soak-smoke job has no if: the self-test cannot read which events run it"
   case $sm_if in *pull_request*) err "ci.yml's soak-smoke if names pull_request ($sm_if): the 30-minute smoke is the nightly's and a manual run's";; esac
   case $sm_if in *schedule*workflow_call*) ;; *) err "ci.yml's soak-smoke if must keep the nightly, schedule and workflow_call: '$sm_if'";; esac
+  # 7. the routes lv-super ruled on after the #449 guard PASS (ruling 2026-12-02): the shared dedup
+  #    core (src/dedup/*) and the key-buffer sets (src/intset.rs) run under EVERY view on EVERY
+  #    flavor, so a change to them must select at least the latest-LTS cells of every family AND the
+  #    slow tier; the PostgreSQL dialect skips the MySQL flavor matrix (it is PostgreSQL-only) but
+  #    must keep its pg jobs. Each pin: a path and the unit sets that satisfy it (one column per
+  #    requirement, acceptable units separated by /; a path the map no longer routes anywhere fails
+  #    too: select_units gives it `full`, which satisfies every set). Widening (groups, full) is
+  #    fine; narrowing is lv-super's and the owner's decision, so this rule fails first, not a
+  #    silent edit of the map.
+  local pin_path pin_need pin_u pin_req pin_x pin_hit
+  while read -r pin_path pin_need; do
+    [ -n "$pin_path" ] || continue
+    pin_u=$(select_units "$pin_path")
+    for pin_req in $pin_need; do
+      pin_hit=false
+      for pin_x in ${pin_req//\// }; do
+        case " $pin_u " in *" $pin_x "*) pin_hit=true;; esac
+      done
+      [ "$pin_hit" = true ] || err "$pin_path selects [$pin_u], which runs none of [$pin_req]: lv-super's ruling 2026-12-02 (the map's comments say why) keeps it that wide"
+    done
+  done <<'PINS'
+src/dedup/mod.rs         lts/groups/full   slow/groups/full
+src/intset.rs            lts/groups/full   slow/groups/full
+src/dialect/postgres.rs  pg/pgall/full
+PINS
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }
