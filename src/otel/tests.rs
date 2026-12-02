@@ -2,9 +2,10 @@
 //! OFF path builds nothing, and that a collector which is not there changes nothing about a run.
 //!
 //! The exporter is a capturing one (`Capture`), so these tests assert what a collector would have
-//! been sent without needing a collector. The environment of a collector setup is set only while
-//! the module's test lock is held: `OTEL_*` is process-wide, and this is the one place in the
-//! crate that writes it.
+//! been sent without needing a collector. The environment of a collector setup is process-wide and
+//! libtest runs these tests on parallel threads, so a test that reads, sets or removes an `OTEL_*`
+//! name — directly or through a file's `${…}` reference — holds [`env_lock`] for its whole window
+//! (#456). This is the one place in the crate that writes it.
 
 use super::*;
 use opentelemetry::Value;
@@ -174,7 +175,7 @@ fn the_file_named_by_the_environment_is_the_switch() {
 /// never an error, never a panic, and never a half-built provider.
 #[test]
 fn a_start_is_never_failed_by_a_telemetry_setup_it_cannot_carry() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     reset();
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let missing = manifest.join("deploy/k8s/base/not-mounted.json");
@@ -213,7 +214,7 @@ fn a_start_is_never_failed_by_a_telemetry_setup_it_cannot_carry() {
 /// shutdown afterwards proves a collector that never answers cannot wedge a start.
 #[test]
 fn the_starting_file_the_repository_ships_is_accepted() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     reset();
     let named = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("deploy/helm/lazyview/files/otel-config.example.json");
@@ -280,7 +281,7 @@ fn captured_logs<R>(run: impl FnOnce() -> R) -> (R, String) {
 /// no other test names, so the once-per-run WARN cache cannot mask a regression.
 #[test]
 fn the_files_headers_are_sent_and_no_value_reaches_the_log() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     reset();
     let file = write_scratch(
         "headers-sent.json",
@@ -647,6 +648,9 @@ fn on_spans_carry_the_agreed_names_and_values() {
 /// said — no flat `OTEL_TRACES_SAMPLER` is consulted, which is what the second half checks.
 #[test]
 fn an_unsampled_span_stamps_nothing() {
+    // The whole window is under the lock: the name is set before the install and removed after it,
+    // and `with_plan` takes the same lock to put the provider in (#456).
+    let _g = env_lock();
     let cap = Capture::default();
     let plan = Plan {
         traces: Some(config::Traces {
@@ -657,8 +661,8 @@ fn an_unsampled_span_stamps_nothing() {
         ..Plan::default()
     };
     // The flat name says the opposite of the file: whatever the plan says is what runs, so the
-    // span below must still be unsampled. (`with_plan` holds the module's test lock; taking it
-    // here as well would be a self-deadlock, and the name is one nothing here reads anyway.)
+    // span below must still be unsampled. It is set while the provider is built, which is the
+    // moment a flat name could still be picked up.
     std::env::set_var("OTEL_TRACES_SAMPLER", "always_on");
     with_plan(
         &host(),
@@ -801,7 +805,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
 
     // And the flat names the SDK used to read for itself change nothing: with the file in charge,
     // it is the only source of a resource attribute.
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = env_lock();
     std::env::set_var("OTEL_SERVICE_NAME", "collector-side-name");
     std::env::set_var(
         "OTEL_RESOURCE_ATTRIBUTES",
