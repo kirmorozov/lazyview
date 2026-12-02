@@ -537,6 +537,18 @@ fn measured_base_only(version: &str) -> bool {
         .any(|&(r, base_only)| base_only && r == release)
 }
 
+/// The releases [`MEASURED_BASE_ONLY`] measured to write base-only images, in table order, as
+/// `"11.4.13"`: so the setup refusal of a STORED generated column names them without a second
+/// copy of the versions in its text (accumulate's `derive_refusal`, the known limitation of
+/// issue #462). std only (the copy-set rule).
+pub(crate) fn measured_base_only_releases() -> Vec<String> {
+    MEASURED_BASE_ONLY
+        .iter()
+        .filter(|&&(_, base_only)| base_only)
+        .map(|&(r, _)| format!("{}.{}.{}", r.0, r.1, r.2))
+        .collect()
+}
+
 /// The layouts this server puts a row image into — one entry per layout a TABLE_MAP-reconciled
 /// candidate may take — from the measured table above: the base-only layout (and with it the
 /// non-virtual one, which those releases write too) only for a MariaDB release measured to

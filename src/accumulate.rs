@@ -984,7 +984,11 @@ impl Derivation {
 /// lineage alias's key and a cascade map's parent key are read per row with no refresh in
 /// between (the lineage lookup binds the key as it is, the map is addressed by it as the event
 /// arrives), so a STORED column there has no keyed answer and is refused. `server` names the
-/// server in the reason. One decision per plan, never per row.
+/// server in the reason. One decision per plan, never per row. Every such refusal also names the
+/// remedy: the view is refused on this release only, and a MariaDB release that logs every
+/// column maintains it — a narrow server quirk is a documented known limitation, issue #462. The
+/// base-only releases the message lists come from `source::MEASURED_BASE_ONLY`, never from a
+/// second copy of the versions in prose.
 pub(crate) fn derive_refusal(
     plan: &ViewPlan,
     any_stored_omitted: bool,
@@ -996,10 +1000,17 @@ pub(crate) fn derive_refusal(
     let stored = |t: &crate::catalog::TableInfo, c: usize| {
         t.columns[c].generated.as_ref().is_some_and(|g| g.stored)
     };
+    // The remedy, named in every refusal of this kind: a release that logs every column keeps
+    // the view, so the operator's choice is the server, not a rebuild. The base-only releases
+    // come from `source::MEASURED_BASE_ONLY` — the one list, never a second copy in prose
+    // (issue #462: the documented known limitation).
+    let releases = crate::source::measured_base_only_releases().join(", ");
     let refuse = |t: &crate::catalog::TableInfo, c: usize, why: &str| {
         Some(format!(
             "view `{}` reads `{}`.`{}`, a STORED generated column that {server} may leave out of its \
-             UPDATE and DELETE row images (issue #7), {why}: the view is refused",
+             UPDATE and DELETE row images (issue #7), {why}: the view is refused on this release \
+             (the measured base-only releases: {releases}); a MariaDB release that logs every \
+             column maintains it (see issue #462)",
             plan.name, t.name, t.columns[c].name
         ))
     };
@@ -5204,8 +5215,10 @@ mod tests {
 
     /// C-01 (#7), option 2 at setup: a STORED column the feed would derive is checked once per
     /// plan. Computable: built. Read through another generated column, or a lineage key part:
-    /// refused, naming the view, the table, the column and the server. Where no layout leaves a
-    /// STORED column out, nothing is refused.
+    /// refused, naming the view, the table, the column and the server, and naming what the
+    /// operator can do about it — the measured base-only releases it is refused on and the
+    /// release kind that maintains the view (issue #462). Where no layout leaves a STORED
+    /// column out, nothing is refused.
     #[test]
     fn derive_refusal_names_what_cannot_be_derived() {
         let server = "the server (13.0.2-MariaDB)";
@@ -5214,6 +5227,21 @@ mod tests {
         let by_s2 = shifted_plan("CREATE VIEW v2 AS SELECT s2, COUNT(*) AS n FROM t GROUP BY s2");
         let why = derive_refusal(&by_s2, true, server).expect("s2 reads s");
         for part in ["`v2`", "`t`.`s2`", server, "#7", "generated column `s`"] {
+            assert!(why.contains(part), "{part} in: {why}");
+        }
+        // The remedy, in the same message: which releases this is (the measured table's list,
+        // not a second copy of the versions) and that a release logging every column keeps the
+        // view, with the issue that documents the limitation.
+        let releases = crate::source::measured_base_only_releases();
+        assert!(!releases.is_empty(), "the measured table names no release");
+        for r in &releases {
+            assert!(why.contains(r), "the refused release {r} in: {why}");
+        }
+        for part in [
+            "the view is refused on this release",
+            "a MariaDB release that logs every column maintains it",
+            "#462",
+        ] {
             assert!(why.contains(part), "{part} in: {why}");
         }
         assert_eq!(derive_refusal(&by_s2, false, server), None);
