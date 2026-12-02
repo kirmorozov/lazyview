@@ -328,6 +328,76 @@ async fn pg_idx(client: &Client, schema: &str, table: &str) -> Result<Vec<Idx>> 
         .collect())
 }
 
+/// Waits for the MySQL-family table `table` to carry every name in `want`, and returns the index
+/// set as the poll last read it.
+///
+/// This is the wait a case has to take for a *declared index*, rather than waiting on the state
+/// row: since lv-super's ruling of 2026-12-02 (#278 PR-4) an index pass never moves a view out of
+/// `ready`, so [`settle`] answers as soon as the table serves its rows, converged or not — what the
+/// view runs without is the `pending_indexes` record, not a state. The table's own index set is the
+/// witness, and the pass that converges it runs on the engine's clock: a parked metadata lock is
+/// retried after `MDL_PARK` (2 s) and a live view's set is re-read every `RECHECK` (8 s), which is
+/// what `budget` has to cover. Shape as in [`settle_state`]: 50 ms polls, and a dead engine fails
+/// now instead of timing out. [`pg_wait_idx`] is the PG twin.
+async fn myf_wait_idx(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    table: &str,
+    want: &[&str],
+    budget: Duration,
+) -> Result<Vec<Idx>> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        eng.check_alive()?;
+        let got = myf_idx(c, table).await?;
+        if want.iter().all(|w| got.iter().any(|(n, ..)| n == w)) {
+            return Ok(got);
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{case} (c): `{table}` never carried {} within {budget:?} — the online pass owes them \
+             and has not put them on the table; it carries {got:?}",
+            want.iter()
+                .map(|w| format!("`{w}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// [`myf_wait_idx`]'s PG twin: the names are the physical ones (`{view}_{name}`,
+/// src/target/postgres.rs:721-723), which is what a PG case has to wait for.
+async fn pg_wait_idx(
+    eng: &mut Engine,
+    client: &Client,
+    case: &str,
+    schema: &str,
+    table: &str,
+    want: &[&str],
+    budget: Duration,
+) -> Result<Vec<Idx>> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        eng.check_alive()?;
+        let got = pg_idx(client, schema, table).await?;
+        if want.iter().all(|w| got.iter().any(|(n, ..)| n == w)) {
+            return Ok(got);
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{case} (c): `{schema}`.`{table}` never carried {} within {budget:?} — the online pass \
+             owes them and has not put them on the table; it carries {got:?}",
+            want.iter()
+                .map(|w| format!("`{w}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The names of the `INVALID` indexes of `t` on PostgreSQL (`pg_index.indisvalid = false`): what a
 /// failed `CREATE INDEX CONCURRENTLY` leaves behind, and what `IF NOT EXISTS` silently skips
 /// (online-ddl-research.md item 3; the reconciler's sweep duty).
@@ -2082,18 +2152,13 @@ fn idx_name_collision_two_views() {
             t_ready(),
         )
         .await?;
-        expect_idx(
-            "E7",
-            "v_items",
-            &myf_idx(&mut c, "v_items").await?,
-            &[decl("i_total", &["total"])],
-        )?;
-        expect_idx(
-            "E7",
-            "v_ent",
-            &myf_idx(&mut c, "v_ent").await?,
-            &[decl("i_total", &["status"])],
-        )?;
+        // The two rows are `ready`, which since the ruling of 2026-12-02 (#278 PR-4) is the promise
+        // about the ROWS and not about the shape: both views serve theirs while the pass that owes
+        // each table its key is still to come, so the keys are waited for on the tables.
+        let vi = myf_wait_idx(&mut eng, &mut c, "E7", "v_items", &["i_total"], t_ready()).await?;
+        let ve = myf_wait_idx(&mut eng, &mut c, "E7", "v_ent", &["i_total"], t_ready()).await?;
+        expect_idx("E7", "v_items", &vi, &[decl("i_total", &["total"])])?;
+        expect_idx("E7", "v_ent", &ve, &[decl("i_total", &["status"])])?;
         // #453: a collision *surfaces* on WARN/ERROR lines — an INFO line quoting the server's
         // answer is the recovery path talking — and the bare substring check over the whole
         // file even matched a timestamp's microseconds (`.106177Z`), which is how this check
@@ -2138,14 +2203,29 @@ fn idx_name_collision_two_views() {
             }
             let cl = pg::connect(&pgdb.dsn).await?;
             if both_ready {
-                let a = pg_idx(&cl, &pgdb.schema, "v_items").await?;
-                let b = pg_idx(&cl, &pgdb.schema, "v_ent").await?;
-                ensure!(
-                    a.iter().any(|(n, ..)| n == "v_items_i_total")
-                        && b.iter().any(|(n, ..)| n == "v_ent_i_total"),
-                    "E7 (c) PG: with both views ready, the physical names must be prefixed \
-                     (`v_items_i_total` / `v_ent_i_total`, src/target/postgres.rs:721-723): {a:?} {b:?}",
-                );
+                // As on MYF: `ready` is the rows. The prefixed physical names (recommended, Q3)
+                // are the pass's work, so they are waited for on the tables, where they land — the
+                // two waits are the assertion, each timeout naming the set the table did carry.
+                pg_wait_idx(
+                    &mut eng2,
+                    &cl,
+                    "E7",
+                    &pgdb.schema,
+                    "v_items",
+                    &["v_items_i_total"],
+                    t_ready(),
+                )
+                .await?;
+                pg_wait_idx(
+                    &mut eng2,
+                    &cl,
+                    "E7",
+                    &pgdb.schema,
+                    "v_ent",
+                    &["v_ent_i_total"],
+                    t_ready(),
+                )
+                .await?;
             } else {
                 let errs = view_state(&mut c2, "v_ent").await?;
                 let msg: String = errs
@@ -2959,7 +3039,12 @@ fn idx_mdl_wait_does_not_stall_writes() {
         );
         exec(&mut blocker, "COMMIT").await?;
         drop(blocker);
-        // (c) and once the lock is free, the declared set converges.
+        // (c) and once the lock is free, the declared set converges — waited on where each half of
+        // that promise lives now (lv-super ruling of 2026-12-02, #278 PR-4): the row is waited on
+        // for what it says throughout, `ready`, and the key itself on the table's own index set,
+        // which the pass reaches for on the engine's clock (the parked `ALTER` is retried after
+        // `MDL_PARK`, 2 s). Waiting on the row for the key was the shape here before that ruling,
+        // which is why this case read the index set straight after `settle`.
         settle(
             &mut eng,
             &mut sc,
@@ -2970,12 +3055,16 @@ fn idx_mdl_wait_does_not_stall_writes() {
             Duration::from_secs(120),
         )
         .await?;
-        expect_idx(
+        let got = myf_wait_idx(
+            &mut eng,
+            &mut sc,
             "MDL",
             "item_totals",
-            &myf_idx(&mut sc, "item_totals").await?,
-            CASE_H1.declared,
-        )?;
+            &["i_total"],
+            Duration::from_secs(60),
+        )
+        .await?;
+        expect_idx("MDL", "item_totals", &got, CASE_H1.declared)?;
         eng.stop().await
     });
 }
