@@ -2408,69 +2408,21 @@ fn reg_cascade_deletes_per_key() {
 // #167 — the replay window after a crash, on the map-cascade route (PR 7, 167-core-refusal-guard)
 // ---------------------------------------------------------------------------------------------
 
-/// (Re)starts the replay's paced writers, the shape of `soak.rs::start_writers`: one task per
-/// writer with its own stop watch, each owning its share of the TPS, seeds derived as the smoke
-/// derives them (`writer{w}` over the run seed).
-async fn spawn_replay_writers(
-    db: &Db,
-    ids: &std::sync::Arc<crate::common::soakwork::SoakIds>,
-    seed: u64,
-    n: usize,
-    per_writer: u32,
-) -> (
-    Vec<tokio::sync::watch::Sender<bool>>,
-    Vec<tokio::task::JoinHandle<Result<usize>>>,
-) {
-    let mut txs = Vec::with_capacity(n);
-    let mut hs = Vec::with_capacity(n);
-    for w in 0..n {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let db = db.clone();
-        let ids = ids.clone();
-        hs.push(tokio::spawn(async move {
-            crate::common::soakwork::run_paced(
-                &db,
-                ids,
-                derive_seed(seed, &format!("writer{w}")),
-                1,
-                per_writer,
-                rx,
-            )
-            .await
-        }));
-        txs.push(tx);
-    }
-    (txs, hs)
-}
-
-/// Joins the replay's writer tasks (they exit when their watch turns).
-async fn join_replay_writers(
-    handles: &mut Vec<tokio::task::JoinHandle<Result<usize>>>,
-) -> Result<u64> {
-    let mut total = 0u64;
-    for h in handles.drain(..) {
-        total += h.await.map_err(anyhow::Error::from)?? as u64;
-    }
-    Ok(total)
-}
-
-/// One exactness check of the replay, the smoke's own pattern (`soak.rs::soak_run`): pause the
-/// writers, join them, `quiesce_and_check`; a row that did not pass names itself in `failed`.
+/// One exactness check of the replay, the smoke's own pattern (`soak.rs::soak_run`):
+/// `quiesce_and_check` pauses the writers (every one joined) and resumes them if they were
+/// running; a row that did not pass names itself in `failed`.
 #[allow(clippy::too_many_arguments)]
 async fn replay_check(
     ctx: &Ctx,
     eng: &mut Engine,
     db: &Db,
     specs: &[ViewSpec],
-    txs: &mut [tokio::sync::watch::Sender<bool>],
-    hs: &mut Vec<tokio::task::JoinHandle<Result<usize>>>,
+    writers: &mut crate::common::soakwork::PacedWriters,
     approved: &mut crate::common::soakcheck::Ledger,
     attribution: &mut crate::common::soakcheck::Attribution,
     what: &str,
     failed: &mut Vec<String>,
 ) -> Result<()> {
-    crate::common::soakcheck::set_writers(txs, true);
-    join_replay_writers(hs).await?;
     let targets: std::collections::HashMap<String, Db> = std::collections::HashMap::new();
     let row = crate::common::soakcheck::quiesce_and_check(
         ctx,
@@ -2478,7 +2430,7 @@ async fn replay_check(
         db,
         &targets,
         specs,
-        txs,
+        writers,
         approved,
         attribution,
         what,
@@ -2557,7 +2509,8 @@ fn reg_cascade_refusal_seed_replay() {
         let mut attribution = crate::common::soakcheck::Attribution::default();
         let mut logs: Vec<std::path::PathBuf> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
-        let (mut txs, mut hs) = spawn_replay_writers(&db, &ids, SEED, n_writers, per_writer).await;
+        let mut writers =
+            crate::common::soakwork::PacedWriters::start(&db, &ids, SEED, n_writers, per_writer);
         let mut next_check = began + std::time::Duration::from_secs(60);
         let mut done = 0usize;
         // The window this replay asserts on (#319). `cascade_in_window` (PR 8) is the seeded #167
@@ -2588,7 +2541,7 @@ fn reg_cascade_refusal_seed_replay() {
                     src: &db,
                     targets: &targets,
                     specs: &specs,
-                    writers: &txs,
+                    writers: &mut writers,
                     ov: &[],
                     logs: &mut logs,
                     approved: &mut approved,
@@ -2608,10 +2561,7 @@ fn reg_cascade_refusal_seed_replay() {
                 }
                 // The counters of the run that crashed are gone with it; the window's budget is
                 // measured on the engine that resumed (`Snapshot::since` would underflow across
-                // engines, `soak.rs:310`).
-                let (t2, h2) = spawn_replay_writers(&db, &ids, SEED, n_writers, per_writer).await;
-                txs = t2;
-                hs = h2;
+                // engines, `soak.rs:310`). The event hands the writers back running.
                 continue;
             }
             let soon = events
@@ -2630,32 +2580,28 @@ fn reg_cascade_refusal_seed_replay() {
                 &mut eng,
                 &db,
                 &specs,
-                &mut txs,
-                &mut hs,
+                &mut writers,
                 &mut approved,
                 &mut attribution,
                 &format!("scheduled @+{}s", began.elapsed().as_secs()),
                 &mut failed,
             )
             .await?;
-            let (t2, h2) = spawn_replay_writers(&db, &ids, SEED, n_writers, per_writer).await;
-            txs = t2;
-            hs = h2;
         }
+        // The load stops for good before the final check, which then leaves it stopped.
+        writers.pause().await?;
         replay_check(
             &ctx,
             &mut eng,
             &db,
             &specs,
-            &mut txs,
-            &mut hs,
+            &mut writers,
             &mut approved,
             &mut attribution,
             "final",
             &mut failed,
         )
         .await?;
-        join_replay_writers(&mut hs).await.ok();
         let d = eng.snapshot();
         ensure!(
             failed.is_empty(),
@@ -2798,25 +2744,7 @@ fn reg_cascade_window_seed_replay() {
         // The smoke's writers: same count, same TPS split, same derived seeds.
         let n = crate::common::soakwork::soak_writers();
         let per = ((crate::common::soakwork::soak_rate() as usize) / n).max(1) as u32;
-        let mut txs = Vec::with_capacity(n);
-        let mut hs = Vec::with_capacity(n);
-        for w in 0..n {
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            let db = db.clone();
-            let ids = ids.clone();
-            hs.push(tokio::spawn(async move {
-                crate::common::soakwork::run_paced(
-                    &db,
-                    ids,
-                    crate::common::derive_seed(SEED, &format!("writer{w}")),
-                    1,
-                    per,
-                    rx,
-                )
-                .await
-            }));
-            txs.push(tx);
-        }
+        let mut writers = crate::common::soakwork::PacedWriters::start(&db, &ids, SEED, n, per);
         let mut logs = Vec::new();
         let mut approved = crate::common::soakcheck::Ledger::default();
         let mut attribution = crate::common::soakcheck::Attribution::default();
@@ -2838,7 +2766,7 @@ fn reg_cascade_window_seed_replay() {
             src: &db,
             targets: &targets,
             specs: &specs,
-            writers: &txs,
+            writers: &mut writers,
             ov: &[],
             logs: &mut logs,
             approved: &mut approved,
@@ -2854,18 +2782,16 @@ fn reg_cascade_window_seed_replay() {
             "the crash@+104s event's own check disagreed: {:?}",
             row.check
         );
-        // The smoke's close: pause the writers for good, join them, the final exactness check.
-        crate::common::soakcheck::set_writers(&txs, true);
-        for h in hs.drain(..) {
-            h.await.map_err(anyhow::Error::from)??;
-        }
+        // The smoke's close: pause the writers for good (every one joined), the final exactness
+        // check, which leaves them stopped.
+        writers.pause().await?;
         let fin = crate::common::soakcheck::quiesce_and_check(
             &ctx,
             &mut eng,
             &db,
             &targets,
             &specs,
-            &txs,
+            &mut writers,
             &mut approved,
             &mut attribution,
             "seed replay: the check after crash@+104s",
