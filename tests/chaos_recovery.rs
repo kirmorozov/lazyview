@@ -8,7 +8,7 @@
 //! | mode | what happens | what it proves | review |
 //! |---|---|---|---|
 //! | **M1** | `SIGKILL` of the engine process at seeded points across the whole lifecycle, and a crash loop of K kills each landing during the previous recovery | the next instance resumes from the saved position, loses no row and duplicates none, and never rebuilds an incremental view | §5 |
-//! | **M2** | `SIGSTOP` — a host that dies without closing a socket, so no FIN and no RST; the replacement starts while the old process is frozen | the takeover happens (the lock's lease, `LAZYVIEW_LOCK_LEASE_MS`), and the replaced-but-alive old process writes **nothing** | A-06 |
+//! | **M2** | `SIGSTOP` — a host that dies without closing a socket, so no FIN and no RST, and whose link to its control store goes silent with it; the replacement starts while the old process is frozen | the takeover happens (the lock's lease, `LAZYVIEW_LOCK_LEASE_MS`), and the replaced-but-alive old process writes **nothing** | A-06 |
 //! | **M3** | the shared toxiproxy `reset_peer` on the engine↔source link while a flush is in flight | the engine survives and reconnects, or the replacement takes over, and the views stay exact | A-02, A-04 |
 //!
 //! **PR 2 records the times, it asserts no budget** (the owner's rule: no unmeasured durations).
@@ -464,7 +464,24 @@ fn m2_pull_the_plug_sigstop_takeover() {
         let seed = ctx.sub_seed("m2");
         let (db, views) = setup(&ctx, "rec_m2", seed, true).await?;
         let mut table = Table::default();
-        let mut old = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
+        // The host that is about to die reaches its control store — the leadership lock and the
+        // metadata session — over links the test silences with it (#472, see
+        // `recovery::SilentLink`). After the wake its beat hears nothing for a whole beat bound, so
+        // whatever it starts in that time is the gate's to refuse, not the scheduler's; and what it
+        // sends its metadata session (state rows, the position save) is witnessed by the link even
+        // if the process is gone before the next scrape.
+        let lock_link = recovery::SilentLink::start(&db).await?;
+        let meta_link = recovery::SilentLink::start(&db).await?;
+        let (lock_dsn, meta_dsn) = (lock_link.dsn(&db)?, meta_link.dsn(&db)?);
+        let mut old = EngineProc::start(
+            &ctx,
+            &db,
+            &engine_env(&[
+                ("LAZYVIEW_TEST_LOCK_DSN", &lock_dsn),
+                ("LAZYVIEW_TEST_META_DSN", &meta_dsn),
+            ]),
+        )
+        .await?;
         old.wait_streaming(T_STREAM).await?;
         old.wait_ready(T_BOOT).await?;
         // Quiesce first: the old instance has applied everything it has to apply, so anything it
@@ -476,8 +493,13 @@ fn m2_pull_the_plug_sigstop_takeover() {
 
         old.freeze()?;
         recovery::wait_frozen(old.pid(), Duration::from_secs(5)).await?;
+        // Its control links die with it, before the server's lease runs out: the close of the
+        // expired lock session never reaches it.
+        lock_link.silence();
+        meta_link.silence();
         ctx.log(format!(
-            "old instance frozen (pid {}, sockets open, no FIN and no RST); starting the replacement",
+            "old instance frozen (pid {}, sockets open, no FIN and no RST; its control links \
+             silent); starting the replacement",
             old.pid()
         ));
         // Work arrives while the host is dead: this is what the replacement has to catch up on, and
@@ -513,17 +535,36 @@ fn m2_pull_the_plug_sigstop_takeover() {
             ),
         );
 
-        // A-06 condition 3: the replaced instance that is still alive writes nothing. Done is the
-        // process leaving on its own or its own lock task publishing the fence verdict; the wait is
-        // the shared 50 ms helper, and the assertion (its write counters must not move) runs on
-        // every poll, so a violation fails at once instead of at the deadline.
+        // A-06 condition 3: the replaced instance that is still alive writes nothing — no new write
+        // starts on an instance that cannot prove its lock. Done is the process leaving on its own
+        // or its own lock task publishing the fence verdict; the wait is the shared 50 ms helper,
+        // and the assertion runs on every poll, so a violation fails at once instead of at the
+        // deadline. A flush cycle counts even when it wrote no row: the cycle is where the
+        // refreshes, the state rows and the position save are issued, and the gate it passed is
+        // the one that must have been shut since the lease ran out (#472).
         old.resume()?;
         let t0 = Instant::now();
         let (q_rows, q_flushes) = (quiet.rows, quiet.flushes);
         const STOPPED: &str = "the replaced instance to stop writing";
+        // What it sent its metadata session after the silence never reached the server; the link
+        // kept it. Asked first on every poll, so a process that sent and left is caught too.
+        let silent_on_meta = |meta_link: &recovery::SilentLink| -> Result<()> {
+            let heard = meta_link.heard();
+            ensure!(
+                heard.is_empty(),
+                "the replaced instance sent {} command(s) to its control store after the takeover \
+                 (A-06 condition 3: no new write starts on an instance that cannot prove its \
+                 lock): {}",
+                heard.len(),
+                heard.join("; ")
+            );
+            Ok(())
+        };
         if let Err(err) = wait_until(STOPPED, T_FENCE, || {
             let (old, ctx, q_rows, q_flushes) = (&old, ctx.clone(), q_rows, q_flushes);
+            let silent = silent_on_meta(&meta_link);
             async move {
+                silent?;
                 if !engineproc::pid_alive(old.pid()) {
                     // It left on its own: nothing more it could write.
                     return Ok(true);
@@ -533,11 +574,11 @@ fn m2_pull_the_plug_sigstop_takeover() {
                         let now = WriteCounters::of(&s);
                         ensure!(
                             (now.rows, now.flushes) == (q_rows, q_flushes),
-                            "the replaced instance wrote {} more MV rows in {} more flushes after \
-                             the takeover (A-06 condition 3: a replaced instance must stop \
-                             writing); its own state: {}",
-                            now.rows.saturating_sub(q_rows),
+                            "the replaced instance ran {} more flush cycle(s) and wrote {} more MV \
+                             rows after the takeover (A-06 condition 3: no new write starts on an \
+                             instance that cannot prove its lock); its own state: {}",
                             now.flushes.saturating_sub(q_flushes),
+                            now.rows.saturating_sub(q_rows),
                             s.state_line()
                         );
                         // Its own lock task saw the lock held elsewhere and published the verdict
@@ -579,6 +620,8 @@ fn m2_pull_the_plug_sigstop_takeover() {
              of the old instance would not have been refused"
         );
         let _ = old.wait_exit(Duration::from_secs(20));
+        // Gone now (or killed): what it sent on its way out was witnessed too.
+        silent_on_meta(&meta_link)?;
         recovery::assert_views_exact(&db, &views).await?;
         let s = next.scrape().await?;
         recovery::assert_first_builds(
