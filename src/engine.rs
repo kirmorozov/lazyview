@@ -4191,6 +4191,9 @@ impl Engine {
             config_file: e.cfg.otel_config_file.as_deref(),
             service_name: "lazyview",
             service_version: env!("CARGO_PKG_VERSION"),
+            // The scope and span-name prefix lazyview's own telemetry carries (#466): the copy-set
+            // module names its spans after the host, and lazyview names itself `lazyview`.
+            scope: "lazyview",
             source: (!identity.is_empty()).then_some(identity.as_str()),
         });
         e.boundary = start.clone();
