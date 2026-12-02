@@ -578,6 +578,16 @@ impl<E: SpanExporter + 'static> SpanExporter for RateLimited<E> {
     fn shutdown_with_timeout(&self, timeout: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
         self.inner.shutdown_with_timeout(timeout)
     }
+
+    /// The provider's resource, handed to the exporter underneath. The SDK calls this on every
+    /// processor's exporter when the provider is built, and an OTLP exporter attaches a request's
+    /// resource from **this call alone** — the trait default is a silent no-op, so a wrapper that
+    /// does not forward it exports every span under an empty resource and every service looks
+    /// like one anonymous producer (#465). It forwards, and the test
+    /// `the_provider_resource_reaches_the_exporter_through_the_wrappers` keeps it true.
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource)
+    }
 }
 
 /// The exporter the file names, as one type so that the SDK's own processors can hold whichever
@@ -588,6 +598,21 @@ enum Built {
     // is held by every processor the file names.
     Otlp(Box<opentelemetry_otlp::SpanExporter>),
     Console,
+    /// Test-only (#465): the slot the module's tests read where the OTLP exporter sits, so the
+    /// whole stack a start builds — provider, SDK processors, `RateLimited`, `Built` — can be run
+    /// against what `set_resource` really forwards to the exporter that would send.
+    #[cfg(test)]
+    Probe(Arc<Mutex<ProbeSeen>>),
+}
+
+/// Test-only (#465): what [`Built::Probe`] was given — the resource the provider handed down at
+/// build time, and the batches that went out through it (proof the same stack still exports).
+#[cfg(test)]
+#[derive(Default, Debug, Clone)]
+pub(crate) struct ProbeSeen {
+    pub(crate) resource: Option<Resource>,
+    pub(crate) batches: usize,
+    pub(crate) spans: usize,
 }
 
 impl SpanExporter for Built {
@@ -612,6 +637,13 @@ impl SpanExporter for Built {
                 }
                 Ok(())
             }
+            #[cfg(test)]
+            Built::Probe(seen) => {
+                let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                seen.batches += 1;
+                seen.spans += batch.len();
+                Ok(())
+            }
         }
     }
 
@@ -619,6 +651,8 @@ impl SpanExporter for Built {
         match self {
             Built::Otlp(e) => e.force_flush(),
             Built::Console => Ok(()),
+            #[cfg(test)]
+            Built::Probe(_) => Ok(()),
         }
     }
 
@@ -626,6 +660,8 @@ impl SpanExporter for Built {
         match self {
             Built::Otlp(e) => e.shutdown(),
             Built::Console => Ok(()),
+            #[cfg(test)]
+            Built::Probe(_) => Ok(()),
         }
     }
 
@@ -633,6 +669,23 @@ impl SpanExporter for Built {
         match self {
             Built::Otlp(e) => e.shutdown_with_timeout(timeout),
             Built::Console => Ok(()),
+            #[cfg(test)]
+            Built::Probe(_) => Ok(()),
+        }
+    }
+
+    /// The resource a request is sent with — see [`RateLimited::set_resource`] for why every
+    /// layer of this stack must forward it (#465). The OTLP exporter is the one that carries a
+    /// resource (it is the one with a request to carry it on); the console exporter prints
+    /// spans, not requests, so it has nothing to receive.
+    fn set_resource(&mut self, resource: &Resource) {
+        match self {
+            Built::Otlp(e) => e.set_resource(resource),
+            Built::Console => {}
+            #[cfg(test)]
+            Built::Probe(seen) => {
+                seen.lock().unwrap_or_else(|e| e.into_inner()).resource = Some(resource.clone());
+            }
         }
     }
 }

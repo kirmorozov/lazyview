@@ -30,6 +30,7 @@ use super::soakcheck::{
     counter, counters, quiesce_and_check, unix_now, view_rows, Attribution, Check, CheckRow, Lag,
     Ledger, MemRow,
 };
+use super::soakwork::PacedWriters;
 use super::workload::names;
 use super::*;
 
@@ -364,7 +365,7 @@ pub struct ChaosRun<'a> {
     pub src: &'a Db,
     pub targets: &'a HashMap<String, Db>,
     pub specs: &'a [ViewSpec],
-    pub writers: &'a [watch::Sender<bool>],
+    pub writers: &'a mut PacedWriters,
     pub ov: &'a [(&'a str, &'a str)],
     pub logs: &'a mut Vec<PathBuf>,
     pub approved: &'a mut Ledger,
@@ -382,8 +383,8 @@ pub struct ChaosRun<'a> {
     /// runs while stopped. The dead engine cannot apply them, so the saved position stays behind
     /// every statement and the resume is *known* to replay a mapped-cascade parent change instead
     /// of whatever the paced writers happened to emit before the kill landed (#319). Non-empty also
-    /// anchors the kill on the engine rather than the clock: the paced writers are quiesced first
-    /// (`soakcheck::set_writers`, the same call `quiesce_and_check` makes around every event's
+    /// anchors the kill on the engine rather than the clock: the paced writers are paused first
+    /// ([`PacedWriters::pause`], the same pause `quiesce_and_check` makes around every event's
     /// check), the engine is waited out to a caught-up point (`applied()` past what the source
     /// holds, the same observable `wait_caught_up` uses), and the writers are turned back on once the
     /// restarted engine has reported itself streaming (`wait_streaming`) and before `wait_ready`, which
@@ -432,11 +433,12 @@ impl ChaosRun<'_> {
 /// [`quiesce_and_check`]: the exactness check of the scheduled one, then the event's own
 /// assertions. Returns the event's row (its `check` is the report row: `pass = Some(false)`
 /// names what the event found) and the engine the run continues with — a new one whenever the
-/// event stopped the old one.
+/// event stopped the old one. The writers are running again when it returns.
 ///
 /// `Err` is for an event that could not be performed at all (the harness's fault: a statement the
-/// schema refused, an engine that died while it should have been alive); a view that disagrees
-/// with its oracle is evidence, recorded in the row, and the run goes on.
+/// schema refused, an engine that died while it should have been alive, a paced writer that
+/// failed); a view that disagrees with its oracle is evidence, recorded in the row, and the run
+/// goes on.
 pub async fn run_event(
     run: &mut ChaosRun<'_>,
     eng: Engine,
@@ -474,15 +476,20 @@ pub async fn run_event(
             // makes the anchor mean the same thing twice: the crash then always lands on an engine that
             // has applied everything the writers left, with the batch below as the only thing in the gap.
             //
-            // Stopping and restarting them this way is the harness's own idiom, not a new one:
+            // Pausing and resuming them this way is the harness's own idiom, not a new one:
             // `quiesce_and_check` does exactly this around every event's oracle sweep
-            // (`soakcheck.rs:701-703`, `set_writers(true)` / `(false)`), and `wait_flushed` further down
+            // ([`PacedWriters::pause`] / [`PacedWriters::resume`]), and `wait_flushed` further down
             // this function depends on them running again, so they are turned back on as soon as the
             // engine is up — the resumed engine therefore replays the gap while live traffic keeps
-            // arriving, which is the condition the scenario is about.
+            // arriving, which is the condition the scenario is about. (Before #478 the pause was a
+            // flag turned on and off: a writer that saw it had exited, and turning it off again
+            // started nothing, so the gap was replayed with no traffic at all.)
             let anchored = !run.crash_window.is_empty();
             if anchored {
-                crate::common::soakcheck::set_writers(run.writers, true);
+                run.writers
+                    .pause()
+                    .await
+                    .with_context(|| format!("{what}: pausing the writers for the anchor"))?;
                 let mut c = run.src.conn().await?;
                 eng.wait_caught_up_rounds(&mut c, t_catchup(), 3)
                     .await
@@ -525,7 +532,7 @@ pub async fn run_event(
             // `wait_streaming` and above `wait_ready`, because `wait_ready` here and `wait_flushed` at
             // the end of the event both need live writers producing.
             if anchored {
-                crate::common::soakcheck::set_writers(run.writers, false);
+                run.writers.resume();
             }
             let mut c = run.src.conn().await?;
             wait_ready(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
@@ -1028,7 +1035,13 @@ pub async fn run_event(
     }
 
     // Every event ends with the exactness check of §3 (§3's rule: "every event is followed by an
-    // exactness check").
+    // exactness check"), on a quiet schema: the writers are paused here, so a writer that failed is
+    // the event's `Err` (the harness's fault) and not a check row, and the check finds them
+    // stopped. They resume after it, whatever it found (#478: the caller no longer restarts them).
+    run.writers
+        .pause()
+        .await
+        .with_context(|| format!("{what}: pausing the writers for the event's check"))?;
     let mut row = match quiesce_and_check(
         ctx,
         &mut eng,
@@ -1057,6 +1070,7 @@ pub async fn run_event(
             views: Vec::new(),
         },
     };
+    run.writers.resume();
     if !problems.is_empty() {
         let shown = format!("{} — {}", row.check.detail, problems.join("; "));
         row.check = Check::failed("check", shown);

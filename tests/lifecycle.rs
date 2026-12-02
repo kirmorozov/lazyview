@@ -2165,9 +2165,9 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
         // The wall below needs a run that is alive to meet the narrowed column, so the same resume
         // starts once more: it loads the cursor this leg just read from the row and saves what it
         // owes into whatever the column has become. The wait is the load's own proof — the stream
-        // opens from the position the run read — because the leg below clears the cursor column,
-        // and a start that had not read the row yet would resume on a position with no set and
-        // never meet the narrowed column at all.
+        // opens from the position the run read — because the leg below cuts the cursor the row
+        // holds to the narrowed column's width, and a start that had not read the row yet would
+        // die on that cut text instead of meeting the narrowed column with a save.
         let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         eng.wait_log_line("streaming binlog position=", Duration::from_secs(60))
@@ -2185,31 +2185,26 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
         // wrote still there — rather than holding the truncated text #347's next start died on.
         // (The refusal *before* the server sees anything, and the untouched row it leaves, is the
         // leg of `lifecycle_a_cursor_past_the_column_is_refused_and_nothing_is_stored`.)
-        // The session's own `sql_mode` goes non-strict only so the ALTER below can shrink the
-        // column under the 70 KB value the row still holds at that moment. The save cadence is
-        // 200 ms, so the engine can slip a whole cursor back into the column between the clear and
-        // the ALTER — the ALTER then answers 1406, and clearing and retrying is the answer rather
-        // than a wider window.
+        // The test changes the column and never writes the row (#473). The row is the running
+        // engine's, and its save is two statements: the UPDATE, then the read-back of what the
+        // server kept. This leg used to clear the cursor to NULL before the ALTER, and a clear
+        // landing between those two statements had the engine read back the test's NULL, not a
+        // truncation: "the server kept 0 of the 75649 bytes … (and says they are 0 characters)",
+        // red on mariadb114 (CI run 46735978453) and mariadb123 (46817914313). In both, the
+        // failing save is the restarted engine's first one, about 30 ms after the `streaming` line
+        // the test starts clearing on. So the ALTER alone narrows the column. In this session's
+        // non-strict `sql_mode` it keeps the first 2,000 bytes of the cursor the row holds, with a
+        // warning, rather than refusing the value. `LOCK=SHARED` makes the engine's writes wait out
+        // the copy. Without it, MariaDB 11.2+ runs a copying ALTER online (`LOCK=NONE` is its
+        // default there) and applies a save made during the copy to the narrow column afterwards.
+        // That is the likely source of the 1406 the old loop retried on. A read-back that runs
+        // after the ALTER finds 2,000 bytes, on whichever side of the ALTER the save's UPDATE ran.
         exec(&mut c, "SET SESSION sql_mode = ''").await?;
-        for attempt in 0..40 {
-            exec(&mut c, "UPDATE _lazyview_status SET binlog_cursor = NULL").await?;
-            match exec(
-                &mut c,
-                "ALTER TABLE `_lazyview_status` MODIFY `binlog_cursor` VARCHAR(2000) NULL",
-            )
-            .await
-            {
-                Ok(()) => break,
-                Err(e) => {
-                    let why = format!("{e:#}");
-                    ensure!(
-                        carries_server_error(&why, "1406") || why.contains("Data too long"),
-                        "narrowing the cursor column failed on attempt {attempt}: {why}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
+        exec(
+            &mut c,
+            "ALTER TABLE `_lazyview_status` MODIFY `binlog_cursor` VARCHAR(2000) NULL, LOCK=SHARED",
+        )
+        .await?;
         // Something has to make the engine save again: a position save follows a position that
         // moved, and this run is idle now (no view reads the noise table, so the writes cost no
         // refresh). Without them the narrow column would meet no save and the engine would have
