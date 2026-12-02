@@ -1622,6 +1622,18 @@ jobs:
         #   m1_kill_with_a_mysql_and_a_postgresql_.. -> the postgres-target job, step "recovery
         #                                              kill on a PostgreSQL target" (pg16 next to
         #                                              mysql84, REQUIRE_PG=1)
+        # harness_selftest's selftest_multi_skip_probe (the `--skip selftest_multi_skip_probe` of the
+        # script below) is a child-only fixture: its parent selftest_multi_skip_or_fail starts it
+        # with --ignored under a controlled environment and asserts on its output (bailing if it ever
+        # runs against servers), so it must stay #[ignore]d and outside this shard's subject.
+        # Filtering it out is a subject filter, not an allowlist: libtest counts a test as ignored only
+        # when the run's filters select it, so the summary the job's skip guard reads says 0 ignored.
+        # It names that ONE test by full name on purpose: the other 22 selftest_* tests of
+        # harness_selftest (the harness's own schema/oracle/engineproc/percentile tests) run for real
+        # in this cell, and a broader `--skip selftest_` would quietly drop them with the probe.
+        # (This paragraph sat above that command until #482: the script is one GitHub expression and
+        # the A1+A3+C1 list below it needed room for the pgsrc_transport entry, so the prose about
+        # this step's filters now sits where the m3/m1 prose already lives -- outside the script.)
         # (The prose lives here, not in the script: a run: block that contains ${{ }} is parsed as
         # one GitHub expression, capped at 21000 characters.)
         run: |
@@ -1773,15 +1785,6 @@ jobs:
             echo "supervisor off: catchup::reg_one_lag_retry_per_target_at_a_time's concurrent flush race cannot occur (tests/regressions/catchup.rs:966-968); filtered for this cell, runs for real in the supervisor-on cells' shard B"
             LV_CATCHUP_FILTER="--skip reg_one_lag_retry_per_target_at_a_time"
           fi
-          # harness_selftest's selftest_multi_skip_probe is a child-only fixture: its parent
-          # selftest_multi_skip_or_fail starts it with --ignored under a controlled environment
-          # and asserts on its output (bailing if it ever runs against servers), so it must stay
-          # #[ignore]d and outside this shard's subject. Filtering it out here is a subject
-          # filter, not an allowlist: libtest counts a test as ignored only when the run's
-          # filters select it, so the summary the skip guard below reads says 0 ignored. It names
-          # that ONE test by full name on purpose: the other 22 selftest_* tests of harness_selftest
-          # (the harness's own schema/oracle/engineproc/percentile tests) run for real here, and a
-          # broader `--skip selftest_` would quietly drop them with the probe.
           # A1+A3+C1 (lv-super ack msg_5131fdd5110c, #424): three tests of the catch-all print SKIP in
           # every group cell because this cell has no PostgreSQL source and no soak opt-in -- and the
           # cell is not their subject, so they are filtered here by test NAME (not by binary: the
@@ -1801,12 +1804,17 @@ jobs:
           #   pgsrc_replication_decodes_..._delete   -> runs for real: integration-pgsrc, steps that
           #                                            run the pgsrc_replication binary with
           #                                            --exact on that test over pg14..pg18
+          #   pgsrc_transport_streams_a_commit_...   -> runs for real: integration-pgsrc, the step
+          #                                            "transport stream + ack": that binary,
+          #                                            --exact on this test, pg14..pg19, with the
+          #                                            same require-by-name grep gate as the smoke
           #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
           #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv "${names[@]}" -- \
             --test-threads=1 --color never --skip targets_pg_ --skip chaos_ --skip selftest_toxi_ \
             --skip selftest_multi_skip_probe --skip soak_smoke_30m --skip soak_long \
             --skip pgsrc_replication_decodes_insert_update_delete \
+            --skip pgsrc_transport_streams_a_commit_and_acks_it_to_the_server \
             --skip m3_connection_crash_mid_flush --skip m1_kill_with_a_mysql_and_a_postgresql_target \
             $LV_LIFECYCLE_FILTER $LV_CATCHUP_FILTER \
             2>&1 | tee integration-tests.log "$LV_TEST_LOGS/integration-tests.log"
