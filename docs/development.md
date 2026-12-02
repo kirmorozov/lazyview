@@ -12,8 +12,8 @@ make fmt          # cargo fmt
 make lint         # cargo fmt --check + clippy -D warnings
 ```
 
-CI uses Rust 1.99.1 (`RUST_TOOLCHAIN` in `.github/workflows/ci.yml`, the same as the rust image
-in the `Dockerfile`).
+CI uses Rust 1.100.0 (`RUST_TOOLCHAIN` in `.github/workflows/ci.yml`, the same as the rust image
+in the `Dockerfile`); the minimum supported version is 1.99 (`rust-version` in `Cargo.toml`).
 
 ## Local test servers
 
@@ -116,6 +116,10 @@ test at a time. To run one suite against one server:
 LAZYVIEW_TEST_DSNS=mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest cargo test --test lifecycle -- --test-threads=1
 ```
 
+The `LAZYVIEW_TEST_*` hooks described here exist only in a dev-profile build: a shipped binary
+(no `debug_assertions`) honours none of them — a hook set there is ignored, once, with a debug
+line naming what was ignored (`src/config.rs`).
+
 * Without `LAZYVIEW_TEST_DSNS`, every scenario passes with a printed note.
 * Multi-server scenarios need two or three servers in `LAZYVIEW_TEST_DSNS` (every listed server
   is the source once, the next ones in the list are its targets):
@@ -204,10 +208,59 @@ LAZYVIEW_TEST_DSNS=mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest cargo test --tes
   corpus under 8 fixed renamings (`src/analyzer/tests_rename.rs`); the known differences (RI-1 to
   RI-4) run in the ignored `rename_findings`.
 
-Suites in `tests/`: `binlog_stream`, `brutal` (randomized correctness with many overlapping
-views), `cte`, `ddl`, `efficiency`, `exclusive`, `harness_selftest`, `health`,
-`lifecycle`, `migration`, `regressions`, `rename_invariance`, `supervisor`, `targets`,
-`types`, `upsert`, `values`, `view_stats`, `visibility`, `xa`.
+* `LAZYVIEW_TEST_FAIL_IDENTITY=<n>`, `LAZYVIEW_TEST_FAIL_SNAPSHOT=<n>` and
+  `LAZYVIEW_TEST_FAIL_STATE_READ=<n>` (engine settings, for tests only): the first `n` source
+  identity reads of a start, the first `n` consistent-snapshot position reads of a fence, and the
+  first `n` startup reads of `_lazyview_state` fail with a transient error — the stand-ins for a
+  connection blip on those reads. Each read is retried, so the exact fence survives and only an
+  exhausted retry falls back to `LAZYVIEW_VISIBILITY_DELAY_MS`.
+* `LAZYVIEW_TEST_UNDECODABLE_ROWS=<n>` (an engine setting, for tests only): the first `n` rows the
+  reader delivers are handled as undecodable, the stand-in for an event this build cannot decode
+  (the `events_undecodable` and `stream_reconnect_undecodable` paths).
+* `LAZYVIEW_TEST_LAG_HOLD_BYTES=<bytes>`, `LAZYVIEW_TEST_LAG_TARGET_BYTES=<bytes>` and
+  `LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES=<bytes>` (engine settings, for tests only): the byte budgets
+  of the lag hold — all behind targets together, one behind target, and the catch-up-build buffer
+  of lagging targets — instead of the values derived from `LAZYVIEW_MEMORY_BUDGET_BYTES`, so a
+  test can drive a target past the lag bound and see what that costs.
+* `LAZYVIEW_TEST_LOCK_DSN=<dsn>`: the endpoint the leadership lock's own session opens (default:
+  the metadata connection's server). `LAZYVIEW_TEST_LOCK_WAIT_S=<s>` lowers the 60 s table-lock
+  wait the engine's sessions set for themselves.
+* `LAZYVIEW_TEST_ENGINE_BIN=<path>`: the `lazyview` binary the integration suites drive as their
+  own process — the engine-as-process harness (health port, `/startupz`/`/readyz` waits, a
+  Prometheus-text reader, CPU/RSS from `/proc`, real signals). Default: the binary cargo just
+  built for this run; a missing candidate is refused rather than a stale one being used. Engine
+  logs stream to files under `tmp/out/test-logs/<schema>/`. With `LAZYVIEW_TEST_ENGINE_USER` set to
+  `<user>:<pass>`, the engine's own connections run as that account instead of the harness's — CI
+  uses the [server-setup](server-setup.md) account, so setup and oracle queries stay admin while
+  the engine's writes cross the fence as a pod's would.
+* `LAZYVIEW_TEST_KEEP_LOGS=1` keeps the engine-as-process runs' log dirs (evidence, deleted after
+  a successful run by default); `LAZYVIEW_TEST_SKIP_SETUP=1` leaves the test schema untouched by
+  the harness's setup step, for tests that drive the two runs themselves.
+* `LAZYVIEW_TEST_PG_DSNS=<label>=<postgres://…>,...` (for example
+  `pg16=postgres://lv:lv@127.0.0.1:35432/lvtest`) names the PostgreSQL servers the target
+  scenarios use — never `LAZYVIEW_TEST_DSNS`, which is the source list. Without it the pg legs
+  print a skip note; `LAZYVIEW_TEST_REQUIRE_PG=1` turns the missing server into a failure (CI
+  sets it). `docker-compose.test.yml` carries the services `pg14`–`pg19` (host ports
+  35431–35434, 35436, 35437) that CI wires here.
+* `LAZYVIEW_TEST_BINLOG_DSN`, `LAZYVIEW_TEST_QUERY_DSN` and `LAZYVIEW_TEST_META_DSN` (each also as
+  the usual `_HOST`/`_PORT`/`_USER`/`_PASSWORD`/`_TLS` set): per-role source endpoints — the
+  binlog dump, the reads and the metadata connection each go to a server of their own when set
+  (unset: `LAZYVIEW_DSN`, nothing extra opened). The network tests cut one link alone with them.
+
+Suites in `tests/`: `bench_throughput` (steady-state throughput per view shape and flavor, the
+real binary as its own process; see below), `binlog_stream`, `brutal` (randomized correctness with
+many overlapping views), `chaos` (network faults on the engine's own connections; see
+[chaos tests](#chaos-tests)), `chaos_recovery` (the real binary killed, and what a recovery costs;
+same section), `cte`, `ddl`, `efficiency`, `exclusive`, `generated_facts`
+(row-image facts of VIRTUAL/STORED generated columns), `harness_selftest`, `health`, `indexes`
+(user-declared secondary indexes and generated columns on view tables), `lifecycle`, `migration`,
+`otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_replication` (the
+PostgreSQL-as-source logical-replication smoke), `regressions`, `rename_invariance`, `soak`,
+`soak_widen` (the soak's `SourceDdl` event in isolation), `source_units` and `target_units` (the
+unit cursors of a whole-view refresh), `supervisor`, `targets` (many targets per view: every
+MySQL-family target is a schema on the one server, the "target down" target is a closed port; the
+PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `types`, `upsert`,
+`values`, `view_stats`, `visibility`, `xa`.
 
 Throughput benchmark:
 
@@ -216,6 +269,85 @@ cargo run --release --example throughput -- --list
 cargo run --release --example throughput -- --dsn mysql://lv:lv@127.0.0.1:33084/bench \
     --scenario join_direct --seconds 30 --writers 8 --batch 50
 ```
+
+Two maintenance tools are examples too, run by hand (the default `cargo test` neither builds nor
+runs them):
+
+```sh
+# drop leftover lvt_* schemas on every server of LAZYVIEW_TEST_DSNS, clear the engine log dir
+LAZYVIEW_TEST_DSNS="mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest" \
+    cargo test --example cleanup_test_schemas -- --exact tool --nocapture
+# print the statements of a workload seed (brutal/crash runs) to tmp/out/workload-<seed>.sql
+LAZYVIEW_DUMP_SEED=<sub-seed> LAZYVIEW_DUMP_BATCHES=150 \
+    cargo test --example dump_workload -- --exact tool --nocapture
+```
+
+`tests/bench_throughput.rs` measures the steady state per view shape and flavor the way a
+deployment runs: the real `lazyview` binary as its own process (`LAZYVIEW_TEST_ENGINE_BIN`), load
+from seeded writers, every rate a delta of the engine's own `/metrics` counters over one measured
+window, CPU and RSS sampled from `/proc` in the harness. After each window the views are compared
+with their oracle by the server (one `COUNT(*)` plus a checksum over the wire, so the harness never
+holds a view). Five shapes, all over the neutral tables `entities`, `items`, `links`, one per
+engine run because the engine's counters are process-global: `simple` (filter and projection of one
+table), `join`, `aggregate` (`GROUP BY` plus a global aggregate), `cascade` (a chained view fed by
+FK cascade deletes) and `setop` (`UNION ALL`, a full-mode view, so its rate is the whole-refresh
+cadence's). An incremental shape may refresh but may not raise `full_rebuilds`. Knobs, all
+optional and all printed in the run header:
+`LAZYVIEW_TEST_BENCH_ROWS` (row budget per window, default 6000), `LAZYVIEW_TEST_BENCH_REPS` (5
+windows per shape, the medians are printed), `LAZYVIEW_TEST_BENCH_WRITERS` (2 concurrent writer
+connections), `LAZYVIEW_TEST_BENCH_SHAPES` (comma list filter), `LAZYVIEW_TEST_BENCH_FULL_MS` (the
+engine's `LAZYVIEW_FULL_REFRESH_MS`, to measure the cadence-bound rate),
+`LAZYVIEW_TEST_BENCH_MIN_WINDOW_S` (5: the shortest window that counts), `LAZYVIEW_TEST_BENCH_PIN`
+(a `taskset` cpu list the run pins), `LAZYVIEW_TEST_BENCH_JSON=<file>` (write the measured windows
+as JSON). The PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a note without it.
+
+### Chaos tests
+
+The network-chaos suite (`cargo test --test chaos`) runs the engine against the same test servers
+as the integration suites with every **engine** connection routed through a
+[Toxiproxy](https://github.com/Shopify/toxiproxy) proxy, so a test can cut, slow or fragment one
+connection in the middle of a stream, a result set or a write. The workload writers and the oracle
+read the servers directly: only the engine's own links are faulted, which keeps it clear which
+side of the fence a finding belongs to.
+
+Toxiproxy is a stateless container in `docker-compose.test.yml` under its own `chaos` profile —
+the default stack does not depend on it. One daemon serves the whole host (its API and proxy port
+band published on loopback only); the harness never starts a container, and every proxy is named
+`lv_<schema>_<role>` and deleted when the test ends. The suite is opt-in like `tests/exclusive.rs`:
+
+```sh
+scripts/test-servers.sh compose up --chaos mysql84    # the servers + the toxiproxy daemon
+LAZYVIEW_TEST_TOXI=127.0.0.1:18474 cargo test --test chaos
+```
+
+Without `LAZYVIEW_TEST_TOXI` every chaos test prints the harness's skip note and passes, so jobs
+without a container never run it. `LAZYVIEW_TEST_TOXI_HOST` names the host the container dials
+back to when it is reachable under another name (default `host.docker.internal`), and
+`LAZYVIEW_TEST_TOXI_UPSTREAM` / `LAZYVIEW_TEST_TOXI_PG_UPSTREAM` point a proxy's upstream at a
+server outside the compose network — the tarball mode of `scripts/test-servers.sh`, e.g.
+`host.docker.internal:33084`. The faults arm one upstream per cell, so a CI chaos cell starts one
+server plus the daemon; CI runs the suite on every flavor, on the comprehensive tier only, and
+`scripts/chaos-gate.sh` fails the step on any failure `tests/chaos-known-red.txt` does not list
+(the plain integration shards are gated the same way, on `tests/integration-known-red.txt`).
+
+`tests/chaos_recovery.rs` (`cargo test --test chaos_recovery`) is the kill-and-recover suite of the
+same family: it kills the **real binary** instead of simulating a crash inside the test process and
+measures what a recovery costs — boot, lock wait, streaming, caught up — as a `MEASURED` line
+per kill and p50/p95/max per mode. Three modes: `SIGKILL` at seeded points across the whole
+lifecycle, plus a crash loop of `LAZYVIEW_TEST_RECOVERY_LOOP` (5) kills each landing during the
+previous recovery; `SIGSTOP`, a host that dies without closing a socket, with the replacement
+starting while the frozen old process still holds its connections (the lock's lease
+`LAZYVIEW_LOCK_LEASE_MS` and the fence decide the takeover, and the old process must write
+nothing); and a toxiproxy `reset_peer` on the engine↔source link while a flush is in flight.
+What is asserted after every kill is correctness, not duration — durations get budgets once the
+nightly distribution exists: the views are exact against their own definitions (no lost and no
+duplicated row), no incrementally-maintained view fell back to a rebuild (a whole-view refresh is
+allowed), and the saved position advances on every crash-loop cycle.
+`LAZYVIEW_TEST_RECOVERY_KILLS` sizes each loop (3, the nightly runs 20). The `reset_peer` mode needs
+`LAZYVIEW_TEST_TOXI`, the kill with a PostgreSQL target needs `LAZYVIEW_TEST_PG_DSNS`. CI runs the
+suite on the comprehensive tier: the MySQL-only kills in the flavor's chaos cell, the two-target
+kill in the PostgreSQL-target job, the daemon-free kills in the plain shards — under
+`LAZYVIEW_TEST_STRICT=rec_`, so a skip there counts as a failure.
 
 ### Running the soak (the release gate)
 
@@ -247,6 +379,15 @@ mode). The long run pre-flights and refuses when its throwaways are not running,
 `lvtmp-soak-*` containers, and never holds the heavy-suite lock while it runs — only around the
 pre-flight, so a multi-hour soak does not block the suites. Set
 `LAZYVIEW_TEST_SOAK_CONTAINERS=` to run the long mode with no container chaos, on one server.
+The run's shape comes from the environment too, each with the default the soak plan uses:
+`LAZYVIEW_TEST_SOAK_HOURS` (48) or `LAZYVIEW_TEST_SOAK_MINUTES=<5..=4320>` for the length,
+`LAZYVIEW_TEST_SOAK_TPS` (40) and `LAZYVIEW_TEST_SOAK_WRITERS` (4) for the load,
+`LAZYVIEW_TEST_SOAK_SEED` (decimal or `0x` hex) to replay the seed a failing run printed,
+`LAZYVIEW_TEST_SOAK_CHECK_S` (300; the smoke uses 60) for the interval of the correctness checks,
+`LAZYVIEW_TEST_SOAK_RSS_SLOPE_MIB_H` (64) for the leak bound over the run's second half,
+`LAZYVIEW_TEST_SOAK_CHAOS_PER_H` (4) for the rate of chaos events, and
+`LAZYVIEW_TEST_SOAK_TOXI=1` to draw the network-fault kind into the long mode's schedule (it needs
+the toxiproxy daemon as well).
 
 Every run writes its log, `summary.txt` and `DONE` (`ALL_OK`, or `FAILED <check>`) into its own
 directory under `tmp/out/lvs-soak/runs/` (`<utc>-smoke-<flavor>`, `<utc>-long-<hours>h`), and prints
@@ -328,32 +469,100 @@ one at a time (as CI runs them), merged and exported with `llvm-profdata` / `llv
 
 Workflows in `.github/workflows/`:
 
-* `ci.yml` runs lint, unit tests, the integration matrix (every service of
-  `docker-compose.test.yml`, one server per job: the thirteen blocking servers (and one more
-  `mariadb1011` job with `LAZYVIEW_SUPERVISOR=off`), plus the one pre-release with
-  `continue-on-error`, which only annotates the run when it fails; the tier
-  (LTS, GA, AWS-only, pre-release) is in each job's title), `integration-multi`
-  (the multi-server scenarios against `mysql84`, `percona97` and `mariadb130` together, with
-  `LAZYVIEW_TEST_REQUIRE_MULTI=1`; the single-server jobs set it to `0`) and the image smoke and
-  end-to-end tests on every pull request, `v*` tag and `workflow_dispatch`. A push to `main` runs
-  only lint, unit, e2e and the matrix's `mysql84` default-supervisor entry: landing is fast-forward
-  only, so the pushed commit is exactly the PR head whose pull request run just went green on the
-  same tree, and repeating the other 14 flavors and `integration-multi` there would double the
-  runner load of every landing. The `mysql84` entry stays because it alone writes the shared
-  `integration` rust-cache (its `save-if`) that the pull request runs restore. The servers run with
-  the durable defaults (no `docker-compose.local.yml`).
-* The two bounded soak jobs at the bottom of `ci.yml`: `soak-pr`, a 5-minute smoke on `mysql84`,
-  runs on every pull request as a check of its own; `soak-smoke`, the 30-minute smoke on `mysql84`
-  and `mariadb1011`, runs on the nightly and on a manual run. Both are strict: a soak that skipped
-  fails the job. The long soak is not a CI job — GitHub Actions have time limits, so it runs
-  locally as the release gate ([running the soak](#running-the-soak-the-release-gate)).
+* `ci.yml` classifies every run in its `scope` job and the other jobs only read the result:
+  * a **docs-only pull request** (every file under `docs/`, or a `*.md` outside `.claude/` and
+    `.github/`) runs `lint` and `unit tests` and nothing else — minutes. Config, the guard
+    definition and the workflows are not prose: a PR touching them runs as code. There is no
+    workflow-level path filter, so `unit tests` reports on every pull request (a required check
+    that never reports blocks the merge forever).
+  * a **draft pull request** runs only the fast jobs — `lint`, `helm`, `build-tests`, `unit
+    tests`, `deny`, `features`: no server, no container (a draft builds too, so `unit tests` runs
+    from that artifact). Marking the PR ready (`ready_for_review`) starts the heavy set; `ci.yml`
+    is the only workflow that triggers on pull requests at all.
+  * a **ready pull request** runs the FAST tier: the integration cells of the latest LTS of each
+    family (`mysql97`, `percona97`, `mariadb123`: one 3-server group, binary shards A–E) without
+    the slow tests of `tests/slow-tier.txt`, and the PostgreSQL target on the newest GA major.
+    The fast tier has no chaos cell at all (`scripts/ci-cells.sh`): the chaos binary runs on the
+    comprehensive set only.
+  * the label **`ci:full`** on a pull request runs the comprehensive set on its branch before
+    merge: `ci-full-label.yml` dispatches `ci.yml` for it, because a trigger cannot be filtered by
+    label (`labeled` inside `ci.yml` would start a run for every label, and a run that skips its
+    jobs leaves skipped check-runs on the head). Any other label starts only that workflow, whose
+    one job is skipped.
+  * a **push to `main`, a `v*` tag or a manual run** gets the COMPREHENSIVE set: every supported
+    flavor with the slow tier included, the chaos binary on every flavor (one cell each), the
+    multi-server job, every PostgreSQL grid, the image. Concurrency is per workflow and ref: the
+    next push to a pull request's branch cancels its in-flight run, a run of `main` is never
+    cancelled — one goes, at most one waits, and a newer merge replaces the waiting run.
+* The integration matrix builds once (`build-tests`; the unit tests run from the same artifact,
+  so a run compiles the test profile once) and then runs only cells: (server group × binary
+  shard), each cell downloading the test binaries, starting its group's servers with one
+  `docker compose up` and executing its shard against all of them. `scripts/ci-cells.sh` is the
+  one definition of both cell sets — 5 cells on a PR, 33 on a push (18 group cells including
+  the advisory and the `LAZYVIEW_SUPERVISOR=off` legs, plus one chaos cell per flavor).
+  `integration-multi` runs the multi-server scenarios against `mysql84`, `percona97` and
+  `mariadb130` together (`LAZYVIEW_TEST_REQUIRE_MULTI=1`). Failures are gated by
+  `scripts/chaos-gate.sh`: an unlisted FAILED test fails the step; a test listed in
+  `tests/chaos-known-red.txt` / `tests/integration-known-red.txt` passes the step and shows in
+  the job summary with its issue — and a listed test that PASSES fails the step until its line is
+  removed, so a declared red cannot outlive the issue that justified it (the gate's own parser is
+  checked by `--self-test` in the lint job).
+* The PostgreSQL jobs: `integration-pg` (every supported major as a TARGET on the baseline
+  source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the daemon),
+  `integration-pg-multi` (every MySQL-family source against the baseline target `pg16`) and
+  `integration-pgsrc` (PostgreSQL as a SOURCE, every major, plus the logical-replication smoke).
+* The high-availability lanes prove the resume-by-GTID path on real topologies — the compose
+  services behind the `cluster` profile, which `scripts/test-servers.sh` and a plain
+  `docker compose up` never start: `failover-async` (an async pair per flavor — `mysql84` and
+  `mariadb114`: can the reader resume when the source is swapped for its replica, and does the
+  saved GTID state cover it?), `galera114`, `pxc84` and `gr84` blocking, `gr84-mp` (multi-primary
+  GR) and `galera114-rsu` (RSU/IST churn) advisory — the nightly runs them, a manual run only
+  with the `long_soak` box. The `cluster-changes` path-filter job brings the lanes up on a PR that
+  touches that path (the source, binlog and engine readers, the saved position, the lock, the
+  fence, the config, and the compose test stack and `ci.yml` themselves, whose steps these lanes
+  are the proof of); a push runs all of them unconditionally, so a filter never hides a red lane
+  from main.
+* The supply chain gates images and releases and is never advisory: `deny` runs cargo-deny
+  (RustSec advisories plus a licence allow-list) over the whole `Cargo.lock`, the optional-feature
+  trees included, where each known exception is a line in `deny.toml` with a written reason;
+  `scan-image` runs Trivy over the built runtime image (`--severity HIGH,CRITICAL
+  --ignore-unfixed --exit-code 1`: what a rebuild can remove). Both tools are pinned to an exact
+  version and sha256, never a floating tag. `features` builds and unit-tests the optional cargo
+  features (`roaring`, `aws-secrets`), so no part of the lockfile ships untested, and `lint`
+  clippy-checks both features over all targets (`-D warnings`).
+* `ci-ok` is the ONE aggregate check a branch ruleset requires: it reports on every pull request
+  — docs-only, draft, fast tier, `ci:full` — and reads the results of every job a PR can run
+  (advisory legs are `continue-on-error` and report success).
+* `nightly.yml` calls `ci.yml` on the schedule (02:17 UTC), where only the soak jobs run — every
+  push already ran the comprehensive set on that very commit: `soak-smoke`, the 30-minute smoke
+  on `mysql84` and `mariadb1011`, and `report`, which opens or updates the one open issue
+  labelled `nightly` after a failed nightly. `soak-pr`, a bounded 5-minute smoke on `mysql84`,
+  runs as a check of its own on pushes and `ci:full` pull requests. Both soaks are strict: a
+  soak that skipped fails the job. The long soak is not a CI job — GitHub Actions have time
+  limits, so it runs locally as the release gate
+  ([running the soak](#running-the-soak-the-release-gate)).
+* `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
+  offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
+  end-to-end run.
+* The managed-database test stacks live under `deploy/cloud-test/` (the weekly managed matrix,
+  owner-side infrastructure — no workflow of a pull request or a push runs it). `aws/` is a CDK
+  app: private, encrypted RDS instances of the MySQL, MariaDB and PostgreSQL families, the
+  Multi-AZ and Aurora variants, the engine parameter groups and the Secrets Manager secret, on a
+  VPC whose Fargate task runs the suites — the databases keep no public endpoint, which is the
+  surface this matrix exists to measure the absence of. `gcp/` is Terraform (`.terraform-version`
+  pinned): Cloud SQL for the MySQL lines and for every supported PostgreSQL major, each of them
+  both a target and a WAL-decoded source, with the settings lazyview requires carried as Cloud SQL
+  database flags, and a promotable standby in a second zone for the failover lane.
 * Every image is built and tested before it is pushed: `--version`, exit code `2` without
   configuration, user `65532`, no shell and the healthcheck, on both architectures (arm64 under
   QEMU). An end-to-end run of `docker-compose.example.yml` against MySQL 8.4 (amd64) follows.
 * `publish-image.yml` is called by `ci.yml`. Pushes to `main` publish `edge` once lint, unit and
-  end-to-end tests pass. `v*` tags publish a release, which additionally needs the integration
-  tests on the thirteen blocking servers and `integration-multi` (the advisory pre-release cannot
-  block it). Pull requests never get registry credentials and never push.
+  end-to-end tests pass (the integration jobs run alongside, not required). `v*` tags publish a
+  release, which additionally needs the integration matrix (`scripts/ci-cells.sh full` is its one
+  definition; a cell blocks the release unless its `advisory` flag is set, which makes it
+  `continue-on-error` — today the four `mariadb132-pre` group cells and that group's chaos cell),
+  `integration-multi` and the supply-chain gate (`deny` +
+  `scan-image` + `features`). Pull requests never get registry credentials and never push.
 * `ghcr-cleanup.yml` deletes untagged images and `sha-*` images beyond the newest 20. It runs
   after each publish, daily, and on demand (dry run by default). It never touches the platform and
   attestation manifests of kept multi-arch images.

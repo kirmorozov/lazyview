@@ -8,7 +8,8 @@
 > the counters and per-pool gauges of §5 that fixed limits maintain. Not implemented yet:
 > pipelining (§3: the flush still runs inline; the binlog is read ahead into a bounded queue
 > meanwhile, but its events are processed only after the flush), the adaptive
-> limiter (§4, §4.4), `LAZYVIEW_STALE_AFTER_MS` (parsed, no effect), parallel lookups and the
+> limiter (§4, §4.4), `LAZYVIEW_STALE_AFTER_MS` (no such setting exists: the engine never asks for
+> it, so setting it changes nothing), parallel lookups and the
 > fault proxy of §7. `tests/supervisor.rs` covers §7 tests 1, 3 and 5 without a proxy (row locks
 > slow writes down and time them out). A prototype of the limiter against a simulated server
 > showed two problems to solve first: rounds of 4 operations / 50 ms are too noisy (at 10 %
@@ -163,7 +164,7 @@ admission, then reads, then (§3) the binlog loop.
 | `LAZYVIEW_MAX_TARGET_CONCURRENCY` | `4` | write pool size per target (incl. `source`); override `LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY` |
 | `LAZYVIEW_MAX_INFLIGHT_ROWS` | `200000` | row admission budget (§4.5) |
 | `LAZYVIEW_CPU_WORKERS` | `min(4, max(1, cores/4))` | concurrent off-reactor diffs |
-| `LAZYVIEW_STALE_AFTER_MS` | `300000` | a view failing this long stops holding back the saved position (§6, I2) |
+| `LAZYVIEW_STALE_AFTER_MS` | — | **removed** (nothing read it). What holds the saved position back is each maintained version's own floor instead: a definition change not reconciled yet, the changes the live version owes its table, an id the dedup core holds, the images remembered for a lookup, a behind target, a build in flight (`FloorPin`, `floor_pins_of` in `src/engine.rs`) — and a view in `error` is skipped by the whole scan, so it holds nothing back |
 
 Code constants, documented in `supervisor.rs`: L0 = 2, band 1.3/1.8, tolerance 1.5, decrease factors
 0.5/0.75, 24 sub-windows of 5 s, min chunk 100, offload at 4096 rows / 64k datums, 3 retries, 50 ms backoff.
@@ -232,8 +233,8 @@ pipelining adds only binlog reading. Overload never escalates to a rebuild.
 * Mixed op sizes at constant load cause no decrease; permit debt never cancels ops; random UnitSets chunk
   disjointly and completely for every P; random cuts / failures / XA keep the position monotone, ≤ min floor.
 
-**Integration tests** (to be added as `tests/supervisor.rs`, all flavors in `LAZYVIEW_TEST_DSNS`, databases `sup_*`; every
-case ends with the oracle matching):
+**Integration tests** (`tests/supervisor.rs`, all flavors in `LAZYVIEW_TEST_DSNS`, databases
+`sup_*`; every case ends with the oracle matching):
 1. Seeded random workload: 6 views, 2 targets, `LAZYVIEW_QUERY_CHUNK=7`, windows 0 / 200 ms, all three modes;
    peak in-flight > 1 (concurrency really happened).
 2. Pipelining: continuous writers while the proxy slows a target; `flushes_overlapped > 0`.
@@ -243,10 +244,16 @@ case ends with the oracle matching):
 6. Caps: `PROCESSLIST` for user `lv`, sampled during a heavy run, stays ≤ the I4 formula per server.
 7. Overload: a user with `MAX_USER_CONNECTIONS 6`; no view errors, `supervisor_decreases > 0`.
 
-CI runs the existing suites in the default (adaptive) mode, plus a matrix leg with `LAZYVIEW_SUPERVISOR=off`.
-**Fault proxy**: `tests/common/proxy.rs` will be an in-process tokio TCP proxy: latency and jitter per
-direction, stall, drop or refuse connections, delay the n-th server packet. A standalone build of the same
-code (`tmp/supproxy/`, local only) will serve the benchmarks.
+CI runs the existing suites in the default (adaptive) mode, plus a matrix leg with
+`LAZYVIEW_SUPERVISOR=off` (the supervisor-off cell, mariadb1011).
+**Fault proxy**: the chaos suites arm network faults through `toxiproxy` (`tests/common/toxi.rs`,
+`ghcr.io/shopify/toxiproxy:2.13.0`, one daemon per host, its API on loopback): the address comes
+from `LAZYVIEW_TEST_TOXI` (CI: `127.0.0.1:18474`), one server's upstream is armed per cell, and the
+suite is opt-in like `LAZYVIEW_TEST_EXCLUSIVE` — without the address every chaos test prints the
+harness's skip line and passes, so a job with no container never runs it. The harness starts no
+container itself: CI's chaos job or `scripts/test-servers.sh compose up --chaos toxiproxy <flavor>`
+does. `tests/supervisor.rs` needs no proxy at all: it slows a target by holding row locks on the
+view tables.
 
 **Benchmarks** (local `tmp/bench.sh`, not in the repository; `EXTRA="--env LAZYVIEW_SUPERVISOR=…"`): off / fixed / adaptive, interleaved,
 ×3 (the host is shared; report medians), on spj_single, join_direct, hot_keys, lookup_fanout, many_views, a

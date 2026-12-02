@@ -347,7 +347,27 @@ deployments are told apart. They fire when:
 * Prometheus scrapes no lazyview target anywhere in the cluster (`LazyviewNotScraped`);
 * no pod streams the binlog for 10 minutes (`LazyviewNotStreaming`);
 * views are in error for 15 minutes (`LazyviewViewsInError`);
-* views have had no live table for 2 h (`LazyviewViewsNotLive`).
+* views have had no live table for 2 h (`LazyviewViewsNotLive`);
+* a view fails every refresh attempt yet keeps its live version and shows `ready`, for longer
+  than the retry backoff can explain (`lazyview_view_refresh_failures >= 3` for 2 min,
+  `LazyviewRefreshFailing`; from the third failure `_lazyview_state.last_error` names the reason);
+* the instance-wide backstop for that: `lazyview_refresh_errors_total` keeps rising across two
+  30-minute windows (`LazyviewRefreshErrors`);
+* a view lags its source while the stream runs — `lazyview_view_source_lag_seconds` above 300 s
+  for 10 min (`LazyviewViewBehindSource`; the threshold is a per-deployment value an overlay
+  overrides together with the engine's cadence knobs);
+* binlog reading keeps getting held by a building view's byte budget (`LazyviewBinlogReadingPaused`
+  across two 30-minute windows; `LazyviewBinlogReadingStuck` at 2 h: a build that never gets
+  applied holds the reader while `/livez` stays green);
+* a target stays past its lag budget for 30 minutes (`lazyview_lag_over_budget_total`;
+  `LazyviewTargetBehind`);
+* views exist but the per-view freshness series is gone for 15 minutes, which blinds every rule
+  above (`LazyviewViewMetricAbsent`); an instance with no definitions at all publishes no per-view
+  series and stays quiet;
+* the reader is stuck on one undecodable event: more than three of those rounds in 5 minutes,
+  sustained 2 minutes (`lazyview_stream_reconnect_undecodable_total`; `LazyviewStreamUndecodable`)
+  — the position stops moving while the loop is alive and `/livez` stays green, and the ERROR line
+  names the event's kind, table and position once per position.
 
 kube-prometheus-stack only picks up ServiceMonitors that carry its `release: <name>` label by
 default. Add the label, or set `serviceMonitorSelectorNilUsesHelmValues=false`.
