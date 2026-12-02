@@ -14,11 +14,12 @@
 //! fed, never where. All four views take the same churn and stay equal to their oracle on every
 //! flavor.
 //!
-//! Measured layouts (PR-1, `tmp/out/lvs-virtual/pr1/facts.md`): MariaDB >= 11.4 logs
-//! UPDATE/DELETE images without generated columns (STORED included) and INSERT images as the
-//! full catalog; the MySQL family logs the full catalog in every image. `TABLE_MAP` always
-//! declares the full catalog width, so the reader tells the layouts apart by the decoded
-//! image width.
+//! Measured layouts (`generated_facts` on the pinned images; the table in
+//! `source::image_layouts`): MariaDB 13.0.2 (and 11.4.13, PR-1's `facts.md`) logs UPDATE/DELETE
+//! images without generated columns (STORED included) and INSERT images as the full catalog;
+//! 11.4.14, 11.8, 12.3, 13.1 and 13.2 and the MySQL family log the full catalog in every image.
+//! `TABLE_MAP` always declares the full catalog width, so the reader tells the layouts apart by
+//! the decoded image width.
 //!
 //! Refusal is unchanged until PR-4 (`source::plan_refusal`): a plan reading a REAL column
 //! positioned after a VIRTUAL one is refused on MariaDB >= 11.4, with a reason naming #7. The
@@ -31,10 +32,10 @@ mod common;
 use anyhow::{ensure, Result};
 use common::*;
 
-/// Whether this server leaves VIRTUAL generated columns out of the row images (issue #7):
-/// MariaDB >= 11.4. The same version gate as `source::plan_refusal` (which refuses a plan
-/// reading a real column after a VIRTUAL one there) and `source::image_layouts` (which offers
-/// the three layouts the reader reconciles).
+/// Whether `source::plan_refusal` (main's refusal of a plan reading a real column after a
+/// VIRTUAL one, until PR-4) applies on this server: MariaDB >= 11.4, its own version gate. The
+/// layouts the reader reconciles, and the layout gate, follow the measured releases instead
+/// ([`writes_base_only_images`]).
 async fn images_leave_out_virtuals(ctx: &Ctx, c: &mut mysql_async::Conn) -> Result<bool> {
     if !ctx.server().is_mariadb() {
         return Ok(false);
@@ -220,6 +221,13 @@ fn a_stored_unit_the_images_leave_out_is_refreshed_by_key() {
                 "UPDATE t SET a = 11 WHERE id = 4",
                 2,
             ),
+            // `s` is in no slot of a base-only image, but `a` is: an UPDATE that keeps `a`
+            // keeps `s`, so nothing is owed — no derivation, no group re-read (r3c, R3).
+            (
+                "UPDATE extra only: nothing owed",
+                "UPDATE t SET extra = extra + 1 WHERE id = 2",
+                0,
+            ),
         ];
         for (what, sql, owed) in steps {
             let (s0, d0) = (eng.stats_of(&db, "v_by_s")?, eng.snapshot());
@@ -254,6 +262,109 @@ fn a_stored_unit_the_images_leave_out_is_refreshed_by_key() {
                 d.image_refusals
             );
         }
+        eng.stop().await?;
+        Ok(())
+    });
+}
+
+/// The MariaDB releases measured to write base-only UPDATE/DELETE images (every generated column
+/// left out, STORED included): 11.4.13 and 13.0.2. The table `source::image_layouts` reads,
+/// pinned here on its own so the test does not trust what it checks. Every other server writes
+/// the full catalog.
+async fn writes_base_only_images(ctx: &Ctx, c: &mut mysql_async::Conn) -> Result<bool> {
+    if !ctx.server().is_mariadb() {
+        return Ok(false);
+    }
+    let v = scalar(c, "SELECT VERSION()").await?.unwrap_or_default();
+    let mut parts = v
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let release = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    Ok(matches!(release, (11, 4, 13) | (13, 0, 2)))
+}
+
+/// No over-refusal (r3c, R1): a select/join view that traces a keyless table by its whole row,
+/// a STORED generated column among the traced parts, is refused only where the server is
+/// measured to write base-only images (no image there names the old row by its key), with an
+/// ERROR naming the view, the table and the column. Everywhere else — MariaDB 11.4 LTS and the
+/// other full-catalog releases included — it is built and maintained exactly, as on main.
+#[test]
+fn a_stored_lineage_key_is_refused_only_where_images_leave_it_out() {
+    scenario("vim_stored_lineage", |ctx| async move {
+        let db = ctx.new_db("vim_stored_lineage").await?;
+        let mut c = db.conn().await?;
+        let base_only = writes_base_only_images(&ctx, &mut c).await?;
+        exec(
+            &mut c,
+            "CREATE TABLE u (id INT PRIMARY KEY, k INT NOT NULL)",
+        )
+        .await?;
+        // No primary or unique key: the view traces `w` by its whole row, `s` included.
+        exec(
+            &mut c,
+            "CREATE TABLE w (a INT NOT NULL, s INT AS (a + 1) STORED, v INT NOT NULL)",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "INSERT INTO u (id, k) VALUES (1, 10), (2, 20), (3, 30)",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "INSERT INTO w (a, v) VALUES (1, 10), (2, 10), (3, 20), (4, 40), (4, 40)",
+        )
+        .await?;
+        let spec = ViewSpec::new(
+            "v_uw",
+            Kind::Incremental,
+            "SELECT u.id, w.v, w.s FROM u JOIN w ON w.v = u.k",
+        );
+        ctx.log(format!("base-only images on this server: {base_only}"));
+        if base_only {
+            ensure_lazyview_table(&mut c).await?;
+            add_views(&mut c, &[spec]).await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            let row = wait_state(&mut c, &mut eng, "v_uw", "error", t_ready()).await?;
+            let why = row.last_error.unwrap_or_default();
+            ensure!(
+                why.contains("#7")
+                    && why.contains("`v_uw`")
+                    && why.contains("`w`.`s`")
+                    && why.contains("key"),
+                "the refusal names issue #7, the view and the traced STORED column: {why}"
+            );
+            eng.stop().await?;
+            return Ok(());
+        }
+        let specs = vec![spec];
+        let (mut eng, _ids) =
+            start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "100")]).await?;
+        verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+        let d0 = eng.snapshot();
+        // `a` moves `s`, a part of the traced key; then the join column, duplicates, a delete
+        // and a change on the other side.
+        exec(&mut c, "UPDATE w SET a = a + 5 WHERE v = 10").await?;
+        verify(&ctx, &mut eng, &db, &specs, "the key's STORED part moved").await?;
+        exec(&mut c, "UPDATE w SET v = 30 WHERE a = 3").await?;
+        exec(&mut c, "INSERT INTO w (a, v) VALUES (9, 20), (9, 20)").await?;
+        exec(&mut c, "DELETE FROM w WHERE a = 4 LIMIT 1").await?;
+        exec(&mut c, "UPDATE u SET k = 40 WHERE id = 3").await?;
+        verify(&ctx, &mut eng, &db, &specs, "after writes").await?;
+        let d = eng.snapshot().since(&d0);
+        ensure!(
+            d.image_refusals == 0 && d.short_row_images == 0 && d.full_rebuilds == 0,
+            "a full-catalog server maintains the view as main does: image_refusals +{}, \
+             short_row_images +{}, full_rebuilds +{}",
+            d.image_refusals,
+            d.short_row_images,
+            d.full_rebuilds
+        );
         eng.stop().await?;
         Ok(())
     });
@@ -693,7 +804,9 @@ fn join_and_cascade_shapes_are_maintained_on_both_routes() {
         // unlogged plans here really are core plans is pinned where the same decision is made,
         // at unit level (`exec::tests::layout_refusal_covers_join_and_cascade_shapes`: the same
         // SQL asserted `Dedup::routed` with a `None` `core_refusal`/`layout_refusal`).
-        let omit_generated = images_leave_out_virtuals(&ctx, &mut c).await?;
+        // The layout gate decides on the measured releases (`source::image_layouts`): only one
+        // measured to write base-only images moves a plan off the core (#460).
+        let omit_generated = writes_base_only_images(&ctx, &mut c).await?;
         let p1 = eng.stats_of(&db, "v_join_prefix")?;
         let s1 = eng.stats_of(&db, "v_join_stored")?;
         let f1 = eng.stats_of(&db, "v_parent_stored")?;
@@ -929,22 +1042,22 @@ fn join_reading_a_child_column_past_its_generated_columns_is_refused_where_image
     });
 }
 
-/// R1 / R4: the shape a cascade map is built for, keyed by a STORED generated column this
-/// server keeps out of its images — a grouped view over the child of a cascading FK. Measured
-/// on mariadb114 and mysql84 the compiler puts this view on the `source` target and no map
-/// reads the generated column, so `Dedup::map_refusal` has no plan to refuse here (the case
-/// that would key a map by such a column is `source::aggregate_no_group`, which has no call
-/// site yet). What the flavors must therefore guarantee is that the route they do take reads
-/// the generated column honestly: the view is built and stays equal to its oracle while
-/// writes move the column's base and while a parent's cascade delete removes child rows the
-/// binlog never logs. The refusal for a map that could not keep such a row is pinned where
-/// the shape exists, in `src/exec.rs`
-/// (`map_refusal_refuses_a_cascade_map_keeping_a_generated_key_or_fk`).
+/// R1 / R4, and r3c (#460): a grouped view over the child of a cascading FK, grouped by the
+/// child's STORED generated `s`. The plan keeps the child's rows in a cascade map that stores
+/// `s` (`MapPlan::cols`), the value a parent's cascade delete names the groups from with no
+/// binlog row event behind it. Where the server is measured to write base-only UPDATE/DELETE
+/// images, no image of the child has a slot for `s`, so no kept row could ever be filled:
+/// `Dedup::map_refusal` refuses the view at setup with an ERROR naming the cascade and the
+/// column (before r3c the map's no-slot arm rebuilt the view from the source after each such
+/// change). On every other server the image is the full catalog: the view is built and stays
+/// equal to its oracle while writes move the column's base and while a parent's cascade delete
+/// removes child rows the binlog never logs (its rebuild count through the writes is logged).
 #[test]
-fn cascade_grouped_by_a_stored_generated_column_is_maintained_where_images_omit_generated() {
+fn cascade_grouped_by_a_stored_generated_column_is_refused_only_where_images_leave_it_out() {
     scenario("vim_map_generated_group", |ctx| async move {
         let db = ctx.new_db("vim_map_generated_group").await?;
         let mut c = db.conn().await?;
+        let base_only = writes_base_only_images(&ctx, &mut c).await?;
         exec(
             &mut c,
             "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
@@ -975,9 +1088,26 @@ fn cascade_grouped_by_a_stored_generated_column_is_maintained_where_images_omit_
             Kind::Incremental,
             "SELECT s, COUNT(*) AS n FROM parts GROUP BY s",
         )];
+        if base_only {
+            ensure_lazyview_table(&mut c).await?;
+            add_views(&mut c, &specs).await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            let row = wait_state(&mut c, &mut eng, "v_parts", "error", t_ready()).await?;
+            let why = row.last_error.unwrap_or_default();
+            ensure!(
+                why.contains("#7")
+                    && why.contains("`parts`")
+                    && why.contains("`s`")
+                    && why.contains("stores"),
+                "the refusal names issue #7, the child and the stored generated column: {why}"
+            );
+            eng.stop().await?;
+            return Ok(());
+        }
         let (mut eng, _ids) =
             start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "100")]).await?;
         verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+        let d0 = eng.snapshot();
         // The generated column's base moves, so every image layout has to answer for the
         // group it belongs to; a parent delete cascades into rows the binlog never logs.
         exec(&mut c, "UPDATE parts SET qty = qty + 1 WHERE id % 2 = 0").await?;
@@ -1002,9 +1132,16 @@ fn cascade_grouped_by_a_stored_generated_column_is_maintained_where_images_omit_
         )
         .await?;
         let s = eng.stats_of(&db, "v_parts")?;
+        let d = eng.snapshot().since(&d0);
         ctx.log(format!(
-            "v_parts: ids_marked={}, ids_absorbed={}, images_absorbed={}, whole_view_refreshes={}",
-            s.ids_marked, s.ids_absorbed, s.images_absorbed, s.whole_view_refreshes
+            "v_parts: ids_marked={}, ids_absorbed={}, images_absorbed={}, whole_view_refreshes={}; \
+             through the writes: full_rebuilds +{}, image_refusals +{}",
+            s.ids_marked,
+            s.ids_absorbed,
+            s.images_absorbed,
+            s.whole_view_refreshes,
+            d.full_rebuilds,
+            d.image_refusals
         ));
         eng.stop().await?;
         Ok(())
