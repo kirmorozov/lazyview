@@ -442,16 +442,18 @@ impl Dedup {
         None
     }
 
-    /// C-01 (#7), R1: why a view whose cascade map keeps a GENERATED column of
-    /// the child must be refused at plan time on a server that logs generated
-    /// columns out of its images. The map's kept rows are read back from the
-    /// child's images (the FK columns and the map key, `accumulate::feed_map_with_image`);
-    /// in a base-only image a generated column is in no slot, so no kept row of
-    /// such a child could ever be trusted — and an UPDATE or DELETE arrives that
-    /// way for EVERY row change, forever. One decision per plan, at plan time,
-    /// with the reason the operator reads in `_lazyview_state`: never a per-row
-    /// fallback deciding a permanent condition. Where every layout is the full
-    /// catalog the check is vacuous, and the view is built.
+    /// C-01 (#7), R1: why a view whose cascade map keeps or stores a column of the child that a
+    /// layout of this server leaves out of its images must be refused at plan time. The map's
+    /// kept rows are read back from the child's images (the FK columns, the map key and the
+    /// stored columns `m.cols`, `accumulate::feed_map_with_image`); in a base-only image a
+    /// generated column is in no slot, so no kept row of such a child could ever be addressed
+    /// or filled — and an UPDATE or DELETE arrives that way for EVERY row change, forever. A
+    /// stored column cannot be derived later either: the map is an in-memory cache filled as
+    /// each event arrives, with no refresh in between. One decision per plan, at plan time,
+    /// with the reason the operator reads in `_lazyview_state`: never a per-row fallback
+    /// deciding a permanent condition. Where every layout is the full catalog (every server not
+    /// measured to compact, `source::image_layouts`) the check is vacuous, and the view is
+    /// built.
     pub(crate) fn map_refusal(plan: &ViewPlan, layouts: &[crate::source::Skip]) -> Option<String> {
         if layouts
             .iter()
@@ -463,18 +465,24 @@ impl Dedup {
             let Some(m) = &c.map else {
                 continue;
             };
-            let Some(&k) = c.child_cols.iter().chain(m.key.iter()).find(|&k| {
+            let omitted = |k: &usize| {
                 c.child_table
                     .columns
                     .get(*k)
-                    .is_some_and(|col| col.generated.is_some())
-            }) else {
-                continue;
+                    .is_some_and(|col| layouts.iter().any(|s| s.omits(col)))
             };
+            let (k, what) =
+                if let Some(&k) = c.child_cols.iter().chain(m.key.iter()).find(|k| omitted(k)) {
+                    (k, "its map key or FK")
+                } else if let Some(&k) = m.cols.iter().find(|k| omitted(k)) {
+                    (k, "a value it stores for its kept rows")
+                } else {
+                    continue;
+                };
             return Some(format!(
-                "cascade `{}` -> `{}` keeps column `{}` of `{}` — its map key or FK — a generated \
-                 column this server logs out of the row images (issue #7): no kept row could be \
-                 read from an image of any layout it logs; the view is refused until #7 is fixed",
+                "cascade `{}` -> `{}` keeps column `{}` of `{}` — {what} — a generated column \
+                 this server logs out of the row images (issue #7): no kept row could be read \
+                 from an image of any layout it logs; the view is refused until #7 is fixed",
                 c.parent.name, c.child.1, c.child_table.columns[k].name, c.child.1
             ));
         }
@@ -2760,5 +2768,42 @@ mod tests {
             why.contains("eid") && why.contains("FK"),
             "the reason names the FK column: {why}"
         );
+
+        // The stored-column arm (`m.cols`): the map stores `qty` (the view groups by it) for
+        // its kept rows; turned STORED generated, no base-only image fills it. Refused at plan
+        // time, so `feed_map_with_image`'s no-slot arm for `m.cols` only meets the window
+        // between an ALTER and the re-plan.
+        let m = plan.cascades[0].map.as_ref().expect("mapped");
+        assert!(
+            m.cols.contains(&2) && !m.key.contains(&2) && !plan.cascades[0].child_cols.contains(&2),
+            "the fixture's map stores `qty` apart from its key and FK: {m:?}"
+        );
+        let mut made = (*plan).clone();
+        let c = &mut made.cascades[0];
+        let mut t = (*c.child_table).clone();
+        t.columns[2].generated = Some(Generated {
+            expr: "(`pid` * 2)".into(),
+            stored: true,
+            deps: Some(vec![0]),
+        });
+        c.child_table = Arc::new(t);
+        let why = Dedup::map_refusal(&made, &LAYOUTS)
+            .expect("a STORED generated column the map stores is in no base-only image");
+        assert!(
+            why.contains("#7") && why.contains("`qty`") && why.contains("stores"),
+            "the reason names the stored column: {why}"
+        );
+        assert_eq!(Dedup::map_refusal(&made, &FULL), None);
+        // A VIRTUAL one is left out by the non-virtual layout too.
+        let mut made = (*plan).clone();
+        let c = &mut made.cascades[0];
+        let mut t = (*c.child_table).clone();
+        t.columns[2].generated = Some(Generated {
+            expr: "(`pid` * 2)".into(),
+            stored: false,
+            deps: Some(vec![0]),
+        });
+        c.child_table = Arc::new(t);
+        assert!(Dedup::map_refusal(&made, &[Skip::None, Skip::NonVirtual]).is_some());
     }
 }

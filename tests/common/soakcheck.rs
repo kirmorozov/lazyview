@@ -17,6 +17,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::soakwork::PacedWriters;
 use super::*;
 
 // ---------------------------------------------------------------------------------------------
@@ -662,11 +663,14 @@ impl Ledger {
     }
 }
 
-/// One check of §4, in the order the breakdown lists them: pause the writers (and let the rows they
-/// had in flight be written), `wait_caught_up_rounds(_, 3)` (`engine.rs:205`), `check_views_targets`
-/// (`oracle.rs:362`), the per-view rebuild rule (F5), the counter budget, the lag sample, the memory
-/// sample, the engine-log scan — then the writers resume. They resume on the failure path too: a
-/// failed check must never leave the load stopped.
+/// One check of §4, in the order the breakdown lists them: pause the writers
+/// ([`PacedWriters::pause`]: every writer has exited when it returns, so nothing writes while the
+/// check reads — the comparison is at convergence, #478), `wait_caught_up_rounds(_, 3)`
+/// (`engine.rs:205`), `check_views_targets` (`oracle.rs:362`), the per-view rebuild rule (F5), the
+/// counter budget, the lag sample, the memory sample, the engine-log scan — then the writers
+/// resume if they were running when the check began. They resume on the failure path too: a
+/// failed check must never leave the load stopped. A writer that failed is the error, before any
+/// check.
 ///
 /// A check fails on an oracle mismatch, on an incremental view with a whole-view refresh (D5: the
 /// only cases that ever pass are a count an event recorded in the ledger, a refresh the engine
@@ -694,14 +698,20 @@ pub async fn quiesce_and_check(
     src: &Db,
     targets: &HashMap<String, Db>,
     specs: &[ViewSpec],
-    writers: &[watch::Sender<bool>],
+    writers: &mut PacedWriters,
     ledger: &mut Ledger,
     attribution: &mut Attribution,
     what: &str,
 ) -> Result<CheckRow> {
-    set_writers(writers, true);
+    let running = writers.running();
+    writers
+        .pause()
+        .await
+        .with_context(|| format!("'{what}': pausing the writers for the check"))?;
     let out = check_once(ctx, eng, src, targets, specs, ledger, attribution, what).await;
-    set_writers(writers, false);
+    if running {
+        writers.resume();
+    }
     out
 }
 
