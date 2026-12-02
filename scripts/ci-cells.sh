@@ -26,8 +26,9 @@
 #   supoff  the supervisor-off cells A-D (mariadb1011, LAZYVIEW_SUPERVISOR=off) + its chaos cell
 #   chaos2  the chaos binary on mysql84 and mariadb1011 (one cell per family)
 #   chaos   the chaos binary on every blocking flavor (12 cells)
-#   soak    the bounded 5-minute soak, mysql84 and mariadb1011
-#   soak30  the 30-minute soak smoke, mysql84 and mariadb1011 (also the nightly's)
+#   soak    the bounded 5-minute soak, mysql84 and mariadb1011 (the only soak a pull request runs)
+#   soak30  the 30-minute soak smoke, mysql84 and mariadb1011: NEVER a pull request's job, it is the
+#           nightly's and a manual run's (self_test rule 6)
 #   pg      the PostgreSQL target on its newest GA major (pg19)
 #   pgall   the PostgreSQL target on every major + its chaos scenarios + every MySQL-family source x pg16
 #   pgsrc   the PostgreSQL source, every major
@@ -37,7 +38,11 @@
 #   full    everything above plus the advisory (pre-release) group and its chaos cells
 # Events: a DRAFT pull request runs base (or none); a READY one runs what its paths select; a PR
 # labelled ci:full, a push to main or v* and workflow_dispatch run full (a push without the 30-minute
-# soak: the nightly runs that on main); the nightly (schedule) runs soak30 only.
+# soak: the nightly runs that on main); the nightly (schedule) runs soak30 only. No pull request runs
+# soak30, not ci:full and not a diff of the soak's own files: the 30-minute smoke is the nightly's on
+# main and a manual run's for a branch (that is what main's `soak-smoke` if said before this map, and
+# rule 6 of the self-test keeps it). #449's first ready run 46774329279 broke this: a CI-only diff
+# selects `full`, `full` read as "soak30 too", and the 30-minute soak's own 3600s cap turned the PR red.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -326,7 +331,8 @@ jobs_of() { # units... -> check names, one per line (advisory ones included, mar
   has "$u" e2e && { job_name e2e; job_name scan-image; }
   if has "$u" cluster; then for j in failover-async galera114 pxc84 gr84; do job_name "$j"; done; fi
   has "$u" soak && for f in $SOAK_FLAVORS; do echo "soak smoke ($f, bounded 5 min)"; done
-  has "$u" soak30 && for f in $SOAK_FLAVORS; do echo "soak smoke ($f)"; done
+  # No soak30 line here on purpose (`--jobs` and `--required` print a PULL REQUEST's checks): the
+  # 30-minute smoke is not one. self_test rule 6 fails if a line like this comes back.
   return 0
 }
 
@@ -374,12 +380,18 @@ scope() {
   local ev=${EVENT:-} draft=${DRAFT:-false} labels=${LABELS:-[]} u files code=true heavy=true full=false soak30=false
   case $ev in
     pull_request)
+      # soak30 stays false for EVERY pull request: ci:full, an unknown path and a diff of the soak's
+      # own files included. The 30-minute smoke is the nightly's (schedule, workflow_call) and a
+      # manual run's, which is how a branch proves it before merge (`gh workflow run ci.yml --ref
+      # <branch>`). main's `soak-smoke` if never named pull_request, so a PR that ran it was this map
+      # inventing a check main does not have -- and that check's own 3600s cap turned #449's first
+      # ready run 46774329279 red on a diff of CI files only. self_test rule 6 keeps it false.
       files=$(cat)
-      if jq -e 'index("ci:full")' <<<"$labels" >/dev/null 2>&1; then u=full; soak30=true
+      if jq -e 'index("ci:full")' <<<"$labels" >/dev/null 2>&1; then u=full
       elif [ -z "$files" ]; then
         echo "::warning title=run scope::the PR's file list is unavailable, so this run takes the full set instead of guessing" >&2
-        u=full; soak30=true
-      else u=$(select_units <<<"$files"); has "$u" soak30 && soak30=true; fi
+        u=full
+      else u=$(select_units <<<"$files"); fi
       ;;
     push) u=full;;                                   # main and v*: the full set; the nightly adds the 30-minute soak
     workflow_dispatch) u=full; soak30=true;;
@@ -416,7 +428,8 @@ explain() {
   echo "## By event"
   echo "- pull_request, draft: base (docs-only: none). No server, no container."
   echo "- pull_request, ready: base + the units its paths select (the map below); an unknown path selects full."
-  echo "- pull_request labelled ci:full, workflow_dispatch: full, the 30-minute soak included."
+  echo "- pull_request labelled ci:full: the full set, WITHOUT the 30-minute soak (no pull request runs it: rule 6 of the self-test)."
+  echo "- workflow_dispatch: the full set WITH the 30-minute soak: this is how a branch proves the smoke before merge."
   echo "- push to main or v*: full without the 30-minute soak."
   echo "- schedule (nightly.yml on main): the 30-minute soak only (soak30), plus the advisory cluster legs."
   echo
@@ -428,8 +441,8 @@ explain() {
   echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + the chaos binary"
   echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
-  echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS"
-  echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS"
+  echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs"
+  echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job `soak-smoke`: the nightly's and a manual run's, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::) + pgsrc_replication on pg14-pg19"
@@ -599,6 +612,48 @@ self_test() {
     ' <(legs) <(printf '%s\n' "$units_jobs") <(invocations) <(printf '%s\n' "$tests"))
     while read -r line; do [ -n "$line" ] && err "$line"; done <<<"$out"
   fi
+  # 6. a pull request never runs a long soak. soak_smoke_30m (30 min) and soak_long (the local release
+  #    gate, scripts/soak.sh long, #424) are not the cells' and not a PR's: shard d's catch-all DOES run
+  #    the soak binary (its `*` leg is `cells`), so the two must stay in the cells' --skip list; no leg
+  #    may hand them to the cells; no unit set a PR can select may name the 30-minute job; the scope job
+  #    may not turn it on for a pull request; and ci.yml's own `if` may not name the event. #449's first
+  #    ready run 46774329279 had all of this open: a CI-only diff selected `full`, `full` read as
+  #    "soak30 too", and the soak's own 3600s cap (`soak smoke (mariadb1011)`) turned the PR red.
+  case " $(cell_suites) " in
+    *" soak "*)
+      local sk; sk=" $(skips) "
+      for t in soak_smoke_30m soak_long; do
+        case $sk in *" --skip $t "*) ;; *) err "shard d's catch-all runs the soak binary but --skips has no --skip $t: a group cell would run it (its real jobs are soak-pr, soak-smoke, and scripts/soak.sh long)";; esac
+      done;;
+  esac
+  for t in soak_smoke_30m soak_long; do
+    legs | awk -v b=soak -v f="$t" '$1 == b && $2 == f { for (i = 3; i <= NF; i++) { if ($i == "none") break; if ($i == "cells") exit 3 } }' \
+      || err "the leg 'soak $t' hands the test to the cells: a group cell would run it (rule 6)"
+  done
+  local us
+  while read -r us; do
+    [ -n "$us" ] || continue
+    local long; long=$(jobs_of $us | grep -E '^soak smoke \(' | grep -v 'bounded 5 min' | paste -sd, - || true)
+    [ -z "$long" ] || err "the unit set [$us], which a pull request can select, gives that run the 30-minute soak ($long): soak30 is the nightly's and a manual run's, never a PR's"
+  done < <( { rules | awk '{ $1 = ""; sub(/^ /, ""); print }'; echo full; echo soak30; } | sort -u)
+  local sc files draft lab
+  for draft in false true; do
+    for lab in '[]' '["ci:full"]'; do
+      for files in $'tests/soak.rs\ntests/common/soakcheck.rs\n.github/workflows/ci.yml\nsrc/engine.rs' ''; do
+        sc=$(EVENT=pull_request DRAFT=$draft LABELS=$lab scope <<<"$files" 2>/dev/null) \
+          || die "--scope failed inside the self-test"
+        grep -qx 'soak30=false' <<<"$sc" \
+          || err "scope gave a pull request the 30-minute soak (draft=$draft labels=$lab files='$(tr '\n' ' ' <<<"$files")'): $(grep -E '^soak30=' <<<"$sc" || true)"
+      done
+    done
+  done
+  local sm_if; sm_if=$(awk '
+    !done && /^  soak-smoke:[[:space:]]*$/ { f = 1; next }
+    f && /^  [^ #]/ { done = 1; next }
+    f && !done && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; done = 1 }' "$CI_YML")
+  [ -n "$sm_if" ] || err "ci.yml's soak-smoke job has no if: the self-test cannot read which events run it"
+  case $sm_if in *pull_request*) err "ci.yml's soak-smoke if names pull_request ($sm_if): the 30-minute smoke is the nightly's and a manual run's";; esac
+  case $sm_if in *schedule*workflow_call*) ;; *) err "ci.yml's soak-smoke if must keep the nightly, schedule and workflow_call: '$sm_if'";; esac
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }

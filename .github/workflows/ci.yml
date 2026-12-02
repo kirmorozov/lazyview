@@ -16,7 +16,10 @@ name: ci
 #                             and replication code every blocking flavor; tests/chaos.rs the chaos binary on
 #                             every blocking flavor; the shared harness every flavor + the bounded soak;
 #                             docs nothing heavy. Marking a PR ready (ready_for_review, in `on:`) starts it.
-#   ci:full label, workflow_dispatch -> the COMPREHENSIVE set, the 30-minute soak included.
+#   ci:full label, workflow_dispatch -> the COMPREHENSIVE set. workflow_dispatch also runs the
+#                             30-minute soak (that is how a branch proves it before merge); a pull
+#                             request never runs it, ci:full included: the nightly runs it on main
+#                             (scripts/ci-cells.sh rule 6).
 #   push (main, v*)        -> the comprehensive set without the 30-minute soak (the nightly runs that on main):
 #                             every supported flavor in the group cells with the slow tier included, the
 #                             chaos binary on EVERY flavor (one cell each), multi-server, every PostgreSQL
@@ -61,8 +64,9 @@ name: ci
 # The soak jobs (bottom of the file) are the two bounded soaks: `soak-pr`, a bounded 5-minute smoke
 # on mysql84 and mariadb1011, runs on pushes, ci:full and the pull requests whose paths select it (a
 # check per flavor, so its log shows soak_smoke_30m passing for real); `soak-smoke` (30 minutes,
-# mysql84 + mariadb1011) runs for the nightly, a manual run, ci:full and the pull requests whose paths
-# select it (tests/soak.rs, tests/common/soak*), and `report` opens or updates the one open issue
+# mysql84 + mariadb1011) runs for the nightly and a manual run only: no pull request runs it, not
+# ci:full and not a diff of tests/soak.rs or tests/common/soak* (scripts/ci-cells.sh rule 6), and
+# `report` opens or updates the one open issue
 # labelled `nightly` after a failed nightly. The nightly is nightly.yml calling this workflow on the schedule: the schedule event then
 # runs the soak jobs only (every regular job skips), because a push to main has already run the
 # full set on this very commit (#236) and the nightly adds only what that push does not run. The
@@ -221,6 +225,11 @@ jobs:
             echo "### run scope"
             echo "event \`$EVENT\` draft=${DRAFT:-false}: $(grep -E '^(units|code|heavy|full|pg|multi|pgsrc|e2e|soak|soak30|cluster)=' <<<"$out" | tr '\n' ' ')"
             echo "$(jq 'length' <<<"$(sed -n 's/^cells=//p' <<<"$out")") integration cells"
+            # `units` may name soak30 (the map routes the soak's own files there) while no check of this
+            # run is the 30-minute smoke: say so, so nobody waits for a job a pull request never gets.
+            if grep -q '^soak30=false$' <<<"$out" && grep -E '^units=' <<<"$out" | grep -q soak30; then
+              echo "\`soak30=false\`: the 30-minute soak is not a pull request's check, the nightly and a manual run run it (scripts/ci-cells.sh rule 6). The bounded 5-minute soak is the PR's."
+            fi
             if [ -n "$files" ]; then
               echo '<details><summary>how each changed path routes (scripts/ci-cells.sh)</summary>'; echo; echo '```'
               while read -r f; do [ -n "$f" ] && printf '%s -> %s\n' "$f" "$(scripts/ci-cells.sh --select "$f")"; done <<<"$files"
@@ -3195,7 +3204,8 @@ jobs:
   # strict mode (tests/common, from the tests-strict-targets PR), so a skipped soak scenario
   # fails the job instead of printing a green SKIP line. soak-pr (bounded) runs where the scope
   # selects it; soak-smoke (30 minutes) is the nightly's (nightly.yml calls this workflow on the
-  # schedule), a manual run's, ci:full's, and a PR's whose paths select it. Both are bounded: the
+  # schedule) and a manual run's: NEVER a pull request's, not ci:full and not a diff of the soak's own
+  # files (scripts/ci-cells.sh rule 6 keeps it that way). Both are bounded: the
   # long soak (tests/soak.rs soak_long) runs locally, not here (see the header). ----
 
   soak-pr:
@@ -3338,8 +3348,11 @@ jobs:
     # test's 30-minute margin, then the build and the server start inside the 75-minute job.
     name: soak smoke (${{ matrix.flavor }})
     # The nightly (schedule / workflow_call: `scope` is skipped there, hence !cancelled() and not the
-    # default success()), and every run whose scope selects it: workflow_dispatch, ci:full, and a ready
-    # PR whose paths select soak30 (tests/soak.rs, tests/common/soak*).
+    # default success()), and a manual run, which is how a branch proves the smoke before merge.
+    # NEVER a pull request: not ci:full and not a diff of the soak's own files. `scope` keeps soak30
+    # false for every pull_request (scripts/ci-cells.sh rule 6 fails the map if it ever stops doing
+    # that). #449's first ready run 46774329279 ran this job on a CI-only diff because the unit set
+    # `full` was read as "soak30 too", and the soak's own 3600s cap turned the PR red.
     needs: scope
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_call' || needs.scope.outputs.soak30 == 'true') }}
     runs-on: ubuntu-24.04
@@ -3432,8 +3445,9 @@ jobs:
     # run's tier: docs-only, draft, fast). `scope`, `lint` and `unit tests` must have SUCCEEDED, so a
     # run whose gate jobs never ran cannot read green. Advisory matrix legs are continue-on-error and
     # already report success; the known-red gate inside the cells already turns declared reds into
-    # success; publish/release/report are not here (not part of a PR's verdict). soak-smoke is: a PR
-    # whose paths select the 30-minute soak (and ci:full, and a manual run) is judged on it.
+    # success; publish/release/report are not here (not part of a PR's verdict). soak-smoke is here for
+    # the runs that have it (a manual run): on a pull request it is always skipped, because no PR runs
+    # the 30-minute soak (scripts/ci-cells.sh rule 6), and skipped passes.
     # The four contractual cluster lanes ARE here (this PR): they are jobs a PR can run -- the path
     # filter's own `if` decides -- and under a ruleset that requires only this check, a lane left out of
     # the list could report a failure nobody has to act on, which is exactly what "blocking" must not
