@@ -3050,19 +3050,30 @@ async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option
 /// What the view operates without is a record — `_lazyview_state.pending_indexes`, `/stats` and the
 /// per-view gauge — beside the failed list of #278 PR-1.
 ///
-/// The seam this pins is the resume pass ([`Engine::try_resume`]), the one place the live pass's two
-/// protections did not reach:
+/// The seam this pins is the resume pass ([`Engine::try_resume`]), the one index pass that had
+/// neither of the live pass's two protections:
 ///
-/// * **The record.** It names the indexes the online pass owes the table, and it is written BEFORE
-///   the `ALTER` is sent — while the statement waits for the table's exclusive metadata lock the
-///   engine cannot read the table to find out (its read queues behind that pending lock), so
-///   asking afterwards is asking a question that has no answer. A test that polls the row from
-///   before the start sees `pending` and `ready` together, which is the promise.
-/// * **The connection.** The pass runs on the DDL connection of its own ([`Engine::decl_conn`],
-///   whose session waits `MDL_WAIT_S` = 2 s), not on the flush thread's write connection, whose
-///   session pays the general `lock_wait_timeout` (`Config::lock_wait_s`, 60 s here). On the shared
-///   connection one parked `ALTER` at startup held the whole service from serving for the length of
-///   that wait — leg (c) is that measurement, and it is the leg that is red without the fix.
+/// * **The record — the promise this case is red without.** It names the indexes the online pass
+///   owes the table, and it is written BEFORE the `ALTER` is sent: while the statement waits for
+///   the table's exclusive metadata lock the engine cannot read the table to find out (its read
+///   queues behind that pending lock), so asking afterwards is asking a question that has no
+///   answer. A poller that samples from before the restart sees `pending` and `ready` together,
+///   which is the promise; without the feature the column does not exist and the sample says so.
+/// * **The service.** Leg (c) is the ruling's guard: one parked `ALTER` at startup must never keep
+///   the whole service from answering, and it must not die on the wait. It is a guard and not the
+///   discriminator — `converge`'s own [`target::decls`] `mysql_apply` already sent `SET SESSION
+///   lock_wait_timeout = MDL_WAIT_S` (2 s) before the statement, so even on the shared write
+///   connection the wait was capped at 2 s: the resume measured here served 2.3 s after the spawn
+///   with or without the change (`MEASURED RPR (c)`, printed).
+/// * **The connection.** The pass now runs on the DDL connection of its own ([`Engine::decl_conn`],
+///   [`target::decls::prepare_session`]), the live pass's connection. What that buys is not a
+///   shorter wait — see above — but that neither the wait nor the session it lowers is the writer's:
+///   `prepare_session` sets `lock_wait_timeout` once at connect so the pass's *reads* are bounded
+///   too, and an `ALTER` sent on the flush thread's write connection made the write session the one
+///   left with a 2 s lock wait and sat on the connection the target's batches write with. No
+///   observable here separates the two (a session's variables belong to its connection), so this
+///   half is the structure plus `idx_mdl_wait_does_not_stall_writes`, which measures the same
+///   connection rule for the live pass by the writes that keep flowing while a pass is parked.
 ///
 /// The device is the MDL case's (an idle transaction on the view table), held here across a restart
 /// so the resume pass's `ALTER` is provably in flight and provably stuck while every assertion
@@ -3071,13 +3082,16 @@ async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option
 #[test]
 fn idx_resume_pending_record_keeps_ready() {
     scenario("idx_resume_pending_record_keeps_ready", |ctx| async move {
-        // The general session lock wait of the engine's own connections, and the budget leg (c)
-        // gives the service to come up with the blocker parked. The fixed pass waits `MDL_WAIT_S`
-        // (2 s, src/target/decls.rs) on a connection of its own and serves a few seconds after the
-        // spawn; the bug waits out the 60 s general wait on the write connection with the flush
-        // thread stopped. 40 s separates the two by more than a loaded host's jitter.
+        // The general session lock wait of the engine's own connections (the config's default,
+        // named here so a harness that sets the variable elsewhere cannot move the numbers), and
+        // the budget leg (c) gives the service to come up with the blocker parked: the pass's own
+        // wait is `MDL_WAIT_S` (2 s, src/target/decls.rs) and a boot of this shape measured 2.3 s,
+        // so 20 s is the same promise with a loaded host's jitter on top.
         const LOCK_WAIT_S: &str = "60";
-        const SERVE_BUDGET: Duration = Duration::from_secs(40);
+        // `MDL_WAIT_S` of src/target/decls.rs: what one online statement of either index pass may
+        // wait for the table's metadata lock before the pass gives up and retries.
+        const MDL_WAIT_SECS: &str = "2";
+        const SERVE_BUDGET: Duration = Duration::from_secs(20);
         let spec = ViewSpec::new("item_totals", Kind::Incremental, SEL_TOTALS);
         let (db, mut eng, mut sc) = open(&ctx, "idx_rpr", B, &spec, &[]).await?;
         settle(
@@ -3172,19 +3186,18 @@ fn idx_resume_pending_record_keeps_ready() {
         )
         .await?;
 
-        // (c) the shared-DDL-connection half, measured while the `ALTER` is still parked: the
-        // service must come up on the pass's own short wait, not on the general one. This is the
-        // leg that is red on the code before the fix, where the resume pass sent the `ALTER` on the
-        // flush's write connection and the whole engine waited 60 s to serve anything.
+        // (c) the guard the ruling asks for, measured while the `ALTER` is still parked: a service
+        // whose view merely lacks an index comes up and answers, whatever one of its index passes is
+        // waiting for. `full_rebuilds == 0` (leg f) is the other half of the same promise: a missing
+        // key is not a reason to rebuild, and it is not a reason to be unreachable either.
         let served = p.wait_ready(SERVE_BUDGET).await.with_context(|| {
             format!(
                 "RPR (c): the service did not come up within {SERVE_BUDGET:?} while an idle \
                  transaction held the view table's metadata lock and the resume pass's `ALTER` for \
-                 the declared `i_total` was parked behind it (the general session lock wait is \
-                 {LOCK_WAIT_S} s). The resume pass must run on the DDL connection of its own \
-                 (`Engine::decl_conn`, `MDL_WAIT_S`), the way the live pass already does: an index \
-                 a table does not carry yet is what the view runs without, not a reason for the \
-                 service to answer nothing."
+                 the declared `i_total` was parked behind it. A view whose table lacks a declared \
+                 index serves its rows: the pass is the view's own business, not the service's \
+                 startup (the pass's session waits {MDL_WAIT_SECS} s of the general {LOCK_WAIT_S} s \
+                 the engine's connections are configured with)."
             )
         })?;
         ensure!(
