@@ -5395,12 +5395,16 @@ impl Engine {
     async fn try_resume(&mut self, idx: usize, plan: &Arc<ViewPlan>) -> Result<Vec<String>> {
         let s = &self.slots[idx];
         let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
+        // #471: the hashes this view's own statement may have been saved under (a one-statement
+        // definition is saved whole, its `;` included; one with declarations, by the statement
+        // alone), so a declaration appended or removed while the engine was stopped resumes.
+        let saved = analyze::body_hashes(&s.definition);
         let state = meta::load_state(&mut self.meta).await?;
         let candidates: Vec<String> = targets
             .iter()
             .filter(|t| {
                 let key = (name.clone(), t.to_string());
-                self.owned.get(&key) == Some(&hash)
+                self.owned.get(&key).is_some_and(|h| saved.contains(h))
                     && state.get(&key).map(|r| r.state == "ready").unwrap_or(false)
             })
             .cloned()
@@ -5486,7 +5490,16 @@ impl Engine {
             .cloned()
             .collect();
         info!(view = %name, targets = %resumed.join(","), "resuming existing materialized table");
-        // The state rows say `ready` already (as written by the run that built them).
+        // The state rows say `ready` already (as written by the run that built them). A row saved
+        // under another form of the same statement (#471) takes the hash the view has now.
+        for t in &resumed {
+            let key = (name.clone(), t.clone());
+            if self.owned.get(&key).is_some_and(|h| *h != hash) {
+                let def_id = self.slots[idx].def_id;
+                self.set_state(&name, t, def_id, &hash, Some(plan.as_ref()), "ready", None)
+                    .await;
+            }
+        }
         let (mode, detail) = mode_name(plan);
         let ap = crate::access::AccessPlan::of(plan);
         for t in &resumed {
@@ -5844,15 +5857,28 @@ impl Engine {
                     // `plan`/`targets` are deliberately not taken here: the only consumer they had
                     // was the `building` write, which now belongs to the pass itself (see
                     // `reconcile_declarations`).
+                    // #471: "the same view" is the same own statement (`analyze::same_body`),
+                    // not the same hash: a one-statement definition hashes whole, its `;`
+                    // included, and the statement alone once a declaration follows it.
                     let (same, declared, name) = {
                         let s = &self.slots[idx];
                         (
-                            s.hash == hash && s.targets == d.targets,
+                            s.targets == d.targets
+                                && (s.hash == hash || analyze::same_body(&s.definition, &def)),
                             s.decl_hash != decl_hash,
                             s.name.clone(),
                         )
                     };
                     if same {
+                        // The hash this definition has now is the view's (#471): the fingerprints
+                        // of its declarations are taken under it below, and the pass writes it on
+                        // the state rows with the declarations it converges. A row it has not
+                        // rewritten yet is still the view's at a restart (`try_resume`).
+                        if self.slots[idx].hash != hash {
+                            let s = &mut self.slots[idx];
+                            s.hash = hash.clone();
+                            s.definition = def.clone();
+                        }
                         // #278 (D6): the declarations changed while the view's own statement did
                         // not — a reconcile, never a rebuild.
                         if declared {
@@ -9888,7 +9914,6 @@ impl Engine {
             }
             s.idx_unsaved.insert(target.to_string());
             s.decl_due = Some(Instant::now());
-            s.sync_declared_unique();
         }
         self.save_idx_records(idx).await;
     }
@@ -12834,8 +12859,12 @@ impl Engine {
                         if !recorded {
                             self.record_idx_failures(i, &t, vec![refusal]).await;
                         }
-                        let now = Instant::now();
-                        g.retry_at = self.slots[i].decl_due.map_or(now, |d| d.max(now));
+                        // The pass that drops the index retries it at once
+                        // (`reconcile_declarations`, `Outcome::Changed`); the connect backoff is
+                        // only the bound for a pass that finds nothing to drop. Retried before the
+                        // pass, the write would only meet the index again.
+                        let at = Instant::now() + connect_retry_delay(1);
+                        g.retry_at = self.slots[i].decl_due.map_or(at, |d| d.max(at));
                         debug!(view = %name, target = %t, index = %phys,
                                "a write the failed declared index refused waits for the pass that drops it");
                         if let Some(l) = self.slots[i].live.as_mut() {
@@ -15019,17 +15048,15 @@ impl Slot {
             .collect()
     }
 
-    /// Brings the live layout's [`mv::Layout::declared_unique`] in line with what the view wants:
-    /// a declared UNIQUE that one of its targets still wants (built or not yet: rows with a new
-    /// key must stop being upserted before the index exists, not after).
+    /// Brings the live layout's [`mv::Layout::declared_unique`] in line with the view's
+    /// declarations: any declared UNIQUE, built, not yet built (rows with a new key must stop being
+    /// upserted before the index exists, not after) or recorded as failed. A failed one stays on
+    /// the table until the pass drops it, and a new key upserted in between overwrites the row
+    /// that holds its value (#463; measured at r2 `abad32e`: the lag retry ran between the record
+    /// and the pass). Once it is gone, a plain INSERT of a new key can only meet the row's own
+    /// key, which goes back to the upsert (`mv::insert_new_rows`).
     fn sync_declared_unique(&mut self) {
-        let Some(targets) = self.live.as_ref().map(|l| l.targets.clone()) else {
-            return;
-        };
-        let unique = self
-            .decls
-            .iter()
-            .any(|d| d.unique && targets.iter().any(|t| !self.idx_failed_on(t, &d.stmt)));
+        let unique = self.decls.iter().any(|d| d.unique);
         if let Some(l) = self.live.as_mut() {
             l.layout.declared_unique = unique;
         }

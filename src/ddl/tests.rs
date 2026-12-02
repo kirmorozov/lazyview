@@ -669,6 +669,42 @@ fn a_definition_without_a_statement_is_an_error_not_a_panic() {
     }
 }
 
+/// #471: a declaration appended to (or taken from) a definition is not a change of the view, also
+/// when the one-statement definition ends in `;`, which [`body_hash`] keeps in its hash. The
+/// reload compares the own statements (`same_body`), and a restart accepts every form the same
+/// statement is saved under (`body_hashes`); a different statement matches neither.
+#[test]
+fn a_declaration_after_a_semicolon_keeps_the_view() {
+    use crate::analyze::{body_hash, body_hashes, same_body};
+    let view = "CREATE VIEW v AS SELECT id, s FROM t";
+    let idx = "CREATE INDEX i ON v (s)";
+    for one in [view.to_string(), format!("{view};"), format!("{view} ;\n")] {
+        let saved = body_hash(&one).unwrap();
+        let mut appended = vec![format!("{one}; {idx}")];
+        if one.trim_end().ends_with(';') {
+            appended.push(format!("{one}\n{idx};"));
+        }
+        for with in appended {
+            assert!(same_body(&one, &with), "{one:?} -> {with:?}");
+            assert!(same_body(&with, &one), "{with:?} -> {one:?}");
+            assert!(body_hashes(&with).contains(&saved), "{one:?} -> {with:?}");
+            assert!(
+                body_hashes(&one).contains(&body_hash(&with).unwrap()),
+                "{with:?} -> {one:?}"
+            );
+        }
+    }
+    let other = "CREATE VIEW v AS SELECT id, s FROM t WHERE id > 1";
+    assert!(!same_body(view, &format!("{other}; {idx}")));
+    assert!(
+        !body_hashes(&format!("{other}; {idx}")).contains(&body_hash(&format!("{view};")).unwrap())
+    );
+    assert!(
+        !same_body("", ""),
+        "a definition that does not split is never the same"
+    );
+}
+
 /// E8 (a)→(c): the unsupported index forms are refused at PARSE, each error naming the statement
 /// and the offending construct, and nothing of them reaching the target. The rule is the same on
 /// every flavor ("MySQL 8.0 *would* accept the functional index while MariaDB would not"): reject

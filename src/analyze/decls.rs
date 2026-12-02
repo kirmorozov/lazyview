@@ -129,6 +129,27 @@ fn refusal(stmt: &str, what: &str) -> anyhow::Error {
     anyhow!("unsupported statement `{stmt}`: {what}. {SUPPORTED}")
 }
 
+/// The text of `def` up to and including the top-level `;` that ends its first statement,
+/// trimmed (#471): what a one-statement definition written with its `;` was before a follow-up
+/// statement was appended to it. `None` when no top-level `;` ends the first statement.
+pub(crate) fn first_statement_terminated(def: &str) -> Option<String> {
+    let tokens = crate::analyze::parse::tokenize(def).ok()?;
+    let text = crate::analyzer::Text::new(def, tokens.clone());
+    let first = tokens.first()?;
+    let mut depth = 0i32;
+    for t in &tokens {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::SemiColon if depth <= 0 => {
+                return text.text(first, t).map(|s| s.trim().to_string());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The statements of a definition script: split at top-level `;` (a `;` inside parentheses or a
 /// string literal is not top-level: the tokenizer already knows both), with comments and blank
 /// statements dropped. The first is the view itself; the rest are the declarations.

@@ -56,6 +56,33 @@ pub fn body_hash(def: &str) -> Result<String> {
     }))
 }
 
+/// Whether two definitions carry the same own statement — the first, as [`body_hash`] reads it:
+/// trimmed, without the `;` that ends it (#471). A change of the follow-up declarations alone,
+/// or of the `;` after a one-statement definition, is not a change of the view. A definition
+/// that does not split is never the same as another.
+pub fn same_body(a: &str, b: &str) -> bool {
+    matches!((script(a), script(b)), (Ok((x, _)), Ok((y, _))) if x == y)
+}
+
+/// The hashes the own statement of `def` may have been saved under (#471), the hash it has now
+/// ([`body_hash`]) first. [`body_hash`] keeps a one-statement definition whole, its `;`
+/// included, and takes the statement alone once follow-up statements are appended, so the same
+/// statement is saved as `X` or as `X;`: a definition that gained or lost its declarations while
+/// the engine was stopped still names the table it was built for. The forms: the hash now, the
+/// statement alone, and the text up to its `;` as written (the one-statement definition a
+/// declaration was appended to).
+pub fn body_hashes(def: &str) -> Vec<String> {
+    let mut out = vec![body_hash(def).unwrap_or_else(|_| definition_hash(def))];
+    let alone = script(def).ok().map(|(body, _)| definition_hash(&body));
+    let ended = super::decls::first_statement_terminated(def).map(|t| definition_hash(&t));
+    for h in alone.into_iter().chain(ended) {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
+}
+
 /// The hash of a definition's follow-up statements alone (#278): what a view's slot compares
 /// against to notice that a declaration was added, changed or removed — the trigger of the
 /// reconcile pass, which is not a rebuild. A definition without a statement is an error; the engine

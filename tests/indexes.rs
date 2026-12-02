@@ -3160,6 +3160,168 @@ async fn case_rekey_kept(eng: &mut Engine, sc: &mut Conn) -> Result<()> {
     Ok(())
 }
 
+/// #471 — a declaration appended to a definition that ends in `;`. `edge · MYF · PG`
+/// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` (one statement ended
+/// by its `;`, as `script` writes it; nothing declared), then `CREATE INDEX i_status` appended;
+/// (b) corpus `A`; (c) appended to the live view, or while the engine is stopped (the restart
+/// resumes the table), the index is built, the view is not rebuilt and keeps the source's rows.
+/// A one-statement definition is hashed whole, its `;` included, and by the statement alone once
+/// a declaration follows it: neither is a change of the view.
+#[test]
+fn idx_declared_after_semicolon_never_rebuilds() {
+    scenario(
+        "idx_declared_after_semicolon_never_rebuilds",
+        |ctx| async move {
+            for restart in [false, true] {
+                semicolon_leg(&ctx, None, restart).await?;
+            }
+            let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+                ctx.log(
+                    "E-semi: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in \
+                     the integration-pg job, step `indexes (postgres target)`)",
+                );
+                return Ok(());
+            };
+            for restart in [false, true] {
+                let pgdb = pg::new_pg_db(&server, "idx_semi_pg").await?;
+                pg_leg_ran(&ctx.test, "E-semi", &server);
+                let r = semicolon_leg(&ctx, Some(&pgdb), restart).await;
+                // Cleanup whatever the assertions said.
+                let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+                r?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// [`idx_declared_after_semicolon_never_rebuilds`] on the source, or on the PostgreSQL target
+/// `pg` when `pgdb` names its database; the declaration is appended to the live view, or with
+/// the engine stopped when `restart`.
+async fn semicolon_leg(ctx: &Arc<Ctx>, pgdb: Option<&pg::PgDb>, restart: bool) -> Result<()> {
+    let id = if restart {
+        "E-semi-restart"
+    } else {
+        "E-semi-live"
+    };
+    let case = Case {
+        id,
+        tag: match (pgdb.is_some(), restart) {
+            (false, false) => "idx_semi",
+            (false, true) => "idx_semi_r",
+            (true, false) => "idx_semi_pg",
+            (true, true) => "idx_semi_pgr",
+        },
+        ddl: A,
+        view: "entity_status",
+        select: SEL_STATUS,
+        decls: &[],
+        declared: &[],
+        err: &[],
+        pg: true,
+    };
+    let (target, targets) = match pgdb {
+        Some(_) => ("pg", Some("pg")),
+        None => ("source", None),
+    };
+    let env = pgdb
+        .map(|p| target_env(&[("pg", &p.dsn)]))
+        .unwrap_or_default();
+    let ov = ov_refs(&env);
+    let spec = spec_of(&case, targets);
+    ensure!(
+        spec.definition.trim_end().ends_with(';'),
+        "{id} (a): the definition must end in `;`: {:?}",
+        spec.definition
+    );
+    let (db, mut eng, mut sc) = open(ctx, case.tag, case.ddl, &spec, &ov).await?;
+    let client = match pgdb {
+        Some(p) => Some(pg::connect(&p.dsn).await?),
+        None => None,
+    };
+    let pg = client.as_ref().zip(pgdb.map(|p| p.schema.as_str()));
+    settle(
+        &mut eng,
+        &mut sc,
+        id,
+        "entity_status",
+        target,
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    let decl = "CREATE INDEX i_status ON entity_status (status)";
+    // A restarted engine counts its rebuilds from zero; a live one from here.
+    let snap = if restart {
+        eng.stop().await?;
+        append_statement(&mut sc, "entity_status", decl).await?;
+        eng = ctx.start_engine(&db, &ov)?;
+        settle(
+            &mut eng,
+            &mut sc,
+            id,
+            "entity_status",
+            target,
+            "ready",
+            t_ready(),
+        )
+        .await?;
+        None
+    } else {
+        let snap = eng.snapshot();
+        append_statement(&mut sc, "entity_status", decl).await?;
+        Some(snap)
+    };
+    // (c) built, not rebuilt, and the rows are the source's.
+    declared_now(&mut eng, &mut sc, id, pg, &["i_status"]).await?;
+    settle(
+        &mut eng,
+        &mut sc,
+        id,
+        "entity_status",
+        target,
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    let rebuilt = match &snap {
+        Some(s) => eng.snapshot().since(s).full_rebuilds,
+        None => eng.snapshot().full_rebuilds,
+    };
+    ensure!(
+        rebuilt == 0,
+        "{id} (c): a declaration appended to a definition ending in `;` rebuilt the view \
+         ({rebuilt})"
+    );
+    converged(&mut eng, &mut sc, id, pg).await?;
+    eng.stop().await
+}
+
+/// Waits (bounded, 50 ms) until the view's declared indexes on its target are exactly `want`
+/// (sorted).
+async fn declared_now(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    pg: Option<(&Client, &str)>,
+    want: &[&str],
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        let mut got = status_idx(c, pg).await?;
+        got.sort();
+        if eq_strs(&got, want) {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c): the declared indexes never became {want:?}: the table carries {got:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The failure-mode seeds of plan/online-ddl-research.md (binding input): FULLTEXT is never online on
 // MySQL-family, so these assert "no write-blocking observed" + convergence by whichever path ran —
