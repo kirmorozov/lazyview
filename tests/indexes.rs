@@ -3040,6 +3040,126 @@ async fn move_dropped(
     Ok(())
 }
 
+/// Corpus `A` with a text key under a case-insensitive collation (#469): the same rows and
+/// `(status, grp)` values, the ids spelled so that a case-only change is collation-equal.
+const ACI: &[&str] = &[
+    "CREATE TABLE entities (id VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci \
+     PRIMARY KEY, grp INT NOT NULL, status VARCHAR(10) NOT NULL)",
+    "INSERT INTO entities VALUES ('abc',1,'new'),('abd',1,'paid'),('abe',2,'new'),('xyz',3,'paid')",
+];
+
+/// #469 (lv-super ruling 2026-12-02: incremental views never rebuild; data = upsert + delete; a
+/// broken index just fails): a row key changed only to a spelling its collation deems equal is
+/// not a new row and not a broken index. `edge · MYF`
+/// (a) H2's view with `u_status_grp (status, grp)` declared and built, over a `_ci` text key;
+/// (b) corpus `ACI`, then ONE source transaction that changes the case of two keys ('abc' to
+/// 'ABC', 'abe' to 'ABE', their `(status, grp)` unchanged, so the old row collides on the row key
+/// AND on the declared UNIQUE) and adds a truly new key; (c) the view reaches the source's rows
+/// byte for byte (the new spellings), the index is kept, nothing is recorded or logged as ERROR,
+/// and nothing is rebuilt. Then (b') ONE transaction changes the case of 'xyz' and adds a truly
+/// new key that duplicates `('new',1)`: (c') the duplicate is still the declared index failing,
+/// not an overwrite (#463): view == source, the index dropped and recorded once, no rebuild.
+/// No PostgreSQL leg: a PostgreSQL target compares keys by their bytes, so a case change is a
+/// real change of key there (the re-key of 4h 7(b)), and its writes are unchanged by #469.
+#[test]
+fn idx_unique_case_only_rekey_keeps_the_index() {
+    scenario(
+        "idx_unique_case_only_rekey_keeps_the_index",
+        |ctx| async move {
+            let case: &'static Case = Box::leak(Box::new(Case {
+                id: "E12-case",
+                tag: "idx_e12_case",
+                ddl: ACI,
+                pg: false,
+                ..CASE_E12_APPLY
+            }));
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            case_rekey_kept(&mut eng, &mut sc).await?;
+            eng.stop().await
+        },
+    );
+}
+
+/// [`idx_unique_case_only_rekey_keeps_the_index`] on the source target.
+async fn case_rekey_kept(eng: &mut Engine, sc: &mut Conn) -> Result<()> {
+    let id = "E12-case";
+    settle(eng, sc, id, "entity_status", "source", "ready", t_ready()).await?;
+    unique_built(eng, sc, id, None).await?;
+    let snap = eng.snapshot();
+    for sql in [
+        "START TRANSACTION",
+        "UPDATE entities SET id = 'ABC' WHERE id = 'abc'",
+        "UPDATE entities SET id = 'ABE' WHERE id = 'abe'",
+        "INSERT INTO entities VALUES ('k15', 4, 'new')",
+        "COMMIT",
+    ] {
+        exec(sc, sql).await?;
+    }
+    // (c) at convergence the view is the source, the new spellings included.
+    converged(eng, sc, id, None).await?;
+    settle(eng, sc, id, "entity_status", "source", "ready", t_ready()).await?;
+    let got = status_idx(sc, None).await?;
+    ensure!(
+        got.iter().any(|n| n == UNIQUE_STATUS_DECL.name),
+        "{id} (c): a case-only key change broke nothing, yet the UNIQUE is gone: {got:?}",
+    );
+    let rec = failed_record(sc, "entity_status", "source").await?;
+    ensure!(
+        rec.is_empty(),
+        "{id} (c): a case-only key change recorded a failed index: {rec:?}",
+    );
+    let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
+    ensure!(
+        n == 0,
+        "{id} (c): {n} ERROR line(s) for a case-only key change"
+    );
+    let d = eng.snapshot().since(&snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{id} (c): the case-only key change rebuilt the view ({})",
+        d.full_rebuilds
+    );
+    // (b') a case change beside a real duplicate in the same write.
+    for sql in [
+        "START TRANSACTION",
+        "UPDATE entities SET id = 'XYZ' WHERE id = 'xyz'",
+        "INSERT INTO entities VALUES ('k16', 1, 'new')",
+        "COMMIT",
+    ] {
+        exec(sc, sql).await?;
+    }
+    // (c') no row replaced another through the UNIQUE: 'ABC' and 'k16' both, 'XYZ' respelled.
+    converged(eng, sc, id, None).await?;
+    expect_recorded(
+        eng,
+        sc,
+        id,
+        "entity_status",
+        "source",
+        &["u_status_grp"],
+        &["duplicate"],
+    )
+    .await?;
+    let got = status_idx(sc, None).await?;
+    ensure!(
+        got.is_empty(),
+        "{id} (c'): the UNIQUE the duplicate broke must be dropped; the table carries {got:?}",
+    );
+    let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
+    ensure!(
+        n == 1,
+        "{id} (c'): the failure must be ONE ERROR line, it is {n}"
+    );
+    let d = eng.snapshot().since(&snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{id} (c'): the duplicate rebuilt the view ({})",
+        d.full_rebuilds
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // The failure-mode seeds of plan/online-ddl-research.md (binding input): FULLTEXT is never online on
 // MySQL-family, so these assert "no write-blocking observed" + convergence by whichever path ran —

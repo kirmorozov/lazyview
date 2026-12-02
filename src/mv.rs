@@ -553,26 +553,119 @@ pub async fn insert_rows<C: Queryable>(
     upsert: bool,
     metrics: &Metrics,
 ) -> Result<()> {
+    for chunk in insert_batches(layout, rows, w) {
+        insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics).await?;
+    }
+    Ok(())
+}
+
+/// The statements of [`insert_rows`]: runs of at most `w.batch_rows` rows (and the placeholder
+/// limit) and about `w.batch_bytes` bytes.
+fn insert_batches<'a>(
+    layout: &Layout,
+    rows: &'a [Vec<Value>],
+    w: &WriteOpts,
+) -> Vec<&'a [Vec<Value>]> {
     let per = rows_per_insert(layout, w.batch_rows);
     let text = 3 + 2 * layout.cols.len();
     let row_bytes = |r: &Vec<Value>| text + r.iter().map(value_bytes).sum::<usize>();
-    for chunk in batches(rows, per, w.batch_bytes, row_bytes) {
-        let sql = crate::target::insert_sql(
-            w.kind,
-            schema,
-            table,
-            layout,
-            chunk.len(),
-            upsert.then_some(w.upsert),
-            upsert.then(|| layout.row_key_for(w.kind)).flatten(),
-        );
-        let params: Vec<Value> = chunk.iter().flatten().cloned().collect();
-        conn.exec_drop(sql, params).await?;
-        Metrics::add(&metrics.mv_queries, 1);
-        Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
-        if upsert {
-            Metrics::add(&metrics.mv_rows_upserted, chunk.len() as u64);
+    batches(rows, per, w.batch_bytes, row_bytes)
+}
+
+/// One multi-row INSERT (an upsert with `upsert`) of [`insert_rows`].
+async fn insert_batch<C: Queryable>(
+    conn: &mut C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    chunk: &[Vec<Value>],
+    w: &WriteOpts,
+    upsert: bool,
+    metrics: &Metrics,
+) -> Result<()> {
+    let sql = crate::target::insert_sql(
+        w.kind,
+        schema,
+        table,
+        layout,
+        chunk.len(),
+        upsert.then_some(w.upsert),
+        upsert.then(|| layout.row_key_for(w.kind)).flatten(),
+    );
+    let params: Vec<Value> = chunk.iter().flatten().cloned().collect();
+    conn.exec_drop(sql, params).await?;
+    Metrics::add(&metrics.mv_queries, 1);
+    Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
+    if upsert {
+        Metrics::add(&metrics.mv_rows_upserted, chunk.len() as u64);
+    }
+    Ok(())
+}
+
+/// The MySQL family's plain INSERTs of [`Diff::inserts_new`] (a declared UNIQUE only, #463). The
+/// diff compares key bytes, so a key changed only to a spelling its collation deems equal
+/// ('abc' to 'ABC' in a `_ci` column) is a new key there, while the table still holds that row
+/// under the old spelling (its vanished key is deleted last, #399). Its plain INSERT is then
+/// refused with a 1062 on the row's own key, which is not a new row and not a broken index
+/// (lv-super ruling 2026-12-02, #469): a statement refused that way is written again one row
+/// at a time, and each row the server refuses on its own key (the index the server names, see
+/// [`crate::target::mysql::row_key_collision`]) goes back to the upsert, which updates the row
+/// in place, its key taking the new bytes (`target::mysql::insert_sql`). Bounded: once per
+/// row, no loop, nothing recorded or rebuilt. A 1062 that names a declared UNIQUE (and any other
+/// failure) fails the write as before, and the engine drops and records the index
+/// (`Engine::declared_collision`).
+///
+/// The server checks its unique indexes in table order and names the first it hits: the row
+/// key first (`PRIMARY` is the clustered index; `_lv_row` is created with the table, the
+/// declared ones after it), so a row whose old spelling also holds the same declared values is
+/// still reported on its own key.
+async fn insert_new_rows<C: Queryable>(
+    conn: &mut C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    rows: &[Vec<Value>],
+    w: &WriteOpts,
+    metrics: &Metrics,
+) -> Result<()> {
+    for chunk in insert_batches(layout, rows, w) {
+        let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, false, metrics).await
+        else {
+            continue;
+        };
+        if !crate::target::mysql::row_key_collision(layout, &e) {
+            return Err(e);
         }
+        // Each row once. InnoDB rolled the refused statement back; a row it had written would
+        // only come back as its own row-key collision and be upserted unchanged.
+        let mut held = Vec::new();
+        for r in chunk {
+            match insert_batch(
+                conn,
+                schema,
+                table,
+                layout,
+                std::slice::from_ref(r),
+                w,
+                false,
+                metrics,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(e) if crate::target::mysql::row_key_collision(layout, &e) => {
+                    held.push(r.clone())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        tracing::debug!(
+            table,
+            rows = chunk.len(),
+            upserted = held.len(),
+            "new-key rows the table holds under a collation-equal key: upserted in place"
+        );
+        insert_rows(conn, schema, table, layout, &held, w, true, metrics).await?;
     }
     Ok(())
 }
@@ -1575,8 +1668,10 @@ pub struct Diff {
     /// With a declared UNIQUE ([`Layout::declared_unique`]) only, by row key: the new rows whose
     /// key the table does not hold when they are written — a key no old row carries, or one
     /// whose old rows `delete_keys` removes first (a NULL in it, or held twice). They are plain
-    /// INSERTs on the MySQL family (see [`write_tx_mysql`]) and upserts on PostgreSQL, whose
-    /// conflict target is the row key alone. Empty for every other table.
+    /// INSERTs on the MySQL family (see [`write_tx_mysql`]; a key new only by its bytes, which
+    /// the table holds under a collation-equal spelling, goes back to the upsert there, see
+    /// [`insert_new_rows`]) and upserts on PostgreSQL, whose conflict target is the row key alone
+    /// and whose keys compare by their bytes. Empty for every other table.
     pub inserts_new: Vec<Vec<Value>>,
     /// Rows compared (old + new), for statistics.
     pub compared: usize,
@@ -2031,8 +2126,10 @@ async fn write_tx_mysql(
         // updates its own row, and a value another row holds then fails the same way. After the
         // upserts, so a unique value an upserted row gives up is free; before the vanished keys
         // (#399), so a value only a vanished row holds collides (owner 2026-12-02: a broken
-        // index fails, the user's problem).
-        insert_rows(tx, schema, table, layout, &d.inserts_new, w, false, metrics).await?;
+        // index fails, the user's problem). A key new only by its bytes, which the table holds
+        // under a collation-equal spelling, is refused on the row's own key and goes back to the
+        // upsert ([`insert_new_rows`], #469).
+        insert_new_rows(tx, schema, table, layout, &d.inserts_new, w, metrics).await?;
         delete_vanished_keys(
             tx,
             schema,
