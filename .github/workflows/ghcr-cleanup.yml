@@ -1,18 +1,33 @@
 name: ghcr cleanup
 
 # Retention for ghcr.io/kirmorozov/lazyview:
-#   kept   : every semver tag (X.Y.Z, X.Y, X, pre-releases), edge, latest,
-#            and the newest N images tagged sha-* (default 20)
-#   deleted: older sha-* images, and untagged images (superseded re-runs, pushes
-#            interrupted before the index was written)
-#   Images pushed within the last hour are never touched.
+#   kept   : every semver tag (X.Y.Z, X.Y, X, pre-releases), edge, latest, and every
+#            sha-* image pushed within the last 90 days
+#   deleted: sha-* images older than 90 days, and untagged images (superseded re-runs,
+#            pushes interrupted before the index was written) older than 1 hour
 #
-# A multi-arch image is an index whose platform manifests and attestation
-# manifests show up on GHCR as separate *untagged* versions. A plain "delete
-# untagged versions" would delete those children and break every multi-arch tag.
-# dataaxiom/ghcr-cleanup-action walks the indexes (and referrers) first, never
-# deletes a child that a kept image references, and deletes an image together
-# with its children.
+# Why sha-* images live 90 days: downstream projects pin a published build by its digest
+# (`ghcr.io/kirmorozov/lazyview:sha-46226bb@sha256:396fdce0...`) and pull it from their CI
+# and their release packaging, long after we pushed it. Keeping only the newest N (it was
+# 20) deleted such a pin about two days after a busy stretch on main — ~10 pushes a day —
+# and broke that project's CI and its release build (2026-12-02). 90 days is the window a
+# sha-* pin can rely on; an older one may be gone, so a project that needs a build for
+# good pins a release instead of a commit build.
+#
+# Version tags are never deleted: X.Y.Z, X.Y, X, pre-releases, edge and latest all match
+# `exclude-tags` below, and in this action exclude-tags wins over every other rule.
+#
+# A multi-arch image is an index whose platform manifests and attestation manifests show
+# up on GHCR as separate *untagged* versions. A plain "delete untagged versions" would
+# delete those children and break every multi-arch tag. dataaxiom/ghcr-cleanup-action
+# walks the indexes (and referrers) first, never deletes a child that a kept image
+# references, and deletes an image together with its children. Both steps below get that
+# protection: it is part of the action, not of a rule.
+#
+# The two rules are two steps of the same action because the action takes one `older-than`
+# per run: the 1-hour grace for untagged leftovers (a build being pushed has platform
+# manifests before the index that references them, and would look untagged) and the 90-day
+# window for sha-* pins cannot share one value.
 #
 # Runs after each publish (called from publish-image.yml), daily, and on demand
 # (Actions > ghcr cleanup > Run workflow; dry-run by default).
@@ -25,14 +40,14 @@ on:
         description: Only log what would be deleted
         type: boolean
         default: true
-      keep-sha-tags:
-        description: Number of newest sha-* images to keep
-        type: number
-        default: 20
       older-than:
-        description: Only consider images older than this (e.g. "1 hour", "30 minutes")
+        description: Only consider untagged images older than this (e.g. "1 hour", "30 minutes")
         type: string
         default: 1 hour
+      sha-older-than:
+        description: Only consider sha-* images older than this (downstream projects pin them)
+        type: string
+        default: 90 days
   workflow_call:
 
 permissions: {}
@@ -41,7 +56,9 @@ jobs:
   cleanup:
     name: delete untagged and old sha-* images
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Two passes over the package (untagged, then sha-*); a cold manifest cache fetches
+    # every manifest on each pass.
+    timeout-minutes: 30
     permissions:
       packages: write
     # The cleanup is not safe to run concurrently against the same package.
@@ -61,7 +78,10 @@ jobs:
           gh api --paginate "$VERSIONS_API?per_page=100" \
             --jq '.[] | [.id, .name, .created_at, (.metadata.container.tags | join(","))] | @tsv' | tee before.tsv
           echo "versions: $(wc -l < before.tsv), tagged: $(awk -F'\t' '$4 != ""' before.tsv | wc -l)"
-      - uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
+      # Untagged leftovers: what a superseded re-run or an interrupted push left behind.
+      - id: untagged
+        name: delete untagged images older than ${{ inputs.older-than || '1 hour' }}
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
         with:
           package: lazyview
           use-regex: true
@@ -69,16 +89,38 @@ jobs:
           # digit (X, X.Y, X.Y.Z, X.Y.Z-rc.N). An image is protected if any of its tags
           # matches. (No nested quantifiers: the action rejects them as ReDoS-prone.)
           exclude-tags: '^(edge|latest|[0-9][0-9A-Za-z.-]*)$'
-          # Keep only the newest N of the images tagged sha-*.
-          delete-tags: '^sha-[0-9a-f]+$'
-          keep-n-tagged: ${{ inputs.keep-sha-tags || 20 }}
+          # Only untagged here; the sha-* rule is its own step, with its own older-than.
           delete-untagged: true
           # Never touch anything pushed in the last hour: while a build is being pushed
           # (here, or a release from a tag running in parallel) its platform manifests
           # exist before the index that references them and would look untagged.
           older-than: ${{ inputs.older-than || '1 hour' }}
-          # Log any multi-arch image with a missing platform/attestation manifest.
+          # The two runs write one summary (the step at the end of this job).
+          write-summary: false
+          # Scheduled and post-publish runs delete; manual runs default to a dry run.
+          dry-run: ${{ inputs.dry-run == true }}
+      # Commit builds, kept 90 days because downstream pins them (see the header).
+      - id: sha-tags
+        name: delete sha-* images older than ${{ inputs.sha-older-than || '90 days' }}
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
+        with:
+          package: lazyview
+          use-regex: true
+          # Same protection as above: a kept image's own tags keep it, its platform
+          # manifests and its attestations.
+          exclude-tags: '^(edge|latest|[0-9][0-9A-Za-z.-]*)$'
+          # Delete the sha-* tags of images older than the window. An image whose only tag
+          # was sha-* is deleted with it; one that also carries a release tag is unlinked
+          # from sha-* and kept (and exclude-tags protects it before this rule applies).
+          delete-tags: '^sha-[0-9a-f]+$'
+          # Untagged images are the step above's job, with its 1-hour rule.
+          delete-untagged: false
+          older-than: ${{ inputs.sha-older-than || '90 days' }}
+          # Log any multi-arch image with a missing platform/attestation manifest, after
+          # both rules have run.
           validate: true
+          # The two runs write one summary (the step at the end of this job).
+          write-summary: false
           # Scheduled and post-publish runs delete; manual runs default to a dry run.
           dry-run: ${{ inputs.dry-run == true }}
       - name: package versions (after)
@@ -87,3 +129,25 @@ jobs:
           gh api --paginate "$VERSIONS_API?per_page=100" \
             --jq '.[] | [.id, .name, .created_at, (.metadata.container.tags | join(","))] | @tsv' | tee after.tsv
           echo "versions: $(wc -l < after.tsv), tagged: $(awk -F'\t' '$4 != ""' after.tsv | wc -l)"
+      - name: summary
+        if: always()
+        env:
+          UNTAGGED: ${{ steps.untagged.outputs.deleted-count }}
+          SHA_TAGS: ${{ steps.sha-tags.outputs.deleted-count }}
+          UNTAGGED_OLDER: ${{ inputs.older-than || '1 hour' }}
+          SHA_OLDER: ${{ inputs.sha-older-than || '90 days' }}
+          DRY_RUN: ${{ inputs.dry-run == true }}
+        run: |
+          {
+            echo "### ghcr cleanup"
+            echo
+            echo "* untagged older than $UNTAGGED_OLDER: ${UNTAGGED:-0}"
+            echo "* sha-* older than $SHA_OLDER: ${SHA_TAGS:-0}"
+            echo
+            echo "dry run: $DRY_RUN"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DRY_RUN" = true ]; then
+            echo "would delete: $(( ${UNTAGGED:-0} + ${SHA_TAGS:-0} )) versions"
+          else
+            echo "deleted: $(( ${UNTAGGED:-0} + ${SHA_TAGS:-0} )) versions"
+          fi
