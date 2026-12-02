@@ -18,7 +18,7 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Level};
 
 use crate::accumulate::{
     self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
@@ -1611,6 +1611,12 @@ struct TableNeed {
     /// An image side whose absent columns are all such is a layout compaction, which the
     /// reader's image map reconciles and the feeds read through: not a short image.
     omittable: Option<Box<[bool]>>,
+    /// C-01 (#7): per catalog column, whether the layout this release is not measured to write
+    /// (`source::refused_layout`) leaves it out; `None` where there is no such layout, where it
+    /// leaves no STORED column of the table out (it is then the non-virtual image main's guards
+    /// answer, #321's provable omission), or where two plans disagree on the table's shape. A
+    /// side whose absent columns are exactly these is that layout ([`Engine::event_refused`]).
+    refused: Option<Box<[bool]>>,
 }
 
 /// `rebuild_routes`' accumulator per table; its `units` is pushed exactly where the table's
@@ -1622,25 +1628,44 @@ struct NeedAcc {
     /// See [`TableNeed::omittable`]; `Some(None)` once two plans disagreed on the table's shape
     /// (an ALTER between their catalog reads): then no column counts as omittable.
     omittable: Option<Option<Box<[bool]>>>,
+    /// See [`TableNeed::refused`]: the refused layout's mask and whether it leaves a STORED
+    /// column out, folded the same way.
+    refused: Option<Option<(Box<[bool]>, bool)>>,
+}
+
+/// Folds one plan's reading of a per-table fact into `acc`: equal readings keep it, two different
+/// ones (an ALTER between the plans' catalog reads) keep nothing.
+fn agree<T: PartialEq>(acc: &mut Option<Option<T>>, v: T) {
+    match acc {
+        None => *acc = Some(Some(v)),
+        Some(Some(m)) if *m == v => {}
+        Some(_) => *acc = Some(None),
+    }
 }
 
 impl NeedAcc {
     /// C-01 (#7): records which columns of the table (as one plan's catalog read describes it) a
-    /// layout of this server leaves out. Plans that disagree on the shape keep none.
-    fn omits(&mut self, columns: &[crate::catalog::Column], layouts: &[source::Skip]) {
-        let base = layouts.contains(&source::Skip::Base);
-        let non_virtual = layouts.contains(&source::Skip::NonVirtual);
-        if !base && !non_virtual {
-            return;
+    /// layout of this server leaves out, and which the layout it refuses (`refused`,
+    /// `source::refused_layout`) would. Plans that disagree on the shape keep none.
+    fn omits(
+        &mut self,
+        columns: &[crate::catalog::Column],
+        layouts: &[source::Skip],
+        refused: Option<source::Skip>,
+    ) {
+        if layouts.iter().any(|&s| s != source::Skip::None) {
+            let mask: Box<[bool]> = columns
+                .iter()
+                .map(|c| layouts.iter().any(|s| s.omits(c)))
+                .collect();
+            agree(&mut self.omittable, mask);
         }
-        let mask: Box<[bool]> = columns
-            .iter()
-            .map(|c| c.generated.as_ref().is_some_and(|g| base || !g.stored))
-            .collect();
-        match &self.omittable {
-            None => self.omittable = Some(Some(mask)),
-            Some(Some(m)) if *m == mask => {}
-            Some(_) => self.omittable = Some(None),
+        if let Some(r) = refused {
+            let mask: Box<[bool]> = columns.iter().map(|c| r.omits(c)).collect();
+            let stored = columns
+                .iter()
+                .any(|c| r.omits(c) && c.generated.as_ref().is_some_and(|g| g.stored));
+            agree(&mut self.refused, (mask, stored));
         }
     }
 
@@ -1749,6 +1774,25 @@ struct XaTxn {
 /// (with a warning): its rows stay in memory, but a restart cannot re-read them anymore.
 const XA_PIN_MAX: Duration = Duration::from_secs(3600);
 
+/// Whether an image side's absent columns (`zeros`, its present-bitmap's clear bits in order) are
+/// exactly the ones `mask` marks: the side is in the layout the mask describes.
+fn absent_exactly(zeros: impl Iterator<Item = usize>, mask: &[bool]) -> bool {
+    zeros.eq(mask
+        .iter()
+        .enumerate()
+        .filter(|(_, &out)| out)
+        .map(|(i, _)| i))
+}
+
+/// The log name of a rows event's kind.
+fn rows_kind_name(kind: binlog::RowsKind) -> &'static str {
+    match kind {
+        binlog::RowsKind::Insert => "insert",
+        binlog::RowsKind::Update => "update",
+        binlog::RowsKind::Delete => "delete",
+    }
+}
+
 /// One table's refused-row-image decision (C-01 #7, guard R1): the engine's side of the
 /// reader's `TableMaps` memo (src/binlog/stream.rs), which it mirrors on purpose.
 struct ImageRefusal {
@@ -1808,15 +1852,25 @@ impl ImageRefusals {
         }
     }
 
-    /// The refused-image WARN of one table, at most one a minute on its own clock. A refused
-    /// table that keeps streaming is one line, not one per rows event.
-    fn warn(&self, key: &TableRef, why: &str) {
+    /// The refused-image line of one table, at most one a minute on its own clock. A refused
+    /// table that keeps streaming is one line, not one per rows event. `level`: WARN for the
+    /// bounded windows (a DDL in flight, a catalog behind the stream), ERROR for a layout the
+    /// release is not measured to write (`source::refused_layout`), which only the operator ends.
+    fn report(&self, key: &TableRef, why: &str, level: Level) {
         if let Some(r) = self.decided.get(key) {
             crate::accumulate::warn_throttled(&r.warned, || {
-                warn!(
-                    table = %format!("{}.`{}`", key.0, key.1),
-                    "row images refused: {why}; the views that read the table re-read their source"
-                );
+                let table = format!("{}.`{}`", key.0, key.1);
+                if level == Level::ERROR {
+                    error!(
+                        table = %table,
+                        "row images refused: {why}; the views that read the table re-read their source"
+                    );
+                } else {
+                    warn!(
+                        table = %table,
+                        "row images refused: {why}; the views that read the table re-read their source"
+                    );
+                }
             });
         }
     }
@@ -1905,6 +1959,7 @@ fn answer_refusal(
     key: &TableRef,
     shape: (u64, u64),
     why: &str,
+    level: Level,
     since: &Position,
 ) -> bool {
     if refusals.holds(key, shape) {
@@ -1919,7 +1974,7 @@ fn answer_refusal(
         return false;
     }
     refusals.latch(key, shape);
-    refusals.warn(key, why);
+    refusals.report(key, why, level);
     // One count per decision, never per event: the operator's signal that a table's images sit
     // outside every layout this server logs, counted as the engine had to answer it — not as
     // the rows it dropped.
@@ -2248,6 +2303,10 @@ struct Engine {
     /// `flavor` and `server_version`, fixed for the run like them), read where the TABLE_MAP
     /// handler decides whether a table owes the reader a reconciliation at all.
     image_layouts: &'static [source::Skip],
+    /// C-01 (#7): the layout this release is not measured to write but its family can
+    /// (`source::refused_layout`): an image side in it is refused at the event
+    /// ([`Engine::event_refused`]), never read by position.
+    refused_layout: Option<source::Skip>,
     /// Source reads: lookups, refresh SELECTs, catalog.
     src: Conn,
     /// Metadata writes on the source.
@@ -2951,7 +3010,10 @@ async fn server_identity(
 /// compacted layout — and the columns are compared by the feeds' one comparator,
 /// [`accumulate::changed_mapped`]: by position with no map (main's comparator), at the slots
 /// the image really uses under one, where a marked column the layout leaves out counts as
-/// changed (its change could be invisible in the image).
+/// changed (its change could be invisible in the image). A full view's route carries no catalog
+/// entry, so it does not compare such a column through its base columns: on a release measured
+/// to write base-only images, an UPDATE of a table whose read STORED column is in no slot costs
+/// the full view its refresh, as it does on main (where that image is short).
 fn columns_changed(
     before: &BinlogRow,
     after: &BinlogRow,
@@ -2961,7 +3023,7 @@ fn columns_changed(
     let width = image.map_or(cols.len(), ImageMap::len);
     before.len() != width
         || after.len() != width
-        || accumulate::changed_mapped(before, after, cols, image)
+        || accumulate::changed_mapped(before, after, cols, image, None)
 }
 
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
@@ -3756,6 +3818,7 @@ impl Engine {
             caps: info.flavor.detect(),
             server_version: info.version.clone(),
             image_layouts: source::image_layouts(info.flavor, &info.version),
+            refused_layout: source::refused_layout(info.flavor, &info.version),
             src,
             meta: meta_conn,
             targets,
@@ -4386,7 +4449,9 @@ impl Engine {
     /// ([`source::plan_refusal`], per flavor and server version). Full-refresh plans re-read the
     /// source and are never refused here. C-01 (#7) adds the cascade-map arm
     /// ([`crate::exec::Dedup::map_refusal`]): one decision per plan, beside the layout decision
-    /// that keeps core plans off positional image reads, never re-decided per row.
+    /// that keeps core plans off positional image reads, never re-decided per row. Both C-01
+    /// arms decide on `image_layouts`, which offers the base-only layout only to a release
+    /// measured to write it (`source::image_layouts`): everywhere else they refuse nothing.
     fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
@@ -6029,7 +6094,7 @@ impl Engine {
                         core_reads.entry(t.clone()).or_default().push((si, next));
                         let nd = needs.entry(t).or_default();
                         nd.read_alias(plan, ai);
-                        nd.omits(&a.table.columns, self.image_layouts);
+                        nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
                     }
                     continue;
                 }
@@ -6055,7 +6120,7 @@ impl Engine {
                             .entry((a.table.schema.clone(), a.table.name.clone()))
                             .or_default();
                         nd.read_alias(plan, ai);
-                        nd.omits(&a.table.columns, self.image_layouts);
+                        nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
                         // Only a unit-based (incremental) Alias feed can name its units from
                         // the image; a Global view's answer to any short image is its single
                         // whole-view refresh (`mark_all`).
@@ -6106,7 +6171,7 @@ impl Engine {
                     // (copy-set code): require every stored one, and answer a short image with
                     // the whole-view refresh.
                     nd.read_shape(&c.parent.columns);
-                    nd.omits(&c.parent.columns, self.image_layouts);
+                    nd.omits(&c.parent.columns, self.image_layouts, self.refused_layout);
                     nd.units.push(None);
                 }
                 for (ci, c) in plan
@@ -6122,7 +6187,11 @@ impl Engine {
                     });
                     let nd = needs.entry(c.child.clone()).or_default();
                     nd.read_shape(&c.child_table.columns);
-                    nd.omits(&c.child_table.columns, self.image_layouts);
+                    nd.omits(
+                        &c.child_table.columns,
+                        self.image_layouts,
+                        self.refused_layout,
+                    );
                     nd.units.push(None);
                 }
             }
@@ -6146,6 +6215,10 @@ impl Engine {
                         reads: a.reads,
                         units: a.units.into_boxed_slice(),
                         omittable: a.omittable.flatten(),
+                        refused: a
+                            .refused
+                            .flatten()
+                            .and_then(|(mask, stored)| stored.then_some(mask)),
                     }),
                 )
             })
@@ -7520,11 +7593,14 @@ impl Engine {
                 // map (identity), and the core never reads one it cannot index:
                 // `Dedup::layout_refusal` keeps a plan that reads past a generated
                 // column on the viewplan executor, which maps its images.
-                // Only a server that can compact an image owes a reconciliation: where
-                // every layout is the catalog (the MySQL family, MariaDB < 11.4) the
-                // reader stays main's positional reader — no catalog lookup, no memo,
-                // no refusal — and a short image is the C-02 guard's and #321's
-                // question, as it always was. One slice test of at most three entries.
+                // Only a server measured to compact an image owes a reconciliation:
+                // where every layout is the catalog (the MySQL family, and every
+                // MariaDB release not measured to write base-only images,
+                // `source::image_layouts`) the reader stays main's positional reader —
+                // no catalog lookup, no memo — and a short image is the C-02 guard's
+                // and #321's question, as it always was, except the base-only layout
+                // such a release is not measured to write, which the guard refuses
+                // (`Self::event_refused`). One slice test of at most three entries.
                 if (route.is_some() || src.is_some())
                     && self.image_layouts.iter().any(|&s| s != source::Skip::None)
                     && !reader.image_maps_reconciled(&key, columns)
@@ -7661,16 +7737,31 @@ impl Engine {
                 // image would land on another column's value: nothing of this event is applied.
                 if let Some(nd) = &need {
                     if Self::event_short(&event, nd) {
-                        self.note_short_image(
-                            reader,
-                            table_id,
-                            &event,
-                            kind,
-                            &key,
-                            nd,
-                            route.as_ref().map(|r| r.as_slice()),
-                            &since,
-                        )?;
+                        if Self::event_refused(&event, nd) {
+                            // C-01 (#7): the base-only layout of a release not measured to write
+                            // it (`source::refused_layout`): the image map's refusal, once per
+                            // table and shape — never a positional read, never the per-event
+                            // whole-view refresh below.
+                            let why = format!(
+                                "a {} image leaves out the table's generated columns (STORED \
+                                 included), a layout this server ({}) is not measured to write \
+                                 (issue #7, `source::image_layouts`)",
+                                rows_kind_name(kind),
+                                self.server_version
+                            );
+                            self.drop_unreadable(reader, &key, &why, Level::ERROR, &since);
+                        } else {
+                            self.note_short_image(
+                                reader,
+                                table_id,
+                                &event,
+                                kind,
+                                &key,
+                                nd,
+                                route.as_ref().map(|r| r.as_slice()),
+                                &since,
+                            )?;
+                        }
                         if let Some((_, xa)) = self.xa_current.as_mut() {
                             // The compacted rows must not be re-fed at COMMIT either (above).
                             xa.other_tables.insert(key);
@@ -7688,7 +7779,7 @@ impl Engine {
                     match Self::rows_image(reader, &key, &rows) {
                         Ok(m) => m,
                         Err(e) => {
-                            self.drop_unreadable(reader, &key, &e.to_string(), &since);
+                            self.drop_unreadable(reader, &key, &e.to_string(), Level::WARN, &since);
                             if let Some((_, xa)) = self.xa_current.as_mut() {
                                 // The buffered rows must not be re-fed at COMMIT either.
                                 xa.other_tables.insert(key.clone());
@@ -7995,9 +8086,13 @@ impl Engine {
                     Ok(image) => {
                         self.feed_rows(&route, &rows, image.as_ref(), &xa.start.to_position())
                     }
-                    Err(e) => {
-                        self.drop_unreadable(reader, &t, &e.to_string(), &xa.start.to_position())
-                    }
+                    Err(e) => self.drop_unreadable(
+                        reader,
+                        &t,
+                        &e.to_string(),
+                        Level::WARN,
+                        &xa.start.to_position(),
+                    ),
                 }
             }
             if let Some(s) = self.dedup.core.source(&t, None) {
@@ -8050,7 +8145,8 @@ impl Engine {
     /// of the same fact (an image omitting exactly the VIRTUAL columns) on the identity
     /// path: a counted `ViewDirty::short_image` plus `Cache::distrust`, throttled WARN;
     /// this is the unreadable half, where no layout explains the image at all (the two
-    /// reasonings are follow-up #445).
+    /// reasonings are follow-up #445), and the base-only image of a release not measured to
+    /// write it (`source::refused_layout`, [`Self::event_refused`]; logged as ERROR, `level`).
     ///
     /// What it triggers, and what it does not: one decision per `(table, reconciled shape)`
     /// — a counted `image_refusals`, one throttled WARN, and the versions that read the
@@ -8079,6 +8175,7 @@ impl Engine {
         reader: &BinlogReader,
         key: &TableRef,
         why: &str,
+        level: Level,
         since: &Position,
     ) {
         answer_refusal(
@@ -8089,6 +8186,7 @@ impl Engine {
             key,
             reader.image_map_shape(key),
             why,
+            level,
             since,
         );
     }
@@ -8477,6 +8575,27 @@ impl Engine {
         }
     }
 
+    /// C-01 (#7): whether a short rows event ([`Self::event_short`]) is in the layout this
+    /// release is not measured to write ([`TableNeed::refused`], `source::refused_layout`): an
+    /// image side whose absent columns are exactly the ones that layout leaves out. Asked only of
+    /// an event the guard already found short, so a full image pays nothing; one pass over the
+    /// two bitmaps, no row decode.
+    fn event_refused(event: &Event, need: &TableNeed) -> bool {
+        let Some(mask) = &need.refused else {
+            return false;
+        };
+        match event.read_data() {
+            Ok(Some(EventData::RowsEvent(re))) => {
+                let sides = [re.columns_before_image(), re.columns_after_image()];
+                sides
+                    .into_iter()
+                    .flatten()
+                    .any(|b| absent_exactly(b.iter_zeros(), mask))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether both images of a rows event carry every column the event names (review C-02).
     /// The rule for a table no view reads yet, where the prefix its feeds would need is not
     /// known: rows of anything less than a full image are not kept for a view defined inside an
@@ -8499,11 +8618,7 @@ impl Engine {
         static LAST: AtomicU64 = AtomicU64::new(0);
         crate::accumulate::warn_throttled(&LAST, || {
             warn!(
-                kind = match kind {
-                    binlog::RowsKind::Insert => "insert",
-                    binlog::RowsKind::Update => "update",
-                    binlog::RowsKind::Delete => "delete",
-                },
+                kind = rows_kind_name(kind),
                 schema = %key.0,
                 table = %key.1,
                 at = %at,
@@ -17970,28 +18085,71 @@ mod tests {
             source::Skip::Base,
         ];
         let mut none = NeedAcc::default();
-        none.omits(&cols, &[source::Skip::None]);
+        none.omits(&cols, &[source::Skip::None], None);
         assert_eq!(none.omittable, None, "a full-catalog server omits nothing");
         let mut base = NeedAcc::default();
-        base.omits(&cols, &all);
-        base.omits(&cols, &all);
+        base.omits(&cols, &all, None);
+        base.omits(&cols, &all, None);
         assert_eq!(
             base.omittable.clone().flatten().as_deref(),
             Some(&[false, false, true, true, false][..])
         );
         let mut nv = NeedAcc::default();
-        nv.omits(&cols, &[source::Skip::None, source::Skip::NonVirtual]);
+        nv.omits(&cols, &[source::Skip::None, source::Skip::NonVirtual], None);
         assert_eq!(
             nv.omittable.flatten().as_deref(),
             Some(&[false, false, true, false, false][..])
         );
-        base.omits(&cols[..4], &all);
+        base.omits(&cols[..4], &all, None);
         assert_eq!(base.omittable, Some(None), "two shapes: nothing omittable");
+
+        // r3c, R1: a release not measured to write base-only images (`source::refused_layout`)
+        // logs the full catalog — nothing omittable — and refuses the base-only layout, whose
+        // mask is every generated column, kept only while it leaves a STORED one out.
+        let mut unmeasured = NeedAcc::default();
+        unmeasured.omits(&cols, &[source::Skip::None], Some(source::Skip::Base));
+        assert_eq!(unmeasured.omittable, None);
+        let refused = unmeasured.refused.clone().flatten();
+        assert_eq!(
+            refused,
+            Some((
+                vec![false, false, true, true, false].into_boxed_slice(),
+                true
+            ))
+        );
+        let virtual_only = vec![
+            Column::simple("id", "int"),
+            Column::simple("a", "int"),
+            generated("g", false),
+        ];
+        let mut nv_only = NeedAcc::default();
+        nv_only.omits(
+            &virtual_only,
+            &[source::Skip::None],
+            Some(source::Skip::Base),
+        );
+        assert_eq!(
+            nv_only.refused.flatten().map(|(_, stored)| stored),
+            Some(false),
+            "nothing STORED to leave out: the non-virtual image main's guards answer"
+        );
+        let mut two = NeedAcc::default();
+        two.omits(&cols, &[source::Skip::None], Some(source::Skip::Base));
+        two.omits(&cols[..4], &[source::Skip::None], Some(source::Skip::Base));
+        assert_eq!(two.refused, Some(None), "two shapes: nothing refused");
+        // The side test: absent exactly the generated columns (`g`, `s`) is the base-only
+        // layout; a MINIMAL non-virtual INSERT (only `g` absent), a before-image of the key
+        // alone, and a full image are not.
+        let mask = [false, false, true, true, false];
+        assert!(absent_exactly([2, 3].into_iter(), &mask));
+        assert!(!absent_exactly([2].into_iter(), &mask));
+        assert!(!absent_exactly([1, 2, 3, 4].into_iter(), &mask));
+        assert!(!absent_exactly(std::iter::empty(), &mask));
     }
 
     /// A full-refresh view's table route (`RouteKind::All`) skips an UPDATE only when no column
-    /// the view reads changed. With no map (every MySQL-family table, MariaDB < 11.4, and a
-    /// full-width image on MariaDB >= 11.4) the image is read by position, as on main; under a
+    /// the view reads changed. With no map (every MySQL-family table, every MariaDB release
+    /// not measured to compact, and a full-width image on one that is) the image is read by position, as on main; under a
     /// compacted layout (C-01, #7) at the slots its map names, where a read column the layout
     /// leaves out counts as changed. The unmapped arm once compared nothing, so every UPDATE of
     /// a full-refresh view's table was skipped and the view stayed stale.
@@ -18093,7 +18251,17 @@ mod tests {
                    slots: &mut [Slot],
                    first_dirty: &mut Option<Instant>,
                    shape: (u64, u64)| {
-            answer_refusal(r, slots, &m, first_dirty, &items, shape, why, &since)
+            answer_refusal(
+                r,
+                slots,
+                &m,
+                first_dirty,
+                &items,
+                shape,
+                why,
+                Level::WARN,
+                &since,
+            )
         };
 
         let asked: Vec<bool> = (0..200)

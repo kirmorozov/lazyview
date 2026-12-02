@@ -1168,27 +1168,62 @@ fn key() -> crate::catalog::TableRef {
     ("db".to_string(), "t".to_string())
 }
 
-/// The candidate layouts are the measured matrix (facts.md): MySQL family and MariaDB below
-/// 11.4 log every column; MariaDB 11.4+ has three layouts, keyed on the same version gate as
-/// the C-01 refusal.
+/// The candidate layouts follow the MEASURED table (`source::MEASURED_BASE_ONLY`), pinned per
+/// measured release: only 11.4.13 and 13.0.2 write base-only UPDATE/DELETE images and get the
+/// three layouts; every other measured release, every unmeasured one and the MySQL family log
+/// the full catalog (no reconciliation, no setup refusal). An unmeasured MariaDB release, and a
+/// measured full-catalog one, refuse a base-only image at the event; a compacting one maps it.
 #[test]
 fn image_layouts_matrix() {
-    use crate::source::{image_layouts, Skip};
-    assert_eq!(
-        image_layouts(Flavor::MySql, "8.4.0"),
-        vec![Skip::None],
-        "MySQL logs generated columns in every image"
-    );
-    assert_eq!(image_layouts(Flavor::Percona, "8.4.0-2"), vec![Skip::None]);
-    assert_eq!(
-        image_layouts(Flavor::MariaDb, "11.4.2-MariaDB"),
-        vec![Skip::None, Skip::NonVirtual, Skip::Base],
-        "the same gate as `plan_refusal`"
-    );
-    assert_eq!(
-        image_layouts(Flavor::MariaDb, "10.11.8-MariaDB"),
-        vec![Skip::None]
-    );
+    use crate::source::{image_layouts, refused_layout, Skip};
+    let three = vec![Skip::None, Skip::NonVirtual, Skip::Base];
+    for (version, base_only) in [
+        ("11.4.13-MariaDB-ubu2404-log", true),
+        ("11.4.14-MariaDB-ubu2404-log", false),
+        ("11.8.10-MariaDB-ubu2404-log", false),
+        ("12.3.4-MariaDB-ubu2404-log", false),
+        ("13.0.2-MariaDB-ubu2604-log", true),
+        ("13.1.2-MariaDB-ubu2604-log", false),
+        ("13.2.1-MariaDB-ubu2604-log", false),
+        // The replication prefix a replica reports.
+        ("5.5.5-13.0.2-MariaDB", true),
+        // Not measured: the full catalog, and a base-only image refused at the event.
+        ("10.11.14-MariaDB", false),
+        ("11.4.2-MariaDB", false),
+        ("11.4.12-MariaDB", false),
+        ("13.0.1-MariaDB", false),
+        ("13.0.20-MariaDB", false),
+    ] {
+        let (layouts, refused) = if base_only {
+            (three.clone(), None)
+        } else {
+            (vec![Skip::None], Some(Skip::Base))
+        };
+        assert_eq!(
+            image_layouts(Flavor::MariaDb, version),
+            layouts,
+            "{version}"
+        );
+        assert_eq!(
+            refused_layout(Flavor::MariaDb, version),
+            refused,
+            "{version}"
+        );
+    }
+    for (flavor, version) in [
+        (Flavor::MySql, "8.4.0"),
+        (Flavor::MySql, "9.7.0"),
+        (Flavor::Percona, "8.4.0-2"),
+        // A MySQL-family release whose numbers equal a compacting MariaDB release's.
+        (Flavor::MySql, "13.0.2"),
+    ] {
+        assert_eq!(
+            image_layouts(flavor, version),
+            vec![Skip::None],
+            "the MySQL family logs generated columns in every image: {version}"
+        );
+        assert_eq!(refused_layout(flavor, version), None, "{version}");
+    }
 }
 
 /// One entry per distinct width, each naming the catalog column of every slot; a column the
@@ -1206,7 +1241,7 @@ fn image_maps_by_layout() {
         key(),
         &info,
         5,
-        image_layouts(Flavor::MariaDb, "11.4.2-MariaDB"),
+        image_layouts(Flavor::MariaDb, "13.0.2-MariaDB"),
     )
     .expect("reconciles");
 
@@ -1312,10 +1347,10 @@ fn image_maps_of_a_catalog_order_image_are_read_by_position() {
         "and the memo still answers for it (R3) under a real shape (the R1 latch key)"
     );
 
-    // The same table on MariaDB 11.4: the catalog's width reads by positions, the two
+    // The same table on a compacting MariaDB release: the catalog's width reads by positions, the two
     // candidates that leave the VIRTUAL column out are one map, any other width is refused.
     let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
-    let maria = image_layouts(Flavor::MariaDb, "11.4.2-MariaDB");
+    let maria = image_layouts(Flavor::MariaDb, "13.0.2-MariaDB");
     t.set_image_maps(key(), &info, 3, maria)
         .expect("reconciles");
     assert!(positional(&t, 3));
@@ -1358,7 +1393,7 @@ fn image_maps_of_a_catalog_order_image_are_read_by_position() {
 fn image_maps_reconcile_once_per_table_shape() {
     use crate::binlog::ImageRead;
     use crate::source::{image_layouts, Skip};
-    let maria = image_layouts(Flavor::MariaDb, "11.4.2-MariaDB");
+    let maria = image_layouts(Flavor::MariaDb, "13.0.2-MariaDB");
     let t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
     let info = generated_table(&["id", "name", "g", "base", "extra"], &[2], &[3]);
     t.set_image_maps(key(), &info, 5, maria)

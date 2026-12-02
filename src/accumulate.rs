@@ -615,27 +615,43 @@ fn value_at<'a>(
 }
 
 /// [`crate::dedup::consumer::changed`] over image slots (C-01, #7): with no map it *is*
-/// the copy-set comparator, untouched; under a map a column the image does not carry
-/// could have changed without the change being visible, so its absence counts as
-/// changed. Mirrored only for the mapped case, so the consumer keeps its untouched
-/// status.
+/// the copy-set comparator, untouched; under a map a column the image does not carry is
+/// compared through what the image does carry, where that is exact: a STORED generated column
+/// whose base columns all have slots ([`derivable`]; `table` names them) changed exactly when
+/// one of them did — a STORED expression is deterministic, so equal bases store equal values.
+/// Any other column the layout leaves out (no `table`, deps unknown or generated themselves)
+/// could have changed without the change being visible, so its absence counts as changed.
+/// Cost: one slot compare per base column of such a column, no allocation and no derivation;
+/// what still counts as changed costs an incremental alias one derivation row and one unit
+/// refresh per UPDATE of the table (a full view: its refresh). Mirrored only for the mapped
+/// case, so the consumer keeps its untouched status.
 pub(crate) fn changed_mapped(
     before: &BinlogRow,
     after: &BinlogRow,
     mask: &[bool],
     image: Option<&ImageMap>,
+    table: Option<&crate::catalog::TableInfo>,
 ) -> bool {
     let Some(m) = image else {
         return changed(before, after, mask);
     };
+    let differs = |s: usize| {
+        before.as_ref(s) != after.as_ref(s)
+            || matches!(after.as_ref(s), Some(BinlogValue::JsonDiff(_)))
+    };
     mask.iter().enumerate().any(|(c, &on)| {
         on && match m.slot_of(c) {
-            Some(s) => {
-                before.as_ref(s) != after.as_ref(s)
-                    || matches!(after.as_ref(s), Some(BinlogValue::JsonDiff(_)))
-            }
-            // The column is in no image of this layout: invisible either way.
-            None => true,
+            Some(s) => differs(s),
+            None => match table.filter(|t| derivable(t, c, m)) {
+                Some(t) => t.columns[c]
+                    .generated
+                    .iter()
+                    .flat_map(|g| g.deps.iter().flatten())
+                    .filter_map(|&k| m.slot_of(k))
+                    .any(differs),
+                // In no image of this layout and not computable from it: invisible either way.
+                None => true,
+            },
         }
     })
 }
@@ -1121,7 +1137,7 @@ pub(crate) fn feed_with_image(
 ) -> Fed {
     let a = &plan.aliases[alias];
     if let (Some(b), Some(af)) = (before, after) {
-        if !changed_mapped(b, af, &a.referenced, image) {
+        if !changed_mapped(b, af, &a.referenced, image, Some(&a.table)) {
             return Fed::Skipped;
         }
     }
@@ -1216,7 +1232,7 @@ pub(crate) fn feed_with_image(
         return Fed::Recorded;
     }
     let membership_changed = match (before, after) {
-        (Some(b), Some(af)) => changed_mapped(b, af, &a.membership, image),
+        (Some(b), Some(af)) => changed_mapped(b, af, &a.membership, image, Some(&a.table)),
         _ => true,
     };
     // C-01 (#7): an image column the layout leaves out (a STORED membership column of a lookup
@@ -4509,8 +4525,8 @@ mod tests {
     }
 
     /// A table of INTEGER columns with column `gen` STORED generated (a VIRTUAL column
-    /// is the same shape with `stored: false`): the catalog shape a MariaDB 11.4+ image
-    /// leaves out.
+    /// is the same shape with `stored: false`): the catalog shape a base-only image
+    /// (MariaDB 13.0.2, 11.4.13) leaves out.
     fn generated_table(names: &[&str], gen: usize) -> crate::catalog::TableInfo {
         use crate::catalog::{Column, Generated};
         let mut columns = names
@@ -4554,7 +4570,7 @@ mod tests {
         use mysql_async::Value;
         let t = generated_table(&["id", "name", "g", "base", "extra"], 2);
         assert_eq!(t.columns.len(), 5);
-        // The image of a MariaDB 11.4+ WORK/DELETE event: id, name, base, extra.
+        // A base-only UPDATE/DELETE image (MariaDB 13.0.2, 11.4.13): id, name, base, extra.
         let row = image_slots(&[1, 9, 42, 7]);
         let map = ImageMap::new(vec![0, 1, 3, 4]);
 
@@ -4599,31 +4615,97 @@ mod tests {
         let reads_it = [true, true, true, true, true];
         let skips_it = [true, true, false, true, true];
         assert!(
-            !changed_mapped(&b, &a, &skips_it, None),
+            !changed_mapped(&b, &a, &skips_it, None, None),
             "an identical pair is unchanged when nothing hidden is read"
         );
         assert!(
-            !changed_mapped(&b, &a, &skips_it, Some(&map)),
+            !changed_mapped(&b, &a, &skips_it, Some(&map), None),
             "the omitted column is not read: its absence changes nothing"
         );
         assert!(
-            !changed_mapped(&b, &a, &reads_it, None),
+            !changed_mapped(&b, &a, &reads_it, None, None),
             "unmapped, every column is visible: an identical pair is unchanged"
         );
         assert!(
-            changed_mapped(&b, &a, &reads_it, Some(&map)),
+            changed_mapped(&b, &a, &reads_it, Some(&map), None),
             "catalog column 2 is in no image: it could have changed"
         );
         let full = ImageMap::new(vec![0, 1, 2, 3, 4]);
         assert!(
-            !changed_mapped(&b, &a, &reads_it, Some(&full)),
+            !changed_mapped(&b, &a, &reads_it, Some(&full), None),
             "a layout carrying every column compares like the positional one"
         );
         let moved = image_slots(&[1, 9, 43, 7]);
         assert!(
-            changed_mapped(&b, &moved, &skips_it, Some(&map)),
+            changed_mapped(&b, &moved, &skips_it, Some(&map), None),
             "a visible change is still a change"
         );
+    }
+
+    /// R3 of r3c: a STORED column the layout leaves out is compared through its base columns
+    /// when they all have slots — exact (equal bases store equal values), with no derivation —
+    /// so an UPDATE of a column nothing reads costs the view nothing. A STORED column whose
+    /// expression reads another generated column, or one with unknown deps, still counts as
+    /// changed (it could have changed unseen).
+    #[test]
+    fn a_stored_column_the_image_omits_is_compared_through_its_base_columns() {
+        use crate::catalog::{Column, Generated, TableInfo};
+        let gen = |n: &str, stored: bool, deps: Option<Vec<usize>>| {
+            let mut c = Column::simple(n, "int");
+            c.generated = Some(Generated {
+                expr: "(`a` + 2)".into(),
+                stored,
+                deps,
+            });
+            c
+        };
+        // (id, a, g VIRTUAL, s STORED (a), x, s2 STORED (s), su STORED (unknown deps))
+        let t = TableInfo {
+            schema: "db".into(),
+            name: "t".into(),
+            columns: vec![
+                Column::simple("id", "int"),
+                Column::simple("a", "int"),
+                gen("g", false, Some(vec![1])),
+                gen("s", true, Some(vec![1])),
+                Column::simple("x", "int"),
+                gen("s2", true, Some(vec![3])),
+                gen("su", true, None),
+            ],
+            pk: vec![0],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        };
+        // The base-only layout: id, a, x.
+        let map = ImageMap::new(vec![0, 1, 4]);
+        let img = |a, x| image_slots(&[1, a, x]);
+        let reads = |c: usize| {
+            let mut m = [false; 7];
+            m[c] = true;
+            m
+        };
+        let s = reads(3);
+        assert!(
+            !changed_mapped(&img(3, 10), &img(3, 11), &s, Some(&map), Some(&t)),
+            "only `x` changed: `s` = a + 2 kept its value"
+        );
+        assert!(
+            changed_mapped(&img(3, 10), &img(4, 10), &s, Some(&map), Some(&t)),
+            "`a` changed: `s` may have"
+        );
+        assert!(
+            changed_mapped(&img(3, 10), &img(3, 11), &s, Some(&map), None),
+            "without the table nothing names its base: counted as changed"
+        );
+        for c in [5, 6, 2] {
+            assert!(
+                changed_mapped(&img(3, 10), &img(3, 11), &reads(c), Some(&map), Some(&t)),
+                "`{}` is not computable from the slots: counted as changed",
+                t.columns[c].name
+            );
+        }
     }
 
     /// Constant filters are compared at the slots the image really uses (C-01, #7). A
@@ -4658,7 +4740,7 @@ mod tests {
     /// a map into `links` and no alias of the view, so only the map knows what a parent change
     /// moves. The view groups by `pos` too, so the map stores it (a unit column; an aggregated
     /// one would not be: `MapPlan::cols`), as the regression's view stores its JSON column.
-    /// `ent` carries a STORED generated column after its key, the shape MariaDB >= 11.4 logs out
+    /// `ent` carries a STORED generated column after its key, the shape a base-only layout (MariaDB 13.0.2, 11.4.13) logs out
     /// of UPDATE/DELETE images. Returns the plan and the map's cascade.
     fn links_map_plan() -> (ViewPlan, usize) {
         use std::sync::Arc;
@@ -4783,7 +4865,7 @@ mod tests {
         }
     }
 
-    /// C-01 (#7): a parent image the server compacted (MariaDB >= 11.4 leaves the STORED `s`
+    /// C-01 (#7): a parent image the server compacted (a base-only layout, MariaDB 13.0.2 and 11.4.13, leaves the STORED `s`
     /// out of an UPDATE/DELETE image) is read through its map: the key has a slot, so the
     /// parent change is followed like any other — no short image counted, no distrust, no
     /// rebuild. Read by catalog positions (#321's `carries`), the same image cannot be told from
@@ -5008,18 +5090,28 @@ mod tests {
         feed_with_image(&p, 0, &mut del, Some(&row(3)), None, Some(&map));
         assert!(!del.all && !del.rebuild);
         assert_eq!(del.derive[0], [base(3)].into_iter().collect::<KeySet>());
-        // An update that keeps `a` keeps `s`: one row.
+        // An update that keeps `a` keeps `s`, the only column the view reads: compared through
+        // `a` (r3c, R3), nothing changed — no derivation row, no unit, no refresh.
         let mut same = ViewDirty::for_aliases(1);
         let moved_key = shifted_image(3, 1, 2, 1, "1.00");
-        feed_with_image(
-            &p,
-            0,
-            &mut same,
-            Some(&row(3)),
-            Some(&moved_key),
-            Some(&map),
+        assert_eq!(
+            feed_with_image(
+                &p,
+                0,
+                &mut same,
+                Some(&row(3)),
+                Some(&moved_key),
+                Some(&map),
+            ),
+            Fed::Skipped
         );
-        assert_eq!(same.derive[0].len(), 1);
+        assert!(
+            same.derive.iter().all(KeySet::is_empty)
+                && same.units.is_empty()
+                && !same.all
+                && !same.rebuild,
+            "{same:?}"
+        );
         // The full-catalog INSERT image carries `s` itself and is read as before.
         let full = values_row(
             [3, 6, 1, 1, 1, 0, 5, 6]
@@ -5116,7 +5208,7 @@ mod tests {
     /// STORED column out, nothing is refused.
     #[test]
     fn derive_refusal_names_what_cannot_be_derived() {
-        let server = "the server (11.4.8-MariaDB)";
+        let server = "the server (13.0.2-MariaDB)";
         let by_s = shifted_plan("CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM t GROUP BY s");
         assert_eq!(derive_refusal(&by_s, true, server), None);
         let by_s2 = shifted_plan("CREATE VIEW v2 AS SELECT s2, COUNT(*) AS n FROM t GROUP BY s2");
@@ -5180,10 +5272,42 @@ mod tests {
         .unwrap();
         let wi = p.aliases.iter().position(|a| a.table.name == "w").unwrap();
         assert!(p.lineage_of(wi).is_some(), "{p:?}");
-        let why = derive_refusal(&p, true, "the server (11.4.8-MariaDB)").expect("refused");
-        for part in ["`vw`", "`w`.`id`", "11.4.8-MariaDB", "key"] {
+        let why = derive_refusal(&p, true, "the server (13.0.2-MariaDB)").expect("refused");
+        for part in ["`vw`", "`w`.`id`", "13.0.2-MariaDB", "key"] {
             assert!(why.contains(part), "{part} in: {why}");
         }
+        assert_eq!(
+            derive_refusal(&p, false, "the server"),
+            None,
+            "no layout leaves STORED out: nothing refused"
+        );
+        // A keyless table is traced by its whole row (the integration test's `w`): its STORED
+        // column is a key part too.
+        let mut s = col("s");
+        s.generated = Some(Generated {
+            expr: "(`a` + 1)".into(),
+            stored: true,
+            deps: Some(vec![0]),
+        });
+        let tables: std::collections::HashMap<_, _> = [
+            table("w", vec![col("a"), s, col("v")], vec![]),
+            table("u", vec![col("id"), col("k")], vec![0]),
+        ]
+        .into_iter()
+        .collect();
+        let p = plan(
+            &parse_definition(
+                "CREATE VIEW v_uw AS SELECT u.id, w.v, w.s FROM u JOIN w ON w.v = u.k",
+            )
+            .unwrap(),
+            "db",
+            &tables,
+        )
+        .unwrap();
+        let wi = p.aliases.iter().position(|a| a.table.name == "w").unwrap();
+        assert!(p.lineage_of(wi).is_some(), "{p:?}");
+        let why = derive_refusal(&p, true, "the server").expect("whole-row lineage refused");
+        assert!(why.contains("`w`.`s`") && why.contains("key"), "{why}");
     }
 
     /// The parent of a cascade whose key is a STORED column (`p.id = a + 1`), and a grouped
