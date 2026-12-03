@@ -220,6 +220,32 @@ impl Flush {
     }
 }
 
+/// A declared index the view's table does not carry yet and the engine owes it: the online pass
+/// asked for it and the server has not put it on the table (it waits for the table's metadata
+/// lock, or the pass has not run since the declaration arrived). #278 (PR-4): an index never puts
+/// its view's state row out of `ready` — what the view operates without is a record, not a state.
+/// The persisted copy is `_lazyview_state.pending_indexes` (`crate::meta`), and `/stats` lists it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PendingIndex {
+    pub target: String,
+    /// The name the target knows the index under: the declared one, or on PostgreSQL the physical
+    /// `{view}_{name}` the pass creates it under (see [`crate::target::decls::desired`]).
+    pub index: String,
+    /// When the engine first recorded it as owed, so the operator sees how long a view has been
+    /// running without it. Kept across passes; a re-declared index starts its count again.
+    pub since_unix: u64,
+}
+
+impl PendingIndex {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "index": self.index,
+            "since_unix": self.since_unix,
+        })
+    }
+}
+
 /// A view's counters since the last flush, sent to the aggregator (see [`FoldSender::send`]).
 pub struct Fold {
     /// `<schema>.<view>`.
@@ -239,6 +265,9 @@ pub struct Fold {
     /// Seconds this view is behind the source, as the engine computed it when it sent this
     /// batch (see [`crate::engine`]'s `SourceClock`): a gauge, so the last batch wins.
     pub source_lag_seconds: u64,
+    /// The declared indexes the engine still owes this view's table, as the engine holds them:
+    /// shared, so a flush hands them over with a reference count, never a copy.
+    pub pending_indexes: Arc<Vec<PendingIndex>>,
 }
 
 /// The statistics of one view, owned by the aggregator task.
@@ -259,6 +288,8 @@ struct ViewStats {
     /// reports 0; see [`Fold::refresh_failures`]).
     refresh_failures: u64,
     source_lag_seconds: u64,
+    /// The declared indexes the engine still owes the view's table (see [`PendingIndex`]).
+    pending_indexes: Arc<Vec<PendingIndex>>,
 }
 
 impl ViewStats {
@@ -271,8 +302,11 @@ impl ViewStats {
             cascade_cached_rows,
             refresh_failures,
             source_lag_seconds,
+            pending_indexes,
             ..
         } = f;
+        // A record, not a tally: the newest batch's list is the view's.
+        self.pending_indexes = pending_indexes;
         self.mode = mode;
         // A gauge, not a counter: the newest batch's value is the view's freshness.
         self.source_lag_seconds = source_lag_seconds;
@@ -325,6 +359,8 @@ impl ViewStats {
             last_flush_unix: self.last_refresh_unix,
             refresh_failures: self.refresh_failures,
             source_lag_seconds: self.source_lag_seconds,
+            pending_indexes: self.pending_indexes.to_vec(),
+            pending_index_count: self.pending_indexes.len() as u64,
         }
     }
 }
@@ -407,6 +443,13 @@ macro_rules! view_snapshot_fields {
             /// Seconds this view is behind the source's clock (0 once it has applied every change read).
             source_lag_seconds: u64, json "source_lag_seconds",
                 series ("source_lag_seconds", "Seconds this view is behind the source's clock (0 when caught up).", false);
+            /// Declared indexes the engine still owes the view's table, with the target and since
+            /// when ([`PendingIndex`]).
+            pending_indexes: Vec<PendingIndex>, json "pending_indexes", list (PendingIndex::to_json);
+            /// How many: the alert signal of a view whose declared index is not on its table yet
+            /// (`/readyz` is not affected — the view serves correctly, only without the index).
+            pending_index_count: u64, json "pending_index_count",
+                series ("pending_indexes", "Declared indexes the view's table does not carry yet (the online pass owes them; the view serves its rows without them).", false);
         }
     };
 }
@@ -415,6 +458,7 @@ macro_rules! view_snapshot_fields {
 macro_rules! view_snapshot_as_struct {
     ($_d:expr ; $( $(#[$doc:meta])* $name:ident : $ty:ty, json $key:literal
         $(, object ($k1:literal, $k2:literal))?
+        $(, list ($f:path))?
         $(, series ($sn:literal, $help:literal, $counter:literal))? ;)*) => {
         /// The statistics of one view at one point in time (see the module documentation).
         #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -432,6 +476,9 @@ macro_rules! view_snapshot_json_value {
             None => Value::Null,
         }
     };
+    ($s:expr, $name:ident, list ($f:path)) => {
+        Value::Array($s.$name.iter().map($f).collect())
+    };
     ($s:expr, $name:ident) => {
         json!($s.$name)
     };
@@ -441,12 +488,13 @@ macro_rules! view_snapshot_json_value {
 macro_rules! view_snapshot_as_json {
     ($s:expr ; $( $(#[$doc:meta])* $name:ident : $ty:ty, json $key:literal
         $(, object ($k1:literal, $k2:literal))?
+        $(, list ($f:path))?
         $(, series ($sn:literal, $help:literal, $counter:literal))? ;)*) => {{
         let mut map = serde_json::Map::new();
         $(
             map.insert(
                 $key.to_string(),
-                view_snapshot_json_value!($s, $name $(, object ($k1, $k2))?),
+                view_snapshot_json_value!($s, $name $(, object ($k1, $k2))? $(, list ($f))?),
             );
         )*
         map.insert("balanced".to_string(), json!($s.balanced()));
@@ -458,6 +506,7 @@ macro_rules! view_snapshot_as_json {
 macro_rules! view_snapshot_as_series {
     ($s:expr ; $( $(#[$doc:meta])* $name:ident : $ty:ty, json $key:literal
         $(, object ($k1:literal, $k2:literal))?
+        $(, list ($f:path))?
         $(, series ($sn:literal, $help:literal, $counter:literal))? ;)*) => {
         vec![ $( $( ($sn, $help, $counter, $s.$name), )? )* ]
     };

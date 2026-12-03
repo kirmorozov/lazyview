@@ -662,6 +662,61 @@ pub(crate) async fn shape_matches(
     Ok(drops.is_empty())
 }
 
+/// What the online pass owes `schema`.`table`, before any statement is sent.
+///
+/// This is the read [`shape_matches`] is — a question about the table, asked on a read connection —
+/// with the answer the engine needs for its own bookkeeping: the name of every declaration the
+/// table does not carry, so the view can say what it operates without (`/stats`,
+/// `crate::meta::set_pending_indexes`) while the `ALTER` that would add it waits for the table's
+/// metadata lock (#278, PR-4). Both index passes ask it BEFORE they send anything, which is the
+/// only moment "pending" means anything: once the statement is on the server, the engine cannot
+/// read the table to find out (its read queues behind the `ALTER`'s pending exclusive lock).
+pub(crate) struct Owed {
+    /// The declared indexes the table does not carry, by the name the target knows them under
+    /// (the declared one, or PostgreSQL's physical `{view}_{name}`): the additions the `ALTER`
+    /// would make plus the FULLTEXT the family sends to a rebuild instead. An index the view no
+    /// longer declares is not here — the table carrying one extra key is not something the view
+    /// operates without, so [`converge`] drops it in silence.
+    pub names: Vec<String>,
+}
+
+impl Owed {
+    /// Nothing owed: the table carries every declaration this view makes.
+    pub(crate) fn none() -> Self {
+        Self { names: Vec::new() }
+    }
+}
+
+/// Asks what the online pass owes `schema`.`table` (see [`Owed`]) — one read of the table's index
+/// set, no DDL. [`converge`] is the pass itself: this asks, that does.
+pub(crate) async fn owed_online(
+    conn: &mut Conn,
+    kind: Kind,
+    schema: &str,
+    table: &str,
+    view: &str,
+    layout: &Layout,
+    decls: &[IndexDecl],
+    naming: &Naming,
+) -> Result<Owed> {
+    let want = desired(view, decls, layout, kind, naming)?;
+    if want.is_empty() {
+        return Ok(Owed::none());
+    }
+    let have = match conn {
+        Conn::Mysql(c) => mysql_index_set(c, schema, table).await?,
+        Conn::Postgres(c) => c.index_set(schema, table).await?,
+    };
+    // What the table lacks, the FULLTEXT included (the online `ALTER` would not add that one: the
+    // rebuild the live pass plans does, and until it runs the view is without it all the same).
+    let names = want
+        .iter()
+        .filter(|w| !have.iter().any(|h| h.matches(w)))
+        .map(|w| w.name.clone())
+        .collect();
+    Ok(Owed { names })
+}
+
 /// Converges the index set of the live table `schema`.`table` to `E ∪ declared` with the family's
 /// online DDL. Idempotent: a table that already matches answers [`Outcome::Current`] without
 /// sending any statement (E2 (c): "the statement is not re-applied once the shape matches").

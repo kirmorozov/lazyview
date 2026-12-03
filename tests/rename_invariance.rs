@@ -15,7 +15,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
-use common::rename::Names;
+use common::rename::{Names, Role};
 use common::rust_literals;
 use common::workload::Gen;
 use common::*;
@@ -573,4 +573,64 @@ fn ri_renamer_round_trips_the_suites_statements() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// The words the servers of the matrix refuse as bare identifiers and the parser library's keyword
+/// list does not know: the legacy integer synonyms (`INT3` = MEDIUMINT, `INT1` = TINYINT — missing
+/// from `sqlparser`'s `ALL_KEYWORDS`, which has `INT2`, `INT4`, `INT8`). A generated name that
+/// spells one is ERROR 1064 wherever it lands: issue #325, where the alias `InT3` of seed
+/// 496470632498 broke the renamed run on mariadb130, mariadb132-pre and mysql84 alike.
+const SERVER_RESERVED_WORDS: &[&str] =
+    &["INT1", "INT2", "INT3", "INT4", "INT8", "FLOAT4", "FLOAT8"];
+
+/// The names the renamer hands out are never a word a tested server reserves. The first seeds are
+/// witnesses found by replaying the generator's draw stream: the first alias each of them mints
+/// spells `INT3` or `INT1` (they are red before the generator excludes these words, green after).
+#[test]
+fn ri_generated_names_are_never_reserved_words() {
+    let reserved = |s: &str| {
+        SERVER_RESERVED_WORDS
+            .iter()
+            .any(|w| s.eq_ignore_ascii_case(w))
+    };
+    for seed in [
+        5_872_933, 11_546_942, 13_493_891, 19_505_436, 2_203_427, 6_898_433, 9_040_420, 14_067_298,
+    ] {
+        let mut names = Names::new(seed);
+        for k in 0..4 {
+            let a = names.fresh(Role::Alias);
+            assert!(
+                !reserved(&a),
+                "seed {seed}, name {k}: minted {a}, a reserved word"
+            );
+        }
+    }
+    // Every role over a range of seeds, the failing run's renaming included.
+    for seed in [
+        1,
+        2,
+        3,
+        4,
+        0x5eed_0000,
+        0x5eed_0007,
+        496470632498,
+        7298320740835296968,
+    ] {
+        let mut names = Names::new(seed);
+        for i in 0..32 {
+            let minted = [
+                names.assign(&format!("c{i}"), Role::Column { fk: false }),
+                names.assign(&format!("t{i}"), Role::Table { plain: i % 2 == 0 }),
+                names.assign(&format!("i{i}"), Role::Index),
+                names.assign(&format!("a{i}"), Role::Alias),
+                names.fresh(Role::OutputAlias),
+            ];
+            for name in minted {
+                assert!(
+                    !reserved(&name),
+                    "seed {seed}: the renamer minted {name:?}, a word the servers reserve"
+                );
+            }
+        }
+    }
 }

@@ -1,5 +1,6 @@
-//! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader first; the slot, the
-//! stream, the preflight and the fence join it in the later PRs of the S-series.
+//! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader and the walsender
+//! transport of PR S2a; the stream that reads it, the preflight and the fence join them in the
+//! later PRs of the S-series.
 //!
 //! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
 //! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
@@ -7,6 +8,10 @@
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
 pub(crate) mod catalog;
+/// The walsender transport (PR S2a). Public, not `pub(crate)`: it is the surface S2a's gated
+/// integration test drives as a caller would (`tests/pgsrc_transport.rs`), and the plan's S2a line
+/// asks for a transport-level client. The items themselves decide what leaves the crate.
+pub mod transport;
 
 #[cfg(test)]
 mod tests;

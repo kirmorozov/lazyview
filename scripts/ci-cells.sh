@@ -53,6 +53,10 @@ cd "$(dirname "$0")/.."
 # the 24 PRs after #411 caused on main or in their own full runs, and its minutes) is in PR #449.
 MAP='
 # CI itself, the gate data and the server matrix: everything
+# (the #491 pair scripts/ci-compose-pull.sh and scripts/ci-compose-require-up.sh is inside
+# scripts/ci-*.sh on purpose: they gate the boot of EVERY compose job (images with one bounded
+# retry, then no test until each service is running and healthy), so a change to either has to run
+# every job they stand in front of -- rule 7 pins them, and lint runs both --self-tests)
 .github/workflows/ci.yml                 full
 scripts/ci-*.sh                          full
 scripts/chaos-gate.sh                    full
@@ -103,6 +107,12 @@ tests/supervisor.rs                      base lts slow supoff
 tests/binlog_stream.rs                   base lts slow cluster
 tests/failover_source.rs                 base cluster
 tests/pgsrc_replication.rs               base lts pgsrc
+# the S2a walsender transport (#482): its one test is a `pgsrc` leg, run by the step "transport
+# stream + ack" of integration-pgsrc over pg14..pg19, so the path of this suite must name that job
+# too -- rule 2 of the self-test fails when the legs run somewhere the path does not route, and
+# rule 7 pins it. `lts` is the default `* cells` leg of the binary; the one test of this suite
+# never runs in a cell (a cell has no PostgreSQL source, so it would only print a SKIP, see LEGS).
+tests/pgsrc_transport.rs                 base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 tests/*                                  base lts slow
@@ -176,6 +186,13 @@ src/lib.rs                               base lts
 # the cells' --skip args by the rule above, and run for real where ci.yml runs them: m3 in the chaos
 # cells' step "recovery kills", m1 in integration-pg's "recovery kill on a PostgreSQL target" (that
 # step needs the comprehensive set's pg16, so the leg is `pgall`, tests/chaos.rs's shape).
+# The S2a walsender transport (#482) is the same shape: its one test opens a real walsender session
+# and asserts the SERVER's confirmed_flush_lsn, so it needs a PostgreSQL SOURCE; a group cell has
+# none, so tests/common/pg.rs's servers_or_skip would only print a SKIP, which #285's guard turns
+# red. As a leg of `pgsrc` it falls into the cells' --skips by the rule above and runs for real in
+# integration-pgsrc's step "transport stream + ack", on every pin pg14..pg19 with the same
+# require-by-name grep gate as the smoke. The binary has no other test, so its default `* cells`
+# leg takes nothing from shard d beyond the filtered one.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -194,6 +211,7 @@ chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
+pgsrc_transport     pgsrc_transport_streams_a_commit_and_acks_it_to_the_server  pgsrc
 binlog_stream       *                                               cells cluster
 otel_off_free       *                                               base cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
@@ -355,6 +373,12 @@ star_units() {
   [ "$u" = - ] && u=""
   echo "$u"
 }
+# the suites whose legs name a unit (for --explain, so its binary lists cannot drift from LEGS: the
+# pgsrc line used to name pgsrc_replication by hand and #482's transport suite was not in it)
+bins_of_unit() {
+  legs | awk -v u="$1" '$1 != "lib" && $1 != "lazyview" && $2 != "*" {
+           for (i = 3; i <= NF; i++) if ($i == u) { printf "%s%s", (n++ ? " + " : ""), $1; break } }'
+}
 binaries() { # run -> suites
   case $1 in
     a|b|c|excl|own|chaos) shard_of "$1";;
@@ -451,7 +475,7 @@ explain() {
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\`: the nightly's and a manual run's, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
-  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::) + pgsrc_replication on pg14-pg19"
+  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::) + $(bins_of_unit pgsrc) on pg14-pg19"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
   echo "- e2e: the image (amd64 + arm64 smoke) and docker-compose.example.yml end to end; trivy"
   echo "- cluster: binlog_stream (named tests) on the async pair, Galera 11.4, PXC 8.4, GR 8.4"
@@ -669,6 +693,18 @@ self_test() {
   #    too: select_units gives it `full`, which satisfies every set). Widening (groups, full) is
   #    fine; narrowing is lv-super's and the owner's decision, so this rule fails first, not a
   #    silent edit of the map.
+  #    The last two pins are #482's S2a walsender transport: ci.yml's integration-pgsrc job is the
+  #    ONLY place that test runs for real (its step "transport stream + ack", pg14..pg19, with a
+  #    require-by-name grep gate), so a diff of the suite or of the transport module that stopped
+  #    selecting `pgsrc` would silently un-run it -- rule 2 catches that from the legs, this pin
+  #    catches it from the path map, which is the half a reviewer edits.
+  #    The next two pins are #491's compose gates (Fixes #489): scripts/ci-compose-pull.sh and
+  #    scripts/ci-compose-require-up.sh stand in front of the first test step of the jobs that boot
+  #    servers -- in this workflow 14 jobs pull their images through the first and 11 gate their
+  #    test steps on the second (e2e, galera114-rsu and gr84-mp carry the pull only, exactly as on
+  #    main). A change to either must therefore run all of them, so the route is `full`: narrowed
+  #    to `base` here, a broken gate would ship while every job it guards stayed green. lint runs
+  #    both --self-tests.
   local pin_path pin_need pin_u pin_req pin_x pin_hit
   while read -r pin_path pin_need; do
     [ -n "$pin_path" ] || continue
@@ -678,12 +714,16 @@ self_test() {
       for pin_x in ${pin_req//\// }; do
         case " $pin_u " in *" $pin_x "*) pin_hit=true;; esac
       done
-      [ "$pin_hit" = true ] || err "$pin_path selects [$pin_u], which runs none of [$pin_req]: lv-super's ruling 2026-12-02 (the map's comments say why) keeps it that wide"
+      [ "$pin_hit" = true ] || err "$pin_path selects [$pin_u], which runs none of [$pin_req]: the map's comments and ci.yml's step for it say why it stays that wide (lv-super's ruling 2026-12-02, #482's integration-pgsrc leg)"
     done
   done <<'PINS'
 src/dedup/mod.rs         lts/groups/full   slow/groups/full
 src/intset.rs            lts/groups/full   slow/groups/full
 src/dialect/postgres.rs  pg/pgall/full
+tests/pgsrc_transport.rs pgsrc/full
+src/pgsrc/transport.rs   pgsrc/full
+scripts/ci-compose-pull.sh       full
+scripts/ci-compose-require-up.sh full
 PINS
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc

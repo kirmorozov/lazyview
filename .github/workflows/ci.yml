@@ -45,6 +45,14 @@ name: ci
 # (15 with the supervisor-off leg, see below) -- and a PR runs the cells its paths select (scripts/ci-cells.sh
 # is the one definition; the `scope` job feeds it to the matrix). A flavor that goes red on main
 # after a landing is reverted or fixed forward the SAME DAY.
+# Registry and boot discipline (#489): every job that starts compose servers pulls its images first
+# with scripts/ci-compose-pull.sh -- ONE bounded retry (pull, bounded wait for the registry to answer
+# again, pull), and a clear `::error::` naming the image if the second pull also fails -- and proves
+# the services running and healthy with scripts/ci-compose-require-up.sh before its first test step;
+# the test steps read that step's outcome, `if: always()` included. Both scripts carry a --self-test
+# the `lint` job runs. The reason is runs 46880663529 and 46915860639: a transient
+# `ghcr.io/.../manifests/sha256:5d3dae...: EOF` on the toxiproxy pull failed the CHAOS-mariadb106
+# start step, and the cell went on running its chaos suites against a proxy that never existed.
 # The network-chaos suite (tests/chaos.rs) runs on a PR only where its paths select it (chaos2: mysql84 +
 # mariadb1011; chaos: every blocking flavor), and the
 # comprehensive set runs it on EVERY flavor, one cell per flavor (owner 2026-11-27: the faults arm the
@@ -264,6 +272,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull the pair's images (one bounded retry)
+        # #489: a transient registry error (the ghcr.io / Docker Hub manifest EOF that killed the
+        # CHAOS-mariadb106 cells of runs 46880663529 and 46915860639) gets ONE bounded retry here --
+        # pull, bounded wait for the registry to answer again, pull -- and if the second pull also
+        # fails the job dies naming the image, before any server starts. scripts/ci-compose-pull.sh
+        # is the one implementation; after it the `--quiet-pull` starts below are local (compose
+        # pulls only what is missing), so the registry is never on the critical path twice.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: start the writers (in the background)
         run: docker compose up -d --quiet-pull mysql84a mariadb114a
       - name: rust ${{ env.RUST_TOOLCHAIN }}
@@ -283,6 +300,14 @@ jobs:
         run: |
           docker compose up -d --quiet-pull mysql84b mariadb114b
           docker compose up -d --wait --wait-timeout 300 mysql84b mariadb114b
+      - name: prove the family is up before any test
+        # #489: never test against a service that did not start. Every service of the pair must be
+        # running and healthy here, or the lane stops before the channel wiring and the two streaming
+        # suites (a suite run against a server that never came up proves nothing, and the failure it
+        # reports is the wrong one -- run 46880663529 ran a whole chaos cell against no proxy).
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
       - name: wire both channels and prove the reader covers the writer's GTID state
         shell: bash
         run: |
@@ -394,6 +419,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull the cluster's images (one bounded retry)
+        # #489: one bounded retry of the registry pull (pull, bounded wait for the registry, pull),
+        # then a clear failure naming the image if the second pull also fails -- the transient
+        # manifest EOF that killed the CHAOS-mariadb106 cells of runs 46880663529 and 46915860639
+        # must not cost a lane. All three nodes' images are pulled up front, so the three
+        # `--quiet-pull` starts below never touch the registry (compose pulls only what is missing).
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: bootstrap node 1 (in the background)
         env:
           GALERA_BOOTSTRAP: "ON"
@@ -427,6 +460,13 @@ jobs:
           export GALERA_ADDRESS_3=gcomm://$G1,$G2
           docker compose up -d --quiet-pull galera114-3
           docker compose up -d --wait --wait-timeout 300 galera114-3
+      - name: prove the three nodes are up before any test
+        # #489: never test against a node that did not start: all three must be running and healthy
+        # here, or the lane stops before the cluster asserts and the streaming suite. The step names
+        # the node, its image and state, and puts its last log lines in the job log.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
       - name: prove the cluster formed and the GTID state is cluster-continuous
         shell: bash
         run: |
@@ -521,6 +561,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull the cluster's images (one bounded retry)
+        # #489: one bounded retry of the registry pull (pull, bounded wait for the registry, pull),
+        # then a clear failure naming the image if the second pull also fails -- the transient
+        # manifest EOF that killed the CHAOS-mariadb106 cells of runs 46880663529 and 46915860639
+        # must not cost a lane. All three nodes' images are pulled up front, so the three
+        # `--quiet-pull` starts below never touch the registry (compose pulls only what is missing).
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: bootstrap node 1 (in the background)
         env:
           PXC_BOOTSTRAP: "ON"
@@ -553,6 +601,13 @@ jobs:
           export PXC_ADDRESS_3=gcomm://$X1,$X2
           docker compose up -d --quiet-pull pxc84-3
           docker compose up -d --wait --wait-timeout 300 pxc84-3
+      - name: prove the three nodes are up before any test
+        # #489: never test against a node that did not start: all three must be running and healthy
+        # here, or the lane stops before the cluster asserts and the streaming suite. The step names
+        # the node, its image and state, and puts its last log lines in the job log.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
       - name: prove the cluster formed and the GTID state is cluster-continuous
         shell: bash
         run: |
@@ -668,6 +723,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull the cluster's images (one bounded retry)
+        # #489: one bounded retry of the registry pull (pull, bounded wait for the registry, pull),
+        # then a clear failure naming the image if the second pull also fails -- the transient
+        # manifest EOF that killed the CHAOS-mariadb106 cells of runs 46880663529 and 46915860639
+        # must not cost a lane. All three nodes' images are pulled up front, so the three
+        # `--quiet-pull` starts below never touch the registry (compose pulls only what is missing).
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: start node 1 (in the background)
         run: docker compose up -d --quiet-pull gr84-1
       - name: rust ${{ env.RUST_TOOLCHAIN }}
@@ -738,6 +801,13 @@ jobs:
             [ "$(q gr84-$n "SELECT GTID_SUBSET('$SET', @@GLOBAL.gtid_executed)")" = 1 ] || { echo "::error::gr84-$n does not cover the primary's set"; exit 1; }
             [ "$(q gr84-$n "SELECT COUNT(*) FROM lvcl.entities WHERE id=777")" = 1 ] || { echo "::error::gr84-$n is missing the primary's row"; exit 1; }
           done
+      - name: prove the three nodes are up before any test
+        # #489: never test against a node that did not start: all three must be running and healthy
+        # here, or the lane stops before the streaming suite. The step names the node, its image and
+        # state, and puts its last log lines in the job log.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
       - name: stream the group's binlog
         timeout-minutes: 10
         env:
@@ -802,6 +872,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull the cluster's images (one bounded retry)
+        # #489: one bounded retry of the registry pull (pull, bounded wait for the registry, pull),
+        # then a clear failure naming the image if the second pull also fails -- a transient registry
+        # EOF must not be reported as a multi-primary failure. The step's own `--quiet-pull` starts
+        # are local after it (compose pulls only what is missing).
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: start node 1 and bootstrap the group (multi-primary)
         shell: bash
         run: |
@@ -883,6 +960,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull the cluster's images (one bounded retry)
+        # #489: one bounded retry of the registry pull (pull, bounded wait for the registry, pull),
+        # then a clear failure naming the image if the second pull also fails -- a transient registry
+        # EOF must not be reported as an RSU churn failure. The step's own `--quiet-pull` starts are
+        # local after it (compose pulls only what is missing), and its wsrep asserts are the gate
+        # that no churn runs against a node that never booted.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: bootstrap the cluster and run the churn
         shell: bash
         run: |
@@ -1004,6 +1089,19 @@ jobs:
         # through the same script (scripts/chaos-gate.sh --self-test) so the gate cannot regress to
         # hiding a red again. No cargo, no servers: it is the gate checking its own eyes.
         run: scripts/chaos-gate.sh --self-test
+      - name: compose gate self-tests (#489)
+        # The two scripts every server job of this workflow runs before its first test step:
+        # scripts/ci-compose-pull.sh (the images, with ONE bounded retry) and
+        # scripts/ci-compose-require-up.sh (no test until every service compose must have is
+        # running and healthy). #489: a manifest EOF from ghcr.io killed the CHAOS-mariadb106 cells
+        # of runs 46880663529 and 46915860639, and the cell then ran its chaos suites against no
+        # proxy at all. These fixtures run both scripts over the states they decide on -- pull ok,
+        # transient EOF then ok, registry down for both, image cached; container healthy, missing,
+        # exited, unhealthy, still starting -- through a stubbed docker, so no registry and no
+        # container is involved. No cargo, no servers: the gates checking their own eyes.
+        run: |
+          scripts/ci-compose-pull.sh --self-test
+          scripts/ci-compose-require-up.sh --self-test
       - name: ci map self-test
         # scripts/ci-cells.sh decides what every run runs, so its gaps are checked before anything
         # else: every tracked src/ and tests/ path has its own rule (none falls to the full set
@@ -1556,6 +1654,19 @@ jobs:
           if [ "${{ matrix.run }}" = chaos ]; then
             echo "SERVERS=${{ matrix.chaos_server }}" >> "$GITHUB_ENV"
           fi
+      - name: pull the ${{ matrix.group }} group images${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (one bounded retry)
+        # #489: the cell's images come from the registry exactly once, here: ONE bounded retry
+        # (pull, bounded wait for the registry to answer again, pull) instead of the single pull the
+        # start step used to do -- runs 46880663529 and 46915860639 lost their CHAOS-mariadb106 cell
+        # to `toxiproxy Error Get "https://ghcr.io/v2/shopify/toxiproxy/manifests/sha256:5d3dae...":
+        # EOF`, a dropped manifest GET that is nothing to do with the PR. If the second pull also
+        # fails, the script names the image and the cell dies there, not three suites later.
+        timeout-minutes: 15
+        run: |
+          # SERVERS holds service:port pairs; compose wants the service names only.
+          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
+          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
+          scripts/ci-compose-pull.sh "${services[@]}"
       - name: start the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (in the background)
         run: |
           # SERVERS holds service:port pairs; compose wants the service names only.
@@ -1568,6 +1679,23 @@ jobs:
           services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
           [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} is up before any test
+        # #489: never run a test against a service that did not start. In run 46880663529 the start
+        # step above lost toxiproxy to that registry EOF, the steps without an `if` were skipped --
+        # and the chaos steps, which read the servers through `if: always() && !cancelled()` so a
+        # failing shard cannot hide them, ran the whole chaos suite against no proxy: every test red
+        # in 0 s, and the run's report was about the tests instead of about the proxy that was never
+        # there. So: every service this cell must have (its servers, plus toxiproxy on a chaos cell)
+        # has to be running and healthy here, and every test step below is gated on this step's
+        # outcome, always() included. A suite against a server that never came up proves nothing.
+        timeout-minutes: 10
+        id: servers-up
+        run: |
+          # The same list the start and wait steps above use -- derived here rather than read from an
+          # earlier step's output, so this gate cannot be talked out of checking by a step before it.
+          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
+          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
+          scripts/ci-compose-require-up.sh "${services[@]}"
       - name: group versions + docker stats (the spec says record them -- pre-change baseline tmp/out/lv-git-keeper/group-mem.txt)
         run: |
           for s in $SERVERS; do
@@ -1582,7 +1710,12 @@ jobs:
           docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.CPUPerc}}' > group-stats.txt || true
           { echo "### ${{ matrix.group }} group / shard ${{ matrix.shard }}: docker stats --no-stream"; echo '```'; cat group-stats.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: integration tests (shard ${{ matrix.shard }})
-        if: matrix.run != 'chaos' && matrix.run != 'excl'
+        # steps.servers-up.outcome is the #489 gate, added to the step's own condition and to nothing
+        # else: no shard runs when the cell's servers never came up. The original `if` had no success(),
+        # so this step ran whatever an earlier step did -- exactly how run 46880663529 could test
+        # against a cell with no proxy -- and keeping that here is deliberate: the up-check is the
+        # gate for the servers, and an unrelated failure above fails this step's own binaries anyway.
+        if: steps.servers-up.outcome == 'success' && matrix.run != 'chaos' && matrix.run != 'excl'
         timeout-minutes: 45
         env:
           # Strict: the MySQL-family target tests must run for real on this group's servers, never
@@ -1659,6 +1792,20 @@ jobs:
         #   m1_kill_with_a_mysql_and_a_postgresql_.. -> the postgres-target job, step "recovery
         #                                              kill on a PostgreSQL target" (pg16 next to
         #                                              mysql84, REQUIRE_PG=1)
+        # harness_selftest's selftest_multi_skip_probe is a child-only fixture (tests/harness-children.txt,
+        # #422): scripts/ci-run-binaries.sh passes it a `--skip selftest_multi_skip_probe` in EVERY tier,
+        # so the script below never names it -- its filter list comes from scripts/ci-cells.sh --skips,
+        # which leaves the child legs out by design. Its parent selftest_multi_skip_or_fail starts it
+        # with --ignored under a controlled environment and asserts on its output (bailing if it ever
+        # runs against servers), so it must stay #[ignore]d and outside this shard's subject.
+        # Filtering it out is a subject filter, not an allowlist: libtest counts a test as ignored only
+        # when the run's filters select it, so the summary the job's skip guard reads says 0 ignored.
+        # It names that ONE test by full name on purpose: the other 22 selftest_* tests of
+        # harness_selftest (the harness's own schema/oracle/engineproc/percentile tests) run for real
+        # in this cell, and a broader `--skip selftest_` would quietly drop them with the probe.
+        # (This paragraph sat above that command until #482: the script is one GitHub expression and
+        # the A1+A3+C1 list below it needed room for the pgsrc_transport entry, so the prose about
+        # this step's filters now sits where the m3/m1 prose already lives -- outside the script.)
         # (The prose lives here, not in the script: a run: block that contains ${{ }} is parsed as
         # one GitHub expression, capped at 21000 characters.)
         run: |
@@ -1805,11 +1952,6 @@ jobs:
             echo "supervisor off: catchup::reg_one_lag_retry_per_target_at_a_time's concurrent flush race cannot occur (tests/regressions/catchup.rs:966-968); filtered for this cell, runs for real in the supervisor-on cells' shard B"
             LV_CATCHUP_FILTER="--skip reg_one_lag_retry_per_target_at_a_time"
           fi
-          # harness_selftest's selftest_multi_skip_probe is a child-only fixture: its parent
-          # selftest_multi_skip_or_fail starts it with --ignored under a controlled environment
-          # and asserts on its output, so it stays #[ignore]d and outside every plan:
-          # scripts/ci-run-binaries.sh skips it by name in every run (tests/harness-children.txt,
-          # #422), and the other selftest_* tests of harness_selftest run for real here.
           # A1+A3+C1 (lv-super ack msg_5131fdd5110c, #424): three tests of the catch-all print SKIP in
           # every group cell because this cell has no PostgreSQL source and no soak opt-in -- and the
           # cell is not their subject, so they are filtered here by test NAME (not by binary: the
@@ -1829,6 +1971,10 @@ jobs:
           #   pgsrc_replication_decodes_..._delete   -> runs for real: integration-pgsrc, steps that
           #                                            run the pgsrc_replication binary with
           #                                            --exact on that test over pg14..pg18
+          #   pgsrc_transport_streams_a_commit_...   -> runs for real: integration-pgsrc, the step
+          #                                            "transport stream + ack": that binary,
+          #                                            --exact on this test, pg14..pg19, with the
+          #                                            same require-by-name grep gate as the smoke
           #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
           #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
           # (the list above is now scripts/ci-cells.sh --skips, printed here for the log: both
@@ -1940,8 +2086,11 @@ jobs:
         # would otherwise turn its skip into a red that says nothing about the feature. The log goes
         # to $LV_TEST_LOGS too, so the skip guard below reads it. NOT `if: always()`: if the group's
         # servers did not start, this step is skipped (the job is already red) rather than reporting
-        # every case as a declared red on a run that tested nothing.
-        if: matrix.run == 'd'
+        # every case as a declared red on a run that tested nothing. steps.servers-up.outcome is the
+        # #489 gate that makes this hold in an ADVISORY cell too, where the job's continue-on-error
+        # would otherwise let the step run against no servers at all: an unstarted server is not a
+        # by-design red. The rest of the step's own condition is unchanged.
+        if: steps.servers-up.outcome == 'success' && matrix.run == 'd'
         timeout-minutes: 45
         env:
           # Strict on idx_: a scenario that skips (no server, no peer) must fail, not pass vacuously.
@@ -1971,7 +2120,9 @@ jobs:
       # above never hides these results; a dead daemon or a lost opt-in env fails loudly instead of
       # skipping, because LAZYVIEW_TEST_STRICT turns every SKIP into a failure.
       - name: toxi self-tests
-        if: always() && !cancelled() && matrix.run == 'chaos'
+        # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran this suite
+        # against a proxy that never started (run 46880663529). See the up-check step above.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && matrix.run == 'chaos'
         # The harness's own pins (proxy passthrough, each toxic's effect, daemon restart): not
         # known-red, so this step is required (no continue-on-error).
         timeout-minutes: 10
@@ -1996,7 +2147,9 @@ jobs:
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos -- --test-threads=1 selftest_toxi_ 2>&1 \
             | tee "$LV_TEST_LOGS/selftest-toxi.log"
       - name: chaos scenarios
-        if: always() && !cancelled() && matrix.run == 'chaos'
+        # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran this suite
+        # against a proxy that never started (run 46880663529). See the up-check step above.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && matrix.run == 'chaos'
         # Required, like the self-tests above: scripts/chaos-gate.sh fails this step on any chaos
         # test that FAILED and is not listed in tests/chaos-known-red.txt, so a NEW chaos failure on
         # either chaos flavor turns this job red (it used to be advisory, and a new failure showed
@@ -2042,7 +2195,9 @@ jobs:
       # 5 modes x the kill counts + the recovery waits; bounded like the chaos step above (20) plus
       # the crash loop (5 kills x a full recovery each).
       - name: recovery kills (chaos_recovery)
-        if: always() && !cancelled() && matrix.run == 'chaos'
+        # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran this suite
+        # against a proxy that never started (run 46880663529). See the up-check step above.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && matrix.run == 'chaos'
         timeout-minutes: 30
         env:
           # The daemon's API (loopback only), and strict: every rec_* test must RUN here -- a SKIP
@@ -2081,7 +2236,9 @@ jobs:
       # tests run; if it ever stops matching its flavor the tests only note("SKIP: ...") and pass
       # silently, so a run of pure SKIPs must fail the cell instead of looking green.
       - name: exclusive suite (loop over the ${{ matrix.group }} flavors)
-        if: always() && !cancelled() && (matrix.run == 'excl' || matrix.exclusive)
+        # The #489 gate on steps.servers-up: always() must not mean "run the exclusive loop against
+        # servers that never started" (see the up-check step above).
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && (matrix.run == 'excl' || matrix.exclusive)
         timeout-minutes: 30
         env:
           LAZYVIEW_TEST_STRICT: "targets_,visibility_"
@@ -2150,7 +2307,10 @@ jobs:
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
+      # #489: the guard is a guard on test logs, so it runs with the test steps -- an advisory cell
+      # whose servers never came up has no logs to judge, and the up-check already said why.
       - name: skip guard (no SKIP, no ignored tests)
+        if: success() && steps.servers-up.outcome == 'success'
         run: |
           set -o pipefail
           logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
@@ -2267,6 +2427,14 @@ jobs:
             { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
           done < "$m"
           echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: pull the servers' images (one bounded retry)
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails: a
+        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
+        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
+        # below is local after it -- compose pulls only what is missing.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: start the servers (in the background)
         run: |
           read -ra services <<<"$SERVICES"
@@ -2275,6 +2443,15 @@ jobs:
         run: |
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the servers are up before any test
+        # #489: never a test against a service that did not start. Every service of this job must be
+        # running and healthy here (each server's healthcheck is the SQL port answering, toxiproxy's
+        # is its API), or the job stops before the multi-server suite and names the service, its
+        # image, its state and its last log lines. A suite run against a server that never came up
+        # proves nothing and reports the wrong failure (run 46880663529).
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
       - name: server versions
         run: |
           for s in $SERVICES; do
@@ -2437,6 +2614,14 @@ jobs:
             { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
           done < "$m"
           echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: pull the servers' images (one bounded retry)
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails: a
+        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
+        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
+        # below is local after it -- compose pulls only what is missing.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: start the servers (in the background)
         run: |
           read -ra services <<<"$SERVICES"
@@ -2445,6 +2630,15 @@ jobs:
         run: |
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the servers are up before any test
+        # #489: never a test against a service that did not start. The target, every source and (on
+        # a full run) the toxiproxy daemon must all be running and healthy before the first suite --
+        # the chaos steps below read the servers through `if: always()`, which is precisely what let
+        # run 46880663529 run a chaos suite against a proxy that never existed. On a fast run the
+        # list is the two servers this cell starts, whatever SERVICES holds.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
       - name: server versions
         run: |
           echo "mysql84: $(docker compose exec -T mysql84 sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')"
@@ -2505,7 +2699,13 @@ jobs:
       # shards (its suites run only in the run:"chaos" cells) and those cells have no PostgreSQL
       # server, so strict would refuse their skip and every one of them would be red.
       - name: chaos scenarios (postgres target)
-        if: always() && !cancelled() && needs.scope.outputs.pg == 'full'
+        # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran these suites
+        # against a server or a proxy that never started (run 46880663529). See the up-check step.
+        # needs.scope.outputs.pg == 'full' is this branch's path map (scripts/ci-cells.sh): the full
+        # pg16 target grid, which a PR runs where its paths select unit pgall -- main's
+        # needs.scope.outputs.full == 'true' here meant "the comprehensive set", which the map now
+        # decides per path instead of per label.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
         # 3 scenarios x ~120 s worst case + the tee.
         timeout-minutes: 15
         env:
@@ -2539,7 +2739,9 @@ jobs:
       # DSN is still a real two-MySQL-target run. Gated on the comprehensive set like the step
       # above (the fast tier starts only the newest GA major, no pg16).
       - name: recovery kill on a PostgreSQL target
-        if: always() && !cancelled() && needs.scope.outputs.full == 'true'
+        # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran these suites
+        # against a server or a proxy that never started (run 46880663529). See the up-check step.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.full == 'true'
         # The first build on both targets, the burst behind the kill, the takeover and the exact
         # reads; same bound the chaos_tgt_pg_ step above carries.
         timeout-minutes: 15
@@ -2731,6 +2933,15 @@ jobs:
             { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
           done < "$m"
           echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: pull the servers' images (one bounded retry)
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails: a
+        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
+        # 46880663529 and 46915860639) costs a retry here, not a red cell. With 15 sources to pull,
+        # one flaky manifest GET used to be enough to lose the whole leg. The `--quiet-pull` start
+        # below is local after it -- compose pulls only what is missing.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: start the servers (in the background)
         run: |
           read -ra services <<<"$SERVICES"
@@ -2740,6 +2951,14 @@ jobs:
         run: |
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 600 "${services[@]}"
+      - name: prove the servers are up before any test
+        # #489: never a test against a source or a target that did not start. Every service this leg
+        # starts has to be running and healthy here, or the job stops before the first suite and
+        # names the service, its image, its state and its last log lines (an advisory source leg
+        # that failed to boot is a boot failure, not a red source test).
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
       - name: server versions
         run: |
           echo "pg16: $(docker compose exec -T pg16 psql -U lv -d lvtest -Atc 'select version()')"
@@ -2879,7 +3098,7 @@ jobs:
     # targets: pg14 (the AWS-only tier) + pg15 + pg16 (the supported baseline) + pg17 + pg18 +
     # pg19 (the latest GA, 19.0 shipped) all BLOCKING, folded into ONE job on one runner (the repo is
     # runner-bound; like integration-multi, versions are folded into a single job rather than one
-    # job per version, so this adds no jobs to the run). The gate has two parts, each required to
+    # job per version, so this adds no jobs to the run). The gate has three parts, each required to
     # pass and checked by name so a skip cannot leave the job green: (1) the PG-as-source code
     # landed so far — the Postgres parse profile (S4b, a regression to refusal fails) and the
     # pg_catalog row mapping (#210), the phase-1 named lib tests; (2) the phase-3 logical-replication
@@ -2888,7 +3107,13 @@ jobs:
     # the crate's public lazyview::pgoutput decoder, asserting the row images round-trip. Each
     # version runs against its own server via LAZYVIEW_TEST_PG_DSNS + LAZYVIEW_TEST_REQUIRE_PG=1
     # (no pinned test may skip). pg19's smoke was continue-on-error while the major was the
-    # postgres:19rc2 pre-release; the matrix rule made it blocking the moment 19.0 shipped.
+    # postgres:19rc2 pre-release; the matrix rule made it blocking the moment 19.0 shipped. Part (3),
+    # the S2a walsender transport (tests/pgsrc_transport.rs), runs on the same six pins: it opens a
+    # real walsender session (replication=database startup, CREATE_REPLICATION_SLOT,
+    # START_REPLICATION), streams a committed INSERT out of the slot and, once the caller acks the
+    # commit, asserts the server recorded that position as the slot's confirmed_flush_lsn — the
+    # standby status update the SQL smoke never sends. Same per-major grid, same require-by-name gate
+    # (LAZYVIEW_TEST_REQUIRE_PG=1 + LAZYVIEW_TEST_STRICT=pgsrc_ + a grep gate: a skip cannot be green).
     name: integration (postgres source, pg14 + pg15 + pg16 + pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
@@ -2954,6 +3179,14 @@ jobs:
             { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
           done < "$m"
           echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: pull the servers' images (one bounded retry)
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails: a
+        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
+        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
+        # below is local after it -- compose pulls only what is missing.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
       - name: start the servers (in the background)
         run: |
           read -ra services <<<"$SERVICES"
@@ -2962,6 +3195,14 @@ jobs:
         run: |
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the servers are up before any test
+        # #489: never a test against a server that did not start. Every major this job reads as a
+        # SOURCE must be running and healthy here, or the job stops before the parse-profile and
+        # pg_catalog steps and the smoke, and names the service, its image, its state and its last
+        # log lines.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
       - name: server versions
         run: |
           for s in $SERVICES; do
@@ -3018,6 +3259,34 @@ jobs:
           smoke pg18 35434
           smoke pg14 35436
           smoke pg19 35437
+      # (3) The S2a walsender transport leg on the live pin, per source major (the six majors, same
+      # grid and same require-by-name gate as the smoke). tests/pgsrc_transport.rs drives the transport
+      # exactly as the engine will: a walsender session (replication=database startup), CREATE_REPLICATION_SLOT
+      # + START_REPLICATION on that session, one committed INSERT streamed out of the slot, then
+      # acknowledge(commit.end) — and the assertion is made on the SERVER: pg_replication_slots.confirmed_flush_lsn
+      # must BE the acked position. This is the standby status update, the one message the SQL smoke's
+      # pg_logical_slot_peek_binary_changes never sends, so it is the only leg that proves WAL is
+      # actually released. LAZYVIEW_TEST_REQUIRE_PG=1 (a missing server fails) + LAZYVIEW_TEST_STRICT=pgsrc_
+      # (a SKIP of a pgsrc_ test fails) + the grep gate (it must run for real and pass): a skip cannot
+      # be green. Objects are named per run and torn down before the asserts, so nothing is left on the
+      # shared server and this leg does not disturb the smoke that runs beside it.
+      - name: transport stream + ack (pg16 + pg15 + pg17 + pg18 + pg14 + pg19, blocking)
+        run: |
+          transport() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/transport-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_transport -- --color never --exact \
+                pgsrc_transport_streams_a_commit_and_acks_it_to_the_server 2>&1 | tee "$log"
+            grep -q "^test pgsrc_transport_streams_a_commit_and_acks_it_to_the_server \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_transport_streams_a_commit_and_acks_it_to_the_server did not run and pass"; exit 1; }
+          }
+          transport pg16 35432
+          transport pg15 35431
+          transport pg17 35433
+          transport pg18 35434
+          transport pg14 35436
+          transport pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
@@ -3104,6 +3373,18 @@ jobs:
             exit 1
           fi
 
+      - name: pull the example stack's database image (one bounded retry)
+        # #489: the same bounded registry retry as every other job that starts compose servers
+        # (pull, bounded wait for the registry to answer again, pull; a clear failure naming the
+        # image if the second pull also fails). Only `mysql` is pulled: the lazyview image is built
+        # by this job (the step below runs `up --no-build`), and that stack's own step is already the
+        # up-check -- it waits for the services and asserts the setup run exited 0 and the service is
+        # healthy before it touches a single view, so no e2e assertion can run against a service
+        # that never came up.
+        timeout-minutes: 15
+        env:
+          COMPOSE_FILE: docker-compose.example.yml
+        run: scripts/ci-compose-pull.sh mysql
       # The shell-free image against a real MySQL 8.4, via the documented compose example.
       - name: end-to-end (docker-compose.example.yml)
         timeout-minutes: 15
@@ -3354,10 +3635,22 @@ jobs:
             { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
           done < "$m"
           echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: pull the soak server's image (one bounded retry)
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails -- a
+        # transient manifest EOF costs a retry here, not a lost soak smoke.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh "$FLAVOR"
       - name: start ${{ matrix.flavor }} (in the background)
         run: docker compose up -d --quiet-pull "$FLAVOR"
       - name: wait for ${{ matrix.flavor }}
         run: docker compose up -d --wait --wait-timeout 300 "$FLAVOR"
+      - name: prove the soak server is up before any test
+        # #489: the soak smoke writes through the source and compares the view at convergence --
+        # meaningless without the server, so it runs only once this check says running and healthy.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh "$FLAVOR"
       - name: server version
         run: docker compose exec -T "$FLAVOR" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"'
       - name: soak smoke (5 minutes)
@@ -3443,6 +3736,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull the soak server's image (one bounded retry)
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails -- a
+        # transient manifest EOF costs a retry here, not a lost soak smoke (the start below is local
+        # after it: compose pulls only what is missing).
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh "$FLAVOR"
       - name: start ${{ matrix.flavor }} (in the background)
         run: docker compose up -d --quiet-pull "$FLAVOR"
       - name: rust ${{ env.RUST_TOOLCHAIN }}
@@ -3460,6 +3760,12 @@ jobs:
         run: cargo test --locked --test soak --no-run
       - name: wait for ${{ matrix.flavor }}
         run: docker compose up -d --wait --wait-timeout 300 "$FLAVOR"
+      - name: prove the soak server is up before any test
+        # #489: the 30-minute soak writes through the source and compares the view at convergence --
+        # meaningless without the server, so it runs only once this check says running and healthy.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh "$FLAVOR"
       - name: server version
         run: docker compose exec -T "$FLAVOR" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"'
       - name: soak smoke (30 minutes)

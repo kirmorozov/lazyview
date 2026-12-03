@@ -328,6 +328,76 @@ async fn pg_idx(client: &Client, schema: &str, table: &str) -> Result<Vec<Idx>> 
         .collect())
 }
 
+/// Waits for the MySQL-family table `table` to carry every name in `want`, and returns the index
+/// set as the poll last read it.
+///
+/// This is the wait a case has to take for a *declared index*, rather than waiting on the state
+/// row: since lv-super's ruling of 2026-12-02 (#278 PR-4) an index pass never moves a view out of
+/// `ready`, so [`settle`] answers as soon as the table serves its rows, converged or not — what the
+/// view runs without is the `pending_indexes` record, not a state. The table's own index set is the
+/// witness, and the pass that converges it runs on the engine's clock: a parked metadata lock is
+/// retried after `MDL_PARK` (2 s) and a live view's set is re-read every `RECHECK` (8 s), which is
+/// what `budget` has to cover. Shape as in [`settle_state`]: 50 ms polls, and a dead engine fails
+/// now instead of timing out. [`pg_wait_idx`] is the PG twin.
+async fn myf_wait_idx(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    table: &str,
+    want: &[&str],
+    budget: Duration,
+) -> Result<Vec<Idx>> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        eng.check_alive()?;
+        let got = myf_idx(c, table).await?;
+        if want.iter().all(|w| got.iter().any(|(n, ..)| n == w)) {
+            return Ok(got);
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{case} (c): `{table}` never carried {} within {budget:?} — the online pass owes them \
+             and has not put them on the table; it carries {got:?}",
+            want.iter()
+                .map(|w| format!("`{w}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// [`myf_wait_idx`]'s PG twin: the names are the physical ones (`{view}_{name}`,
+/// src/target/postgres.rs:721-723), which is what a PG case has to wait for.
+async fn pg_wait_idx(
+    eng: &mut Engine,
+    client: &Client,
+    case: &str,
+    schema: &str,
+    table: &str,
+    want: &[&str],
+    budget: Duration,
+) -> Result<Vec<Idx>> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        eng.check_alive()?;
+        let got = pg_idx(client, schema, table).await?;
+        if want.iter().all(|w| got.iter().any(|(n, ..)| n == w)) {
+            return Ok(got);
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{case} (c): `{schema}`.`{table}` never carried {} within {budget:?} — the online pass \
+             owes them and has not put them on the table; it carries {got:?}",
+            want.iter()
+                .map(|w| format!("`{w}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The names of the `INVALID` indexes of `t` on PostgreSQL (`pg_index.indisvalid = false`): what a
 /// failed `CREATE INDEX CONCURRENTLY` leaves behind, and what `IF NOT EXISTS` silently skips
 /// (online-ddl-research.md item 3; the reconciler's sweep duty).
@@ -2082,18 +2152,13 @@ fn idx_name_collision_two_views() {
             t_ready(),
         )
         .await?;
-        expect_idx(
-            "E7",
-            "v_items",
-            &myf_idx(&mut c, "v_items").await?,
-            &[decl("i_total", &["total"])],
-        )?;
-        expect_idx(
-            "E7",
-            "v_ent",
-            &myf_idx(&mut c, "v_ent").await?,
-            &[decl("i_total", &["status"])],
-        )?;
+        // The two rows are `ready`, which since the ruling of 2026-12-02 (#278 PR-4) is the promise
+        // about the ROWS and not about the shape: both views serve theirs while the pass that owes
+        // each table its key is still to come, so the keys are waited for on the tables.
+        let vi = myf_wait_idx(&mut eng, &mut c, "E7", "v_items", &["i_total"], t_ready()).await?;
+        let ve = myf_wait_idx(&mut eng, &mut c, "E7", "v_ent", &["i_total"], t_ready()).await?;
+        expect_idx("E7", "v_items", &vi, &[decl("i_total", &["total"])])?;
+        expect_idx("E7", "v_ent", &ve, &[decl("i_total", &["status"])])?;
         // #453: a collision *surfaces* on WARN/ERROR lines — an INFO line quoting the server's
         // answer is the recovery path talking — and the bare substring check over the whole
         // file even matched a timestamp's microseconds (`.106177Z`), which is how this check
@@ -2138,14 +2203,29 @@ fn idx_name_collision_two_views() {
             }
             let cl = pg::connect(&pgdb.dsn).await?;
             if both_ready {
-                let a = pg_idx(&cl, &pgdb.schema, "v_items").await?;
-                let b = pg_idx(&cl, &pgdb.schema, "v_ent").await?;
-                ensure!(
-                    a.iter().any(|(n, ..)| n == "v_items_i_total")
-                        && b.iter().any(|(n, ..)| n == "v_ent_i_total"),
-                    "E7 (c) PG: with both views ready, the physical names must be prefixed \
-                     (`v_items_i_total` / `v_ent_i_total`, src/target/postgres.rs:721-723): {a:?} {b:?}",
-                );
+                // As on MYF: `ready` is the rows. The prefixed physical names (recommended, Q3)
+                // are the pass's work, so they are waited for on the tables, where they land — the
+                // two waits are the assertion, each timeout naming the set the table did carry.
+                pg_wait_idx(
+                    &mut eng2,
+                    &cl,
+                    "E7",
+                    &pgdb.schema,
+                    "v_items",
+                    &["v_items_i_total"],
+                    t_ready(),
+                )
+                .await?;
+                pg_wait_idx(
+                    &mut eng2,
+                    &cl,
+                    "E7",
+                    &pgdb.schema,
+                    "v_ent",
+                    &["v_ent_i_total"],
+                    t_ready(),
+                )
+                .await?;
             } else {
                 let errs = view_state(&mut c2, "v_ent").await?;
                 let msg: String = errs
@@ -2959,7 +3039,12 @@ fn idx_mdl_wait_does_not_stall_writes() {
         );
         exec(&mut blocker, "COMMIT").await?;
         drop(blocker);
-        // (c) and once the lock is free, the declared set converges.
+        // (c) and once the lock is free, the declared set converges — waited on where each half of
+        // that promise lives now (lv-super ruling of 2026-12-02, #278 PR-4): the row is waited on
+        // for what it says throughout, `ready`, and the key itself on the table's own index set,
+        // which the pass reaches for on the engine's clock (the parked `ALTER` is retried after
+        // `MDL_PARK`, 2 s). Waiting on the row for the key was the shape here before that ruling,
+        // which is why this case read the index set straight after `settle`.
         settle(
             &mut eng,
             &mut sc,
@@ -2970,14 +3055,784 @@ fn idx_mdl_wait_does_not_stall_writes() {
             Duration::from_secs(120),
         )
         .await?;
-        expect_idx(
+        let got = myf_wait_idx(
+            &mut eng,
+            &mut sc,
             "MDL",
             "item_totals",
-            &myf_idx(&mut sc, "item_totals").await?,
-            CASE_H1.declared,
-        )?;
+            &["i_total"],
+            Duration::from_secs(60),
+        )
+        .await?;
+        expect_idx("MDL", "item_totals", &got, CASE_H1.declared)?;
         eng.stop().await
     });
+}
+
+/// One sample of the PR-4 poll: the view's state row and "is the engine's `ALTER` for this table in
+/// flight on the server right now", read in ONE statement so the two always describe the same
+/// instant. A sample whose read failed says so rather than being dropped: a missing
+/// `pending_indexes` column is exactly what a run of the code before the fix looks like.
+#[derive(Debug, Clone)]
+struct RprSample {
+    at_ms: u128,
+    state: String,
+    pending: Option<String>,
+    alter_in_flight: bool,
+    read_err: Option<String>,
+}
+
+/// The one statement behind [`RprSample`]. `information_schema.PROCESSLIST` is how a test sees what
+/// the server is executing: the engine cannot ask it (its own read of the table's metadata queues
+/// behind the `ALTER`'s pending exclusive lock, which is why the record has to be written first).
+fn rpr_poll_sql(view: &str, target: &str) -> String {
+    format!(
+        "SELECT s.`state`, CAST(s.`pending_indexes` AS CHAR), \
+                (SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+                  WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'ALTER TABLE%' \
+                    AND p.`INFO` LIKE {} AND p.`DB` = DATABASE()) \
+           FROM `_lazyview_state` s WHERE s.`name` = {} AND s.`target` = {}",
+        q(&format!("%`{view}`%")),
+        q(view),
+        q(target),
+    )
+}
+
+/// Reads one view's persisted pending record (`_lazyview_state.pending_indexes`), or `None` when the
+/// column is not there at all (a build without the feature) — the caller says which promise that
+/// breaks.
+async fn pending_record(c: &mut Conn, view: &str, target: &str) -> Result<Option<Option<String>>> {
+    let has = scalar_i64(
+        c,
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE `TABLE_SCHEMA` = DATABASE() \
+             AND `TABLE_NAME` = '_lazyview_state' AND `COLUMN_NAME` = 'pending_indexes'",
+    )
+    .await?;
+    if has == 0 {
+        return Ok(None);
+    }
+    let r = rows(
+        c,
+        &format!(
+            "SELECT CAST(`pending_indexes` AS CHAR) FROM `_lazyview_state` \
+             WHERE `name` = {} AND `target` = {}",
+            q(view),
+            q(target)
+        ),
+    )
+    .await?;
+    let mut rec: Option<String> = None;
+    if let Some(mut cols) = r.into_iter().next() {
+        if let Some(v) = cols.pop() {
+            rec = v;
+        }
+    }
+    Ok(Some(rec))
+}
+
+/// #278 (PR-4) — an index pass records what the view runs without; it does not move the view out of
+/// `ready`, and it does not share the writer's connection. `edge · MYF` (mysql, percona, mariadb).
+///
+/// The owner's rule (2026-12-02, "recording error and let view operate with degradation"; lv-super's
+/// ruling of the same day, binding for both the live and the resume pass): an index is an
+/// optimisation, so the view stays `ready` while a declaration is pending, being built, or refused.
+/// What the view operates without is a record — `_lazyview_state.pending_indexes`, `/stats` and the
+/// per-view gauge — beside the failed list of #278 PR-1.
+///
+/// The seam this pins is the resume pass ([`Engine::try_resume`]), the one index pass that had
+/// neither of the live pass's two protections:
+///
+/// * **The record — the promise this case is red without.** It names the indexes the online pass
+///   owes the table, and it is written BEFORE the `ALTER` is sent: while the statement waits for
+///   the table's exclusive metadata lock the engine cannot read the table to find out (its read
+///   queues behind that pending lock), so asking afterwards is asking a question that has no
+///   answer. A poller that samples from before the restart sees `pending` and `ready` together,
+///   which is the promise; without the feature the column does not exist and the sample says so.
+/// * **The service.** Leg (c) is the ruling's guard: one parked `ALTER` at startup must never keep
+///   the whole service from answering, and it must not die on the wait. It is a guard and not the
+///   discriminator — `converge`'s own [`target::decls`] `mysql_apply` already sent `SET SESSION
+///   lock_wait_timeout = MDL_WAIT_S` (2 s) before the statement, so even on the shared write
+///   connection the wait was capped at 2 s: the resume measured here served 2.3 s after the spawn
+///   with or without the change (`MEASURED RPR (c)`, printed).
+/// * **The connection.** The pass now runs on the DDL connection of its own ([`Engine::decl_conn`],
+///   [`target::decls::prepare_session`]), the live pass's connection. What that buys is not a
+///   shorter wait — see above — but that neither the wait nor the session it lowers is the writer's:
+///   `prepare_session` sets `lock_wait_timeout` once at connect so the pass's *reads* are bounded
+///   too, and an `ALTER` sent on the flush thread's write connection made the write session the one
+///   left with a 2 s lock wait and sat on the connection the target's batches write with. No
+///   observable here separates the two (a session's variables belong to its connection), so this
+///   half is the structure plus `idx_mdl_wait_does_not_stall_writes`, which measures the same
+///   connection rule for the live pass by the writes that keep flowing while a pass is parked.
+///
+/// The device is the MDL case's (an idle transaction on the view table), held here across a restart
+/// so the resume pass's `ALTER` is provably in flight and provably stuck while every assertion
+/// reads. Nothing in this case waits on a fixed pause: the window is bounded by the config's own
+/// numbers, and each wait ends on an observable.
+#[test]
+fn idx_resume_pending_record_keeps_ready() {
+    scenario("idx_resume_pending_record_keeps_ready", |ctx| async move {
+        // The general session lock wait of the engine's own connections (the config's default,
+        // named here so a harness that sets the variable elsewhere cannot move the numbers), and
+        // the budget leg (c) gives the service to come up with the blocker parked: the pass's own
+        // wait is `MDL_WAIT_S` (2 s, src/target/decls.rs) and a boot of this shape measured 2.3 s,
+        // so 20 s is the same promise with a loaded host's jitter on top.
+        const LOCK_WAIT_S: &str = "60";
+        // `MDL_WAIT_S` of src/target/decls.rs: what one online statement of either index pass may
+        // wait for the table's metadata lock before the pass gives up and retries.
+        const MDL_WAIT_SECS: &str = "2";
+        const SERVE_BUDGET: Duration = Duration::from_secs(20);
+        let spec = ViewSpec::new("item_totals", Kind::Incremental, SEL_TOTALS);
+        let (db, mut eng, mut sc) = open(&ctx, "idx_rpr", B, &spec, &[]).await?;
+        settle(
+            &mut eng,
+            &mut sc,
+            "RPR",
+            "item_totals",
+            "source",
+            "ready",
+            t_ready(),
+        )
+        .await?;
+        expect_idx(
+            "RPR",
+            "item_totals",
+            &myf_idx(&mut sc, "item_totals").await?,
+            &[],
+        )?;
+        // (a) the device, then the declaration behind it: no online `ALTER` can get the table's
+        // exclusive metadata lock while the idle transaction holds it.
+        let mut blocker = db.conn().await?;
+        exec(&mut blocker, "START TRANSACTION").await?;
+        exec(&mut blocker, "SELECT COUNT(*) FROM item_totals").await?;
+        append_statement(
+            &mut sc,
+            "item_totals",
+            "CREATE INDEX i_total ON item_totals (total)",
+        )
+        .await?;
+        drop(sc);
+        eng.stop().await?;
+
+        // (b) the restart, watched at one instant per sample from BEFORE the process exists: the
+        // row the run above left says `ready`, so a poller that started earlier would only be
+        // proving the row's old value — what the samples pair with it is the point.
+        let mut poller = db.conn().await?;
+        // Insurance for the one read that could ever queue: this session asks for a metadata lock
+        // only of `_lazyview_state`, never of the view table, but a session that could wait a year
+        // (the server's default) for one is a test that hangs instead of one that reports.
+        exec(&mut poller, "SET SESSION lock_wait_timeout = 5").await?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let samples: Arc<std::sync::Mutex<Vec<RprSample>>> =
+            Arc::new(std::sync::Mutex::new(vec![]));
+        let h = {
+            let (stop, samples) = (stop.clone(), samples.clone());
+            tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let sql = rpr_poll_sql("item_totals", "source");
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match rows(&mut poller, &sql).await {
+                        Ok(r) => match r.into_iter().next() {
+                            Some(cols) => samples.lock().unwrap().push(RprSample {
+                                at_ms: t0.elapsed().as_millis(),
+                                state: cols.first().and_then(|v| v.clone()).unwrap_or_default(),
+                                pending: cols.get(1).and_then(|v| v.clone()),
+                                alter_in_flight: cols
+                                    .get(2)
+                                    .and_then(|v| v.clone())
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .unwrap_or(0)
+                                    > 0,
+                                read_err: None,
+                            }),
+                            None => samples.lock().unwrap().push(RprSample {
+                                at_ms: t0.elapsed().as_millis(),
+                                state: String::new(),
+                                pending: None,
+                                alter_in_flight: false,
+                                read_err: Some("no state row".into()),
+                            }),
+                        },
+                        Err(e) => samples.lock().unwrap().push(RprSample {
+                            at_ms: t0.elapsed().as_millis(),
+                            state: String::new(),
+                            pending: None,
+                            alter_in_flight: false,
+                            read_err: Some(format!("{e:#}")),
+                        }),
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        let mut p = engineproc::EngineProc::start_with(
+            &ctx,
+            &db,
+            &[
+                ("LAZYVIEW_POSITION_PERSIST_MS", "200"),
+                ("LAZYVIEW_TEST_LOCK_WAIT_S", LOCK_WAIT_S),
+            ],
+            &[],
+        )
+        .await?;
+
+        // (c) the guard the ruling asks for, measured while the `ALTER` is still parked: a service
+        // whose view merely lacks an index comes up and answers, whatever one of its index passes is
+        // waiting for. `full_rebuilds == 0` (leg f) is the other half of the same promise: a missing
+        // key is not a reason to rebuild, and it is not a reason to be unreachable either.
+        let served = p.wait_ready(SERVE_BUDGET).await.with_context(|| {
+            format!(
+                "RPR (c): the service did not come up within {SERVE_BUDGET:?} while an idle \
+                 transaction held the view table's metadata lock and the resume pass's `ALTER` for \
+                 the declared `i_total` was parked behind it. A view whose table lacks a declared \
+                 index serves its rows: the pass is the view's own business, not the service's \
+                 startup (the pass's session waits {MDL_WAIT_SECS} s of the general {LOCK_WAIT_S} s \
+                 the engine's connections are configured with)."
+            )
+        })?;
+        ensure!(
+            engineproc::pid_alive(p.pid()),
+            "RPR (c): the engine died on the resume pass's metadata-lock wait; log tail:\n{}",
+            p.log_tail(20),
+        );
+        println!(
+            "MEASURED RPR (c): serving {} ms after the spawn, resume ALTER parked behind an idle \
+             transaction (general session wait {LOCK_WAIT_S} s, MDL_WAIT_S 2 s)",
+            served.as_millis()
+        );
+
+        // (d) the record half, on the samples taken across the whole window.
+        let got = samples.lock().unwrap().clone();
+        let errs: Vec<&str> = got.iter().filter_map(|s| s.read_err.as_deref()).collect();
+        let premise = got.iter().any(|s| s.alter_in_flight);
+        ensure!(
+            premise,
+            "RPR (d): the resume pass's `ALTER TABLE item_totals` was never seen in flight on the \
+             server in {} samples, so this case proved nothing about the window it exists for \
+             (the blocker did not hold the lock, or the pass never ran); {} read error(s), last: \
+             {:?}; log tail:\n{}",
+            got.len(),
+            errs.len(),
+            errs.last(),
+            p.log_tail(20),
+        );
+        let pending_seen = got.iter().any(|s| {
+            s.alter_in_flight
+                && s.state == "ready"
+                && s.pending.as_deref().unwrap_or("").contains("i_total")
+        });
+        ensure!(
+            pending_seen,
+            "RPR (d): while the `ALTER` for `i_total` was in flight, no sample paired the view's \
+             `ready` row with a `pending_indexes` record naming `i_total` — an index pass must say \
+             what the view runs without in the record (the persisted `_lazyview_state.\\\
+             pending_indexes`, `/stats`, the gauge), which it can only do by asking the table \
+             before it sends the statement; samples: {:?}; log tail:\n{}",
+            got.iter().take(12).collect::<Vec<_>>(),
+            p.log_tail(20),
+        );
+        // The state half of the same rule, in the direction a poller can always observe: nothing
+        // that owes an index may move the row. (The row's value before the engine writes anything
+        // is the previous run's `ready`, so the promise can only be broken in this direction.)
+        if let Some(bad) = got.iter().find(|s| s.alter_in_flight && s.state != "ready") {
+            bail!(
+                "RPR (d): the row said `{}` at {} ms while the `ALTER` was in flight — an index \
+                 pass never changes the view's state: the table serves its rows without the \
+                 declared index, so the view is `ready` and the owed index is the record \
+                 (lv-super ruling 2026-12-02); samples: {:?}; log tail:\n{}",
+                bad.state,
+                bad.at_ms,
+                got.iter().take(12).collect::<Vec<_>>(),
+                p.log_tail(20),
+            );
+        }
+
+        // (e) release the lock: the pass converges, and the record goes empty with it. The record
+        // first — reading it needs no lock on the view table, while reading the table's index set
+        // queues behind the `ALTER`'s pending exclusive one, which is why the index itself is
+        // waited for afterwards and with a poll that asks again rather than failing when the read
+        // has to wait.
+        exec(&mut blocker, "COMMIT").await?;
+        drop(blocker);
+        // Shared by the two waits below, whose conditions are polled from one connection: `wait_
+        // until` asks for an `FnMut`, so the connection has to live behind a lock rather than be
+        // borrowed out of the enclosing scope.
+        let c = Arc::new(tokio::sync::Mutex::new(db.conn().await?));
+        {
+            let mut s = c.lock().await;
+            exec(&mut s, "SET SESSION lock_wait_timeout = 5").await?;
+        }
+        let cleared = {
+            let c = c.clone();
+            move || {
+                let c = c.clone();
+                async move {
+                    let mut s = c.lock().await;
+                    let rec = pending_record(&mut s, "item_totals", "source").await?;
+                    Ok(rec.flatten().is_none())
+                }
+            }
+        };
+        wait_until(
+            "RPR (e): the pending record cleared, the pass having converged the declared set",
+            Duration::from_secs(120),
+            cleared,
+        )
+        .await?;
+        let rec = {
+            let mut s = c.lock().await;
+            pending_record(&mut s, "item_totals", "source").await?
+        }
+        .context(
+            "RPR (e): `_lazyview_state` has no `pending_indexes` column, so an index pass has \
+             no way to say what the view runs without",
+        )?;
+        ensure!(
+            rec.as_deref().unwrap_or("").is_empty(),
+            "RPR (e): the pass reported the set converged and the record still says {:?}",
+            rec,
+        );
+        let carries = {
+            let c = c.clone();
+            move || {
+                let c = c.clone();
+                async move {
+                    let mut s = c.lock().await;
+                    match myf_idx(&mut s, "item_totals").await {
+                        Ok(got) => Ok(got.iter().any(|i| i.0 == "i_total")),
+                        // The read itself queued behind a metadata lock: the observable has not
+                        // settled, ask again rather than calling it a failure.
+                        Err(_) => Ok(false),
+                    }
+                }
+            }
+        };
+        wait_until(
+            "RPR (e): the declared i_total on the resumed table",
+            Duration::from_secs(120),
+            carries,
+        )
+        .await?;
+        let state = {
+            let mut s = c.lock().await;
+            view_state(&mut s, "item_totals").await?
+        };
+        ensure!(
+            state.iter().any(|s| s.state == "ready"),
+            "RPR (e): the resumed view is not `ready`: {state:?}",
+        );
+        // (f) and none of this rebuilt the view: an index is an optimisation, so a missing one is
+        // never a reason to hand the table to a whole-view build (E5's promise, here with a
+        // declaration the table has never carried).
+        let scraped = p.scrape().await?;
+        ensure!(
+            scraped.counter("full_rebuilds") == 0,
+            "RPR (f): the restart with a declared index missing rebuilt the view \
+             (full_rebuilds {}); log tail:\n{}",
+            scraped.counter("full_rebuilds"),
+            p.log_tail(20),
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(h.await);
+        p.stop()?;
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The LIVE pass's pending record, on all three of its readouts (#278 PR-4 evidence gap)
+// ---------------------------------------------------------------------------------------------
+
+/// One instant of the three readouts the live index pass writes what the view runs without, plus the
+/// two premises the case needs from the server itself: the idle reader really has the `ALTER` parked,
+/// and the view's row is still `ready`. Read together on one poll so they describe one instant.
+struct LprRead {
+    /// `/stats` `views[<key>].pending_index_count`, or `None` when the key/field is not there yet.
+    count: Option<u64>,
+    /// The `index` names of `/stats` `views[<key>].pending_indexes`.
+    names: Vec<String>,
+    /// The `lazyview_view_pending_indexes{view=<key>}` Prometheus gauge, or `None` when the series is
+    /// not published (the shape `tests/health.rs`'s `per_view_max` reads: the value is the last field).
+    gauge: Option<f64>,
+    /// The persisted `_lazyview_state.pending_indexes` (the same `Option<Option<String>>` shape as
+    /// the RPR case's `pending_record`: outer `None` = no column, inner `None` = SQL NULL = empty).
+    rec: Option<Option<String>>,
+    /// `information_schema.PROCESSLIST`: the pass's `ALTER TABLE <view>` is on the server right now.
+    alter_in_flight: bool,
+    /// Some state row for the view says `ready`.
+    ready: bool,
+    /// Some state row for the view says `error`, with the engine's message.
+    err: Option<String>,
+}
+
+impl LprRead {
+    /// The `/stats` pending list names `name`.
+    fn listed(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+    /// The persisted record names `name`.
+    fn records(&self, name: &str) -> bool {
+        matches!(&self.rec, Some(Some(s)) if s.contains(name))
+    }
+    /// The persisted record is empty: SQL NULL, or a value with nothing in it. A missing column is
+    /// NOT empty (the caller asserts the column exists at the baseline, so this is a clear, not a
+    /// feature absence).
+    fn cleared(&self) -> bool {
+        match &self.rec {
+            Some(None) => true,
+            Some(Some(s)) => s.trim().is_empty(),
+            None => false,
+        }
+    }
+}
+
+/// The value of `lazyview_view_pending_indexes{{view="<key>"}}` in a `/metrics` body, or `None` when
+/// the series is absent. The `view` label is `schema.view`, so no quoting hides a space in what is
+/// parsed (the closing quote and the separating space end the match), and the value is the line's
+/// last field.
+fn lpr_gauge(body: &str, key: &str) -> Option<f64> {
+    let prefix = format!("lazyview_view_pending_indexes{{view=\"{key}\"}} ");
+    body.lines()
+        .find(|l| l.starts_with(&prefix))
+        .and_then(|l| l.rsplit_once(' ')?.1.trim().parse::<f64>().ok())
+}
+
+/// One view's persisted pending record (`_lazyview_state.pending_indexes`), or `None` when the column
+/// is not there at all — the whole feature is absent, which the caller says so about. The same read
+/// `pending_record` makes for the resume case, kept here so this case stands on its own against the
+/// pre-feature tree.
+async fn lpr_pending_record(
+    c: &mut Conn,
+    view: &str,
+    target: &str,
+) -> Result<Option<Option<String>>> {
+    let has = scalar_i64(
+        c,
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE `TABLE_SCHEMA` = DATABASE() \
+             AND `TABLE_NAME` = '_lazyview_state' AND `COLUMN_NAME` = 'pending_indexes'",
+    )
+    .await?;
+    if has == 0 {
+        return Ok(None);
+    }
+    let r = rows(
+        c,
+        &format!(
+            "SELECT CAST(`pending_indexes` AS CHAR) FROM `_lazyview_state` \
+                 WHERE `name` = {} AND `target` = {}",
+            q(view),
+            q(target)
+        ),
+    )
+    .await?;
+    let mut rec: Option<String> = None;
+    if let Some(mut cols) = r.into_iter().next() {
+        if let Some(v) = cols.pop() {
+            rec = v;
+        }
+    }
+    Ok(Some(rec))
+}
+
+/// Reads all three readouts plus the two server premises in one pass: the `/stats` document and the
+/// `/metrics` scrape (the real health endpoints of an engine started with
+/// [`start_engine_with_health`]), the persisted record and the state row on `poll`, and whether the
+/// pass's `ALTER` is parked on the server right now.
+async fn lpr_read(
+    addr: &str,
+    key: &str,
+    view: &str,
+    poll: &tokio::sync::Mutex<Conn>,
+) -> Result<LprRead> {
+    let st = fetch_stats(addr).await?;
+    let listed_view = st.get("views").and_then(|v| v.get(key));
+    let count = listed_view
+        .and_then(|v| v.get("pending_index_count"))
+        .and_then(|x| x.as_u64());
+    let names: Vec<String> = listed_view
+        .and_then(|v| v.get("pending_indexes"))
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| p.get("index").and_then(|s| s.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (_, body) = http_get(addr, "/metrics").await?;
+    let gauge = lpr_gauge(&body, key);
+    let mut s = poll.lock().await;
+    let rec = lpr_pending_record(&mut s, view, "source").await?;
+    let inflight = scalar_i64(
+        &mut s,
+        &format!(
+            "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+                 WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'ALTER TABLE%' \
+                   AND p.`INFO` LIKE {} AND p.`DB` = DATABASE()",
+            q(&format!("%{view}%")),
+        ),
+    )
+    .await?;
+    let states = view_state(&mut s, view).await?;
+    drop(s);
+    Ok(LprRead {
+        count,
+        names,
+        gauge,
+        rec,
+        alter_in_flight: inflight > 0,
+        ready: states.iter().any(|r| r.state == "ready"),
+        err: states
+            .iter()
+            .find(|r| r.state == "error")
+            .and_then(|r| r.last_error.clone()),
+    })
+}
+
+/// #278 (PR-4) — the LIVE index pass (`reconcile_declarations`) records what the view runs without in
+/// all three of its readouts at once: the persisted `_lazyview_state.pending_indexes`, the `GET /stats`
+/// document (`pending_indexes` / `pending_index_count`), and the per-view Prometheus series
+/// `lazyview_view_pending_indexes`. `edge · MYF` (mysql, percona, mariadb).
+///
+/// The guard's note on this PR (`tmp/out/generic-guard/pr484-verdict.md`, the one gap it recorded
+/// without making a finding) found the RESUME pass's record pinned (`idx_resume_pending_record_keeps_ready`)
+/// but the LIVE pass's record — and the `/stats` and gauge surfaces — asserted nowhere. This case
+/// closes that gap on the engine's own HTTP surfaces: the engine runs in-process with
+/// [`start_engine_with_health`], so `/stats` and `/metrics` are the real endpoints, not the in-process
+/// registry.
+///
+/// The device is the MDL/RPR one (an idle transaction on the view table). It is the right device here
+/// for a reason the write path shows: a plain `SELECT` holds only a SHARED metadata lock, which the
+/// flush loop's own writes to the view table (SHARED too) sail past — so the flush, the
+/// `_lazyview_state` write and `/stats` keep running — while the index pass's `ALTER` (EXCLUSIVE) is
+/// provably parked behind it. Nothing here waits on a fixed pause: the window is the pass's own numbers
+/// (`MDL_WAIT_S` 2 s, `MDL_PARK` 2 s) on the engine's `LAZYVIEW_POSITION_PERSIST_MS` cadence, every
+/// wait ends on an observable, and the pollers ask at most every 50 ms.
+///
+/// The three legs are one rule ("an index is an optimisation: the view stays `ready`, what it lacks is
+/// a record", lv-super ruling 2026-12-02) seen from each direction it can be broken:
+///
+/// * **(c)** while the `ALTER` is parked, all three readouts name `i_total` and the row is `ready`.
+///   On the pre-feature tree the column is absent and neither field/series is published, so the case
+///   is RED at the `/stats`/gauge/record it asks for — the discriminator is the record, not the row.
+/// * **(d)** releasing the lock lets the pass converge, the index lands on the table, and all three
+///   readouts go empty/`0` with it (the pass's `Outcome::Changed` clears the record).
+/// * **(e)** the discriminating half: re-declare a second never-built index so its `ALTER` parks and
+///   the pass records it owed, then change the declaration to drop it. `reconcile_declarations`
+///   early-continues on the now-empty set, so no pass can clear the record — only `forget_decl_owed`
+///   (reload) plus the flush's `save_owed_records` can — and the idle reader is still parked, so a
+///   stale entry could not have converged away either. The clear proves the forget path.
+#[test]
+fn idx_live_pending_record_in_state_stats_and_gauge() {
+    scenario(
+        "idx_live_pending_record_in_state_stats_and_gauge",
+        |ctx| async move {
+            const VIEW: &str = "item_totals";
+            // The engine's own idle cadence, so a parked `ALTER` is retried and `/stats` republished on
+            // the engine's clock rather than only on a source event (the RPR case uses the same value).
+            const PERSIST_MS: &str = "200";
+            let spec = ViewSpec::new(VIEW, Kind::Incremental, SEL_TOTALS);
+            let db = ctx.new_db("idx_lpr").await?;
+            let mut sc = db.conn().await?;
+            exec_all(&mut sc, B).await?;
+            ensure_lazyview_table(&mut sc).await?;
+            add_views(&mut sc, std::slice::from_ref(&spec)).await?;
+            let (mut eng, addr) = start_engine_with_health(
+                &ctx,
+                &db,
+                &[("LAZYVIEW_POSITION_PERSIST_MS", PERSIST_MS)],
+            )
+            .await?;
+            // The `/stats` and Prometheus key of the view is its `<schema>.<view>` (the fold key of
+            // `Engine::publish_stats`, `format!("{schema}.{}", s.name)`; schema is the engine's DSN
+            // schema, `db.name`).
+            let key = format!("{}.{}", db.name, VIEW);
+
+            // (a) ready with no declaration: the table carries only the engine's own keys, the `/stats`
+            // key for the view is already published (a pending count of 0 is a read, not a missing entry),
+            // and the record's persisted home exists at all — its absence is the whole feature missing.
+            settle(&mut eng, &mut sc, "LPR", VIEW, "source", "ready", t_ready()).await?;
+            expect_idx("LPR (a)", VIEW, &myf_idx(&mut sc, VIEW).await?, &[])?;
+            let poll = Arc::new(tokio::sync::Mutex::new(db.conn().await?));
+            {
+                // A read that could queue behind the parked `ALTER`'s pending exclusive lock must report,
+                // not eat the case's budget (`SET lock_wait_timeout` bounds every read on this session).
+                let mut s = poll.lock().await;
+                exec(&mut s, "SET SESSION lock_wait_timeout = 5").await?;
+            }
+            {
+                let mut s = poll.lock().await;
+                ensure!(
+                lpr_pending_record(&mut s, VIEW, "source").await?.is_some(),
+                "LPR (a): `_lazyview_state` has no `pending_indexes` column, so the live index pass \
+                 has no way to say what the view runs without (the feature this case pins is absent)"
+            );
+            }
+
+            // (b) the device, then the declaration behind it: no online `ALTER` can get the table's
+            // exclusive metadata lock while the idle transaction holds a shared one.
+            let mut blocker = db.conn().await?;
+            exec(&mut blocker, "START TRANSACTION").await?;
+            exec(&mut blocker, "SELECT COUNT(*) FROM item_totals").await?;
+            append_statement(&mut sc, VIEW, "CREATE INDEX i_total ON item_totals (total)").await?;
+
+            // (c) while the `ALTER` is parked, all three readouts name `i_total`, the pass really is on
+            // the server, and the row stays `ready`. An `error` row answers at once: an index pass never
+            // moves the view out of `ready`, so this is a real regression, not a transient.
+            let pending = {
+                let (addr, key, poll) = (addr.clone(), key.clone(), poll.clone());
+                move || {
+                    let (addr, key, poll) = (addr.clone(), key.clone(), poll.clone());
+                    async move {
+                        let r = lpr_read(&addr, &key, VIEW, &poll).await?;
+                        if let Some(e) = &r.err {
+                            bail!("LPR (c): the view's row went to `error` while i_total was owed: {e}");
+                        }
+                        Ok(r.alter_in_flight
+                            && r.ready
+                            && r.count == Some(1)
+                            && r.listed("i_total")
+                            && r.gauge == Some(1.0)
+                            && r.records("i_total"))
+                    }
+                }
+            };
+            wait_until(
+            "LPR (c): the live pass records i_total in the row, /stats (list and count) and the \
+             Prometheus gauge together, with its `ALTER` parked on the server and the row still `ready`",
+            Duration::from_secs(90),
+            pending,
+        )
+        .await?;
+            ensure!(
+                eng.exited().is_none(),
+                "LPR (c): the engine died on the metadata-lock wait"
+            );
+
+            // (d) release the lock: the parked `ALTER` completes on the engine's clock, the index lands,
+            // and the record clears with the pass's `Outcome::Changed`. The index is waited for on the
+            // table (the read queues behind the lock, so the poll asks again rather than failing); the
+            // three readouts are waited for empty/0 from their own surfaces.
+            exec(&mut blocker, "COMMIT").await?;
+            drop(blocker);
+            let carries = {
+                let poll = poll.clone();
+                move || {
+                    let poll = poll.clone();
+                    async move {
+                        let mut s = poll.lock().await;
+                        match myf_idx(&mut s, VIEW).await {
+                            Ok(got) => Ok(got.iter().any(|i| i.0 == "i_total")),
+                            // The read itself queued behind a metadata lock: ask again, not a failure.
+                            Err(_) => Ok(false),
+                        }
+                    }
+                }
+            };
+            wait_until(
+                "LPR (d): the declared i_total on the view table after the lock was released",
+                Duration::from_secs(120),
+                carries,
+            )
+            .await?;
+            let cleared = {
+                let (addr, key, poll) = (addr.clone(), key.clone(), poll.clone());
+                move || {
+                    let (addr, key, poll) = (addr.clone(), key.clone(), poll.clone());
+                    async move {
+                        let r = lpr_read(&addr, &key, VIEW, &poll).await?;
+                        if let Some(e) = &r.err {
+                            bail!("LPR (d): the view's row went to `error` after i_total converged: {e}");
+                        }
+                        Ok(r.count == Some(0)
+                            && r.names.is_empty()
+                            && r.gauge == Some(0.0)
+                            && r.cleared())
+                    }
+                }
+            };
+            wait_until(
+            "LPR (d): the record, the /stats list and count, and the gauge all empty/0 once the pass \
+             converged the declared set",
+            Duration::from_secs(120),
+            cleared,
+        )
+        .await?;
+
+            // (e) the discriminating half. Re-open the device and declare a second index the table never
+            // carried, so its `ALTER` parks and the pass records it owed...
+            let mut blocker = db.conn().await?;
+            exec(&mut blocker, "START TRANSACTION").await?;
+            exec(&mut blocker, "SELECT COUNT(*) FROM item_totals").await?;
+            append_statement(&mut sc, VIEW, "CREATE INDEX i_amt ON item_totals (n)").await?;
+            let owed = {
+                let (addr, key, poll) = (addr.clone(), key.clone(), poll.clone());
+                move || {
+                    let (addr, key, poll) = (addr.clone(), key.clone(), poll.clone());
+                    async move {
+                        let r = lpr_read(&addr, &key, VIEW, &poll).await?;
+                        if let Some(e) = &r.err {
+                            bail!(
+                                "LPR (e): the view's row went to `error` while i_amt was owed: {e}"
+                            );
+                        }
+                        Ok(r.alter_in_flight
+                            && r.ready
+                            && r.count == Some(1)
+                            && r.listed("i_amt")
+                            && r.gauge == Some(1.0)
+                            && r.records("i_amt"))
+                    }
+                }
+            };
+            wait_until(
+                "LPR (e): the pass records the never-built i_amt owed while its `ALTER` is parked",
+                Duration::from_secs(90),
+                owed,
+            )
+            .await?;
+            // ...then change the declaration so i_amt is no longer declared, by rewriting the row back to
+            // the bare `CREATE VIEW` (the view's own statement, so a reconcile, never a rebuild). With the
+            // set now empty, `reconcile_declarations` early-continues (src/engine.rs: `if s.decls.is_empty()
+            // || … { continue }`) and never re-derives the record, so only `forget_decl_owed` (reload) and
+            // the flush's `save_owed_records` can clear it — and the idle reader is still parked, so a
+            // stale i_amt could not have converged away either. The clear is the forget path and nothing else.
+            let id = def_id(&mut sc, VIEW).await?;
+            exec(
+                &mut sc,
+                &format!(
+                    "UPDATE _lazyview SET definition = {} WHERE id = {id}",
+                    q(&format!("CREATE VIEW {VIEW} AS {SEL_TOTALS}")),
+                ),
+            )
+            .await?;
+            let forgotten = {
+                let (addr, key, poll) = (addr.clone(), key.clone(), poll.clone());
+                move || {
+                    let (addr, key, poll) = (addr.clone(), key.clone(), poll.clone());
+                    async move {
+                        let r = lpr_read(&addr, &key, VIEW, &poll).await?;
+                        if let Some(e) = &r.err {
+                            bail!("LPR (e): the view's row went to `error` on the declaration change: {e}");
+                        }
+                        Ok(r.ready
+                            && r.count == Some(0)
+                            && r.names.is_empty()
+                            && r.gauge == Some(0.0)
+                            && r.cleared())
+                    }
+                }
+            };
+            wait_until(
+            "LPR (e): the stale record for i_amt is FORGOTTEN (row, /stats and gauge empty/0) with the \
+             build still parked — only forget_decl_owed and the flush's save can do this, not a pass",
+            Duration::from_secs(90),
+            forgotten,
+        )
+        .await?;
+            exec(&mut blocker, "COMMIT").await?;
+            drop(blocker);
+            eng.stop().await
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
