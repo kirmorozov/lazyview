@@ -246,6 +246,32 @@ impl FailedIndex {
     }
 }
 
+/// A declared index the view's table does not carry yet and the engine owes it: the online pass
+/// asked for it and the server has not put it on the table (it waits for the table's metadata
+/// lock, or the pass has not run since the declaration arrived). #278 (PR-4): an index never puts
+/// its view's state row out of `ready` — what the view operates without is a record, not a state.
+/// The persisted copy is `_lazyview_state.pending_indexes` (`crate::meta`), and `/stats` lists it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PendingIndex {
+    pub target: String,
+    /// The name the target knows the index under: the declared one, or on PostgreSQL the physical
+    /// `{view}_{name}` the pass creates it under (see [`crate::target::decls::desired`]).
+    pub index: String,
+    /// When the engine first recorded it as owed, so the operator sees how long a view has been
+    /// running without it. Kept across passes; a re-declared index starts its count again.
+    pub since_unix: u64,
+}
+
+impl PendingIndex {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "index": self.index,
+            "since_unix": self.since_unix,
+        })
+    }
+}
+
 /// A view's counters since the last flush, sent to the aggregator (see [`FoldSender::send`]).
 pub struct Fold {
     /// `<schema>.<view>`.
@@ -268,6 +294,9 @@ pub struct Fold {
     /// The view's failed declared indexes as the engine holds them: shared, so a flush hands
     /// them over with a reference count, never a copy.
     pub failed_indexes: Arc<Vec<FailedIndex>>,
+    /// The declared indexes the engine still owes this view's table, as the engine holds them:
+    /// shared, so a flush hands them over with a reference count, never a copy.
+    pub pending_indexes: Arc<Vec<PendingIndex>>,
 }
 
 /// The statistics of one view, owned by the aggregator task.
@@ -289,6 +318,8 @@ struct ViewStats {
     refresh_failures: u64,
     source_lag_seconds: u64,
     failed_indexes: Arc<Vec<FailedIndex>>,
+    /// The declared indexes the engine still owes the view's table (see [`PendingIndex`]).
+    pending_indexes: Arc<Vec<PendingIndex>>,
 }
 
 impl ViewStats {
@@ -302,10 +333,12 @@ impl ViewStats {
             refresh_failures,
             source_lag_seconds,
             failed_indexes,
+            pending_indexes,
             ..
         } = f;
         // A record, not a tally: the newest batch's list is the view's.
         self.failed_indexes = failed_indexes;
+        self.pending_indexes = pending_indexes;
         self.mode = mode;
         // A gauge, not a counter: the newest batch's value is the view's freshness.
         self.source_lag_seconds = source_lag_seconds;
@@ -360,6 +393,8 @@ impl ViewStats {
             source_lag_seconds: self.source_lag_seconds,
             failed_indexes: self.failed_indexes.to_vec(),
             failed_index_count: self.failed_indexes.len() as u64,
+            pending_indexes: self.pending_indexes.to_vec(),
+            pending_index_count: self.pending_indexes.len() as u64,
         }
     }
 }
@@ -447,6 +482,13 @@ macro_rules! view_snapshot_fields {
             /// How many: the alert signal of a view running degraded (`/readyz` is not affected).
             failed_index_count: u64, json "failed_index_count",
                 series ("failed_indexes", "Declared indexes the view operates without (refused or broken; recorded once, never retried until the declaration changes).", false);
+            /// Declared indexes the engine still owes the view's table, with the target and since
+            /// when ([`PendingIndex`]).
+            pending_indexes: Vec<PendingIndex>, json "pending_indexes", list (PendingIndex::to_json);
+            /// How many: the alert signal of a view whose declared index is not on its table yet
+            /// (`/readyz` is not affected — the view serves correctly, only without the index).
+            pending_index_count: u64, json "pending_index_count",
+                series ("pending_indexes", "Declared indexes the view's table does not carry yet (the online pass owes them; the view serves its rows without them).", false);
         }
     };
 }

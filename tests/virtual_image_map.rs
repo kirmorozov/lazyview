@@ -21,27 +21,17 @@
 //! `TABLE_MAP` always declares the full catalog width, so the reader tells the layouts apart by
 //! the decoded image width.
 //!
-//! Refusal is unchanged until PR-4 (`source::plan_refusal`): a plan reading a REAL column
-//! positioned after a VIRTUAL one is refused on MariaDB >= 11.4, with a reason naming #7. The
-//! two shapes the images do carry are maintained here: STORED columns (which the server writes
-//! into the images) and the VIRTUAL column itself (the planner treats it as an expression over
-//! real columns).
+//! A plan reading a REAL column positioned after a VIRTUAL one is maintained on every server
+//! (issue #7, closed by PR-4): the reader maps a short image by name and the planner inlines the
+//! VIRTUAL column to its declared form, so the view is oracle-equal at convergence. The two
+//! shapes the images always carried stay covered here too: STORED columns (which the server
+//! writes into the images) and the VIRTUAL column itself (the planner treats it as an expression
+//! over real columns).
 
 mod common;
 
 use anyhow::{ensure, Result};
 use common::*;
-
-/// Whether `source::plan_refusal` (main's refusal of a plan reading a real column after a
-/// VIRTUAL one, until PR-4) applies on this server: MariaDB >= 11.4, its own version gate. The
-/// layouts the reader reconciles, and the layout gate, follow the measured releases instead
-/// ([`writes_base_only_images`]).
-async fn images_leave_out_virtuals(ctx: &Ctx, c: &mut mysql_async::Conn) -> Result<bool> {
-    if !ctx.server().is_mariadb() {
-        return Ok(false);
-    }
-    Ok(server_version(c).await? >= (11, 4))
-}
 
 /// A table whose real columns sit after generated ones: the STORED `s` and the real `extra`
 /// follow the VIRTUAL `g`, so a layout that omits generated columns shifts them.
@@ -370,16 +360,18 @@ fn a_stored_lineage_key_is_refused_only_where_images_leave_it_out() {
     });
 }
 
-/// The frozen half of #7 (until PR-4): where the server omits VIRTUAL columns from the
-/// images, a view reading a REAL column positioned after one is refused and the state's
-/// reason names the issue. Elsewhere the same view is maintained and verified: the map must
-/// not have quietly widened what the planner accepts.
+/// Issue #7, closed: where the server leaves VIRTUAL columns out of the UPDATE and DELETE row
+/// images (MariaDB >= 11.4), a view reading a REAL column positioned after one is maintained, not
+/// refused, and stays oracle-equal at convergence. The reader maps a short image to the catalog by
+/// name, so the columns after the omitted one land in their own slots, and the planner has inlined
+/// the VIRTUAL column to the exact form of its declared type, so the value it computes is the one
+/// the server reports. This is the shape issue #7 refused at planning until now; the same view
+/// on a server that logs the full catalog is the control.
 #[test]
-fn real_column_after_a_virtual_is_refused_where_images_omit_virtuals() {
-    scenario("vim_refusal", |ctx| async move {
-        let db = ctx.new_db("vim_refusal").await?;
+fn a_real_column_after_a_virtual_is_maintained_and_oracle_equal() {
+    scenario("vim_after_virtual", |ctx| async move {
+        let db = ctx.new_db("vim_after_virtual").await?;
         let mut c = db.conn().await?;
-        let virtuals_out = images_leave_out_virtuals(&ctx, &mut c).await?;
         exec(
             &mut c,
             "CREATE TABLE p (id INT PRIMARY KEY, a INT NULL, g INT AS (a + 1) VIRTUAL, \
@@ -391,40 +383,38 @@ fn real_column_after_a_virtual_is_refused_where_images_omit_virtuals() {
             "INSERT INTO p (id, a, c) VALUES (1, 1, 10), (2, NULL, 20), (3, 3, NULL)",
         )
         .await?;
-        let spec = ViewSpec::new("v_p", Kind::Incremental, "SELECT id, g, c FROM p");
-        if !virtuals_out {
-            let specs = vec![spec];
-            let (mut eng, _ids) = start_with_views(&ctx, &db, &specs, &[]).await?;
-            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
-            exec(
-                &mut c,
-                "UPDATE p SET c = c + 1, a = COALESCE(a, 0) + 1 WHERE id % 2 = 1",
-            )
-            .await?;
-            exec(&mut c, "INSERT INTO p (id, a, c) VALUES (4, 4, 40)").await?;
-            exec(&mut c, "DELETE FROM p WHERE id = 2").await?;
-            verify(&ctx, &mut eng, &db, &specs, "after writes").await?;
-            eng.stop().await?;
-            return Ok(());
-        }
-        // The refusal must survive PR-2 untouched.
-        ensure_lazyview_table(&mut c).await?;
-        add_views(&mut c, &[spec]).await?;
-        let mut eng = ctx.start_engine(&db, &[])?;
-        let row = wait_state(&mut c, &mut eng, "v_p", "error", t_ready()).await?;
-        let why = row.last_error.unwrap_or_default();
-        ensure!(
-            why.contains("#7"),
-            "the refusal does not name issue #7: {why}"
-        );
-        exec(&mut c, "UPDATE p SET c = COALESCE(c, 0) + 1 WHERE id = 1").await?;
-        // The refused view stays refused while its table keeps changing.
-        exec(&mut c, "INSERT INTO p (id, a, c) VALUES (7, 7, 70)").await?;
-        let row = wait_state(&mut c, &mut eng, "v_p", "error", t_ready()).await?;
-        ensure!(
-            row.last_error.unwrap_or_default().contains("#7"),
-            "the view stopped being refused after writes to its table"
-        );
+        // The real `c` sits after the VIRTUAL `g`: one view reads it as a value, the other groups
+        // by it, so an image of either layout has to answer it as data and as a key. `g`, read
+        // after `c`, is the inlined expression beside the column it used to displace.
+        let specs = vec![
+            ViewSpec::new("v_p", Kind::Incremental, "SELECT id, g, c FROM p"),
+            ViewSpec::new(
+                "v_p_by_c",
+                Kind::Incremental,
+                "SELECT c, COUNT(*) AS n, SUM(g) AS sg FROM p GROUP BY c",
+            ),
+        ];
+        let (mut eng, _ids) = start_with_views(&ctx, &db, &specs, &[]).await?;
+        verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+        // Writes that reach every image layout: the real column after the VIRTUAL one and the base
+        // of the VIRTUAL one in one UPDATE, then the INSERT and DELETE that carry no image for the
+        // generated column at all on the releases that omit it.
+        exec(
+            &mut c,
+            "UPDATE p SET c = c + 1, a = COALESCE(a, 0) + 1 WHERE id % 2 = 1",
+        )
+        .await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after the real column after the VIRTUAL one",
+        )
+        .await?;
+        exec(&mut c, "INSERT INTO p (id, a, c) VALUES (4, 4, 40)").await?;
+        exec(&mut c, "DELETE FROM p WHERE id = 2").await?;
+        verify(&ctx, &mut eng, &db, &specs, "after INSERT and DELETE").await?;
         eng.stop().await?;
         Ok(())
     });
@@ -951,19 +941,21 @@ fn join_and_cascade_shapes_are_maintained_on_both_routes() {
     });
 }
 
-/// R4 / R1: the same join read on the CHILD's side, where the core's positional read does
-/// decide the route. The child keeps `extra` positioned after its generated `g` and `s`, so on
-/// a server that logs generated columns out of its images no layout has a slot in front of it
-/// and `Dedup::layout_refusal` refuses the plan where it is built (the parent-side read of the
-/// test above is a read by key and stays on the core). The refusal is a plan-time `_lazyview_
-/// state` error naming #7, the child table and the column — not a row-by-row decision. Where
-/// the image is the full catalog the same view is built and maintained exactly.
+/// R4 / R1, the other side of the same join: read on the CHILD's side, where `extra` sits
+/// positioned after the child's generated `g` and `s`. This is the shape issue #7 refused: on a
+/// release that logs generated columns out of its images no layout has a slot in front of `extra`,
+/// so a positional read would answer the wrong column. It is now maintained on every server —
+/// `crate::binlog::ImageMap` maps each logged width back to the catalog by name — and stays equal
+/// to its oracle through writes of the generated column's base, of the column itself, an INSERT, a
+/// DELETE and a parent's FK cascade the binlog never logs. What the layouts still decide is the
+/// route, not whether the view exists: the neighbouring tests assert the core/executor placement
+/// (`LAYOUT_WHY`), which is not a refusal, and the refusals that remain are the ones no image of
+/// any layout can answer (`Dedup::map_refusal`, `accumulate::derive_refusal`).
 #[test]
-fn join_reading_a_child_column_past_its_generated_columns_is_refused_where_images_omit_generated() {
-    scenario("vim_join_refusal", |ctx| async move {
-        let db = ctx.new_db("vim_join_refusal").await?;
+fn join_reading_a_child_column_past_its_generated_columns_is_maintained_on_every_server() {
+    scenario("vim_join_child", |ctx| async move {
+        let db = ctx.new_db("vim_join_child").await?;
         let mut c = db.conn().await?;
-        let omit_generated = images_leave_out_virtuals(&ctx, &mut c).await?;
         exec(
             &mut c,
             "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
@@ -988,55 +980,44 @@ fn join_reading_a_child_column_past_its_generated_columns_is_refused_where_image
              (1,1,1,1),(2,1,2,2),(3,2,1,3),(4,3,3,NULL),(5,4,2,5)",
         )
         .await?;
-        let spec = ViewSpec::new(
+        let specs = vec![ViewSpec::new(
             "v_items",
             Kind::Incremental,
             "SELECT i.id AS iid, i.entity_id, i.extra, e.id AS eid, e.name FROM items i \
              JOIN entities e ON i.entity_id = e.id",
-        );
-        if !omit_generated {
-            let specs = vec![spec];
-            let (mut eng, _ids) =
-                start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "100")]).await?;
-            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
-            exec(&mut c, "UPDATE items SET qty = qty + 1 WHERE id % 2 = 0").await?;
-            exec(
-                &mut c,
-                "UPDATE items SET extra = extra + 10 WHERE id % 3 = 1",
-            )
-            .await?;
-            exec(
-                &mut c,
-                "INSERT INTO items (id, entity_id, qty, extra) VALUES (90, 2, 4, 4)",
-            )
-            .await?;
-            exec(&mut c, "DELETE FROM items WHERE id = 11").await?;
-            exec(&mut c, "DELETE FROM entities WHERE id = 3").await?;
-            verify(&ctx, &mut eng, &db, &specs, "after writes").await?;
-            eng.stop().await?;
-            return Ok(());
-        }
-        ensure_lazyview_table(&mut c).await?;
-        add_views(&mut c, &[spec]).await?;
-        let mut eng = ctx.start_engine(&db, &[])?;
-        let row = wait_state(&mut c, &mut eng, "v_items", "error", t_ready()).await?;
-        let why = row.last_error.unwrap_or_default();
-        ensure!(
-            why.contains("#7") && why.contains("items") && why.contains("`extra`"),
-            "the refusal names issue #7, the child table and the column read past the \
-             generated ones: {why}"
-        );
-        exec(&mut c, "UPDATE items SET extra = extra + 1 WHERE id = 10").await?;
+        )];
+        let (mut eng, _ids) =
+            start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "100")]).await?;
+        verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+        exec(&mut c, "UPDATE items SET qty = qty + 1 WHERE id % 2 = 0").await?;
         exec(
             &mut c,
-            "INSERT INTO items (id, entity_id, qty, extra) VALUES (91, 1, 5, 5)",
+            "UPDATE items SET extra = extra + 10 WHERE id % 3 = 1",
         )
         .await?;
-        let row = wait_state(&mut c, &mut eng, "v_items", "error", t_ready()).await?;
-        ensure!(
-            row.last_error.unwrap_or_default().contains("#7"),
-            "the view stopped being refused while its table keeps changing"
-        );
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after the base and the column past the generated ones",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "INSERT INTO items (id, entity_id, qty, extra) VALUES (90, 2, 4, 4)",
+        )
+        .await?;
+        exec(&mut c, "DELETE FROM items WHERE id = 11").await?;
+        exec(&mut c, "DELETE FROM entities WHERE id = 3").await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after writes and a cascade delete",
+        )
+        .await?;
         eng.stop().await?;
         Ok(())
     });

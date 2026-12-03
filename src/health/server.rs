@@ -666,6 +666,9 @@ async fn serve_ctx(addr: SocketAddr, ctx: Arc<Ctx>) {
                         s.disconnect_grace_secs
                     );
                     for l in ls {
+                        // No await between binding and spawning: an abort anywhere else in this
+                        // loop drops the `Vec`, and with it every socket this call bound, so a
+                        // serve that never got to run cannot leave a listener behind (#386).
                         listeners.spawn(accept_loop(l, ctx.clone()));
                     }
                     bound = true;

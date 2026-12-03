@@ -5,9 +5,12 @@
 //! `vendor/lazyview.lock` takes the glob at the re-sync that first carries them), so the rules of
 //! the copy set hold here: no `crate::` import of anything outside the copy set, and no
 //! lazyview-only state read — what the host knows (the resolved config file, the service name and
-//! version, the source's identity) arrives as parameters of [`init`], which is how lazywf feeds its
-//! own values too. The environment is read in exactly two places, both the specification's rather
-//! than lazyview's: the host reads the standard `OTEL_CONFIG_FILE` name itself and passes what
+//! version, the source's identity, and the instrumentation scope and span-name prefix) arrives as
+//! parameters of [`init`], which is how lazywf feeds its own values too (#466: a copy-set file must
+//! not name its spans after a host it is not, so the scope and span prefix are the host's, never a
+//! `lazyview` constant baked in here). The environment is read in exactly two places, both the
+//! specification's rather than lazyview's: the host reads the standard `OTEL_CONFIG_FILE` name
+//! itself and passes what
 //! [`gate`] makes of it, and [`config`] substitutes `${…}` references inside that file. No
 //! `LAZYVIEW_*`, and no flat `OTEL_*` switch, sampler or exporter name is read here (`agreement` §2
 //! as amended, `tmp/out/lwf-coordination/otel-agreement.md`).
@@ -30,7 +33,16 @@
 //!
 //! # What is exported, and what never is
 //!
-//! Span and attribute names are [`span`] and [`attr`], the agreed vocabulary. Values are names,
+//! Span and attribute names are [`span`] and [`attr`]. A span's full name is `{scope}.{suffix}`:
+//! the suffixes are [`span`] (the copy set's conformance contract) and the `scope` prefix is the
+//! host's, given to [`init`] so each host names its own spans. An attribute key is named the same
+//! way, with one exception (#495): where the OTel semantic conventions already name the attribute
+//! (`db.system.name`, `error.type`) every host emits the **standard** name verbatim, and every other
+//! key is `{scope}.{suffix}` — so a lazy-wire-fire process exports `lazy-wire-fire.*` spans carrying
+//! `lazy-wire-fire.*` attributes and the standard names, and nothing named `lazyview`. What the two
+//! teams share is the *set* of attributes and their values, not a `lazyview.` string in both
+//! processes. Keys are built once by [`init`] into a static table, so a span pays a [`Key`] clone per
+//! attribute and never a `format!` or an allocation (see [`Attr`]). Values are names,
 //! ids, counts, positions and outcomes — **never customer data**: no key values, no payloads, no
 //! SQL, no DSNs. [`Span::fail`] takes a `&'static str` error class rather than an error's text so
 //! a statement or a row value cannot reach a span by accident. The resource is the file's
@@ -43,6 +55,12 @@
 //! asks for something this build cannot carry leaves tracing off with one `WARN` — never a failed
 //! start, never a panic — and an unreachable collector only ever reaches [`Counters`]' rate-limited
 //! WARN. The engine runs on either way.
+//!
+//! The same reason keeps the processor out of the operator's hands: **only the batch processor is
+//! installed**. The SDK's simple one exports with `block_on` on the task that ended the span, and
+//! the task that ends a transaction span is the binlog reader, so a file choosing `simple` would put
+//! a network export on the hot path; such a file gets a batch processor over the same exporter and
+//! one `WARN` naming the file (#490).
 //!
 //! # Signals
 //!
@@ -66,9 +84,10 @@ use opentelemetry_otlp::{WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::resource::TelemetryResourceDetector;
 use opentelemetry_sdk::trace::{
     BatchConfigBuilder, BatchSpanProcessor, Sampler as SdkSampler, SdkTracer, SdkTracerProvider,
-    ShouldSample, SimpleSpanProcessor, Span as SdkSpan, SpanData, SpanExporter, SpanLimits,
+    ShouldSample, Span as SdkSpan, SpanData, SpanExporter, SpanLimits,
 };
 use opentelemetry_sdk::Resource;
+use opentelemetry_semantic_conventions::attribute::{DB_SYSTEM_NAME, ERROR_TYPE};
 use opentelemetry_semantic_conventions::resource::{SERVICE_NAME, SERVICE_VERSION};
 use std::borrow::Cow;
 use std::path::Path;
@@ -78,56 +97,244 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use self::config::{Exporter, Plan, Processor, Sampler};
 
-/// The instrumentation scope of every span this module opens (`otel.library.name`).
-const SCOPE: &str = "lazyview";
-
-/// Span names — lazyview's half of the vocabulary (agreement §1 gives lazyview the `lazyview.*`
-/// namespace; the attribute names below are the agreed ones, these names are ours and are part of
-/// the conformance contract the copy set ships with).
+/// Span-name suffixes — lazyview's half of the vocabulary and the conformance contract the copy set
+/// ships with. A span's full name is `{scope}.{suffix}`: the suffixes below are fixed by the copy
+/// set, the `scope` prefix is the host's (a parameter of [`init`], so each host names its own spans
+/// and a lazywf process never exports spans named `lazyview.*`, #466). The suffixes are ours — a
+/// backend groups on the whole name — and they are stable across the copy set. Attribute keys are
+/// named the same way ([`attr`]: `{scope}.{suffix}`), except where the OTel semantic conventions
+/// already name the attribute, which every host emits verbatim (#495).
 pub mod span {
     /// One batch of events read from the binlog between two flushes.
-    pub const BINLOG_READ_BATCH: &str = "lazyview.binlog.read_batch";
+    pub const BINLOG_READ_BATCH: &str = "binlog.read_batch";
     /// One source transaction read from the binlog: the span the shared-core seam LINKS to, so a
     /// row event and the delivery it caused are in one trace without being parented (agreement §3).
-    pub const BINLOG_TRANSACTION: &str = "lazyview.binlog.transaction";
+    pub const BINLOG_TRANSACTION: &str = "binlog.transaction";
     /// One engine flush: the fence, the refreshes, the writes and the position save of one batch.
-    pub const VIEW_FLUSH: &str = "lazyview.view.flush";
+    pub const VIEW_FLUSH: &str = "view.flush";
     /// One view brought up to date with the changes it was marked by.
-    pub const VIEW_REFRESH: &str = "lazyview.view.refresh";
+    pub const VIEW_REFRESH: &str = "view.refresh";
     /// One batch of statements written to one target.
-    pub const TARGET_WRITE_BATCH: &str = "lazyview.target.write_batch";
+    pub const TARGET_WRITE_BATCH: &str = "target.write_batch";
     /// One save of the replay position to the metadata tables.
-    pub const POSITION_PERSIST: &str = "lazyview.position.persist";
+    pub const POSITION_PERSIST: &str = "position.persist";
     /// One leadership takeover: the fencing epoch moved to this instance.
-    pub const EPOCH_TAKEOVER: &str = "lazyview.epoch.takeover";
+    pub const EPOCH_TAKEOVER: &str = "epoch.takeover";
 }
 
-/// Attribute names, lazyview's half of the agreed vocabulary (agreement §1). The six the two
-/// teams agreed are the first block; the rest are counts and outcomes, bounded by construction.
-/// No attribute of any span here may carry a value that came from a row.
+/// One attribute of the vocabulary ([`attr`]), as the index of its entry in the table [`init`]
+/// builds.
+///
+/// An `Attr` is what a call site passes to [`SpanInit::str`], [`SpanInit::i64`], [`SpanInit::u64`],
+/// [`SpanInit::bool`] and [`Span::set_str`] / [`Span::set_u64`] in place of the `&'static str` key
+/// name it passed before #495 — the constants and their names are unchanged, only their type. Being
+/// an index rather than a name is what keeps the hot path free: the name of an attribute is
+/// `{scope}.{suffix}`, and a name built per span would be a `format!` and an allocation per
+/// attribute. So [`init`] runs [`Attr::key_for`] once per attribute for the host it installs, leaks
+/// the result, and builds each `Key` with [`Key::from_static_str`] — the only `Key` whose `clone`
+/// copies a pointer instead of allocating. A span therefore pays one `Key` clone per attribute and
+/// no work for the key itself; with telemetry off the setters never reach the table at all
+/// (`tests/otel_off_free.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Attr(u8);
+
+/// Where one attribute's key comes from (#495).
+#[derive(Debug, Clone, Copy)]
+struct Spec {
+    /// The name as authored by this module: the standard name when `standard` is `true`, otherwise
+    /// the suffix that follows the host's `{scope}.` — the attribute's conformance name.
+    name: &'static str,
+    /// `true` where the OTel semantic conventions already name the attribute, so every host emits
+    /// `name` verbatim; `false` where the host names it and [`init`] prefixes `name` with
+    /// [`Host::scope`].
+    standard: bool,
+}
+
+/// The fallback for an index no `attr::*` constant holds: unreachable, since [`Attr`]'s field is
+/// private and the constants below index this very table, but telemetry never panics — a nameless
+/// attribute is dropped by the setter rather than taking the pipeline down.
+const UNNAMED: Spec = Spec {
+    name: "",
+    standard: false,
+};
+
+/// A key the host names itself: `{scope}.{suffix}` (#495).
+const fn host_named(suffix: &'static str) -> Spec {
+    Spec {
+        name: suffix,
+        standard: false,
+    }
+}
+
+/// A key the OTel semantic conventions already use, which every host emits verbatim (#495). The
+/// names come from `opentelemetry-semantic-conventions` itself, so a rename of the convention
+/// renames us — and `every_attribute_key_is_standard_or_host_named` asserts the literal too, so a
+/// silent change of the crate's version cannot move a key without a failing test.
+const fn standard_named(name: &'static str) -> Spec {
+    Spec {
+        name,
+        standard: true,
+    }
+}
+
+/// The vocabulary, in the order [`attr`] indexes it: the conformance contract of #495, asserted
+/// entry by entry by `every_attribute_key_is_standard_or_host_named` and on the wire by
+/// `both_hosts_emit_their_own_keys_and_the_same_standard_ones`.
+const SPECS: &[Spec] = &[
+    host_named("view.id"),          // attr::VIEW_ID
+    host_named("view.name"),        // attr::VIEW_NAME
+    host_named("target.name"),      // attr::TARGET_NAME
+    host_named("source.position"),  // attr::SOURCE_POSITION
+    host_named("source.gtid"),      // attr::SOURCE_GTID
+    host_named("epoch"),            // attr::EPOCH
+    standard_named(DB_SYSTEM_NAME), // attr::SOURCE_FLAVOR
+    host_named("source.server"),    // attr::SOURCE_SERVER
+    host_named("events"),           // attr::EVENTS
+    host_named("rows"),             // attr::ROWS
+    host_named("bytes"),            // attr::BYTES
+    host_named("keys"),             // attr::KEYS
+    host_named("views"),            // attr::VIEWS
+    host_named("targets"),          // attr::TARGETS
+    host_named("mode"),             // attr::MODE
+    host_named("outcome"),          // attr::OUTCOME
+    host_named("forced"),           // attr::FORCED
+    host_named("links"),            // attr::LINKS
+    standard_named(ERROR_TYPE),     // attr::ERROR_TYPE
+];
+
+impl Attr {
+    /// Every attribute of the vocabulary, in [`attr`]'s order — what a host iterates to print or
+    /// assert the keys it will emit.
+    pub const ALL: &'static [Attr] = &{
+        let mut all = [Attr(0); SPECS.len()];
+        let mut i = 0;
+        while i < all.len() {
+            all[i] = Attr(i as u8);
+            i += 1;
+        }
+        all
+    };
+
+    /// The attribute's conformance name as authored here: the standard name when
+    /// [`Attr::is_standard`] says the conventions name it, otherwise the suffix that follows
+    /// `{scope}.`
+    pub fn suffix(self) -> &'static str {
+        self.spec().name
+    }
+
+    /// `true` when the OTel semantic conventions name this attribute, so every host emits
+    /// [`Attr::suffix`] verbatim and no host prefixes it.
+    pub fn is_standard(self) -> bool {
+        self.spec().standard
+    }
+
+    /// The key this attribute carries for a host whose scope is `scope` — the whole naming rule of
+    /// #495, and the only place the two forms are decided:
+    ///
+    /// - an attribute the OTel semantic conventions name ([`Attr::is_standard`]) keeps its standard
+    ///   name **verbatim in every host**, so one measurement is one key across hosts;
+    /// - every other key is the host's own: `{scope}.{suffix}`, so a lazy-wire-fire process never
+    ///   emits a key named after lazyview.
+    ///
+    /// [`init`] calls this once per attribute per host and never again; a span reads the table it
+    /// built. Public so a host can say in its own docs what keys a collector will see.
+    pub fn key_for(self, scope: &'static str) -> Cow<'static, str> {
+        let s = self.spec();
+        if s.standard {
+            Cow::Borrowed(s.name)
+        } else {
+            Cow::Owned(format!("{scope}.{}", s.name))
+        }
+    }
+
+    /// The table entry behind this attribute. Every `Attr` comes from [`attr`] or [`Attr::ALL`], so
+    /// the index is in range by construction; a debug build says so if that ever stops being true.
+    fn spec(self) -> &'static Spec {
+        debug_assert!(
+            (self.0 as usize) < SPECS.len(),
+            "attribute index {} is not in this build's vocabulary",
+            self.0
+        );
+        SPECS.get(self.0 as usize).unwrap_or(&UNNAMED)
+    }
+}
+
+/// The attribute keys, the two forms of #495, and the constants a call site names them by.
+///
+/// A key is either a name the OTel semantic conventions already use, emitted **verbatim by every
+/// host**, or the host's own `{scope}.{suffix}` with the scope it gave to [`init`] — so a
+/// lazy-wire-fire operator sees `lazy-wire-fire.*` spans carrying `lazy-wire-fire.*` attributes and
+/// the standard names, and nothing named `lazyview`. [`Attr::key_for`] is the rule; the table below
+/// is what it gives for each attribute, where `{scope}` is the host's own name (`lazyview` here,
+/// `lazy-wire-fire` in the embedder):
+///
+/// | constant | key on the wire | who names it |
+/// |---|---|---|
+/// | [`Attr::VIEW_ID`] | `{scope}.view.id` | host |
+/// | [`Attr::VIEW_NAME`] | `{scope}.view.name` | host |
+/// | [`Attr::TARGET_NAME`] | `{scope}.target.name` | host |
+/// | [`Attr::SOURCE_POSITION`] | `{scope}.source.position` | host |
+/// | [`Attr::SOURCE_GTID`] | `{scope}.source.gtid` | host |
+/// | [`Attr::EPOCH`] | `{scope}.epoch` | host |
+/// | [`Attr::SOURCE_FLAVOR`] | `db.system.name` | [the conventions][db-registry] |
+/// | [`Attr::SOURCE_SERVER`] | `{scope}.source.server` | host |
+/// | [`Attr::EVENTS`] | `{scope}.events` | host |
+/// | [`Attr::ROWS`] | `{scope}.rows` | host |
+/// | [`Attr::BYTES`] | `{scope}.bytes` | host |
+/// | [`Attr::KEYS`] | `{scope}.keys` | host |
+/// | [`Attr::VIEWS`] | `{scope}.views` | host |
+/// | [`Attr::TARGETS`] | `{scope}.targets` | host |
+/// | [`Attr::MODE`] | `{scope}.mode` | host |
+/// | [`Attr::OUTCOME`] | `{scope}.outcome` | host |
+/// | [`Attr::FORCED`] | `{scope}.forced` | host |
+/// | [`Attr::LINKS`] | `{scope}.links` | host |
+/// | [`Attr::ERROR_TYPE`] | `error.type` | [the conventions][error-registry] |
+///
+/// [db-registry]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/db/
+/// [error-registry]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/
+///
+/// The two standard ones are the whole exception. `SOURCE_FLAVOR` is the DBMS product of the source
+/// (`mysql`, `mariadb`, `percona`), which is exactly what `db.system.name` means; `ERROR_TYPE` is the
+/// class of a failure [`Span::fail`] records, which is what `error.type` means and is why the class
+/// is no longer carried only in the span's status description (the specification discourages that
+/// and a backend may drop it). Nothing else in this vocabulary has a standard name: `SOURCE_SERVER`
+/// is a server *identity* (`@@server_uuid`, or `server_id:gtid_domain_id`), not the domain or address
+/// `server.address` means, and no port or database name reaches telemetry at all — a DSN never does.
+///
+/// The values are the shared half of the vocabulary (agreement §1): what the two teams keep in
+/// common is the attribute's meaning and its bounded value space, so a row event and the delivery
+/// built from it still describe the same thing under each host's own name. No attribute of any span
+/// here may carry a value that came from a row.
 pub mod attr {
-    pub const VIEW_ID: &str = "lazyview.view.id";
-    pub const VIEW_NAME: &str = "lazyview.view.name";
-    pub const TARGET_NAME: &str = "lazyview.target.name";
-    pub const SOURCE_POSITION: &str = "lazyview.source.position";
-    pub const SOURCE_GTID: &str = "lazyview.source.gtid";
+    use super::Attr;
+
+    pub const VIEW_ID: Attr = Attr(0);
+    pub const VIEW_NAME: Attr = Attr(1);
+    pub const TARGET_NAME: Attr = Attr(2);
+    pub const SOURCE_POSITION: Attr = Attr(3);
+    pub const SOURCE_GTID: Attr = Attr(4);
     /// The fencing epoch this instance holds.
-    pub const EPOCH: &str = "lazyview.epoch";
+    pub const EPOCH: Attr = Attr(5);
     // lazyview's own, same discipline: a name, a count, or a coordinate — never a row value.
-    pub const SOURCE_FLAVOR: &str = "lazyview.source.flavor";
-    /// The source's identity (`server_identity`): a server name or uuid, never a DSN.
-    pub const SOURCE_SERVER: &str = "lazyview.source.server";
-    pub const EVENTS: &str = "lazyview.events";
-    pub const ROWS: &str = "lazyview.rows";
-    pub const BYTES: &str = "lazyview.bytes";
-    pub const KEYS: &str = "lazyview.keys";
-    pub const VIEWS: &str = "lazyview.views";
-    pub const TARGETS: &str = "lazyview.targets";
-    pub const MODE: &str = "lazyview.mode";
-    pub const OUTCOME: &str = "lazyview.outcome";
-    pub const FORCED: &str = "lazyview.forced";
+    /// The source's DBMS product (`mysql`, `mariadb`, `percona`): the standard `db.system.name`.
+    pub const SOURCE_FLAVOR: Attr = Attr(6);
+    /// The source's identity (`server_identity`): a server name or uuid, never a DSN. Not
+    /// `server.address`, which names a domain, IP or socket rather than a server's identity.
+    pub const SOURCE_SERVER: Attr = Attr(7);
+    pub const EVENTS: Attr = Attr(8);
+    pub const ROWS: Attr = Attr(9);
+    pub const BYTES: Attr = Attr(10);
+    pub const KEYS: Attr = Attr(11);
+    pub const VIEWS: Attr = Attr(12);
+    pub const TARGETS: Attr = Attr(13);
+    pub const MODE: Attr = Attr(14);
+    pub const OUTCOME: Attr = Attr(15);
+    pub const FORCED: Attr = Attr(16);
     /// Source transactions linked from this span (the merge may have folded in more).
-    pub const LINKS: &str = "lazyview.links";
+    pub const LINKS: Attr = Attr(17);
+    /// The class of a failure ([`Span::fail`]): the standard `error.type`, set only on a failure,
+    /// as the conventions ask.
+    pub const ERROR_TYPE: Attr = Attr(18);
 }
 
 /// The `…outcome` values: bounded, so a backend can group on them.
@@ -157,6 +364,16 @@ pub struct Host<'a> {
     /// `service.version` — the host's `CARGO_PKG_VERSION`, unless the file sets it. The one
     /// attribute lazyview still decides, and it is not identity.
     pub service_version: &'static str,
+    /// The host's own namespace: the instrumentation scope (`otel.library.name`) of every span this
+    /// module opens, the prefix of every span name (`{scope}.{suffix}`, the suffixes in [`span`]),
+    /// and the prefix of every attribute key that the OTel semantic conventions do not name
+    /// (`{scope}.{suffix}`, the suffixes in [`attr`]). Each host names its own — `lazyview` for
+    /// lazyview, `lazy-wire-fire` for the embedder — so a copier never exports spans or attributes
+    /// named after a host it is not (#466, #495). There is deliberately **no default**: the copy set
+    /// must stay generic-and-neutral, so the compiler forces every host to decide its own name
+    /// rather than silently inheriting `lazyview`. The attributes the conventions do name
+    /// ([`Attr::is_standard`]) keep their standard name in every host.
+    pub scope: &'static str,
     /// The source's identity (`server_identity`): a name, never a credential or a DSN.
     pub source: Option<&'a str>,
 }
@@ -172,7 +389,53 @@ const ON: u8 = 2;
 struct Telemetry {
     provider: SdkTracerProvider,
     tracer: SdkTracer,
+    /// The host's namespace, the prefix of every span name [`span`] opens (`{prefix}.{suffix}`,
+    /// #466). The same value is baked into `tracer` as the instrumentation scope at
+    /// [`install_processors`]; it is kept here because [`span`] needs it to build the name.
+    prefix: &'static str,
+    /// Every attribute key of this host, built once by [`build_keys`] (#495). A `&'static` reference
+    /// rather than an `Arc`: a span copies it for free and each attribute is then one `Key` clone
+    /// out of a table nobody frees, which is what keeps a key off the hot path.
+    keys: &'static Keys,
     counters: Arc<Counters>,
+}
+
+/// Every attribute key of one host, indexed by [`Attr`] — the table [`init`] builds once so that a
+/// span pays a [`Key`] clone and never a `format!` (#495).
+struct Keys {
+    items: [Key; SPECS.len()],
+}
+
+impl Keys {
+    /// The key an attribute carries for this host, `None` when the index is not one this table has
+    /// (impossible for an `attr::*` constant, which indexes this table by construction). A setter
+    /// that gets `None` records nothing: the key path never panics, in any profile.
+    #[inline]
+    fn get(&self, a: Attr) -> Option<Key> {
+        self.items.get(a.0 as usize).cloned()
+    }
+}
+
+/// Builds the host's key table: one [`Attr::key_for`] per attribute, once per [`init`], never on a
+/// span. The names are leaked on purpose — a `Key` clones without allocating only when it borrows a
+/// `&'static str` ([`Key::from_static_str`]), and this is the one place willing to pay for that. The
+/// leak is bounded: one table plus one string per host-scoped attribute per install, and a process
+/// installs one host.
+fn build_keys(scope: &'static str) -> &'static Keys {
+    let items: [Key; SPECS.len()] = std::array::from_fn(|i| {
+        // `Attr`'s index is the position in `SPECS`, which is what `Attr::ALL` enumerates.
+        Key::from_static_str(leaked(Attr(i as u8).key_for(scope)))
+    });
+    Box::leak(Box::new(Keys { items }))
+}
+
+/// A key name that outlives every `Key` built from it: the standard names are already `&'static`,
+/// and a `{scope}.{suffix}` is given away once here rather than rebuilt per span.
+fn leaked(name: Cow<'static, str>) -> &'static str {
+    match name {
+        Cow::Borrowed(s) => s,
+        Cow::Owned(s) => Box::leak(s.into_boxed_str()),
+    }
 }
 
 /// `STATE` is the hot path's single relaxed load. The `Mutex` guards what only the on-path and the
@@ -238,11 +501,16 @@ pub fn export_errors() -> u64 {
         .unwrap_or(0)
 }
 
+/// The notes [`warn_once`] has said this run, in the order it said them. A module `static` rather
+/// than one inside the function, so a test can see what the operator would have seen and can start
+/// from an empty slate — the note's promise is one per **run**, and a test's run begins where
+/// [`with_plan`] resets.
+static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// One `WARN` per distinct message per run. Reading a file is a once-per-process thing, but the
 /// notes are collected rather than logged as they are found — so a repeated unknown key, or the same
 /// problem reached twice from two sections, is said once and cannot become a log loop.
 fn warn_once(what: &str) {
-    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.iter().any(|s| s == what) {
         return;
@@ -250,6 +518,19 @@ fn warn_once(what: &str) {
     seen.push(what.to_owned());
     drop(seen);
     tracing::warn!("OpenTelemetry: {what}");
+}
+
+/// Test-only: the notes [`warn_once`] has said, in order — what the operator's log carries.
+#[cfg(test)]
+pub(crate) fn seen_notes() -> Vec<String> {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Test-only: forgets the notes, which is what makes "said once" a claim about one run: a test's run
+/// begins where [`with_plan`] clears this, exactly as it begins with no provider installed.
+#[cfg(test)]
+pub(crate) fn reset_notes() {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Builds the provider and the exporters the file names, and installs them in the once-cell.
@@ -389,6 +670,15 @@ fn grpc_metadata(headers: &[(String, String)]) -> (tonic::metadata::MetadataMap,
     (map, notes)
 }
 
+/// How a `WARN` names the operator's file: the path they put in `OTEL_CONFIG_FILE`, exactly as they
+/// wrote it. The fallback is for a plan a test hands [`install_processors`] directly, with no file
+/// behind it — the note still has to say what it is about.
+fn config_file_label(host: &Host) -> String {
+    host.config_file
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "the telemetry config".to_string())
+}
+
 /// Installs a provider with one processor per entry, each holding `exporter`. Split out of [`init`]
 /// so the tests can put a capturing exporter here and assert what the product actually does with
 /// the values the file carried.
@@ -398,7 +688,10 @@ fn install_processors<E: SpanExporter + 'static>(
     processors: Vec<(E, Processor)>,
     counters: Arc<Counters>,
 ) -> bool {
-    let mut b = SdkTracerProvider::builder().with_resource(resource(host, plan));
+    // The host's attribute keys, built once for this host (#495) — before the resource, which
+    // carries one of them (`{scope}.source.server`) as its own attribute.
+    let keys = build_keys(host.scope);
+    let mut b = SdkTracerProvider::builder().with_resource(resource(host, plan, keys));
     if let Some(t) = &plan.traces {
         b = b.with_sampler(Box::new(sdk_sampler(&t.sampler)) as Box<dyn ShouldSample>);
         b = b.with_span_limits(span_limits(&t.limits));
@@ -408,36 +701,68 @@ fn install_processors<E: SpanExporter + 'static>(
             inner: exporter,
             counters: counters.clone(),
         };
-        b = match spec {
-            // Every knob of the batch processor is given explicitly, the ones the file left out
-            // included, because `BatchConfig`'s own defaults seed themselves from `OTEL_BSP_*`.
-            Processor::Batch { batch, .. } => {
-                // The SDK's builder has no setter for the export timeout outside its experimental
-                // async-runtime feature, so this one knob stays the environment's if the file names
-                // a value of its own — said once, like every other gap, and named in the docs.
-                if batch.export_timeout != config::BATCH_EXPORT_TIMEOUT {
-                    warn_once(&format!(
-                        "the file's `export_timeout` of {:?} cannot be set on the batch processor                          by this SDK build (OTEL_BSP_MAX_EXPORT_TIMEOUT is the SDK's own door);                          exports use {:?}",
-                        batch.export_timeout, config::BATCH_EXPORT_TIMEOUT
-                    ));
+        // Only the batch processor is installed, whatever the file asked for (#490). The SDK's
+        // `SimpleSpanProcessor` exports with `futures_executor::block_on` **on the task that ended
+        // the span**, holding the exporter's mutex while it waits on a transport future that needs
+        // a runtime driver — and the task that ends a transaction span is the binlog reader. An
+        // operator must not be able to put a network export on the hot path by editing a file, so
+        // `simple` becomes a batch processor over the same exporter, and the swap is said once,
+        // naming the file: a config that is quietly ignored is worse than one that says what it did.
+        #[cfg(test)]
+        let asked_for_simple = matches!(spec, Processor::Simple { .. });
+        let batch = match spec {
+            Processor::Batch { batch, .. } => batch,
+            Processor::Simple { .. } => {
+                warn_once(&format!(
+                    "{}: simple exports synchronously on the caller's task; batch is used \
+                     (only the batch processor is supported)",
+                    config_file_label(host),
+                ));
+                config::Batch {
+                    schedule_delay: config::BATCH_SCHEDULE_DELAY,
+                    export_timeout: config::BATCH_EXPORT_TIMEOUT,
+                    max_queue_size: config::BATCH_MAX_QUEUE_SIZE,
+                    max_export_batch_size: config::BATCH_MAX_EXPORT_BATCH_SIZE,
                 }
-                b.with_span_processor(BatchSpanProcessor::new(
-                    wrapped,
-                    BatchConfigBuilder::default()
-                        .with_max_queue_size(batch.max_queue_size)
-                        .with_max_export_batch_size(batch.max_export_batch_size)
-                        .with_scheduled_delay(batch.schedule_delay)
-                        .build(),
-                ))
             }
-            Processor::Simple { .. } => b.with_span_processor(SimpleSpanProcessor::new(wrapped)),
         };
+        // The installer's decision, recorded where a test can read it instead of inferring it from
+        // what a collector was later sent (#490).
+        #[cfg(test)]
+        record_install(asked_for_simple);
+        // Every knob of the batch processor is given explicitly, the ones the file left out
+        // included, because `BatchConfig`'s own defaults seed themselves from `OTEL_BSP_*`.
+        // The SDK's builder has no setter for the export timeout outside its experimental
+        // async-runtime feature, so this one knob stays the environment's if the file names
+        // a value of its own — said once, like every other gap, and named in the docs.
+        if batch.export_timeout != config::BATCH_EXPORT_TIMEOUT {
+            warn_once(&format!(
+                "the file's `export_timeout` of {:?} cannot be set on the batch processor \
+                 by this SDK build (OTEL_BSP_MAX_EXPORT_TIMEOUT is the SDK's own door); \
+                 exports use {:?}",
+                batch.export_timeout,
+                config::BATCH_EXPORT_TIMEOUT
+            ));
+        }
+        b = b.with_span_processor(BatchSpanProcessor::new(
+            wrapped,
+            BatchConfigBuilder::default()
+                .with_max_queue_size(batch.max_queue_size)
+                .with_max_export_batch_size(batch.max_export_batch_size)
+                .with_scheduled_delay(batch.schedule_delay)
+                .build(),
+        ));
     }
     let provider = b.build();
-    let tracer = provider.tracer(SCOPE);
+    // The instrumentation scope is the host's namespace (#466): a lazywf process reports its spans
+    // under `lazy-wire-fire`, not `lazyview`. `prefix` carries the same value to [`span`], which
+    // builds each span name as `{prefix}.{suffix}`.
+    let tracer = provider.tracer(host.scope);
     *TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Telemetry {
         provider,
         tracer,
+        prefix: host.scope,
+        keys,
         counters,
     }));
     STATE.store(ON, Ordering::Relaxed);
@@ -505,8 +830,9 @@ fn span_limits(l: &config::Limits) -> SpanLimits {
 /// defaults *under* it are the host's service name and the crate version. `telemetry.sdk.*` comes
 /// from the SDK's own detector, which reads no environment — the `OTEL_RESOURCE_ATTRIBUTES` and
 /// `OTEL_SERVICE_NAME` names reach the resource through the file's `${…}` substitution, which is
-/// why the SDK's env detector is deliberately not installed here.
-fn resource(host: &Host, plan: &Plan) -> Resource {
+/// why the SDK's env detector is deliberately not installed here. The source's identity carries the
+/// host's own key too (`{scope}.source.server`, #495), taken from the same table a span reads.
+fn resource(host: &Host, plan: &Plan, keys: &Keys) -> Resource {
     let mut ours: Vec<KeyValue> = plan
         .resource
         .iter()
@@ -526,12 +852,9 @@ fn resource(host: &Host, plan: &Plan) -> Resource {
             host.service_version,
         ));
     }
-    if let Some(s) = host.source {
+    if let (Some(s), Some(key)) = (host.source, keys.get(attr::SOURCE_SERVER)) {
         // Owned: `host` is a borrow of the caller's, and a resource attribute outlives this call.
-        ours.push(KeyValue::new(
-            Key::from_static_str(attr::SOURCE_SERVER),
-            s.to_owned(),
-        ));
+        ours.push(KeyValue::new(key, s.to_owned()));
     }
     Resource::builder_empty()
         .with_attributes(ours)
@@ -713,6 +1036,10 @@ pub struct Span {
     inner: Option<SdkSpan>,
     /// This span's own context, kept for the seam ([`Span::trace_parent`]) and for children.
     me: Option<SpanContext>,
+    /// The installed host's key table, from the telemetry that opened this span. `None` on a
+    /// disabled handle — which is why every setter below returns before it looks a key up, and why
+    /// an attribute used with no table records nothing instead of panicking (#495).
+    keys: Option<&'static Keys>,
 }
 
 impl Span {
@@ -731,39 +1058,60 @@ impl Span {
     /// Records a failure. `what` names the *class* of failure (`"timeout"`, `"target"`), and the
     /// signature is `&'static str` on purpose: an error's text can carry a table name or a value,
     /// and nothing of the sort belongs in a span.
+    ///
+    /// The class goes on the span twice, because that is what the two names are for: as the error
+    /// status's description, and as [`error.type`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/),
+    /// the standard attribute for the class of a failed operation (#495). The conventions set
+    /// `error.type` only where the operation failed, which is the only path that reaches this
+    /// method; [`Span::ok`] sets the outcome and no error type.
     pub fn fail(&mut self, what: &'static str) {
-        if let Some(s) = self.inner.as_mut() {
-            s.set_status(Status::error(what.to_owned()));
-            s.set_attributes([KeyValue::new(
-                Key::from_static_str(attr::OUTCOME),
-                outcome::ERROR,
-            )]);
-        }
+        let (Some(s), Some(keys)) = (self.inner.as_mut(), self.keys) else {
+            return;
+        };
+        s.set_status(Status::error(what.to_owned()));
+        // `filter_map` over the two keys rather than a `Vec`: a failure still allocates nothing for
+        // its attributes beyond the SDK's own.
+        s.set_attributes(
+            [
+                keys.get(attr::OUTCOME)
+                    .map(|k| KeyValue::new(k, outcome::ERROR)),
+                keys.get(attr::ERROR_TYPE).map(|k| KeyValue::new(k, what)),
+            ]
+            .into_iter()
+            .flatten(),
+        );
     }
 
     /// Records an attribute that is only known when the work is done (a count, the boundary a
     /// transaction reached). No-op on a disabled handle.
-    pub fn set_str(&mut self, k: &'static str, v: impl Into<Cow<'static, str>>) {
-        if let Some(s) = self.inner.as_mut() {
-            s.set_attributes([KeyValue::new(Key::from_static_str(k), v.into())]);
+    pub fn set_str(&mut self, k: Attr, v: impl Into<Cow<'static, str>>) {
+        let (Some(s), Some(keys)) = (self.inner.as_mut(), self.keys) else {
+            return;
+        };
+        if let Some(key) = keys.get(k) {
+            s.set_attributes([KeyValue::new(key, v.into())]);
         }
     }
 
     /// [`Span::set_str`] for a count or an id.
-    pub fn set_u64(&mut self, k: &'static str, v: u64) {
-        if let Some(s) = self.inner.as_mut() {
-            s.set_attributes([KeyValue::new(Key::from_static_str(k), v as i64)]);
+    pub fn set_u64(&mut self, k: Attr, v: u64) {
+        let (Some(s), Some(keys)) = (self.inner.as_mut(), self.keys) else {
+            return;
+        };
+        if let Some(key) = keys.get(k) {
+            s.set_attributes([KeyValue::new(key, v as i64)]);
         }
     }
 
     /// Records that the work succeeded, so a backend can tell "span with no outcome" (never
-    /// finished) from "finished, nothing to do".
+    /// finished) from "finished, nothing to do". No `error.type`: the conventions set that one only
+    /// where the operation did not succeed.
     pub fn ok(&mut self) {
-        if let Some(s) = self.inner.as_mut() {
-            s.set_attributes([KeyValue::new(
-                Key::from_static_str(attr::OUTCOME),
-                outcome::SUCCESS,
-            )]);
+        let (Some(s), Some(keys)) = (self.inner.as_mut(), self.keys) else {
+            return;
+        };
+        if let Some(key) = keys.get(attr::OUTCOME) {
+            s.set_attributes([KeyValue::new(key, outcome::SUCCESS)]);
         }
     }
 }
@@ -784,28 +1132,36 @@ pub struct SpanInit {
     links: Vec<Link>,
     parent: Option<SpanContext>,
     kind: SpanKind,
+    /// The installed host's key table, copied from the telemetry [`span`] found (#495): building an
+    /// attribute is one `Key` clone out of it, never a `format!` or an allocation for the key.
+    keys: Option<&'static Keys>,
 }
 
 impl SpanInit {
-    fn push(&mut self, k: &'static str, v: impl Into<opentelemetry::Value>) {
-        self.attrs.push(KeyValue::new(Key::from_static_str(k), v));
+    /// Records one attribute under the key the installed host carries for `k`. With no table — the
+    /// state a handle has when telemetry is off, and the only state an `Attr` can meet before
+    /// [`init`] — nothing is recorded, and nothing panics.
+    fn push(&mut self, k: Attr, v: impl Into<opentelemetry::Value>) {
+        if let Some(key) = self.keys.and_then(|keys| keys.get(k)) {
+            self.attrs.push(KeyValue::new(key, v.into()));
+        }
     }
 
     /// A string attribute; `Cow` so a `&'static str` costs nothing.
-    pub fn str(&mut self, k: &'static str, v: impl Into<Cow<'static, str>>) {
+    pub fn str(&mut self, k: Attr, v: impl Into<Cow<'static, str>>) {
         self.push(k, v.into());
     }
 
-    pub fn i64(&mut self, k: &'static str, v: i64) {
+    pub fn i64(&mut self, k: Attr, v: i64) {
         self.push(k, v);
     }
 
-    pub fn u64(&mut self, k: &'static str, v: u64) {
+    pub fn u64(&mut self, k: Attr, v: u64) {
         // OTel's integer attribute is signed; what goes in here are counts, ids and offsets.
         self.push(k, v as i64);
     }
 
-    pub fn bool(&mut self, k: &'static str, v: bool) {
+    pub fn bool(&mut self, k: Attr, v: bool) {
         self.push(k, v);
     }
 
@@ -856,9 +1212,12 @@ impl SpanInit {
     }
 }
 
-/// Opens a span named `name`. `build` — the attributes and the links — runs **only when tracing is
-/// on**: with `OTEL_CONFIG_FILE` unset this returns a disabled handle after one atomic load, which is
-/// the whole off-is-free mechanism, and is what `tests/otel_off_free.rs` measures in allocations.
+/// Opens a span named `{prefix}.{name}`: `name` is one of the [`span`] suffixes and `prefix` is the
+/// host's scope (given to [`init`], #466), so each host's spans carry its own namespace. `build` —
+/// the attributes and the links — runs **only when tracing is on**: with `OTEL_CONFIG_FILE` unset
+/// this returns a disabled handle after one atomic load, which is the whole off-is-free mechanism,
+/// and is what `tests/otel_off_free.rs` measures in allocations. The prefixed name is built on the
+/// on path only, where the `Vec` of attributes costs far more than one `String`.
 ///
 /// The span ends when the handle is dropped, so bind it for as long as the work it covers: for an
 /// `async` span, across its `.await`s.
@@ -872,16 +1231,20 @@ pub fn span(name: &'static str, build: impl FnOnce(&mut SpanInit)) -> Span {
         links: Vec::new(),
         parent: None,
         kind: SpanKind::Internal,
+        keys: Some(t.keys),
     };
     build(&mut si);
     let parent_cx = match &si.parent {
         Some(p) => Context::new().with_remote_span_context(p.clone()),
         None => Context::new(),
     };
-    let b = opentelemetry::trace::SpanBuilder::from_name(name)
-        .with_kind(si.kind)
-        .with_attributes(si.attrs)
-        .with_links(si.links);
+    // The host's scope prefixes the agreed suffix (owned: `name` is a `&'static str` suffix and the
+    // joined name is not). On the on path only — the off path returned above before any allocation.
+    let b =
+        opentelemetry::trace::SpanBuilder::from_name(Cow::Owned(format!("{}.{name}", t.prefix)))
+            .with_kind(si.kind)
+            .with_attributes(si.attrs)
+            .with_links(si.links);
     let s = b.start_with_context(&t.tracer, &parent_cx);
     // The started span's own context is what the seam stamps and what children point at. Taken
     // from the span, not the parent: an unsampled span's context is invalid, and `None` then means
@@ -890,6 +1253,10 @@ pub fn span(name: &'static str, build: impl FnOnce(&mut SpanInit)) -> Span {
     Span {
         inner: Some(s),
         me: (me.is_valid() && me.is_sampled()).then_some(me),
+        // The same table the attributes above were keyed from, kept for the setters that run when
+        // the work is done (`set_str`, `ok`, `fail`). A copy of a reference: no refcount, and the
+        // off path returned before it could ever need one.
+        keys: Some(t.keys),
     }
 }
 
@@ -902,8 +1269,11 @@ pub fn propagator() -> &'static opentelemetry_sdk::propagation::TraceContextProp
 
 /// Test-only: installs the provider [`init`] would have built from `plan`, with each given exporter
 /// in the processor the file said, runs `f`, and puts the cell back the way it was. Serialised:
-/// exactly one test may hold telemetry at a time. The `exporter` inside each processor spec only
-/// says which *kind* of processor to build — the exporter itself is the one passed in.
+/// exactly one test may hold telemetry at a time, and the same window starts empty in every way a
+/// run is measured — no provider, no notes, no installer report ([`reset`], [`last_install`]) —
+/// because a note is promised once per run and a report says what *this* window built, so neither
+/// may depend on which test ran before it. The `exporter` inside each processor spec only says which
+/// *kind* of processor to build — the exporter itself is the one passed in.
 #[cfg(test)]
 pub(crate) fn with_plan<R, E: SpanExporter + 'static>(
     host: &Host,
@@ -920,8 +1290,10 @@ pub(crate) fn with_plan<R, E: SpanExporter + 'static>(
     out
 }
 
-/// Test-only: the ordinary case — one simple processor sending to `exporter`, the SDK's default
-/// sampler and limits, the file's resource empty.
+/// Test-only: the ordinary case — one `simple` processor sending to `exporter`, the SDK's default
+/// sampler and limits, the file's resource empty. What gets installed is the batch processor
+/// [`install_processors`] builds for a `simple` entry (#490), and `with_plan`'s shutdown is what
+/// drains it, so a test reads the exporter after this helper returns.
 #[cfg(test)]
 pub(crate) fn with_telemetry<R>(
     host: &Host,
@@ -996,6 +1368,52 @@ pub(crate) fn env_lock() -> test_lock::EnvLock {
 fn reset() {
     STATE.store(UNSET, Ordering::Relaxed);
     *TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // The notes belong to the run the test is simulating, so they go back with the provider: a test
+    // that asserts a note is said once starts from a run that has said nothing.
+    reset_notes();
+    // …and so does the installer's report of what it built.
+    LAST_INSTALL.with(|c| c.set(None));
+}
+
+/// What one [`install_processors`] call put on the provider, recorded for the tests that have to see
+/// the installer's *decision* (#490) rather than infer it from what a collector was later sent. A
+/// file's `simple` is not what lands on the provider — every entry becomes a batch processor — so
+/// the two counts together are the swap: `from_simple` of the `batch` ones are the entries the file
+/// had asked for as `simple`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Install {
+    /// Batch processors on the provider — which is every processor there is.
+    pub(crate) batch: usize,
+    /// Of those, the entries the file said `simple` ([#490]).
+    pub(crate) from_simple: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread's last [`install_processors`] built. A thread-local rather than a field of
+    /// [`TELEMETRY`] or of [`Counters`], because [`with_plan`]'s trailing [`reset`] takes the
+    /// provider away before the test reads it, and because a window must be able to say only what
+    /// *its own* window built: these tests run on parallel threads and the provider is process-global.
+    static LAST_INSTALL: std::cell::Cell<Option<Install>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn record_install(asked_for_simple: bool) {
+    LAST_INSTALL.with(|c| {
+        let mut report = c.get().unwrap_or_default();
+        report.batch += 1;
+        if asked_for_simple {
+            report.from_simple += 1;
+        }
+        c.set(Some(report));
+    });
+}
+
+/// Test-only: the report of the last [`install_processors`] on this thread, `None` since [`reset`].
+#[cfg(test)]
+pub(crate) fn last_install() -> Option<Install> {
+    LAST_INSTALL.with(|c| c.get())
 }
 
 /// The one lock of this module's test tree (#456): the process environment and the telemetry

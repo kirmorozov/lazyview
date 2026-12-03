@@ -161,25 +161,14 @@ async fn images_carry_stored(ctx: &Ctx, c: &mut mysql_async::Conn) -> Result<boo
     Ok(server_version(c).await? < (11, 4))
 }
 
-/// Whether this server leaves VIRTUAL generated columns out of the row images (issue #7):
-/// MariaDB >= 11.4. There the planner refuses a view that reads a REAL column positioned
-/// after a VIRTUAL one, with a reason naming #7; reading the VIRTUAL column itself is an
-/// expression over real columns, and STORED ones the server writes into the images.
-async fn images_leave_out_virtuals(ctx: &Ctx, c: &mut mysql_async::Conn) -> Result<bool> {
-    if !ctx.server().is_mariadb() {
-        return Ok(false);
-    }
-    Ok(server_version(c).await? >= (11, 4))
-}
-
 /// STORED generated and INVISIBLE columns in the middle of a table, then reorder ALTERs
 /// (`MODIFY ... AFTER` / `FIRST`, an invisible column made visible, ADD in the middle), each
 /// followed in the same stream by changes of the columns after the moved ones: row images are
 /// mapped by ordinal, so every ALTER moves the later columns. `SELECT *` leaves invisible
 /// columns out, also after one moves first. STORED keys run where row images carry them
-/// (skipped visibly on MariaDB >= 11.4, issue #7); VIRTUAL columns are issue #7 too: where
-/// the server leaves them out of the images, a view reading a real column after one is
-/// asserted refused, and elsewhere the same view maintains and is verified.
+/// (skipped visibly on MariaDB >= 11.4, issue #7); a view reading a REAL column positioned after
+/// a VIRTUAL one — issue #7's shape, `gen_part` below — maintains and is verified on every server,
+/// because the row reader maps an image of any logged width to the catalog by name.
 #[test]
 fn ddl_generated_and_invisible_columns_mid_table() {
     scenario("ddl_mid_columns", |ctx| async move {
@@ -192,15 +181,16 @@ fn ddl_generated_and_invisible_columns_mid_table() {
                  (issue #7); the INVISIBLE and reorder parts run",
             );
         }
-        let virtuals_out = images_leave_out_virtuals(&ctx, &mut c).await?;
         let s_col = if stored {
             "s INT AS (a + 1) STORED, "
         } else {
             ""
         };
-        // The issue #7 layout: the REAL `c` sits after the VIRTUAL `g`. Where the server
-        // leaves VIRTUAL columns out of the row images the view over it is refused at
-        // planning (asserted below); elsewhere it maintains and is verified with the rest.
+        // The issue #7 layout: the REAL `c` sits after the VIRTUAL `g`, so a server that leaves
+        // VIRTUAL columns out of its row images has no image slot in front of `c`. The view over
+        // it maintains and is verified with the rest on every server: the reader maps a short
+        // image to the catalog by name, and the planner inlines `g` to the exact form of its
+        // declared type.
         exec(
             &mut c,
             "CREATE TABLE gen_part (id INT PRIMARY KEY, a INT NULL, g INT AS (a + 1) VIRTUAL, \
@@ -261,13 +251,11 @@ fn ddl_generated_and_invisible_columns_mid_table() {
             ),
             ViewSpec::new("v_item", Kind::Incremental, "SELECT * FROM item"),
         ];
-        if !virtuals_out {
-            specs.push(ViewSpec::new(
-                "v_gen_part",
-                Kind::Incremental,
-                "SELECT id, g, c FROM gen_part",
-            ));
-        }
+        specs.push(ViewSpec::new(
+            "v_gen_part",
+            Kind::Incremental,
+            "SELECT id, g, c FROM gen_part",
+        ));
         if stored {
             specs.extend([
                 ViewSpec::new(
@@ -291,25 +279,6 @@ fn ddl_generated_and_invisible_columns_mid_table() {
         let (mut eng, _ids) =
             start_with_views(&ctx, &db, &specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "300")]).await?;
         verify(&ctx, &mut eng, &db, &specs, "initial").await?;
-        if virtuals_out {
-            // The issue #7 case, asserted: the view reads the real `c` after the VIRTUAL `g`,
-            // so the planner refuses it, and the state's reason names issue #7.
-            add_views(
-                &mut c,
-                &[ViewSpec::new(
-                    "v_gen_part",
-                    Kind::Incremental,
-                    "SELECT id, g, c FROM gen_part",
-                )],
-            )
-            .await?;
-            let row = wait_state(&mut c, &mut eng, "v_gen_part", "error", t_ready()).await?;
-            let why = row.last_error.unwrap_or_default();
-            ensure!(
-                why.contains("#7"),
-                "the refusal does not name issue #7: {why}"
-            );
-        }
         // After every step, in the same stream: changes of the columns after the moved ones.
         let later = [
             "UPDATE entity SET c = c + 1 WHERE id % 2 = 0",

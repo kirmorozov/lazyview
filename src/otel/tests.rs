@@ -11,7 +11,7 @@ use super::*;
 use opentelemetry::Value;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::SpanData;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Spans as the SDK produced them, and the resource the provider handed this exporter at build
 /// time: what an OTLP collector would have received.
@@ -44,12 +44,16 @@ impl Capture {
         self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The span opened from the `span` suffix `name`, found under its full (`{TEST_SCOPE}.{name}`)
+    /// name — the copy set prefixes every span name with the host's scope (#466), so a test names
+    /// a span by its suffix and this resolves the name the exporter actually received.
     fn one(&self, name: &str) -> SpanData {
+        let full = full_name(name);
         let hit = self
             .taken()
             .into_iter()
-            .find(|s| s.name.as_ref() == name)
-            .unwrap_or_else(|| panic!("no span named {name} was exported"));
+            .find(|s| s.name.as_ref() == full)
+            .unwrap_or_else(|| panic!("no span named {full} was exported"));
         hit
     }
 }
@@ -64,11 +68,122 @@ impl SpanExporter for Unreachable {
     }
 }
 
+/// The instrumentation scope / span-name prefix the test host names itself with. Since #466 it is a
+/// parameter of `init`, so the tests choose one; the exporter sees spans named
+/// `{TEST_SCOPE}.{suffix}` (see [`full_name`], [`Capture::one`]). A distinctly non-`lazyview` name
+/// would prove the point too, but this keeps the resource assertions (`service.name`) readable;
+/// `each_host_names_its_own_scope_and_spans` proves the mechanism with a foreign host.
+const TEST_SCOPE: &str = "lazyview-test";
+
+/// The full span name a span opened from the `span` suffix `name` is exported under: the test
+/// host's scope, then the suffix (the copy set joins them at [`span`], #466).
+fn full_name(name: &str) -> String {
+    format!("{TEST_SCOPE}.{name}")
+}
+
+/// How long a held export waits before the test gives up on it: far above [`END_BOUND`], so the
+/// shape #490 exists to keep out — an export on the caller's task — fails an assertion instead of
+/// hanging the suite.
+const GATE_CAP: Duration = Duration::from_secs(10);
+
+/// What ending a span is allowed to cost the caller while a collector is slow. A batch processor's
+/// `on_end` is a channel send; anything that waits for the network is orders of magnitude outside
+/// this.
+const END_BOUND: Duration = Duration::from_secs(1);
+
+/// The words [`install_processors`] must say when a file asks for `simple`. Asserted verbatim: an
+/// operator who reads this line has to be able to find it in the docs.
+const SIMPLE_NOTE: &str = "simple exports synchronously on the caller's task; batch is used";
+
+/// A collector that is slow to answer (#490): every `export` notes the spans it was given and the
+/// **thread** it was called on, then waits at a gate only the test opens. Which thread that is is the
+/// whole question — the SDK's simple processor exports on the task that ended the span, the batch
+/// processor on its own worker thread — and [`GATE_CAP`] is what keeps a regression a failure rather
+/// than a hung run.
+#[derive(Clone, Debug, Default)]
+struct Held {
+    seen: Arc<Mutex<Seen>>,
+    /// `false` holds every export at the gate.
+    gate: Arc<Mutex<bool>>,
+    opened: Arc<Condvar>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    /// The thread of every `export` call that reached the exporter, in call order.
+    threads: Vec<std::thread::ThreadId>,
+    spans: Vec<SpanData>,
+}
+
+impl Held {
+    fn threads(&self) -> Vec<std::thread::ThreadId> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .threads
+            .clone()
+    }
+
+    /// The names of the spans the exporter was given.
+    fn names(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spans
+            .iter()
+            .map(|s| s.name.as_ref().to_string())
+            .collect()
+    }
+
+    /// Lets every held export finish. A test calls this before the provider is shut down, so the
+    /// exit path's drain can complete.
+    fn open(&self) {
+        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.opened.notify_all();
+    }
+}
+
+impl SpanExporter for Held {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        {
+            // Recorded before the wait: a test snapshots the threads while an export is still held.
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.threads.push(std::thread::current().id());
+            seen.spans.extend(batch);
+        }
+        let (open, _wait) = self
+            .opened
+            .wait_timeout_while(
+                self.gate.lock().unwrap_or_else(|e| e.into_inner()),
+                GATE_CAP,
+                |held| !*held,
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        if !*open {
+            return Err(OTelSdkError::InternalFailure(
+                "the test never opened the export gate".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The plan a scratch file yields, with the off answer turned into a failure.
+fn plan_of(file: &std::path::Path) -> Plan {
+    match config::read_file(file) {
+        config::Reading::On(p) => *p,
+        config::Reading::Off { reason, warn } => {
+            panic!("the file must read on, got off ({reason}, warn={warn})")
+        }
+    }
+}
+
 fn host<'a>() -> Host<'a> {
     Host {
         config_file: None,
         service_name: "lazyview-test",
         service_version: "0.0.0-test",
+        scope: TEST_SCOPE,
         source: Some("source-1"),
     }
 }
@@ -106,25 +221,66 @@ fn attr(s: &SpanData, key: &str) -> Option<Value> {
         .map(|kv| kv.value.clone())
 }
 
-fn str_attr(s: &SpanData, key: &str) -> Option<String> {
-    match attr(s, key) {
+/// The key an attribute carries for a host whose scope is `scope`: [`Attr::key_for`], the same rule
+/// [`init`] applied to build the installed table. A test that asserts a key as a **literal** writes
+/// it out instead (see `every_attribute_key_is_standard_or_host_named`), so the rule cannot agree
+/// with a mistake of its own.
+fn key_at(a: Attr, scope: &'static str) -> String {
+    a.key_for(scope).into_owned()
+}
+
+/// [`key_at`] at the test host's own scope.
+fn key(a: Attr) -> String {
+    key_at(a, TEST_SCOPE)
+}
+
+fn str_attr(s: &SpanData, a: Attr) -> Option<String> {
+    match attr(s, &key(a)) {
         Some(Value::String(v)) => Some(v.as_str().to_string()),
         _ => None,
     }
 }
 
-fn int_attr(s: &SpanData, key: &str) -> Option<i64> {
-    match attr(s, key) {
+fn int_attr(s: &SpanData, a: Attr) -> Option<i64> {
+    match attr(s, &key(a)) {
         Some(Value::I64(v)) => Some(v),
         _ => None,
     }
 }
 
-fn bool_attr(s: &SpanData, key: &str) -> Option<bool> {
-    match attr(s, key) {
+fn bool_attr(s: &SpanData, a: Attr) -> Option<bool> {
+    match attr(s, &key(a)) {
         Some(Value::Bool(v)) => Some(v),
         _ => None,
     }
+}
+
+/// [`str_attr`] for a span exported by a host other than the test host (#495: the same attribute is
+/// keyed differently in each).
+fn str_attr_at(s: &SpanData, a: Attr, scope: &'static str) -> Option<String> {
+    match attr(s, &key_at(a, scope)) {
+        Some(Value::String(v)) => Some(v.as_str().to_string()),
+        _ => None,
+    }
+}
+
+/// [`int_attr`] for a span exported by a host other than the test host.
+fn int_attr_at(s: &SpanData, a: Attr, scope: &'static str) -> Option<i64> {
+    match attr(s, &key_at(a, scope)) {
+        Some(Value::I64(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Whether a span carries `a` under the key `scope`'s host gives it.
+fn has_attr(s: &SpanData, a: Attr, scope: &'static str) -> bool {
+    let want = key_at(a, scope);
+    s.attributes.iter().any(|kv| kv.key.as_str() == want)
+}
+
+/// The keys a span carries, as the exporter saw them.
+fn keys(s: &SpanData) -> Vec<&str> {
+    s.attributes.iter().map(|kv| kv.key.as_str()).collect()
 }
 
 fn res(r: &Resource, key: &str) -> Option<String> {
@@ -132,6 +288,13 @@ fn res(r: &Resource, key: &str) -> Option<String> {
         Some(Value::String(v)) => Some(v.as_str().to_string()),
         _ => None,
     }
+}
+
+/// A resource attribute keyed as the host whose scope is `scope` names it (#495). The resource's
+/// `service.*` and the file's own attributes are asserted by literal name above, so the two
+/// together say exactly what the resource carries.
+fn res_attr_at(r: &Resource, a: Attr, scope: &'static str) -> Option<String> {
+    res(r, &key_at(a, scope))
 }
 
 // ---------------------------------------------------------------- the gate
@@ -142,7 +305,7 @@ fn res(r: &Resource, key: &str) -> Option<String> {
 #[test]
 fn the_file_named_by_the_environment_is_the_switch() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let named = manifest.join("deploy/helm/lazyview/files/otel-config.example.json");
+    let named = manifest.join("src/otel/testdata/otel-config.example.json");
 
     // Unset, empty and whitespace-only are off, and off quietly: an ambient collector that exports
     // by itself must not make this process say anything about telemetry.
@@ -220,16 +383,17 @@ fn a_start_is_never_failed_by_a_telemetry_setup_it_cannot_carry() {
     reset();
 }
 
-/// The file the operator is pointed at is accepted by the code that reads it: `init` says yes to
-/// it, in the same kind of runtime context the engine starts in. The endpoint points at a closed
-/// port — building an exporter never connects, so this proves the read and the build, and the
-/// shutdown afterwards proves a collector that never answers cannot wedge a start.
+/// The golden fixture beside the reader's code (`src/otel/testdata/`, byte-identical to the chart's
+/// `files/otel-config.example.json` operators are pointed at) is accepted by the code that reads it:
+/// `init` says yes to it, in the same kind of runtime context the engine starts in. The endpoint
+/// points at a closed port — building an exporter never connects, so this proves the read and the
+/// build, and the shutdown afterwards proves a collector that never answers cannot wedge a start.
 #[test]
 fn the_starting_file_the_repository_ships_is_accepted() {
     let _g = env_lock();
     reset();
     let named = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("deploy/helm/lazyview/files/otel-config.example.json");
+        .join("src/otel/testdata/otel-config.example.json");
     let g = gate(CONFIG_FILE_ENV, named.to_str());
     assert!(g.file.is_some(), "the shipped file is a gate");
     std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1");
@@ -465,6 +629,35 @@ fn the_seam_reads_a_carrier_with_the_w3c_propagator() {
 
 // ---------------------------------------------------------------- off
 
+/// The other half of the hot-path rule (#495): an attribute's name lives in the table `init` built,
+/// and before `init` — or after a test's reset, which is the same state a process that never turned
+/// telemetry on holds — there is no table to look in. Every setter takes that quietly: nothing is
+/// recorded, and nothing panics, in any profile. (`tests/otel_off_free.rs` is the same claim
+/// counted in allocations from outside the crate; the builders here simply never run.)
+#[test]
+fn an_attribute_without_a_table_records_nothing() {
+    with_off(|| {
+        let mut s = span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+                a.i64(*k, -1);
+                a.str(*k, "v");
+                a.bool(*k, true);
+            }
+        });
+        assert!(!s.sampled(), "the closure ran on a disabled handle");
+        for k in Attr::ALL {
+            s.set_u64(*k, 1);
+            s.set_str(*k, "v");
+        }
+        s.ok();
+        s.fail("target");
+        drop(s);
+        assert!(!enabled(), "and nothing was built to hold any of it");
+        assert_eq!(export_errors(), 0, "and nothing tried to leave");
+    });
+}
+
 /// The guarantee the agreement asks for, in its unit-test form: with the once-cell unset, the
 /// helpers neither reach the SDK nor report anything. (`tests/otel_off_free.rs` is the same claim
 /// measured in allocations, through the public API.)
@@ -621,6 +814,19 @@ fn on_spans_carry_the_agreed_names_and_values() {
         matches!(write.status, Status::Error { .. }),
         "a failure is an error status"
     );
+    // #495: the class `fail` was given is the standard `error.type` as well as the status
+    // description — a backend that drops descriptions can still group on it.
+    assert_eq!(
+        str_attr(&write, attr::ERROR_TYPE).as_deref(),
+        Some("timeout"),
+        "a failed span says its class under the conventions' own name"
+    );
+    assert_eq!(
+        str_attr(&flush, attr::ERROR_TYPE),
+        None,
+        "and a span that succeeded says nothing there: the conventions set `error.type` only where \
+         the operation failed"
+    );
 
     let read = cap.one(span::BINLOG_READ_BATCH);
     assert_eq!(
@@ -643,7 +849,7 @@ fn on_spans_carry_the_agreed_names_and_values() {
     );
     // Every span says who produced it (the resource is asserted by `the_resource_names_the_producer`).
     for s in cap.taken() {
-        assert_eq!(s.instrumentation_scope.name(), SCOPE);
+        assert_eq!(s.instrumentation_scope.name(), TEST_SCOPE);
         for kv in &s.attributes {
             assert!(
                 !kv.value.as_str().to_lowercase().contains("select "),
@@ -742,12 +948,210 @@ fn a_batch_processor_holds_its_spans_until_the_process_flushes() {
             assert_eq!(
                 cap.taken()
                     .iter()
-                    .filter(|s| s.name.as_ref() == span::VIEW_FLUSH)
+                    .filter(|s| s.name.as_ref() == full_name(span::VIEW_FLUSH))
                     .count(),
                 1,
                 "the flush the exit path makes is what sends the batch"
             );
         },
+    );
+}
+
+/// #490: a file whose processor is `simple` gets the **batch** processor over the same exporter, and
+/// the swap is said once, naming the file — never silently, because a config quietly ignored is worse
+/// for the operator than one that says what it did. Asserted three ways, because each one alone leaves
+/// a way to fake it: what the installer reports building ([`Install`]), what each entry then does with
+/// a span and *on which thread*, and what the run's notes say. Two `simple` entries are in the file on
+/// purpose: the note is one per problem, not one per processor, while each entry still becomes its own
+/// working processor (both captures below receive the span, and neither on the caller's thread).
+#[test]
+fn a_files_simple_processor_becomes_a_batch_processor_with_one_warn() {
+    reset();
+    let file = write_scratch(
+        "simple-becomes-batch.json",
+        r#"{"file_format":"1.2","tracer_provider":{"processors":[{"simple":{"exporter":{"console":{}}}},{"simple":{"exporter":{"console":{}}}}]}}"#,
+    );
+    let plan = plan_of(&file);
+    let procs = &plan
+        .traces
+        .as_ref()
+        .expect("the file names a tracer provider")
+        .processors;
+    assert_eq!(procs.len(), 2, "the file names two simple processors");
+    assert!(
+        procs.iter().all(|p| matches!(p, Processor::Simple { .. })),
+        "the reader still reads `simple` for what the file said — the swap is the installer's: \
+         {procs:?}"
+    );
+
+    let first = Held::default();
+    let second = Held::default();
+    let caller = std::thread::current().id();
+    let simple = || Processor::Simple {
+        exporter: Exporter::Console,
+    };
+    struct Run {
+        notes: Vec<String>,
+        install: Option<Install>,
+    }
+    let run = with_plan(
+        &host_with(Some(&file)),
+        &plan,
+        vec![(first.clone(), simple()), (second.clone(), simple())],
+        || {
+            {
+                let mut s = span(span::VIEW_FLUSH, |a| a.u64(attr::EPOCH, 1));
+                s.ok();
+            } // `end` is Drop: the moment a simple processor would have exported here.
+            first.open();
+            second.open();
+            flush();
+            // Read inside the window: `with_plan`'s trailing reset takes the provider, the notes and
+            // the installer's report with it.
+            Run {
+                notes: seen_notes(),
+                install: last_install(),
+            }
+        },
+    );
+
+    for (which, held) in [("first", &first), ("second", &second)] {
+        let names = held.names();
+        assert!(
+            names.iter().any(|n| *n == full_name(span::VIEW_FLUSH)),
+            "the {which} `simple` entry became a working processor over its own exporter: {names:?}"
+        );
+        let threads = held.threads();
+        assert!(
+            !threads.is_empty(),
+            "the {which} entry never reached its exporter, so nothing was proved about it"
+        );
+        assert!(
+            threads.iter().all(|t| *t != caller),
+            "the {which} entry exported on the task that ended the span: that is the simple \
+             processor, not the batch one a file's `simple` becomes (#490)"
+        );
+    }
+
+    // What the installer says it built, which is the half a captured log cannot prove: the note is
+    // deduplicated per process by `warn_once`, so "the operator's log has one such line" is partly a
+    // claim about which test ran first. The report belongs to this window alone.
+    let install = run
+        .install
+        .expect("the window installed a provider, so it reported what it built");
+    assert_eq!(
+        install,
+        Install {
+            batch: 2,
+            from_simple: 2
+        },
+        "the file asked for two `simple` processors, so the provider must carry two batch ones and \
+         every one of them must be a downgrade (#490)"
+    );
+
+    // The operator's half of the same story, from the run's own notes: one WARN for the file, and it
+    // names the file — a config quietly ignored is worse for the operator than one that says what it
+    // did.
+    let notes: Vec<&String> = run
+        .notes
+        .iter()
+        .filter(|s| s.contains(SIMPLE_NOTE))
+        .collect();
+    assert_eq!(
+        notes.len(),
+        1,
+        "the swap is one WARN for the whole file, not one per processor; this run said {:?}",
+        run.notes
+    );
+    assert!(
+        notes[0].contains(&file.display().to_string()),
+        "the WARN must name the config file the operator wrote, and said: {}",
+        notes[0]
+    );
+}
+
+/// The regression that would have blocked, and the reason only the batch processor is installed
+/// (#490): ending a span on a current-thread runtime — the shape of the binlog reader's task — must
+/// not wait for a collector that is not answering. The batch processor's own worker is left sitting
+/// inside `export` for the whole measurement, so the call below is timed against a real export in
+/// flight. Against the SDK's simple processor this is the red it was written for: the first `end`
+/// parks the caller inside `block_on(export)` and the bound fails.
+#[test]
+fn ending_a_span_never_waits_for_a_slow_export() {
+    reset();
+    let file = write_scratch(
+        "slow-collector.json",
+        r#"{"file_format":"1.2","tracer_provider":{"processors":[{"simple":{"exporter":{"console":{}}}}]}}"#,
+    );
+    let plan = plan_of(&file);
+    let held = Held::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime: the shape of the reader's task");
+    let (caller, elapsed, reached) = with_plan(
+        &host_with(Some(&file)),
+        &plan,
+        vec![(
+            held.clone(),
+            Processor::Simple {
+                exporter: Exporter::Console,
+            },
+        )],
+        || {
+            rt.block_on(async {
+                let caller = std::thread::current().id();
+                // Fill the queue to the batch processor's own export size: that is the one thing
+                // that makes it export without a flush, so the held export is genuinely in flight.
+                for i in 0..config::BATCH_MAX_EXPORT_BATCH_SIZE {
+                    let mut s = span(span::VIEW_REFRESH, |a| a.u64(attr::EPOCH, i as u64));
+                    s.ok();
+                }
+                // Bounded wait for the exporter to be reached (poll of the wait, not a window):
+                // until this is true, the timing below would prove nothing.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while held.threads().is_empty() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let reached = !held.threads().is_empty();
+                // The measurement: one transaction span ended while the collector is stuck.
+                let t0 = std::time::Instant::now();
+                {
+                    let mut s = span(span::BINLOG_TRANSACTION, |a| {
+                        a.str(attr::SOURCE_POSITION, "mysql-bin.000003:4");
+                        a.u64(attr::ROWS, 2);
+                    });
+                    s.ok();
+                } // `end_read_batch`: the call the issue found waiting on the network.
+                let elapsed = t0.elapsed();
+                held.open();
+                flush();
+                (caller, elapsed, reached)
+            })
+        },
+    );
+    assert!(
+        reached,
+        "the exporter was never reached, so no collector was ever slow: a full batch of {} spans \
+         did not make the installed processor export on its own",
+        config::BATCH_MAX_EXPORT_BATCH_SIZE
+    );
+    assert!(
+        elapsed < END_BOUND,
+        "ending a span waited {elapsed:?} for a collector that is not answering: the export ran on \
+         the caller's task, which is #490"
+    );
+    let threads = held.threads();
+    assert!(
+        threads.iter().all(|t| t != &caller),
+        "an export ran on the task that ended the span (#490)"
+    );
+    assert!(
+        held.names()
+            .iter()
+            .any(|n| *n == full_name(span::BINLOG_TRANSACTION)),
+        "the span ended during the stall still reached the exporter: {:?}",
+        held.names()
     );
 }
 
@@ -766,14 +1170,18 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         ],
         ..Plan::default()
     };
+    // The keys are the host's (#495), so the table this resource is built with is the one `init`
+    // would have built for the host named below — `scope: "lazyview"`, not the test host's scope.
     let r = resource(
         &Host {
             config_file: None,
             service_name: "lazyview",
             service_version: "1.2.3",
+            scope: "lazyview",
             source: Some("src-1"),
         },
         &plan,
+        build_keys("lazyview"),
     );
     assert_eq!(
         res(&r, SERVICE_NAME).as_deref(),
@@ -789,7 +1197,11 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         res(&r, "deployment.environment.name").as_deref(),
         Some("prod")
     );
-    assert_eq!(res(&r, attr::SOURCE_SERVER).as_deref(), Some("src-1"));
+    assert_eq!(
+        res_attr_at(&r, attr::SOURCE_SERVER, "lazyview").as_deref(),
+        Some("src-1"),
+        "the source identity is keyed with the host's own scope (#495)"
+    );
     assert!(
         res(&r, "telemetry.sdk.name").is_some(),
         "the SDK says who produced it"
@@ -806,12 +1218,14 @@ fn the_resource_names_the_producer_and_the_file_wins() {
             config_file: None,
             service_name: "lazyview",
             service_version: "1.2.3",
+            scope: "lazyview",
             source: None,
         },
         &Plan::default(),
+        build_keys("lazyview"),
     );
     assert!(
-        res(&quiet, attr::SOURCE_SERVER).is_none(),
+        res_attr_at(&quiet, attr::SOURCE_SERVER, "lazyview").is_none(),
         "no source, no attribute"
     );
 
@@ -823,7 +1237,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         "OTEL_RESOURCE_ATTRIBUTES",
         "deployment.environment.name=from-the-environment",
     );
-    let r = resource(&host(), &Plan::default());
+    let r = resource(&host(), &Plan::default(), build_keys(TEST_SCOPE));
     std::env::remove_var("OTEL_SERVICE_NAME");
     std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
     assert_eq!(
@@ -978,7 +1392,7 @@ fn the_provider_resource_reaches_the_exporter_through_the_wrappers() {
     assert!(
         cap.taken()
             .iter()
-            .any(|s| s.name.as_ref() == span::VIEW_FLUSH),
+            .any(|s| s.name.as_ref() == full_name(span::VIEW_FLUSH)),
         "spans still reach the exporter behind RateLimited"
     );
     assert!(
@@ -1103,5 +1517,264 @@ fn a_core_delivered_transaction_links_through_the_bucket() {
             .expect("the bucket keeps the trace id")
             .trace_id(),
         "the link still points at the source transaction's trace"
+    );
+}
+
+/// A host that is not lazyview at all: the copy set must name nothing in it after lazyview — not its
+/// spans (#466), not its attributes (#495), not its resource.
+fn foreign_host() -> Host<'static> {
+    Host {
+        config_file: None,
+        service_name: "lazy-wire-fire",
+        service_version: "0.0.0",
+        scope: FOREIGN_SCOPE,
+        source: Some("src-9"),
+    }
+}
+
+/// The scope [`foreign_host`] names itself with.
+const FOREIGN_SCOPE: &str = "lazy-wire-fire";
+
+/// #466 and #495 together: the instrumentation scope, the span-name prefix and the attribute-key
+/// prefix are the host's, all three given to `init`, and nothing a foreign host exports says
+/// `lazyview` — not a span name, not an attribute key, not the resource's source identity.
+#[test]
+fn each_host_names_its_own_scope_spans_and_attributes() {
+    let cap = Capture::default();
+    with_telemetry(&foreign_host(), cap.clone(), || {
+        let mut s = span(span::VIEW_FLUSH, |_| {});
+        s.set_str(attr::VIEW_NAME, "v");
+        s.set_u64(attr::ROWS, 3);
+        s.ok();
+    });
+    let taken = cap.taken();
+    let flush = taken
+        .iter()
+        .find(|s| s.name.as_ref() == "lazy-wire-fire.view.flush")
+        .expect("the host's own scope prefixes the span name — no `lazyview.` on a foreign host");
+    assert_eq!(
+        flush.instrumentation_scope.name(),
+        FOREIGN_SCOPE,
+        "the instrumentation scope is the host's, not the copy set's"
+    );
+    for s in &taken {
+        assert!(
+            !s.name.starts_with("lazyview"),
+            "a foreign host exported a `lazyview.*` span: {}",
+            s.name
+        );
+        for kv in &s.attributes {
+            assert!(
+                !kv.key.as_str().starts_with("lazyview"),
+                "a foreign host exported a `lazyview.*` attribute key on {}: {}",
+                s.name,
+                kv.key.as_str()
+            );
+        }
+    }
+    // The host-named keys carry the host's own prefix (`Attr::key_for` is the rule `init` applied;
+    // `every_attribute_key_is_standard_or_host_named` is what pins the rule itself).
+    assert_eq!(
+        str_attr_at(flush, attr::VIEW_NAME, FOREIGN_SCOPE).as_deref(),
+        Some("v"),
+        "a host-named attribute is keyed under its own host: {:?}",
+        keys(flush)
+    );
+    assert_eq!(
+        int_attr_at(flush, attr::ROWS, FOREIGN_SCOPE),
+        Some(3),
+        "…and so is one recorded after the span opened: {:?}",
+        keys(flush)
+    );
+    // The resource is named by the host too: `Host::source` is keyed `{scope}.source.server`.
+    let resource = cap
+        .resource()
+        .expect("the provider handed the exporter its resource");
+    assert_eq!(
+        res_attr_at(&resource, attr::SOURCE_SERVER, FOREIGN_SCOPE).as_deref(),
+        Some("src-9"),
+        "the resource's source identity carries the host's own key"
+    );
+}
+
+/// The table #495 agreed, entry by entry: the attributes the OTel semantic conventions name keep
+/// their standard name **in every host**, and every other key is `{scope}.{suffix}` with the host's
+/// own scope. This is the list the PR body and the operator docs carry, so renaming a key means
+/// changing it here too — and `both_hosts_emit_their_own_keys_and_the_same_standard_ones` proves the
+/// same table on the wire, from one init per host.
+#[test]
+fn every_attribute_key_is_standard_or_host_named() {
+    // (the name as authored here, the key under the scope `lazyview`, named by the conventions?)
+    const TABLE: &[(&str, &str, bool)] = &[
+        ("view.id", "lazyview.view.id", false),
+        ("view.name", "lazyview.view.name", false),
+        ("target.name", "lazyview.target.name", false),
+        ("source.position", "lazyview.source.position", false),
+        ("source.gtid", "lazyview.source.gtid", false),
+        ("epoch", "lazyview.epoch", false),
+        // The DBMS product of the source is what the conventions call `db.system.name`.
+        ("db.system.name", "db.system.name", true),
+        ("source.server", "lazyview.source.server", false),
+        ("events", "lazyview.events", false),
+        ("rows", "lazyview.rows", false),
+        ("bytes", "lazyview.bytes", false),
+        ("keys", "lazyview.keys", false),
+        ("views", "lazyview.views", false),
+        ("targets", "lazyview.targets", false),
+        ("mode", "lazyview.mode", false),
+        ("outcome", "lazyview.outcome", false),
+        ("forced", "lazyview.forced", false),
+        ("links", "lazyview.links", false),
+        // The class of a failure is what the conventions call `error.type`.
+        ("error.type", "error.type", true),
+    ];
+    assert_eq!(
+        Attr::ALL.len(),
+        TABLE.len(),
+        "the vocabulary is exactly the keys the issue lists"
+    );
+    for (i, (suffix, under_ours, standard)) in TABLE.iter().enumerate() {
+        let a = Attr(i as u8);
+        assert_eq!(a.suffix(), *suffix, "attribute {i}");
+        assert_eq!(a.is_standard(), *standard, "attribute {suffix}");
+        assert_eq!(
+            a.key_for("lazyview").as_ref(),
+            *under_ours,
+            "attribute {suffix} under lazyview"
+        );
+        // The same attribute in the embedder's host: the standard name is identical, the host's own
+        // key follows *its* scope — the whole point of #495.
+        let theirs = a.key_for(FOREIGN_SCOPE);
+        if *standard {
+            assert_eq!(
+                theirs.as_ref(),
+                *under_ours,
+                "a standard-named attribute cannot be host-prefixed"
+            );
+        } else {
+            assert_eq!(
+                theirs.as_ref(),
+                &format!("{FOREIGN_SCOPE}.{suffix}"),
+                "attribute {suffix} under the embedder"
+            );
+            assert_ne!(
+                theirs.as_ref(),
+                a.key_for("lazyview").as_ref(),
+                "a host-named attribute cannot be identical across hosts"
+            );
+        }
+    }
+}
+
+/// The same table one more time, on the wire: both hosts' keys from one `init` each, read out of
+/// what the exporter was actually sent. Every attribute of the vocabulary is put on one span in
+/// each host, so a key that disagreed with the table anywhere — a leaked name, a stale index, a
+/// prefix applied to a standard name — fails here with the two hosts side by side.
+#[test]
+fn both_hosts_emit_their_own_keys_and_the_same_standard_ones() {
+    let ours = Capture::default();
+    with_telemetry(&host(), ours.clone(), || {
+        drop(span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+            }
+        }));
+    });
+    let theirs = Capture::default();
+    with_telemetry(&foreign_host(), theirs.clone(), || {
+        drop(span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+            }
+        }));
+    });
+    let mine = one_named(&ours.taken(), &format!("{TEST_SCOPE}.{}", span::VIEW_FLUSH));
+    let other = one_named(
+        &theirs.taken(),
+        &format!("{FOREIGN_SCOPE}.{}", span::VIEW_FLUSH),
+    );
+    assert_eq!(
+        mine.attributes.len(),
+        Attr::ALL.len(),
+        "every attribute of the vocabulary reached the collector under its own name: {:?}",
+        keys(&mine)
+    );
+    for k in Attr::ALL {
+        let ours_key = k.key_for(TEST_SCOPE);
+        let theirs_key = k.key_for(FOREIGN_SCOPE);
+        assert!(
+            has_attr(&mine, *k, TEST_SCOPE),
+            "lazyview did not export {} as {ours_key:?}: {:?}",
+            k.suffix(),
+            keys(&mine)
+        );
+        assert!(
+            has_attr(&other, *k, FOREIGN_SCOPE),
+            "the embedder did not export {} as {theirs_key:?}: {:?}",
+            k.suffix(),
+            keys(&other)
+        );
+        if k.is_standard() {
+            assert_eq!(
+                ours_key.as_ref(),
+                theirs_key.as_ref(),
+                "the conventions name {}, so one measurement must be one key in both hosts",
+                k.suffix()
+            );
+        } else {
+            assert_ne!(
+                ours_key.as_ref(),
+                theirs_key.as_ref(),
+                "{} is the host's to name, so the two hosts cannot share its key",
+                k.suffix()
+            );
+        }
+    }
+    // …and neither host ever reaches for the other's namespace.
+    for kv in &mine.attributes {
+        assert!(
+            !kv.key.as_str().starts_with(FOREIGN_SCOPE),
+            "lazyview exported the embedder's key {}",
+            kv.key.as_str()
+        );
+    }
+    for kv in &other.attributes {
+        assert!(
+            !kv.key.as_str().starts_with("lazyview"),
+            "the embedder exported a `lazyview.*` key: {}",
+            kv.key.as_str()
+        );
+    }
+}
+
+/// A span by its full exported name, from any host's capture ([`Capture::one`] resolves a suffix
+/// against the test host's scope, which is the wrong scope for [`foreign_host`]).
+fn one_named(taken: &[SpanData], full: &str) -> SpanData {
+    taken
+        .iter()
+        .find(|s| s.name.as_ref() == full)
+        .unwrap_or_else(|| panic!("no span named {full} was exported"))
+        .clone()
+}
+
+/// #466: a malformed `OTEL_CONFIG_FILE` leaves telemetry off with one `WARN` that names the file's
+/// path — "the file is not valid JSON" alone is no help when the variable can name any path. The
+/// reason comes from `config::read_file`, which prefixes it with the path; this asserts the emitted
+/// `WARN` the operator actually sees.
+#[test]
+fn a_malformed_config_file_warns_naming_its_path() {
+    let _g = env_lock();
+    reset();
+    // A unique path: `warn_once` says each distinct message once per run, and the message now
+    // contains this path, so no other test can have already spent this line.
+    let file = write_scratch("malformed-config-466.json", "{ this is not json ");
+    let (on, log) = captured_logs(|| init(&host_with(Some(&file))));
+    reset();
+    assert!(!on, "a malformed file is off, never a failed start");
+    assert!(
+        log.contains("OpenTelemetry")
+            && log.contains(&file.display().to_string())
+            && log.contains("not valid JSON"),
+        "the malformed-config WARN must name the file's path and the fault; the log said: {log}"
     );
 }

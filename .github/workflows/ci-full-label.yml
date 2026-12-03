@@ -6,6 +6,13 @@ name: ci-full-label
 # cannot be filtered by label: `labeled` in ci.yml itself would start a run for EVERY label, and a
 # run that skips its jobs leaves SKIPPED check-runs on the head that the landing pass reads. Any
 # other label starts only this workflow, whose one job is skipped for it.
+#
+# Since 2026-12-03 the label ALSO makes the pull request's OWN runs comprehensive, draft included
+# (scripts/ci-cells.sh scope, rule 8 of its self-test), so this dispatch is no longer the only way to
+# get the full set -- it is the way to get it on a commit that will not be pushed again (a PR that is
+# done, where the author adds the label instead of pushing an empty commit). It is not a duplicate:
+# the pull_request event does not fire on a label, so the label adds exactly one run, and when that
+# run goes green, scripts/ci-cover.sh lets it cover the pull request's next run of the same sha.
 on:
   pull_request:
     types: [labeled]
