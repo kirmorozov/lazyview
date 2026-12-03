@@ -1346,6 +1346,20 @@ jobs:
           # run jobs, so they name it with LAZYVIEW_TEST_ENGINE_BIN, which points here).
           cp target/debug/lazyview ci-bins/lazyview
           echo "manifest:"; column -t -s $'\t' ci-bins/ci-manifest.tsv
+          # No debuginfo in what CI ships (measured on run 46950737146, PR #484): the dev/test
+          # profile carries full DWARF -- 432 MiB of the 636 MiB health binary (71%), and the 36
+          # binaries made the artifact 3.1 GB and every download 85-274 s. strip takes the tree
+          # from 20,617,504,744 to 2,684,229,648 bytes (7.7x, 73 s). It changes no executed byte:
+          # .text/.rodata/.eh_frame stay (panics still unwind), libtest --list and the engine run
+          # identically (proven on the real artifact), and a panic MESSAGES keeps its exact
+          # source location -- that is compiled into the panic site, not DWARF. RUST_BACKTRACE=1
+          # traces lose symbol names (a full strip drops .symtab too); nothing in CI reads them
+          # -- the gates grep libtest FAILED lines -- so this does not buy line tables back
+          # (debug = "line-tables-only" would recompile every dependency and cost the cache).
+          # Stripped HERE, so the two checks below and every job exercise exactly what ships.
+          echo "ci-bins before strip: $(du -sb ci-bins | cut -f1) bytes"
+          strip ci-bins/lazyview ci-bins/deps/*
+          echo "ci-bins after strip:  $(du -sb ci-bins | cut -f1) bytes"
           # tests/slow-tier.txt: every line must name exactly one test of its suite, or the fast tier
           # would silently run (or skip) the wrong ones. Listing runs no test and needs no server.
           scripts/ci-run-binaries.sh --check-slow-list ci-bins/ci-manifest.tsv
