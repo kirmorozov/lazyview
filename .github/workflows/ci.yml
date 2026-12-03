@@ -16,10 +16,13 @@ name: ci
 #                             and replication code every blocking flavor; tests/chaos.rs the chaos binary on
 #                             every blocking flavor; the shared harness every flavor + the bounded soak;
 #                             docs nothing heavy. Marking a PR ready (ready_for_review, in `on:`) starts it.
-#   ci:full label, workflow_dispatch -> the COMPREHENSIVE set. workflow_dispatch also runs the
-#                             30-minute soak (that is how a branch proves it before merge); a pull
-#                             request never runs it, ci:full included: the nightly runs it on main
-#                             (scripts/ci-cells.sh rule 6).
+#   ci:full label          -> the COMPREHENSIVE set on the pull request's OWN run, DRAFT included (lv-super
+#                             2026-12-03: the author gets the full proof from the PR's own run, with no
+#                             second run of the same sha). Before it the draft flag won, so a labelled
+#                             draft ran the fast set while the author paid for a manual full run too.
+#   workflow_dispatch      -> the COMPREHENSIVE set plus the 30-minute soak (that is how a branch with no
+#                             pull request proves itself before merge); a pull request never runs that
+#                             soak, ci:full included: the nightly runs it on main (scripts/ci-cells.sh rule 6).
 #   push (main, v*)        -> the comprehensive set without the 30-minute soak (the nightly runs that on main):
 #                             every supported flavor in the group cells with the slow tier included, the
 #                             chaos binary on EVERY flavor (one cell each), multi-server, every PostgreSQL
@@ -27,6 +30,28 @@ name: ci
 #                             below): one run goes, at most one waits, a newer merge replaces the waiting
 #                             run, a started run is never cancelled. A red here is handled at once: an
 #                             issue with an owner, fix forward or revert the same day.
+# ONE PROOF PER COMMIT (lv-super, 2026-12-03: "reducing the ci time on prs ... critical"). A head gets
+# 2-3 runs (a push, the ready_for_review event, a manual dispatch) and every one of them ran its whole
+# set again: the same commits, the same 20-job budget, half of it queued for hours. The `scope` job now
+# asks scripts/ci-cover.sh first: if a COMPLETED, SUCCESSFUL run of THIS workflow on the SAME head sha
+# already passed every check this run would run, the run short-circuits -- the scope keys come back
+# empty, every job skips, and `ci ok` reports green and names the covering run (id, tier, URL) in its
+# summary. The rules, all of them in scripts/ci-cover.sh with its --self-test (run by `lint`):
+#   * only a run of the SAME head sha, `status=completed`, `conclusion=success`, and of event
+#     pull_request or workflow_dispatch covers. A push to main proves MAIN's tree, not a PR's merge ref;
+#     a failed, in-progress, queued or cancelled run proves nothing; the run never covers itself.
+#   * a covering run must have run AT LEAST what this run runs, so full >= ready >= fast: the check names
+#     this run needs (scripts/ci-cells.sh --jobs, the same names `ci ok` reads) must all be among the
+#     candidate's SUCCESSFUL job names. A tier is read off the candidate's own job names, never off a label.
+#   * a manual run needs its 30-minute soak too, and no pull request ever runs it (rule 6), so a pull
+#     request can never be the proof for a manual run; the same for the two advisory legs when the
+#     `long_soak` box is checked.
+#   * a stale proof is no proof: the candidate must have started within LV_COVER_MAX_AGE_HOURS (24) and
+#     at or after the PR's base commit date, so a run from before main moved -- which tested an OLDER
+#     merge ref -- cannot cover anything.
+#   * a push to main or a tag and the nightly NEVER short-circuit: main proves its own tree every time.
+# A covered run is cheap on purpose (2 executed jobs: `run scope` and `ci ok`), and it is still a
+# complete verdict on GitHub: every check-run of the head reports, the skipped ones as SKIPPED.
 # The jobs: lint, helm (deploy/helm/lazyview: `helm lint --strict` and the render checks of
 # scripts/helm-render-check.sh, offline, no cluster; the chart is the k8s deployment path of record),
 # unit, e2e, deny (cargo-deny advisories + licenses), features (the optional cargo features built and
@@ -187,6 +212,14 @@ jobs:
     # select. Everything else reads the outputs: code (not docs-only), heavy (code and not a draft),
     # full (the comprehensive set), cells (the `integration` matrix), pg (off|fast|full), and one flag
     # per server job (multi, pgsrc, e2e, soak, soak30, cluster).
+    #
+    # It is also the ONE proof per commit (lv-super, 2026-12-03: "reducing the ci time on prs ...
+    # critical"): it asks scripts/ci-cover.sh whether a COMPLETED, SUCCESSFUL run of this workflow on
+    # the SAME head sha already ran what this run would run. If one did, the run keys above come back
+    # EMPTY (code=false, cells=[], every flag false), which is what skips every job of the run -- each
+    # one already gates on a scope output -- and `covered=true` with the covering run's id, tier and
+    # URL names the proof. A run of main, a tag or the nightly is never covered: they prove their own
+    # tree, and they run their set every time.
     name: run scope
     if: github.event_name != 'schedule' && github.event_name != 'workflow_call'  # the nightly runs only the soak jobs
     runs-on: ubuntu-24.04
@@ -194,6 +227,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read        # scripts/ci-cover.sh: the runs of this workflow on this head sha, and their jobs
     outputs:
       code: ${{ steps.s.outputs.code }}
       heavy: ${{ steps.s.outputs.heavy }}
@@ -206,6 +240,10 @@ jobs:
       soak: ${{ steps.s.outputs.soak }}
       soak30: ${{ steps.s.outputs.soak30 }}
       cluster: ${{ steps.s.outputs.cluster }}
+      covered: ${{ steps.s.outputs.covered }}
+      covered_by: ${{ steps.s.outputs.covered_by }}
+      covered_tier: ${{ steps.s.outputs.covered_tier }}
+      covered_url: ${{ steps.s.outputs.covered_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -219,6 +257,12 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          # The head the proof must be of: for a pull request that is the branch head (github.sha is
+          # the merge ref, and no run is ever listed under it), for a manual run the branch tip.
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN: ${{ github.run_id }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          LONG_SOAK: ${{ inputs.long_soak }}
         run: |
           set -o pipefail
           files=""
@@ -227,15 +271,24 @@ jobs:
           if [ "$EVENT" = pull_request ]; then
             files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename') || files=""
           fi
-          out=$(scripts/ci-cells.sh --scope <<<"$files")
+          want=$(scripts/ci-cells.sh --scope <<<"$files")
+          # The one proof per commit (scripts/ci-cover.sh): the same keys, plus covered=..., and when a
+          # completed successful run of this head sha already proved this run's checks, the keys the
+          # jobs gate on come back empty and every job of the run skips.
+          out=$(scripts/ci-cover.sh --decide <<<"$want")
           echo "$out" >> "$GITHUB_OUTPUT"
           {
             echo "### run scope"
-            echo "event \`$EVENT\` draft=${DRAFT:-false}: $(grep -E '^(units|code|heavy|full|pg|multi|pgsrc|e2e|soak|soak30|cluster)=' <<<"$out" | tr '\n' ' ')"
-            echo "$(jq 'length' <<<"$(sed -n 's/^cells=//p' <<<"$out")") integration cells"
+            # what the MAP decided, so a covered run still shows the tier it did not need to run again
+            echo "event \`$EVENT\` draft=${DRAFT:-false}: $(grep -E '^(units|code|heavy|full|pg|multi|pgsrc|e2e|soak|soak30|cluster)=' <<<"$want" | tr '\n' ' ')"
+            if [ "$(sed -n 's/^covered=//p' <<<"$out")" = true ]; then
+              echo "covered: this run runs none of it, $(jq 'length' <<<"$(sed -n 's/^cells=//p' <<<"$want")") integration cells included (scripts/ci-cover.sh names the run that proved them)"
+            else
+              echo "$(jq 'length' <<<"$(sed -n 's/^cells=//p' <<<"$want")") integration cells"
+            fi
             # `units` may name soak30 (the map routes the soak's own files there) while no check of this
             # run is the 30-minute smoke: say so, so nobody waits for a job a pull request never gets.
-            if grep -q '^soak30=false$' <<<"$out" && grep -E '^units=' <<<"$out" | grep -q soak30; then
+            if grep -q '^soak30=false$' <<<"$want" && grep -E '^units=' <<<"$want" | grep -q soak30; then
               echo "\`soak30=false\`: the 30-minute soak is not a pull request's check, the nightly and a manual run run it (scripts/ci-cells.sh rule 6). The bounded 5-minute soak is the PR's."
             fi
             if [ -n "$files" ]; then
@@ -856,7 +909,11 @@ jobs:
     # Runs on the nightly (schedule) and on a manual run only with the long_soak box; never on a PR
     # or a push to main, where the four contractual lanes are the whole story. `inputs`, not
     # `github.event.inputs`: the box is declared under on.workflow_dispatch / on.workflow_call.
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && (inputs.long_soak == true || github.event_name == 'schedule')
+    # `!cancelled()` and `covered != 'true'` (scripts/ci-cover.sh): it needs `scope` to read the cover,
+    # and on the nightly `scope` is skipped -- the nightly runs only the soak jobs -- so the job must not
+    # be dragged down with it, and a manual run whose proof already exists starts no lane either.
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.covered != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && (inputs.long_soak == true || github.event_name == 'schedule') }}
     # Best-effort leg, and one of only two `continue-on-error: true` in these lanes (lv-super's ruling on item 2, 2026-11-27): multi-primary GR is a best-effort topology, not one of the owner's four contractual ones, so it annotates the nightly and never blocks.
     continue-on-error: true
     runs-on: ubuntu-24.04
@@ -947,7 +1004,11 @@ jobs:
     # Runs on the nightly (schedule) and on a manual run only with the long_soak box; never on a PR
     # or a push to main, where the four contractual lanes are the whole story. `inputs`, not
     # `github.event.inputs`: the box is declared under on.workflow_dispatch / on.workflow_call.
-    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && (inputs.long_soak == true || github.event_name == 'schedule')
+    # `!cancelled()` and `covered != 'true'` (scripts/ci-cover.sh): it needs `scope` to read the cover,
+    # and on the nightly `scope` is skipped -- the nightly runs only the soak jobs -- so the job must not
+    # be dragged down with it, and a manual run whose proof already exists starts no lane either.
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.covered != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && (inputs.long_soak == true || github.event_name == 'schedule') }}
     # Best-effort leg, and the other of only two `continue-on-error: true` in these lanes (lv-super's ruling on item 2, 2026-11-27): Galera RSU/IST churn is best-effort, not one of the owner's four contractual topologies, so it annotates the nightly and never blocks.
     continue-on-error: true
     runs-on: ubuntu-24.04
@@ -1035,7 +1096,11 @@ jobs:
 
   lint:
     name: lint (fmt + clippy)
-    if: github.event_name != 'schedule' && github.event_name != 'workflow_call'  # the nightly runs only the soak jobs
+    # `scope` first (scripts/ci-cover.sh): `lint` is the one expensive job that does not read a scope
+    # output, so it carries the cover clause itself -- four clippy runs on a commit a green run already
+    # proved is exactly the runner time this rule exists to save.
+    needs: scope
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_call' && needs.scope.outputs.covered != 'true'  # the nightly runs only the soak jobs
     runs-on: ubuntu-24.04
     # 30, not 20: the two feature clippy runs build their own dependency trees on a cache miss,
     # and the aws-secrets one (aws-config / aws-sdk-secretsmanager and the smithy stack) is large.
@@ -1110,6 +1175,16 @@ jobs:
         # and the check names --required prints are ci.yml's. No cargo, no servers; the test-level
         # half (every listed test has a job) runs in build-tests, which has the binaries.
         run: scripts/ci-cells.sh --self-test
+      - name: one proof per commit self-test
+        # scripts/ci-cover.sh decides whether a run runs AT ALL: a completed successful run of this
+        # workflow on the same head sha that already proved this run's checks short-circuits it (the
+        # 2-3 runs per head were burning the 20-job budget on the same commit, lv-super 2026-12-03).
+        # The fixtures run the rule offline: covered and not covered by tier, a failed run, an
+        # in-progress or queued run, another sha, one check short, the run itself, a stale run and a
+        # moved base, a main push and the nightly (they never short-circuit), a manual run's 30-minute
+        # soak, ci:full on a draft, and a docs-only run. It also fails if a ci.yml job can still start
+        # on a covered run: every job must gate on a scope output or carry the covered clause.
+        run: scripts/ci-cover.sh --self-test
 
   helm:
     name: helm chart (lint + render)
@@ -1140,7 +1215,7 @@ jobs:
     # `unit tests` is a check every PR has (a required status check).
     name: unit tests
     needs: [scope, build-tests]
-    if: ${{ always() && github.event_name != 'schedule' && github.event_name != 'workflow_call' && needs.scope.result == 'success' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
+    if: ${{ always() && github.event_name != 'schedule' && github.event_name != 'workflow_call' && needs.scope.result == 'success' && needs.scope.outputs.covered != 'true' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -3407,9 +3482,13 @@ jobs:
 
   scan-image:
     name: image scan (trivy)
-    # Needs e2e so the GHA build cache below is warm: this rebuild is a cache hit.
-    needs: e2e
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft  # a draft PR runs only the fast jobs
+    # Needs e2e so the GHA build cache below is warm: this rebuild is a cache hit. The scope decides
+    # whether it runs at all (unit `e2e`, the same flag as the `e2e` job): a pull request that does not
+    # select the image runs neither, and a DRAFT labelled `ci:full` runs both -- the label is the
+    # comprehensive set draft or not (lv-super, 2026-12-03), and its own `if` used to be the draft
+    # flag, which left the scan out of the very run that claims the comprehensive proof.
+    needs: [e2e, scope]
+    if: needs.scope.outputs.covered != 'true' && needs.scope.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -3746,14 +3825,17 @@ jobs:
   ci-ok:
     # The ONE check a branch ruleset needs (owner 2026-11-27: "is there final ok job, whether its a
     # doc only change or code with fast run?"). It reports on every pull request -- docs-only, draft,
-    # fast tier, ci:full -- and on every push: it reads the results of every job a PR can run.
-    # It is an ALLOWLIST: only success and skipped pass, any other result (failure, cancelled, or a value GitHub may add) fails it (skipped = not in this
-    # run's tier: docs-only, draft, fast). `scope`, `lint` and `unit tests` must have SUCCEEDED, so a
-    # run whose gate jobs never ran cannot read green. Advisory matrix legs are continue-on-error and
-    # already report success; the known-red gate inside the cells already turns declared reds into
-    # success; publish/release/report are not here (not part of a PR's verdict). soak-smoke is here for
-    # the runs that have it (a manual run): on a pull request it is always skipped, because no PR runs
-    # the 30-minute soak (scripts/ci-cells.sh rule 6), and skipped passes.
+    # fast tier, ci:full, COVERED -- and on every push: it reads the results of every job a PR can run.
+    # It is an ALLOWLIST: only success and skipped pass, any other result (failure, cancelled, or a
+    # value GitHub may add) fails it (skipped = not in this run's tier: docs-only, draft, fast, or the
+    # whole run covered by a green run of this head sha). `scope`, `lint` and `unit tests` must have
+    # SUCCEEDED, so a run whose gate jobs never ran cannot read green -- EXCEPT on a covered run, where
+    # `scope` is the only job that ran on purpose and lint/unit are skipped by the cover (their proof is
+    # the covering run, which this job names in the summary with its id, tier and URL). Advisory matrix
+    # legs are continue-on-error and already report success; the known-red gate inside the cells already
+    # turns declared reds into success; publish/release/report are not here (not part of a PR's verdict).
+    # soak-smoke is here for the runs that have it (a manual run): on a pull request it is always
+    # skipped, because no PR runs the 30-minute soak (scripts/ci-cells.sh rule 6), and skipped passes.
     # The four contractual cluster lanes ARE here (this PR): they are jobs a PR can run -- the path
     # filter's own `if` decides -- and under a ruleset that requires only this check, a lane left out of
     # the list could report a failure nobody has to act on, which is exactly what "blocking" must not
@@ -3769,18 +3851,31 @@ jobs:
       - name: every job a PR can run succeeded or was not in this tier
         env:
           NEEDS: ${{ toJSON(needs) }}
+          COVERED: ${{ needs.scope.outputs.covered }}
+          COVERED_BY: ${{ needs.scope.outputs.covered_by }}
+          COVERED_TIER: ${{ needs.scope.outputs.covered_tier }}
+          COVERED_URL: ${{ needs.scope.outputs.covered_url }}
         run: |
           jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS" | tee results.txt
           rc=0
+          # On a covered run `scope` is the only gate that must have run: lint and unit tests are
+          # skipped by the cover, and their proof is the run named below (scripts/ci-cover.sh).
+          must="scope lint unit"
+          [ "$COVERED" != true ] || must="scope"
           while read -r job result; do
-            case "$job:$result" in
-              scope:success|lint:success|unit:success) ;;
-              scope:*|lint:*|unit:*) echo "::error::$job is $result: it must succeed in every run"; rc=1;;
-              *:success|*:skipped) ;;
+            case " $must " in *" $job "*)
+              [ "$result" = success ] || { echo "::error::$job is $result: it must succeed in every run"; rc=1; };;
+            esac
+            case "$result" in
+              success|skipped) ;;
               *) echo "::error::$job is $result (only success or skipped passes)"; rc=1;;
             esac
           done < results.txt
-          { echo "### ci ok"; echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### ci ok"
+            if [ "$COVERED" = true ]; then
+              echo "Covered: this commit is already proven by [$COVERED_BY]($COVERED_URL) ($COVERED_TIER tier), a completed successful run of this workflow on the same head sha. No job of this run executed; \`run scope\` names the checks the covering run passed."
+            fi
+            echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
 
   report:
