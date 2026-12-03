@@ -365,3 +365,135 @@ fn reg_null_unit_on_nullable_unique_index() {
         eng.stop().await
     });
 }
+
+/// #507's tables. `fl_child` has no key, so no cascade map can keep its rows: a parent delete's
+/// cascade, which no binlog carries, is an untraced change, answered by a routine rebuild.
+/// `fl_full` is read by a Full-mode view alone.
+const FLOOR_DDL: &[&str] = &[
+    "CREATE TABLE fl_parent (id INT PRIMARY KEY, label VARCHAR(10) NOT NULL)",
+    "CREATE TABLE fl_child (pid INT NOT NULL, grp INT NOT NULL, v INT NOT NULL, \
+     FOREIGN KEY (pid) REFERENCES fl_parent (id) ON DELETE CASCADE)",
+    "CREATE TABLE fl_full (k INT PRIMARY KEY, v INT NOT NULL)",
+    "INSERT INTO fl_parent VALUES (1, 'a'), (2, 'b')",
+    "INSERT INTO fl_child VALUES (1, 1, 10), (1, 2, 20), (2, 1, 5), (2, 2, 7)",
+    "INSERT INTO fl_full VALUES (1, 1), (2, 2)",
+];
+
+/// Every build of a view carrying the marker sleeps this long before it reads, so the window
+/// between a hand-off and its swap lasts seconds instead of milliseconds.
+const FLOOR_DELAY: (&str, &str) = ("LAZYVIEW_TEST_BUILD_DELAY", "/*rebuild_floor*/:3000");
+
+/// Full-mode views rebuild on every flush, whatever cadence a CI leg gives test engines.
+const FLOOR_NO_CADENCE: (&str, &str) = ("LAZYVIEW_FULL_REFRESH_MS", "0");
+
+fn floor_cascade_view() -> ViewSpec {
+    ViewSpec::new(
+        "r_floor_cascade",
+        Kind::Incremental,
+        "SELECT c.grp, COUNT(*) AS n, SUM(c.v) AS s FROM fl_child c GROUP BY c.grp /*rebuild_floor*/",
+    )
+}
+
+/// #507: a parent delete that cascades into the keyless `fl_child` is a change the live version
+/// cannot trace, so its round hands it to a routine rebuild ("affected rows unknown ...
+/// rebuilding online"). `applied()` must not report the delete before that rebuild shows it.
+/// The round cleared its own position when it handed the change away, and a routine build holds
+/// nothing, so `applied()` passed the delete while the view still counted the deleted rows for the
+/// whole build (CI's `reg_cascade_short_image_minimal` red on mysql84 took the same arm). The
+/// build hook makes that window seconds long, so the check made as soon as `applied()` passes the
+/// delete is deterministic. The Full-mode leg asserts the same promise for that arm, which holds
+/// it through the live version's own position. It reads a table of its own: `applied()` is one
+/// floor over every view, and a Full rebuild in flight would hide the incremental leg.
+#[test]
+fn reg_rebuild_hand_off_holds_applied() {
+    scenario("reg_floor_applied", |ctx| async move {
+        let specs = vec![
+            floor_cascade_view(),
+            ViewSpec::new(
+                "r_floor_full",
+                Kind::Full,
+                "SELECT k, v FROM fl_full WHERE NOW() > '2000-01-01' /*rebuild_floor*/",
+            ),
+        ];
+        let ov = [FLOOR_DELAY, FLOOR_NO_CADENCE];
+        let (db, mut eng) = setup(&ctx, "reg_floor_applied", FLOOR_DDL, &specs, &ov).await?;
+        let full = eng
+            .wait_log_line("mode=full rebuild", Duration::from_secs(5))
+            .await?;
+        ensure!(
+            full.contains("view=r_floor_full"),
+            "the Full-mode leg must be planned in full mode: {full}"
+        );
+        let mut c = db.conn().await?;
+        exec(&mut c, "DELETE FROM fl_parent WHERE id = 1").await?;
+        let deleted = server_position(&mut c).await?;
+        eng.wait_log_line("affected rows unknown", t_catchup())
+            .await?;
+        eng.wait_applied(&deleted, t_catchup()).await?;
+        check_views(&db, &specs)
+            .await
+            .context("applied() passed the parent delete before its rebuild showed it")?;
+        exec(&mut c, "UPDATE fl_full SET v = v + 10 WHERE k = 1").await?;
+        let updated = server_position(&mut c).await?;
+        eng.wait_applied(&updated, t_catchup()).await?;
+        check_views(&db, &specs)
+            .await
+            .context("applied() passed a Full-mode change before its rebuild showed it")?;
+        eng.stop().await
+    });
+}
+
+/// #507, the crash half: the engine dies after the position was saved between the hand-off of an
+/// untraced change and the swap of the rebuild that answers it. The restart resumes from the
+/// saved position, so that position must not be past the change: the replay reads the delete
+/// again, the rebuild is asked for again and the view converges. Before the fix the save had
+/// passed the delete, the restart resumed past it, and the view kept the deleted rows for good.
+/// The crash is placed, not raced: it follows the flush that did the hand-off (that flush saves
+/// the position, then counts itself) or a save past the delete, and the view is checked to still
+/// miss the delete when it comes.
+#[test]
+fn reg_rebuild_hand_off_survives_a_crash() {
+    scenario("reg_floor_crash", |ctx| async move {
+        let specs = vec![floor_cascade_view()];
+        let ov = [
+            FLOOR_DELAY,
+            FLOOR_NO_CADENCE,
+            ("LAZYVIEW_POSITION_PERSIST_MS", "50"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_floor_crash", FLOOR_DDL, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        exec(&mut c, "DELETE FROM fl_parent WHERE id = 1").await?;
+        let deleted = server_position(&mut c).await?;
+        eng.wait_log_line("affected rows unknown", t_catchup())
+            .await?;
+        let flushed = eng.snapshot().flushes + 1;
+        let (dbr, engr) = (&db, &eng);
+        wait_until("a save after the hand-off", t_catchup(), || {
+            let done = engr.snapshot().flushes >= flushed;
+            let deleted = deleted.clone();
+            async move { Ok(done || soakchaos::saved_position(dbr).await? >= deleted) }
+        })
+        .await?;
+        ensure!(
+            check_views(&db, &specs).await.is_err(),
+            "the rebuild swapped before the crash, so the crash is not inside the window: raise \
+             the build delay"
+        );
+        ctx.log(format!(
+            "crash between the hand-off and the swap: saved {}, delete at {deleted}",
+            soakchaos::saved_position(&db).await?
+        ));
+        eng.crash().await?;
+        let mut eng = ctx.start_engine(&db, &ov[1..])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after a crash between the hand-off and the swap",
+        )
+        .await?;
+        eng.stop().await
+    });
+}

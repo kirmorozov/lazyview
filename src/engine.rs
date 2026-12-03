@@ -1011,7 +1011,9 @@ fn lag_holders_of<'a>(
 /// family were argued from an applied position and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloorPin<'a> {
-    /// A view whose definition changed and is not reconciled yet.
+    /// A view whose live table misses changes no buffer covers ([`Slot::stale_since`]): a
+    /// definition or source change not reconciled yet, or a change the live version could not
+    /// trace and handed to a rebuild. Held until a build started after it is swapped in.
     Stale { def_id: u64 },
     /// What the live version still owes its table: the replay position of its oldest buffered
     /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]).
@@ -1051,7 +1053,9 @@ impl FloorPin<'_> {
     /// waits, so this line reads like the reports that already name them.
     fn what(&self) -> &'static str {
         match self {
-            FloorPin::Stale { .. } => "a definition change not reconciled yet",
+            FloorPin::Stale { .. } => {
+                "a change the live table misses until a rebuild started after it swaps in"
+            }
             FloorPin::LiveSince { .. } => "changes the live version still owes its table",
             FloorPin::Dedup { .. } => "an id the dedup core holds",
             FloorPin::Lookback { .. } => "images remembered for a lookup still to run",
@@ -1245,13 +1249,16 @@ fn pending_floor_of(
 /// `None`. The one rule the saved position and the reported one share, so neither can claim more
 /// than the other (C1, #345 #319).
 ///
-/// A routine build leaves the live version maintained as usual, so that version's own `since`
-/// holds the floor and the build holds nothing extra back. Any other build — a new definition or
-/// targets, a source schema change that froze the live version, a first build — is what the view
-/// will be served from once it swaps, and it reflects only what its read saw at `started`
-/// ([`Next::started`]). Every change after that is kept for it in memory alone, in a shadow table
-/// a restart throws away, so the floor stops at the read: a restart re-reads from there and
-/// buffers them again instead of leaving the view without them.
+/// A routine build leaves the live version maintained as usual: the changes that version applies
+/// are held by its own `since`, so the build holds nothing extra back for them. A change the live
+/// version could NOT apply (its round asked for a rebuild) is not one of those: the round that
+/// hands it to the build clears `since` ([`since_after_round`]), and the slot's
+/// [`Slot::stale_since`] holds it instead ([`hand_rebuild_to_build`], [`stale_from`]). Any other
+/// build — a new definition or targets, a source schema change that froze the live version, a
+/// first build — is what the view will be served from once it swaps, and it reflects only what
+/// its read saw at `started` ([`Next::started`]). Every change after that is kept for it in memory
+/// alone, in a shadow table a restart throws away, so the floor stops at the read: a restart
+/// re-reads from there and buffers them again instead of leaving the view without them.
 fn building_floor(s: &Slot) -> Option<&Position> {
     let n = s.next.as_ref()?;
     let routine = s
@@ -1259,6 +1266,45 @@ fn building_floor(s: &Slot) -> Option<&Position> {
         .as_ref()
         .is_some_and(|l| Arc::ptr_eq(&l.plan, &n.plan) && !l.frozen);
     (!routine).then_some(&n.started)
+}
+
+/// Pins a slot's `stale_since` (`stale`) at `since`: the live table misses a change from there on
+/// that no buffer of the live version covers any more. Lowered, never raised, so an older miss
+/// keeps its position. Both floors read the pin ([`floor_pins_of`]), and only the swap of a
+/// whole build (not a partial one) that started at or after it releases it
+/// ([`Engine::finish_next`]): that is the one kind of build that shows the change. Cost: one
+/// position compare per hand-off, never per binlog event.
+fn stale_from(stale: &mut Option<Position>, since: Option<Position>) {
+    if let Some(p) = since {
+        if stale.as_ref().is_none_or(|s| p < *s) {
+            *stale = Some(p);
+        }
+    }
+}
+
+/// [`Engine::live_end`]'s hand-off of a change the live version could not apply (its round asked
+/// for a rebuild) to the build already in flight in `s`, whatever kind it is: routine, partial (a
+/// lagging target's catch-up or a down target's rejoin) or a new version. `since` is the live
+/// version's own position for the round (at or before the change), which the round then clears
+/// ([`since_after_round`]), so the slot is pinned there ([`stale_from`]): nothing else holds it.
+/// [`building_floor`] holds nothing for a routine or partial build, a new version's read can be
+/// past the change, and `n.since` is not a pin at all. Without the pin `applied()` and the saved
+/// position passed the change while the live table did not show it, and a crash in that window
+/// left the view without it for good (#507).
+///
+/// The build owes the rebuild too (`n.dirty.rebuild`): its swap hands the flag to the live
+/// version, so a build that started before the change, or a partial one, is followed by a routine
+/// rebuild, and that one releases the pin. A build that fails or is dropped hands the flag back
+/// the same way (`take_back`).
+fn hand_rebuild_to_build(s: &mut Slot, since: Option<Position>) {
+    let Some(n) = s.next.as_mut() else {
+        return;
+    };
+    n.dirty.rebuild = true;
+    if let Some(p) = since.clone() {
+        n.since.get_or_insert(p);
+    }
+    stale_from(&mut s.stale_since, since);
 }
 
 /// What a statement of `bytes` costs at the **worst** per-byte rate the run measured on the meta
@@ -1505,7 +1551,9 @@ struct Slot {
     /// Tables the definition reads (to retry a failed definition when they change/appear).
     wanted: Vec<TableRef>,
     /// Readers see a table that misses changes no dirty set covers (source DDL, upstream view
-    /// swapped) since this position, until a build started after it is swapped in.
+    /// swapped, or a change the live version could not trace and handed to a rebuild:
+    /// [`hand_rebuild_to_build`], [`stale_from`]) since this position, until a build started after
+    /// it is swapped in.
     stale_since: Option<Position>,
     /// Chained view waiting for its upstream lazyview table to be built first.
     waiting: Option<String>,
@@ -11954,6 +12002,14 @@ impl Engine {
             // Rebuild into a shadow; at most one rebuild runs and at most one is pending. Changes
             // during a running build mark it for one more rebuild; a pending re-plan (a retry
             // with backoff) rebuilds instead.
+            //
+            // The floor needs no pin here (#507): every arm returns before `live_end`, so the
+            // version keeps its `since` while its table misses the changes the rebuild answers.
+            // Only the swap of a whole build replaces that version, and the build's read shows
+            // those changes; what came after the read travels in `n.dirty` with `n.since` and
+            // becomes the new version's buffer and position. A partial build's swap keeps this
+            // version and hands it the `all` flag back with `n.since` (`finish_next`), as a failed
+            // or dropped build does (`take_back`).
             let live_since = l.since.clone();
             if let Some(n) = s.next.as_mut() {
                 n.dirty.all = true;
@@ -12209,11 +12265,8 @@ impl Engine {
                 };
                 if dirty.rebuild {
                     let live_since = l.since.clone();
-                    if let Some(n) = s.next.as_mut() {
-                        n.dirty.rebuild = true;
-                        if let Some(p) = live_since {
-                            n.since.get_or_insert(p);
-                        }
+                    if s.next.is_some() {
+                        hand_rebuild_to_build(s, live_since);
                     } else if full_due && !replan_pending {
                         debug!(view = %name, "affected rows unknown (cascading FK / overflow); rebuilding online");
                         // #214 (target isolation): the targets this round excludes are not
@@ -12240,6 +12293,11 @@ impl Engine {
                             l.dirty.rebuild = true;
                             self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
                         } else {
+                            // The routine build holds nothing ([`building_floor`]) and `since`
+                            // is cleared below, so the slot is pinned here until that build swaps
+                            // in (it starts at the boundary, past the change, so its swap releases
+                            // the pin): the in-flight arm's rule ([`hand_rebuild_to_build`], #507).
+                            stale_from(&mut self.slots[i].stale_since, live_since);
                             self.start_next(i, plan, name, all, BuildKind::Replace)
                                 .await;
                         }
@@ -12252,18 +12310,22 @@ impl Engine {
                 // above applied everything its buffer carried, and each arm of the rebuild case
                 // leaves the version owing exactly one of two things — the rebuild flag on its own
                 // buffer (`l.dirty.rebuild = true`, which `is_empty` counts, so the position stays,
-                // as it must: that rebuild is still owed from that position) or the build in flight
-                // (which holds its own pin, `building_floor`, and `n.since` for what was handed to
-                // it). What no arm may leave is a `Some` with an empty buffer behind it, and this is
-                // the only place that can say whether the buffer was applied: `live_begin` takes the
-                // buffer when a round starts and keeps `since` set while it runs — the in-flight
-                // case, where the position MUST hold the floor back, since those changes are in
-                // neither the table nor the slot — and returns `None` for an empty one, so a `Some`
-                // left here is never cleared again: no further round of this slot ever begins, and
-                // the reported position stands still for the rest of the run while the reader
-                // reads on. That is the freeze `chaos_tgt_bandwidth_starvation` and
-                // `chaos_tgt_pg_bandwidth_starvation` print in CI as a position and nothing else
-                // (`binlog_backpressure: 0` in both dumps rules out the reader pausing), and
+                // as it must: that rebuild is still owed from that position) or a build (the one in
+                // flight, or the routine one just started), with the slot pinned at this position
+                // by `stale_since` until a build started after it swaps in (`hand_rebuild_to_build`,
+                // `stale_from`). Neither the build nor `n.since` holds that position: a routine or
+                // partial build pins nothing (`building_floor`), and `floor_pins_of` never reads
+                // `n.since` (#507). What no arm may leave is a `Some` with an empty buffer behind
+                // it, and this is the only place that can say whether the buffer was applied:
+                // `live_begin` takes the buffer when a round starts and keeps `since` set while it
+                // runs — the in-flight case, where the position MUST hold the floor back, since
+                // those changes are in neither the table nor the slot — and returns `None` for an
+                // empty one, so a `Some` left here is never cleared again: no further round of
+                // this slot ever begins, and the reported position stands still for the rest of
+                // the run while the reader reads on. That is the freeze
+                // `chaos_tgt_bandwidth_starvation` and `chaos_tgt_pg_bandwidth_starvation` print
+                // in CI as a position and nothing else (`binlog_backpressure: 0` in both dumps
+                // rules out the reader pausing), and
                 // `#265`'s R1 made it common: a lagging target's catch-up is now a build, so a
                 // round that asks for a rebuild lands while `s.next` is occupied far more often,
                 // which is the arm that hands the rebuild away and drained the buffer.
@@ -18361,8 +18423,9 @@ mod tests {
     /// The other half of the rule, so the fix above is not "the position stops for every build":
     /// a routine rebuild (the live version keeps its plan and is not frozen) is maintained as
     /// usual, so it holds nothing back that the live version's own buffer does not hold — and an
-    /// empty buffer lets the save reach the reader's head, which is what `LAZYVIEW_FULL_REFRESH_MS`
-    /// rebuilds and every "affected ids unknown" rebuild depend on.
+    /// empty buffer lets the save reach the reader's head once nothing is left to show. The change
+    /// an "affected ids unknown" rebuild answers is not in that buffer: the slot's `stale_since`
+    /// holds it until the rebuild swaps (#507, the next test).
     #[test]
     fn a_routine_rebuild_holds_the_position_no_further_than_its_live_version() {
         let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
@@ -18391,6 +18454,63 @@ mod tests {
             since,
             "the live version's own debt, not the routine build's read"
         );
+    }
+
+    /// #507: a round that meets a change it cannot trace hands it to a build and then clears the
+    /// live version's `since` (`since_after_round`). Whatever build is in flight, the reported and
+    /// the saved position stop at the hand-off until a build that shows the change swaps in. Before
+    /// the fix a routine and a partial build held nothing and a new version held only its read, so
+    /// both positions passed a change the live table did not show, and a crash there lost it for
+    /// good. The build carries the debt (`n.dirty.rebuild`), so a build that cannot show the change
+    /// is followed by the routine rebuild that releases the pin.
+    #[test]
+    fn a_rebuild_handed_to_a_build_in_flight_holds_both_floors() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let boundary = pos("binlog.000009", 9000);
+        // The live version owed the round from here; the untraced change is at or after it.
+        let handed = pos("binlog.000005", 500);
+        let mut routine = next(&p, pos("binlog.000002", 200), None);
+        routine.routine = true;
+        // A lagging target's catch-up: partial, same plan, so `building_floor` holds nothing.
+        let mut catch_up = next(&p, pos("binlog.000002", 200), None);
+        catch_up.partial = true;
+        catch_up.catch_up = true;
+        // A re-plan (its own plan) whose read is past the change: it holds only that read, and
+        // the old table serves until it swaps.
+        let replan = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let replacing = next(&replan, pos("binlog.000006", 600), None);
+        for (kind, n) in [
+            ("routine", routine),
+            ("partial", catch_up),
+            ("new version", replacing),
+        ] {
+            let mut s = slot(Some(live(&p, false, None)), Some(n));
+            hand_rebuild_to_build(&mut s, Some(handed.clone()));
+            assert!(
+                s.next.as_ref().is_some_and(|n| n.dirty.rebuild),
+                "{kind}: the build owes the rebuild"
+            );
+            let slots = [s];
+            assert_eq!(
+                pending_floor_of(&boundary, &slots, |_| None, false),
+                handed,
+                "{kind}: applied() passed a change the live table does not show"
+            );
+            assert_eq!(
+                save_floor_of(&boundary, &slots, |_| None, None),
+                handed,
+                "{kind}: the saved position passed it, so a restart never reads it again"
+            );
+        }
+        // A miss pinned later (a source change noted after this round began) is lowered to the
+        // hand-off, never kept above it.
+        let mut s = slot(
+            Some(live(&p, false, None)),
+            Some(next(&p, pos("binlog.000002", 200), None)),
+        );
+        s.stale_since = Some(pos("binlog.000007", 700));
+        hand_rebuild_to_build(&mut s, Some(handed.clone()));
+        assert_eq!(s.stale_since, Some(handed));
     }
 
     fn server(code: u16) -> anyhow::Error {
