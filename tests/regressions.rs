@@ -103,6 +103,7 @@ async fn probe(
         cols,
         // These tables are only ever built on a MySQL target: the MySQL family's key budget.
         key_budget: 3072,
+        declared_unique: false,
     })
 }
 

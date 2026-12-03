@@ -247,6 +247,32 @@ pub(crate) async fn table_marker(
     Ok(comment.flatten().filter(|c| c.starts_with(MARKER_PREFIX)))
 }
 
+/// The name the MySQL family gives the unique index behind [`Layout::row_key`] (`PRIMARY` on the
+/// unit, else `_lv_row`), as `CREATE TABLE` above makes it and a 1062 names it; None when the
+/// rows have no row key.
+pub(crate) fn row_index_name(layout: &Layout) -> Option<&'static str> {
+    Some(
+        match row_index(layout, &KeyPlan::for_layout(layout, Kind::Mysql))? {
+            RowIndex::Primary => "PRIMARY",
+            RowIndex::Unique(_) => ROW_INDEX,
+        },
+    )
+}
+
+/// #469 (lv-super ruling 2026-12-02): whether the failed write `e` is a 1062 on the row's own key
+/// ([`row_index_name`]) rather than on a declared UNIQUE: the index the server names, read by
+/// the one classifier [`crate::target::decls::collision_index`]. Asked only for a write that
+/// failed.
+pub(crate) fn row_key_collision(layout: &Layout, e: &anyhow::Error) -> bool {
+    match (
+        crate::target::decls::collision_index(e),
+        row_index_name(layout),
+    ) {
+        (Some(named), Some(own)) => named.eq_ignore_ascii_case(own),
+        _ => false,
+    }
+}
+
 /// Whether `table` has the unique index its rows are upserted by (see [`Layout::row_key`]);
 /// true when the layout has none. Tables created before upserts lack `_lv_row`.
 pub(crate) async fn has_row_index(
@@ -255,10 +281,13 @@ pub(crate) async fn has_row_index(
     table: &str,
     layout: &Layout,
 ) -> Result<bool> {
-    let (index, cols) = match row_index(layout, &KeyPlan::for_layout(layout, Kind::Mysql)) {
-        None => return Ok(true),
-        Some(RowIndex::Primary) => ("PRIMARY", &layout.unit_pos),
-        Some(RowIndex::Unique(_)) => (ROW_INDEX, &layout.identity),
+    let Some(index) = row_index_name(layout) else {
+        return Ok(true);
+    };
+    let cols = if index == ROW_INDEX {
+        &layout.identity
+    } else {
+        &layout.unit_pos
     };
     let parts: Vec<(String, i64, Option<i64>)> = conn
         .exec(
@@ -746,6 +775,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
+            declared_unique: false,
         }
     }
 
@@ -761,5 +791,38 @@ mod tests {
         let l = layout(vec![col("v", "int", "int")], 1, vec![], false);
         assert!(create_sql_marked(&l, "s", "t", Some("it's"))
             .ends_with("DEFAULT CHARSET=utf8mb4 COMMENT='it''s'"));
+    }
+
+    /// #469: only a 1062 on the row's own key (`PRIMARY` on the unit, else `_lv_row`; MySQL 8's
+    /// `table.key` and MariaDB's bare `key` alike) sends a new-key row back to the upsert; a
+    /// declared UNIQUE, the other engine key, another error or a table without a row key never.
+    #[test]
+    fn row_key_collision_names_only_the_rows_own_key() {
+        let dup = |key: &str| {
+            anyhow::Error::from(mysql_async::Error::Server(mysql_async::ServerError {
+                code: 1062,
+                message: format!("Duplicate entry 'ABC' for key '{key}'"),
+                state: "23000".into(),
+            }))
+        };
+        let cols = || vec![col("id", "int", "int"), col("v", "int", "int")];
+        let mut primary = layout(cols(), 2, vec![0], true);
+        primary.identity = vec![0];
+        let mut row = layout(cols(), 2, vec![0], false);
+        row.identity = vec![0, 1];
+        let none = layout(cols(), 2, vec![0], true);
+        assert_eq!(row_index_name(&primary), Some("PRIMARY"));
+        assert_eq!(row_index_name(&row), Some(ROW_INDEX));
+        assert_eq!(row_index_name(&none), None);
+        for key in ["entity_status.PRIMARY", "PRIMARY"] {
+            assert!(row_key_collision(&primary, &dup(key)), "{key}");
+            assert!(!row_key_collision(&row, &dup(key)), "{key}");
+            assert!(!row_key_collision(&none, &dup(key)), "{key}");
+        }
+        assert!(row_key_collision(&row, &dup("entity_status._lv_row")));
+        for l in [&primary, &row] {
+            assert!(!row_key_collision(l, &dup("entity_status.u_status_grp")));
+            assert!(!row_key_collision(l, &anyhow::anyhow!("for key 'PRIMARY'")));
+        }
     }
 }
