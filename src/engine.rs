@@ -1996,6 +1996,61 @@ impl ImageRefusals {
     }
 }
 
+/// The most distinct catalog-error kinds named for one table before the latch stops naming new
+/// ones (#498). One catalog outage is a handful of messages per table — a connection reset, a
+/// permission denial, a timeout — so the cap is never reached in practice; it only bounds the
+/// latch against a source that would otherwise mint a fresh message at every TABLE_MAP. Past it
+/// the rows are still refused (the caller poisons regardless), only new messages are not named —
+/// the line that matters is already on the log.
+const MAX_CATALOG_WARN_KINDS: usize = 16;
+
+/// #498: the catalog-lookup-failure WARN latch — the mirror of [`ImageRefusals`] one step
+/// earlier. When the catalog itself fails to answer a table at the TABLE_MAP boundary (a
+/// connection reset, a permission denial, a timeout), the table is poisoned and its rows refused,
+/// which is right but silent: the operator sees refused rows with no reason. The reason is
+/// logged at WARN here, once per (table, error kind). A poisoned table re-asks the catalog at
+/// every TABLE_MAP of the table (the poison shape keeps it out of `image_maps_reconciled`, so the
+/// rows keep arriving and re-enter the boundary), so without this latch each re-ask would log the
+/// same line again — the latch is what keeps the WARN off the per-event path. Bounded to
+/// [`MAX_CATALOG_WARN_KINDS`] kinds per table, and cleared for a table when the catalog answers it
+/// again, so a later outage of the same kind earns a fresh line rather than silence.
+#[derive(Default)]
+struct CatalogFailures {
+    /// table → the error kinds already named for it.
+    warned: HashMap<TableRef, HashSet<String>>,
+}
+
+impl CatalogFailures {
+    /// Names the failure of `key` whose kind is `kind` at WARN, the first time this
+    /// (table, kind) is seen, and answers whether a line was written. A kind already named for
+    /// the table answers `false` and logs nothing (the rows are refused regardless, by the
+    /// caller); a different `kind` is a new question and logs. Past the per-table cap new kinds
+    /// are likewise silent. The line names both the table and the error, so refused rows can be
+    /// read off the log.
+    fn report(&mut self, key: &TableRef, kind: &str) -> bool {
+        let kinds = self.warned.entry(key.clone()).or_default();
+        if kinds.contains(kind) || kinds.len() >= MAX_CATALOG_WARN_KINDS {
+            return false;
+        }
+        kinds.insert(kind.to_string());
+        warn!(
+            "catalog lookup for `{}`.`{}` failed: {kind} (issue #498): its rows events are \
+             refused until the catalog answers",
+            key.0, key.1
+        );
+        true
+    }
+
+    /// The catalog answered `key` (its definition, or a clean absence), so the table is reachable
+    /// again: drop its latch, so a later failure of the same kind is named again rather than
+    /// silenced by the last outage. Free while no table is latched.
+    fn answered(&mut self, key: &TableRef) {
+        if !self.warned.is_empty() {
+            self.warned.remove(key);
+        }
+    }
+}
+
 /// Whether `plan` reads `t` — as a source table or as the parent of a cascade: the two ways a
 /// view loses a change when the rows events of one table stop being applied to it.
 fn plan_reads_table(plan: &ViewPlan, t: &TableRef) -> bool {
@@ -2446,6 +2501,12 @@ struct Engine {
     /// event (see [`Engine::drop_unreadable`]). Empty, and one `HashMap` check per refusal, on
     /// the path that reads an image it *can* read.
     image_refusals: ImageRefusals,
+    /// #498: the catalog-lookup failures already named per table, so a table the catalog keeps
+    /// refusing is one WARN per (table, error kind) across the TABLE_MAP re-asks its poison leaves
+    /// open, not one per event (see [`CatalogFailures`] and the TABLE_MAP arm of
+    /// [`Engine::on_item`]). Empty, and one `HashMap` check per refused lookup, outside a catalog
+    /// outage.
+    catalog_failures: CatalogFailures,
     /// XA transaction being read: (xid, position before it, rows of routed tables).
     xa_current: Option<(String, XaTxn)>,
     /// Prepared XA transactions awaiting XA COMMIT / ROLLBACK.
@@ -3981,6 +4042,7 @@ impl Engine {
             shapes: HashMap::new(),
             readahead: HashMap::new(),
             image_refusals: ImageRefusals::default(),
+            catalog_failures: CatalogFailures::default(),
             xa_current: None,
             xa_pending: HashMap::new(),
             defs_dirty: false,
@@ -8039,22 +8101,46 @@ impl Engine {
                     // A plain memo field has no other way to be written, and the per-event reads
                     // — `image_map`, and the fast-path check just above — stay `&self`.
                     let cands = self.image_layouts;
-                    // No catalog, or a catalog that failed to answer, is one answer here: the
-                    // rows of the table are refused rather than guessed.
-                    let info: Option<_> = self.table_info(&key).await.unwrap_or_default();
-                    match info {
-                        Some(info) => {
-                            if let Err(e) =
-                                reader.set_image_maps(key.clone(), &info, columns, cands)
-                            {
-                                warn!(
-                                    "row image map for `{}`.`{}` refused: {e} (issue #7): its rows \
-                                   events are refused until the table reconciles",
-                                    key.0, key.1
-                                );
+                    // #498: a table with no catalog and a catalog that failed to answer are two
+                    // answers here — both refuse the table's rows rather than guess them — but
+                    // only the second is a fault that owes the operator a reason. The
+                    // reconciliation sits at the TABLE_MAP boundary, and a poisoned table re-asks
+                    // the catalog at every TABLE_MAP of the table (its sentinel shape keeps it out
+                    // of `image_maps_reconciled`, so its rows keep arriving and re-enter here): an
+                    // Err logged on sight would emit one line per transaction. The WARN is
+                    // therefore latched once per (table, error kind) by [`CatalogFailures`], never
+                    // per event, and a ROWS event pays nothing for it — the rows path never asks
+                    // the catalog, it reads the reader's memo, which answers a poisoned table
+                    // `Refused` and is refused once per (table, shape) by `Self::drop_unreadable`.
+                    match self.table_info(&key).await {
+                        Ok(info) => {
+                            // The catalog answered — the table is there, or is genuinely gone — so
+                            // a later outage of this table is a fresh question: re-arm its latch.
+                            self.catalog_failures.answered(&key);
+                            match info {
+                                Some(info) => {
+                                    if let Err(e) =
+                                        reader.set_image_maps(key.clone(), &info, columns, cands)
+                                    {
+                                        warn!(
+                                            "row image map for `{}`.`{}` refused: {e} (issue #7): its rows \
+                                           events are refused until the table reconciles",
+                                            key.0, key.1
+                                        );
+                                    }
+                                }
+                                None => reader.poison_image_maps(key.clone()),
                             }
                         }
-                        None => reader.poison_image_maps(key.clone()),
+                        // The catalog itself failed to answer (a connection reset, a permission
+                        // denial, a timeout). Name the reason once per (table, error kind), then
+                        // poison as the plain absent-table case always did — no retry change, and
+                        // the refusal is unconditional: the rows are refused whether or not this
+                        // kind has been named before.
+                        Err(e) => {
+                            self.catalog_failures.report(&key, &format!("{e:#}"));
+                            reader.poison_image_maps(key.clone());
+                        }
                     }
                 }
                 self.table_ids.insert(table_id, (key, route, src, need));
@@ -19442,6 +19528,106 @@ mod tests {
         );
         assert_eq!(m.snapshot().image_refusals, 3);
         assert_eq!(refusals.latched(&items), Some((7, 100)));
+    }
+
+    /// #498: a catalog lookup that fails to answer at the TABLE_MAP boundary poisons the table —
+    /// its rows are refused (the `Err` arm of [`Engine::on_item`], and the poisoned memo answering
+    /// `Refused` is the reader's own, pinned by its tests) — and the reason must reach the
+    /// operator. A poisoned table re-asks the catalog at every TABLE_MAP (the poison shape keeps it
+    /// out of `image_maps_reconciled`), so the WARN is latched once per (table, error kind): the
+    /// first failure of a kind names the table and the error in one line; repeats of that kind are
+    /// silent; a different kind for the same table is a new line; a different table is its own
+    /// question; and once the catalog answers the table again the same kind is a fresh line. The
+    /// latch never gates the refusal — the caller poisons whatever this returns.
+    #[test]
+    fn a_failing_catalog_lookup_names_the_table_once_per_error_kind() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let items: TableRef = ("db".into(), "items".to_string());
+        let other: TableRef = ("db".into(), "orders".to_string());
+        let reset = "connection reset by peer (os error 104)";
+        let timeout = "catalog read timed out";
+
+        // Runs `f` under the soak's WARN judge and returns the WARN lines it wrote.
+        let capture = |f: &mut dyn FnMut()| {
+            let warns = Warned::default();
+            tracing::subscriber::with_default(
+                tracing_subscriber::registry::Registry::default().with(warns.clone()),
+                f,
+            );
+            warns.lines()
+        };
+
+        let mut l = CatalogFailures::default();
+
+        // The first failure of a table is one line, naming both the table and the error.
+        let lines = capture(&mut || {
+            assert!(l.report(&items, reset), "the first failure is named");
+        });
+        assert_eq!(lines.len(), 1, "one line for one new failure");
+        assert!(
+            lines[0].contains("`db`.`items`"),
+            "the line names the table: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(reset),
+            "the line names the error: {:?}",
+            lines[0]
+        );
+
+        // The poisoned table re-asks the catalog at every TABLE_MAP of it: 200 re-asks of the SAME
+        // kind cost no further line (their rows are refused regardless, by the caller).
+        let lines = capture(&mut || {
+            for _ in 0..200 {
+                assert!(!l.report(&items, reset));
+            }
+        });
+        assert!(
+            lines.is_empty(),
+            "a repeat of a named kind is silent: {lines:?}"
+        );
+
+        // A different kind for the same table is a new question — named, once, then silent.
+        let lines = capture(&mut || {
+            assert!(l.report(&items, timeout), "a new kind is a new question");
+            assert!(!l.report(&items, timeout));
+        });
+        assert_eq!(lines.len(), 1, "a new kind earns one line");
+        assert!(lines[0].contains(timeout), "and names it: {:?}", lines[0]);
+
+        // A different table is its own question, even under a kind named for another.
+        let lines = capture(&mut || {
+            assert!(l.report(&other, reset));
+        });
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("`db`.`orders`"),
+            "by its own table: {:?}",
+            lines[0]
+        );
+
+        // The catalog answers the table again: its latch is dropped, so a later outage of the very
+        // same kind is a fresh line, not silence.
+        l.answered(&items);
+        let lines = capture(&mut || {
+            assert!(
+                l.report(&items, reset),
+                "re-armed once the catalog answered"
+            );
+        });
+        assert_eq!(lines.len(), 1);
+
+        // The latch is bounded: a source minting a fresh message every re-ask is named up to the
+        // cap, then silent. The refusal never depended on this, so the rows are still refused.
+        let mut big = CatalogFailures::default();
+        let named = (0..(MAX_CATALOG_WARN_KINDS + 50))
+            .filter(|i| big.report(&items, &format!("catalog fault {i}")))
+            .count();
+        assert_eq!(
+            named, MAX_CATALOG_WARN_KINDS,
+            "at most the cap are named for one table, however many distinct kinds arrive"
+        );
     }
 }
 
