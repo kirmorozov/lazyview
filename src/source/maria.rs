@@ -196,46 +196,17 @@ pub(crate) fn position_rule(header: BinlogEventHeader) -> Step {
     }
 }
 
-/// The MariaDB arm of [`crate::source::plan_refusal`] (issue #7): from MariaDB 11.4 on, the
-/// UPDATE and DELETE row images leave VIRTUAL generated columns out and the row reader finds
-/// columns by table position, so a REAL column positioned after a VIRTUAL one would be read
-/// from the wrong place: a plan that reads one is refused until #7 is fixed. The two cases
-/// the row images do carry are not refused: the VIRTUAL column itself (the planner treats it
-/// as an expression over real columns) and STORED columns (the server writes them into the
-/// images).
-pub(crate) fn plan_refusal(
-    version: &str,
-    table: &TableInfo,
-    referenced: &[bool],
-) -> Option<String> {
-    if !at_least_11_4(version) {
-        return None;
-    }
-    let first_virtual = table
-        .columns
-        .iter()
-        .position(|c| c.generated.as_ref().is_some_and(|g| !g.stored))?;
-    let read = (first_virtual + 1..table.columns.len()).find(|&i| {
-        table.columns[i].generated.is_none() && referenced.get(i).copied().unwrap_or(false)
-    })?;
-    Some(format!(
-        "view reads column `{}` of `{}`.`{}`, a real column after its VIRTUAL generated column `{}`, which MariaDB {version} leaves out of the row images (issue #7): the view is refused until #7 is fixed",
-        table.columns[read].name, table.schema, table.name, table.columns[first_virtual].name
-    ))
-}
-
-/// Whether a `VERSION()` string is MariaDB 11.4 or later (`11.4.2-MariaDB`, `10.11.14-MariaDB`;
-/// the `5.5.5-` replication prefix is skipped).
-fn at_least_11_4(version: &str) -> bool {
-    let v = version.strip_prefix("5.5.5-").unwrap_or(version);
-    let mut parts = v
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<u32>().unwrap_or(0));
-    let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(0);
-    (major, minor) >= (11, 4)
-}
+// Issue #7 is fixed: MariaDB >= 11.4 leaves VIRTUAL generated columns out of the UPDATE and
+// DELETE row images (and STORED ones too on the releases in [`crate::source::MEASURED_BASE_ONLY`]),
+// and this family used to find columns by table position, so a REAL column after a VIRTUAL one
+// was read from the wrong place and such plans were refused. They are not refused any more: the
+// row reader maps an image of any logged width by name ([`crate::binlog::ImageMap`], C-01), and
+// the planner inlines a VIRTUAL column to the exact CAST/CONVERT/COLLATE form of its declared
+// type (`crate::analyze::columns::virtual_conversion`), so the inlined expression and the value
+// the server itself reports agree. What is still refused is only what no image of any layout this
+// server logs can answer — named at the places that decide it: [`crate::exec::Dedup::map_refusal`]
+// (a cascade map keyed or valued on a column no layout carries) and
+// [`crate::accumulate::derive_refusal`] (a STORED column no image carries and no refresh computes).
 
 // ---- The catalog loader (F6): MariaDB's answer to the five `information_schema` reads. The
 // reads themselves are shared with `mysql.rs` (called into, never copied); MariaDB's own are

@@ -4486,23 +4486,18 @@ impl Engine {
         }
     }
 
-    /// Refuses an incremental plan that the source cannot maintain from its row images
-    /// ([`source::plan_refusal`], per flavor and server version). Full-refresh plans re-read the
-    /// source and are never refused here. C-01 (#7) adds the cascade-map arm
-    /// ([`crate::exec::Dedup::map_refusal`]): one decision per plan, beside the layout decision
-    /// that keeps core plans off positional image reads, never re-decided per row. Both C-01
-    /// arms decide on `image_layouts`, which offers the base-only layout only to a release
-    /// measured to write it (`source::image_layouts`): everywhere else they refuse nothing.
+    /// Refuses an incremental plan that the source cannot maintain from its row images.
+    /// Full-refresh plans re-read the source and are never refused here. C-01 (#7) is the
+    /// cascade-map arm ([`crate::exec::Dedup::map_refusal`]): one decision per plan, beside the
+    /// layout decision that keeps core plans off positional image reads, never re-decided per
+    /// row. Both C-01 arms decide on `image_layouts`, which offers the base-only layout only to a
+    /// release measured to write it (`source::image_layouts`): everywhere else they refuse
+    /// nothing. Reading a REAL column positioned after a VIRTUAL one is no longer refused (issue
+    /// #7): the reader maps an image of any logged width by name and the planner inlines the
+    /// VIRTUAL column to its exact declared form, so such a plan is maintained like any other.
     fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
-        }
-        for a in &plan.aliases {
-            if let Some(why) =
-                source::plan_refusal(self.flavor, &self.server_version, &a.table, &a.referenced)
-            {
-                bail!("{why}");
-            }
         }
         if let Some(why) = crate::exec::Dedup::map_refusal(plan, self.image_layouts) {
             bail!("{why}");

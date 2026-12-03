@@ -1619,6 +1619,20 @@ jobs:
         #   m1_kill_with_a_mysql_and_a_postgresql_.. -> the postgres-target job, step "recovery
         #                                              kill on a PostgreSQL target" (pg16 next to
         #                                              mysql84, REQUIRE_PG=1)
+        # harness_selftest's selftest_multi_skip_probe is a child-only fixture (tests/harness-children.txt,
+        # #422): scripts/ci-run-binaries.sh passes it a `--skip selftest_multi_skip_probe` in EVERY tier,
+        # so the script below never names it -- its filter list comes from scripts/ci-cells.sh --skips,
+        # which leaves the child legs out by design. Its parent selftest_multi_skip_or_fail starts it
+        # with --ignored under a controlled environment and asserts on its output (bailing if it ever
+        # runs against servers), so it must stay #[ignore]d and outside this shard's subject.
+        # Filtering it out is a subject filter, not an allowlist: libtest counts a test as ignored only
+        # when the run's filters select it, so the summary the job's skip guard reads says 0 ignored.
+        # It names that ONE test by full name on purpose: the other 22 selftest_* tests of
+        # harness_selftest (the harness's own schema/oracle/engineproc/percentile tests) run for real
+        # in this cell, and a broader `--skip selftest_` would quietly drop them with the probe.
+        # (This paragraph sat above that command until #482: the script is one GitHub expression and
+        # the A1+A3+C1 list below it needed room for the pgsrc_transport entry, so the prose about
+        # this step's filters now sits where the m3/m1 prose already lives -- outside the script.)
         # (The prose lives here, not in the script: a run: block that contains ${{ }} is parsed as
         # one GitHub expression, capped at 21000 characters.)
         run: |
@@ -1765,11 +1779,6 @@ jobs:
             echo "supervisor off: catchup::reg_one_lag_retry_per_target_at_a_time's concurrent flush race cannot occur (tests/regressions/catchup.rs:966-968); filtered for this cell, runs for real in the supervisor-on cells' shard B"
             LV_CATCHUP_FILTER="--skip reg_one_lag_retry_per_target_at_a_time"
           fi
-          # harness_selftest's selftest_multi_skip_probe is a child-only fixture: its parent
-          # selftest_multi_skip_or_fail starts it with --ignored under a controlled environment
-          # and asserts on its output, so it stays #[ignore]d and outside every plan:
-          # scripts/ci-run-binaries.sh skips it by name in every run (tests/harness-children.txt,
-          # #422), and the other selftest_* tests of harness_selftest run for real here.
           # A1+A3+C1 (lv-super ack msg_5131fdd5110c, #424): three tests of the catch-all print SKIP in
           # every group cell because this cell has no PostgreSQL source and no soak opt-in -- and the
           # cell is not their subject, so they are filtered here by test NAME (not by binary: the
@@ -1789,6 +1798,10 @@ jobs:
           #   pgsrc_replication_decodes_..._delete   -> runs for real: integration-pgsrc, steps that
           #                                            run the pgsrc_replication binary with
           #                                            --exact on that test over pg14..pg18
+          #   pgsrc_transport_streams_a_commit_...   -> runs for real: integration-pgsrc, the step
+          #                                            "transport stream + ack": that binary,
+          #                                            --exact on this test, pg14..pg19, with the
+          #                                            same require-by-name grep gate as the smoke
           #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
           #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
           # (the list above is now scripts/ci-cells.sh --skips, printed here for the log: both
@@ -2821,7 +2834,7 @@ jobs:
     # targets: pg14 (the AWS-only tier) + pg15 + pg16 (the supported baseline) + pg17 + pg18 +
     # pg19 (the latest GA, 19.0 shipped) all BLOCKING, folded into ONE job on one runner (the repo is
     # runner-bound; like integration-multi, versions are folded into a single job rather than one
-    # job per version, so this adds no jobs to the run). The gate has two parts, each required to
+    # job per version, so this adds no jobs to the run). The gate has three parts, each required to
     # pass and checked by name so a skip cannot leave the job green: (1) the PG-as-source code
     # landed so far — the Postgres parse profile (S4b, a regression to refusal fails) and the
     # pg_catalog row mapping (#210), the phase-1 named lib tests; (2) the phase-3 logical-replication
@@ -2830,7 +2843,13 @@ jobs:
     # the crate's public lazyview::pgoutput decoder, asserting the row images round-trip. Each
     # version runs against its own server via LAZYVIEW_TEST_PG_DSNS + LAZYVIEW_TEST_REQUIRE_PG=1
     # (no pinned test may skip). pg19's smoke was continue-on-error while the major was the
-    # postgres:19rc2 pre-release; the matrix rule made it blocking the moment 19.0 shipped.
+    # postgres:19rc2 pre-release; the matrix rule made it blocking the moment 19.0 shipped. Part (3),
+    # the S2a walsender transport (tests/pgsrc_transport.rs), runs on the same six pins: it opens a
+    # real walsender session (replication=database startup, CREATE_REPLICATION_SLOT,
+    # START_REPLICATION), streams a committed INSERT out of the slot and, once the caller acks the
+    # commit, asserts the server recorded that position as the slot's confirmed_flush_lsn — the
+    # standby status update the SQL smoke never sends. Same per-major grid, same require-by-name gate
+    # (LAZYVIEW_TEST_REQUIRE_PG=1 + LAZYVIEW_TEST_STRICT=pgsrc_ + a grep gate: a skip cannot be green).
     name: integration (postgres source, pg14 + pg15 + pg16 + pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
@@ -2954,6 +2973,34 @@ jobs:
           smoke pg18 35434
           smoke pg14 35436
           smoke pg19 35437
+      # (3) The S2a walsender transport leg on the live pin, per source major (the six majors, same
+      # grid and same require-by-name gate as the smoke). tests/pgsrc_transport.rs drives the transport
+      # exactly as the engine will: a walsender session (replication=database startup), CREATE_REPLICATION_SLOT
+      # + START_REPLICATION on that session, one committed INSERT streamed out of the slot, then
+      # acknowledge(commit.end) — and the assertion is made on the SERVER: pg_replication_slots.confirmed_flush_lsn
+      # must BE the acked position. This is the standby status update, the one message the SQL smoke's
+      # pg_logical_slot_peek_binary_changes never sends, so it is the only leg that proves WAL is
+      # actually released. LAZYVIEW_TEST_REQUIRE_PG=1 (a missing server fails) + LAZYVIEW_TEST_STRICT=pgsrc_
+      # (a SKIP of a pgsrc_ test fails) + the grep gate (it must run for real and pass): a skip cannot
+      # be green. Objects are named per run and torn down before the asserts, so nothing is left on the
+      # shared server and this leg does not disturb the smoke that runs beside it.
+      - name: transport stream + ack (pg16 + pg15 + pg17 + pg18 + pg14 + pg19, blocking)
+        run: |
+          transport() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/transport-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_transport -- --color never --exact \
+                pgsrc_transport_streams_a_commit_and_acks_it_to_the_server 2>&1 | tee "$log"
+            grep -q "^test pgsrc_transport_streams_a_commit_and_acks_it_to_the_server \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_transport_streams_a_commit_and_acks_it_to_the_server did not run and pass"; exit 1; }
+          }
+          transport pg16 35432
+          transport pg15 35431
+          transport pg17 35433
+          transport pg18 35434
+          transport pg14 35436
+          transport pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
