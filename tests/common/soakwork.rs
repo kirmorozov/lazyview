@@ -428,8 +428,20 @@ pub struct SoakIds {
 }
 
 impl SoakIds {
+    /// One fresh id. The counter always holds the **next free value**, and `fetch_add` answers with
+    /// the value it *had*, so the value it returns is the one to write: adding a `+ 1` of your own
+    /// leaves the block's last id in the range the next caller is still handed (#229 for `items`,
+    /// #493 for `links` — both ERROR 1062 on a `PRIMARY` a paced writer reached first).
     fn fresh(c: &AtomicI64) -> i64 {
         c.fetch_add(1, Ordering::SeqCst)
+    }
+    /// `n` fresh ids as one block, answering with the **first** of them: the rows are
+    /// `first .. first + n` (`first..first + n`), and the counter, which always holds the **next
+    /// free value**, moves to `first + n` — the value the next `fresh` or `reserve` hands out.
+    /// The one block form of [`SoakIds::fresh`] (which is `reserve(c, 1)`), so a fan-out and the
+    /// paced writers sharing a counter can never be handed the same id (issue #493).
+    pub fn reserve(c: &AtomicI64, n: i64) -> i64 {
+        c.fetch_add(n, Ordering::SeqCst)
     }
     /// Highest id handed out so far.
     fn max(c: &AtomicI64) -> i64 {
@@ -1765,4 +1777,33 @@ pub fn soak_writers() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #493's own line: the chaos fan-out reserved `fetch_add(n) + 1 ..= +n`, so the counter was
+    /// left holding the block's LAST seq and the next `fresh` handed that same seq out again — the
+    /// paced writer's `hammer(1)` link insert died on ERROR 1062 for `links.PRIMARY`. The rule the
+    /// allocator is built on is that the counter holds the next free value, so one `reserve`, one
+    /// `fresh`, one more `reserve` hand out every value exactly once and with no gap.
+    #[test]
+    fn reserve_and_fresh_hand_out_each_id_once() {
+        let c = AtomicI64::new(1);
+        let block = SoakIds::reserve(&c, 4); // 1, 2, 3, 4
+        let one = SoakIds::fresh(&c); // 5 — the value #493 used to reissue
+        let again = SoakIds::reserve(&c, 3); // 6, 7, 8
+        assert_eq!((block, one, again), (1, 5, 6));
+        // Disjoint and contiguous: the three hands cover `1..=8`, each value exactly once.
+        let mut handed: Vec<i64> = (block..block + 4)
+            .chain(std::iter::once(one))
+            .chain(again..again + 3)
+            .collect();
+        handed.sort_unstable();
+        assert_eq!(handed, (1..=8).collect::<Vec<i64>>());
+        // The counter holds the next free value, so the hand that follows continues the run.
+        assert_eq!(SoakIds::fresh(&c), 9);
+        assert_eq!(SoakIds::max(&c), 9);
+    }
 }
