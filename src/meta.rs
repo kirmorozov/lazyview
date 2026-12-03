@@ -19,6 +19,7 @@ use mysql_async::Conn;
 use mysql_async::Params;
 
 use crate::source::{Cursor, Flavor};
+use crate::stats::PendingIndex;
 
 pub const DEFS: &str = "_lazyview";
 pub const STATE: &str = "_lazyview_state";
@@ -82,6 +83,7 @@ const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `managed` TINYINT(1) NOT NULL DEFAULT 0,
   `rebuild_served` BIGINT UNSIGNED NOT NULL DEFAULT 0,
   `last_error` TEXT NULL,
+  `pending_indexes` TEXT NULL,
   `refreshed_at` TIMESTAMP(3) NULL,
   `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`name`, `target`)
@@ -155,6 +157,14 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         STATE,
         "rebuild_served",
         "BIGINT UNSIGNED NOT NULL DEFAULT 0 AFTER `managed`",
+    ),
+    (
+        // #278 (PR-4, lv-super ruling 2026-12-02): the declared indexes the online pass owes this
+        // view's table — asked for, not on the table yet ([`set_pending_indexes`]). A record, not a
+        // state: the view stays `ready` while one waits for the table's metadata lock.
+        STATE,
+        "pending_indexes",
+        "TEXT NULL AFTER `last_error`",
     ),
 ];
 
@@ -232,6 +242,9 @@ const REQUIRED: &[(&str, &[&str])] = &[
             "managed",
             "rebuild_served",
             "last_error",
+            // #278 (PR-4): what the online pass owes the view's table, so REQUIRED has to name it
+            // the moment MIGRATIONS adds it (unit test `required_covers_create_and_migrations`).
+            "pending_indexes",
             "refreshed_at",
             "updated_at",
         ],
@@ -685,27 +698,50 @@ pub struct StateRow {
     /// counter differs from it asks for one rebuild (see [`serve_rebuild`], and
     /// `Engine::served_sofar` for the rows that decide at a start).
     pub rebuild_served: u64,
+    /// The declared indexes the online pass still owed this view and target when the engine last
+    /// wrote the record (NULL when the table carried every declaration, see
+    /// [`set_pending_indexes`]). Read at startup both to show what a view runs without and to
+    /// decide the resume of a run that died mid-`ALTER` (`Engine::load_slots`).
+    pub pending_indexes: Vec<PendingIndex>,
 }
 
 pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
-    let rows: Vec<(String, String, u64, String, String, i64, Option<String>, i64)> = conn
-        .query("SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, `access`, `rebuild_served` FROM `_lazyview_state`")
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        u64,
+        String,
+        String,
+        i64,
+        Option<String>,
+        i64,
+        Option<String>,
+    )> = conn
+        .query(
+            "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, \
+             `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR) FROM `_lazyview_state`",
+        )
         .await?;
     Ok(rows
         .into_iter()
-        .map(|(n, t, id, hash, state, managed, access, served)| {
-            (
-                (n, t),
-                StateRow {
-                    definition_id: id,
-                    hash,
-                    state,
-                    managed: managed != 0,
-                    access,
-                    rebuild_served: served.max(0) as u64,
-                },
-            )
-        })
+        .map(
+            |(n, t, id, hash, state, managed, access, served, pending)| {
+                let pending_indexes = parse_pending_indexes(&t, pending.as_deref());
+                (
+                    (n, t),
+                    StateRow {
+                        definition_id: id,
+                        hash,
+                        state,
+                        managed: managed != 0,
+                        access,
+                        rebuild_served: served.max(0) as u64,
+                        pending_indexes,
+                    },
+                )
+            },
+        )
         .collect())
 }
 
@@ -784,6 +820,66 @@ pub async fn set_last_error(
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `last_error` = ? WHERE `name` = ? AND `target` = ? AND `state` = 'ready'",
         (error, name, target),
+    )
+    .await?;
+    Ok(())
+}
+
+/// `_lazyview_state.pending_indexes`: a JSON array of `{index, since_unix}` (the row names the
+/// view and the target), NULL when the table carries every declaration. Kept small on purpose —
+/// a declaration's shape is not part of it, because unlike a failed index a pending one is tried
+/// again by the very next pass, which reads the table and re-derives the plan.
+pub fn render_pending_indexes(list: &[PendingIndex]) -> Option<String> {
+    if list.is_empty() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = list
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "index": p.index,
+                "since_unix": p.since_unix,
+            })
+        })
+        .collect();
+    Some(serde_json::Value::Array(items).to_string())
+}
+
+/// The record [`render_pending_indexes`] wrote, for `target`. A value that is not that shape (an
+/// operator's hand edit) records nothing: the engine re-derives what the table carries and the
+/// pass converges it again.
+pub fn parse_pending_indexes(target: &str, text: Option<&str>) -> Vec<PendingIndex> {
+    let Some(serde_json::Value::Array(items)) =
+        text.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|i| {
+            Some(PendingIndex {
+                target: target.to_string(),
+                index: i.get("index")?.as_str()?.to_string(),
+                since_unix: i.get("since_unix").and_then(|v| v.as_u64()).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Writes the declared indexes the online pass still owes one view and target (#278, PR-4): the
+/// persisted mark that survives the restart, so a run that asked for an `ALTER` it never saw the
+/// end of does not resume as if the table were converged. Only this column is written, never
+/// `state`, `managed` or `refreshed_at`; a row that does not exist yet is not created here (the
+/// engine writes the record after the row's own write).
+pub async fn set_pending_indexes(
+    conn: &mut Conn,
+    name: &str,
+    target: &str,
+    list: &[PendingIndex],
+) -> Result<()> {
+    conn.exec_drop(
+        "UPDATE `_lazyview_state` SET `pending_indexes` = ? WHERE `name` = ? AND `target` = ?",
+        (render_pending_indexes(list), name, target),
     )
     .await?;
     Ok(())
@@ -1449,5 +1545,23 @@ mod tests {
         assert_eq!(parse_targets(None), vec!["source"]);
         assert_eq!(parse_targets(Some(" ")), vec!["source"]);
         assert_eq!(parse_targets(Some("c, b,c")), vec!["b", "c"]);
+    }
+
+    /// The pending-index record reads back exactly what was written (a restart must still know
+    /// which `ALTER` the dead run had asked for), an empty list is NULL, and a value that is not
+    /// the record's shape records nothing rather than stopping the start.
+    #[test]
+    fn pending_indexes_round_trip() {
+        let p = PendingIndex {
+            target: "mysql84".into(),
+            index: "item_totals_by_order".into(),
+            since_unix: 1_764_633_600,
+        };
+        assert_eq!(render_pending_indexes(&[]), None);
+        let text = render_pending_indexes(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(parse_pending_indexes("mysql84", Some(&text)), vec![p]);
+        assert!(parse_pending_indexes("mysql84", None).is_empty());
+        assert!(parse_pending_indexes("mysql84", Some("by_order")).is_empty());
+        assert!(parse_pending_indexes("mysql84", Some("[{\"index\": 1}]")).is_empty());
     }
 }
