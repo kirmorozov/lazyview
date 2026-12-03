@@ -1157,7 +1157,7 @@ jobs:
         # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
         # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
         # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.5 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
         # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
         # eating the job's whole timeout budget.
         id: bins-get
@@ -1410,8 +1410,9 @@ jobs:
     needs: scope
     if: needs.scope.outputs.code == 'true'  # not the nightly (scope skips), not a docs-only PR; a DRAFT builds too, `unit tests` runs from this artifact
     runs-on: ubuntu-24.04
-    # 30 -> 40 min with #484: the job now also strips and zstd-packs the tree (~2-6 min more at
-    # the worst, cache-miss build included). The bound stays a hang guard, not an expected time.
+    # 30 -> 40 min with #484: the job now also strips and zstd-packs the tree (strip ~70 s, pack
+    # ~10-20 s on the runner -- both measured; cache-miss build included). The bound stays a hang
+    # guard, not an expected time.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1478,14 +1479,28 @@ jobs:
       - name: pack the test binaries (one tar.zst)
         # ONE file instead of 36 (PR #484): upload-artifact zips a directory tree with deflate and
         # every download must re-inflate it file by file; one zstd stream compresses the stripped
-        # binaries ~4x further (3.1 GB zip -> ~500 MB here) and each job unpacks in one pass
+        # binaries ~7x further (5.26 GB tree -> ~700 MB here) and each job unpacks in one pass
         # (measured: 3.3 GB zip download+inflate 274 s worst job; this unpacks in ~10 s of it).
-        # -T0 uses every runner core; --long=27 lets matches span whole binaries (they share the
-        # crate's code and debuginfo-free symbols, so cross-file matches are rich).
+        # FAST level, on purpose: this step sits on EVERY run's critical path -- `build-tests` is
+        # the job all 39 run jobs wait for, so its seconds are every run's minutes (owner 2026-12-03:
+        # PR wall time is critical). Measured on the real tree run 47083668059 shipped (5,257,438,967 B
+        # after strip), zstd CLI, 4 threads = the runner's 4 vCPU:
+        #   -19 --long=27   480,300,847 B packed / 1122 s on the runner  <- what #484 shipped: 19 min
+        #                                                                 of every run for 0.2 GB less
+        #   -1              746,462,322 B /    10 s
+        #   -3              702,203,638 B /     9 s   <- shipped: the knee
+        #   -5              674,111,401 B /    14 s
+        # -3 costs 222 MB over -19, and that costs each job ~2-3 s, not minutes: this single-file
+        # download moves at ~96 MB/s on the runner (480,300,847 B in 5 s, `unit tests` of run
+        # 47083668059), so 18 min off the critical path is the far better trade. No --long: it buys
+        # 3-4 % (506,677,015 B plain vs 492,266,450 B with a 64 MiB window, both ~10-25 min) and is
+        # the part that made level 19 crawl. -T0 uses every runner core.
         run: |
-          set -eu
+          set -euo pipefail
           command -v zstd >/dev/null || { echo "::error::zstd missing on the runner" >&2; exit 1; }
-          tar -cf - ci-bins | zstd -19 --long=27 -T0 -q -o test-bins.tar.zst
+          t0=$SECONDS
+          tar -cf - ci-bins | zstd -3 -T0 -q -o test-bins.tar.zst
+          echo "packed $(du -sb ci-bins | cut -f1) B -> $(stat -c %s test-bins.tar.zst) B in $((SECONDS - t0)) s"
           ls -la test-bins.tar.zst
       - name: upload the test binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1593,7 +1608,7 @@ jobs:
         # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
         # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
         # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.5 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
         # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
         # eating the job's whole timeout budget.
         id: bins-get
@@ -2382,7 +2397,7 @@ jobs:
         # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
         # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
         # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.5 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
         # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
         # eating the job's whole timeout budget.
         id: bins-get
@@ -2569,7 +2584,7 @@ jobs:
         # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
         # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
         # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.5 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
         # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
         # eating the job's whole timeout budget.
         id: bins-get
@@ -2888,7 +2903,7 @@ jobs:
         # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
         # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
         # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.5 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
         # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
         # eating the job's whole timeout budget.
         id: bins-get
@@ -3134,7 +3149,7 @@ jobs:
         # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
         # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
         # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.5 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
         # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
         # eating the job's whole timeout budget.
         id: bins-get
@@ -3587,7 +3602,7 @@ jobs:
         # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
         # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
         # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.5 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
         # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
         # eating the job's whole timeout budget.
         id: bins-get
