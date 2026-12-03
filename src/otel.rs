@@ -5,9 +5,12 @@
 //! `vendor/lazyview.lock` takes the glob at the re-sync that first carries them), so the rules of
 //! the copy set hold here: no `crate::` import of anything outside the copy set, and no
 //! lazyview-only state read — what the host knows (the resolved config file, the service name and
-//! version, the source's identity) arrives as parameters of [`init`], which is how lazywf feeds its
-//! own values too. The environment is read in exactly two places, both the specification's rather
-//! than lazyview's: the host reads the standard `OTEL_CONFIG_FILE` name itself and passes what
+//! version, the source's identity, and the instrumentation scope and span-name prefix) arrives as
+//! parameters of [`init`], which is how lazywf feeds its own values too (#466: a copy-set file must
+//! not name its spans after a host it is not, so the scope and span prefix are the host's, never a
+//! `lazyview` constant baked in here). The environment is read in exactly two places, both the
+//! specification's rather than lazyview's: the host reads the standard `OTEL_CONFIG_FILE` name
+//! itself and passes what
 //! [`gate`] makes of it, and [`config`] substitutes `${…}` references inside that file. No
 //! `LAZYVIEW_*`, and no flat `OTEL_*` switch, sampler or exporter name is read here (`agreement` §2
 //! as amended, `tmp/out/lwf-coordination/otel-agreement.md`).
@@ -30,7 +33,10 @@
 //!
 //! # What is exported, and what never is
 //!
-//! Span and attribute names are [`span`] and [`attr`], the agreed vocabulary. Values are names,
+//! Span and attribute names are [`span`] and [`attr`]. A span's full name is `{scope}.{suffix}`:
+//! the suffixes are [`span`] (the copy set's conformance contract) and the `scope` prefix is the
+//! host's, given to [`init`] so each host names its own spans — the attribute names in [`attr`] are
+//! the *agreed* vocabulary, shared by both teams, so they keep their fixed `lazyview.` prefix. Values are names,
 //! ids, counts, positions and outcomes — **never customer data**: no key values, no payloads, no
 //! SQL, no DSNs. [`Span::fail`] takes a `&'static str` error class rather than an error's text so
 //! a statement or a row value cannot reach a span by accident. The resource is the file's
@@ -78,33 +84,38 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use self::config::{Exporter, Plan, Processor, Sampler};
 
-/// The instrumentation scope of every span this module opens (`otel.library.name`).
-const SCOPE: &str = "lazyview";
-
-/// Span names — lazyview's half of the vocabulary (agreement §1 gives lazyview the `lazyview.*`
-/// namespace; the attribute names below are the agreed ones, these names are ours and are part of
-/// the conformance contract the copy set ships with).
+/// Span-name suffixes — lazyview's half of the vocabulary and the conformance contract the copy set
+/// ships with. A span's full name is `{scope}.{suffix}`: the suffixes below are fixed by the copy
+/// set, the `scope` prefix is the host's (a parameter of [`init`], so each host names its own spans
+/// and a lazywf process never exports spans named `lazyview.*`, #466). The suffixes are ours — a
+/// backend groups on the whole name — and they are stable across the copy set. The attribute names
+/// in [`attr`] are the *agreed* half of the vocabulary (agreement §1), shared so a row event and the
+/// delivery it caused carry the same attribute names, so those keep their `lazyview.` prefix.
 pub mod span {
     /// One batch of events read from the binlog between two flushes.
-    pub const BINLOG_READ_BATCH: &str = "lazyview.binlog.read_batch";
+    pub const BINLOG_READ_BATCH: &str = "binlog.read_batch";
     /// One source transaction read from the binlog: the span the shared-core seam LINKS to, so a
     /// row event and the delivery it caused are in one trace without being parented (agreement §3).
-    pub const BINLOG_TRANSACTION: &str = "lazyview.binlog.transaction";
+    pub const BINLOG_TRANSACTION: &str = "binlog.transaction";
     /// One engine flush: the fence, the refreshes, the writes and the position save of one batch.
-    pub const VIEW_FLUSH: &str = "lazyview.view.flush";
+    pub const VIEW_FLUSH: &str = "view.flush";
     /// One view brought up to date with the changes it was marked by.
-    pub const VIEW_REFRESH: &str = "lazyview.view.refresh";
+    pub const VIEW_REFRESH: &str = "view.refresh";
     /// One batch of statements written to one target.
-    pub const TARGET_WRITE_BATCH: &str = "lazyview.target.write_batch";
+    pub const TARGET_WRITE_BATCH: &str = "target.write_batch";
     /// One save of the replay position to the metadata tables.
-    pub const POSITION_PERSIST: &str = "lazyview.position.persist";
+    pub const POSITION_PERSIST: &str = "position.persist";
     /// One leadership takeover: the fencing epoch moved to this instance.
-    pub const EPOCH_TAKEOVER: &str = "lazyview.epoch.takeover";
+    pub const EPOCH_TAKEOVER: &str = "epoch.takeover";
 }
 
 /// Attribute names, lazyview's half of the agreed vocabulary (agreement §1). The six the two
 /// teams agreed are the first block; the rest are counts and outcomes, bounded by construction.
-/// No attribute of any span here may carry a value that came from a row.
+/// Unlike [`span`], these names are NOT host-prefixed: they are the shared half of the vocabulary
+/// both hosts agree to emit verbatim, so the `lazyview.` prefix is fixed here even in the embedder's
+/// copy (a row event lazyview stamps and the delivery lazywf builds from it carry the same
+/// attribute names, agreement §1). No attribute of any span here may carry a value that came from a
+/// row.
 pub mod attr {
     pub const VIEW_ID: &str = "lazyview.view.id";
     pub const VIEW_NAME: &str = "lazyview.view.name";
@@ -157,6 +168,15 @@ pub struct Host<'a> {
     /// `service.version` — the host's `CARGO_PKG_VERSION`, unless the file sets it. The one
     /// attribute lazyview still decides, and it is not identity.
     pub service_version: &'static str,
+    /// The host's own namespace: the instrumentation scope (`otel.library.name`) of every span this
+    /// module opens, and the prefix of every span name (`{scope}.{suffix}`, the suffixes in
+    /// [`span`]). Each host names its own — `lazyview` for lazyview, `lazy-wire-fire` for the
+    /// embedder — so a copier never exports spans named after a host it is not (#466). There is
+    /// deliberately **no default**: the copy set must stay generic-and-neutral, so the compiler
+    /// forces every host to decide its own name rather than silently inheriting `lazyview`. The
+    /// agreed *attribute* names in [`attr`] are the shared half of the vocabulary and keep their
+    /// fixed `lazyview.` prefix; only the scope and span prefix are the host's.
+    pub scope: &'static str,
     /// The source's identity (`server_identity`): a name, never a credential or a DSN.
     pub source: Option<&'a str>,
 }
@@ -172,6 +192,10 @@ const ON: u8 = 2;
 struct Telemetry {
     provider: SdkTracerProvider,
     tracer: SdkTracer,
+    /// The host's namespace, the prefix of every span name [`span`] opens (`{prefix}.{suffix}`,
+    /// #466). The same value is baked into `tracer` as the instrumentation scope at
+    /// [`install_processors`]; it is kept here because [`span`] needs it to build the name.
+    prefix: &'static str,
     counters: Arc<Counters>,
 }
 
@@ -434,10 +458,14 @@ fn install_processors<E: SpanExporter + 'static>(
         };
     }
     let provider = b.build();
-    let tracer = provider.tracer(SCOPE);
+    // The instrumentation scope is the host's namespace (#466): a lazywf process reports its spans
+    // under `lazy-wire-fire`, not `lazyview`. `prefix` carries the same value to [`span`], which
+    // builds each span name as `{prefix}.{suffix}`.
+    let tracer = provider.tracer(host.scope);
     *TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Telemetry {
         provider,
         tracer,
+        prefix: host.scope,
         counters,
     }));
     STATE.store(ON, Ordering::Relaxed);
@@ -856,9 +884,12 @@ impl SpanInit {
     }
 }
 
-/// Opens a span named `name`. `build` — the attributes and the links — runs **only when tracing is
-/// on**: with `OTEL_CONFIG_FILE` unset this returns a disabled handle after one atomic load, which is
-/// the whole off-is-free mechanism, and is what `tests/otel_off_free.rs` measures in allocations.
+/// Opens a span named `{prefix}.{name}`: `name` is one of the [`span`] suffixes and `prefix` is the
+/// host's scope (given to [`init`], #466), so each host's spans carry its own namespace. `build` —
+/// the attributes and the links — runs **only when tracing is on**: with `OTEL_CONFIG_FILE` unset
+/// this returns a disabled handle after one atomic load, which is the whole off-is-free mechanism,
+/// and is what `tests/otel_off_free.rs` measures in allocations. The prefixed name is built on the
+/// on path only, where the `Vec` of attributes costs far more than one `String`.
 ///
 /// The span ends when the handle is dropped, so bind it for as long as the work it covers: for an
 /// `async` span, across its `.await`s.
@@ -878,10 +909,13 @@ pub fn span(name: &'static str, build: impl FnOnce(&mut SpanInit)) -> Span {
         Some(p) => Context::new().with_remote_span_context(p.clone()),
         None => Context::new(),
     };
-    let b = opentelemetry::trace::SpanBuilder::from_name(name)
-        .with_kind(si.kind)
-        .with_attributes(si.attrs)
-        .with_links(si.links);
+    // The host's scope prefixes the agreed suffix (owned: `name` is a `&'static str` suffix and the
+    // joined name is not). On the on path only — the off path returned above before any allocation.
+    let b =
+        opentelemetry::trace::SpanBuilder::from_name(Cow::Owned(format!("{}.{name}", t.prefix)))
+            .with_kind(si.kind)
+            .with_attributes(si.attrs)
+            .with_links(si.links);
     let s = b.start_with_context(&t.tracer, &parent_cx);
     // The started span's own context is what the seam stamps and what children point at. Taken
     // from the span, not the parent: an unsampled span's context is invalid, and `None` then means

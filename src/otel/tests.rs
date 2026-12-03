@@ -44,12 +44,16 @@ impl Capture {
         self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The span opened from the `span` suffix `name`, found under its full (`{TEST_SCOPE}.{name}`)
+    /// name — the copy set prefixes every span name with the host's scope (#466), so a test names
+    /// a span by its suffix and this resolves the name the exporter actually received.
     fn one(&self, name: &str) -> SpanData {
+        let full = full_name(name);
         let hit = self
             .taken()
             .into_iter()
-            .find(|s| s.name.as_ref() == name)
-            .unwrap_or_else(|| panic!("no span named {name} was exported"));
+            .find(|s| s.name.as_ref() == full)
+            .unwrap_or_else(|| panic!("no span named {full} was exported"));
         hit
     }
 }
@@ -64,11 +68,25 @@ impl SpanExporter for Unreachable {
     }
 }
 
+/// The instrumentation scope / span-name prefix the test host names itself with. Since #466 it is a
+/// parameter of `init`, so the tests choose one; the exporter sees spans named
+/// `{TEST_SCOPE}.{suffix}` (see [`full_name`], [`Capture::one`]). A distinctly non-`lazyview` name
+/// would prove the point too, but this keeps the resource assertions (`service.name`) readable;
+/// `each_host_names_its_own_scope_and_spans` proves the mechanism with a foreign host.
+const TEST_SCOPE: &str = "lazyview-test";
+
+/// The full span name a span opened from the `span` suffix `name` is exported under: the test
+/// host's scope, then the suffix (the copy set joins them at [`span`], #466).
+fn full_name(name: &str) -> String {
+    format!("{TEST_SCOPE}.{name}")
+}
+
 fn host<'a>() -> Host<'a> {
     Host {
         config_file: None,
         service_name: "lazyview-test",
         service_version: "0.0.0-test",
+        scope: TEST_SCOPE,
         source: Some("source-1"),
     }
 }
@@ -142,7 +160,7 @@ fn res(r: &Resource, key: &str) -> Option<String> {
 #[test]
 fn the_file_named_by_the_environment_is_the_switch() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let named = manifest.join("deploy/helm/lazyview/files/otel-config.example.json");
+    let named = manifest.join("src/otel/testdata/otel-config.example.json");
 
     // Unset, empty and whitespace-only are off, and off quietly: an ambient collector that exports
     // by itself must not make this process say anything about telemetry.
@@ -220,16 +238,17 @@ fn a_start_is_never_failed_by_a_telemetry_setup_it_cannot_carry() {
     reset();
 }
 
-/// The file the operator is pointed at is accepted by the code that reads it: `init` says yes to
-/// it, in the same kind of runtime context the engine starts in. The endpoint points at a closed
-/// port — building an exporter never connects, so this proves the read and the build, and the
-/// shutdown afterwards proves a collector that never answers cannot wedge a start.
+/// The golden fixture beside the reader's code (`src/otel/testdata/`, byte-identical to the chart's
+/// `files/otel-config.example.json` operators are pointed at) is accepted by the code that reads it:
+/// `init` says yes to it, in the same kind of runtime context the engine starts in. The endpoint
+/// points at a closed port — building an exporter never connects, so this proves the read and the
+/// build, and the shutdown afterwards proves a collector that never answers cannot wedge a start.
 #[test]
 fn the_starting_file_the_repository_ships_is_accepted() {
     let _g = env_lock();
     reset();
     let named = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("deploy/helm/lazyview/files/otel-config.example.json");
+        .join("src/otel/testdata/otel-config.example.json");
     let g = gate(CONFIG_FILE_ENV, named.to_str());
     assert!(g.file.is_some(), "the shipped file is a gate");
     std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1");
@@ -643,7 +662,7 @@ fn on_spans_carry_the_agreed_names_and_values() {
     );
     // Every span says who produced it (the resource is asserted by `the_resource_names_the_producer`).
     for s in cap.taken() {
-        assert_eq!(s.instrumentation_scope.name(), SCOPE);
+        assert_eq!(s.instrumentation_scope.name(), TEST_SCOPE);
         for kv in &s.attributes {
             assert!(
                 !kv.value.as_str().to_lowercase().contains("select "),
@@ -742,7 +761,7 @@ fn a_batch_processor_holds_its_spans_until_the_process_flushes() {
             assert_eq!(
                 cap.taken()
                     .iter()
-                    .filter(|s| s.name.as_ref() == span::VIEW_FLUSH)
+                    .filter(|s| s.name.as_ref() == full_name(span::VIEW_FLUSH))
                     .count(),
                 1,
                 "the flush the exit path makes is what sends the batch"
@@ -771,6 +790,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
             config_file: None,
             service_name: "lazyview",
             service_version: "1.2.3",
+            scope: "lazyview",
             source: Some("src-1"),
         },
         &plan,
@@ -806,6 +826,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
             config_file: None,
             service_name: "lazyview",
             service_version: "1.2.3",
+            scope: "lazyview",
             source: None,
         },
         &Plan::default(),
@@ -978,7 +999,7 @@ fn the_provider_resource_reaches_the_exporter_through_the_wrappers() {
     assert!(
         cap.taken()
             .iter()
-            .any(|s| s.name.as_ref() == span::VIEW_FLUSH),
+            .any(|s| s.name.as_ref() == full_name(span::VIEW_FLUSH)),
         "spans still reach the exporter behind RateLimited"
     );
     assert!(
@@ -1103,5 +1124,83 @@ fn a_core_delivered_transaction_links_through_the_bucket() {
             .expect("the bucket keeps the trace id")
             .trace_id(),
         "the link still points at the source transaction's trace"
+    );
+}
+
+/// #466: the instrumentation scope and the span-name prefix are the host's, given to `init`, not a
+/// `lazyview` baked into the copy set. A host that names itself something else gets that name as its
+/// instrumentation scope and as the prefix of every span it opens — and nothing about those spans
+/// says `lazyview`. The agreed *attribute* names, by contrast, stay `lazyview.*` in every host
+/// (they are the shared half of the vocabulary, so the seam's two sides agree on them).
+#[test]
+fn each_host_names_its_own_scope_and_spans() {
+    let host = Host {
+        config_file: None,
+        service_name: "lazy-wire-fire",
+        service_version: "0.0.0",
+        scope: "lazy-wire-fire",
+        source: None,
+    };
+    let cap = Capture::default();
+    with_telemetry(&host, cap.clone(), || {
+        let mut s = span(span::VIEW_FLUSH, |_| {});
+        s.set_str(attr::VIEW_NAME, "v");
+    });
+    let taken = cap.taken();
+    let flush = taken
+        .iter()
+        .find(|s| s.name.as_ref() == "lazy-wire-fire.view.flush")
+        .expect("the host's own scope prefixes the span name — no `lazyview.` on a foreign host");
+    assert_eq!(
+        flush.instrumentation_scope.name(),
+        "lazy-wire-fire",
+        "the instrumentation scope is the host's, not the copy set's"
+    );
+    assert!(
+        taken.iter().all(|s| !s.name.starts_with("lazyview")),
+        "a foreign host exported a `lazyview.*` span: {:?}",
+        taken.iter().map(|s| s.name.to_string()).collect::<Vec<_>>()
+    );
+    // The agreed attribute names are host-independent: `attr::VIEW_NAME` reaches the wire verbatim.
+    assert!(
+        flush
+            .attributes
+            .iter()
+            .any(|kv| kv.key.as_str() == "lazyview.view.name"),
+        "the agreed `lazyview.view.name` attribute is emitted unchanged under a foreign host: {:?}",
+        flush
+            .attributes
+            .iter()
+            .map(|kv| kv.key.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        flush
+            .attributes
+            .iter()
+            .all(|kv| !kv.key.as_str().starts_with("lazy-wire-fire")),
+        "attributes are the shared vocabulary and are never host-prefixed"
+    );
+}
+
+/// #466: a malformed `OTEL_CONFIG_FILE` leaves telemetry off with one `WARN` that names the file's
+/// path — "the file is not valid JSON" alone is no help when the variable can name any path. The
+/// reason comes from `config::read_file`, which prefixes it with the path; this asserts the emitted
+/// `WARN` the operator actually sees.
+#[test]
+fn a_malformed_config_file_warns_naming_its_path() {
+    let _g = env_lock();
+    reset();
+    // A unique path: `warn_once` says each distinct message once per run, and the message now
+    // contains this path, so no other test can have already spent this line.
+    let file = write_scratch("malformed-config-466.json", "{ this is not json ");
+    let (on, log) = captured_logs(|| init(&host_with(Some(&file))));
+    reset();
+    assert!(!on, "a malformed file is off, never a failed start");
+    assert!(
+        log.contains("OpenTelemetry")
+            && log.contains(&file.display().to_string())
+            && log.contains("not valid JSON"),
+        "the malformed-config WARN must name the file's path and the fault; the log said: {log}"
     );
 }
