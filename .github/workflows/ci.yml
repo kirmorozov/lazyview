@@ -2068,6 +2068,12 @@ jobs:
           #                                            "transport stream + ack": that binary,
           #                                            --exact on this test, pg17..pg19, with the
           #                                            same require-by-name grep gate as the smoke
+          #   pgsrc_slot_lifecycle_create_current_.. -> runs for real: integration-pgsrc, the step
+          #   pgsrc_slot_is_created_failover_ready       "slot lifecycle (pg17 + pg18 + pg19,
+          #                                            blocking)": that binary, --exact on these two,
+          #                                            the same gate; a cell has no PostgreSQL
+          #                                            SOURCE to create a slot on, so each would only
+          #                                            print a SKIP (S2c, #57)
           #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
           #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
           # (the list above is now scripts/ci-cells.sh --skips, printed here for the log: both
@@ -3245,11 +3251,13 @@ jobs:
     # `src/pgsrc/transport.rs` refuses a source below 17 at connect, with the owner's text and no
     # path below it, so pg14/pg15/pg16 have no source code left to run — they stay in
     # docker-compose.test.yml because the TARGET jobs (integration-pg, integration-pg-multi)
-    # still read every supported major, 14-19. The gate has three parts, each required to
+    # still read every supported major, 14-19. The gate has four parts, each required to
     # pass and checked by name so a skip cannot leave the job green: (1) the PG-as-source code
     # landed so far — the Postgres parse profile (S4b, a regression to refusal fails), the
-    # pg_catalog row mapping (#210) and the source floor itself (16 refused with the owner's
-    # text, 17 accepted), the phase-1 named lib tests; (2) the phase-3 logical-replication
+    # pg_catalog row mapping (#210), the source floor itself (16 refused with the owner's
+    # text, 17 accepted) and S2c's slot rules that need no server (the name from
+    # LAZYVIEW_INSTANCE_ID, the LSN text a Cursor holds, the flush point a keepalive may carry, the
+    # operator's ALTER_REPLICATION_SLOT fix, the statements this module writes), the named lib tests; (2) the phase-3 logical-replication
     # smoke, tests/pgsrc_replication.rs: it creates the replication slot + publication on the live
     # pin, streams a pgoutput INSERT/UPDATE/DELETE out of the slot and decodes it end to end with
     # the crate's public lazyview::pgoutput decoder, asserting the row images round-trip. Each
@@ -3263,6 +3271,10 @@ jobs:
     # confirmed_flush_lsn — the standby status update the SQL smoke never sends. Same per-major grid,
     # same require-by-name gate
     # (LAZYVIEW_TEST_REQUIRE_PG=1 + LAZYVIEW_TEST_STRICT=pgsrc_ + a grep gate: a skip cannot be green).
+    # Part (4), the S2c slot lifecycle (tests/pgsrc_slot.rs), runs on that same grid and gate over the
+    # ordinary session the engine uses for a slot: the name LAZYVIEW_INSTANCE_ID sanitizes to is the
+    # name the server stores, a slot lazyview creates is failover = true in pg_replication_slots
+    # (17+, the floor), and drop() really removes it and is idempotent.
     name: integration (postgres source, pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
@@ -3357,10 +3369,13 @@ jobs:
           for s in $SERVICES; do
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
-      # (1) The PG-as-source code landed so far (phase 1): the parse profile (S4b), the pg_catalog
-      # row mapping (#210) and the source floor (16 refused with the owner's text, 17 accepted).
+      # (1) The PG-as-source code landed so far (phase 1 + S2c): the parse profile (S4b), the
+      # pg_catalog row mapping (#210), the source floor (16 refused with the owner's text, 17
+      # accepted) and the slot lifecycle's rules that are pure code (S2c: the name from
+      # LAZYVIEW_INSTANCE_ID, the LSN text a Cursor holds, the flush point a keepalive may carry,
+      # and the statement lazyview sends to make a slot failover-ready).
       # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
-      - name: postgres source code (parse profile + pg_catalog + source floor)
+      - name: postgres source code (parse profile + pg_catalog + source floor + slot)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -3378,6 +3393,12 @@ jobs:
             pgsrc::tests::views_are_refused_naming_replica_identity \
             pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17 \
             pgsrc::transport::tests::the_version_answer_must_be_one_number \
+            pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot \
+            pgsrc::slot::tests::slot_name_from_instance \
+            pgsrc::slot::tests::lsn_text_round_trip \
+            pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
+            pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
+            pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
             2>&1 | tee "$LV_TEST_LOGS/pg-source-tests.log"
           for t in dialect::postgres::tests::parse_profile_is_the_postgresql_one \
                    dialect::postgres::tests::pg_only_constructs_are_refused \
@@ -3387,7 +3408,13 @@ jobs:
                    pgsrc::tests::foreign_keys_keep_only_the_cascading_actions \
                    pgsrc::tests::views_are_refused_naming_replica_identity \
                    pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17 \
-                   pgsrc::transport::tests::the_version_answer_must_be_one_number; do
+                   pgsrc::transport::tests::the_version_answer_must_be_one_number \
+                   pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot \
+                   pgsrc::slot::tests::slot_name_from_instance \
+                   pgsrc::slot::tests::lsn_text_round_trip \
+                   pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
+                   pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
+                   pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view; do
             grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pg-source-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
       # (2) The phase-3 logical-replication smoke on the live pin, per source major: the three
@@ -3437,6 +3464,40 @@ jobs:
           transport pg17 35433
           transport pg18 35434
           transport pg19 35437
+      # (4) The S2c slot lifecycle (tests/pgsrc_slot.rs), same three pins and same require-by-name
+      # gate. The leg above proves a slot streams and releases WAL; this one proves the slot itself,
+      # over the ordinary (non-walsender) session the engine will use for it: the name
+      # LAZYVIEW_INSTANCE_ID sanitizes to is stored by the server verbatim (pg_create_logical_
+      # replication_slot takes the name as text and folds nothing where CREATE_REPLICATION_SLOT
+      # folds an identifier to lowercase, so verbatim storage of an already-lowercase name is the
+      # only spelling under which both paths mean ONE slot), a slot this module creates reports
+      # failover = true in pg_replication_slots (the owner's HA fold of 2026-12-03: a slot without
+      # the flag is lost on a promotion and the column is the only evidence there is), the position
+      # the server gives at creation survives cursor_text/parse_cursor, current() sees the slot while
+      # it exists and nothing after drop(), and drop() is idempotent so a half-finished run cleans
+      # up after itself. The second test makes the failover assertion about the slot the WALSENDER
+      # command makes — (SNAPSHOT 'nothing', FAILOVER true) — and checks the text lazyview prints for
+      # an operator's slot that lacks the flag is the replication protocol's own
+      # ALTER_REPLICATION_SLOT … (FAILOVER true) on a replication connection, never a write to
+      # pg_replication_slots, which is a view. Objects are named per run and dropped before the
+      # asserts, so a failure leaves no slot behind retaining WAL on the shared servers.
+      - name: slot lifecycle (pg17 + pg18 + pg19, blocking)
+        run: |
+          slot() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/slot-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_slot -- --color never --exact \
+                pgsrc_slot_lifecycle_create_current_drop \
+                pgsrc_slot_is_created_failover_ready 2>&1 | tee "$log"
+            for t in pgsrc_slot_lifecycle_create_current_drop pgsrc_slot_is_created_failover_ready; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass"; exit 1; }
+            done
+          }
+          slot pg17 35433
+          slot pg18 35434
+          slot pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
