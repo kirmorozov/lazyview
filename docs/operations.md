@@ -321,9 +321,13 @@ Per view, labelled `{view="<schema>.<view>"}`: the counters of
 `lazyview_view_ids_pending`, `lazyview_view_cascade_cached_rows`,
 `lazyview_view_last_flush_timestamp_seconds`, `lazyview_view_refresh_failures` (failed refreshes
 in a row, the next success resets it — the alert signal for a view that keeps failing its refresh
-while staying `ready`) and `lazyview_view_source_lag_seconds` (seconds this view is behind the
-source's clock, 0 once it has applied everything the reader has seen; both sides of the number
-are the source's own clock, so it reads 0 for a caught-up view while the source is idle — unlike
+while staying `ready`), `lazyview_view_failed_indexes` (the declared indexes the view operates
+without: refused or broken, recorded once, never retried until the declaration changes — alert on
+`> 0`, see [declared indexes](views.md#declared-indexes); `/readyz` is not affected: the view
+serves correct rows, only slower) and `lazyview_view_source_lag_seconds` (seconds this view is
+behind the source's clock, 0 once it has applied everything the reader has seen; both sides of the
+number are the source's own clock, so it reads 0 for a caught-up view while the source is idle —
+unlike
 `lazyview_applied_position_age_seconds`, which also grows then and stays a diagnostic).
 
 Alerts worth having: `lazyview_streaming == 0` for 10 minutes, `lazyview_views_error > 0`, and
@@ -392,6 +396,8 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `source_queries`, `lookup_queries` | source reads and lookups the view's refreshes ran |
 | `flushes`, `last_flush_unix` | refreshes of the view, and the last one's time |
 | `refresh_failures` | consecutive failed refreshes at the last flush (the next success resets it to 0). A view whose refresh fails on every attempt keeps its live version and stays `ready` — a failed refresh is retried with backoff, never re-planned or rebuilt — so this gauge, not `lazyview_views_error`, is its alert signal; from the third failure the streak also fills `_lazyview_state.last_error` |
+| `failed_indexes` | the declared indexes the view operates without: `[{target, index, reason, since_unix}]` ([declared indexes](views.md#declared-indexes)). The view is served correctly, only without that index |
+| `failed_index_count` | how many; the `lazyview_view_failed_indexes` gauge above, whose alert signal is `> 0` |
 | `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change the reader has seen (an idle caught-up source is exactly 0, however long it has been idle), the age of the newest applied change during a backlog. Both sides are the source's own clock, so no host clock skew enters it |
 | `balanced` | `ids_marked == ids_absorbed + entities_updated + ids_pending` |
 
