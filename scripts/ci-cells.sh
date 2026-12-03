@@ -53,6 +53,10 @@ cd "$(dirname "$0")/.."
 # the 24 PRs after #411 caused on main or in their own full runs, and its minutes) is in PR #449.
 MAP='
 # CI itself, the gate data and the server matrix: everything
+# (the #491 pair scripts/ci-compose-pull.sh and scripts/ci-compose-require-up.sh is inside
+# scripts/ci-*.sh on purpose: they gate the boot of EVERY compose job (images with one bounded
+# retry, then no test until each service is running and healthy), so a change to either has to run
+# every job they stand in front of -- rule 7 pins them, and lint runs both --self-tests)
 .github/workflows/ci.yml                 full
 scripts/ci-*.sh                          full
 scripts/chaos-gate.sh                    full
@@ -694,6 +698,13 @@ self_test() {
   #    require-by-name grep gate), so a diff of the suite or of the transport module that stopped
   #    selecting `pgsrc` would silently un-run it -- rule 2 catches that from the legs, this pin
   #    catches it from the path map, which is the half a reviewer edits.
+  #    The next two pins are #491's compose gates (Fixes #489): scripts/ci-compose-pull.sh and
+  #    scripts/ci-compose-require-up.sh stand in front of the first test step of the jobs that boot
+  #    servers -- in this workflow 14 jobs pull their images through the first and 11 gate their
+  #    test steps on the second (e2e, galera114-rsu and gr84-mp carry the pull only, exactly as on
+  #    main). A change to either must therefore run all of them, so the route is `full`: narrowed
+  #    to `base` here, a broken gate would ship while every job it guards stayed green. lint runs
+  #    both --self-tests.
   local pin_path pin_need pin_u pin_req pin_x pin_hit
   while read -r pin_path pin_need; do
     [ -n "$pin_path" ] || continue
@@ -711,6 +722,8 @@ src/intset.rs            lts/groups/full   slow/groups/full
 src/dialect/postgres.rs  pg/pgall/full
 tests/pgsrc_transport.rs pgsrc/full
 src/pgsrc/transport.rs   pgsrc/full
+scripts/ci-compose-pull.sh       full
+scripts/ci-compose-require-up.sh full
 PINS
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
