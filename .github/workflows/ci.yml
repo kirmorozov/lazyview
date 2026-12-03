@@ -1481,20 +1481,21 @@ jobs:
         # every download must re-inflate it file by file; one zstd stream compresses the stripped
         # binaries ~7x further (5.26 GB tree -> ~700 MB here) and each job unpacks in one pass
         # (measured: 3.3 GB zip download+inflate 274 s worst job; this unpacks in ~10 s of it).
-        # FAST level, on purpose: this step sits on EVERY run's critical path -- `build-tests` is
-        # the job all 39 run jobs wait for, so its seconds are every run's minutes (owner 2026-12-03:
-        # PR wall time is critical). Measured on the real tree run 47083668059 shipped (5,257,438,967 B
-        # after strip), zstd CLI, 4 threads = the runner's 4 vCPU:
-        #   -19 --long=27   480,300,847 B packed / 1122 s on the runner  <- what #484 shipped: 19 min
-        #                                                                 of every run for 0.2 GB less
-        #   -1              746,462,322 B /    10 s
-        #   -3              702,203,638 B /     9 s   <- shipped: the knee
-        #   -5              674,111,401 B /    14 s
-        # -3 costs 222 MB over -19, and that costs each job ~2-3 s, not minutes: this single-file
-        # download moves at ~96 MB/s on the runner (480,300,847 B in 5 s, `unit tests` of run
-        # 47083668059), so 18 min off the critical path is the far better trade. No --long: it buys
-        # 3-4 % (506,677,015 B plain vs 492,266,450 B with a 64 MiB window, both ~10-25 min) and is
-        # the part that made level 19 crawl. -T0 uses every runner core.
+        # FAST level, on purpose: this step sits on EVERY run's critical path -- `build-tests` is the
+        # job all 39 run jobs wait for, so its seconds are every run's minutes (owner 2026-12-03: PR
+        # wall time is critical). At -19 the step cost 1122 s of run 47083668059 (10:27:17 ->
+        # 10:45:59); at -3 it cost 5 s of run 47100278394 and logged "packed 5257438925 B ->
+        # 702107533 B in 5 s" (du -sb ci-bins after strip = 5,257,438,925 B). Levels measured on
+        # that same tree, zstd CLI v1.5.7, 4 threads = the runner's 4 vCPU:
+        #   -19 --long=27   480,300,847 B  (the runner: 1122 s)   <- 19 min of every run for 222 MB
+        #   -1              746,462,322 B /  10 s
+        #   -3              702,203,638 B /   9 s   <- shipped: the knee (44 MB under -1, same secs)
+        #   -5              674,111,401 B /  14 s
+        # Those 222 MB are seconds per job, not minutes: the same download step moved 480,300,847 B
+        # in 5 s in run 47083668059 and 702,107,533 B in 15 s in run 47100278394 (`unit tests`, the
+        # step the 39 run jobs use), against 18 min taken off the wall. No --long: it buys 3-4 %
+        # (506,677,015 B plain vs 492,266,450 B with a 64 MiB window, both ~10-25 min) and is the
+        # part that made level 19 crawl. -T0 uses every runner core.
         run: |
           set -euo pipefail
           command -v zstd >/dev/null || { echo "::error::zstd missing on the runner" >&2; exit 1; }
