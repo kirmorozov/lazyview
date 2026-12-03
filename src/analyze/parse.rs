@@ -23,12 +23,17 @@ pub struct ParsedDef {
     /// #278 (D1): the view's follow-up statements, parsed from the same `definition` cell after
     /// the `CREATE VIEW` (a declaration AST per statement, in the order written). This is where
     /// the declaration survives the parse: name, kind and columns in order (the parse result's own
-    /// rendering is what the RED-TEST list probes). The last field on purpose: the probe reads the
-    /// declaration *after* the query, as the script is written.
-    pub decls: Vec<Decl>,
+    /// rendering is what the RED-TEST list probes). It comes after the query on purpose: the probe
+    /// reads the declaration *after* the query, as the script is written.
+    pub decls: Vec<IndexDecl>,
     /// The follow-up statements the view does not take ([`RefusedDecl`]): refused one by one, so
     /// the view itself still parses and is maintained without them.
     pub refused: Vec<RefusedDecl>,
+    /// The clauses the parser read and does not act on ([`IgnoredClause`], owner 2026-12-03):
+    /// neither declarations nor refusals — a `not implemented yet` WARN each, when the engine
+    /// reads the definition. They are not part of the view's index set, so changing one re-creates
+    /// nothing and records nothing.
+    pub ignored: Vec<IgnoredClause>,
 }
 
 /// A definition script as the view's own statement and its follow-up statements (#278). A
@@ -295,9 +300,11 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
     };
     let name = parts.pop().unwrap();
     // #278 (D1): the rest of the script is the view's follow-up statements — the declarations.
-    // Each is refused here, at parse, if it is not one of the two forms the grammar allows (E8);
-    // a refused declaration is that statement's failure, never the view's (owner 2026-12-01).
-    let mut parsed: Vec<(String, Result<Decl>)> = Vec::new();
+    // Each is refused here, at parse, only if it is text the declaration grammar cannot read at
+    // all (E8); a refused declaration is that statement's failure, never the view's (owner
+    // 2026-12-01), and a clause the grammar reads without acting on it is a WARN, not a failure
+    // (owner 2026-12-03).
+    let mut parsed: Vec<(String, Result<super::decls::ParsedStmt>)> = Vec::new();
     for s in super::decls::split_statements(def)?
         .into_iter()
         .skip(1)
@@ -315,7 +322,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         let d = super::decls::parse_decl(&s);
         parsed.push((s, d));
     }
-    let (decls, refused) = super::decls::accept(&name, &query, parsed);
+    let (decls, refused, ignored) = super::decls::accept(&name, &query, parsed);
     Ok(ParsedDef {
         schema: parts.pop(),
         name,
@@ -327,6 +334,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         id_outputs: Vec::new(),
         decls,
         refused,
+        ignored,
     })
 }
 

@@ -91,6 +91,7 @@ pub(crate) fn plan_block(
         id_outputs: def.id_outputs.clone(),
         decls: def.decls.clone(),
         refused: def.refused.clone(),
+        ignored: def.ignored.clone(),
     };
     let mut plan = match analyze::plan_block(&flat, schema, tables) {
         Ok(p) => p,

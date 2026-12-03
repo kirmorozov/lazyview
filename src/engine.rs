@@ -1549,8 +1549,9 @@ struct Slot {
     /// stamped once per flush that left the view with nothing buffered, never per event. `0`:
     /// the view has applied nothing since this process started (see [`SourceClock::lag`]).
     applied_ts: u64,
-    /// #278 (D1): the follow-up `CREATE [UNIQUE|FULLTEXT] INDEX` statements of the definition,
-    /// as the parse of `definition` kept them — the desired index set of the view's tables.
+    /// #278 (D1): the follow-up index statements of the definition — either spelling, `CREATE
+    /// [UNIQUE|FULLTEXT] INDEX` or `ALTER TABLE … ADD [UNIQUE|FULLTEXT] INDEX|KEY` — as the parse
+    /// of `definition` kept them: the desired index set of the view's tables.
     decls: Vec<analyze::IndexDecl>,
     /// The hash the declarations were read at ([`analyze::decls_hash`]): a definition whose
     /// body did not change but whose declarations did is reconciled, never rebuilt (D6).
@@ -1573,6 +1574,12 @@ struct Slot {
     /// cross-check against the view). They are not declarations of the view; each is recorded as
     /// failed on every target like an index the target refused ([`Engine::record_idx_failures`]).
     decl_refused: Vec<analyze::RefusedDecl>,
+    /// #278 (owner 2026-12-03: "allow syntax … warnings"): the clauses of the definition this
+    /// build reads and ignores — `ADD PRIMARY KEY`, `ADD COLUMN`, a table option, an index option
+    /// it does not implement. Not declarations, not refusals: one WARN each, logged when the set
+    /// the view reads changes ([`Engine::note_ignored`]), so a definition that says the same thing
+    /// on every reload says it once.
+    decl_ignored: Vec<analyze::IgnoredClause>,
     /// #278 (owner 2026-12-02: "recording error and let view operate with degradation"): the
     /// declared indexes this view operates without, on every target, keyed by target and
     /// [`decl_fingerprint`]. Read back from `_lazyview_state.failed_indexes` at startup, so a
@@ -5279,13 +5286,15 @@ impl Engine {
         // #278 (D1/D6): the declared index set rides with the slot, and the pass that converges
         // the view's tables to it is due at once — every live view is re-checked after a restart
         // (E5 (c), E6 (c)), and a view that declares nothing waits on nothing.
-        let decls: Vec<analyze::IndexDecl> = parsed
-            .as_ref()
-            .map(|p| p.decls.iter().filter_map(index_of).collect())
-            .unwrap_or_default();
+        let decls: Vec<analyze::IndexDecl> =
+            parsed.as_ref().map(|p| p.decls.clone()).unwrap_or_default();
         let decl_refused = parsed
             .as_ref()
             .map(|p| p.refused.clone())
+            .unwrap_or_default();
+        let decl_ignored = parsed
+            .as_ref()
+            .map(|p| p.ignored.clone())
             .unwrap_or_default();
         let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
         // A definition that does not parse (any more) keeps the name it had — in its own row, or
@@ -5320,6 +5329,9 @@ impl Engine {
             // table that is swapped in already carries them: nothing is owed yet.
             decl_pending: false,
             decl_refused,
+            // Their WARN is owed by [`Engine::note_ignored`] just below, once the slot (and its
+            // name) exists: a definition read for the first time says each of them once.
+            decl_ignored: Vec::new(),
             // Read back by `load_idx_records` at startup, before the first resume or build.
             idx_failed: Arc::default(),
             idx_unsaved: BTreeSet::new(),
@@ -5349,7 +5361,9 @@ impl Engine {
             stats: Default::default(),
             applied_ts: 0,
         });
-        self.slots.len() - 1
+        let idx = self.slots.len() - 1;
+        self.note_ignored(idx, decl_ignored);
+        idx
     }
 
     /// Whether another definition uses `name` (current, live, building or still retiring).
@@ -5989,10 +6003,12 @@ impl Engine {
                         // not — a reconcile, never a rebuild.
                         if declared {
                             info!(view = %name, "declared index statements changed; reconciling the view's indexes online (no rebuild)");
+                            let (decls, refused, ignored) = index_decls(&def);
                             {
                                 let s = &mut self.slots[idx];
                                 s.definition = def.clone();
-                                (s.decls, s.decl_refused) = index_decls(&def);
+                                s.decls = decls;
+                                s.decl_refused = refused;
                                 // A changed declaration gets one new attempt (owner 2026-12-02);
                                 // the record is saved by the pass, not from here (see below).
                                 s.prune_idx_failed();
@@ -6005,6 +6021,9 @@ impl Engine {
                                 // declaration it promises is on the table.
                                 s.decl_pending = true;
                             }
+                            // Owner 2026-12-03: what this definition says that lazyview does not
+                            // do yet is logged once, here, and changes nothing else.
+                            self.note_ignored(idx, ignored);
                             // The row is put into `building` by the pass itself
                             // (`reconcile_declarations`), not here: see the note there for why a
                             // state-row write from the reload blocks.
@@ -6026,13 +6045,15 @@ impl Engine {
                 None => self.new_slot(d),
             };
             let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
+            let (decls, refused, ignored) = index_decls(&def);
             let s = &mut self.slots[idx];
             if d.rebuild != s.rebuild_served && s.rebuild_asked.is_none() {
                 s.rebuild_asked = Some(self.boundary.to_position());
                 s.rebuild_ack = Some(d.rebuild);
             }
             s.definition = d.effective_definition();
-            (s.decls, s.decl_refused) = index_decls(&def);
+            s.decls = decls;
+            s.decl_refused = refused;
             s.decl_hash = decl_hash;
             s.decl_due = Some(Instant::now());
             s.decl_fails = 0;
@@ -6050,6 +6071,10 @@ impl Engine {
                     s.name = p.name;
                 }
             }
+            // Owner 2026-12-03: the clauses this definition carries that lazyview reads and
+            // ignores — their one WARN each, on the read that says something the slot has not
+            // said yet.
+            self.note_ignored(idx, ignored);
             let Some(plan) = self.plan_slot(idx, d).await else {
                 continue;
             };
@@ -10016,6 +10041,24 @@ impl Engine {
         }
         s.idx_failed = Arc::new(list);
         s.prune_idx_failed();
+    }
+
+    /// #278 (owner 2026-12-03: "lets allow syntax to work so m2-cdc will be able to finish the job
+    /// earlier, just log warnings as 'not implemented yet'"): the clauses of a definition this
+    /// build reads and does not act on — `ADD PRIMARY KEY`, `ADD [COLUMN]`, a foreign key or check,
+    /// a dropped or modified column, a table option, an index option lazyview does not implement —
+    /// say so once each, on the read of the definition that says it. A reload that re-reads the same
+    /// text repeats nothing; a definition that gained or lost such a clause says the new thing.
+    /// Nothing else happens for them: no declaration, no failed record, no state-row write.
+    fn note_ignored(&mut self, idx: usize, ignored: Vec<analyze::IgnoredClause>) {
+        let s = &mut self.slots[idx];
+        if s.decl_ignored == ignored {
+            return;
+        }
+        for c in ignored.iter().filter(|c| !s.decl_ignored.contains(c)) {
+            warn!("{}", c.warning());
+        }
+        s.decl_ignored = ignored;
     }
 
     /// #278 (owner 2026-12-01: "if we cant get index in first time, log error, forget about it";
@@ -15156,21 +15199,19 @@ async fn run_pending(sup: &Supervisor, p: &mut PendingRefresh) -> Result<supervi
 /// The index declarations of a definition script, in the order written (#278, D1): what the
 /// reconcile pass converges the view's tables to, and what a build creates on its shadow table —
 /// beside the follow-up statements the view refuses (owner 2026-12-01: each is recorded as failed
-/// and forgotten, the view is maintained without it). A script whose view statement does not
-/// parse declares nothing: the view itself is in error.
-fn index_decls(def: &str) -> (Vec<analyze::IndexDecl>, Vec<analyze::RefusedDecl>) {
+/// and forgotten, the view is maintained without it) and the clauses it reads and ignores (owner
+/// 2026-12-03: each is one `not implemented yet` WARN, nothing more). A script whose view statement
+/// does not parse declares nothing: the view itself is in error.
+fn index_decls(
+    def: &str,
+) -> (
+    Vec<analyze::IndexDecl>,
+    Vec<analyze::RefusedDecl>,
+    Vec<analyze::IgnoredClause>,
+) {
     match analyze::parse_definition(def) {
-        Ok(p) => (p.decls.iter().filter_map(index_of).collect(), p.refused),
-        Err(_) => (Vec::new(), Vec::new()),
-    }
-}
-
-/// The index of one follow-up statement; a declared generated column is not one (its rendering
-/// is #332's).
-fn index_of(d: &analyze::Decl) -> Option<analyze::IndexDecl> {
-    match d {
-        analyze::Decl::Index(i) => Some(i.clone()),
-        analyze::Decl::Column(_) => None,
+        Ok(p) => (p.decls, p.refused, p.ignored),
+        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
     }
 }
 
@@ -18453,6 +18494,7 @@ mod tests {
             decl_fails: 0,
             decl_pending: false,
             decl_refused: Vec::new(),
+            decl_ignored: Vec::new(),
             idx_failed: Arc::default(),
             idx_unsaved: BTreeSet::new(),
             idx_collided: BTreeSet::new(),
