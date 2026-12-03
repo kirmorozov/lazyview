@@ -22,7 +22,10 @@ pub mod mem;
 pub mod metrics;
 pub mod otel;
 pub mod pgoutput;
-pub(crate) mod pgsrc;
+// Public (not `pub(crate)`) for one item: `pgsrc::transport`, whose gated integration test drives it
+// as a caller would (PR S2a). `pgsrc`'s own items decide what leaves the crate; `pgsrc::catalog`
+// stays `pub(crate)`.
+pub mod pgsrc;
 pub mod secrets;
 pub mod source;
 pub mod stats;
