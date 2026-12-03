@@ -261,7 +261,7 @@ const TABLES: &[Table] = &[
     },
     Table {
         // VIRTUAL at the front and the end, STORED in the middle, all added to a table that
-        // already exists — the DDL shape `plan_refusal` refuses today.
+        // already exists — the layout shape issue #7 used to refuse at planning.
         name: "probe_links",
         ddl: &[
             "CREATE TABLE {S}.probe_links (id INT NOT NULL PRIMARY KEY, a INT NOT NULL, \

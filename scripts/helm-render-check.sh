@@ -9,6 +9,10 @@
 #     render, and no rendered object is a Secret or carries a credential value;
 #   * OTEL_CONFIG_FILE exists if and only if otel.enabled — an unset variable IS the off switch, so
 #     a pod of an off install must not carry it at all;
+#   * the chart's files/otel-config.example.json is byte-identical to the reader's golden fixture
+#     (src/otel/testdata/otel-config.example.json) — Helm cannot read outside the chart, so the chart
+#     carries a copy, and this check is what keeps the copy from drifting from what the otel tests
+#     prove;
 #   * the Prometheus Operator objects and the NetworkPolicy stay optional, so a cluster without the
 #     Prometheus Operator still installs.
 #
@@ -123,6 +127,20 @@ expect_fail() {
 # below stays for the plumbing alone: the value in is the value out, under the key the volume projects.
 OTEL_DOC=placeholder-otel-config-document
 OTEL_EXAMPLE="$CHART/files/otel-config.example.json"
+
+# The chart's recommended starting document is a COPY of the golden fixture that lives next to the
+# reader's code (src/otel/testdata/otel-config.example.json): Helm cannot read outside the chart, so
+# the operator's document is handed to the chart, while the otel reader's own tests lock the golden
+# copy beside the code (so the copy set's `src/otel/**` glob carries it — #466). They must stay
+# byte-identical, or the document an operator installs would not be the one the reader's tests prove.
+GOLDEN_OTEL="src/otel/testdata/otel-config.example.json"
+if [[ ! -f "$GOLDEN_OTEL" ]]; then
+  bad "no golden otel fixture at $GOLDEN_OTEL to compare the chart's document against"
+elif cmp -s "$OTEL_EXAMPLE" "$GOLDEN_OTEL"; then
+  ok
+else
+  bad "$OTEL_EXAMPLE is not byte-identical to the golden fixture $GOLDEN_OTEL"
+fi
 
 # ---------------------------------------------------------------- lint every interesting shape
 lint defaults

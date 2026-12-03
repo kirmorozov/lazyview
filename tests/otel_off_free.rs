@@ -144,6 +144,7 @@ fn assert_off_is_free(why: &str, before_init: usize) {
             config_file: None,
             service_name: "lazyview",
             service_version: "0.0.0-test",
+            scope: "lazyview",
             source: Some("src-1"),
         }));
     });
@@ -214,6 +215,7 @@ fn a_path_that_is_not_a_file_is_off_and_free() {
             config_file: None,
             service_name: "lazyview",
             service_version: "0.0.0-test",
+            scope: "lazyview",
             source: None,
         }));
     }
@@ -252,6 +254,7 @@ fn a_file_that_says_off_is_off_and_free() {
                 config_file: Some(&p),
                 service_name: "lazyview",
                 service_version: "0.0.0-test",
+                scope: "lazyview",
                 source: None,
             }),
             None => false,
