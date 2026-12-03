@@ -1228,18 +1228,20 @@ jobs:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
         if: needs.scope.outputs.code == 'true'
-        # #448: the 3.1 GB test-bins artifact normally takes 1-11 min here (measured over the
-        # jobs that download it in runs 46670391537, 46710255221, 46631713631: p100 651 s; the
-        # digest-mismatch failure of 46670391537 spent 722 s inside the action's own retries).
-        # 25 min is that p100 x ~2.3: a stalled download (9efe168 logged nothing for 90 min)
-        # dies fast as an infra failure instead of eating the job's whole timeout budget.
+        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
+        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
+        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
+        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
+        # eating the job's whole timeout budget.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 25
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448: ONE bounded retry of the whole download after the first attempt failed (the
         # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
@@ -1250,7 +1252,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: check the test binaries artifact
         # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
         # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
@@ -1258,11 +1260,15 @@ jobs:
         # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
         # executable, so a truncated download dies as one clear infra ::error:: instead of a
         # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec.
+        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
+        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
+        # the tar itself -- and every check below then judges exactly the files the job execs.
         if: needs.scope.outputs.code == 'true'
         run: |
           set -eu
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
+          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
           [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
           chmod +x ci-bins/deps/* ci-bins/lazyview
           m=ci-bins/ci-manifest.tsv
@@ -1479,7 +1485,10 @@ jobs:
     needs: scope
     if: needs.scope.outputs.code == 'true'  # not the nightly (scope skips), not a docs-only PR; a DRAFT builds too, `unit tests` runs from this artifact
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 30 -> 40 min with #484: the job now also strips and zstd-packs the tree (strip ~70 s, pack
+    # ~10-20 s on the runner -- both measured; cache-miss build included). The bound stays a hang
+    # guard, not an expected time.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1519,6 +1528,21 @@ jobs:
           # run jobs, so they name it with LAZYVIEW_TEST_ENGINE_BIN, which points here).
           cp target/debug/lazyview ci-bins/lazyview
           echo "manifest:"; column -t -s $'\t' ci-bins/ci-manifest.tsv
+          # No debuginfo in what CI ships (measured on run 46950737146, PR #484): the dev/test
+          # profile carries full DWARF -- 432 MiB of the 636 MiB health binary (71%), and the 36
+          # binaries made the artifact 3.1 GB and every download 85-274 s (avg 133 s, 86.6 min
+          # over the run). --strip-debug removes only the .debug_* sections and KEEPS .symtab:
+          # a red run stays diagnosable -- a panicking test still prints its exact
+          # `panicked at <file>:<line>:<col>` (that is compiled into the panic site, not DWARF)
+          # and RUST_BACKTRACE=1 still names every frame (proved on a built test binary, PR
+          # body). It changes no executed byte (.text/.rodata/.eh_frame stay, panics still
+          # unwind); libtest --list and the engine run identically on the real artifact's
+          # binaries. debug = "line-tables-only" is NOT picked: it keeps only ~10 MiB/binary of
+          # line tables over this, and recompiling every dependency costs the shared rust-cache.
+          # Stripped HERE, so the two checks below and every job exercise exactly what ships.
+          echo "ci-bins before strip: $(du -sb ci-bins | cut -f1) bytes"
+          strip --strip-debug ci-bins/lazyview ci-bins/deps/*
+          echo "ci-bins after strip:  $(du -sb ci-bins | cut -f1) bytes"
           # tests/slow-tier.txt: every line must name exactly one test of its suite, or the fast tier
           # would silently run (or skip) the wrong ones. Listing runs no test and needs no server.
           scripts/ci-run-binaries.sh --check-slow-list ci-bins/ci-manifest.tsv
@@ -1527,12 +1551,38 @@ jobs:
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
           scripts/ci-cells.sh --self-test ci-bins/ci-manifest.tsv
+      - name: pack the test binaries (one tar.zst)
+        # ONE file instead of 36 (PR #484): upload-artifact zips a directory tree with deflate and
+        # every download must re-inflate it file by file; one zstd stream compresses the stripped
+        # binaries ~7x further (5.26 GB tree -> ~700 MB here) and each job unpacks in one pass
+        # (measured: 3.3 GB zip download+inflate 274 s worst job; this unpacks in ~10 s of it).
+        # FAST level, on purpose: this step sits on EVERY run's critical path -- `build-tests` is the
+        # job all 39 run jobs wait for, so its seconds are every run's minutes (owner 2026-12-03: PR
+        # wall time is critical). At -19 the step cost 1122 s of run 47083668059 (10:27:17 ->
+        # 10:45:59); at -3 it cost 5 s of run 47100278394 and logged "packed 5257438925 B ->
+        # 702107533 B in 5 s" (du -sb ci-bins after strip = 5,257,438,925 B). Levels measured on
+        # that same tree, zstd CLI v1.5.7, 4 threads = the runner's 4 vCPU:
+        #   -19 --long=27   480,300,847 B  (the runner: 1122 s)   <- 19 min of every run for 222 MB
+        #   -1              746,462,322 B /  10 s
+        #   -3              702,203,638 B /   9 s   <- shipped: the knee (44 MB under -1, same secs)
+        #   -5              674,111,401 B /  14 s
+        # Those 222 MB are seconds per job, not minutes: the same download step moved 480,300,847 B
+        # in 5 s in run 47083668059 and 702,107,533 B in 15 s in run 47100278394 (`unit tests`, the
+        # step the 39 run jobs use), against 18 min taken off the wall. No --long: it buys 3-4 %
+        # (506,677,015 B plain vs 492,266,450 B with a 64 MiB window, both ~10-25 min) and is the
+        # part that made level 19 crawl. -T0 uses every runner core.
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null || { echo "::error::zstd missing on the runner" >&2; exit 1; }
+          t0=$SECONDS
+          tar -cf - ci-bins | zstd -3 -T0 -q -o test-bins.tar.zst
+          echo "packed $(du -sb ci-bins | cut -f1) B -> $(stat -c %s test-bins.tar.zst) B in $((SECONDS - t0)) s"
+          ls -la test-bins.tar.zst
       - name: upload the test binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-bins
-          path: |
-            ci-bins/
+          path: test-bins.tar.zst
           retention-days: 1
           if-no-files-found: error
 
@@ -1630,18 +1680,20 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: the 3.1 GB test-bins artifact normally takes 1-11 min here (measured over the
-        # jobs that download it in runs 46670391537, 46710255221, 46631713631: p100 651 s; the
-        # digest-mismatch failure of 46670391537 spent 722 s inside the action's own retries).
-        # 25 min is that p100 x ~2.3: a stalled download (9efe168 logged nothing for 90 min)
-        # dies fast as an infra failure instead of eating the job's whole timeout budget.
+        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
+        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
+        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
+        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
+        # eating the job's whole timeout budget.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 25
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448: ONE bounded retry of the whole download after the first attempt failed (the
         # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
@@ -1652,7 +1704,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: check the test binaries artifact
         # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
         # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
@@ -1660,10 +1712,14 @@ jobs:
         # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
         # executable, so a truncated download dies as one clear infra ::error:: instead of a
         # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec.
+        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
+        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
+        # the tar itself -- and every check below then judges exactly the files the job execs.
         run: |
           set -eu
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
+          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
           [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
           chmod +x ci-bins/deps/* ci-bins/lazyview
           m=ci-bins/ci-manifest.tsv
@@ -2413,18 +2469,20 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: the 3.1 GB test-bins artifact normally takes 1-11 min here (measured over the
-        # jobs that download it in runs 46670391537, 46710255221, 46631713631: p100 651 s; the
-        # digest-mismatch failure of 46670391537 spent 722 s inside the action's own retries).
-        # 25 min is that p100 x ~2.3: a stalled download (9efe168 logged nothing for 90 min)
-        # dies fast as an infra failure instead of eating the job's whole timeout budget.
+        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
+        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
+        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
+        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
+        # eating the job's whole timeout budget.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 25
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448: ONE bounded retry of the whole download after the first attempt failed (the
         # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
@@ -2435,7 +2493,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: check the test binaries artifact
         # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
         # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
@@ -2443,10 +2501,14 @@ jobs:
         # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
         # executable, so a truncated download dies as one clear infra ::error:: instead of a
         # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec.
+        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
+        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
+        # the tar itself -- and every check below then judges exactly the files the job execs.
         run: |
           set -eu
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
+          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
           [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
           chmod +x ci-bins/deps/* ci-bins/lazyview
           m=ci-bins/ci-manifest.tsv
@@ -2594,18 +2656,20 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: the 3.1 GB test-bins artifact normally takes 1-11 min here (measured over the
-        # jobs that download it in runs 46670391537, 46710255221, 46631713631: p100 651 s; the
-        # digest-mismatch failure of 46670391537 spent 722 s inside the action's own retries).
-        # 25 min is that p100 x ~2.3: a stalled download (9efe168 logged nothing for 90 min)
-        # dies fast as an infra failure instead of eating the job's whole timeout budget.
+        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
+        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
+        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
+        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
+        # eating the job's whole timeout budget.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 25
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448: ONE bounded retry of the whole download after the first attempt failed (the
         # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
@@ -2616,7 +2680,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: check the test binaries artifact
         # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
         # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
@@ -2624,10 +2688,14 @@ jobs:
         # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
         # executable, so a truncated download dies as one clear infra ::error:: instead of a
         # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec.
+        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
+        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
+        # the tar itself -- and every check below then judges exactly the files the job execs.
         run: |
           set -eu
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
+          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
           [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
           chmod +x ci-bins/deps/* ci-bins/lazyview
           m=ci-bins/ci-manifest.tsv
@@ -2907,18 +2975,20 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: the 3.1 GB test-bins artifact normally takes 1-11 min here (measured over the
-        # jobs that download it in runs 46670391537, 46710255221, 46631713631: p100 651 s; the
-        # digest-mismatch failure of 46670391537 spent 722 s inside the action's own retries).
-        # 25 min is that p100 x ~2.3: a stalled download (9efe168 logged nothing for 90 min)
-        # dies fast as an infra failure instead of eating the job's whole timeout budget.
+        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
+        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
+        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
+        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
+        # eating the job's whole timeout budget.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 25
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448: ONE bounded retry of the whole download after the first attempt failed (the
         # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
@@ -2929,7 +2999,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: check the test binaries artifact
         # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
         # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
@@ -2937,10 +3007,14 @@ jobs:
         # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
         # executable, so a truncated download dies as one clear infra ::error:: instead of a
         # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec.
+        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
+        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
+        # the tar itself -- and every check below then judges exactly the files the job execs.
         run: |
           set -eu
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
+          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
           [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
           chmod +x ci-bins/deps/* ci-bins/lazyview
           m=ci-bins/ci-manifest.tsv
@@ -3147,18 +3221,20 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: the 3.1 GB test-bins artifact normally takes 1-11 min here (measured over the
-        # jobs that download it in runs 46670391537, 46710255221, 46631713631: p100 651 s; the
-        # digest-mismatch failure of 46670391537 spent 722 s inside the action's own retries).
-        # 25 min is that p100 x ~2.3: a stalled download (9efe168 logged nothing for 90 min)
-        # dies fast as an infra failure instead of eating the job's whole timeout budget.
+        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
+        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
+        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
+        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
+        # eating the job's whole timeout budget.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 25
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448: ONE bounded retry of the whole download after the first attempt failed (the
         # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
@@ -3169,7 +3245,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: check the test binaries artifact
         # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
         # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
@@ -3177,10 +3253,14 @@ jobs:
         # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
         # executable, so a truncated download dies as one clear infra ::error:: instead of a
         # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec.
+        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
+        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
+        # the tar itself -- and every check below then judges exactly the files the job execs.
         run: |
           set -eu
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
+          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
           [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
           chmod +x ci-bins/deps/* ci-bins/lazyview
           m=ci-bins/ci-manifest.tsv
@@ -3598,18 +3678,20 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: the 3.1 GB test-bins artifact normally takes 1-11 min here (measured over the
-        # jobs that download it in runs 46670391537, 46710255221, 46631713631: p100 651 s; the
-        # digest-mismatch failure of 46670391537 spent 722 s inside the action's own retries).
-        # 25 min is that p100 x ~2.3: a stalled download (9efe168 logged nothing for 90 min)
-        # dies fast as an infra failure instead of eating the job's whole timeout budget.
+        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
+        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
+        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
+        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
+        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
+        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
+        # eating the job's whole timeout budget.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 25
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448: ONE bounded retry of the whole download after the first attempt failed (the
         # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
@@ -3620,7 +3702,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
-          path: ci-bins
+          path: ci-bins-tar
       - name: check the test binaries artifact
         # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
         # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
@@ -3630,10 +3712,15 @@ jobs:
         # confusing suite failure later. chmod first: the run steps chmod these same files
         # anyway, so this checks what the job will actually exec. It is also this job's only
         # chmod: #448 folded the job's standalone `chmod +x` step into here, so the matrix's two
-        # flavors each chmod in this step and the PR's own chmod step is not restored.
+        # flavors each chmod in this step and the PR's own chmod step is not restored. #484: the
+        # artifact is now ONE test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a
+        # corrupt archive fails the tar itself -- and every check below then judges exactly the
+        # files the job execs.
         run: |
           set -eu
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
+          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
           [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
           chmod +x ci-bins/deps/* ci-bins/lazyview
           m=ci-bins/ci-manifest.tsv
