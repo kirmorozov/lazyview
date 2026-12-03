@@ -14,9 +14,19 @@ fn reg_slow_planning_is_bounded() {
             Kind::Incremental,
             "SELECT id, status FROM orders",
         )];
+        // The two numbers the hook is built from, named once because every bound this test holds
+        // the engine to is derived from them, never a window guessed at: planning is refused
+        // after `plan_timeout`, and the abandoned planner keeps sleeping for `plan_delay`. A
+        // binlog loop queued behind that planner could only refresh r_fast once it woke, so
+        // anything sooner than `plan_delay` is the loop running free.
+        const PLAN_TIMEOUT_MS: u64 = 1_000;
+        const PLAN_DELAY_MS: u64 = 20_000;
+        let plan_timeout_s = PLAN_TIMEOUT_MS.to_string();
+        let plan_delay_s = format!("/*slow*/:{PLAN_DELAY_MS}");
+        let plan_delay = Duration::from_millis(PLAN_DELAY_MS);
         let ov = [
-            ("LAZYVIEW_PLAN_TIMEOUT_MS", "1000"),
-            ("LAZYVIEW_TEST_PLAN_DELAY", "/*slow*/:12000"),
+            ("LAZYVIEW_PLAN_TIMEOUT_MS", plan_timeout_s.as_str()),
+            ("LAZYVIEW_TEST_PLAN_DELAY", plan_delay_s.as_str()),
         ];
         let (db, mut eng) = setup(&ctx, "reg_plan_budget", &[], &specs, &ov).await?;
         let mut c = db.conn().await?;
@@ -26,13 +36,23 @@ fn reg_slow_planning_is_bounded() {
             "INSERT INTO _lazyview (name, definition) VALUES ('r_slow', 'SELECT id FROM orders /*slow*/')",
         )
         .await?;
-        let row = wait_state(&mut c, &mut eng, "r_slow", "error", Duration::from_secs(8)).await?;
+        // `error` must show up soon after `plan_timeout` rejected the plan; the number is the
+        // wait's ceiling, not a window — the wait ends at the transition itself.
+        let row = wait_state(
+            &mut c,
+            &mut eng,
+            "r_slow",
+            "error",
+            Duration::from_millis(PLAN_TIMEOUT_MS * 8),
+        )
+        .await?;
         ensure!(
             row.last_error.as_deref()
                 == Some("planning took longer than 1 s; simplify the definition or raise LAZYVIEW_PLAN_TIMEOUT_MS"),
             "r_slow: {row:?}"
         );
-        // While the abandoned planner still sleeps, r_fast follows its source promptly.
+        // While the abandoned planner still sleeps, r_fast follows its source promptly: the bound
+        // is the hook's own delay, not a window (see above).
         let t1 = Instant::now();
         exec(&mut c, "UPDATE orders SET status = 'held' WHERE id = 11").await?;
         loop {
@@ -42,26 +62,82 @@ fn reg_slow_planning_is_bounded() {
                 break;
             }
             ensure!(
-                t1.elapsed() < Duration::from_secs(3),
-                "r_fast not refreshed within 3 s while a planner is stuck"
+                t1.elapsed() < plan_delay,
+                "r_fast was not refreshed while a planner is stuck ({:?})",
+                t1.elapsed()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         ensure!(
-            t.elapsed() < Duration::from_secs(11),
+            t.elapsed() < plan_delay,
             "the stuck planner held the engine up ({:?})",
             t.elapsed()
         );
-        // A change to a table it reads re-plans views in error, but not this one.
+        // The control for the assertion after the trigger is driven below: a view in `error`
+        // because a table it reads has no such column IS re-planned when that table changes
+        // (`Engine::on_tables_changed`), and this is the same trigger the timed-out view must
+        // ignore. Without it, "nothing happened" would also be true of an engine that never
+        // re-plans anything. Its row is in `error` from before the ALTER, so the wait that
+        // follows tolerates `error` rather than holding it to a 5 s grace.
+        let extra = ViewSpec::new("r_extra", Kind::Incremental, "SELECT id, extra FROM orders");
+        add_definition(&mut c, &extra.definition, None).await?;
+        wait_state(&mut c, &mut eng, "r_extra", "error", t_ready()).await?;
         exec(&mut c, "ALTER TABLE orders ADD COLUMN extra INT NULL").await?;
-        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        specs.push(extra);
+        wait_ready_tolerant(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         verify(&ctx, &mut eng, &db, &specs, "after ALTER").await?;
-        // Keep the fixed sleep: nothing must happen in this window — a re-plan of the timed-out
-        // view would add a second timeout, and there is no value to poll for.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let n = eng.snapshot().plans_timed_out;
-        ensure!(n == 1, "planned again after timing out: {n} timeouts");
-        // A new definition is planned (and built) again.
+        // The timed-out definition is not planned again while it has not changed. "Nothing
+        // happens" is proven by driving the trigger, never by watching a fixed window: each round
+        // changes a table the errored views read (the DDL is the trigger that reaches them) and
+        // waits for the engine to apply up to the source position, so a pass says the engine was
+        // live and applied what it was fed — not merely that no timeout had been counted yet.
+        // A re-plan of the timed-out definition would run into `plan_timeout` again and come out
+        // as a second one (checked again at the end, by which time any attempt from the last
+        // round has had its full `plan_timeout` to be counted).
+        const DRIVES: usize = 5;
+        let mut sc = db.conn().await?;
+        for i in 1..=DRIVES {
+            let id = 100 + i as i64;
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO orders (id, customer_id, status) VALUES ({id}, 1, 'drive{i}')"
+                ),
+            )
+            .await?;
+            exec(
+                &mut c,
+                &format!("ALTER TABLE orders ADD COLUMN drv{i} INT NULL"),
+            )
+            .await?;
+            eng.wait_caught_up_progressive(&mut sc, t_catchup()).await?;
+            let s: Option<String> = typed_first(
+                &mut c,
+                &format!("SELECT status FROM r_fast WHERE id = {id}"),
+            )
+            .await?;
+            let want = format!("drive{i}");
+            ensure!(
+                s.as_deref() == Some(want.as_str()),
+                "round {i}: r_fast did not take the row the engine was just fed ({s:?}, \
+                 expected {want:?})"
+            );
+            let n = eng.snapshot().plans_timed_out;
+            ensure!(
+                n == 1,
+                "round {i} of {DRIVES}: the definition that timed out was planned again after a \
+                 change to a table it reads: {n} timeouts"
+            );
+        }
+        // A new definition is planned (and built) again. The state row of a view in `error` is
+        // left alone until the engine gets as far as writing `building` (src/engine.rs
+        // `start_next`), so it still shows the *previous* definition's error when the wait
+        // starts: a plain `wait_ready` here measured a fixed 5 s error grace from the UPDATE
+        // against a row that says nothing about the new definition, and on #449's degraded
+        // runner that write took 5 s, so the test died at UPDATE + 5.0 s exactly. The wait is
+        // the recovery itself (its patience is the engine's own progress rule), and the row is
+        // then required to carry the NEW definition's hash: the comparison is at convergence.
+        let old_hash = current_hash(&mut c, "r_slow").await?;
         exec(
             &mut c,
             "UPDATE _lazyview SET definition = 'CREATE VIEW r_slow AS SELECT id FROM orders' WHERE id = (SELECT definition_id FROM `_lazyview_state` WHERE `name` = 'r_slow' LIMIT 1)",
@@ -72,8 +148,19 @@ fn reg_slow_planning_is_bounded() {
             Kind::Incremental,
             "SELECT id FROM orders",
         ));
-        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        wait_ready_tolerant(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let now = current_hash(&mut c, "r_slow").await?;
+        ensure!(
+            now.is_some() && now != old_hash,
+            "r_slow is ready but its state row still carries the definition it was fixed from \
+             ({old_hash:?} → {now:?})"
+        );
         verify(&ctx, &mut eng, &db, &specs, "after the definition changed").await?;
+        let n = eng.snapshot().plans_timed_out;
+        ensure!(
+            n == 1,
+            "the timed-out definition was planned again during the test: {n} timeouts"
+        );
         eng.stop().await
     });
 }

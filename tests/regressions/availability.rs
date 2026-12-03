@@ -641,13 +641,26 @@ fn reg_unparseable_definition_keeps_its_table() {
                 typed_rows(&mut c, "SELECT grp, n FROM r_keep ORDER BY grp").await?;
             ensure!(now == good, "{when}: r_keep changed: {now:?} vs {good:?}");
         }
+        // The row is in `error` from the unparsable definition and stays there until the engine
+        // gets as far as writing `building` for the fixed one (src/engine.rs `start_next`), so a
+        // plain `wait_ready` here would measure its 5 s error grace against a row that says
+        // nothing about the fix — the fixed window that turned #449's shard B red at
+        // UPDATE + 5.0 s. The wait is the recovery itself, with the engine's own progress rule as
+        // its patience, and the row is then required to carry the NEW definition's hash.
+        let old_hash = current_hash(&mut c, "r_keep").await?;
         exec(
             &mut c,
             "UPDATE _lazyview SET definition = 'CREATE VIEW r_keep AS SELECT grp, COUNT(*) AS n FROM entities GROUP BY grp' WHERE id = (SELECT definition_id FROM `_lazyview_state` WHERE `name` = 'r_keep' LIMIT 1)",
         )
         .await?;
         exec(&mut c, "INSERT INTO entities VALUES (14, 2, 'new')").await?;
-        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        wait_ready_tolerant(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let now = current_hash(&mut c, "r_keep").await?;
+        ensure!(
+            now.is_some() && now != old_hash,
+            "r_keep is ready but its state row still carries the definition it was fixed from \
+             ({old_hash:?} → {now:?})"
+        );
         verify(
             &ctx,
             &mut eng,
