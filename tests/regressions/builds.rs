@@ -671,3 +671,91 @@ fn reg_rebuild_hand_off_survives_a_crash() {
         eng.stop().await
     });
 }
+
+/// #511: a build in flight holds the floor at its own read, so the reported position CANNOT move
+/// while it runs — and the stall bound is not one build's length (36.6 s measured for the 28 first
+/// builds of a soak together, 38 s for one Full rebuild with its swap). Here the hooks make the
+/// bound 1 s and the two first builds outlast it fifteen times over, with the source writing so
+/// the reader runs ahead of a position that cannot move: the run must stay quiet. What was red was
+/// exactly this line at startup — `the reported position has not advanced …: a build in flight of
+/// a version that is not live yet` — counted as an unexpected WARN by the soak's §4
+/// (`tests/common/soakcheck.rs`). The bound's own side, a stall that is real, is the deterministic
+/// gate in `src/engine.rs` (`a_position_held_by_a_running_build_is_not_a_stall`).
+#[test]
+fn reg_no_stall_warn_while_a_build_holds_the_floor() {
+    scenario("reg_stall_build", |ctx| async move {
+        let mut specs = vec![ViewSpec::new(
+            "r_fast",
+            Kind::Incremental,
+            "SELECT id, status FROM orders",
+        )];
+        let ov = [
+            ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1000"),
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*hold_floor*/:15000"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_stall_build", &[], &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        // The two views whose first builds sleep, added to a running engine: each holds the
+        // floor at the read it started from, and the engine's own writes (the shadow tables,
+        // the state rows) plus the inserts below carry the reader past it. The marker is a
+        // comment, so the server still parses the definition.
+        let slow = [
+            ViewSpec::new(
+                "r_slow1",
+                Kind::Incremental,
+                "SELECT id, customer_id, status FROM orders /*hold_floor*/",
+            ),
+            ViewSpec::new(
+                "r_slow2",
+                Kind::Incremental,
+                "SELECT id, name, note FROM customers /*hold_floor*/",
+            ),
+        ];
+        for spec in &slow {
+            add_definition(&mut c, &spec.definition, None).await?;
+            specs.push(spec.clone());
+        }
+        // Deterministic gate that the builds really are in flight (no observation window): the
+        // state row says `building`, and the sleep that followed it is fifteen of these bounds.
+        wait_state(
+            &mut c,
+            &mut eng,
+            "r_slow1",
+            "building",
+            Duration::from_secs(10),
+        )
+        .await?;
+        for i in 0..4 {
+            exec(
+                &mut c,
+                &format!("INSERT INTO orders VALUES ({}, {i}, 'new')", 100 + i),
+            )
+            .await?;
+        }
+        // The line the fix must never print, searched in this engine's own log (one file per start,
+        // `Ctx::start_engine`), read forward from its first byte so no volume of later lines can
+        // hide it (`engineproc::first_line_with`, issue #438).
+        let stall_line = |eng: &Engine| -> Option<String> {
+            let mut from = 0u64;
+            engineproc::first_line_with(&eng.log_path, "has not advanced for", &mut from)
+        };
+        if let Some(line) = stall_line(&eng) {
+            bail!("the position-stall WARN fired while the builds were in flight: {line}");
+        }
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after first builds that outlasted the stall bound",
+        )
+        .await?;
+        // And read the whole log again once the run is over: the builds are done, so anything the
+        // engine printed about a stalled position — during the builds or after them — is here.
+        if let Some(line) = stall_line(&eng) {
+            bail!("the position-stall WARN fired by the end of the run: {line}");
+        }
+        eng.stop().await
+    });
+}

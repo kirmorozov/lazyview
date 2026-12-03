@@ -214,6 +214,11 @@ pub struct Config {
     /// Test hook `LAZYVIEW_TEST_BUILD_DELAY=<marker>:<ms>`: a build of a definition whose text
     /// contains `marker` first sleeps that long, after it took its build slot.
     pub test_build_delay: Option<(String, Duration)>,
+    /// Test hook `LAZYVIEW_TEST_FLOOR_STALL_MS=<ms>`: the bound of the reported-position stall
+    /// report (`Engine::report_floor_stall`, `FLOOR_STALL_WARN`) instead of 30 s, so a test can
+    /// watch a stall mature — or prove that one never matures while a build holds the floor
+    /// (#511) — without waiting half a minute for the engine's clock.
+    pub test_floor_stall_ms: Option<u64>,
     /// Test hook `LAZYVIEW_TEST_BUILD_HOLD_BYTES=<bytes>`: the byte budget of changes buffered
     /// for building versions instead of the budget the total gave it (see `Engine::hold_for_builds`).
     pub test_build_hold_bytes: Option<usize>,
@@ -646,6 +651,7 @@ impl Config {
             plan_timeout: Duration::from_millis(num("LAZYVIEW_PLAN_TIMEOUT_MS", 10_000)?.max(1)),
             test_plan_delay: marker_delay("LAZYVIEW_TEST_PLAN_DELAY")?,
             test_build_delay: marker_delay("LAZYVIEW_TEST_BUILD_DELAY")?,
+            test_floor_stall_ms: Some(num("LAZYVIEW_TEST_FLOOR_STALL_MS", 0)?).filter(|&v| v > 0),
             test_build_hold_bytes,
             test_lag_hold_bytes,
             test_lag_target_bytes,
@@ -1213,9 +1219,10 @@ mod tests {
                 c.test_build_delay.clone(),
                 c.test_build_hold_bytes,
                 c.test_lag_hold_bytes,
-                c.test_lag_build_hold_bytes
+                c.test_lag_build_hold_bytes,
+                c.test_floor_stall_ms
             ),
-            (None, None, None, None)
+            (None, None, None, None, None)
         );
         let c = cfg(&[
             ("LAZYVIEW_DSN", "x"),
@@ -1225,6 +1232,7 @@ mod tests {
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1700000"),
             ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "32"),
             ("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "4096"),
+            ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1500"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_SWAP_LOCK_WAIT_S", "3"),
         ])
@@ -1242,6 +1250,16 @@ mod tests {
         );
         assert_eq!(c.test_build_hold_bytes, Some(1_700_000));
         assert_eq!(c.test_lag_hold_bytes, Some(32));
+        // The stall bound, in ms, and `None` for a build that sets 0: the hook is there to
+        // shorten a wait a test would rather not sit through (#511), not to disable the line.
+        assert_eq!(c.test_floor_stall_ms, Some(1500));
+        assert_eq!(
+            cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_FLOOR_STALL_MS", "0")])
+                .unwrap()
+                .test_floor_stall_ms,
+            None
+        );
+        assert!(cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_FLOOR_STALL_MS", "x")]).is_err());
         for bad in ["250", ":250", "m:x"] {
             assert!(
                 cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_PLAN_DELAY", bad)]).is_err(),
