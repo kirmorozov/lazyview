@@ -29,6 +29,41 @@ tokio-postgres-rustls = { version = "0.14", default-features = false, features =
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "1.0"
+# PostgreSQL as a SOURCE: the logical-replication transport (`src/pgsrc/transport.rs`, issue #57,
+# PR S2a). `tokio-postgres` above has no walsender support at all — no `CopyBoth`, no
+# `START_REPLICATION` — so reading a slot needs a replication client. Chosen over `pg_walstream`
+# with proof on a live PG 16.15 (`tmp/out/lvs-pgsrc/client/report.md`: the slot streamed
+# XLogData, a standby status update moved `confirmed_flush_lsn` 0/1A7D868 → 0/1A7DA00), and
+# pinned exactly because it is a one-maintainer crate (90 stars, MSRV 1.88, 0 `unsafe` in `src/`):
+# an upgrade is our decision, never a resolver's. Of the crate's own `default` set (`tls-rustls`,
+# `scram`) only `scram` is taken: it is what authenticates the server (the crate speaks trust,
+# `password` and SCRAM-SHA-256 only — no md5, no PAM). Its payload is a `bytes::Bytes`, so `bytes`
+# is named below as a direct dependency: `transport::Event::Data` hands that handle to the caller,
+# no copy.
+# `tls-rustls` is refused on purpose, and `default-features = false` is what keeps it out — it is
+# not a size preference, it is a correctness one (CI run 46887816894, all three MySQL-family
+# shard-D cells): the crate declares `tokio-rustls = "0.26"` with THAT crate's defaults, and the
+# rustls 0.23 defaults are `aws_lc_rs`, so this one feature unified a second crypto provider onto
+# the single rustls unit our ring pins share (`mysql_async`'s `ring` above, `tokio-postgres-rustls`'s
+# `ring`; `tokio-postgres-rustls` itself asks for `tokio-rustls` with `default-features = false`,
+# so pgwire is the only source of the request). rustls then refuses to pick between two providers
+# and every `mysql_async` TLS handshake panics in `crypto/mod.rs` — "Could not automatically
+# determine the process-level CryptoProvider from Rustls crate features" — because that path calls
+# `CryptoProvider::get_default()` instead of building its own config. Our own target TLS is
+# unaffected (it builds an explicit ring `ClientConfig`), which is why only the binlog TLS test
+# showed it. Taking the feature as the S2a first draft did would have broken MySQL-family TLS in
+# production. And the transport does not need it: it speaks plaintext and refuses an `sslmode=` DSN
+# by name instead of downgrading (`src/pgsrc/transport.rs`,
+# `a_dsn_that_asks_for_tls_is_refused_not_downgraded`), and the one TLS call it makes is
+# `cfg.tls.mode.requires_tls()`, which the crate keeps outside the feature's `cfg` gate. When the
+# transport grows TLS, the feature comes back as a decision with the provider question settled the
+# same way `PgConn::connect` settles it above — an explicit provider, never the process default.
+pgwire-replication = { version = "=0.5.0", default-features = false, features = ["scram"] }
+# Named for one type: the replication crate's XLogData payload is a `bytes::Bytes`, and
+# `src/pgsrc/transport.rs` passes that handle to the caller instead of copying it (owner rule: no
+# allocation per event beyond what the crate hands us). The version already in `Cargo.lock`
+# (through `tokio-util`), so the lock does not move — the `tonic` precedent above.
+bytes = "1"
 sqlparser = { version = "0.64", features = ["visitor"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "net", "io-util"] }
 futures-util = "0.3"
