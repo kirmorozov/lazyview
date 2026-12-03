@@ -1268,6 +1268,32 @@ fn building_floor(s: &Slot) -> Option<&Position> {
     (!routine).then_some(&n.started)
 }
 
+/// Whether the view that holds the floor has a build **still coming**: its task has not finished
+/// and its report has not arrived (`Next::done`). A still position behind such a build is not a
+/// stall (#511) — the floor it holds, the build's own read for a version that is not live yet and
+/// the live version's buffer for the routine rebuild, cannot move until that build reports and
+/// swaps, so the line would say "nothing is coming" while something is. Measured on 2026-12-03:
+/// the 28 first builds of `reg_cascade_refusal_seed_replay` took 36.6 s together on mariadb123
+/// against a 30 s bound, and one Full rebuild with its swap took 38 s on a loaded host; both read
+/// as an unexpected WARN in the soak's §4 (`tests/common/soakcheck.rs`).
+///
+/// What is left to report is what the line was written for: a flush that never completes
+/// ([`FloorPin::LiveSince`], [`FloorPin::Dedup`], [`FloorPin::Lookback`]), a rebuild that was
+/// never claimed for a change the live table misses ([`FloorPin::Stale`] with no `next`), a
+/// whole-view debt whose catch-up build was never claimed ([`FloorPin::Lag`] with `all` and no
+/// `next` behind it), and a build whose report went missing — a task that is over with `done`
+/// still `None` has stopped making progress, which is the state [`Engine::lost_build_report`]
+/// escalates. What a running build still has to do is bounded by its own statement timeouts and
+/// by the byte budget that drops a catch-up attempt, and each of those reports itself. Only the
+/// pinned view's own slot is asked: a build of another view explains nothing about this one.
+fn a_build_is_coming(slots: &[Slot], def_id: u64) -> bool {
+    slots
+        .iter()
+        .find(|s| s.def_id == def_id)
+        .and_then(|s| s.next.as_ref())
+        .is_some_and(|n| n.done.is_none() && !n.task.is_finished())
+}
+
 /// Pins a slot's `stale_since` (`stale`) at `since`: the live table misses a change from there on
 /// that no buffer of the live version covers any more. Lowered, never raised, so an older miss
 /// keeps its position. Both floors read the pin ([`floor_pins_of`]), and only the swap of a
@@ -10196,6 +10222,16 @@ impl Engine {
         }
     }
 
+    /// The bound of [`Self::report_floor_stall`]: [`FLOOR_STALL_WARN`], or what the test hook
+    /// `LAZYVIEW_TEST_FLOOR_STALL_MS` names — a test that has to see a stall mature, or to prove
+    /// that one never matures while a build holds the floor, waits on its own clock instead of
+    /// half a minute of the engine's (#511).
+    fn floor_stall_bound(&self) -> Duration {
+        self.cfg
+            .test_floor_stall_ms
+            .map_or(FLOOR_STALL_WARN, Duration::from_millis)
+    }
+
     /// A reported position that stops moving is the one failure `/stats` cannot explain: it
     /// prints the number, never the reason. Once the reader is ahead of the published position
     /// and that has not closed for [`FLOOR_STALL_WARN`], name the pin — which view, which target,
@@ -10204,7 +10240,12 @@ impl Engine {
     /// `applied` that does not move) and want different answers; on 2026-11-27 three CI reds of
     /// the "a target never catches up" family were argued from a position and nothing else.
     ///
-    /// At most one pass over the slots per second, and one line per minute of a continuing stall
+    /// A build of the pinned view that is still running is none of those answers: the position
+    /// cannot move while the build holds the floor, so the line keeps silent for as long as the
+    /// build is coming ([`a_build_is_coming`], #511).
+    ///
+    /// At most one pass over the slots per second for the floor (plus the short look
+    /// [`a_build_is_coming`] takes for one `Next`), and one line per minute of a continuing stall
     /// (the `floor_held` and `floor_warned_at` latches), so it is never per event and never per
     /// tick. The counters stay the alerting signal (`/livez`'s beat, `lag_over_budget`); this is
     /// the diagnosis an operator or a CI log reads once something is already wrong.
@@ -10214,10 +10255,39 @@ impl Engine {
         }
         self.floor_checked = Instant::now();
         let read = self.boundary.to_position();
-        let floor = self.pending_floor(false);
-        if floor >= read {
+        // The floor and its witness in the same pass: `floor_pin_of` keeps only the pins below the
+        // read position, so its `None` is exactly the `pending_floor(false) >= read` this used to
+        // ask first — the floor still costs one pass over the slots per second.
+        let Some((pin, floor)) =
+            floor_pin_of(&read, &self.slots, |id| self.dedup.pinned(id), false)
+        else {
             // Nothing read is unapplied: the engine publishes everything it has, the one state in
             // which a still position means nothing is wrong (an idle engine over a quiet source).
+            self.floor_held = None;
+            self.floor_warned_at = None;
+            return;
+        };
+        // What the line names, taken now and by reference: the pins borrow `self.slots` and the
+        // latches below want `&mut self`. Nothing is formatted here — the strings are worth
+        // building only for a line that is really printed, so they stay below the two bounds.
+        let def_id = pin.def_id();
+        let lag_target = match &pin {
+            FloorPin::Lag { target, .. } => Some(*target),
+            _ => None,
+        };
+        // #511: while a build of the view that holds the floor is running, something IS coming.
+        // The floor it holds — the build's own read for a version that is not live yet, the live
+        // version's buffer for the routine rebuild — cannot move until that build reports and
+        // swaps, so the bound was never one build's length: the 28 first builds of
+        // `reg_cascade_refusal_seed_replay` took 36.6 s together on mariadb123 and one Full
+        // rebuild with its swap took 38 s on a loaded host, and every one of those printed this
+        // line and cost the soak its §4. Nothing is latched here either: a position that stopped
+        // because of the build has no stall to report, and one that outlives it starts its clock
+        // from the second the build's excuse is gone.
+        if a_build_is_coming(&self.slots, def_id) {
+            // Both latches go with the excuse: the position gets its own 30 s once the build is
+            // over, which is what covers the bounded step after a report — the swap, waiting for
+            // its metadata lock — instead of naming it a stall the second the build reports.
             self.floor_held = None;
             self.floor_warned_at = None;
             return;
@@ -10225,7 +10295,7 @@ impl Engine {
         let now = Instant::now();
         match &self.floor_held {
             Some((at, since)) if *at == floor => {
-                if *since + FLOOR_STALL_WARN > now {
+                if *since + self.floor_stall_bound() > now {
                     return;
                 }
                 if self
@@ -10242,22 +10312,18 @@ impl Engine {
                 return;
             }
         }
-        let Some((pin, at)) = floor_pin_of(&read, &self.slots, |id| self.dedup.pinned(id), false)
-        else {
-            return;
-        };
         let view = self
             .slots
             .iter()
-            .find(|s| s.def_id == pin.def_id())
+            .find(|s| s.def_id == def_id)
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        let target = match pin {
-            FloorPin::Lag { target, .. } => target.to_string(),
-            _ => self
+        let target = match lag_target {
+            Some(target) => target.to_string(),
+            None => self
                 .slots
                 .iter()
-                .find(|s| s.def_id == pin.def_id())
+                .find(|s| s.def_id == def_id)
                 .and_then(|s| s.live.as_ref())
                 .and_then(|l| {
                     l.lag
@@ -10276,11 +10342,11 @@ impl Engine {
         let why = self
             .slots
             .iter()
-            .position(|s| s.def_id == pin.def_id())
+            .position(|s| s.def_id == def_id)
             .map(|i| self.slot_witness(i))
             .unwrap_or_default();
         let held = now.duration_since(self.floor_held.as_ref().expect("just latched").1);
-        warn!(view = %view, target = %target, since = %at, read = %read, held_s = held.as_secs(),
+        warn!(view = %view, target = %target, since = %floor, read = %read, held_s = held.as_secs(),
               why = %why,
               "the reported position has not advanced for {}s: {}",
               held.as_secs(),
@@ -15879,8 +15945,12 @@ const LAG_MAX_FAILURES: u32 = 5;
 
 /// How long the reported position may stand still while the reader is ahead of it before the
 /// engine says *why* ([`Engine::report_floor_stall`]). Well past any bounded wait the engine
-/// itself takes — a connect cycle, a statement timeout, one build — so the line means "something
-/// is owed and nothing is coming", not "the engine is busy".
+/// itself takes — a connect cycle, a statement timeout — so the line means "something is owed and
+/// nothing is coming", not "the engine is busy". It is NOT one build's length and does not try to
+/// be: a build holds the floor at its own read for as long as it runs (36.6 s measured for the 28
+/// first builds of a soak together, 38 s for one Full rebuild with its swap), and a stall check
+/// that fired during it only cried wolf (#511) — [`a_build_is_coming`] is what keeps this line for
+/// the waits it describes.
 const FLOOR_STALL_WARN: Duration = Duration::from_secs(30);
 
 /// One target of a build, with the ownership checks it needs there.
@@ -18403,6 +18473,172 @@ mod tests {
         assert!(
             floor_pin_of(&boundary, &slots, |_| None, false).is_none(),
             "a position at the reader's head is not a stall"
+        );
+    }
+
+    /// #511: one stopped position, seen from the states of the view that holds it. A build still
+    /// running is the one that is not a stall — the floor it holds cannot move until that build
+    /// reports and swaps — and the rest are exactly what the line was written for: a flush that
+    /// never completes, a whole-view debt whose catch-up was never claimed, a build whose report
+    /// went missing, and a stalled view whose neighbour happens to be building. `Engine` is built
+    /// by `run`, not by a test, so what a test reaches is this decision; the latch and the WARN
+    /// line read nothing else.
+    #[test]
+    fn a_position_held_by_a_running_build_is_not_a_stall() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let boundary = pos("binlog.000009", 500);
+        // A runtime kept alive for the tasks these versions carry: a runtime drops the tasks it
+        // spawned once it goes, and a dropped task reads as one that is OVER — which is what
+        // `idle_task`'s handle is, the build whose task came back without its report.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime for a build that is still running");
+        let running = || rt.spawn(async { std::future::pending::<()>().await });
+        let report = || Built {
+            layout: layout(),
+            failed: Vec::new(),
+            swapped: vec!["t1".to_string()],
+            lock_wait: Vec::new(),
+            cache: crate::cascade::Cache::default(),
+            refused: Vec::new(),
+        };
+
+        // A build of a version that is not live yet, still running: the position stops at its
+        // read, and warning there is what cost the soak its §4.
+        let mut n = next(&p, pos("binlog.000004", 90), None);
+        n.task = running();
+        let slots = [slot(None, Some(n))];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::Building {
+                def_id: 7,
+                catch_up: false
+            }),
+            "the pin still names the build, for the line that would follow it"
+        );
+        assert!(
+            a_build_is_coming(&slots, 7),
+            "a build still running is something coming"
+        );
+
+        // Its task over and its report never arrived: the build stopped making progress, so a
+        // position frozen behind it is the stall worth naming (`lost_build_report` escalates it).
+        let slots = [slot(None, Some(next(&p, pos("binlog.000004", 90), None)))];
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a task over with no report is not coming"
+        );
+
+        // The report came and the swap did not: the witness's `build_done=true`, a state an
+        // operator has to be told about.
+        let mut n = next(&p, pos("binlog.000004", 90), None);
+        n.done = Some(Ok(report()));
+        let slots = [slot(None, Some(n))];
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a build that reported is not coming"
+        );
+
+        // A target owed the whole view whose catch-up build was never claimed: no `next` at all,
+        // so nothing is coming and the line is the only thing that says so.
+        let owed = |l: &mut Version| {
+            let mut g = lag(("binlog.000005", 100), false);
+            g.all = true;
+            l.lag = [("t1".to_string(), g)].into_iter().collect();
+        };
+        let mut l = live(&p, false, Some(pos("binlog.000008", 480)));
+        owed(&mut l);
+        let slots = [slot(Some(l), None)];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::Lag {
+                def_id: 7,
+                target: "t1",
+                all: true
+            }),
+            "the whole-view debt, not a units wait"
+        );
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a catch-up never claimed is not coming"
+        );
+
+        // The same debt with its catch-up build running now: the floor is still the debt's, and
+        // the debt is being paid one read at a time.
+        let mut l = live(&p, false, Some(pos("binlog.000008", 480)));
+        owed(&mut l);
+        let mut n = next(&p, pos("binlog.000005", 120), None);
+        n.catch_up = true;
+        n.task = running();
+        let slots = [slot(Some(l), Some(n))];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::Lag {
+                def_id: 7,
+                target: "t1",
+                all: true
+            }),
+            "a catch-up builds the live plan, so the debt stays the floor (#508's `building_floor`)"
+        );
+        assert!(
+            a_build_is_coming(&slots, 7),
+            "the catch-up is running: the position moves when it swaps"
+        );
+
+        // A flush that never completes: the live version's own buffer, no build in the slot.
+        let slots = [slot(
+            Some(live(&p, false, Some(pos("binlog.000004", 400)))),
+            None,
+        )];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "the buffer the live version owes its table"
+        );
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a flush that never completes is the stall the line is for"
+        );
+
+        // The same flush stalled behind the ROUTINE rebuild of its own view — the other shape of
+        // the red: a routine build adds no pin of its own, but its report and its swap are what
+        // the position waits for, and both run in its task.
+        let mut n = next(&p, pos("binlog.000004", 410), None);
+        n.task = running();
+        let slots = [slot(
+            Some(live(&p, false, Some(pos("binlog.000004", 400)))),
+            Some(n),
+        )];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "the routine build holds no floor of its own"
+        );
+        assert!(
+            a_build_is_coming(&slots, 7),
+            "and yet the position waits on that build"
+        );
+
+        // A neighbour's build is no excuse: this view's flush stalled while ANOTHER view builds,
+        // which is the state the line exists to name.
+        let other = Arc::new(plan("CREATE VIEW w AS SELECT i.id FROM items i"));
+        let mut n = next(&other, pos("binlog.000004", 410), None);
+        n.task = running();
+        let mut slots = vec![slot(
+            Some(live(&p, false, Some(pos("binlog.000004", 400)))),
+            None,
+        )];
+        let mut neighbour = slot(None, Some(n));
+        neighbour.def_id = 8;
+        slots.push(neighbour);
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "this view's buffer is the lower pin"
+        );
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a build of another view explains nothing about this one"
         );
     }
 
