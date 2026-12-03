@@ -26,6 +26,9 @@ pub struct ParsedDef {
     /// rendering is what the RED-TEST list probes). The last field on purpose: the probe reads the
     /// declaration *after* the query, as the script is written.
     pub decls: Vec<Decl>,
+    /// The follow-up statements the view does not take ([`RefusedDecl`]): refused one by one, so
+    /// the view itself still parses and is maintained without them.
+    pub refused: Vec<RefusedDecl>,
 }
 
 /// A definition script as the view's own statement and its follow-up statements (#278). A
@@ -51,6 +54,33 @@ pub fn body_hash(def: &str) -> Result<String> {
     } else {
         body.as_str()
     }))
+}
+
+/// Whether two definitions carry the same own statement — the first, as [`body_hash`] reads it:
+/// trimmed, without the `;` that ends it (#471). A change of the follow-up declarations alone,
+/// or of the `;` after a one-statement definition, is not a change of the view. A definition
+/// that does not split is never the same as another.
+pub fn same_body(a: &str, b: &str) -> bool {
+    matches!((script(a), script(b)), (Ok((x, _)), Ok((y, _))) if x == y)
+}
+
+/// The hashes the own statement of `def` may have been saved under (#471), the hash it has now
+/// ([`body_hash`]) first. [`body_hash`] keeps a one-statement definition whole, its `;`
+/// included, and takes the statement alone once follow-up statements are appended, so the same
+/// statement is saved as `X` or as `X;`: a definition that gained or lost its declarations while
+/// the engine was stopped still names the table it was built for. The forms: the hash now, the
+/// statement alone, and the text up to its `;` as written (the one-statement definition a
+/// declaration was appended to).
+pub fn body_hashes(def: &str) -> Vec<String> {
+    let mut out = vec![body_hash(def).unwrap_or_else(|_| definition_hash(def))];
+    let alone = script(def).ok().map(|(body, _)| definition_hash(&body));
+    let ended = super::decls::first_statement_terminated(def).map(|t| definition_hash(&t));
+    for h in alone.into_iter().chain(ended) {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
 }
 
 /// The hash of a definition's follow-up statements alone (#278): what a view's slot compares
@@ -265,8 +295,9 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
     };
     let name = parts.pop().unwrap();
     // #278 (D1): the rest of the script is the view's follow-up statements — the declarations.
-    // Each is refused here, at parse, if it is not one of the two forms the grammar allows (E8).
-    let mut decls: Vec<Decl> = Vec::new();
+    // Each is refused here, at parse, if it is not one of the two forms the grammar allows (E8);
+    // a refused declaration is that statement's failure, never the view's (owner 2026-12-01).
+    let mut parsed: Vec<(String, Result<Decl>)> = Vec::new();
     for s in super::decls::split_statements(def)?
         .into_iter()
         .skip(1)
@@ -281,13 +312,10 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         if !(up.starts_with("CREATE ") || up.starts_with("ALTER ")) {
             bail!("the definition contains {statements} statements: {SINGLE_SELECT}");
         }
-        decls.push(
-            super::decls::parse_decl(&s)
-                .with_context(|| format!("the follow-up statement `{s}`"))?,
-        );
+        let d = super::decls::parse_decl(&s);
+        parsed.push((s, d));
     }
-    let cols = super::decls::view_columns(&query, &decls);
-    super::decls::check(&name, &cols, &decls)?;
+    let (decls, refused) = super::decls::accept(&name, &query, parsed);
     Ok(ParsedDef {
         schema: parts.pop(),
         name,
@@ -298,6 +326,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         item_sql,
         id_outputs: Vec::new(),
         decls,
+        refused,
     })
 }
 
