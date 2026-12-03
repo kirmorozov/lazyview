@@ -229,6 +229,46 @@ pub(crate) fn snapshot_position_is_watermark() -> bool {
 /// The position the source session's consistent snapshot includes: one transaction read at
 /// REPEATABLE READ, committed whatever the status read did. `fail_first`/`try_no` are the
 /// engine's snapshot-failure test hook (decision 4): a transient, non-connection failure.
+/// MariaDB's capabilities, as its own server code answers them (issue #57), stated here the way
+/// [`mysql::caps`] states the MySQL family's. Most answers are MySQL's — the same binlog layout,
+/// the same storage-engine behaviour for a cascade, the same DDL and `TRUNCATE` statements — and
+/// each one is repeated rather than read from there because it is this server's code that does
+/// it: an answer that stops being MySQL's changes this function alone.
+pub(crate) fn caps() -> SourceCaps {
+    SourceCaps {
+        // Its prepared-statement cache keeps answering from the old plan after a DDL, so a read
+        // is prepared for this execution instead.
+        fresh_snapshot: true,
+        // No JSON cast type to cast a parameter to.
+        json_cast: false,
+        // `GENERATION_EXPRESSION` comes back as the plain SQL it stands for.
+        sql_generation_expressions: true,
+        // Binlog files are purged here too.
+        cursor_purgeable: true,
+        // FULL is what its preflight demands, and a FULL UPDATE or DELETE image carries the
+        // whole old row (the generated columns of some releases aside, which is
+        // `generated_in_image`'s question, not this one).
+        old_image: true,
+        // Same storage engine, same answer: a cascade writes no rows for the parent.
+        cascades_logged: false,
+        // `TRUNCATE TABLE` is a DDL statement in its binlog as well.
+        truncate_logged: true,
+        // Every DDL is a QUERY event.
+        ddl_in_stream: true,
+        // Its binlog logs a transaction as prepared too: `Item::XaStart` comes from its GTID event
+        // flagged as a prepared XA (stream.rs's `MARIA_GTID` arm) and [`crate::source::mysql`]
+        // reads the `XA_PREPARE_LOG_EVENT` MariaDB writes for `XA PREPARE`, so an unresolved
+        // prepared transaction holds the saved position back here exactly as it does on MySQL.
+        two_phase: true,
+        // Its FULL images are not a guarantee for the table's generated columns: the releases
+        // [`crate::source::MEASURED_BASE_ONLY`] measures leave every one of them out, STORED
+        // included, and a VIRTUAL column is never in an image at all.
+        generated_in_image: false,
+        // Set by the connect probe, never here.
+        gtid: false,
+    }
+}
+
 /// The fence of the flavors whose `Flavor::snapshot_position_is_watermark` answers `true`
 /// (MariaDB, [`snapshot_position_is_watermark`] below); `Ok(None)`: the server reports no
 /// position, so it rules itself out (e.g. MySQL Community).

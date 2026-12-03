@@ -3830,7 +3830,23 @@ impl Engine {
         // reading past the first of them cannot be served by the core, whose consumer indexes
         // an image by catalog position: `Dedup::layout_refusal` keeps such a plan on the
         // viewplan executor, which reads the images through the reader's image map.
-        dedup.set_image_layouts(source::image_layouts(info.flavor, &info.version));
+        // The capabilities are chosen here, once (`Flavor::detect`), because the layouts are one
+        // of their answers: a source that writes its generated columns into the row image
+        // (`SourceCaps::generated_in_image`) has the full-catalog layout only, whatever its
+        // flavor measured, so the reader's image map and the refused-layout guard have nothing to
+        // reconcile. Nothing else about a row event reads a flag, and none of this is per event.
+        let caps = info.flavor.detect();
+        let image_layouts: &'static [source::Skip] = if caps.generated_in_image {
+            &[source::Skip::None]
+        } else {
+            source::image_layouts(info.flavor, &info.version)
+        };
+        let refused_layout = if caps.generated_in_image {
+            None
+        } else {
+            source::refused_layout(info.flavor, &info.version)
+        };
+        dedup.set_image_layouts(image_layouts);
         // The lag bound's policy travels to the executor with the other budgets: the arm
         // `LAZYVIEW_LAG_OVER_BUDGET` names, what ONE target behind may hold, and how long the
         // engine holds a behind target's keys at all. The binlog reader loop has no branch on it
@@ -3856,10 +3872,10 @@ impl Engine {
             own_defs: (defs_schema.clone(), meta::DEFS.to_string()),
             defs_schema,
             flavor: info.flavor,
-            caps: info.flavor.detect(),
+            caps,
             server_version: info.version.clone(),
-            image_layouts: source::image_layouts(info.flavor, &info.version),
-            refused_layout: source::refused_layout(info.flavor, &info.version),
+            image_layouts,
+            refused_layout,
             src,
             meta: meta_conn,
             targets,
@@ -4394,11 +4410,19 @@ impl Engine {
                 }
             }
         }
-        // Parents of cascading foreign keys (their changes cascade without binlog rows).
-        let mut queue: Vec<(TableRef, usize)> = infos
-            .values()
-            .flat_map(|i| i.cascades.iter().map(|f| (f.parent.clone(), 0)))
-            .collect();
+        // Parents of cascading foreign keys: this family logs no rows for a cascade
+        // (`SourceCaps::cascades_logged` = false), so the plan cannot trace one without the
+        // parent's own layout and every parent of the view's tables is read here. A source that
+        // logs the cascaded rows answers `true` and needs no parent preload: the child's rows
+        // carry the change, which is what the flag is for.
+        let mut queue: Vec<(TableRef, usize)> = if self.caps.cascades_logged {
+            Vec::new()
+        } else {
+            infos
+                .values()
+                .flat_map(|i| i.cascades.iter().map(|f| (f.parent.clone(), 0)))
+                .collect()
+        };
         while let Some((t, depth)) = queue.pop() {
             if infos.contains_key(&t) || depth > 8 {
                 continue;
@@ -6242,6 +6266,11 @@ impl Engine {
             }
         }
         self.routes = routes.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+        // A source that logs no whole old row (`SourceCaps::old_image`) can never answer an
+        // `Alias` feed's unit keys from an UPDATE's images: the routes that would read them are
+        // answered by the whole-view refresh instead (`TableNeed::units`). Read once per rebuild,
+        // never per event; this family logs FULL images, so every route keeps what it computed.
+        let old_image = self.caps.old_image;
         self.route_need = needs
             .into_iter()
             .map(|(k, a)| {
@@ -6249,7 +6278,11 @@ impl Engine {
                     k,
                     Arc::new(TableNeed {
                         reads: a.reads,
-                        units: a.units.into_boxed_slice(),
+                        units: if old_image {
+                            a.units.into_boxed_slice()
+                        } else {
+                            a.units.iter().map(|_| None).collect()
+                        },
                         omittable: a.omittable.flatten(),
                         refused: a
                             .refused
@@ -7974,7 +8007,14 @@ impl Engine {
                 self.persist_needed = true;
                 let effects = crate::ddl::statement_effects(&query, &schema);
                 let tables = effects.tables;
-                if !tables.is_empty() {
+                // Two of the six flags decide what a statement means here. A source that logs no
+                // DDL in its stream (`SourceCaps::ddl_in_stream`) has nothing to reconcile a
+                // layout against — its per-flush catalog re-check is where a change of shape is
+                // found — and one whose emptied table arrives as a message of its own
+                // (`SourceCaps::truncate_logged`) is never asked the keyword, because its
+                // statements never name it. This family logs both as QUERY events, so both flags
+                // read `true` and the arm runs exactly as it did; neither is read per row event.
+                if !tables.is_empty() && self.caps.ddl_in_stream {
                     tracing::trace!(%query, "statement affects tables {tables:?}");
                     // C-01 (#7): a DDL boundary — a layout reconciled against the
                     // old catalog must never be applied to the new one; the next
@@ -7990,7 +8030,9 @@ impl Engine {
                     }
                     self.on_tables_changed(&tables, effects.rows_kept, &before)
                         .await;
-                    if first_keyword(&query).eq_ignore_ascii_case("TRUNCATE") {
+                    if self.caps.truncate_logged
+                        && first_keyword(&query).eq_ignore_ascii_case("TRUNCATE")
+                    {
                         self.on_view_table_lost(&tables, &before, "truncated");
                     } else if !effects.dropped.is_empty() {
                         // Only removed tables: `DROP INDEX … ON t` names `t` but leaves it.
@@ -14412,6 +14454,9 @@ impl Engine {
         // rows sit in memory and a source read cannot see them, so the save waits for the cursor
         // before them and a restart re-reads the transaction. One that has been prepared for
         // longer than `XA_PIN_MAX` is reported once and stops holding the position back.
+        // A source that never logs a transaction as prepared (`SourceCaps::two_phase`) has no
+        // hold of this kind to wait for: nothing can reach `xa_pending`, so the scan runs only
+        // where a PREPARE exists at all. Once per save, never per event.
         let mut unresolved: Option<Position> = None;
         let mut hold = |start: &Cursor| {
             if start.is_some() {
@@ -14421,18 +14466,20 @@ impl Engine {
                 }
             }
         };
-        for (xid, xa) in self.xa_pending.iter_mut() {
-            if !xa.start.is_some() {
-                continue;
-            }
-            if xa.prepared_at.elapsed() > XA_PIN_MAX {
-                if !xa.unpinned {
-                    xa.unpinned = true;
-                    warn!(%xid, start = %xa.start, "XA transaction prepared over {XA_PIN_MAX:?} ago is still unresolved; the saved position no longer waits for it (if it commits after a restart, every view is rebuilt)");
+        if self.caps.two_phase {
+            for (xid, xa) in self.xa_pending.iter_mut() {
+                if !xa.start.is_some() {
+                    continue;
                 }
-                continue;
+                if xa.prepared_at.elapsed() > XA_PIN_MAX {
+                    if !xa.unpinned {
+                        xa.unpinned = true;
+                        warn!(%xid, start = %xa.start, "XA transaction prepared over {XA_PIN_MAX:?} ago is still unresolved; the saved position no longer waits for it (if it commits after a restart, every view is rebuilt)");
+                    }
+                    continue;
+                }
+                hold(&xa.start);
             }
-            hold(&xa.start);
         }
         if let Some((_, xa)) = &self.xa_current {
             hold(&xa.start);
