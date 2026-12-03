@@ -6,7 +6,7 @@
 //!   the background into shadow tables. Changes arriving meanwhile are buffered for it, applied
 //!   once the build finishes, and then the shadow is swapped in atomically (`RENAME TABLE`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
@@ -1512,6 +1512,10 @@ struct Next {
     /// way while the user appended a declaration created its shadow table without it, so the swap
     /// owes an online ALTER rather than a `ready` row (#278, E4).
     decl_hash: String,
+    /// The declarations the build's targets refused (#278, [`Built::refused`]): recorded once the
+    /// table they belong to is swapped in, not before (a build that is never swapped in recorded
+    /// nothing, and the next one tries again).
+    refused: Vec<(String, target::decls::Refusal)>,
     /// Targets already swapped (a swap interrupted on one target is resumed on the rest).
     swapped: HashSet<String>,
     /// Targets whose swap gave up on its own bounded lock wait (`swap_lock_wait_s`, a reader
@@ -1614,6 +1618,24 @@ struct Slot {
     /// NOT what the row says — an index pass never moves a view out of `ready` (see
     /// [`Slot::decl_owed`]).
     decl_pending: bool,
+    /// #278 (owner 2026-12-01): the follow-up statements the parse refused (grammar, or a
+    /// cross-check against the view). They are not declarations of the view; each is recorded as
+    /// failed on every target like an index the target refused ([`Engine::record_idx_failures`]).
+    decl_refused: Vec<analyze::RefusedDecl>,
+    /// #278 (owner 2026-12-02: "recording error and let view operate with degradation"): the
+    /// declared indexes this view operates without, on every target, keyed by target and
+    /// [`decl_fingerprint`]. Read back from `_lazyview_state.failed_indexes` at startup, so a
+    /// restart tries none of them again; a declaration whose fingerprint is gone (it changed) is
+    /// pruned and gets one new attempt. Shared with `/stats` by reference count, never copied.
+    idx_failed: Arc<Vec<crate::stats::FailedIndex>>,
+    /// Targets whose persisted record is behind [`Self::idx_failed`] (a write that has not landed
+    /// yet, or a prune noticed on the reload path, which must not write state rows itself).
+    idx_unsaved: BTreeSet<String>,
+    /// `(target, physical index)` pairs a declared UNIQUE refused a write on, since the last write
+    /// to that target that landed: the first refusal is let through to the retry that runs after
+    /// the whole flush (a unique value can move between rows of two chunks), the second one at
+    /// that point is the data refusing the declaration ([`Engine::declared_collision`]).
+    idx_collided: BTreeSet<(String, String)>,
     /// The declared indexes the online pass owes this view's tables, as the operator sees them
     /// (`/stats` `pending_indexes`, the per-view gauge, and the persisted
     /// `_lazyview_state.pending_indexes`): asked of the table BEFORE the `ALTER` goes to the server,
@@ -2132,6 +2154,8 @@ struct Built {
     swapped: Vec<String>,
     lock_wait: Vec<String>,
     cache: cascade::Cache,
+    /// `(target, declaration)` the shadow tables refused (#278): the build goes on without them.
+    refused: Vec<(String, target::decls::Refusal)>,
 }
 
 /// Why a build runs: what it does to the unchanged live version, and how it is counted. The reason
@@ -4723,6 +4747,10 @@ impl Engine {
             .collect();
         let want: Vec<crate::stats::PendingIndex> = names
             .iter()
+            // Failed wins over pending (#278, the merge of #469 and #484): a declaration the target
+            // refused is not something the pass still owes — it is recorded failed and never tried
+            // again — so it never joins this record beside the failed one.
+            .filter(|n| !self.slots[idx].idx_failed_named(target, n))
             .map(|n| crate::stats::PendingIndex {
                 target: target.to_string(),
                 index: n.clone(),
@@ -5308,6 +5336,8 @@ impl Engine {
         self.prior_names = prior;
         for d in &defs {
             let idx = self.new_slot(d);
+            // #278: what the last run recorded as failed is known before anything is tried again.
+            self.load_idx_records(idx, &states);
             let Some(plan) = self.plan_slot(idx, d).await else {
                 continue;
             };
@@ -5440,15 +5470,11 @@ impl Engine {
         // (E5 (c), E6 (c)), and a view that declares nothing waits on nothing.
         let decls: Vec<analyze::IndexDecl> = parsed
             .as_ref()
-            .map(|p| {
-                p.decls
-                    .iter()
-                    .filter_map(|d| match d {
-                        analyze::Decl::Index(i) => Some(i.clone()),
-                        analyze::Decl::Column(_) => None,
-                    })
-                    .collect()
-            })
+            .map(|p| p.decls.iter().filter_map(index_of).collect())
+            .unwrap_or_default();
+        let decl_refused = parsed
+            .as_ref()
+            .map(|p| p.refused.clone())
             .unwrap_or_default();
         let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
         // A definition that does not parse (any more) keeps the name it had — in its own row, or
@@ -5482,6 +5508,11 @@ impl Engine {
             // A fresh build creates its declarations on the shadow table (`apply_shadow`), so the
             // table that is swapped in already carries them: nothing is owed yet.
             decl_pending: false,
+            decl_refused,
+            // Read back by `load_idx_records` at startup, before the first resume or build.
+            idx_failed: Arc::default(),
+            idx_unsaved: BTreeSet::new(),
+            idx_collided: BTreeSet::new(),
             // The same for the record the operator reads. A resumed view re-seats what the previous
             // run left recorded (`try_resume`); a built one starts empty and the pass fills it.
             decl_owed: Arc::default(),
@@ -5663,12 +5694,16 @@ impl Engine {
     async fn try_resume(&mut self, idx: usize, plan: &Arc<ViewPlan>) -> Result<Vec<String>> {
         let s = &self.slots[idx];
         let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
+        // #471: the hashes this view's own statement may have been saved under (a one-statement
+        // definition is saved whole, its `;` included; one with declarations, by the statement
+        // alone), so a declaration appended or removed while the engine was stopped resumes.
+        let saved = analyze::body_hashes(&s.definition);
         let state = meta::load_state(&mut self.meta).await?;
         let candidates: Vec<String> = targets
             .iter()
             .filter(|t| {
                 let key = (name.clone(), t.to_string());
-                self.owned.get(&key) == Some(&hash)
+                self.owned.get(&key).is_some_and(|h| saved.contains(h))
                     && state.get(&key).map(|r| r.state == "ready").unwrap_or(false)
             })
             .cloned()
@@ -5682,7 +5717,10 @@ impl Engine {
             Some(rr) => mv::probe(&mut rr.ctrl, &self.schema, plan).await?,
             None => mv::probe(&mut self.src, &self.schema, plan).await?,
         };
-        // #278: the declarations this view's definition carries, for the index checks below.
+        // #278: the declarations this view's definition carries, for the index checks below. The
+        // resume gate takes all of them: an index recorded failed that is still on the table (a
+        // stop between the record and the pass that drops it) is not a hand-made one, and the
+        // converge below drops it.
         let slot_decls = self.slots[idx].decls.clone();
         // The index budget of this view's tables: the tightest of the targets it has (T3.1).
         layout.key_budget = target::min_key_budget(
@@ -5751,7 +5789,16 @@ impl Engine {
             .cloned()
             .collect();
         info!(view = %name, targets = %resumed.join(","), "resuming existing materialized table");
-        // The state rows say `ready` already (as written by the run that built them).
+        // The state rows say `ready` already (as written by the run that built them). A row saved
+        // under another form of the same statement (#471) takes the hash the view has now.
+        for t in &resumed {
+            let key = (name.clone(), t.clone());
+            if self.owned.get(&key).is_some_and(|h| *h != hash) {
+                let def_id = self.slots[idx].def_id;
+                self.set_state(&name, t, def_id, &hash, Some(plan.as_ref()), "ready", None)
+                    .await;
+            }
+        }
         let (mode, detail) = mode_name(plan);
         let ap = crate::access::AccessPlan::of(plan);
         for t in &resumed {
@@ -5770,9 +5817,14 @@ impl Engine {
         // #278 (P7): the declared indexes are converged on the resumed tables BEFORE the version is
         // installed. `/readyz` asks every view for a live version, so this install is the moment the
         // view becomes servable: converging first means no client and no test (E5) ever sees a live
-        // view whose table is missing an index its own definition declares. A failure is not fatal
-        // here — the table still serves its rows, and the online pass retries it with a backoff; a
-        // FULLTEXT the family cannot add online is left to the rebuild that the live pass plans.
+        // view whose table is missing an index its own definition declares. Each target converges
+        // to what it still wants: a declaration recorded failed there (the record was read back by
+        // `load_idx_records`) is never tried again, and it is the same list the pass asks about
+        // below, so a declaration is never both failed and pending (#278, the merge of #469 and
+        // #484). A refusal is recorded and forgotten (owner 2026-12-01), the view is resumed
+        // `ready` all the same; a pass that got no answer is retried by the online pass with its
+        // backoff, and a FULLTEXT the family cannot add online is left to the rebuild that the
+        // live pass plans.
         //
         // #278 (PR-4): the pass has the live pass's shape and its connection, and the rule that
         // made that connection is the reason this one exists. `converge` sends an online `ALTER`,
@@ -5789,6 +5841,7 @@ impl Engine {
         // owes is the pending record, `/stats` and the gauge (lv-super ruling 2026-12-02, owner
         // "recording error and let view operate with degradation").
         let metrics = self.metrics.clone();
+        let mut refused: Vec<(String, Vec<target::decls::Refusal>)> = Vec::new();
         let mut retry = false;
         for t in &resumed {
             let Some(td) = self.targets.get(t) else {
@@ -5796,6 +5849,11 @@ impl Engine {
             };
             let (kind, ts) = (td.kind, td.schema.clone());
             let naming = self.decl_naming(t, &name);
+            // What this target still wants: a declaration recorded failed here is forgotten, and an
+            // index of it that is still on the table is dropped like any undeclared one. It is the
+            // list both seams below use, so a refused declaration is never asked about and never
+            // recorded pending.
+            let slot_decls = self.slots[idx].decls_for(t);
             // What the run that died left owed, re-seated so `/stats` and the row speak from the
             // first flush. Written by this engine's own earlier run, so it needs no write back.
             if let Some(r) = state.get(&(name.clone(), t.clone())) {
@@ -5844,6 +5902,12 @@ impl Engine {
                 }
                 Err(e) => Err(e),
             };
+            let r = r.map(|(outcome, no)| {
+                if !no.is_empty() {
+                    refused.push((t.clone(), no));
+                }
+                outcome
+            });
             match r {
                 Ok(target::decls::Outcome::Changed) | Ok(target::decls::Outcome::Current) => {
                     self.set_decl_owed(idx, t, &[]).await;
@@ -5855,12 +5919,18 @@ impl Engine {
                     debug!(view = %name, target = %t, "declared index reconcile at resume waits on a metadata lock: {e:#}");
                     retry = true;
                 }
+                // No answer at all is not a verdict: the online pass retries it with its backoff.
                 Err(e) => {
                     self.drop_decl_conn_on(t, &e);
-                    warn!(view = %name, target = %t, "declared index reconcile at resume failed: {t}: {e:#}");
+                    warn!(view = %name, target = %t, "declared index reconcile at resume got no answer; the online pass retries it: {t}: {e:#}");
                     retry = true;
                 }
             }
+        }
+        let parse = self.slots[idx].parse_refusals();
+        for (t, mut no) in refused {
+            no.extend(parse.iter().cloned());
+            self.record_idx_failures(idx, &t, no).await;
         }
         // A pass that parked or failed is the live pass's to retry — promptly, on its own backoff,
         // with the record saying what the view runs without in the meantime. Nothing here puts the
@@ -5868,6 +5938,7 @@ impl Engine {
         if retry {
             self.slots[idx].decl_due = Some(Instant::now());
         }
+        self.save_idx_records(idx).await;
         let catalog_head = self.plan_head(idx, plan);
         self.slots[idx].live = Some(Version {
             plan: plan.clone(),
@@ -5887,6 +5958,7 @@ impl Engine {
             catalog_head,
             table_heads: HashMap::new(),
         });
+        self.slots[idx].sync_declared_unique();
         Ok(rest)
     }
 
@@ -5956,7 +6028,9 @@ impl Engine {
                     .unwrap_or(false);
                 BuildSpec {
                     target: t.clone(),
-                    decls: self.slots[idx].decls.clone(),
+                    // #278: what this target still wants; a declaration recorded failed on it is
+                    // not tried again by a build either.
+                    decls: self.slots[idx].decls_for(t),
                     opts: self.targets[t].opts.clone(),
                     kind: self.targets[t].kind,
                     schema: self.targets[t].schema.clone(),
@@ -6083,6 +6157,7 @@ impl Engine {
             catch_up: matches!(kind, BuildKind::LagCatchUp),
             hash,
             decl_hash,
+            refused: Vec::new(),
             swapped: HashSet::new(),
             lock_wait: HashSet::new(),
             started: self.boundary.to_position(),
@@ -6156,15 +6231,28 @@ impl Engine {
                     // was the `building` write of an owed declaration pass, and #278 PR-4 removed it
                     // — an index pass writes no view state at all, so the reload needs nothing from
                     // the plan (see `reconcile_declarations`).
+                    // #471: "the same view" is the same own statement (`analyze::same_body`),
+                    // not the same hash: a one-statement definition hashes whole, its `;`
+                    // included, and the statement alone once a declaration follows it.
                     let (same, declared, name) = {
                         let s = &self.slots[idx];
                         (
-                            s.hash == hash && s.targets == d.targets,
+                            s.targets == d.targets
+                                && (s.hash == hash || analyze::same_body(&s.definition, &def)),
                             s.decl_hash != decl_hash,
                             s.name.clone(),
                         )
                     };
                     if same {
+                        // The hash this definition has now is the view's (#471): the fingerprints
+                        // of its declarations are taken under it below, and the pass writes it on
+                        // the state rows with the declarations it converges. A row it has not
+                        // rewritten yet is still the view's at a restart (`try_resume`).
+                        if self.slots[idx].hash != hash {
+                            let s = &mut self.slots[idx];
+                            s.hash = hash.clone();
+                            s.definition = def.clone();
+                        }
                         // #278 (D6): the declarations changed while the view's own statement did
                         // not — a reconcile, never a rebuild.
                         if declared {
@@ -6172,7 +6260,11 @@ impl Engine {
                             {
                                 let s = &mut self.slots[idx];
                                 s.definition = def.clone();
-                                s.decls = index_decls(&def);
+                                (s.decls, s.decl_refused) = index_decls(&def);
+                                // A changed declaration gets one new attempt (owner 2026-12-02);
+                                // the record is saved by the pass, not from here (see below).
+                                s.prune_idx_failed();
+                                s.sync_declared_unique();
                                 s.decl_hash = decl_hash.clone();
                                 s.decl_due = Some(Instant::now());
                                 s.decl_fails = 0;
@@ -6219,12 +6311,15 @@ impl Engine {
             if s.decl_hash != decl_hash {
                 Self::forget_decl_owed(s);
             }
-            s.decls = index_decls(&def);
+            (s.decls, s.decl_refused) = index_decls(&def);
             s.decl_hash = decl_hash;
             s.decl_due = Some(Instant::now());
             s.decl_fails = 0;
             s.hash = hash;
             s.targets = d.targets.clone();
+            // A changed view statement is a new fingerprint for every declaration (its columns may
+            // have changed): each gets one new attempt with the build this change starts.
+            s.prune_idx_failed();
             s.last_plan = None;
             s.last_plan_head = None;
             s.down.clear();
@@ -10219,6 +10314,144 @@ impl Engine {
         out
     }
 
+    /// #278 (owner 2026-12-02): the failure records the last run persisted for slot `idx`, read
+    /// back before its first resume or build, so a restart tries none of them again. A record whose
+    /// declaration changed while lazyview was stopped is pruned here (and saved at the next save).
+    fn load_idx_records(&mut self, idx: usize, states: &HashMap<(String, String), meta::StateRow>) {
+        let s = &mut self.slots[idx];
+        let list: Vec<crate::stats::FailedIndex> = s
+            .targets
+            .iter()
+            .filter_map(|t| states.get(&(s.name.clone(), t.clone())))
+            .flat_map(|r| r.failed_indexes.iter().cloned())
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        s.idx_failed = Arc::new(list);
+        s.prune_idx_failed();
+    }
+
+    /// #278 (owner 2026-12-01: "if we cant get index in first time, log error, forget about it";
+    /// 2026-12-02: "recording error and let view operate with degradation"): the declarations
+    /// `target` refused are recorded as failed there — one ERROR line each, the persisted record in
+    /// `_lazyview_state.failed_indexes`, the `/stats` list and gauge — and are never tried again
+    /// until they change ([`decl_fingerprint`]). The view's state is not touched: it stays `ready`
+    /// and is maintained without them. A refusal already recorded is not logged again. The pass
+    /// that converges the table is armed, so an index a later write broke is dropped there.
+    async fn record_idx_failures(
+        &mut self,
+        idx: usize,
+        target: &str,
+        refused: Vec<target::decls::Refusal>,
+    ) {
+        let now = crate::metrics::unix_now();
+        let s = &mut self.slots[idx];
+        let mut new = Vec::new();
+        for r in refused {
+            let fps: Vec<String> = r
+                .stmts
+                .iter()
+                .map(|stmt| decl_fingerprint(&s.hash, stmt))
+                .filter(|fp| {
+                    !s.idx_failed
+                        .iter()
+                        .any(|f| f.target == target && f.fingerprint == *fp)
+                })
+                .collect();
+            if fps.is_empty() {
+                continue;
+            }
+            let list = Arc::make_mut(&mut s.idx_failed);
+            for fp in fps {
+                list.push(crate::stats::FailedIndex {
+                    target: target.to_string(),
+                    index: r.name.clone(),
+                    fingerprint: fp,
+                    reason: r.reason.clone(),
+                    since_unix: now,
+                });
+            }
+            new.push(r);
+        }
+        if !new.is_empty() {
+            for r in &new {
+                error!(view = %s.name, target = %target, index = %r.name,
+                       "declared index `{}` of view `{}` failed on target {target}: {}; the view \
+                        operates without it (recorded in _lazyview_state.failed_indexes and GET \
+                        /stats), and it is not tried again until its declaration changes",
+                       r.name, s.name, r.reason);
+            }
+            s.idx_unsaved.insert(target.to_string());
+            s.decl_due = Some(Instant::now());
+            // Failed wins over pending (#278, the merge of #469 and #484): the pass asks the table
+            // what it lacks BEFORE the statement goes out, so an index can sit in the pending
+            // record of the very pass whose statement the target then refuses. It leaves that record
+            // here, so `/stats`, the gauge and the row never name one declaration as both owed and
+            // failed; the target's pending row is owed a write, which the flush's
+            // `save_owed_records` (just below, and the next pass) makes.
+            let stale: Vec<String> = s
+                .decl_owed
+                .iter()
+                .filter(|p| p.target == target && s.idx_failed_named(&p.target, &p.index))
+                .map(|p| p.index.clone())
+                .collect();
+            if !stale.is_empty() {
+                let list = Arc::make_mut(&mut s.decl_owed);
+                list.retain(|p| !(p.target == target && stale.contains(&p.index)));
+                s.decl_owed_unsaved.insert(target.to_string());
+            }
+        }
+        self.save_idx_records(idx).await;
+        self.save_owed_records(idx).await;
+    }
+
+    /// Writes the failure record of every target of slot `idx` whose persisted copy is behind
+    /// (`Slot::idx_unsaved`). A write that does not land stays owed for the next save. Behind the
+    /// one leadership gate, as every `_lazyview_state` write ([`Self::set_state`]).
+    async fn save_idx_records(&mut self, idx: usize) {
+        if self.slots[idx].idx_unsaved.is_empty() || self.leader_holds_writes() {
+            return;
+        }
+        let name = self.slots[idx].name.clone();
+        for t in std::mem::take(&mut self.slots[idx].idx_unsaved) {
+            let list: Vec<crate::stats::FailedIndex> = self.slots[idx]
+                .idx_failed
+                .iter()
+                .filter(|f| f.target == t)
+                .cloned()
+                .collect();
+            if let Err(e) = meta::set_failed_indexes(&mut self.meta, &name, &t, &list).await {
+                warn!(view = %name, target = %t, "saving the failed declared indexes: {e:#}; kept for the next pass");
+                self.slots[idx].idx_unsaved.insert(t);
+            }
+        }
+    }
+
+    /// #278 (owner 2026-12-01: "a later violation drops the index"): the declared UNIQUE index of
+    /// slot `i` a failed write to `target` collided with — its physical name and the refusal that
+    /// records it — or `None` when `e` is anything else (a collision on the engine's own keys
+    /// included). Asked only for a write that failed, never per event.
+    fn declared_collision(
+        &self,
+        i: usize,
+        target: &str,
+        e: &anyhow::Error,
+    ) -> Option<(String, target::decls::Refusal)> {
+        let phys = target::decls::collision_index(e)?;
+        let s = &self.slots[i];
+        let l = s.live.as_ref()?;
+        let kind = self.targets.get(target)?.kind;
+        let naming = self.decl_naming(target, &s.name);
+        let (want, _) = target::decls::desired(&s.name, &s.decls, &l.layout, kind, &naming);
+        let w = want
+            .iter()
+            .find(|w| w.unique && w.name.eq_ignore_ascii_case(&phys))?;
+        let mut r = target::decls::Refusal::of_wanted(w, e);
+        r.reason = format!("a row the view must hold breaks it: {}", r.reason);
+        Some((w.name.clone(), r))
+    }
+
     /// #278 (P7): the online half of the feature — converges the index set of every live view whose
     /// pass is due to *what the engine owns ∪ what the definition declares*, with the family's online
     /// DDL (H5: `ALGORITHM=INPLACE, LOCK=NONE` on MySQL, the INPLACE fallback on MariaDB, `CREATE
@@ -10226,20 +10459,24 @@ impl Engine {
     /// (E5) and "someone made an index by hand" (E4) into the shape the definition asks for — no
     /// rebuild, and no movement of `full_rebuilds`.
     ///
-    /// Its error semantics are the contract, not a detail: a pass that fails names the target's own
-    /// reason on the view's state row (E12's `1062`) and backs off the next attempt without rebuilding
-    /// (E12 (c): no rebuild loop), while the view keeps serving and taking writes; a pass that
-    /// succeeds after a failure returns the row to `ready` (E12 (c): the data was fixed). A metadata
-    /// lock is not a failure — the row is left alone and the next attempt parks briefly, so a reader
-    /// never makes the write path wait (E10). A FULLTEXT the family cannot add to a live table is
-    /// served by a rebuild, whose shadow path is the only place it may be created.
+    /// Its error semantics are the owner's failure rule (2026-12-01, 2026-12-02), not a detail: a
+    /// declaration the target refuses — by a check or by the server's own answer (E12's `1062`) — is
+    /// recorded as failed on that target and forgotten ([`Self::record_idx_failures`]): one ERROR,
+    /// the persisted record, and the view stays `ready` and maintained without it; no retry, no
+    /// repair, no rebuild. An index never puts its view in `error`. A pass that did not get an
+    /// answer (a lost link, a timeout) is not a verdict: it is retried with a backoff and says
+    /// nothing on the row. A metadata lock is not a failure either — the next attempt parks briefly,
+    /// so a reader never makes the write path wait (E10). A FULLTEXT the family cannot add to a live
+    /// table is served by a rebuild, whose shadow path is the only place it may be created.
     ///
-    /// What the pass owes is a record, never a state (#278 PR-4, lv-super ruling 2026-12-02): it asks
-    /// the table what it lacks before it sends anything, and writes that answer to
+    /// What the pass owes is a record too, never a state (#278 PR-4, lv-super ruling 2026-12-02): it
+    /// asks the table what it lacks before it sends anything, and writes that answer to
     /// `_lazyview_state.pending_indexes` (with `/stats` and the per-view gauge) until the set is
     /// converged. A view running without one of its declared indexes therefore says so — to the row,
     /// to `/stats` and to `GET /metrics` — without leaving `ready` and without making `/readyz` wait
-    /// for an index.
+    /// for an index. The two records are exclusive: a declaration the target refused is failed, it is
+    /// dropped from this slot's declarations ([`Slot::decls_for`]) and with it from what the pass
+    /// asks, so nothing is ever pending and failed at once.
     async fn reconcile_declarations(&mut self) {
         // The drift period (E4): how soon a hand-made or dropped index is noticed while live.
         const RECHECK: Duration = Duration::from_secs(8);
@@ -10252,7 +10489,12 @@ impl Engine {
         // borrowed while it runs.
         let mut due = Vec::new();
         for (idx, s) in self.slots.iter().enumerate() {
-            if s.decls.is_empty() || s.next.is_some() || s.waiting.is_some() {
+            // A view whose only follow-up statements were refused at parse still has them to
+            // record (owner 2026-12-01): the pass is due for it too, and converges nothing.
+            if (s.decls.is_empty() && s.decl_refused.is_empty())
+                || s.next.is_some()
+                || s.waiting.is_some()
+            {
                 continue;
             }
             if self.replan.contains_key(&s.def_id) {
@@ -10267,19 +10509,37 @@ impl Engine {
                     s.def_id,
                     s.name.clone(),
                     s.hash.clone(),
-                    s.decl_fails,
                     l.targets.clone(),
                     l.layout.clone(),
                     l.plan.clone(),
-                    s.decls.clone(),
                 ));
             }
         }
-        for (idx, def_id, name, hash, fails, targets, layout, plan, decls) in due {
+        for (idx, def_id, name, hash, targets, layout, plan) in due {
+            // The statements the parse refused are recorded on every target first: they are not
+            // declarations of the view, so there is nothing of theirs to converge.
+            let parse = self.slots[idx].parse_refusals();
+            if !parse.is_empty() {
+                for t in &targets {
+                    self.record_idx_failures(idx, t, parse.clone()).await;
+                }
+            }
+            self.save_idx_records(idx).await;
+            if self.slots[idx].decls.is_empty() {
+                let s = &mut self.slots[idx];
+                s.decl_due = None;
+                s.decl_pending = false;
+                continue;
+            }
             let mut errs: Vec<(String, String)> = Vec::new();
+            let mut refused: Vec<(String, Vec<target::decls::Refusal>)> = Vec::new();
             let mut waits: Vec<String> = Vec::new();
             let mut shadow = false;
             let mut changed = false;
+            // (#278, merge of #469 into #484): no `building` write here. The pass writes no view
+            // state for a declaration it owes or refused — what it runs without is the pending and
+            // the failed record, and the view stays `ready` (lv-super ruling 2026-12-02, owner
+            // "let view operate with degradation"; #484 removed the write this branch still had).
             for t in &targets {
                 let Some(td) = self.targets.get(t) else {
                     continue;
@@ -10287,6 +10547,9 @@ impl Engine {
                 let (kind, schema) = (td.kind, td.schema.clone());
                 // #278 (E7 (c) PG): computed before the connection borrow, which takes `&mut self`.
                 let naming = self.decl_naming(t, &name);
+                // What this target still wants: a declaration recorded failed here is forgotten,
+                // and an index of it that is still on the table is dropped like any undeclared one.
+                let decls = self.slots[idx].decls_for(t);
                 // #278 (MDL): the pass's OWN connection (`Engine::decl_conn`), never
                 // `target_conn`. Online DDL waits for the table's exclusive metadata lock, and a
                 // pending exclusive request queues every later DML on that table behind it: sent on
@@ -10329,11 +10592,27 @@ impl Engine {
                     }
                     Err(e) => Err(e),
                 };
+                let r = r.map(|(outcome, no)| {
+                    if !no.is_empty() {
+                        refused.push((t.clone(), no));
+                    }
+                    outcome
+                });
                 match r {
                     Ok(target::decls::Outcome::Shadow) => shadow = true,
                     Ok(target::decls::Outcome::Changed) => {
                         info!(view = %name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
                         changed = true;
+                        // A write a declared UNIQUE refused is retried now that the index is gone
+                        // (`declared_collision`): its lag entry waited for this pass.
+                        if let Some(g) = self.slots[idx]
+                            .live
+                            .as_mut()
+                            .and_then(|l| l.lag.get_mut(t.as_str()))
+                        {
+                            g.retry_at = Instant::now();
+                        }
+                        // The table carries the declared set now: the pass owes it nothing.
                         self.set_decl_owed(idx, t, &[]).await;
                     }
                     Ok(target::decls::Outcome::Current) => {
@@ -10354,40 +10633,42 @@ impl Engine {
             if self.slots.get(idx).map(|s| s.def_id) != Some(def_id) {
                 continue; // a replan took this view while the pass ran
             }
+            // The verdicts first: each refused declaration is recorded once and forgotten. The
+            // table is not owed it any more, so it never holds the row in `building` either.
+            let recorded = !refused.is_empty();
+            for (t, no) in refused {
+                self.record_idx_failures(idx, &t, no).await;
+            }
             if !errs.is_empty() {
+                // No answer is not a verdict: the pass is retried with a backoff, and the view's
+                // row is left as it is (an index never puts its view in `error`).
                 let n = self.slots[idx].decl_fails.saturating_add(1);
                 self.slots[idx].decl_fails = n;
                 let p = supervisor::Policy::STATEMENTS;
                 let d = supervisor::backoff(n, p.base, p.cap, p.jitter).max(MDL_PARK);
                 self.slots[idx].decl_due = Some(Instant::now() + d);
                 for (t, msg) in &errs {
-                    warn!(view = %name, target = %t, "declared index reconcile failed: {msg}");
-                    self.set_state(
-                        &name,
-                        t,
-                        def_id,
-                        &hash,
-                        Some(plan.as_ref()),
-                        "error",
-                        Some(msg),
-                    )
-                    .await;
+                    warn!(view = %name, target = %t, attempt = n, "declared index reconcile got no answer, retrying in {d:?}: {msg}");
                 }
                 continue;
             }
             self.slots[idx].decl_fails = 0;
-            self.slots[idx].decl_due =
-                Some(Instant::now() + if waits.is_empty() { RECHECK } else { MDL_PARK });
-            // The row goes back to `ready` when the pass found nothing more to do: the view had been
-            // in `error` because of a declaration it could not build (E12 (c): the offending row is
-            // gone, or the index the data did not allow has just been built). It never got there
-            // *because of* an index — the pass writes no state for a declaration it owes, only this
-            // one return from a past failure (#278 PR-4, lv-super ruling 2026-12-02). A target parked
-            // on a metadata lock is not converged: the flag stays up, so the row is not returned by a
-            // pass that has not happened yet, and the attempt that really does converge the set is
-            // the one that retires it.
+            // A verdict recorded just now re-arms the pass at once: the table converges to what is
+            // still wanted (an index a later write broke is dropped by that pass).
+            self.slots[idx].decl_due = Some(if recorded {
+                Instant::now()
+            } else {
+                Instant::now() + if waits.is_empty() { RECHECK } else { MDL_PARK }
+            });
+            // The row goes back to `ready` when the pass found nothing more to do. It never left
+            // `ready` *because of* an index — what the view runs without is the pending and the
+            // failed record, not its state (#278 PR-4 and #469, lv-super ruling 2026-12-02) — so
+            // this is the one return from a state a build or an earlier rule put it in. A target
+            // parked on a metadata lock is not converged: the flag stays up, so the row is not
+            // returned by a pass that has not happened yet, and the attempt that really does
+            // converge the set is the one that retires it.
             let owed = self.slots[idx].decl_pending || changed;
-            if fails > 0 || owed {
+            if owed {
                 if waits.is_empty() {
                     self.slots[idx].decl_pending = false;
                 }
@@ -10434,8 +10715,9 @@ impl Engine {
                 continue;
             };
             // #278 (P7): a live view that declares indexes wakes the loop for the pass that
-            // converges them (E4 drift, E5 a declaration added while the view is live).
-            if !s.decls.is_empty() {
+            // converges them (E4 drift, E5 a declaration added while the view is live), and one
+            // whose statements the parse refused for the pass that records them.
+            if !s.decls.is_empty() || !s.decl_refused.is_empty() {
                 due.extend(s.decl_due);
             }
             // Stale full-mode views (and rebuilds for unknown units) wake the loop when their
@@ -10782,6 +11064,9 @@ impl Engine {
                     // outcome; its zeroing is the success path's `std::mem::take`).
                     refresh_failures: u64::from(s.refresh_failures),
                     source_lag_seconds,
+                    // #278 (owner 2026-12-02): the view's degraded mark, a reference count per
+                    // flush (the list moves only when a declaration fails or changes).
+                    failed_indexes: s.idx_failed.clone(),
                     // What the view's tables do not carry yet: the shared list, so a flush costs a
                     // reference count, never a copy (see [`Slot::decl_owed`]).
                     pending_indexes: s.decl_owed.clone(),
@@ -11279,6 +11564,7 @@ impl Engine {
             swapped,
             lock_wait,
             cache,
+            refused,
         } = match n.done.take().unwrap() {
             Ok(b) => b,
             Err(e) => {
@@ -11288,6 +11574,7 @@ impl Engine {
         };
         let log = n.dirty.cache.install(cache);
         accumulate::drain(&n.plan, &mut n.dirty, log);
+        n.refused.extend(refused);
         n.swapped.extend(swapped);
         n.lock_wait.extend(lock_wait);
         // Targets the build could not use are retried later; the view goes live on the rest.
@@ -11684,6 +11971,24 @@ impl Engine {
                 }
             }
         }
+        // #278 (owner 2026-12-01, 2026-12-02): what the shadow tables refused is recorded now that
+        // they are the view's tables — with the statements the parse refused, on every target
+        // swapped in — and the view is `ready` without them. A target whose record exists is
+        // written again too: a renamed or retargeted view's new row carries it.
+        let refused = std::mem::take(&mut n.refused);
+        let parse = self.slots[i].parse_refusals();
+        for t in &swapped {
+            let mut no: Vec<target::decls::Refusal> = refused
+                .iter()
+                .filter(|(x, _)| x == t)
+                .map(|(_, r)| r.clone())
+                .collect();
+            no.extend(parse.iter().cloned());
+            if self.slots[i].idx_failed.iter().any(|f| f.target == *t) {
+                self.slots[i].idx_unsaved.insert(t.clone());
+            }
+            self.record_idx_failures(i, t, no).await;
+        }
         // #278 (P7): a table swapped in was built with its declarations on its shadow table, so the
         // online pass takes over from here: the next pass is the drift check (E4), and the failure
         // counter starts clean for the new shape of the table.
@@ -11817,6 +12122,8 @@ impl Engine {
             }
         }
         self.slots[i].stats.carried(carried.0, carried.1);
+        // #278: the layout the build started with knew the records of that moment only.
+        self.slots[i].sync_declared_unique();
         // The build seeded a cascade cache for this version: a target on the core runs with it.
         self.reseed_core_cache(def_id);
         if replan_after {
@@ -12117,7 +12424,24 @@ impl Engine {
         floor: Position,
         targets: &[String],
     ) {
+        // #278 (owner 2026-12-01: "a later violation drops the index"): a write a declared UNIQUE
+        // refused is noted, not judged — a unique value can move between rows of two chunks of
+        // this flush, and the target's retry after the flush is where a collision is real
+        // (`lag_end`). A target written cleanly starts its count again. Asked per failed write.
+        let collided: Vec<(String, String)> = r
+            .failed
+            .iter()
+            .filter_map(|(t, e)| {
+                self.declared_collision(i, t, e)
+                    .map(|(p, _)| (t.clone(), p))
+            })
+            .collect();
         let s = &mut self.slots[i];
+        if !s.idx_collided.is_empty() {
+            s.idx_collided
+                .retain(|(t, _)| !targets.contains(t) || r.failed.iter().any(|(f, _)| f == t));
+        }
+        s.idx_collided.extend(collided);
         let Some(l) = s.live.as_mut() else {
             return;
         };
@@ -12957,6 +13281,7 @@ impl Engine {
         };
         match r {
             Ok(r) if r.failed.is_empty() => {
+                s.idx_collided.retain(|(x, _)| *x != t);
                 // Only the units this retry carried were written; what the flushes of the
                 // ticks it ran through added to the group stay owed, and the catch-up is
                 // counted when the group empties (#214).
@@ -13058,8 +13383,38 @@ impl Engine {
                 // does not preempt them, it only decides about the kept keys. Cost (guard R3): one
                 // pass over one target's kept keys, at a site that already walks them, once per
                 // retry of that target; never per event.
-                g.failures += 1;
                 let e = r.failed.into_iter().next().unwrap().1;
+                // #278 (owner 2026-12-01, lv-super ruling on #463): a declared UNIQUE that refused
+                // this target's write before, and refuses the retry that runs after the whole
+                // flush, is refused by the data itself: recorded as failed and forgotten, the pass
+                // drops it, and the write is retried once the pass has run — the flush never
+                // stalls on it, and it is not the target's failure (no down report, no backoff
+                // toward one). A first refusal is a failure like any other, retried after the flush.
+                if let Some((phys, refusal)) = self.declared_collision(i, &t, &e) {
+                    let recorded = refusal
+                        .stmts
+                        .iter()
+                        .all(|stmt| self.slots[i].idx_failed_on(&t, stmt));
+                    let again = !self.slots[i].idx_collided.insert((t.clone(), phys.clone()));
+                    if recorded || again {
+                        if !recorded {
+                            self.record_idx_failures(i, &t, vec![refusal]).await;
+                        }
+                        // The pass that drops the index retries it at once
+                        // (`reconcile_declarations`, `Outcome::Changed`); the connect backoff is
+                        // only the bound for a pass that finds nothing to drop. Retried before the
+                        // pass, the write would only meet the index again.
+                        let at = Instant::now() + connect_retry_delay(1);
+                        g.retry_at = self.slots[i].decl_due.map_or(at, |d| d.max(at));
+                        debug!(view = %name, target = %t, index = %phys,
+                               "a write the failed declared index refused waits for the pass that drops it");
+                        if let Some(l) = self.slots[i].live.as_mut() {
+                            l.lag.insert(t, g);
+                        }
+                        return;
+                    }
+                }
+                g.failures += 1;
                 warn!(view = %name, target = %t, failures = g.failures,
                       "lagged target refresh failed: {e:#}");
                 // --- the per-target bound, stage 1 (review R-01) ----------------------
@@ -15189,16 +15544,138 @@ async fn run_pending(sup: &Supervisor, p: &mut PendingRefresh) -> Result<supervi
 }
 
 /// The index declarations of a definition script, in the order written (#278, D1): what the
-/// reconcile pass converges the view's tables to, and what a build creates on its shadow table.
-/// `CREATE VIEW …` itself is not a declaration, so the script's first statement is skipped.
-fn index_decls(def: &str) -> Vec<analyze::IndexDecl> {
-    analyze::parsed_decls(def)
-        .into_iter()
-        .filter_map(|d| match d {
-            analyze::Decl::Index(i) => Some(i),
-            analyze::Decl::Column(_) => None,
+/// reconcile pass converges the view's tables to, and what a build creates on its shadow table —
+/// beside the follow-up statements the view refuses (owner 2026-12-01: each is recorded as failed
+/// and forgotten, the view is maintained without it). A script whose view statement does not
+/// parse declares nothing: the view itself is in error.
+fn index_decls(def: &str) -> (Vec<analyze::IndexDecl>, Vec<analyze::RefusedDecl>) {
+    match analyze::parse_definition(def) {
+        Ok(p) => (p.decls.iter().filter_map(index_of).collect(), p.refused),
+        Err(_) => (Vec::new(), Vec::new()),
+    }
+}
+
+/// The index of one follow-up statement; a declared generated column is not one (its rendering
+/// is #332's).
+fn index_of(d: &analyze::Decl) -> Option<analyze::IndexDecl> {
+    match d {
+        analyze::Decl::Index(i) => Some(i.clone()),
+        analyze::Decl::Column(_) => None,
+    }
+}
+
+/// Which declaration a failure record names (#278, lv-super ruling 2 of 2026-12-02): the
+/// statement as written, under the view's own statement (`body_hash`, [`Slot::hash`], whose
+/// columns the declaration is checked against). A changed declaration or a changed view statement
+/// is a new fingerprint and gets one new attempt; nothing else ever clears a record.
+fn decl_fingerprint(body_hash: &str, stmt: &str) -> String {
+    analyze::definition_hash(&format!("{body_hash}\n{stmt}"))
+}
+
+impl Slot {
+    /// Whether the declaration `stmt` is recorded as failed on `target`.
+    fn idx_failed_on(&self, target: &str, stmt: &str) -> bool {
+        if self.idx_failed.is_empty() {
+            return false;
+        }
+        let fp = decl_fingerprint(&self.hash, stmt);
+        self.idx_failed
+            .iter()
+            .any(|f| f.target == target && f.fingerprint == fp)
+    }
+
+    /// The declarations the view still wants on `target`: every declared index but the ones
+    /// recorded as failed there (#278, owner 2026-12-01: "forget about it").
+    fn decls_for(&self, target: &str) -> Vec<analyze::IndexDecl> {
+        self.decls
+            .iter()
+            .filter(|d| !self.idx_failed_on(target, &d.stmt))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `index` — the name a target knows the index under, the spelling the pending record
+    /// uses ([`crate::stats::PendingIndex`]) — is recorded failed on `target` (#278, the merge of
+    /// #469 and #484: a declaration is failed **or** owed, never both, so the pass that asks what a
+    /// table lacks and the pass that records a refusal meet here). The two records spell a
+    /// PostgreSQL index differently by design: the failed one names the declaration as the user
+    /// wrote it, the pending one the physical `{view}_{name}` the pass creates it under
+    /// ([`target::decls::Naming`]), so the view's prefix is allowed on either side.
+    fn idx_failed_named(&self, target: &str, index: &str) -> bool {
+        if self.idx_failed.is_empty() {
+            return false;
+        }
+        let prefix = format!("{}_", self.name);
+        self.idx_failed.iter().any(|f| {
+            f.target == target
+                && (f.index.eq_ignore_ascii_case(index)
+                    || f.index
+                        .eq_ignore_ascii_case(index.strip_prefix(prefix.as_str()).unwrap_or(index))
+                    || f.index
+                        .strip_prefix(prefix.as_str())
+                        .unwrap_or(&f.index)
+                        .eq_ignore_ascii_case(index))
         })
-        .collect()
+    }
+
+    /// Brings the live layout's [`mv::Layout::declared_unique`] in line with the view's
+    /// declarations: any declared UNIQUE, built, not yet built (rows with a new key must stop being
+    /// upserted before the index exists, not after) or recorded as failed. A failed one stays on
+    /// the table until the pass drops it, and a new key upserted in between overwrites the row
+    /// that holds its value (#463; measured at r2 `abad32e`: the lag retry ran between the record
+    /// and the pass). Once it is gone, a plain INSERT of a new key can only meet the row's own
+    /// key, which goes back to the upsert (`mv::insert_new_rows`).
+    fn sync_declared_unique(&mut self) {
+        let unique = self.decls.iter().any(|d| d.unique);
+        if let Some(l) = self.live.as_mut() {
+            l.layout.declared_unique = unique;
+        }
+    }
+
+    /// Forgets the record of every declaration that is gone — changed, removed, or under a view
+    /// statement that changed — so the one that replaces it gets its attempt. The targets whose
+    /// record changed are left for [`Engine::save_idx_records`].
+    fn prune_idx_failed(&mut self) {
+        if self.idx_failed.is_empty() {
+            return;
+        }
+        let current: HashSet<String> = self
+            .decls
+            .iter()
+            .map(|d| d.stmt.as_str())
+            .chain(self.decl_refused.iter().map(|r| r.stmt.as_str()))
+            .map(|stmt| decl_fingerprint(&self.hash, stmt))
+            .collect();
+        let kept = |f: &crate::stats::FailedIndex| {
+            current.contains(&f.fingerprint) && self.targets.contains(&f.target)
+        };
+        if self.idx_failed.iter().all(kept) {
+            return;
+        }
+        let mut keep = Vec::with_capacity(self.idx_failed.len());
+        for f in self.idx_failed.iter() {
+            if kept(f) {
+                keep.push(f.clone());
+            } else if self.targets.contains(&f.target) {
+                info!(view = %self.name, target = %f.target, index = %f.index,
+                      "the declaration of a failed index changed: it gets one new attempt");
+                self.idx_unsaved.insert(f.target.clone());
+            }
+        }
+        self.idx_failed = Arc::new(keep);
+    }
+
+    /// The statements the parse refused, as refusals of every target.
+    fn parse_refusals(&self) -> Vec<target::decls::Refusal> {
+        self.decl_refused
+            .iter()
+            .map(|r| target::decls::Refusal {
+                name: r.name.clone(),
+                stmts: vec![r.stmt.clone()],
+                reason: r.reason.clone(),
+            })
+            .collect()
+    }
 }
 
 /// A bound string param without its trailing ` COLLATE <co>`: only for a param of the shape
@@ -15487,6 +15964,7 @@ async fn swap_task(
             swapped,
             lock_wait,
             cache: cascade::Cache::default(),
+            refused: Vec::new(),
         }),
     });
 }
@@ -15551,23 +16029,6 @@ async fn prepare_target(
     target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
         .await
         .with_context(|| format!("creating the shadow table on target {t}"))?;
-    // #278 (D6): the declared indexes are built on the shadow table, before it is filled. An empty
-    // table needs no online clause, and this is the only place a MySQL-family FULLTEXT index may be
-    // created (a live table cannot take it: error 1846). A declaration the target refuses fails the
-    // build here — with the view still serving its previous version (E9).
-    target::decls::apply_shadow(
-        &mut c,
-        spec.kind,
-        ts,
-        &target::shadow_name(name),
-        name,
-        layout,
-        &spec.decls,
-        metrics,
-        &spec.naming,
-    )
-    .await
-    .with_context(|| format!("declaring indexes on the shadow table of `{name}` on target {t}"))?;
     Ok((c, w))
 }
 
@@ -15634,14 +16095,11 @@ async fn build_task(
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
         layout.key_budget = target::min_key_budget(targets.iter().map(|s| s.kind));
-        // #278 (P10): every declaration is checked against the view's own columns and the key budget
-        // BEFORE any table is touched — over an undeclared column, over budget, or of a kind this
-        // family cannot build fails the whole build, with the reason in `_lazyview_state.last_error`
-        // (E9, E11), and the view keeps serving the version it had.
-        for spec in &targets {
-            target::decls::desired(&name, &spec.decls, &layout, spec.kind, &spec.naming)
-                .with_context(|| format!("target {}: declared indexes", spec.target))?;
-        }
+        // #278, #463: the rows with a new key of a table that carries a declared UNIQUE are
+        // written without the upsert (`mv::Layout::declared_unique`). The specs hold what each
+        // target still wants.
+        layout.declared_unique = targets.iter().any(|s| s.decls.iter().any(|d| d.unique));
+        let mut refused: Vec<(String, target::decls::Refusal)> = Vec::new();
         // The cascade cache is read on the source before the table is filled, so that no
         // cascade falls between the two reads: the binlog this version replays holds the rest.
         // The build's one wait (PR G §3.3, R-03 "Remains": the build is one SELECT) is asked
@@ -15700,11 +16158,47 @@ async fn build_task(
                 mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
+            // #278 (D6, owner 2026-12-01): the declared indexes are built on the filled shadow
+            // table, before it is swapped in. Nobody reads it, so no online clause is needed, and
+            // this is the only place a MySQL-family FULLTEXT index may be created (a live table
+            // cannot take it: error 1846). After the fill, not before: a UNIQUE the rows do not
+            // allow is then the server's refusal of that one index (with the duplicate it names),
+            // which the build records and goes on without — never a fill that dies on its first
+            // duplicate row. Cost: one ALTER (or CREATE INDEX) per declared index per build.
+            let mut gone = Vec::new();
+            for (k, (c, ts, _, spec)) in conns.iter_mut().enumerate() {
+                if filled.failed.iter().any(|(f, _)| *f == k) {
+                    continue;
+                }
+                match target::decls::apply_shadow(
+                    c,
+                    spec.kind,
+                    ts,
+                    &target::shadow_name(&name),
+                    &name,
+                    &layout,
+                    &spec.decls,
+                    &metrics,
+                    &spec.naming,
+                )
+                .await
+                {
+                    Ok(r) => refused.extend(r.into_iter().map(|r| (spec.target.clone(), r))),
+                    Err(e) => gone.push((
+                        k,
+                        e.context(format!(
+                            "declaring indexes on the shadow table of `{name}` on target {}",
+                            spec.target
+                        )),
+                    )),
+                }
+            }
             // A target whose own INSERT failed is that target's failure, as a target the loop
             // above could not prepare is (#439): reported, left out of the swap, and the view goes
             // live on the rest — a maintained Full-mode target then lags the whole view (#214)
             // instead of taking the build, and the view on every healthy target, down with it.
             let mut out = filled.failed;
+            out.extend(gone);
             out.sort_by_key(|a| std::cmp::Reverse(a.0));
             for (k, e) in out {
                 // Dropped, not disconnected: a polite QUIT on a link that just failed could wait on
@@ -15764,6 +16258,7 @@ async fn build_task(
             swapped,
             lock_wait,
             cache,
+            refused,
         })
     }
     .await;
@@ -16686,6 +17181,7 @@ mod tests {
                 managed: true,
                 access: None,
                 rebuild_served,
+                failed_indexes: Vec::new(),
                 pending_indexes: Vec::new(),
             }
         }
@@ -17239,6 +17735,7 @@ mod tests {
                     swapped: Vec::new(),
                     lock_wait: Vec::new(),
                     cache: cascade::Cache::default(),
+                    refused: Vec::new(),
                 }),
             };
             tracing::subscriber::with_default(
@@ -18271,6 +18768,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: 3072,
+            declared_unique: false,
         }
     }
 
@@ -18311,6 +18809,7 @@ mod tests {
             // `decl_hash` here, so these floor tests describe a view whose index set is
             // already current — which is what they assert about positions, not about indexes.
             decl_hash: "h".to_string(),
+            refused: Vec::new(),
             swapped: HashSet::new(),
             lock_wait: HashSet::new(),
             started,
@@ -18368,6 +18867,10 @@ mod tests {
             decl_due: None,
             decl_fails: 0,
             decl_pending: false,
+            decl_refused: Vec::new(),
+            idx_failed: Arc::default(),
+            idx_unsaved: BTreeSet::new(),
+            idx_collided: BTreeSet::new(),
             // Nothing is declared, so nothing is owed to record either (#278 PR-4).
             decl_owed: Arc::default(),
             decl_owed_unsaved: HashSet::default(),

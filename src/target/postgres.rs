@@ -988,8 +988,9 @@ impl PgConn {
         table: &str,
         drops: &[String],
         adds: &[crate::target::decls::Wanted],
-    ) -> Result<()> {
+    ) -> Result<Vec<crate::target::decls::Refusal>> {
         let s = format!("{}.{}", quote_ident(schema), quote_ident(table));
+        let mut refused = Vec::new();
         for name in drops {
             self.client
                 .batch_execute(&format!(
@@ -1007,12 +1008,28 @@ impl PgConn {
                 quote_ident(&w.name),
                 w.parts,
             );
+            let e = match self.client.batch_execute(&sql).await {
+                Ok(()) => continue,
+                Err(e) => anyhow::Error::from(e)
+                    .context(format!("creating declared index `{}` of {s}", w.name)),
+            };
+            if !crate::target::decls::is_refusal(&e) {
+                return Err(e);
+            }
+            // A refused `CONCURRENTLY` build leaves its INVALID index behind: it goes now, with
+            // the declaration it belonged to (the owner's rule: recorded, never retried).
+            let drop = format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+                quote_ident(schema),
+                quote_ident(&w.name)
+            );
             self.client
-                .batch_execute(&sql)
+                .batch_execute(&drop)
                 .await
-                .with_context(|| format!("creating declared index `{}` of {s}", w.name))?;
+                .with_context(|| format!("dropping the refused index `{}` of {s}", w.name))?;
+            refused.push(crate::target::decls::Refusal::of_wanted(w, &e));
         }
-        Ok(())
+        Ok(refused)
     }
 
     /// The ownership marker (see [`crate::target::marker`]) of an existing table, if its
@@ -1183,7 +1200,7 @@ impl PgConn {
         let out = Applied {
             units_changed: d.changed.len() as u64,
             deleted: d.deleted_rows,
-            inserted: d.inserts.len() as u64,
+            inserted: (d.inserts.len() + d.inserts_new.len()) as u64,
             updated: d.updated_rows,
             unchanged: d.unchanged_rows,
         };
@@ -1245,6 +1262,12 @@ impl PgConn {
             replaced.sort_unstable();
             delete_keys_on(c, schema, table, layout, &replaced, w, metrics).await?;
             insert_rows_on(c, schema, table, layout, rows, w, true, metrics).await?;
+            // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): the rows
+            // whose key is new to the table, which the MySQL family writes as plain INSERTs
+            // ([`crate::mv::Diff::inserts_new`], already in row-key order). The upsert serves
+            // here: its `ON CONFLICT` names the row key alone, so a collision through a declared
+            // index is the server's 23505 naming it, never an overwrite of the other row.
+            insert_rows_on(c, schema, table, layout, &d.inserts_new, w, true, metrics).await?;
             let mut gone = d.delete_vanished.clone();
             gone.sort_unstable();
             delete_keys_on(c, schema, table, layout, &gone, w, metrics).await?;
@@ -2256,6 +2279,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
+            declared_unique: false,
         }
     }
 

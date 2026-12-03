@@ -220,6 +220,32 @@ impl Flush {
     }
 }
 
+/// A declared index the view operates without (#278, owner 2026-12-02: "recording error and let
+/// view operate with degradation"): the target could not build it, or a later write broke it and
+/// it was dropped. Recorded once and never tried again until its declaration changes; the
+/// persisted copy is `_lazyview_state.failed_indexes` (`crate::meta`), and `/stats` lists it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FailedIndex {
+    pub target: String,
+    /// The declared name.
+    pub index: String,
+    /// Which declaration failed: one whose statement (or view statement) changed is a new one.
+    pub fingerprint: String,
+    pub reason: String,
+    pub since_unix: u64,
+}
+
+impl FailedIndex {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "index": self.index,
+            "reason": self.reason,
+            "since_unix": self.since_unix,
+        })
+    }
+}
+
 /// A declared index the view's table does not carry yet and the engine owes it: the online pass
 /// asked for it and the server has not put it on the table (it waits for the table's metadata
 /// lock, or the pass has not run since the declaration arrived). #278 (PR-4): an index never puts
@@ -265,6 +291,9 @@ pub struct Fold {
     /// Seconds this view is behind the source, as the engine computed it when it sent this
     /// batch (see [`crate::engine`]'s `SourceClock`): a gauge, so the last batch wins.
     pub source_lag_seconds: u64,
+    /// The view's failed declared indexes as the engine holds them: shared, so a flush hands
+    /// them over with a reference count, never a copy.
+    pub failed_indexes: Arc<Vec<FailedIndex>>,
     /// The declared indexes the engine still owes this view's table, as the engine holds them:
     /// shared, so a flush hands them over with a reference count, never a copy.
     pub pending_indexes: Arc<Vec<PendingIndex>>,
@@ -288,6 +317,7 @@ struct ViewStats {
     /// reports 0; see [`Fold::refresh_failures`]).
     refresh_failures: u64,
     source_lag_seconds: u64,
+    failed_indexes: Arc<Vec<FailedIndex>>,
     /// The declared indexes the engine still owes the view's table (see [`PendingIndex`]).
     pending_indexes: Arc<Vec<PendingIndex>>,
 }
@@ -302,10 +332,12 @@ impl ViewStats {
             cascade_cached_rows,
             refresh_failures,
             source_lag_seconds,
+            failed_indexes,
             pending_indexes,
             ..
         } = f;
         // A record, not a tally: the newest batch's list is the view's.
+        self.failed_indexes = failed_indexes;
         self.pending_indexes = pending_indexes;
         self.mode = mode;
         // A gauge, not a counter: the newest batch's value is the view's freshness.
@@ -359,6 +391,8 @@ impl ViewStats {
             last_flush_unix: self.last_refresh_unix,
             refresh_failures: self.refresh_failures,
             source_lag_seconds: self.source_lag_seconds,
+            failed_indexes: self.failed_indexes.to_vec(),
+            failed_index_count: self.failed_indexes.len() as u64,
             pending_indexes: self.pending_indexes.to_vec(),
             pending_index_count: self.pending_indexes.len() as u64,
         }
@@ -366,10 +400,10 @@ impl ViewStats {
 }
 
 /// The one field list of [`ViewSnapshot`]: each entry is `name: Type, json "key"`, with
-/// `object ("k1", "k2")` for a field whose JSON value is an object of two keys and
-/// `series ("name", "help", counter)` for its `/metrics` series. The struct, `to_json`
-/// and `series` all expand from this list (the 23 names used to be kept in it by hand
-/// three times). $cb is the callback macro; $s is the snapshot receiver, or `()` for the
+/// `object ("k1", "k2")` for a field whose JSON value is an object of two keys, `list (to_json)`
+/// for a list whose items render with `to_json`, and `series ("name", "help", counter)` for its
+/// `/metrics` series. The struct, `to_json` and `series` all expand from this list (the 23 names
+/// used to be kept in it by hand three times). $cb is the callback macro; $s is the snapshot receiver, or `()` for the
 /// struct itself (macro hygiene: `self` only reaches the callback as a fragment).
 macro_rules! view_snapshot_fields {
     ($cb:ident, $s:expr) => {
@@ -443,6 +477,11 @@ macro_rules! view_snapshot_fields {
             /// Seconds this view is behind the source's clock (0 once it has applied every change read).
             source_lag_seconds: u64, json "source_lag_seconds",
                 series ("source_lag_seconds", "Seconds this view is behind the source's clock (0 when caught up).", false);
+            /// Declared indexes the view operates without, with their reasons ([`FailedIndex`]).
+            failed_indexes: Vec<FailedIndex>, json "failed_indexes", list (FailedIndex::to_json);
+            /// How many: the alert signal of a view running degraded (`/readyz` is not affected).
+            failed_index_count: u64, json "failed_index_count",
+                series ("failed_indexes", "Declared indexes the view operates without (refused or broken; recorded once, never retried until the declaration changes).", false);
             /// Declared indexes the engine still owes the view's table, with the target and since
             /// when ([`PendingIndex`]).
             pending_indexes: Vec<PendingIndex>, json "pending_indexes", list (PendingIndex::to_json);

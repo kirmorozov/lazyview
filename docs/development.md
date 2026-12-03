@@ -527,13 +527,22 @@ Workflows in `.github/workflows/`:
     one of them runs those jobs, not the full set. There is no
     workflow-level `paths` filter, so `unit tests` reports on every pull request (a required check
     that never reports blocks the merge forever).
-  * the label **`ci:full`** on a pull request runs the comprehensive set on its branch before
-    merge: `ci-full-label.yml` dispatches `ci.yml` for it, because a trigger cannot be filtered by
-    label (`labeled` inside `ci.yml` would start a run for every label, and a run that skips its
-    jobs leaves skipped check-runs on the head). That run is a `workflow_dispatch`, so it carries
-    the 30-minute soak too; a later push to a PR that already carries the label reads the label
-    from the event payload and runs the same set without it. Any other label starts only that
-    workflow, whose one job is skipped.
+  * the label **`ci:full`** on a pull request runs the COMPREHENSIVE set on the pull request's own
+    run, **draft included** (lv-super, 2026-12-03): the author gets the full proof from the PR's own
+    run, with no second run of the same head sha. Before it the draft flag won, so a labelled draft
+    ran only the fast set (`lint`, `helm`, `unit tests`, `deny`, `features`) while the author paid
+    for a manual full run of the same commit; an unlabelled draft still runs just that fast `base`
+    set. `ci-full-label.yml` still dispatches `ci.yml` when the label is *added* — a trigger cannot
+    be filtered by label (`labeled` inside `ci.yml` would start a run for every label, and a run that
+    skips its jobs leaves skipped check-runs on the head), so that is the only moment the label
+    itself starts a run, and it is now the way to get the full set on a commit that will not be
+    pushed again (a finished PR where the author adds the label instead of an empty commit), not the
+    only way to get it. The `pull_request` event does not fire on a label, so adding it costs exactly
+    one run; when that run is green, `scripts/ci-cover.sh` lets it cover the PR's next run of the
+    same sha. That dispatch is a `workflow_dispatch`, so it carries the 30-minute soak; the PR's own
+    `ci:full` run never does — no pull request runs the 30-minute smoke (`scripts/ci-cells.sh`
+    rule 6), so a pull request's run can never be the proof for a manual run. Any other label starts
+    only `ci-full-label.yml`, whose one job is skipped.
   * a **push to `main` or a `v*` tag** gets the COMPREHENSIVE set (`full`): every supported
     flavor with the slow tier included, the chaos binary on every flavor (one cell each), the
     multi-server job, every PostgreSQL grid, the bounded soak and the image — but not the
@@ -543,6 +552,26 @@ Workflows in `.github/workflows/`:
   * a **manual run** (`workflow_dispatch`, `gh workflow run ci.yml --ref <branch>`) gets the
     comprehensive set *with* the 30-minute soak: that is how a branch proves the smoke before
     merge. Its `long_soak` box adds the two advisory cluster legs.
+  * **one proof per commit** (lv-super, 2026-12-03): a run of `ci.yml` short-circuits when a
+    COMPLETED, SUCCESSFUL run of `ci.yml` on the SAME head sha already passed every check this run
+    would run. The `scope` job asks `scripts/ci-cover.sh --decide`; on a cover the scope keys come
+    back empty, so every job of the run skips, `ci ok` is green and names the covering run (id, tier,
+    URL) in its summary, and the run costs two executed jobs — `run scope` and `ci ok`. The rules are
+    all in `scripts/ci-cover.sh` (its `--self-test` runs in `lint`, and one case fails the build if a
+    `ci.yml` job could still start on a covered run):
+    * the covering run shares this run's `head_sha`, is `status=completed` and `conclusion=success`,
+      is a `pull_request` or `workflow_dispatch` run, and is never the run itself. A push to `main`
+      proves main's tree, not a pull request's merge ref, so it is never a candidate — and a push to
+      `main` or a `v*` tag and the nightly never short-circuit either: main proves itself every time.
+    * it covers by a SUBSET test on check names: it must have run at least what this run runs
+      (full ≥ ready ≥ fast), so every check name this run needs — from `scripts/ci-cells.sh --jobs`,
+      the same names `ci ok` reads — is among the candidate's SUCCESSFUL job names. A tier is read
+      off the candidate's own job names, never off a label.
+    * a manual run's proof set also holds its 30-minute smoke (and, with the `long_soak` box, the two
+      advisory cluster legs): no pull request starts them, so no pull request covers a manual run.
+    * a stale proof is no proof: the candidate started within `LV_COVER_MAX_AGE_HOURS` (24) and at or
+      after the pull request's base commit date, so a run from before `main` moved — which tested an
+      older merge ref — never covers.
   * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak jobs only — `soak-smoke` and
     `report`, below — because every push to `main` already ran the comprehensive set on that very
     commit.
@@ -559,9 +588,13 @@ Workflows in `.github/workflows/`:
   `continue-on-error`. No separate full run per PR: the PR's own ready run is what covers the diff
   (the 2026-11-30 rule of one full dispatch per PR touching `src/` cost every PR a second run, and
   #301's soak lesson is now the map's: a soak path selects the soak). A green full
-  `workflow_dispatch` run of `ci.yml` on the exact head still lands on its own, being a superset.
-  The landing pass reads the same names (see [COMMITTING.md](COMMITTING.md)), and `ci ok` stays
-  the one aggregate check a branch ruleset requires.
+  `workflow_dispatch` run of `ci.yml` on the exact head still lands on its own, being a superset. A
+  covered run is no evidence of its own: `scripts/ci-cover.sh` leaves its checks SKIPPED on the head,
+  and a skipped check-run proves nothing either way — the landing gate reads only the latest EXECUTED
+  check-run per name on the exact head (a skipped or a superseded-cancelled entry is no evidence), so
+  the green checks that count are the covering run's, which sit on that same head sha. The landing
+  pass reads the same names (see [COMMITTING.md](COMMITTING.md)), and `ci ok` stays the one aggregate
+  check a branch ruleset requires.
 * The integration matrix builds once (`build-tests`; the unit tests run from the same artifact,
   so a run compiles the test profile once) and then runs only cells: (server group × binary
   shard), each cell downloading the test binaries, starting its group's servers with one
@@ -603,12 +636,15 @@ Workflows in `.github/workflows/`:
   features (`roaring`, `aws-secrets`), so no part of the lockfile ships untested, and `lint`
   clippy-checks both features over all targets (`-D warnings`).
 * `ci-ok` is the ONE aggregate check a branch ruleset requires: it reports on every pull request
-  — prose-only, draft, path-selected, `ci:full` — and reads the results of every job a PR can run,
-  the four blocking cluster lanes included: a lane left out of its list could report a failure
-  nobody has to act on, which is what "blocking" must not mean. It is an allowlist: only `success`
-  and `skipped` pass (skipped = not in this run's scope), and `scope`, `lint` and `unit tests` must
-  have SUCCEEDED. Advisory legs are `continue-on-error` and already report success, and
-  `soak-smoke` is skipped on every pull request: no pull request runs the 30-minute smoke.
+  — prose-only, draft, path-selected, `ci:full`, **or a run covered by a green run of the same head
+  sha** — and reads the results of every job a PR can run, the four blocking cluster lanes included:
+  a lane left out of its list could report a failure nobody has to act on, which is what "blocking"
+  must not mean. It is an allowlist: only `success` and `skipped` pass (skipped = not in this run's
+  scope), and `scope`, `lint` and `unit tests` must have SUCCEEDED — except on a covered run, where
+  `scope` is the only gate that ran and `lint` and `unit tests` are skipped by the cover, their proof
+  being the covering run `ci ok` names in its summary with its id, tier and URL. Advisory legs are
+  `continue-on-error` and already report success, and `soak-smoke` is skipped on every pull request:
+  no pull request runs the 30-minute smoke.
 * `nightly.yml` calls `ci.yml` on the schedule (02:17 UTC), where only the soak jobs run — every
   push already ran the comprehensive set on that very commit, so `scope`, `lint`, `unit tests` and
   `ci ok` skip there: `soak-smoke`, the 30-minute smoke on `mysql84` and `mariadb1011`, the two
