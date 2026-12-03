@@ -334,12 +334,15 @@ back to when it is reachable under another name (default `host.docker.internal`)
 `LAZYVIEW_TEST_TOXI_UPSTREAM` / `LAZYVIEW_TEST_TOXI_PG_UPSTREAM` point a proxy's upstream at a
 server outside the compose network — the tarball mode of `scripts/test-servers.sh`, e.g.
 `host.docker.internal:33084`. The faults arm one upstream per cell, so a CI chaos cell starts one
-server plus the daemon; CI runs the suite wherever the map routes `chaos` — the suite's own path
-and the replication core select every blocking flavor, the orchestration core selects `chaos2`
-(`mysql84` and `mariadb1011`), and the comprehensive set runs it on every flavor, the advisory one
-included — and
-`scripts/chaos-gate.sh` fails the step on any failure `tests/chaos-known-red.txt` does not list
-(the plain integration shards are gated the same way, on `tests/integration-known-red.txt`).
+server plus the daemon. CI runs the suite wherever the map routes the chaos binary: on every
+blocking flavor (unit `chaos`) for `tests/chaos.rs` itself and the version-sensitive replication
+paths (`src/binlog*`, `src/source/*`, `src/fence*`); on the pair `mysql84` and `mariadb1011` (unit
+`chaos2`) for `src/meta.rs` — the saved position, the fourth line of that map block — and for the
+orchestration core (`src/engine.rs`, `src/supervisor.rs`, `src/coord.rs`, `src/mem.rs`); and on
+every flavor, the advisory one included, for the comprehensive set (its PostgreSQL target
+scenarios are a separate leg of `pgall`). `scripts/chaos-gate.sh` fails the step on any failure
+`tests/chaos-known-red.txt` does not list (the plain integration shards are gated the same way, on
+`tests/integration-known-red.txt`).
 
 `tests/chaos_recovery.rs` (`cargo test --test chaos_recovery`) is the kill-and-recover suite of the
 same family: it kills the **real binary** instead of simulating a crash inside the test process and
@@ -499,8 +502,11 @@ Workflows in `.github/workflows/`:
   * a **draft pull request** runs the `base` jobs and nothing that needs a server or a container:
     `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `deny` and `features` —
     minutes, which is what makes pushing work in progress cheap. Marking the PR ready
-    (`ready_for_review`, one of `ci.yml`'s pull-request types) is what starts the heavy set;
-    `ci.yml` is the only workflow that triggers on pull requests at all.
+    (`ready_for_review`, one of `ci.yml`'s pull-request types) is what starts the heavy set.
+    `ci.yml` is the only workflow that **runs checks** on a pull request: the other one that
+    triggers on `pull_request` is `ci-full-label.yml`, and only for `types: [labeled]` — its one
+    job dispatches `ci.yml` when the label is `ci:full` and is skipped for any other, so it runs
+    no checks of its own (see the `ci:full` bullet below).
   * a **ready pull request** runs `base` plus the checks its changed paths select:
     `src/engine.rs` the latest-LTS cells with the slow tier, the supervisor-off cells, a chaos
     pair on `mysql84` and `mariadb1011`, the four blocking cluster lanes, the bounded soak and the
@@ -513,9 +519,12 @@ Workflows in `.github/workflows/`:
   * a **prose-only pull request** — every one of its paths routes to `none`: a file under `docs/`,
     a `*.md` outside `.github/` and `.claude/` (the map sends those two directories to `base`),
     or `LICENSE` — runs `lint` and `unit tests` and nothing else: minutes, and no test binary is
-    built. The workflows, the CI scripts (`scripts/ci-*.sh`), the known-red files the gate reads
-    (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files, and the
-    manifest and lockfile are not prose: the map routes each of them to the full set. There is no
+    built. `.github/workflows/ci.yml`, the CI scripts (`scripts/ci-*.sh`), the known-red files the
+    gate reads (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files,
+    and the manifest and lockfile are not prose: the map routes each of them to the full set. The
+    other workflow files are not on that list: `publish-image.yml` routes to `base e2e`, and
+    `nightly.yml` and `ci-full-label.yml` to `base` under `.github/*` — a pull request that touches
+    one of them runs those jobs, not the full set. There is no
     workflow-level `paths` filter, so `unit tests` reports on every pull request (a required check
     that never reports blocks the merge forever).
   * the label **`ci:full`** on a pull request runs the comprehensive set on its branch before
