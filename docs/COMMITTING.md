@@ -18,7 +18,12 @@ A PR that is still a draft is never landed.
 The landing pass (`tmp/lvs-land-ready.sh`) lands a PR only when all of these hold:
 
 - the PR is not a draft and its base is `main`;
-- every check on the head sha is green;
+- every check on the head sha is green in its latest executed run — a skipped check-run is no
+  evidence, neither red nor proof — and the proof is complete for the diff: every check
+  `scripts/ci-cells.sh --required BASE HEAD` (the copy on `origin/main`) names has a successful
+  check-run on that exact head, from the PR's own ready run, a `ci:full` run or a dispatch. No
+  separate full run per PR; a green `workflow_dispatch` full run of `ci.yml` on the head lands
+  on its own, being a superset (the path map: [development.md](development.md));
 - the guard PASS is recorded for that head sha;
 - the head is a fast-forward of `origin/main`;
 - no commit in the range has a co-author or AI trailer.
