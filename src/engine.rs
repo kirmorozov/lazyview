@@ -6712,8 +6712,10 @@ impl Engine {
         let mut pos = start;
         // Not even the server's heartbeats for this long: the connection is dead (half-open).
         let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
-        // The event the reader is stuck on, and how many rounds in a row it has stopped there
+        // The place the reader is stuck on, and how many rounds in a row it has stopped there
         // (A-02): the position is what makes "log it once" and "grow the backoff" the same state.
+        // It is the round's resume boundary, never the reader's read position — see the round-end
+        // report, where both are named and only the boundary is the key.
         let mut stuck_at: Option<Position> = None;
         let mut stuck_streak: u32 = 0;
         'reconnect: loop {
@@ -7111,30 +7113,50 @@ impl Engine {
             // source that keeps cutting the stream from a reader stuck on one event; the stuck
             // position named once rather than once per retry; and the backoff for a reader that
             // would otherwise spin on one undecodable event. Counted per round, never per event.
+            // Where the next round reads from, taken here — once per round, never per event — so
+            // that the report below keys the stuck place on the one position this round and the
+            // next agree on (it goes to `pos` a few lines down, see there why that is the key).
+            let resume = self.boundary.to_position();
             let streak = match end {
                 Some(StreamEnd::Undecodable) => {
                     Metrics::add(&self.metrics.events_undecodable, 1);
                     Metrics::add(&self.metrics.stream_reconnect_undecodable, 1);
-                    let at = reader.position().clone();
-                    if stuck_at.as_ref() == Some(&at) {
+                    // The round's resume boundary, not `reader.position()`: that one is "after the
+                    // last event read", and a flush that ran while this round worked the queue read
+                    // ahead past the refused event into `drained` (see `flush_draining`) — the
+                    // position-persist flush does exactly this whenever the reconnect before it was
+                    // slow enough to land inside a round. Naming it made one stuck place two
+                    // positions: the round with such a flush printed the line again and restarted
+                    // the ladder, so a reader stuck on one event was visible only when the machine
+                    // was slow (#449's shard-B red). The boundary cannot drift while the reader is
+                    // stuck: the refused transaction never commits, so every round that comes back
+                    // to it ends at the same boundary. And a real undecodable event never needs the
+                    // guard at all — its `Err` closes the read-ahead (`Drained::open`), so the
+                    // reader stops at the bad event and the two positions cannot part; only the
+                    // test hook, which refuses an item as it is *popped*, can leave the queue full
+                    // past it.
+                    if stuck_at.as_ref() == Some(&resume) {
                         stuck_streak = stuck_streak.saturating_add(1);
                     } else {
                         // Named once per position: another round at the same place says nothing
                         // new, and the counter is what grows. The decoder's own words ride along:
                         // the position alone does not tell an operator what to do, and what the
                         // refused event says (a server switch to turn off, a build to replace) is
-                        // said once here instead of once per round of the backoff.
+                        // said once here instead of once per round of the backoff. `read_to` keeps
+                        // the reader's own position for the operator: how far it got before
+                        // refusing, which on a stuck queue is ahead of where it will resume.
                         let total = Metrics::get(&self.metrics.stream_reconnect_undecodable);
                         let detail = end_detail
                             .as_deref()
                             .unwrap_or("the reader refused the event it read");
                         error!(
-                            position = %at,
+                            position = %resume,
+                            read_to = %reader.position(),
                             "binlog event cannot be decoded; the reader stays here and backs off \
                              like a failed connect ({total} reconnects at this position so far): \
                              {detail}"
                         );
-                        stuck_at = Some(at);
+                        stuck_at = Some(resume.clone());
                         stuck_streak = 1;
                     }
                     stuck_streak
@@ -7170,7 +7192,9 @@ impl Engine {
             self.table_ids.clear();
             self.xa_current = None;
             self.txn_foreign = false;
-            pos = self.boundary.to_position();
+            // The same value the report above keyed on: the next round reads from here, so a
+            // reader stuck on one event names one position, round after round.
+            pos = resume;
             // A stream that fails right after connecting backs off like a failed connect; a
             // reader stuck on one event follows the same ladder (A-02, see `stream_pause`).
             let pause = stream_pause(end, delivered, streak);
