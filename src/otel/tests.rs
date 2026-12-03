@@ -221,25 +221,66 @@ fn attr(s: &SpanData, key: &str) -> Option<Value> {
         .map(|kv| kv.value.clone())
 }
 
-fn str_attr(s: &SpanData, key: &str) -> Option<String> {
-    match attr(s, key) {
+/// The key an attribute carries for a host whose scope is `scope`: [`Attr::key_for`], the same rule
+/// [`init`] applied to build the installed table. A test that asserts a key as a **literal** writes
+/// it out instead (see `every_attribute_key_is_standard_or_host_named`), so the rule cannot agree
+/// with a mistake of its own.
+fn key_at(a: Attr, scope: &'static str) -> String {
+    a.key_for(scope).into_owned()
+}
+
+/// [`key_at`] at the test host's own scope.
+fn key(a: Attr) -> String {
+    key_at(a, TEST_SCOPE)
+}
+
+fn str_attr(s: &SpanData, a: Attr) -> Option<String> {
+    match attr(s, &key(a)) {
         Some(Value::String(v)) => Some(v.as_str().to_string()),
         _ => None,
     }
 }
 
-fn int_attr(s: &SpanData, key: &str) -> Option<i64> {
-    match attr(s, key) {
+fn int_attr(s: &SpanData, a: Attr) -> Option<i64> {
+    match attr(s, &key(a)) {
         Some(Value::I64(v)) => Some(v),
         _ => None,
     }
 }
 
-fn bool_attr(s: &SpanData, key: &str) -> Option<bool> {
-    match attr(s, key) {
+fn bool_attr(s: &SpanData, a: Attr) -> Option<bool> {
+    match attr(s, &key(a)) {
         Some(Value::Bool(v)) => Some(v),
         _ => None,
     }
+}
+
+/// [`str_attr`] for a span exported by a host other than the test host (#495: the same attribute is
+/// keyed differently in each).
+fn str_attr_at(s: &SpanData, a: Attr, scope: &'static str) -> Option<String> {
+    match attr(s, &key_at(a, scope)) {
+        Some(Value::String(v)) => Some(v.as_str().to_string()),
+        _ => None,
+    }
+}
+
+/// [`int_attr`] for a span exported by a host other than the test host.
+fn int_attr_at(s: &SpanData, a: Attr, scope: &'static str) -> Option<i64> {
+    match attr(s, &key_at(a, scope)) {
+        Some(Value::I64(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Whether a span carries `a` under the key `scope`'s host gives it.
+fn has_attr(s: &SpanData, a: Attr, scope: &'static str) -> bool {
+    let want = key_at(a, scope);
+    s.attributes.iter().any(|kv| kv.key.as_str() == want)
+}
+
+/// The keys a span carries, as the exporter saw them.
+fn keys(s: &SpanData) -> Vec<&str> {
+    s.attributes.iter().map(|kv| kv.key.as_str()).collect()
 }
 
 fn res(r: &Resource, key: &str) -> Option<String> {
@@ -247,6 +288,13 @@ fn res(r: &Resource, key: &str) -> Option<String> {
         Some(Value::String(v)) => Some(v.as_str().to_string()),
         _ => None,
     }
+}
+
+/// A resource attribute keyed as the host whose scope is `scope` names it (#495). The resource's
+/// `service.*` and the file's own attributes are asserted by literal name above, so the two
+/// together say exactly what the resource carries.
+fn res_attr_at(r: &Resource, a: Attr, scope: &'static str) -> Option<String> {
+    res(r, &key_at(a, scope))
 }
 
 // ---------------------------------------------------------------- the gate
@@ -581,6 +629,35 @@ fn the_seam_reads_a_carrier_with_the_w3c_propagator() {
 
 // ---------------------------------------------------------------- off
 
+/// The other half of the hot-path rule (#495): an attribute's name lives in the table `init` built,
+/// and before `init` — or after a test's reset, which is the same state a process that never turned
+/// telemetry on holds — there is no table to look in. Every setter takes that quietly: nothing is
+/// recorded, and nothing panics, in any profile. (`tests/otel_off_free.rs` is the same claim
+/// counted in allocations from outside the crate; the builders here simply never run.)
+#[test]
+fn an_attribute_without_a_table_records_nothing() {
+    with_off(|| {
+        let mut s = span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+                a.i64(*k, -1);
+                a.str(*k, "v");
+                a.bool(*k, true);
+            }
+        });
+        assert!(!s.sampled(), "the closure ran on a disabled handle");
+        for k in Attr::ALL {
+            s.set_u64(*k, 1);
+            s.set_str(*k, "v");
+        }
+        s.ok();
+        s.fail("target");
+        drop(s);
+        assert!(!enabled(), "and nothing was built to hold any of it");
+        assert_eq!(export_errors(), 0, "and nothing tried to leave");
+    });
+}
+
 /// The guarantee the agreement asks for, in its unit-test form: with the once-cell unset, the
 /// helpers neither reach the SDK nor report anything. (`tests/otel_off_free.rs` is the same claim
 /// measured in allocations, through the public API.)
@@ -736,6 +813,19 @@ fn on_spans_carry_the_agreed_names_and_values() {
     assert!(
         matches!(write.status, Status::Error { .. }),
         "a failure is an error status"
+    );
+    // #495: the class `fail` was given is the standard `error.type` as well as the status
+    // description — a backend that drops descriptions can still group on it.
+    assert_eq!(
+        str_attr(&write, attr::ERROR_TYPE).as_deref(),
+        Some("timeout"),
+        "a failed span says its class under the conventions' own name"
+    );
+    assert_eq!(
+        str_attr(&flush, attr::ERROR_TYPE),
+        None,
+        "and a span that succeeded says nothing there: the conventions set `error.type` only where \
+         the operation failed"
     );
 
     let read = cap.one(span::BINLOG_READ_BATCH);
@@ -1080,6 +1170,8 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         ],
         ..Plan::default()
     };
+    // The keys are the host's (#495), so the table this resource is built with is the one `init`
+    // would have built for the host named below — `scope: "lazyview"`, not the test host's scope.
     let r = resource(
         &Host {
             config_file: None,
@@ -1089,6 +1181,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
             source: Some("src-1"),
         },
         &plan,
+        build_keys("lazyview"),
     );
     assert_eq!(
         res(&r, SERVICE_NAME).as_deref(),
@@ -1104,7 +1197,11 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         res(&r, "deployment.environment.name").as_deref(),
         Some("prod")
     );
-    assert_eq!(res(&r, attr::SOURCE_SERVER).as_deref(), Some("src-1"));
+    assert_eq!(
+        res_attr_at(&r, attr::SOURCE_SERVER, "lazyview").as_deref(),
+        Some("src-1"),
+        "the source identity is keyed with the host's own scope (#495)"
+    );
     assert!(
         res(&r, "telemetry.sdk.name").is_some(),
         "the SDK says who produced it"
@@ -1125,9 +1222,10 @@ fn the_resource_names_the_producer_and_the_file_wins() {
             source: None,
         },
         &Plan::default(),
+        build_keys("lazyview"),
     );
     assert!(
-        res(&quiet, attr::SOURCE_SERVER).is_none(),
+        res_attr_at(&quiet, attr::SOURCE_SERVER, "lazyview").is_none(),
         "no source, no attribute"
     );
 
@@ -1139,7 +1237,7 @@ fn the_resource_names_the_producer_and_the_file_wins() {
         "OTEL_RESOURCE_ATTRIBUTES",
         "deployment.environment.name=from-the-environment",
     );
-    let r = resource(&host(), &Plan::default());
+    let r = resource(&host(), &Plan::default(), build_keys(TEST_SCOPE));
     std::env::remove_var("OTEL_SERVICE_NAME");
     std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
     assert_eq!(
@@ -1422,24 +1520,32 @@ fn a_core_delivered_transaction_links_through_the_bucket() {
     );
 }
 
-/// #466: the instrumentation scope and the span-name prefix are the host's, given to `init`, not a
-/// `lazyview` baked into the copy set. A host that names itself something else gets that name as its
-/// instrumentation scope and as the prefix of every span it opens — and nothing about those spans
-/// says `lazyview`. The agreed *attribute* names, by contrast, stay `lazyview.*` in every host
-/// (they are the shared half of the vocabulary, so the seam's two sides agree on them).
-#[test]
-fn each_host_names_its_own_scope_and_spans() {
-    let host = Host {
+/// A host that is not lazyview at all: the copy set must name nothing in it after lazyview — not its
+/// spans (#466), not its attributes (#495), not its resource.
+fn foreign_host() -> Host<'static> {
+    Host {
         config_file: None,
         service_name: "lazy-wire-fire",
         service_version: "0.0.0",
-        scope: "lazy-wire-fire",
-        source: None,
-    };
+        scope: FOREIGN_SCOPE,
+        source: Some("src-9"),
+    }
+}
+
+/// The scope [`foreign_host`] names itself with.
+const FOREIGN_SCOPE: &str = "lazy-wire-fire";
+
+/// #466 and #495 together: the instrumentation scope, the span-name prefix and the attribute-key
+/// prefix are the host's, all three given to `init`, and nothing a foreign host exports says
+/// `lazyview` — not a span name, not an attribute key, not the resource's source identity.
+#[test]
+fn each_host_names_its_own_scope_spans_and_attributes() {
     let cap = Capture::default();
-    with_telemetry(&host, cap.clone(), || {
+    with_telemetry(&foreign_host(), cap.clone(), || {
         let mut s = span(span::VIEW_FLUSH, |_| {});
         s.set_str(attr::VIEW_NAME, "v");
+        s.set_u64(attr::ROWS, 3);
+        s.ok();
     });
     let taken = cap.taken();
     let flush = taken
@@ -1448,34 +1554,207 @@ fn each_host_names_its_own_scope_and_spans() {
         .expect("the host's own scope prefixes the span name — no `lazyview.` on a foreign host");
     assert_eq!(
         flush.instrumentation_scope.name(),
-        "lazy-wire-fire",
+        FOREIGN_SCOPE,
         "the instrumentation scope is the host's, not the copy set's"
     );
-    assert!(
-        taken.iter().all(|s| !s.name.starts_with("lazyview")),
-        "a foreign host exported a `lazyview.*` span: {:?}",
-        taken.iter().map(|s| s.name.to_string()).collect::<Vec<_>>()
+    for s in &taken {
+        assert!(
+            !s.name.starts_with("lazyview"),
+            "a foreign host exported a `lazyview.*` span: {}",
+            s.name
+        );
+        for kv in &s.attributes {
+            assert!(
+                !kv.key.as_str().starts_with("lazyview"),
+                "a foreign host exported a `lazyview.*` attribute key on {}: {}",
+                s.name,
+                kv.key.as_str()
+            );
+        }
+    }
+    // The host-named keys carry the host's own prefix (`Attr::key_for` is the rule `init` applied;
+    // `every_attribute_key_is_standard_or_host_named` is what pins the rule itself).
+    assert_eq!(
+        str_attr_at(flush, attr::VIEW_NAME, FOREIGN_SCOPE).as_deref(),
+        Some("v"),
+        "a host-named attribute is keyed under its own host: {:?}",
+        keys(flush)
     );
-    // The agreed attribute names are host-independent: `attr::VIEW_NAME` reaches the wire verbatim.
-    assert!(
-        flush
-            .attributes
-            .iter()
-            .any(|kv| kv.key.as_str() == "lazyview.view.name"),
-        "the agreed `lazyview.view.name` attribute is emitted unchanged under a foreign host: {:?}",
-        flush
-            .attributes
-            .iter()
-            .map(|kv| kv.key.as_str())
-            .collect::<Vec<_>>()
+    assert_eq!(
+        int_attr_at(flush, attr::ROWS, FOREIGN_SCOPE),
+        Some(3),
+        "…and so is one recorded after the span opened: {:?}",
+        keys(flush)
     );
-    assert!(
-        flush
-            .attributes
-            .iter()
-            .all(|kv| !kv.key.as_str().starts_with("lazy-wire-fire")),
-        "attributes are the shared vocabulary and are never host-prefixed"
+    // The resource is named by the host too: `Host::source` is keyed `{scope}.source.server`.
+    let resource = cap
+        .resource()
+        .expect("the provider handed the exporter its resource");
+    assert_eq!(
+        res_attr_at(&resource, attr::SOURCE_SERVER, FOREIGN_SCOPE).as_deref(),
+        Some("src-9"),
+        "the resource's source identity carries the host's own key"
     );
+}
+
+/// The table #495 agreed, entry by entry: the attributes the OTel semantic conventions name keep
+/// their standard name **in every host**, and every other key is `{scope}.{suffix}` with the host's
+/// own scope. This is the list the PR body and the operator docs carry, so renaming a key means
+/// changing it here too — and `both_hosts_emit_their_own_keys_and_the_same_standard_ones` proves the
+/// same table on the wire, from one init per host.
+#[test]
+fn every_attribute_key_is_standard_or_host_named() {
+    // (the name as authored here, the key under the scope `lazyview`, named by the conventions?)
+    const TABLE: &[(&str, &str, bool)] = &[
+        ("view.id", "lazyview.view.id", false),
+        ("view.name", "lazyview.view.name", false),
+        ("target.name", "lazyview.target.name", false),
+        ("source.position", "lazyview.source.position", false),
+        ("source.gtid", "lazyview.source.gtid", false),
+        ("epoch", "lazyview.epoch", false),
+        // The DBMS product of the source is what the conventions call `db.system.name`.
+        ("db.system.name", "db.system.name", true),
+        ("source.server", "lazyview.source.server", false),
+        ("events", "lazyview.events", false),
+        ("rows", "lazyview.rows", false),
+        ("bytes", "lazyview.bytes", false),
+        ("keys", "lazyview.keys", false),
+        ("views", "lazyview.views", false),
+        ("targets", "lazyview.targets", false),
+        ("mode", "lazyview.mode", false),
+        ("outcome", "lazyview.outcome", false),
+        ("forced", "lazyview.forced", false),
+        ("links", "lazyview.links", false),
+        // The class of a failure is what the conventions call `error.type`.
+        ("error.type", "error.type", true),
+    ];
+    assert_eq!(
+        Attr::ALL.len(),
+        TABLE.len(),
+        "the vocabulary is exactly the keys the issue lists"
+    );
+    for (i, (suffix, under_ours, standard)) in TABLE.iter().enumerate() {
+        let a = Attr(i as u8);
+        assert_eq!(a.suffix(), *suffix, "attribute {i}");
+        assert_eq!(a.is_standard(), *standard, "attribute {suffix}");
+        assert_eq!(
+            a.key_for("lazyview").as_ref(),
+            *under_ours,
+            "attribute {suffix} under lazyview"
+        );
+        // The same attribute in the embedder's host: the standard name is identical, the host's own
+        // key follows *its* scope — the whole point of #495.
+        let theirs = a.key_for(FOREIGN_SCOPE);
+        if *standard {
+            assert_eq!(
+                theirs.as_ref(),
+                *under_ours,
+                "a standard-named attribute cannot be host-prefixed"
+            );
+        } else {
+            assert_eq!(
+                theirs.as_ref(),
+                &format!("{FOREIGN_SCOPE}.{suffix}"),
+                "attribute {suffix} under the embedder"
+            );
+            assert_ne!(
+                theirs.as_ref(),
+                a.key_for("lazyview").as_ref(),
+                "a host-named attribute cannot be identical across hosts"
+            );
+        }
+    }
+}
+
+/// The same table one more time, on the wire: both hosts' keys from one `init` each, read out of
+/// what the exporter was actually sent. Every attribute of the vocabulary is put on one span in
+/// each host, so a key that disagreed with the table anywhere — a leaked name, a stale index, a
+/// prefix applied to a standard name — fails here with the two hosts side by side.
+#[test]
+fn both_hosts_emit_their_own_keys_and_the_same_standard_ones() {
+    let ours = Capture::default();
+    with_telemetry(&host(), ours.clone(), || {
+        drop(span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+            }
+        }));
+    });
+    let theirs = Capture::default();
+    with_telemetry(&foreign_host(), theirs.clone(), || {
+        drop(span(span::VIEW_FLUSH, |a| {
+            for k in Attr::ALL {
+                a.u64(*k, 1);
+            }
+        }));
+    });
+    let mine = one_named(&ours.taken(), &format!("{TEST_SCOPE}.{}", span::VIEW_FLUSH));
+    let other = one_named(
+        &theirs.taken(),
+        &format!("{FOREIGN_SCOPE}.{}", span::VIEW_FLUSH),
+    );
+    assert_eq!(
+        mine.attributes.len(),
+        Attr::ALL.len(),
+        "every attribute of the vocabulary reached the collector under its own name: {:?}",
+        keys(&mine)
+    );
+    for k in Attr::ALL {
+        let ours_key = k.key_for(TEST_SCOPE);
+        let theirs_key = k.key_for(FOREIGN_SCOPE);
+        assert!(
+            has_attr(&mine, *k, TEST_SCOPE),
+            "lazyview did not export {} as {ours_key:?}: {:?}",
+            k.suffix(),
+            keys(&mine)
+        );
+        assert!(
+            has_attr(&other, *k, FOREIGN_SCOPE),
+            "the embedder did not export {} as {theirs_key:?}: {:?}",
+            k.suffix(),
+            keys(&other)
+        );
+        if k.is_standard() {
+            assert_eq!(
+                ours_key.as_ref(),
+                theirs_key.as_ref(),
+                "the conventions name {}, so one measurement must be one key in both hosts",
+                k.suffix()
+            );
+        } else {
+            assert_ne!(
+                ours_key.as_ref(),
+                theirs_key.as_ref(),
+                "{} is the host's to name, so the two hosts cannot share its key",
+                k.suffix()
+            );
+        }
+    }
+    // …and neither host ever reaches for the other's namespace.
+    for kv in &mine.attributes {
+        assert!(
+            !kv.key.as_str().starts_with(FOREIGN_SCOPE),
+            "lazyview exported the embedder's key {}",
+            kv.key.as_str()
+        );
+    }
+    for kv in &other.attributes {
+        assert!(
+            !kv.key.as_str().starts_with("lazyview"),
+            "the embedder exported a `lazyview.*` key: {}",
+            kv.key.as_str()
+        );
+    }
+}
+
+/// A span by its full exported name, from any host's capture ([`Capture::one`] resolves a suffix
+/// against the test host's scope, which is the wrong scope for [`foreign_host`]).
+fn one_named(taken: &[SpanData], full: &str) -> SpanData {
+    taken
+        .iter()
+        .find(|s| s.name.as_ref() == full)
+        .unwrap_or_else(|| panic!("no span named {full} was exported"))
+        .clone()
 }
 
 /// #466: a malformed `OTEL_CONFIG_FILE` leaves telemetry off with one `WARN` that names the file's
