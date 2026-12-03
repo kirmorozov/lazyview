@@ -50,6 +50,12 @@
 //! start, never a panic — and an unreachable collector only ever reaches [`Counters`]' rate-limited
 //! WARN. The engine runs on either way.
 //!
+//! The same reason keeps the processor out of the operator's hands: **only the batch processor is
+//! installed**. The SDK's simple one exports with `block_on` on the task that ended the span, and
+//! the task that ends a transaction span is the binlog reader, so a file choosing `simple` would put
+//! a network export on the hot path; such a file gets a batch processor over the same exporter and
+//! one `WARN` naming the file (#490).
+//!
 //! # Signals
 //!
 //! Traces only, for now: `meter_provider` and `logger_provider` are recognised and reported as
@@ -72,7 +78,7 @@ use opentelemetry_otlp::{WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::resource::TelemetryResourceDetector;
 use opentelemetry_sdk::trace::{
     BatchConfigBuilder, BatchSpanProcessor, Sampler as SdkSampler, SdkTracer, SdkTracerProvider,
-    ShouldSample, SimpleSpanProcessor, Span as SdkSpan, SpanData, SpanExporter, SpanLimits,
+    ShouldSample, Span as SdkSpan, SpanData, SpanExporter, SpanLimits,
 };
 use opentelemetry_sdk::Resource;
 use opentelemetry_semantic_conventions::resource::{SERVICE_NAME, SERVICE_VERSION};
@@ -262,11 +268,16 @@ pub fn export_errors() -> u64 {
         .unwrap_or(0)
 }
 
+/// The notes [`warn_once`] has said this run, in the order it said them. A module `static` rather
+/// than one inside the function, so a test can see what the operator would have seen and can start
+/// from an empty slate — the note's promise is one per **run**, and a test's run begins where
+/// [`with_plan`] resets.
+static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// One `WARN` per distinct message per run. Reading a file is a once-per-process thing, but the
 /// notes are collected rather than logged as they are found — so a repeated unknown key, or the same
 /// problem reached twice from two sections, is said once and cannot become a log loop.
 fn warn_once(what: &str) {
-    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.iter().any(|s| s == what) {
         return;
@@ -274,6 +285,19 @@ fn warn_once(what: &str) {
     seen.push(what.to_owned());
     drop(seen);
     tracing::warn!("OpenTelemetry: {what}");
+}
+
+/// Test-only: the notes [`warn_once`] has said, in order — what the operator's log carries.
+#[cfg(test)]
+pub(crate) fn seen_notes() -> Vec<String> {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Test-only: forgets the notes, which is what makes "said once" a claim about one run: a test's run
+/// begins where [`with_plan`] clears this, exactly as it begins with no provider installed.
+#[cfg(test)]
+pub(crate) fn reset_notes() {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Builds the provider and the exporters the file names, and installs them in the once-cell.
@@ -413,6 +437,15 @@ fn grpc_metadata(headers: &[(String, String)]) -> (tonic::metadata::MetadataMap,
     (map, notes)
 }
 
+/// How a `WARN` names the operator's file: the path they put in `OTEL_CONFIG_FILE`, exactly as they
+/// wrote it. The fallback is for a plan a test hands [`install_processors`] directly, with no file
+/// behind it — the note still has to say what it is about.
+fn config_file_label(host: &Host) -> String {
+    host.config_file
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "the telemetry config".to_string())
+}
+
 /// Installs a provider with one processor per entry, each holding `exporter`. Split out of [`init`]
 /// so the tests can put a capturing exporter here and assert what the product actually does with
 /// the values the file carried.
@@ -432,30 +465,57 @@ fn install_processors<E: SpanExporter + 'static>(
             inner: exporter,
             counters: counters.clone(),
         };
-        b = match spec {
-            // Every knob of the batch processor is given explicitly, the ones the file left out
-            // included, because `BatchConfig`'s own defaults seed themselves from `OTEL_BSP_*`.
-            Processor::Batch { batch, .. } => {
-                // The SDK's builder has no setter for the export timeout outside its experimental
-                // async-runtime feature, so this one knob stays the environment's if the file names
-                // a value of its own — said once, like every other gap, and named in the docs.
-                if batch.export_timeout != config::BATCH_EXPORT_TIMEOUT {
-                    warn_once(&format!(
-                        "the file's `export_timeout` of {:?} cannot be set on the batch processor                          by this SDK build (OTEL_BSP_MAX_EXPORT_TIMEOUT is the SDK's own door);                          exports use {:?}",
-                        batch.export_timeout, config::BATCH_EXPORT_TIMEOUT
-                    ));
+        // Only the batch processor is installed, whatever the file asked for (#490). The SDK's
+        // `SimpleSpanProcessor` exports with `futures_executor::block_on` **on the task that ended
+        // the span**, holding the exporter's mutex while it waits on a transport future that needs
+        // a runtime driver — and the task that ends a transaction span is the binlog reader. An
+        // operator must not be able to put a network export on the hot path by editing a file, so
+        // `simple` becomes a batch processor over the same exporter, and the swap is said once,
+        // naming the file: a config that is quietly ignored is worse than one that says what it did.
+        #[cfg(test)]
+        let asked_for_simple = matches!(spec, Processor::Simple { .. });
+        let batch = match spec {
+            Processor::Batch { batch, .. } => batch,
+            Processor::Simple { .. } => {
+                warn_once(&format!(
+                    "{}: simple exports synchronously on the caller's task; batch is used \
+                     (only the batch processor is supported)",
+                    config_file_label(host),
+                ));
+                config::Batch {
+                    schedule_delay: config::BATCH_SCHEDULE_DELAY,
+                    export_timeout: config::BATCH_EXPORT_TIMEOUT,
+                    max_queue_size: config::BATCH_MAX_QUEUE_SIZE,
+                    max_export_batch_size: config::BATCH_MAX_EXPORT_BATCH_SIZE,
                 }
-                b.with_span_processor(BatchSpanProcessor::new(
-                    wrapped,
-                    BatchConfigBuilder::default()
-                        .with_max_queue_size(batch.max_queue_size)
-                        .with_max_export_batch_size(batch.max_export_batch_size)
-                        .with_scheduled_delay(batch.schedule_delay)
-                        .build(),
-                ))
             }
-            Processor::Simple { .. } => b.with_span_processor(SimpleSpanProcessor::new(wrapped)),
         };
+        // The installer's decision, recorded where a test can read it instead of inferring it from
+        // what a collector was later sent (#490).
+        #[cfg(test)]
+        record_install(asked_for_simple);
+        // Every knob of the batch processor is given explicitly, the ones the file left out
+        // included, because `BatchConfig`'s own defaults seed themselves from `OTEL_BSP_*`.
+        // The SDK's builder has no setter for the export timeout outside its experimental
+        // async-runtime feature, so this one knob stays the environment's if the file names
+        // a value of its own — said once, like every other gap, and named in the docs.
+        if batch.export_timeout != config::BATCH_EXPORT_TIMEOUT {
+            warn_once(&format!(
+                "the file's `export_timeout` of {:?} cannot be set on the batch processor \
+                 by this SDK build (OTEL_BSP_MAX_EXPORT_TIMEOUT is the SDK's own door); \
+                 exports use {:?}",
+                batch.export_timeout,
+                config::BATCH_EXPORT_TIMEOUT
+            ));
+        }
+        b = b.with_span_processor(BatchSpanProcessor::new(
+            wrapped,
+            BatchConfigBuilder::default()
+                .with_max_queue_size(batch.max_queue_size)
+                .with_max_export_batch_size(batch.max_export_batch_size)
+                .with_scheduled_delay(batch.schedule_delay)
+                .build(),
+        ));
     }
     let provider = b.build();
     // The instrumentation scope is the host's namespace (#466): a lazywf process reports its spans
@@ -936,8 +996,11 @@ pub fn propagator() -> &'static opentelemetry_sdk::propagation::TraceContextProp
 
 /// Test-only: installs the provider [`init`] would have built from `plan`, with each given exporter
 /// in the processor the file said, runs `f`, and puts the cell back the way it was. Serialised:
-/// exactly one test may hold telemetry at a time. The `exporter` inside each processor spec only
-/// says which *kind* of processor to build — the exporter itself is the one passed in.
+/// exactly one test may hold telemetry at a time, and the same window starts empty in every way a
+/// run is measured — no provider, no notes, no installer report ([`reset`], [`last_install`]) —
+/// because a note is promised once per run and a report says what *this* window built, so neither
+/// may depend on which test ran before it. The `exporter` inside each processor spec only says which
+/// *kind* of processor to build — the exporter itself is the one passed in.
 #[cfg(test)]
 pub(crate) fn with_plan<R, E: SpanExporter + 'static>(
     host: &Host,
@@ -954,8 +1017,10 @@ pub(crate) fn with_plan<R, E: SpanExporter + 'static>(
     out
 }
 
-/// Test-only: the ordinary case — one simple processor sending to `exporter`, the SDK's default
-/// sampler and limits, the file's resource empty.
+/// Test-only: the ordinary case — one `simple` processor sending to `exporter`, the SDK's default
+/// sampler and limits, the file's resource empty. What gets installed is the batch processor
+/// [`install_processors`] builds for a `simple` entry (#490), and `with_plan`'s shutdown is what
+/// drains it, so a test reads the exporter after this helper returns.
 #[cfg(test)]
 pub(crate) fn with_telemetry<R>(
     host: &Host,
@@ -1030,6 +1095,52 @@ pub(crate) fn env_lock() -> test_lock::EnvLock {
 fn reset() {
     STATE.store(UNSET, Ordering::Relaxed);
     *TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // The notes belong to the run the test is simulating, so they go back with the provider: a test
+    // that asserts a note is said once starts from a run that has said nothing.
+    reset_notes();
+    // …and so does the installer's report of what it built.
+    LAST_INSTALL.with(|c| c.set(None));
+}
+
+/// What one [`install_processors`] call put on the provider, recorded for the tests that have to see
+/// the installer's *decision* (#490) rather than infer it from what a collector was later sent. A
+/// file's `simple` is not what lands on the provider — every entry becomes a batch processor — so
+/// the two counts together are the swap: `from_simple` of the `batch` ones are the entries the file
+/// had asked for as `simple`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Install {
+    /// Batch processors on the provider — which is every processor there is.
+    pub(crate) batch: usize,
+    /// Of those, the entries the file said `simple` ([#490]).
+    pub(crate) from_simple: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread's last [`install_processors`] built. A thread-local rather than a field of
+    /// [`TELEMETRY`] or of [`Counters`], because [`with_plan`]'s trailing [`reset`] takes the
+    /// provider away before the test reads it, and because a window must be able to say only what
+    /// *its own* window built: these tests run on parallel threads and the provider is process-global.
+    static LAST_INSTALL: std::cell::Cell<Option<Install>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn record_install(asked_for_simple: bool) {
+    LAST_INSTALL.with(|c| {
+        let mut report = c.get().unwrap_or_default();
+        report.batch += 1;
+        if asked_for_simple {
+            report.from_simple += 1;
+        }
+        c.set(Some(report));
+    });
+}
+
+/// Test-only: the report of the last [`install_processors`] on this thread, `None` since [`reset`].
+#[cfg(test)]
+pub(crate) fn last_install() -> Option<Install> {
+    LAST_INSTALL.with(|c| c.get())
 }
 
 /// The one lock of this module's test tree (#456): the process environment and the telemetry
