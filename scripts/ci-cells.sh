@@ -35,7 +35,7 @@
 #           nightly's and a manual run's (self_test rule 6)
 #   pg      the PostgreSQL target on its newest GA major (pg19)
 #   pgall   the PostgreSQL target on every major + its chaos scenarios + every MySQL-family source x pg16
-#   pgsrc   the PostgreSQL source, every major
+#   pgsrc   the PostgreSQL source: pg17 + pg18 + pg19, the majors the owner's source floor keeps
 #   multi   the multi-server job (mysql84 + percona97 + mariadb130)
 #   e2e     the image smoke + end-to-end + the image scan
 #   cluster the four contractual cluster lanes (async pair, Galera, PXC, group replication)
@@ -114,8 +114,9 @@ tests/binlog_stream.rs                   base lts slow cluster
 tests/failover_source.rs                 base cluster
 tests/pgsrc_replication.rs               base lts pgsrc
 # the S2a walsender transport (#482): its one test is a `pgsrc` leg, run by the step "transport
-# stream + ack" of integration-pgsrc over pg14..pg19, so the path of this suite must name that job
-# too -- rule 2 of the self-test fails when the legs run somewhere the path does not route, and
+# stream + ack" of integration-pgsrc over the three majors the source floor keeps (pg17..pg19), so
+# the path of this suite must name that job too -- rule 2 of the self-test fails when the legs run
+# somewhere the path does not route, and
 # rule 7 pins it. `lts` is the default `* cells` leg of the binary; the one test of this suite
 # never runs in a cell (a cell has no PostgreSQL source, so it would only print a SKIP, see LEGS).
 tests/pgsrc_transport.rs                 base lts pgsrc
@@ -196,13 +197,15 @@ src/lib.rs                               base lts
 # and asserts the SERVER's confirmed_flush_lsn, so it needs a PostgreSQL SOURCE; a group cell has
 # none, so tests/common/pg.rs's servers_or_skip would only print a SKIP, which #285's guard turns
 # red. As a leg of `pgsrc` it falls into the cells' --skips by the rule above and runs for real in
-# integration-pgsrc's step "transport stream + ack", on every pin pg14..pg19 with the same
-# require-by-name grep gate as the smoke. The binary has no other test, so its default `* cells`
-# leg takes nothing from shard d beyond the filtered one.
+# integration-pgsrc's step "transport stream + ack", on each pin of the floor (pg17..pg19) with the
+# same require-by-name grep gate as the smoke. The binary has no other test, so its default
+# `* cells` leg takes nothing from shard d beyond the filtered one.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
 lib                 pgsrc::tests::                                  base pgsrc
+lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
+lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
 lazyview            *                                               base
 regressions         reg_multi_target_with_one_down                  cells multi
 targets             targets_                                        cells multi
@@ -492,7 +495,7 @@ explain() {
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\`: the nightly's and a manual run's, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
-  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::) + $(bins_of_unit pgsrc) on pg14-pg19"
+  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
   echo "- e2e: the image (amd64 + arm64 smoke) and docker-compose.example.yml end to end; trivy"
   echo "- cluster: binlog_stream (named tests) on the async pair, Galera 11.4, PXC 8.4, GR 8.4"
@@ -711,8 +714,9 @@ self_test() {
   #    fine; narrowing is lv-super's and the owner's decision, so this rule fails first, not a
   #    silent edit of the map.
   #    The last two pins are #482's S2a walsender transport: ci.yml's integration-pgsrc job is the
-  #    ONLY place that test runs for real (its step "transport stream + ack", pg14..pg19, with a
-  #    require-by-name grep gate), so a diff of the suite or of the transport module that stopped
+  #    ONLY place that test runs for real (its step "transport stream + ack", the floor's three pins
+  #    pg17..pg19, with a require-by-name grep gate), so a diff of the suite or of the transport
+  #    module that stopped
   #    selecting `pgsrc` would silently un-run it -- rule 2 catches that from the legs, this pin
   #    catches it from the path map, which is the half a reviewer edits.
   #    The next two pins are #491's compose gates (Fixes #489): scripts/ci-compose-pull.sh and
