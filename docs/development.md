@@ -255,7 +255,15 @@ same section), `cte`, `ddl`, `efficiency`, `exclusive`, `generated_facts`
 (row-image facts of VIRTUAL/STORED generated columns), `harness_selftest`, `health`, `indexes`
 (user-declared secondary indexes and generated columns on view tables), `lifecycle`, `migration`,
 `otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_replication` (the
-PostgreSQL-as-source logical-replication smoke), `regressions`, `rename_invariance`, `soak`,
+PostgreSQL-as-source logical-replication smoke), `pgsrc_transport` (the S2a walsender transport:
+one real walsender session — startup with `replication=database`, `CREATE_REPLICATION_SLOT ...
+LOGICAL pgoutput`, `START_REPLICATION SLOT ... LOGICAL` — carrying one committed INSERT out of the
+slot, which the test then acks, with the assertion made on the server: the slot's
+`confirmed_flush_lsn` in `pg_replication_slots` must BE the acked position; needs
+`LAZYVIEW_TEST_PG_DSNS`, and CI runs it per major `pg14`–`pg19` in `integration-pgsrc`'s step
+"transport stream + ack" — the only job that runs it, since a group cell has no PostgreSQL source
+to read from: `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin that route), `regressions`,
+`rename_invariance`, `soak`,
 `soak_widen` (the soak's `SourceDdl` event in isolation), `source_units` and `target_units` (the
 unit cursors of a whole-view refresh), `supervisor`, `targets` (many targets per view: every
 MySQL-family target is a schema on the one server, the "target down" target is a closed port; the
@@ -326,7 +334,10 @@ back to when it is reachable under another name (default `host.docker.internal`)
 `LAZYVIEW_TEST_TOXI_UPSTREAM` / `LAZYVIEW_TEST_TOXI_PG_UPSTREAM` point a proxy's upstream at a
 server outside the compose network — the tarball mode of `scripts/test-servers.sh`, e.g.
 `host.docker.internal:33084`. The faults arm one upstream per cell, so a CI chaos cell starts one
-server plus the daemon; CI runs the suite on every flavor, on the comprehensive tier only, and
+server plus the daemon; CI runs the suite wherever the map routes `chaos` — the suite's own path
+and the replication core select every blocking flavor, the orchestration core selects `chaos2`
+(`mysql84` and `mariadb1011`), and the comprehensive set runs it on every flavor, the advisory one
+included — and
 `scripts/chaos-gate.sh` fails the step on any failure `tests/chaos-known-red.txt` does not list
 (the plain integration shards are gated the same way, on `tests/integration-known-red.txt`).
 
@@ -343,10 +354,12 @@ What is asserted after every kill is correctness, not duration — durations get
 nightly distribution exists: the views are exact against their own definitions (no lost and no
 duplicated row), no incrementally-maintained view fell back to a rebuild (a whole-view refresh is
 allowed), and the saved position advances on every crash-loop cycle.
-`LAZYVIEW_TEST_RECOVERY_KILLS` sizes each loop (3, the nightly runs 20). The `reset_peer` mode needs
+`LAZYVIEW_TEST_RECOVERY_KILLS` sizes each loop (3, the default; no CI job sets it today, the
+nightly running only the soak jobs). The `reset_peer` mode needs
 `LAZYVIEW_TEST_TOXI`, the kill with a PostgreSQL target needs `LAZYVIEW_TEST_PG_DSNS`. CI runs the
-suite on the comprehensive tier: the MySQL-only kills in the flavor's chaos cell, the two-target
-kill in the PostgreSQL-target job, the daemon-free kills in the plain shards — under
+suite wherever its paths route it (`--select tests/chaos_recovery.rs` is `base lts chaos pgall`):
+the MySQL-only kills in the flavor's chaos cell, the two-target kill in the PostgreSQL-target job,
+the daemon-free kills in the plain shards — under
 `LAZYVIEW_TEST_STRICT=rec_`, so a skip there counts as a failure.
 
 ### Running the soak (the release gate)
@@ -354,9 +367,11 @@ kill in the PostgreSQL-target job, the daemon-free kills in the plain shards —
 `scripts/soak.sh` runs, locally, the two opt-in modes of `tests/soak.rs`: `soak_smoke_30m` and
 `soak_long`. The long run is the release gate: it runs before a `vX.Y.Z` tag
 ([CI and publishing](#ci-and-publishing)) and before any pilot. GitHub Actions have time limits, so
-the multi-hour soak is not a CI job; CI keeps the two bounded ones (`soak-pr`, a 5-minute smoke on
-`mysql84` on every pull request, and `soak-smoke`, the nightly and on-demand 30-minute smoke on
-`mysql84` and `mariadb1011`), and the long mode here runs the very same `soak_long` test.
+the multi-hour soak is not a CI job; CI keeps the two bounded ones (`soak-pr`, the 5-minute smoke
+on `mysql84` and `mariadb1011`, which runs wherever the map's `soak` unit leads and in every
+comprehensive run, and `soak-smoke`, the 30-minute smoke on the same two flavors, which no pull
+request runs: it is the nightly's and a manual run's), and the long mode here runs the very same
+`soak_long` test.
 
 ```sh
 scripts/soak.sh smoke [flavor]   # the 30-minute smoke (default mysql84), the whole run under the
@@ -469,37 +484,82 @@ one at a time (as CI runs them), merged and exported with `llvm-profdata` / `llv
 
 Workflows in `.github/workflows/`:
 
-* `ci.yml` classifies every run in its `scope` job and the other jobs only read the result:
-  * a **docs-only pull request** (every file under `docs/`, or a `*.md` outside `.claude/` and
-    `.github/`) runs `lint` and `unit tests` and nothing else — minutes. Config, the guard
-    definition and the workflows are not prose: a PR touching them runs as code. There is no
-    workflow-level path filter, so `unit tests` reports on every pull request (a required check
+* `ci.yml` classifies every run in its `scope` job and the other jobs only read the result. The
+  ONE definition of what a run runs is `scripts/ci-cells.sh` (#449): a **path → units map**
+  (first matching glob wins; a path no line matches selects `full`, so a gap in the map costs
+  runner time and never a missed test), the **legs** (which job runs which test of which binary),
+  and the **cells**. A unit is a named group of jobs — `none`, `base`, `lts`, `slow`, `groups`,
+  `supoff`, `chaos2`, `chaos`, `soak`, `soak30`, `pg`, `pgall`, `pgsrc`, `multi`, `e2e`,
+  `cluster`, `full` — and a run gets the union of the units its paths select.
+  `scripts/ci-cells.sh --explain` prints the table (units → check names → test binaries →
+  flavors, per event); `--explain BASE HEAD` adds the routing of each path of that diff and the
+  checks it needs; `lint` runs the script's `--self-test`, which fails on a gap: a tracked `src/`
+  or `tests/` path with no rule, a test no job runs, a leg whose filter matches nothing, or one of
+  the routes rule 7 pins.
+  * a **draft pull request** runs the `base` jobs and nothing that needs a server or a container:
+    `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `deny` and `features` —
+    minutes, which is what makes pushing work in progress cheap. Marking the PR ready
+    (`ready_for_review`, one of `ci.yml`'s pull-request types) is what starts the heavy set;
+    `ci.yml` is the only workflow that triggers on pull requests at all.
+  * a **ready pull request** runs `base` plus the checks its changed paths select:
+    `src/engine.rs` the latest-LTS cells with the slow tier, the supervisor-off cells, a chaos
+    pair on `mysql84` and `mariadb1011`, the four blocking cluster lanes, the bounded soak and the
+    PostgreSQL target; `tests/chaos.rs` the chaos binary on every blocking flavor; `src/dedup/*`
+    and `src/intset.rs` the latest-LTS cells of every family with the slow tier, which rule 7 of
+    the self-test pins. The map is the list, and
+    `scripts/ci-cells.sh --explain BASE HEAD` shows it, per path, for a diff. `scope` reads the
+    PR's own file list from the API, and a list it cannot read takes the full set: a run never
+    guesses smaller than its diff.
+  * a **prose-only pull request** — every one of its paths routes to `none`: a file under `docs/`,
+    a `*.md` outside `.github/` and `.claude/` (the map sends those two directories to `base`),
+    or `LICENSE` — runs `lint` and `unit tests` and nothing else: minutes, and no test binary is
+    built. The workflows, the CI scripts (`scripts/ci-*.sh`), the known-red files the gate reads
+    (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files, and the
+    manifest and lockfile are not prose: the map routes each of them to the full set. There is no
+    workflow-level `paths` filter, so `unit tests` reports on every pull request (a required check
     that never reports blocks the merge forever).
-  * a **draft pull request** runs only the fast jobs — `lint`, `helm`, `build-tests`, `unit
-    tests`, `deny`, `features`: no server, no container (a draft builds too, so `unit tests` runs
-    from that artifact). Marking the PR ready (`ready_for_review`) starts the heavy set; `ci.yml`
-    is the only workflow that triggers on pull requests at all.
-  * a **ready pull request** runs the FAST tier: the integration cells of the latest LTS of each
-    family (`mysql97`, `percona97`, `mariadb123`: one 3-server group, binary shards A–E) without
-    the slow tests of `tests/slow-tier.txt`, and the PostgreSQL target on the newest GA major.
-    The fast tier has no chaos cell at all (`scripts/ci-cells.sh`): the chaos binary runs on the
-    comprehensive set only.
   * the label **`ci:full`** on a pull request runs the comprehensive set on its branch before
     merge: `ci-full-label.yml` dispatches `ci.yml` for it, because a trigger cannot be filtered by
     label (`labeled` inside `ci.yml` would start a run for every label, and a run that skips its
-    jobs leaves skipped check-runs on the head). Any other label starts only that workflow, whose
-    one job is skipped.
-  * a **push to `main`, a `v*` tag or a manual run** gets the COMPREHENSIVE set: every supported
+    jobs leaves skipped check-runs on the head). That run is a `workflow_dispatch`, so it carries
+    the 30-minute soak too; a later push to a PR that already carries the label reads the label
+    from the event payload and runs the same set without it. Any other label starts only that
+    workflow, whose one job is skipped.
+  * a **push to `main` or a `v*` tag** gets the COMPREHENSIVE set (`full`): every supported
     flavor with the slow tier included, the chaos binary on every flavor (one cell each), the
-    multi-server job, every PostgreSQL grid, the image. Concurrency is per workflow and ref: the
+    multi-server job, every PostgreSQL grid, the bounded soak and the image — but not the
+    30-minute smoke, which the nightly runs on main. Concurrency is per workflow and ref: the
     next push to a pull request's branch cancels its in-flight run, a run of `main` is never
     cancelled — one goes, at most one waits, and a newer merge replaces the waiting run.
+  * a **manual run** (`workflow_dispatch`, `gh workflow run ci.yml --ref <branch>`) gets the
+    comprehensive set *with* the 30-minute soak: that is how a branch proves the smoke before
+    merge. Its `long_soak` box adds the two advisory cluster legs.
+  * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak jobs only — `soak-smoke` and
+    `report`, below — because every push to `main` already ran the comprehensive set on that very
+    commit.
+  * **the soaks**: the 5-minute `soak-pr` on `mysql84` and `mariadb1011` is the pull request's
+    soak; it runs wherever the map's `soak` unit leads (`tests/soak.rs`, `tests/common/soak*`,
+    the orchestration and the replication core) and in every comprehensive run. The 30-minute
+    `soak-smoke` is NEVER a pull request's check, not `ci:full` and not a diff of the soak's own
+    files: `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails
+    the map if it ever stops doing that. It is the nightly's on `main` and a manual run's on a
+    branch.
+* **What a pull request lands on** (lv-super, 2026-12-03): every check
+  `scripts/ci-cells.sh --required BASE HEAD` names for its diff is green on its exact head — the
+  checks of `--jobs` for the selected units, minus the advisory legs, which are
+  `continue-on-error`. No separate full run per PR: the PR's own ready run is what covers the diff
+  (the 2026-11-30 rule of one full dispatch per PR touching `src/` cost every PR a second run, and
+  #301's soak lesson is now the map's: a soak path selects the soak). A green full
+  `workflow_dispatch` run of `ci.yml` on the exact head still lands on its own, being a superset.
+  The landing pass reads the same names (see [COMMITTING.md](COMMITTING.md)), and `ci ok` stays
+  the one aggregate check a branch ruleset requires.
 * The integration matrix builds once (`build-tests`; the unit tests run from the same artifact,
   so a run compiles the test profile once) and then runs only cells: (server group × binary
   shard), each cell downloading the test binaries, starting its group's servers with one
   `docker compose up` and executing its shard against all of them. `scripts/ci-cells.sh` is the
-  one definition of both cell sets — 5 cells on a PR, 33 on a push (18 group cells including
-  the advisory and the `LAZYVIEW_SUPERVISOR=off` legs, plus one chaos cell per flavor).
+  one definition of the cells: a pull request runs the cells of its units (`--cells UNIT...`, the
+  latest-LTS group's 5 for the `lts` unit alone) and the comprehensive set is 33 (18 group cells
+  including the advisory and the `LAZYVIEW_SUPERVISOR=off` legs, plus one chaos cell per flavor).
   `integration-multi` runs the multi-server scenarios against `mysql84`, `percona97` and
   `mariadb130` together (`LAZYVIEW_TEST_REQUIRE_MULTI=1`). Failures are gated by
   `scripts/chaos-gate.sh`: an unlisted FAILED test fails the step; a test listed in
@@ -508,20 +568,23 @@ Workflows in `.github/workflows/`:
   removed, so a declared red cannot outlive the issue that justified it (the gate's own parser is
   checked by `--self-test` in the lint job).
 * The PostgreSQL jobs: `integration-pg` (every supported major as a TARGET on the baseline
-  source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the daemon),
-  `integration-pg-multi` (every MySQL-family source against the baseline target `pg16`) and
-  `integration-pgsrc` (PostgreSQL as a SOURCE, every major, plus the logical-replication smoke).
+  source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the daemon; a run of the `pg`
+  unit alone gets the newest GA major, `pg19`, and `pgall` or a full run the whole grid),
+  `integration-pg-multi` (every MySQL-family source against the baseline target `pg16`; the
+  `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE, every major, with the
+  logical-replication smoke and the `pgsrc_transport` walsender test in steps of their own, each
+  run per major with the test's own name grepped out of its log so a skip cannot be green).
 * The high-availability lanes prove the resume-by-GTID path on real topologies — the compose
   services behind the `cluster` profile, which `scripts/test-servers.sh` and a plain
   `docker compose up` never start: `failover-async` (an async pair per flavor — `mysql84` and
   `mariadb114`: can the reader resume when the source is swapped for its replica, and does the
   saved GTID state cover it?), `galera114`, `pxc84` and `gr84` blocking, `gr84-mp` (multi-primary
   GR) and `galera114-rsu` (RSU/IST churn) advisory — the nightly runs them, a manual run only
-  with the `long_soak` box. The `cluster-changes` path-filter job brings the lanes up on a PR that
-  touches that path (the source, binlog and engine readers, the saved position, the lock, the
-  fence, the config, and the compose test stack and `ci.yml` themselves, whose steps these lanes
-  are the proof of); a push runs all of them unconditionally, so a filter never hides a red lane
-  from main.
+  with the `long_soak` box. The map's `cluster` unit brings the four blocking lanes up on a PR
+  whose diff touches the resume-by-GTID path (the source, binlog and engine readers, the saved
+  position, the lock, the fence, the config, and the compose test stack and `ci.yml` themselves,
+  whose steps these lanes are the proof of); a push runs all of them unconditionally, so a filter
+  never hides a red lane from main.
 * The supply chain gates images and releases and is never advisory: `deny` runs cargo-deny
   (RustSec advisories plus a licence allow-list) over the whole `Cargo.lock`, the optional-feature
   trees included, where each known exception is a line in `deny.toml` with a written reason;
@@ -531,15 +594,18 @@ Workflows in `.github/workflows/`:
   features (`roaring`, `aws-secrets`), so no part of the lockfile ships untested, and `lint`
   clippy-checks both features over all targets (`-D warnings`).
 * `ci-ok` is the ONE aggregate check a branch ruleset requires: it reports on every pull request
-  — docs-only, draft, fast tier, `ci:full` — and reads the results of every job a PR can run
-  (advisory legs are `continue-on-error` and report success).
+  — prose-only, draft, path-selected, `ci:full` — and reads the results of every job a PR can run,
+  the four blocking cluster lanes included: a lane left out of its list could report a failure
+  nobody has to act on, which is what "blocking" must not mean. It is an allowlist: only `success`
+  and `skipped` pass (skipped = not in this run's scope), and `scope`, `lint` and `unit tests` must
+  have SUCCEEDED. Advisory legs are `continue-on-error` and already report success, and
+  `soak-smoke` is skipped on every pull request: no pull request runs the 30-minute smoke.
 * `nightly.yml` calls `ci.yml` on the schedule (02:17 UTC), where only the soak jobs run — every
-  push already ran the comprehensive set on that very commit: `soak-smoke`, the 30-minute smoke
-  on `mysql84` and `mariadb1011`, and `report`, which opens or updates the one open issue
-  labelled `nightly` after a failed nightly. `soak-pr`, a bounded 5-minute smoke on `mysql84`,
-  runs as a check of its own on pushes and `ci:full` pull requests. Both soaks are strict: a
-  soak that skipped fails the job. The long soak is not a CI job — GitHub Actions have time
-  limits, so it runs locally as the release gate
+  push already ran the comprehensive set on that very commit, so `scope`, `lint`, `unit tests` and
+  `ci ok` skip there: `soak-smoke`, the 30-minute smoke on `mysql84` and `mariadb1011`, the two
+  advisory cluster legs, and `report`, which opens or updates the one open issue labelled `nightly`
+  after a failed nightly. Both soaks are strict: a soak that skipped fails the job. The long soak
+  is not a CI job — GitHub Actions have time limits, so it runs locally as the release gate
   ([running the soak](#running-the-soak-the-release-gate)).
 * `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
   offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
@@ -558,8 +624,9 @@ Workflows in `.github/workflows/`:
   QEMU). An end-to-end run of `docker-compose.example.yml` against MySQL 8.4 (amd64) follows.
 * `publish-image.yml` is called by `ci.yml`. Pushes to `main` publish `edge` once lint, unit and
   end-to-end tests pass (the integration jobs run alongside, not required). `v*` tags publish a
-  release, which additionally needs the integration matrix (`scripts/ci-cells.sh full` is its one
-  definition; a cell blocks the release unless its `advisory` flag is set, which makes it
+  release, which additionally needs the integration matrix (`scripts/ci-cells.sh --cells full` is
+  its one definition, the same set a `v*` push's `scope` gives the run; a cell blocks the release
+  unless its `advisory` flag is set, which makes it
   `continue-on-error` — today the four `mariadb132-pre` group cells and that group's chaos cell),
   `integration-multi` and the supply-chain gate (`deny` +
   `scan-image` + `features`). Pull requests never get registry credentials and never push.
