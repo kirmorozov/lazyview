@@ -11,7 +11,7 @@ use super::*;
 use opentelemetry::Value;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::SpanData;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Spans as the SDK produced them, and the resource the provider handed this exporter at build
 /// time: what an OTLP collector would have received.
@@ -79,6 +79,103 @@ const TEST_SCOPE: &str = "lazyview-test";
 /// host's scope, then the suffix (the copy set joins them at [`span`], #466).
 fn full_name(name: &str) -> String {
     format!("{TEST_SCOPE}.{name}")
+}
+
+/// How long a held export waits before the test gives up on it: far above [`END_BOUND`], so the
+/// shape #490 exists to keep out — an export on the caller's task — fails an assertion instead of
+/// hanging the suite.
+const GATE_CAP: Duration = Duration::from_secs(10);
+
+/// What ending a span is allowed to cost the caller while a collector is slow. A batch processor's
+/// `on_end` is a channel send; anything that waits for the network is orders of magnitude outside
+/// this.
+const END_BOUND: Duration = Duration::from_secs(1);
+
+/// The words [`install_processors`] must say when a file asks for `simple`. Asserted verbatim: an
+/// operator who reads this line has to be able to find it in the docs.
+const SIMPLE_NOTE: &str = "simple exports synchronously on the caller's task; batch is used";
+
+/// A collector that is slow to answer (#490): every `export` notes the spans it was given and the
+/// **thread** it was called on, then waits at a gate only the test opens. Which thread that is is the
+/// whole question — the SDK's simple processor exports on the task that ended the span, the batch
+/// processor on its own worker thread — and [`GATE_CAP`] is what keeps a regression a failure rather
+/// than a hung run.
+#[derive(Clone, Debug, Default)]
+struct Held {
+    seen: Arc<Mutex<Seen>>,
+    /// `false` holds every export at the gate.
+    gate: Arc<Mutex<bool>>,
+    opened: Arc<Condvar>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    /// The thread of every `export` call that reached the exporter, in call order.
+    threads: Vec<std::thread::ThreadId>,
+    spans: Vec<SpanData>,
+}
+
+impl Held {
+    fn threads(&self) -> Vec<std::thread::ThreadId> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .threads
+            .clone()
+    }
+
+    /// The names of the spans the exporter was given.
+    fn names(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spans
+            .iter()
+            .map(|s| s.name.as_ref().to_string())
+            .collect()
+    }
+
+    /// Lets every held export finish. A test calls this before the provider is shut down, so the
+    /// exit path's drain can complete.
+    fn open(&self) {
+        *self.gate.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.opened.notify_all();
+    }
+}
+
+impl SpanExporter for Held {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        {
+            // Recorded before the wait: a test snapshots the threads while an export is still held.
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.threads.push(std::thread::current().id());
+            seen.spans.extend(batch);
+        }
+        let (open, _wait) = self
+            .opened
+            .wait_timeout_while(
+                self.gate.lock().unwrap_or_else(|e| e.into_inner()),
+                GATE_CAP,
+                |held| !*held,
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        if !*open {
+            return Err(OTelSdkError::InternalFailure(
+                "the test never opened the export gate".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The plan a scratch file yields, with the off answer turned into a failure.
+fn plan_of(file: &std::path::Path) -> Plan {
+    match config::read_file(file) {
+        config::Reading::On(p) => *p,
+        config::Reading::Off { reason, warn } => {
+            panic!("the file must read on, got off ({reason}, warn={warn})")
+        }
+    }
 }
 
 fn host<'a>() -> Host<'a> {
@@ -767,6 +864,204 @@ fn a_batch_processor_holds_its_spans_until_the_process_flushes() {
                 "the flush the exit path makes is what sends the batch"
             );
         },
+    );
+}
+
+/// #490: a file whose processor is `simple` gets the **batch** processor over the same exporter, and
+/// the swap is said once, naming the file — never silently, because a config quietly ignored is worse
+/// for the operator than one that says what it did. Asserted three ways, because each one alone leaves
+/// a way to fake it: what the installer reports building ([`Install`]), what each entry then does with
+/// a span and *on which thread*, and what the run's notes say. Two `simple` entries are in the file on
+/// purpose: the note is one per problem, not one per processor, while each entry still becomes its own
+/// working processor (both captures below receive the span, and neither on the caller's thread).
+#[test]
+fn a_files_simple_processor_becomes_a_batch_processor_with_one_warn() {
+    reset();
+    let file = write_scratch(
+        "simple-becomes-batch.json",
+        r#"{"file_format":"1.2","tracer_provider":{"processors":[{"simple":{"exporter":{"console":{}}}},{"simple":{"exporter":{"console":{}}}}]}}"#,
+    );
+    let plan = plan_of(&file);
+    let procs = &plan
+        .traces
+        .as_ref()
+        .expect("the file names a tracer provider")
+        .processors;
+    assert_eq!(procs.len(), 2, "the file names two simple processors");
+    assert!(
+        procs.iter().all(|p| matches!(p, Processor::Simple { .. })),
+        "the reader still reads `simple` for what the file said — the swap is the installer's: \
+         {procs:?}"
+    );
+
+    let first = Held::default();
+    let second = Held::default();
+    let caller = std::thread::current().id();
+    let simple = || Processor::Simple {
+        exporter: Exporter::Console,
+    };
+    struct Run {
+        notes: Vec<String>,
+        install: Option<Install>,
+    }
+    let run = with_plan(
+        &host_with(Some(&file)),
+        &plan,
+        vec![(first.clone(), simple()), (second.clone(), simple())],
+        || {
+            {
+                let mut s = span(span::VIEW_FLUSH, |a| a.u64(attr::EPOCH, 1));
+                s.ok();
+            } // `end` is Drop: the moment a simple processor would have exported here.
+            first.open();
+            second.open();
+            flush();
+            // Read inside the window: `with_plan`'s trailing reset takes the provider, the notes and
+            // the installer's report with it.
+            Run {
+                notes: seen_notes(),
+                install: last_install(),
+            }
+        },
+    );
+
+    for (which, held) in [("first", &first), ("second", &second)] {
+        let names = held.names();
+        assert!(
+            names.iter().any(|n| *n == full_name(span::VIEW_FLUSH)),
+            "the {which} `simple` entry became a working processor over its own exporter: {names:?}"
+        );
+        let threads = held.threads();
+        assert!(
+            !threads.is_empty(),
+            "the {which} entry never reached its exporter, so nothing was proved about it"
+        );
+        assert!(
+            threads.iter().all(|t| *t != caller),
+            "the {which} entry exported on the task that ended the span: that is the simple \
+             processor, not the batch one a file's `simple` becomes (#490)"
+        );
+    }
+
+    // What the installer says it built, which is the half a captured log cannot prove: the note is
+    // deduplicated per process by `warn_once`, so "the operator's log has one such line" is partly a
+    // claim about which test ran first. The report belongs to this window alone.
+    let install = run
+        .install
+        .expect("the window installed a provider, so it reported what it built");
+    assert_eq!(
+        install,
+        Install {
+            batch: 2,
+            from_simple: 2
+        },
+        "the file asked for two `simple` processors, so the provider must carry two batch ones and \
+         every one of them must be a downgrade (#490)"
+    );
+
+    // The operator's half of the same story, from the run's own notes: one WARN for the file, and it
+    // names the file — a config quietly ignored is worse for the operator than one that says what it
+    // did.
+    let notes: Vec<&String> = run
+        .notes
+        .iter()
+        .filter(|s| s.contains(SIMPLE_NOTE))
+        .collect();
+    assert_eq!(
+        notes.len(),
+        1,
+        "the swap is one WARN for the whole file, not one per processor; this run said {:?}",
+        run.notes
+    );
+    assert!(
+        notes[0].contains(&file.display().to_string()),
+        "the WARN must name the config file the operator wrote, and said: {}",
+        notes[0]
+    );
+}
+
+/// The regression that would have blocked, and the reason only the batch processor is installed
+/// (#490): ending a span on a current-thread runtime — the shape of the binlog reader's task — must
+/// not wait for a collector that is not answering. The batch processor's own worker is left sitting
+/// inside `export` for the whole measurement, so the call below is timed against a real export in
+/// flight. Against the SDK's simple processor this is the red it was written for: the first `end`
+/// parks the caller inside `block_on(export)` and the bound fails.
+#[test]
+fn ending_a_span_never_waits_for_a_slow_export() {
+    reset();
+    let file = write_scratch(
+        "slow-collector.json",
+        r#"{"file_format":"1.2","tracer_provider":{"processors":[{"simple":{"exporter":{"console":{}}}}]}}"#,
+    );
+    let plan = plan_of(&file);
+    let held = Held::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime: the shape of the reader's task");
+    let (caller, elapsed, reached) = with_plan(
+        &host_with(Some(&file)),
+        &plan,
+        vec![(
+            held.clone(),
+            Processor::Simple {
+                exporter: Exporter::Console,
+            },
+        )],
+        || {
+            rt.block_on(async {
+                let caller = std::thread::current().id();
+                // Fill the queue to the batch processor's own export size: that is the one thing
+                // that makes it export without a flush, so the held export is genuinely in flight.
+                for i in 0..config::BATCH_MAX_EXPORT_BATCH_SIZE {
+                    let mut s = span(span::VIEW_REFRESH, |a| a.u64(attr::EPOCH, i as u64));
+                    s.ok();
+                }
+                // Bounded wait for the exporter to be reached (poll of the wait, not a window):
+                // until this is true, the timing below would prove nothing.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while held.threads().is_empty() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let reached = !held.threads().is_empty();
+                // The measurement: one transaction span ended while the collector is stuck.
+                let t0 = std::time::Instant::now();
+                {
+                    let mut s = span(span::BINLOG_TRANSACTION, |a| {
+                        a.str(attr::SOURCE_POSITION, "mysql-bin.000003:4");
+                        a.u64(attr::ROWS, 2);
+                    });
+                    s.ok();
+                } // `end_read_batch`: the call the issue found waiting on the network.
+                let elapsed = t0.elapsed();
+                held.open();
+                flush();
+                (caller, elapsed, reached)
+            })
+        },
+    );
+    assert!(
+        reached,
+        "the exporter was never reached, so no collector was ever slow: a full batch of {} spans \
+         did not make the installed processor export on its own",
+        config::BATCH_MAX_EXPORT_BATCH_SIZE
+    );
+    assert!(
+        elapsed < END_BOUND,
+        "ending a span waited {elapsed:?} for a collector that is not answering: the export ran on \
+         the caller's task, which is #490"
+    );
+    let threads = held.threads();
+    assert!(
+        threads.iter().all(|t| t != &caller),
+        "an export ran on the task that ended the span (#490)"
+    );
+    assert!(
+        held.names()
+            .iter()
+            .any(|n| *n == full_name(span::BINLOG_TRANSACTION)),
+        "the span ended during the stall still reached the exporter: {:?}",
+        held.names()
     );
 }
 
