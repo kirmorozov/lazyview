@@ -7028,7 +7028,7 @@ impl Engine {
                             end = Some(StreamEnd::Undecodable);
                             break;
                         }
-                        if let Err(e) = self.on_item(&reader, item).await {
+                        if let Err(e) = self.on_item(&mut reader, item).await {
                             if source::is_undecodable(&e) {
                                 // A-02, the owner's ruling: an event the decoder cannot map is a
                                 // bug and the process exits rather than skip it, so this line is
@@ -7664,7 +7664,14 @@ impl Engine {
         }
     }
 
-    async fn on_item(&mut self, reader: &BinlogReader, item: Item) -> Result<()> {
+    /// Handles one item the reader produced.
+    ///
+    /// `&mut reader` (#492): the TABLE_MAP and DDL arms reconcile and drop the reader's image
+    /// memo, and they are its only writers. Each asks the catalog first and applies the answer,
+    /// so no borrow of the reader spans an `await` and this future stays `Send` for an embedder
+    /// that spawns it; the reads a rows event makes (`rows`, `image_map`, `image_map_shape`) are
+    /// still `&self`, so nothing on that path gained a borrow flag or an atomic.
+    async fn on_item(&mut self, reader: &mut BinlogReader, item: Item) -> Result<()> {
         // Freshness (review O-01): the head moves only on rows of a table a view reads (stamped
         // in the `Rows` arm below, where the routing lookup already happened): the views chase
         // changes to the tables they read, so everything else — the engine's own pen (its meta
@@ -7904,9 +7911,20 @@ impl Engine {
                     && self.image_layouts.iter().any(|&s| s != source::Skip::None)
                     && !reader.image_maps_reconciled(&key, columns)
                 {
+                    // #492: the catalog question is asked and answered with no borrow of the
+                    // reader held, and only its answer is applied below, through `&mut reader`
+                    // at this boundary. The reader borrow therefore never spans an `await` — the
+                    // shape an embedder needs: lazy-wire-fire spawns `engine::run`, and that
+                    // future is `Send` only while the reader is `Sync` and nothing is held
+                    // mutably across a suspension point (see the assertion in `binlog::stream`).
+                    // A plain memo field has no other way to be written, and the per-event reads
+                    // — `image_map`, and the fast-path check just above — stay `&self`.
                     let cands = self.image_layouts;
-                    match self.table_info(&key).await {
-                        Ok(Some(info)) => {
+                    // No catalog, or a catalog that failed to answer, is one answer here: the
+                    // rows of the table are refused rather than guessed.
+                    let info: Option<_> = self.table_info(&key).await.unwrap_or_default();
+                    match info {
+                        Some(info) => {
                             if let Err(e) =
                                 reader.set_image_maps(key.clone(), &info, columns, cands)
                             {
@@ -7917,8 +7935,7 @@ impl Engine {
                                 );
                             }
                         }
-                        // No catalog: the rows are refused rather than guessed.
-                        Ok(None) | Err(_) => reader.poison_image_maps(key.clone()),
+                        None => reader.poison_image_maps(key.clone()),
                     }
                 }
                 self.table_ids.insert(table_id, (key, route, src, need));
