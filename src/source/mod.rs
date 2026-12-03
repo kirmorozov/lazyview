@@ -456,21 +456,6 @@ pub(crate) enum Step {
     Advance { size: u64, exact: bool },
 }
 
-/// Why the source refuses an incremental plan that reads `referenced` columns of `table` (the
-/// per-flavor planning rule, asked once per plan by the engine), or `None`. `version` is the
-/// server's `VERSION()`. MariaDB's rule lives in [`maria::plan_refusal`].
-pub(crate) fn plan_refusal(
-    flavor: Flavor,
-    version: &str,
-    table: &crate::catalog::TableInfo,
-    referenced: &[bool],
-) -> Option<String> {
-    match flavor {
-        Flavor::MariaDb => maria::plan_refusal(version, table, referenced),
-        Flavor::MySql | Flavor::Percona => None,
-    }
-}
-
 /// Where a server's row-event images put each catalog column, as the binlog
 /// reader's [`crate::binlog::ImageMap`] needs it (issue #7 / C-01).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
