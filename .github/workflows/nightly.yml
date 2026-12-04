@@ -35,6 +35,7 @@ jobs:
       issues: write
       # ci.yml's `scope` job asks for pull-requests: read; the startup check covers `if`-skipped jobs.
       pull-requests: read
+      actions: read        # ci.yml's `scope` job (12-03 CI redesign) asks for it, for scripts/ci-cover.sh; the startup check covers this `if`-skipped job too
       # The nightly is ci.yml called as a reusable workflow, so this caller sets the GITHUB_TOKEN
       # permission ceiling for the whole called graph, and GitHub checks every job in that graph
       # against it at startup (a `if`-skipped job counts). ci.yml's `image` and `release` jobs ask
