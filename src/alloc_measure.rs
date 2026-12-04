@@ -16,8 +16,14 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
-use crate::datum::Datum;
+use mysql_async::binlog::row::BinlogRow;
+use mysql_async::binlog::value::BinlogValue;
+use mysql_async::consts::ColumnType;
+use mysql_async::Value;
+
+use crate::datum::{Datum, RowImage};
 use crate::dedup::buffer::IdSet;
+use crate::dedup::consumer::changed;
 use crate::dedup::key::Key;
 
 thread_local! {
@@ -303,4 +309,79 @@ fn take_hands_out_the_same_ids_as_before() {
     let out = set.take(2 * N);
     assert_eq!(out.len(), 3 * N / 2, "everything that is left");
     assert!(set.is_empty());
+}
+
+// ------------------------------------------------ S1b: the neutral row image costs nothing extra ----
+
+/// The compare of two images the core did before S1b, kept here as the baseline:
+/// [`crate::dedup::consumer::changed`]'s body of `origin/main`, over the two `&BinlogRow`s the core
+/// took then instead of one [`RowImage`] each. A row event that reads `true` walks the whole mask,
+/// which is the shape of an ordinary UPDATE.
+fn changed_binlog_rows(before: &BinlogRow, after: &BinlogRow, mask: &[bool]) -> bool {
+    mask.iter().enumerate().any(|(c, &m)| {
+        m && (before.as_ref(c) != after.as_ref(c)
+            || matches!(after.as_ref(c), Some(BinlogValue::JsonDiff(_))))
+    })
+}
+
+/// The per-row compare of a full image over `COLS` columns: nothing on the unmodified code, and
+/// nothing now — the neutral image borrows the row it replaced, so it has no work of its own.
+/// Both numbers are zero, so the test's point is the equality of the two runs, asserted below,
+/// rather than a reduction: a wrapper that started allocating would fail that, and so would a
+/// baseline that measured nothing.
+const BASELINE_CHANGED_ROW: usize = 0;
+const AFTER_CHANGED_ROW: usize = 0;
+
+/// What an UPDATE of one row costs the de-duplication core at the row boundary, before and after
+/// S1b: the same compare, allocation for allocation, one run through the `&BinlogRow` pair the core
+/// took and one through the [`RowImage`] it takes now. The layout half of the same claim — that an
+/// image is no bigger to pass than the reference it wraps — is the compile-time check in
+/// [`crate::datum::RowImage`].
+#[test]
+fn a_row_image_reads_a_binlog_row_at_the_same_cost() {
+    const COLS: usize = 8;
+    let row = |last: i64| {
+        let values: Vec<Option<BinlogValue<'static>>> = (0..COLS)
+            .map(|c| {
+                Some(BinlogValue::Value(Value::Int(if c + 1 == COLS {
+                    last
+                } else {
+                    c as i64
+                })))
+            })
+            .collect();
+        let columns = (0..COLS).map(|_| mysql_async::Column::new(ColumnType::MYSQL_TYPE_LONGLONG));
+        BinlogRow::new(values, columns.collect())
+    };
+    let (before, after) = (row(1), row(2));
+    let mask = [true; COLS];
+    let (b, a) = (RowImage::Binlog(&before), RowImage::Binlog(&after));
+    black_box(changed(b, a, &mask)); // warm-up: outside the counted window
+    black_box(changed_binlog_rows(&before, &after, &mask));
+
+    let (same_now, n_now) =
+        count(|| black_box(changed(black_box(b), black_box(a), black_box(&mask))));
+    let (same_then, n_then) = count(|| {
+        black_box(changed_binlog_rows(
+            black_box(&before),
+            black_box(&after),
+            black_box(&mask),
+        ))
+    });
+    assert!(same_now && same_then, "a row that changed is a row");
+    assert_eq!(
+        n_now, n_then,
+        "the neutral image costs {n_now} allocations where the binlog pair cost {n_then}: the \
+         wrapper must add nothing to the row path"
+    );
+    assert_eq!(
+        n_now, AFTER_CHANGED_ROW,
+        "the row compare costs {n_now} allocations, expected {AFTER_CHANGED_ROW}"
+    );
+    report("changed() over one full 8-column image", n_now, "0");
+    assert_eq!(
+        n_then, BASELINE_CHANGED_ROW,
+        "the baseline itself must measure {BASELINE_CHANGED_ROW}, or the equality above proves \
+         nothing"
+    );
 }

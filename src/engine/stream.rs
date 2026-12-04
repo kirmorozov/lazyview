@@ -8,7 +8,7 @@ use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Posit
 use crate::cascade;
 use crate::catalog::{Catalog, TableInfo, TableRef};
 use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
-use crate::datum::{Datum, Key};
+use crate::datum::{Datum, Key, RowImage};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::lag_retry_due;
@@ -2592,8 +2592,17 @@ impl Engine {
     ) {
         for (b, a) in rows {
             match origin {
-                Some(o) => self.dedup.core.row_at(o, s, b.as_ref(), a.as_ref()),
-                None => self.dedup.core.row(s, b.as_ref(), a.as_ref()),
+                Some(o) => self.dedup.core.row_at(
+                    o,
+                    s,
+                    b.as_ref().map(RowImage::Binlog),
+                    a.as_ref().map(RowImage::Binlog),
+                ),
+                None => self.dedup.core.row(
+                    s,
+                    b.as_ref().map(RowImage::Binlog),
+                    a.as_ref().map(RowImage::Binlog),
+                ),
             }
         }
         if count {

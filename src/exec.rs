@@ -383,9 +383,10 @@ impl Dedup {
     }
 
     /// C-01 (#7): why `plan` must keep the viewplan executor on a server whose row images are
-    /// not the catalog positions the core indexes. The core's consumer
-    /// (`dedup::consumer::value_at`, a copy-set file) reads a column where the catalog puts
-    /// it, which is right only while every layout this server logs carries every column before
+    /// not the catalog positions the core indexes. The core's consumer reads a column where the
+    /// catalog puts it (`dedup::consumer::changed` through
+    /// [`crate::datum::RowImage`], a copy-set file), which is right only while every layout this
+    /// server logs carries every column before
     /// the first one it leaves out. Where [`crate::source::image_layouts`] offers a layout
     /// that omits generated columns, a plan reading a generated column, or any column
     /// positioned after one, would read its neighbour's value there: it keeps the executor,
@@ -1123,6 +1124,7 @@ mod tests {
     use super::*;
     use crate::catalog::test_catalog::typed;
     use crate::catalog::TableRef;
+    use crate::datum::RowImage;
     use crate::dedup::{
         testkit::{plan, row},
         IdSet,
@@ -1414,8 +1416,11 @@ mod tests {
             .core
             .source(&table_ref("items"), Some(3))
             .expect("watched");
-        d.core
-            .row(&items, None, Some(&row(&[Some(3), Some(7), Some(0)])));
+        d.core.row(
+            &items,
+            None,
+            Some(RowImage::Binlog(&row(&[Some(3), Some(7), Some(0)]))),
+        );
         assert!(
             d.core.pending(t0) > 0 || d.core.busy(t0),
             "the fed rows are work in flight"
@@ -1471,8 +1476,8 @@ mod tests {
         d.core.take_stats(t);
         d.core.row(
             &items,
-            Some(&row(&[Some(4), Some(7), Some(1)])),
-            Some(&row(&[Some(4), Some(7), Some(9)])),
+            Some(RowImage::Binlog(&row(&[Some(4), Some(7), Some(1)]))),
+            Some(RowImage::Binlog(&row(&[Some(4), Some(7), Some(9)]))),
         );
         let s = d.core.take_stats(t);
         assert_eq!((s.rows, s.rows_skipped, s.ids_marked), (1, 1, 0), "{s:?}");
@@ -1497,8 +1502,11 @@ mod tests {
             .core
             .source(&table_ref("items"), Some(3))
             .expect("watched");
-        d.core
-            .row(&items, None, Some(&row(&[Some(3), Some(7), Some(0)])));
+        d.core.row(
+            &items,
+            None,
+            Some(RowImage::Binlog(&row(&[Some(3), Some(7), Some(0)]))),
+        );
         assert!(
             d.core.pending(t) > 0 || d.core.busy(t),
             "the fed row is work in flight"
@@ -1525,8 +1533,8 @@ mod tests {
         d.core.take_stats(t);
         d.core.row(
             &items,
-            Some(&row(&[Some(4), Some(7), Some(1)])),
-            Some(&row(&[Some(4), Some(7), Some(9)])),
+            Some(RowImage::Binlog(&row(&[Some(4), Some(7), Some(1)]))),
+            Some(RowImage::Binlog(&row(&[Some(4), Some(7), Some(9)]))),
         );
         let s = d.core.take_stats(t);
         assert_eq!(s.rows_skipped, 0, "skipped as irrelevant: {s:?}");
@@ -1652,8 +1660,11 @@ mod tests {
             .core
             .source(&table_ref("items"), Some(3))
             .expect("watched");
-        d.core
-            .row(&items, None, Some(&row(&[Some(3), Some(7), Some(0)])));
+        d.core.row(
+            &items,
+            None,
+            Some(RowImage::Binlog(&row(&[Some(3), Some(7), Some(0)]))),
+        );
         assert!(
             d.core.pending(t0) > 0 || d.core.busy(t0),
             "the fed row is work in flight"
@@ -2082,8 +2093,11 @@ mod tests {
             .core
             .source(&table_ref("items"), Some(3))
             .expect("watched");
-        d.core
-            .row(&items, None, Some(&row(&[Some(3), Some(7), Some(0)])));
+        d.core.row(
+            &items,
+            None,
+            Some(RowImage::Binlog(&row(&[Some(3), Some(7), Some(0)]))),
+        );
         let p = plan_in(
             "SELECT c.gid, o.oid, MAX(a.val) AS x, MAX(b.val) AS y FROM link c \
              JOIN obj o ON o.oid = c.oid JOIN obj_attr a ON a.oid = o.oid AND a.aid = 7 \
@@ -2354,8 +2368,11 @@ mod tests {
             .core
             .source(&table_ref("items"), Some(3))
             .expect("watched");
-        d.core
-            .row(&items, None, Some(&row(&[Some(3), Some(7), Some(0)])));
+        d.core.row(
+            &items,
+            None,
+            Some(RowImage::Binlog(&row(&[Some(3), Some(7), Some(0)]))),
+        );
         let t = d.tally(1);
         assert_eq!(t.ids_marked, 1, "the unit id of the row");
         assert_eq!(t.images_marked, 0);
@@ -2363,7 +2380,11 @@ mod tests {
             .core
             .source(&table_ref("item_links"), Some(2))
             .expect("watched");
-        d.core.row(&links, None, Some(&row(&[Some(4), Some(7)])));
+        d.core.row(
+            &links,
+            None,
+            Some(RowImage::Binlog(&row(&[Some(4), Some(7)]))),
+        );
         let t = d.tally(1);
         assert_eq!(t.images_marked, 1, "the missed hop is an item");
         assert_eq!(t.images_absorbed, 0);
