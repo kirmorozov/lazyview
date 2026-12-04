@@ -192,7 +192,8 @@ impl SlotState {
 /// ordinary SQL session answers `syntax error at or near "ALTER_REPLICATION_SLOT"` (42601), which is
 /// the same reason the message has to say *where* to run it. The SQL alternative for an operator who
 /// would rather recreate the slot is
-/// `SELECT pg_create_logical_replication_slot('<slot>', 'pgoutput', false, true)`.
+/// `SELECT pg_create_logical_replication_slot('<slot>', 'pgoutput', temporary => false, failover => true)`
+/// — `failover` bound by name, not the 4th position (which is `two_phase` on the floor's majors).
 ///
 /// What it is **not**: `UPDATE pg_replication_slots SET failover = true`. `pg_replication_slots` is
 /// a view (`view-pg-replication-slots.html`), so that statement fails — and the same is true of
@@ -345,7 +346,8 @@ impl<C: GenericClient> Slot<C> {
     ///   nobody consumes pins the slot's `catalog_xmin`, so the tables the publication covers stop
     ///   being vacuumed below it. Reading the initial table data through an exported snapshot is
     ///   S3b's, not this row's.
-    /// - **`failover => true`** (the 4th parameter, 17+ — the floor, so no branch): the slot is
+    /// - **`failover => true`** (bound by name, not position — it is the 5th parameter on the
+    ///   floor's majors, after `two_phase`; 17+, so no branch): the slot is
     ///   synced to the standbys, so a promotion does not lose the position we resumed from
     ///   (`#RELEASE-17-LOGICAL`).
     ///
@@ -417,13 +419,17 @@ impl<C: GenericClient> Slot<C> {
     }
 }
 
-/// The one statement that makes a slot. The positional form is the documented signature
-/// `(slot_name text, plugin text, temporary boolean, failover boolean, two_phase boolean)` of the
-/// floor's majors; `two_phase` stays at its default (S1a's `two_phase: false`, D2.9), and the
-/// catalog column names are never assumed — `lsn` is the function's own output name.
+/// The one statement that makes a slot. `failover` is bound **by name, not position**: the
+/// positional order on the floor's majors is `(slot_name, plugin, temporary, two_phase, failover)`
+/// (the docs render the 4th as `twophase`), so `failover` is the **5th** positional — a positional
+/// `…, false, true` would set `two_phase` and leave `failover` at its `false` default, and the slot
+/// would silently miss the HA flag (the 2026-12-03 CI red on `pgsrc_slot_lifecycle_create_current_
+/// drop`). Naming `temporary` and `failover` (both stable names since 17) keeps the intent
+/// unmistakable and leaves `two_phase` at its default (S1a's `two_phase: false`, D2.9); `lsn` is
+/// the function's own output name, and catalog column names are never assumed.
 const CREATE_SQL: &str =
     "SELECT lsn::text FROM pg_create_logical_replication_slot($1, 'pgoutput', \
-                          false, true)";
+                          temporary => false, failover => true)";
 /// The one statement that reads one. `::text` on every name and `pg_lsn` column, the way
 /// `crate::pgsrc::catalog` casts them: `slot_name` is of type `name`, and a `name = text`
 /// comparison has no operator under the extended protocol.
@@ -661,8 +667,21 @@ mod tests {
         // Failover-ready at creation (17+, the floor) and not temporary: the two options this row
         // is about, in the one statement that creates a slot on an ordinary session.
         assert!(
-            CREATE_SQL.contains("$1, 'pgoutput', false, true"),
+            CREATE_SQL.contains("$1, 'pgoutput'")
+                && CREATE_SQL.contains("temporary => false")
+                && CREATE_SQL.contains("failover => true"),
             "{CREATE_SQL}"
+        );
+        // The trap this pins: on the floor's majors `failover` is the 5th positional (after
+        // `two_phase`), so a positional `…, false, true)` sets `two_phase` and silently drops the
+        // HA flag — exactly the CI red this row exists to keep from returning. `failover` is bound
+        // by name and `two_phase` is left at its default (never passed as `=> true`).
+        let lower = CREATE_SQL.to_lowercase();
+        assert!(
+            !lower.contains("false, true)")
+                && !lower.contains("two_phase => true")
+                && !lower.contains("twophase => true"),
+            "{CREATE_SQL}: bind failover by name and leave two_phase at its default"
         );
         assert!(CURRENT_SQL.starts_with("SELECT"));
         assert!(
