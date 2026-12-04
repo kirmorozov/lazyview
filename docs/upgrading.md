@@ -22,11 +22,12 @@ planned names.
   operations run checks both and exits `2` naming the setup run until they exist
   (`ensure` widens it, `src/meta.rs:448-470`; `verify` checks it, `src/meta.rs:355-370`). The widening is an `ALTER TABLE` on
   your definitions table, so on a large `_lazyview` plan the upgrade like any `ALTER TABLE`.
-* `_lazyview_state` gains the column `failed_indexes`, the record of the declared indexes a view
-  operates without ([declared indexes](views.md#declared-indexes)). It is one more column the
-  setup run adds and the operations run requires: run `lazyview setup` once before starting the
-  v0.2 service, or the operations run refuses to start (`SetupRequired`, exit `2`) naming the
-  missing column (`MIGRATIONS` and `REQUIRED`, `src/meta.rs:163-170` and `257`; `verify`,
+* `_lazyview_state` gains two columns: `failed_indexes`, the record of the declared indexes a view
+  operates without, and `pending_indexes`, the record of the ones the online pass still owes its
+  table ([declared indexes](views.md#declared-indexes)). Both are columns the setup run adds and the
+  operations run requires: run `lazyview setup` once before starting the v0.2 service, or the
+  operations run refuses to start (`SetupRequired`, exit `2`) naming the missing column
+  (`MIGRATIONS` and `REQUIRED`, `src/meta.rs:163-181` and `257`, `260`; `verify`,
   `src/meta.rs:356-435`).
 * A request the previous release left unserved is served once after the upgrade: `rebuild = 1`
   with a new `rebuild_served` row at `0` is a pending request. Expect one rebuild per view that had
