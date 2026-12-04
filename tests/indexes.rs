@@ -5122,6 +5122,23 @@ async fn wait_myf_pk(
     }
 }
 
+/// [`touch_definition`]'s claim, made reliable for a repeat: the same script saved again has to be a
+/// write the server logs, and `SET updated_at = CURRENT_TIMESTAMP` is not one while the column
+/// already holds that instant — a row that does not change earns no binlog event, so the engine sees
+/// no write to `_lazyview` and never reloads, and a "the engine looked again" claim would wait for an
+/// event that never comes. Each round asks for a value of its own.
+async fn touch_definition_again(c: &mut Conn, view: &str, round: u32) -> Result<()> {
+    let id = def_id(c, view).await?;
+    exec(
+        c,
+        &format!(
+            "UPDATE _lazyview SET updated_at = CURRENT_TIMESTAMP - INTERVAL {round} MINUTE \
+             WHERE id = {id}"
+        ),
+    )
+    .await
+}
+
 /// Edits a view's definition row in place. This is the operator's own action when they change a
 /// declared key: one key per view, so the new statement REPLACES the old one (appending a second key
 /// is the refusal `check_pk` records, not a redefinition — asserted at `src/ddl/tests.rs`,
@@ -5267,34 +5284,46 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
                 "PK-a: none of these declarations is a refusal: {:?}",
                 st.failed_indexes
             );
-            // (c) the pass is idempotent, and silent: three more looks at the same declarations build
-            // nothing (CREATE TIME is the witness that no rebuild replaced the table) and log no second
-            // line about a key that is already satisfied.
+            // (c) the pass is idempotent, and silent: three more reconciles of the same declarations
+            // build nothing (CREATE TIME is the witness that no rebuild replaced the table) and log no
+            // second line about a key that is already satisfied.
             let built = myf_create_time(&mut sc, "v_pair").await?;
             let snap = eng.snapshot();
-            for _ in 0..3 {
-                touch_definition(&mut sc, "v_pair").await?;
-            }
-            let deadline = std::time::Instant::now() + t_ready();
-            loop {
-                eng.check_alive()?;
-                if eng.snapshot().since(&snap).definition_reloads >= 3 {
-                    break;
+            // Three drives at the reconciler, each one an event the engine must answer rather than a
+            // pause: the operator saving the same script again is a write to `_lazyview`, and the
+            // reload that follows it is what makes the view's declarations due again. One write per
+            // reload — a burst of three would be one reload and one look — so each round waits for
+            // its own, with a bound and no fixed sleep. Nothing of the test's own touches the table:
+            // CREATE_TIME must still be the one the build gave it.
+            for n in 1..=3u32 {
+                touch_definition_again(&mut sc, "v_pair", n).await?;
+                let deadline = std::time::Instant::now() + t_ready();
+                loop {
+                    eng.check_alive()?;
+                    if eng.snapshot().since(&snap).definition_reloads >= n as u64 {
+                        break;
+                    }
+                    ensure!(
+                        std::time::Instant::now() < deadline,
+                        "PK-a (c): the engine never re-read `_lazyview` after touch {n} of 3, so \
+                         this save of the same declarations was never looked at"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                ensure!(
-                    std::time::Instant::now() < deadline,
-                    "PK-a (c): the engine never reloaded the definition after the three touches"
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            let d = eng.snapshot().since(&snap);
-            ensure!(
-                d.full_rebuilds == 0,
-                "PK-a (a): the reconciler rebuilt a view whose declared key the table already is \
-             (full_rebuilds {}): a satisfied key must cost no DDL at all",
-                d.full_rebuilds
-            );
+            // And the drift pass (`RECHECK`, engine/indexes.rs) has certainly run inside this window:
+            // the claim is checked continuously, so a rebuild fails here at once instead of at the
+            // end of a pause.
+            let until = std::time::Instant::now() + Duration::from_secs(9);
+            while std::time::Instant::now() < until {
+                eng.check_alive()?;
+                ensure!(
+                    eng.snapshot().since(&snap).full_rebuilds == 0,
+                    "PK-a (a): the reconciler rebuilt a view whose declared key the table already \
+                     is: a satisfied key must cost no DDL at all"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             ensure!(
                 myf_create_time(&mut sc, "v_pair").await? == built,
                 "PK-a (c): a repeated reconcile replaced the table"
@@ -5469,14 +5498,36 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
                 row.last_error
             );
             // (c) and the order is stable: another look at the same declaration rebuilds nothing.
+            // The touch is the operator saving the same script again — one `_lazyview` write, so the
+            // engine re-reads its definitions, and that event is what the first loop waits for. The
+            // second window is the live view's drift period (`RECHECK`, engine/indexes.rs): a
+            // reconcile pass has certainly run inside it, and the claim is checked continuously, so a
+            // rebuild that did happen fails here at once instead of at the end of a pause.
             let again = eng.snapshot();
             touch_definition(&mut sc, "v_pair").await?;
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            ensure!(
-            eng.snapshot().since(&again).full_rebuilds == 0,
-            "PK-b (b): a satisfied reordered key rebuilt again — the engine must read the table's \
-             key as it is, not as its unit"
-        );
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().since(&again).definition_reloads >= 1 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "PK-b (c): the engine never re-read `_lazyview` after the touch, so no pass has \
+                     looked at this declaration since the rebuild"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(9);
+            while std::time::Instant::now() < until {
+                eng.check_alive()?;
+                ensure!(
+                    eng.snapshot().since(&again).full_rebuilds == 0,
+                    "PK-b (b): a satisfied reordered key rebuilt again — the engine must read the \
+                     table's key as it is, not as its unit"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             eng.stop().await
         },
     );
