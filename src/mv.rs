@@ -80,6 +80,32 @@ pub struct Layout {
     /// where the collision is the server's refusal naming the index. `false` (the usual case)
     /// changes nothing. `crate::engine` sets it from the view's declarations.
     pub declared_unique: bool,
+    /// The PRIMARY KEY the view's definition declares, resolved against this layout (owner ruling
+    /// of 2026-12-03, [`crate::target::decls::plan_pk`]): the same columns as
+    /// [`Layout::unit_pos`], in the order the statement wrote. `crate::engine` sets it after the
+    /// probe, once the declaration has been validated; `None` (the usual case) leaves every key of
+    /// the table exactly as the engine derives it. Nothing else reads a declaration: the one
+    /// consumer is [`crate::target::unit_index`], and `row_index`, `row_index_name` and both
+    /// families' inline `PRIMARY KEY (...)` of `create_table_sql` all render through it, so the
+    /// physical key, the upsert's conflict target and the resume check cannot disagree about which
+    /// key the table has.
+    pub decl_pk: Option<DeclPk>,
+}
+
+/// A view's declared PRIMARY KEY as positions in [`Layout::cols`] (see [`Layout::decl_pk`]). The
+/// columns are the unit columns — that is what [`crate::target::decls::plan_pk`] accepted it for —
+/// so this only carries what the layout cannot derive on its own: the ORDER the user wrote, and the
+/// name `ADD CONSTRAINT` gave the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclPk {
+    /// The unit columns, in the declared order: positions in [`Layout::cols`].
+    pub pos: Vec<usize>,
+    /// The name `ADD CONSTRAINT <name> PRIMARY KEY` gave the key, if it gave one. It is **recorded**
+    /// — the failed/satisfied record and `/stats` name the key by it — and never rendered: the
+    /// physical key keeps lazyview's own name on every family, because that name is the engine's to
+    /// recognise, a PostgreSQL index name is schema-wide, and a name the server truncates at 63
+    /// bytes could never be recognised again (lv-super ruling of 2026-12-04).
+    pub name: Option<String>,
 }
 
 impl Layout {
@@ -96,6 +122,17 @@ impl Layout {
             .iter()
             .map(|&p| crate::dialect::mysql::quote_ident(&self.cols[p].name))
             .collect()
+    }
+
+    /// The columns of the table's own key, in the order its DDL writes them: the declared order
+    /// when the view declares a key ([`Layout::decl_pk`], whose columns plan_pk checked against the
+    /// unit set), else the unit order. Same SET either way, so nothing that asks "is this column
+    /// part of the key" changes; only the physical order and the clustering do.
+    pub(crate) fn key_cols(&self) -> &[usize] {
+        match &self.decl_pk {
+            Some(d) => &d.pos,
+            None => &self.unit_pos,
+        }
     }
 
     pub fn create_sql(&self, kind: Kind, schema: &str, table: &str) -> String {
@@ -124,9 +161,21 @@ impl Layout {
 
     /// As [`Layout::row_key`], for the table or the write of the family `dialect`: its key parts
     /// are quoted there, while the widths stay the view's (one row key for all its targets).
+    ///
+    /// When the row key IS the table's key (`RowIndex::Primary`), it is returned in the order the
+    /// key's DDL writes it — the declared order when the view declares a PRIMARY KEY. That is not
+    /// cosmetics: PostgreSQL's `ON CONFLICT (cols)` matches its target against an index column by
+    /// column, position by position, so a conflict target in the unit order would name no index at
+    /// all on a table whose key the view reordered, and every upsert of the view would die with
+    /// "no unique or exclusion constraint matching the ON CONFLICT specification". The SET is the
+    /// same either way ([`crate::target::decls::plan_pk`] checked it against the unit), so nothing
+    /// that asks which columns the key holds changes. `_lv_row` keeps the identity order, which is
+    /// the order its own index is built in.
     pub fn row_key_for(&self, dialect: Kind) -> Option<&[usize]> {
-        crate::target::row_index(self, &crate::target::KeyPlan::for_layout(self, dialect))
-            .map(|_| self.identity.as_slice())
+        match crate::target::row_index(self, &crate::target::KeyPlan::for_layout(self, dialect))? {
+            crate::target::RowIndex::Primary => Some(self.key_cols()),
+            crate::target::RowIndex::Unique(_) => self.identity.as_slice(),
+        }
     }
 
     /// The family a view-level index decision is made for: the most restrictive of its targets,
@@ -449,6 +498,7 @@ fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         partial: plan.partial.sets.clone(),
         key_budget: crate::target::MY_KEY_BYTES,
         declared_unique: false,
+        decl_pk: None,
     })
 }
 
@@ -2312,6 +2362,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
             declared_unique: false,
+            decl_pk: None,
         }
     }
 

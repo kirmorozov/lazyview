@@ -9,6 +9,7 @@
 //! ```sql
 //! CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <view> (col, ...)
 //! ALTER TABLE <view> ADD [UNIQUE|FULLTEXT] {INDEX|KEY} <name> (col, ...)
+//! ALTER TABLE <view> ADD [CONSTRAINT <name>] PRIMARY KEY (col, ...)
 //! ```
 //!
 //! Both spellings of one index are read into **the same [`IndexDecl`]** (owner 2026-12-03, lv-super
@@ -19,11 +20,18 @@
 //! comma-separated ADD-index clauses (dumps do exactly that), and each of them is read with the
 //! same column-list grammar, the same options and the same validation: no more.
 //!
+//! The third spelling is a different thing: it declares the table's **primary key**, one per view,
+//! so it is read into [`ParsedStmt::pk`] rather than into the index set ([`PkDecl`]). What the
+//! engine does with it — the column-set rule that accepts it, the one rebuild that applies a
+//! reordered one, the record that says it is satisfied — is `crate::target::decls`' and
+//! `crate::engine`'s; the grammar only reads it, and refuses what it cannot mean (see
+//! [`pk_body`]).
+//!
 //! Everything else the parser can **read** in a follow-up statement it accepts and **ignores with
 //! one WARN** (owner 2026-12-03: "lets allow syntax to work so m2-cdc will be able to finish the
 //! job earlier, just log warnings as 'not implemented yet'"):
 //!
-//! * the other clauses of `ALTER TABLE` — `ADD PRIMARY KEY`, `ADD [COLUMN]` (phase 4, #470),
+//! * the other clauses of `ALTER TABLE` — `ADD [COLUMN]` (phase 4, #470),
 //!   `ADD CONSTRAINT … FOREIGN KEY` / `CHECK`, `DROP`/`MODIFY`/`CHANGE`/`RENAME`/`ALTER COLUMN`,
 //!   and table options — one [`IgnoredClause`] each. An ignored clause is not a declaration: it
 //!   re-creates nothing, records no failed index, and says nothing on the view's state row. The
@@ -59,6 +67,46 @@ pub struct IndexDecl {
     /// The statement as written: the error taxonomy quotes it, and the parse result must keep it.
     pub stmt: String,
 }
+
+/// The PRIMARY KEY a view definition declares, from the one spelling that says it
+/// (`ALTER TABLE <view> ADD [CONSTRAINT <name>] PRIMARY KEY (col, ...)`, owner ruling of
+/// 2026-12-03): the columns **in the declared order**, the name `ADD CONSTRAINT` gives the key, and
+/// the statement as written.
+///
+/// A view declares at most one: it is the table's key, not one index among others, so it is not a
+/// member of the index set and [`crate::target::decls`] decides what the engine does with it — the
+/// column-set rule that accepts it, the one rebuild a reordered one costs, the record that says the
+/// table's own key already satisfies it. The grammar only reads it and refuses what it cannot mean
+/// (an expression part, a prefix length, a sort order, a `WHERE`: see [`pk_body`]).
+#[derive(Debug, Clone)]
+pub struct PkDecl {
+    /// The table (view) the statement names; checked against the view's own name.
+    pub table: String,
+    /// `ADD CONSTRAINT <name> PRIMARY KEY`: the name the statement gives the key, if it gives one.
+    /// It is **recorded**, never rendered: the physical key keeps lazyview's own name on every
+    /// family (lv-super ruling of 2026-12-04), because that name is what `is_engine_key` owns, a
+    /// PostgreSQL index name is schema-wide, and a name over 63 bytes the server truncates could
+    /// never be recognised again.
+    pub name: Option<String>,
+    /// The key's columns, in the order written.
+    pub cols: Vec<String>,
+    /// The clause as written: the record of a refused key quotes it, and its fingerprint is what
+    /// makes a changed declaration a new attempt.
+    pub stmt: String,
+}
+
+/// `name`, `table` and `cols` are the declaration; `stmt` is only the text it was written in (the
+/// same rule as [`IndexDecl`]: a definition that adds a `CONSTRAINT` name to the same key, or
+/// reformats it, still declares the same key).
+impl PartialEq for PkDecl {
+    fn eq(&self, other: &PkDecl) -> bool {
+        self.table == other.table
+            && self.cols == other.cols
+            && self.name.eq(&other.name)
+    }
+}
+
+impl Eq for PkDecl {}
 
 /// Two spellings of one index are one declaration (owner 2026-12-03): `name`, `table`, `cols`,
 /// `unique` and `fulltext` are the declaration; `stmt` is only the text it was written in.
@@ -123,6 +171,32 @@ impl IgnoredClause {
         }
     }
 
+    /// One option of the declared PRIMARY KEY that lazyview does not implement: the same rule as
+    /// [`IgnoredClause::option`], with the key's own name in the log line.
+    fn pk_option(kind: String) -> IgnoredClause {
+        IgnoredClause {
+            view: String::new(),
+            kind,
+            text: String::new(),
+            index: Some(PRIMARY_KEY.to_string()),
+            skip: false,
+        }
+    }
+
+    /// The reason the declared key is not declared at all: what the clause asks for is not the key
+    /// lazyview builds (an expression part, a prefix length, a sort order, a `WHERE`), so the view
+    /// keeps the key the engine derived. One WARN, no failed record — the sibling of a skipped
+    /// index.
+    fn pk_skipped(why: String) -> IgnoredClause {
+        IgnoredClause {
+            view: String::new(),
+            kind: why,
+            text: String::new(),
+            index: Some(PRIMARY_KEY.to_string()),
+            skip: true,
+        }
+    }
+
     /// The reason the whole index `index` is skipped: it would be a different index than the one
     /// lazyview knows how to build, so nothing is built for it (owner 2026-12-03: "skip that one
     /// index with one WARN (no failed record)").
@@ -136,13 +210,22 @@ impl IgnoredClause {
         }
     }
 
-    /// The WARN the engine logs when it reads the definition. One per ignored thing, in the three
-    /// shapes the owner ruled (2026-12-03): `<view>: not implemented yet: <clause kind> (<short
-    /// clause text>) is ignored` for a clause of an `ALTER TABLE`, `not implemented yet: <option>
-    /// on index <name> is ignored` for an index option, and the same line for an index that is
-    /// skipped whole, saying that it is skipped instead of that it is ignored.
+    /// The WARN the engine logs when it reads the definition. One per ignored thing, in the shapes
+    /// the owner ruled (2026-12-03): `<view>: not implemented yet: <clause kind> (<short clause
+    /// text>) is ignored` for a clause of an `ALTER TABLE`, `not implemented yet: <option> on index
+    /// <name> is ignored` for an index option, and the same line for an index that is skipped whole,
+    /// saying that it is skipped instead of that it is ignored. A declared key says the same two
+    /// things about itself: `… on the declared PRIMARY KEY is ignored`, and `… in the declared
+    /// PRIMARY KEY: no key is declared`.
     pub fn warning(&self) -> String {
         match &self.index {
+            Some(i) if i == PRIMARY_KEY && self.skip => format!(
+                "not implemented yet: {} in {i}: no key is declared",
+                self.kind
+            ),
+            Some(i) if i == PRIMARY_KEY => {
+                format!("not implemented yet: {} on {i} is ignored", self.kind)
+            }
             Some(i) if self.skip => {
                 format!(
                     "not implemented yet: {} on index {i}: the index is skipped",
@@ -207,10 +290,12 @@ impl RefusedDecl {
 }
 
 /// What one follow-up statement gives up: the indexes it declares, in the order written, the
-/// clauses this build reads and ignores, and the clauses it refuses.
+/// primary key it declares (at most one, in the whole definition), the clauses this build reads and
+/// ignores, and the clauses it refuses.
 #[derive(Debug, Default)]
 pub(crate) struct ParsedStmt {
     decls: Vec<IndexDecl>,
+    pk: Option<PkDecl>,
     ignored: Vec<IgnoredClause>,
     refused: Vec<RefusedDecl>,
 }
@@ -222,8 +307,9 @@ pub(crate) struct ParsedStmt {
 /// lazyview does with everything else the script carries (owner 2026-12-03): reads it, ignores it,
 /// and logs one `not implemented yet` warning.
 const SUPPORTED: &str = "the supported subset is CREATE INDEX name ON <view> (col, ...) — with \
-                        UNIQUE or FULLTEXT after CREATE — and ALTER TABLE <view> ADD INDEX name \
-                        (col, ...) — with UNIQUE or FULLTEXT after ADD, and KEY for INDEX; every \
+                        UNIQUE or FULLTEXT after CREATE — ALTER TABLE <view> ADD INDEX name \
+                        (col, ...) — with UNIQUE or FULLTEXT after ADD, and KEY for INDEX — and \
+                        ALTER TABLE <view> ADD [CONSTRAINT name] PRIMARY KEY (col, ...); every \
                         other clause lazyview can read it accepts and ignores with a `not \
                         implemented yet` warning, and it builds no index for an index it cannot \
                         mean (a SPATIAL index, an expression (functional) part, a partial-index \
@@ -462,13 +548,12 @@ fn parse_alter_clause(c: &mut Cur, stmt: &str, table: &str, out: &mut ParsedStmt
             }
         }
         c.ws();
-        // The ADD clauses that are not an index: each is read, and ignored with one WARN.
+        // The declared PRIMARY KEY: `ADD [CONSTRAINT n] PRIMARY KEY (cols)`, the one spelling that
+        // names the table's key (owner ruling of 2026-12-03). Read as a declaration, not ignored.
         if c.kw("PRIMARY") {
-            return {
-                c.ignore(stmt, table, "ADD PRIMARY KEY", start, out);
-                Ok(())
-            };
+            return parse_add_primary_key(c, stmt, table, constraint, start, out);
         }
+        // The ADD clauses that are not an index: each is read, and ignored with one WARN.
         if c.kw("FOREIGN") {
             return {
                 c.ignore(stmt, table, "ADD FOREIGN KEY", start, out);
@@ -625,6 +710,144 @@ fn parse_alter_clause(c: &mut Cur, stmt: &str, table: &str, out: &mut ParsedStmt
     ))
 }
 
+/// What the option and skip WARNs of a declared key call it in their log line: not an index, so it
+/// is not named like one.
+const PRIMARY_KEY: &str = "the declared PRIMARY KEY";
+
+/// `ADD [CONSTRAINT <name>] PRIMARY KEY [USING …] (col, …) [options]` — the one spelling of a
+/// declared key (owner ruling of 2026-12-03), and one per statement: a second key clause of the same
+/// statement is that clause's own failure, never the statement's, exactly as an unnamed
+/// `ADD INDEX` is.
+///
+/// The `CONSTRAINT` name is kept on the declaration and **recorded**, never rendered: the physical
+/// key keeps lazyview's own name on every family (lv-super ruling of 2026-12-04 — that name is what
+/// the engine owns, a PostgreSQL index name is schema-wide, and a name the server truncates at 63
+/// bytes could never be recognised again).
+fn parse_add_primary_key(
+    c: &mut Cur,
+    stmt: &str,
+    table: &str,
+    constraint: Option<String>,
+    start: usize,
+    out: &mut ParsedStmt,
+) -> Result<()> {
+    c.i += 1; // PRIMARY
+    c.ws();
+    if !c.kw("KEY") {
+        let w = c.peek_word().unwrap_or_default();
+        return Err(refusal(
+            stmt,
+            &format!("PRIMARY must be followed by KEY, found `{w}`"),
+        ));
+    }
+    c.i += 1; // KEY
+    let (cols, why) = pk_body(c, stmt, out)?;
+    let text = clause_text(stmt, c.t, start, c.i);
+    if let Some(why) = why {
+        // The clause asks for something that is not the key lazyview builds: one WARN, and the view
+        // keeps the key the engine derived. The options of a key that is not declared are noise
+        // beside the reason it is not (the same rule as a skipped index).
+        out.ignored.retain(|i| i.index.as_deref() != Some(PRIMARY_KEY));
+        out.ignored.push(IgnoredClause::pk_skipped(why));
+        return Ok(());
+    }
+    if out.pk.is_some() {
+        out.refused.push(RefusedDecl::clause(
+            &text,
+            "a view declares one PRIMARY KEY: this statement declares a second one (the key that \
+             stands is the first one written)".to_string(),
+        ));
+        return Ok(());
+    }
+    out.pk = Some(PkDecl {
+        table: table.to_string(),
+        name: constraint,
+        cols,
+        stmt: text,
+    });
+    Ok(())
+}
+
+/// The `[USING …] (col, …) [options]` of a declared key. Returns its columns in the order written,
+/// with `Some(reason)` when the clause does not declare the key lazyview can build — the reason the
+/// one WARN says, and the whole clause's, never one part's.
+///
+/// The key is rendered inline in the shadow's `CREATE TABLE` over the **whole columns** of the view,
+/// so what changes which key this is cannot be built under a different meaning: an expression
+/// (functional) part, a prefix length `col(4)`, a per-column `ASC`/`DESC`, a partial-index `WHERE`.
+/// What does not change it — `USING BTREE|HASH`, `COMMENT`, `KEY_BLOCK_SIZE`, `VISIBLE`,
+/// `ALGORITHM=`/`LOCK=`, `WITH (…)` — is read and ignored with one WARN each, exactly as an option of
+/// a declared index is. Text that is none of these (a stray `,`, an empty list, no list at all) is
+/// the statement's own refusal, as the index grammar refuses it.
+fn pk_body(c: &mut Cur, stmt: &str, out: &mut ParsedStmt) -> Result<(Vec<String>, Option<String>)> {
+    const PK: &str = "PRIMARY KEY";
+    // MySQL writes the index method either before the column list or after it.
+    c.mark();
+    if c.kw("USING") {
+        c.i += 1;
+        let m = c.ident(stmt, "BTREE or HASH after USING")?;
+        out.ignored.push(IgnoredClause::pk_option(format!("USING {m}")));
+    }
+    c.ws();
+    if !c.eat(Token::LParen) {
+        return Err(refusal(
+            stmt,
+            "expected the column list `(...)` of the PRIMARY KEY",
+        ));
+    }
+    let mut cols: Vec<String> = Vec::new();
+    let mut skip: Option<String> = None;
+    loop {
+        c.ws();
+        if c.eat(Token::RParen) {
+            break;
+        }
+        if !cols.is_empty() && !c.eat(Token::Comma) {
+            return Err(refusal(
+                stmt,
+                "expected `,` between the columns of the PRIMARY KEY, or the `)` that closes the \
+                 list",
+            ));
+        }
+        c.ws();
+        if c.eat(Token::RParen) {
+            return Err(refusal(
+                stmt,
+                "the column list has an empty entry (a stray `,` before the `)`)",
+            ));
+        }
+        if matches!(c.t.get(c.i).map(|t| &t.token), Some(Token::LParen)) {
+            take(
+                &mut skip,
+                "an expression (functional) PRIMARY KEY part",
+            );
+            c.i = c.close(stmt, c.i)?;
+        } else {
+            let from = c.mark();
+            let col = c.ident(stmt, "a column name")?;
+            c.ws();
+            if matches!(c.t.get(c.i).map(|t| &t.token), Some(Token::LParen)) {
+                let end = c.close(stmt, c.i)?;
+                let written = clause_text(stmt, c.t, from, end);
+                take(&mut skip, &format!("a prefix length {written}"));
+                c.i = end;
+            }
+            cols.push(col);
+        }
+        c.ws();
+        if c.kw("ASC") || c.kw("DESC") {
+            let w = c.peek_word().unwrap_or_default();
+            take(&mut skip, &format!("a {w} sort order"));
+            c.i += 1;
+        }
+    }
+    if cols.is_empty() && skip.is_none() {
+        return Err(refusal(stmt, "the column list of the PRIMARY KEY is empty"));
+    }
+    index_options(c, stmt, PK, &mut skip, out, true)?;
+    Ok((cols, skip))
+}
+
 /// The `[USING …] (cols)` list of one index clause plus the options that follow it — the same
 /// grammar for both spellings, and on every flavor.
 ///
@@ -711,7 +934,7 @@ fn index_body(
     if cols.is_empty() && skip.is_none() {
         return Err(refusal(stmt, "the column list of the index is empty"));
     }
-    index_options(c, stmt, name, skip, out)?;
+    index_options(c, stmt, name, skip, out, false)?;
     Ok(cols)
 }
 
@@ -726,7 +949,16 @@ fn index_options(
     name: &str,
     skip: &mut Option<String>,
     out: &mut ParsedStmt,
+    pk: bool,
 ) -> Result<()> {
+    // The WARN of an option names what it belongs to: an index by its name, the key by its own.
+    let ignored = |kind: String| {
+        if pk {
+            IgnoredClause::pk_option(kind)
+        } else {
+            IgnoredClause::option(name, kind)
+        }
+    };
     loop {
         c.ws();
         let Some(i) = c.t.get(c.i) else { break };
@@ -736,22 +968,20 @@ fn index_options(
         if c.kw("USING") {
             c.i += 1;
             let m = c.ident(stmt, "BTREE or HASH after USING")?;
-            out.ignored
-                .push(IgnoredClause::option(name, format!("USING {m}")));
+            out.ignored.push(ignored(format!("USING {m}")));
         } else if c.kw("COMMENT") {
             c.i += 1;
             let _ = c.ident(stmt, "the text of the index COMMENT")?;
             out.ignored
-                .push(IgnoredClause::option(name, "an index COMMENT".to_string()));
+                .push(ignored("an index COMMENT".to_string()));
         } else if c.kw("KEY_BLOCK_SIZE") {
             c.i += 1;
             c.eat_eq();
             let _ = c.eat_value();
-            out.ignored
-                .push(IgnoredClause::option(name, "KEY_BLOCK_SIZE".to_string()));
+            out.ignored.push(ignored("KEY_BLOCK_SIZE".to_string()));
         } else if c.kw("VISIBLE") || c.kw("INVISIBLE") {
             let w = c.peek_word().unwrap_or_default();
-            out.ignored.push(IgnoredClause::option(name, w.clone()));
+            out.ignored.push(ignored(w.clone()));
             c.i += 1;
         } else if c.kw("ALGORITHM") || c.kw("LOCK") {
             let w = c.peek_word().unwrap_or_default();
@@ -759,8 +989,7 @@ fn index_options(
             c.eat_eq();
             let v = c.peek_word().unwrap_or_default();
             let _ = c.eat_value();
-            out.ignored
-                .push(IgnoredClause::option(name, format!("{w}={v}")));
+            out.ignored.push(ignored(format!("{w}={v}")));
         } else if c.kw("WITH") {
             // `WITH (…)` storage options, and MySQL's `WITH PARSER <name>`.
             c.i += 1;
@@ -770,12 +999,10 @@ fn index_options(
             } else {
                 let _ = c.eat_value();
             }
-            out.ignored.push(IgnoredClause::option(
-                name,
-                "WITH storage options".to_string(),
-            ));
+            out.ignored.push(ignored("WITH storage options".to_string()));
         } else if c.kw("WHERE") {
-            // A partial index is a different index, not the same one with an option left out.
+            // A partial index is a different index, not the same one with an option left out; a
+            // partial key is not a table's key at all.
             take(skip, "a partial-index WHERE clause");
             c.i = c.end_of_clause();
         } else {
@@ -880,16 +1107,37 @@ pub(crate) fn accept(
     view: &str,
     query: &Query,
     parsed: Vec<(String, Result<ParsedStmt>)>,
-) -> (Vec<IndexDecl>, Vec<RefusedDecl>, Vec<IgnoredClause>) {
+) -> (
+    Vec<IndexDecl>,
+    Option<PkDecl>,
+    Vec<RefusedDecl>,
+    Vec<IgnoredClause>,
+) {
     let mut refused = Vec::new();
     let mut ignored = Vec::new();
     let mut decls = Vec::with_capacity(parsed.len());
+    let mut pk: Option<PkDecl> = None;
     for (s, r) in parsed {
         match r {
             Ok(p) => {
                 decls.extend(p.decls);
                 ignored.extend(p.ignored);
                 refused.extend(p.refused);
+                // One key per view: the first statement that declares one is the view's, a later one
+                // is that statement's own failure (the key it did not get is in its record).
+                match (pk.take(), p.pk) {
+                    (None, p) => pk = p,
+                    (kept @ Some(_), None) => pk = kept,
+                    (Some(kept), Some(later)) => refused.push(RefusedDecl::clause(
+                        &later.stmt,
+                        format!(
+                            "a view declares one PRIMARY KEY: {} already declares it as ({}); \
+                             this statement declares another",
+                            kept.stmt,
+                            kept.cols.join(", ")
+                        ),
+                    )),
+                }
             }
             Err(e) => refused.push(RefusedDecl::new(
                 &s,
@@ -898,15 +1146,81 @@ pub(crate) fn accept(
         }
     }
     let cols = view_columns(query);
-    let (mut kept, mut checked) = (Vec::with_capacity(decls.len()), Vec::new());
+    let mut checked = Vec::new();
+    if let Some(p) = pk.take() {
+        match check_pk(view, &cols, &p) {
+            Ok(()) => pk = Some(p),
+            Err(e) => checked.push(RefusedDecl::new(&p.stmt, format!("{e:#}"))),
+        }
+    }
+    let (mut kept, mut checked_decls) = (Vec::with_capacity(decls.len()), Vec::new());
     for d in decls {
         match check(view, &cols, &d) {
             Ok(()) => kept.push(d),
-            Err(e) => checked.push(RefusedDecl::new(&d.stmt, format!("{e:#}"))),
+            Err(e) => checked_decls.push(RefusedDecl::new(&d.stmt, format!("{e:#}"))),
         }
     }
+    refused.append(&mut checked_decls);
     refused.append(&mut checked);
-    (kept, refused, ignored)
+    (kept, pk, refused, ignored)
+}
+
+/// The cross-checks of a declared key: the same three an index passes (it names its own view; it
+/// stays out of the engine's `_lv_*` namespace; every column is one the view defines), plus the one
+/// its own shape asks for — no column twice, and a `CONSTRAINT` name outside the engine's namespace.
+/// Whether its columns are the view's key is a question about the plan and the layout, not about the
+/// statement, so `crate::target::decls` answers that one.
+fn check_pk(view: &str, cols: &[String], p: &PkDecl) -> Result<()> {
+    if !p.table.eq_ignore_ascii_case(view) {
+        bail!(
+            "{} names table `{}`, but the definition creates view `{view}`: a follow-up \
+             statement must name the view itself",
+            p.stmt,
+            p.table,
+        );
+    }
+    if let Some(n) = &p.name {
+        if n.starts_with("_lv_") || n.eq_ignore_ascii_case("PRIMARY") {
+            return Err(refusal(
+                &p.stmt,
+                &format!(
+                    "the key name `{n}` is in the engine's reserved namespace (`_lv_*`, and \
+                     `PRIMARY`, which every MySQL-family table already calls its key)"
+                ),
+            ));
+        }
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(p.cols.len());
+    for col in &p.cols {
+        if col.starts_with("_lv_") {
+            return Err(refusal(
+                &p.stmt,
+                &format!(
+                    "the column `{col}` is in the engine's reserved `_lv_*` namespace (its \
+                     columns are invisible and not the user's to key)"
+                ),
+            ));
+        }
+        if seen.iter().any(|s| s.eq_ignore_ascii_case(col)) {
+            return Err(refusal(
+                &p.stmt,
+                &format!("the column `{col}` is declared twice: a key names each column once"),
+            ));
+        }
+        seen.push(col.as_str());
+        if !cols.is_empty() && !cols.iter().any(|v| v.eq_ignore_ascii_case(col)) {
+            return Err(refusal(
+                &p.stmt,
+                &format!(
+                    "the view `{view}` does not define column `{col}`; its columns are ({}) (a \
+                     generated column is not one of them: lazyview reads ALTER TABLE … ADD COLUMN \
+                     and builds nothing from it yet — phase 4, #470)",
+                    cols.join(", "),
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The columns the view defines, as far as they can be named statically: an alias, or a bare

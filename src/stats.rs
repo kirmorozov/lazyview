@@ -272,6 +272,43 @@ impl PendingIndex {
     }
 }
 
+/// A declaration the view runs **with**, because the table's own primary key already is it or
+/// covers it (owner ruling of 2026-12-03, rules (a) and (d)):
+///
+/// * the declared `PRIMARY KEY`, whose columns are the view's unit key: the table's key satisfies
+///   it, so nothing is rebuilt, no second index is created, and the name `ADD CONSTRAINT` gave the
+///   key is what this record (and the one INFO line) reports — the physical key keeps lazyview's own
+///   name on every family (lv-super ruling of 2026-12-04);
+/// * a declared plain or UNIQUE index over exactly the key's columns, which the key covers: it is
+///   never created, because a second structure over the same columns in the same order would be
+///   maintained on every write and consulted by nothing.
+///
+/// Neither is ever pending or failed, which is what "satisfied, not pending" means for `/stats`. The
+/// record is *derived*: the reconcile pass recomputes it from the table's own index set, so it is not
+/// a column of `_lazyview_state` — a view whose first pass has not run yet simply lists nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CoveredKey {
+    pub target: String,
+    /// The declaration as the view wrote it: the `ADD CONSTRAINT` name, `PRIMARY` for a key with no
+    /// name, or the declared index name.
+    pub name: String,
+    /// The columns, in the order the declaration wrote them.
+    pub columns: Vec<String>,
+    /// True for the declared PRIMARY KEY itself, false for an index the key covers.
+    pub primary: bool,
+}
+
+impl CoveredKey {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "name": self.name,
+            "columns": self.columns,
+            "primary": self.primary,
+        })
+    }
+}
+
 /// A view's counters since the last flush, sent to the aggregator (see [`FoldSender::send`]).
 pub struct Fold {
     /// `<schema>.<view>`.
@@ -297,6 +334,10 @@ pub struct Fold {
     /// The declared indexes the engine still owes this view's table, as the engine holds them:
     /// shared, so a flush hands them over with a reference count, never a copy.
     pub pending_indexes: Arc<Vec<PendingIndex>>,
+    /// The declarations this view's tables serve with their own primary key (see [`CoveredKey`]).
+    /// The reconcile pass recomputes it, so unlike the two records above it is never persisted and
+    /// a flush hands it over with a reference count, never a copy.
+    pub covered_keys: Arc<Vec<CoveredKey>>,
 }
 
 /// The statistics of one view, owned by the aggregator task.
@@ -320,6 +361,8 @@ struct ViewStats {
     failed_indexes: Arc<Vec<FailedIndex>>,
     /// The declared indexes the engine still owes the view's table (see [`PendingIndex`]).
     pending_indexes: Arc<Vec<PendingIndex>>,
+    /// The declarations the table's own primary key serves (see [`CoveredKey`]).
+    covered_keys: Arc<Vec<CoveredKey>>,
 }
 
 impl ViewStats {
@@ -334,11 +377,13 @@ impl ViewStats {
             source_lag_seconds,
             failed_indexes,
             pending_indexes,
+            covered_keys,
             ..
         } = f;
         // A record, not a tally: the newest batch's list is the view's.
         self.failed_indexes = failed_indexes;
         self.pending_indexes = pending_indexes;
+        self.covered_keys = covered_keys;
         self.mode = mode;
         // A gauge, not a counter: the newest batch's value is the view's freshness.
         self.source_lag_seconds = source_lag_seconds;
@@ -395,6 +440,8 @@ impl ViewStats {
             failed_index_count: self.failed_indexes.len() as u64,
             pending_indexes: self.pending_indexes.to_vec(),
             pending_index_count: self.pending_indexes.len() as u64,
+            covered_keys: self.covered_keys.to_vec(),
+            covered_key_count: self.covered_keys.len() as u64,
         }
     }
 }
@@ -489,6 +536,12 @@ macro_rules! view_snapshot_fields {
             /// (`/readyz` is not affected — the view serves correctly, only without the index).
             pending_index_count: u64, json "pending_index_count",
                 series ("pending_indexes", "Declared indexes the view's table does not carry yet (the online pass owes them; the view serves its rows without them).", false);
+            /// Declarations the table's own primary key already serves: the declared key it is, and
+            /// any declared index over exactly its columns ([`CoveredKey`]).
+            covered_keys: Vec<CoveredKey>, json "covered_keys", list (CoveredKey::to_json);
+            /// How many: their sum is `0` when the view declares no key and no index the key covers.
+            covered_key_count: u64, json "covered_key_count",
+                series ("covered_keys", "Declarations the view's table serves with its own primary key (the declared key it already is, and indexes over exactly its columns; satisfied, never pending).", false);
         }
     };
 }

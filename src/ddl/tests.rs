@@ -502,6 +502,22 @@ fn declared(def: &str) -> Vec<String> {
     }
 }
 
+/// (c) probe: the PRIMARY KEY the parse kept, rendered `name|cols` (`name` empty when the statement
+/// left it unnamed), or `""` when the definition declares none. The ACCEPTED declaration —
+/// `ParsedDef::pk`, the one key per view the engine resolves against the layout — so a key the
+/// cross-checks refuse (the grammar's own column checks, and the column-set rule of
+/// [`crate::target::decls::plan_pk`]) declares nothing here; a refused one shows up in [`refusal`]
+/// instead.
+fn declared_pk(def: &str) -> String {
+    match crate::analyze::parse_definition(def) {
+        Ok(p) => match p.pk {
+            Some(k) => format!("{}|{}", k.name.unwrap_or_default(), k.cols.join(",")),
+            None => String::new(),
+        },
+        Err(e) => panic!("the definition must parse: {def}\n  {e:#}"),
+    }
+}
+
 /// `hay` mentions `needle` (case-insensitively).
 fn mentions(hay: &str, needle: &str) -> bool {
     hay.to_ascii_lowercase()
@@ -1162,12 +1178,10 @@ fn an_unnamed_add_index_is_refused_by_name() {
 #[test]
 fn ignores_every_other_alter_clause() {
     for (what, clause, kind) in [
-        ("ADD PRIMARY KEY", "ADD PRIMARY KEY (id)", "ADD PRIMARY KEY"),
-        (
-            "ADD CONSTRAINT name PRIMARY KEY",
-            "ADD CONSTRAINT pk PRIMARY KEY (id)",
-            "ADD PRIMARY KEY",
-        ),
+        // The `ADD [CONSTRAINT n] PRIMARY KEY (…)` clause is NOT here any more: the owner's ruling of
+        // 2026-12-03 made it a declaration of the view, not a clause to ignore (see the key tests
+        // below, and `src/analyze/decls.rs`). `DROP PRIMARY KEY` stays: a managed table always
+        // carries the key the layout derives, so dropping it is nothing lazyview can do — one WARN.
         (
             "ADD COLUMN (phase 4, #470)",
             "ADD COLUMN sig VARCHAR(32) AS (CONCAT(status, '-', grp)) VIRTUAL",
@@ -1299,14 +1313,18 @@ fn a_multi_clause_alter_applies_its_index_clauses() {
     let w = warnings(&def);
     assert_eq!(
         w,
-        vec![
-            "entity_status: not implemented yet: ADD PRIMARY KEY (ADD PRIMARY KEY (id)) is ignored",
-            "entity_status: not implemented yet: ADD COLUMN (ADD COLUMN sig INT) is ignored",
-        ],
-        "one WARN per ignored clause, and only the two clauses lazyview does not implement"
+        vec!["entity_status: not implemented yet: ADD COLUMN (ADD COLUMN sig INT) is ignored"],
+        "one WARN per ignored clause, and only the clauses lazyview does not implement: the key \
+         clause is a declaration now (owner ruling of 2026-12-03), so it earns no WARN"
+    );
+    assert_eq!(
+        declared_pk(&def),
+        "|id",
+        "the key clause of the same statement is kept as the view's key, unnamed as written"
     );
     // A change of the ignored half is not a change of the index set: same declarations, and the
-    // reconciler has nothing to re-create.
+    // reconciler has nothing to re-create. The key rides beside them as its own declaration: this
+    // one changes with the clause, and the index set does not follow it.
     let other = script(
         "entity_status",
         SEL_STATUS,
@@ -1319,6 +1337,11 @@ fn a_multi_clause_alter_applies_its_index_clauses() {
         declared(&def),
         declared(&other),
         "an ignored clause carries no index: changing it re-creates nothing"
+    );
+    assert_eq!(
+        declared_pk(&other),
+        "|id,grp",
+        "and the key keeps the order it was written in"
     );
 }
 
@@ -1519,5 +1542,381 @@ fn a_generated_column_clause_is_read_and_ignored() {
         warnings(&def).len(),
         1,
         "the ignored clause says its one WARN even beside a refused statement"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The declared PRIMARY KEY (owner ruling of 2026-12-03): the grammar's half of it. One spelling —
+// `ALTER TABLE <view> ADD [CONSTRAINT n] PRIMARY KEY (col, …)`, at most one per view — and exactly
+// one outcome per shape of it: a declaration (`ParsedDef::pk`), one WARN (the clause asks for a key
+// lazyview does not build), or one refused statement (text it cannot read, or a key that cannot
+// belong to this view). What a declaration is WORTH against the view's derived unit key, the one
+// rebuild a reordered key costs, and what the table's own key already serves are the engine's rule:
+// `src/target/decls.rs` (plan_pk / pk_state / covered_by_pk) and the integration half in
+// tests/indexes.rs.
+// ---------------------------------------------------------------------------------------------
+
+/// The one spelling a key has, kept in the order the operator wrote it, with the name `ADD
+/// CONSTRAINT` gives it — and it is NOT part of the index set: the key is the table's key, not one
+/// index among others (owner ruling of 2026-12-03).
+#[test]
+fn declares_a_primary_key_in_either_spelling() {
+    for (what, decl, key) in [
+        (
+            "the plain clause",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (owner_id)",
+            "|owner_id",
+        ),
+        (
+            "the named clause",
+            "ALTER TABLE item_totals ADD CONSTRAINT pk_items PRIMARY KEY (owner_id)",
+            "pk_items|owner_id",
+        ),
+        (
+            "quoted identifiers",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (`owner_id`)",
+            "|owner_id",
+        ),
+        (
+            "lower case keywords",
+            "alter table item_totals add primary key (owner_id)",
+            "|owner_id",
+        ),
+        (
+            "two parts, in the order written",
+            "ALTER TABLE entity_status ADD PRIMARY KEY (grp, id)",
+            "|grp,id",
+        ),
+        (
+            "the same two parts in the other order (the order is the declaration)",
+            "ALTER TABLE entity_status ADD PRIMARY KEY (id, grp)",
+            "|id,grp",
+        ),
+        (
+            "the clause of a multi-clause statement",
+            "ALTER TABLE entity_status ADD INDEX i_grp (grp), ADD CONSTRAINT pk PRIMARY KEY (id), \
+             ADD UNIQUE KEY u_status (status)",
+            "pk|id",
+        ),
+    ] {
+        let view = if decl.contains("entity_status") {
+            "entity_status"
+        } else {
+            "item_totals"
+        };
+        let select = if view == "entity_status" {
+            SEL_STATUS
+        } else {
+            SEL_TOTALS
+        };
+        let def = script(view, select, &[decl]);
+        assert!(
+            refusal(&def).is_empty(),
+            "{what}: `{decl}` is the spelling the owner ruled, it was refused: {}",
+            refusal(&def)
+        );
+        assert_eq!(
+            declared_pk(&def),
+            key,
+            "{what}: `{decl}` must be kept as the view's key, `name|cols`"
+        );
+    }
+    // The key is not a member of the index set: `decls` stays what the view's indexes are, so the
+    // reconciler never plans a second structure for it (rule (d) of the ruling is the same idea on
+    // the other side, and it is the engine's).
+    let def = script(
+        "entity_status",
+        SEL_STATUS,
+        &["ALTER TABLE entity_status ADD PRIMARY KEY (id)"],
+    );
+    assert!(
+        declared(&def).is_empty(),
+        "a declared key declares no index: {:?}",
+        declared(&def)
+    );
+    assert!(
+        warnings(&def).is_empty(),
+        "a key lazyview honours says nothing: {:?}",
+        warnings(&def)
+    );
+}
+
+/// One key per view (owner ruling of 2026-12-03): a second clause — of the same statement or of a
+/// later one — is that clause's own refusal, and the key that stands is the first one written.
+#[test]
+fn a_view_declares_one_primary_key() {
+    let def = script(
+        "entity_status",
+        SEL_STATUS,
+        &["ALTER TABLE entity_status ADD PRIMARY KEY (id), ADD PRIMARY KEY (grp)"],
+    );
+    assert_eq!(
+        declared_pk(&def),
+        "|id",
+        "the first key written is the view's"
+    );
+    let err = refusal(&def);
+    assert!(
+        mentions(&err, "one primary key") && mentions(&err, "second"),
+        "the second clause of the same statement is refused by name: {err}"
+    );
+    // …and so is the second statement's, while the first view's key stands.
+    let def = script(
+        "entity_status",
+        SEL_STATUS,
+        &[
+            "ALTER TABLE entity_status ADD PRIMARY KEY (id)",
+            "ALTER TABLE entity_status ADD PRIMARY KEY (grp)",
+        ],
+    );
+    assert_eq!(declared_pk(&def), "|id", "the first statement wins");
+    assert!(
+        mentions(&refusal(&def), "another"),
+        "the later statement's key is its own refusal: {}",
+        refusal(&def)
+    );
+    // The indexes of either statement are untouched by it (no whole-statement refusal).
+    let def = script(
+        "entity_status",
+        SEL_STATUS,
+        &[
+            "ALTER TABLE entity_status ADD PRIMARY KEY (id), ADD INDEX i_grp (grp)",
+            "ALTER TABLE entity_status ADD PRIMARY KEY (grp)",
+        ],
+    );
+    assert_eq!(
+        declared(&def),
+        vec!["i_grp|grp|false|false"],
+        "a refused second key takes neither the first key nor the index beside it down"
+    );
+}
+
+/// A key that cannot BE this view's key is refused as a declaration (one ERROR, one failed record,
+/// the view untouched), not silently dropped: the same seam #469 opened for an index the target
+/// refuses. Each of these is the grammar's own cross-check (`check_pk`), so the operator reads the
+/// reason at parse time and not only in `_lazyview_state`.
+#[test]
+fn refuses_a_key_that_cannot_be_that_views_key() {
+    for (what, decl, needle) in [
+        (
+            "another table's key",
+            "ALTER TABLE other ADD PRIMARY KEY (total)",
+            "names table",
+        ),
+        (
+            "a name in the engine's namespace",
+            "ALTER TABLE item_totals ADD CONSTRAINT _lv_pk PRIMARY KEY (total)",
+            "_lv_",
+        ),
+        (
+            "the name MySQL gives its own key",
+            "ALTER TABLE item_totals ADD CONSTRAINT PRIMARY PRIMARY KEY (total)",
+            "PRIMARY",
+        ),
+        (
+            "a column of the engine",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (_lv_row)",
+            "_lv_",
+        ),
+        (
+            "a column twice",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total, total)",
+            "twice",
+        ),
+        (
+            "a column the view does not project",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (amount)",
+            "does not define column",
+        ),
+    ] {
+        let def = script("item_totals", SEL_TOTALS, &[decl]);
+        let err = refusal(&def);
+        assert!(
+            !err.is_empty(),
+            "{what}: `{decl}` must be refused, it was accepted"
+        );
+        assert!(
+            mentions(&err, needle),
+            "{what}: the refusal must say why (`{needle}`): {err}"
+        );
+        assert!(
+            declared_pk(&def).is_empty(),
+            "{what}: a refused key declares nothing: {:?}",
+            declared_pk(&def)
+        );
+    }
+    // One refused key does not take the statement's indexes down (owner 2026-12-01: the view is
+    // maintained without the declaration it cannot have).
+    let def = script(
+        "item_totals",
+        SEL_TOTALS,
+        &["ALTER TABLE item_totals ADD INDEX i_total (total), ADD PRIMARY KEY (amount)"],
+    );
+    assert_eq!(
+        declared(&def),
+        vec!["i_total|total|false|false"],
+        "the index of a statement whose key was refused is still declared"
+    );
+    assert!(declared_pk(&def).is_empty(), "and the key is not");
+}
+
+/// The options of a declared key follow the same rule as the options of a declared index (owner
+/// 2026-12-03: "allow syntax … warnings"): each lazyview does not implement is read, ignored, and
+/// says one WARN — the key itself is still built, because an option changes nothing about which key
+/// it is. The WARN names the key, not an index.
+#[test]
+fn ignores_the_options_of_a_declared_key() {
+    for (what, decl, needle) in [
+        (
+            "USING method",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) USING BTREE",
+            "USING BTREE",
+        ),
+        (
+            "USING before the list",
+            "ALTER TABLE item_totals ADD PRIMARY KEY USING HASH (total)",
+            "USING HASH",
+        ),
+        (
+            "index COMMENT",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) COMMENT 'by hand'",
+            "an index COMMENT",
+        ),
+        (
+            "KEY_BLOCK_SIZE",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) KEY_BLOCK_SIZE=16",
+            "KEY_BLOCK_SIZE",
+        ),
+        (
+            "INVISIBLE",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) INVISIBLE",
+            "INVISIBLE",
+        ),
+        (
+            "ALGORITHM clause",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) ALGORITHM=INPLACE",
+            "ALGORITHM=INPLACE",
+        ),
+        (
+            "LOCK clause",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) LOCK=NONE",
+            "LOCK=NONE",
+        ),
+        (
+            "WITH storage options",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) WITH (fillfactor=70)",
+            "WITH storage options",
+        ),
+        (
+            "several of them at once",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) USING BTREE COMMENT 'x' INVISIBLE",
+            "INVISIBLE",
+        ),
+    ] {
+        let def = script("item_totals", SEL_TOTALS, &[decl]);
+        assert!(
+            refusal(&def).is_empty(),
+            "{what}: `{decl}` is read and ignored, never refused: {}",
+            refusal(&def)
+        );
+        assert_eq!(
+            declared_pk(&def),
+            "|total",
+            "{what}: the option of a key changes nothing about the key it declares"
+        );
+        let w = warnings(&def);
+        assert!(
+            w.iter().any(|x| mentions(x, needle) && mentions(x, "not implemented yet")),
+            "{what}: `{decl}` must say `not implemented yet` about {needle}: {w:?}"
+        );
+        assert!(
+            w.iter()
+                .all(|x| !mentions(x, "no key is declared")),
+            "{what}: an option of a key that IS declared must not say the key was skipped: {w:?}"
+        );
+    }
+}
+
+/// The four shapes that change WHICH key a clause declares are not the key lazyview builds: an
+/// expression (functional) part, a prefix length, a per-column sort order, a partial-index `WHERE`.
+/// Each is one WARN and no key at all — the sibling of a skipped index (owner 2026-12-03: "skip
+/// that one … with one WARN (no failed record)"), and the view keeps the key the engine derived.
+/// The options of a key that is not declared are noise beside the reason it is not, so the clause
+/// says exactly one thing.
+#[test]
+fn skips_a_key_lazyview_cannot_build_with_one_warn() {
+    for (what, decl, needle) in [
+        (
+            "an expression (functional) part",
+            "ALTER TABLE item_totals ADD PRIMARY KEY ((LOWER(total)))",
+            "functional",
+        ),
+        (
+            "a prefix length",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total(4))",
+            "prefix length",
+        ),
+        (
+            "a sort order",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total DESC)",
+            "DESC",
+        ),
+        (
+            "a partial-index WHERE",
+            "ALTER TABLE item_totals ADD PRIMARY KEY (total) WHERE total > 0",
+            "WHERE",
+        ),
+        (
+            "the same shape on the named spelling",
+            "ALTER TABLE item_totals ADD CONSTRAINT pk PRIMARY KEY (total(4))",
+            "prefix length",
+        ),
+    ] {
+        let def = script("item_totals", SEL_TOTALS, &[decl]);
+        assert!(
+            refusal(&def).is_empty(),
+            "{what}: `{decl}` is a key lazyview cannot mean: one WARN, not a refusal ({})",
+            refusal(&def)
+        );
+        assert!(
+            declared_pk(&def).is_empty(),
+            "{what}: `{decl}` must declare no key: {:?}",
+            declared_pk(&def)
+        );
+        let w = warnings(&def);
+        assert_eq!(
+            w.len(),
+            1,
+            "{what}: the skipped key of `{decl}` says exactly one WARN"
+        );
+        assert!(
+            mentions(&w[0], "not implemented yet")
+                && mentions(&w[0], needle)
+                && mentions(&w[0], "no key is declared"),
+            "{what}: the WARN must say `not implemented yet`, name {what} and say the key is not \
+             declared: {}",
+            w[0]
+        );
+    }
+    // Only THAT key is skipped: the indexes of the same statement are declared as always, and a key
+    // that is skipped earns no second WARN for the options beside it.
+    let def = script(
+        "item_totals",
+        SEL_TOTALS,
+        &[
+            "ALTER TABLE item_totals ADD INDEX i_total (total), ADD PRIMARY KEY (total(4)) \
+             USING BTREE COMMENT 'x'",
+        ],
+    );
+    assert_eq!(
+        declared(&def),
+        vec!["i_total|total|false|false"],
+        "a skipped key never takes the index clause beside it down"
+    );
+    assert_eq!(
+        warnings(&def).len(),
+        1,
+        "one WARN for the skipped key, whatever options it carried: {:?}",
+        warnings(&def)
     );
 }

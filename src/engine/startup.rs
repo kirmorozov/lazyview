@@ -1322,6 +1322,10 @@ impl Engine {
             .as_ref()
             .map(|p| p.ignored.clone())
             .unwrap_or_default();
+        // The key the definition declares, if it declares one (owner ruling of 2026-12-03): the
+        // reconcile pass decides what the view's tables do with it, exactly as it decides what to do
+        // with the indexes the same script declares.
+        let pk_decl = parsed.as_ref().and_then(|p| p.pk.clone());
         let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
         // A definition that does not parse (any more) keeps the name it had — in its own row, or
         // in the state row the last run left — so its last good table stays (it is in error, not
@@ -1366,6 +1370,10 @@ impl Engine {
             // run left recorded (`try_resume`); a built one starts empty and the pass fills it.
             decl_owed: Arc::default(),
             decl_owed_unsaved: HashSet::default(),
+            // The key the script declares, read above with the rest of it; nothing is satisfied by
+            // the table's own key until the pass has asked the table (owner ruling of 2026-12-03).
+            pk_decl,
+            covered_keys: Arc::default(),
             targets: d.targets.clone(),
             live: None,
             next: None,
@@ -1455,6 +1463,14 @@ impl Engine {
                 .iter()
                 .filter_map(|t| self.targets.get(t).map(|s| s.kind)),
         );
+        // The key the definition declares, resolved against this layout BEFORE any table is asked
+        // whether it is the table this definition describes (owner ruling of 2026-12-03): a table
+        // whose key already IS the declared one must resume on it, not rebuild, and a table keyed the
+        // engine's way must not resume as if the declaration did not exist. `shape_matches` and the
+        // converge below read this one field, which is why nothing here may ask them before it is set.
+        // A declaration the layout refuses resolves to `None` — the view runs on the key the engine
+        // derived, and the pass that records the refusal is the online one.
+        layout.decl_pk = self.slots[idx].plan_decl_pk(&layout).0;
         let mut resumed = Vec::new();
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
@@ -1609,8 +1625,12 @@ impl Engine {
             // Recorded whether or not the set is empty: an empty answer is the table saying it
             // carries everything, which is also what clears a record the previous run left behind
             // (a hand-made `CREATE INDEX` while the engine was down, #278 E4).
-            if let Some(o) = owed {
+            if let Some(o) = &owed {
                 self.set_decl_owed(idx, t, &o.names).await;
+                // And the same answer seats the satisfied half of the record: what this table's own
+                // primary key serves, so `/stats` speaks from the first flush after a restart too
+                // (owner ruling of 2026-12-03, rules (a) and (d)).
+                self.note_covered(idx, &name, t, o, &slot_decls, &layout);
             }
             let r = match self.decl_conn_srv(t).await {
                 Ok((conn, srv)) => {
@@ -1685,7 +1705,7 @@ impl Engine {
             catalog_head,
             table_heads: HashMap::new(),
         });
-        self.slots[idx].sync_declared_unique();
+        self.slots[idx].sync_declared_keys();
         Ok(rest)
     }
 }

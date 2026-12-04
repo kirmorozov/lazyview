@@ -112,16 +112,21 @@ impl Engine {
                         // not — a reconcile, never a rebuild.
                         if declared {
                             info!(view = %name, "declared index statements changed; reconciling the view's indexes online (no rebuild)");
-                            let (decls, refused, ignored) = index_decls(&def);
+                            let (decls, pk, refused, ignored) = index_decls(&def);
                             {
                                 let s = &mut self.slots[idx];
                                 s.definition = def.clone();
                                 s.decls = decls;
+                                // The declared key rides the same reload as the indexes: it is one of
+                                // the follow-up statements, and a changed one is owed one new attempt
+                                // (owner ruling of 2026-12-03). Set before the prune below, which is
+                                // what reads it to tell a changed declaration from a gone one.
+                                s.pk_decl = pk;
                                 s.decl_refused = refused;
                                 // A changed declaration gets one new attempt (owner 2026-12-02);
                                 // the record is saved by the pass, not from here (see below).
                                 s.prune_idx_failed();
-                                s.sync_declared_unique();
+                                s.sync_declared_keys();
                                 s.decl_hash = decl_hash.clone();
                                 s.decl_due = Some(Instant::now());
                                 s.decl_fails = 0;
@@ -160,7 +165,7 @@ impl Engine {
                 None => self.new_slot(d),
             };
             let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
-            let (decls, refused, ignored) = index_decls(&def);
+            let (decls, pk, refused, ignored) = index_decls(&def);
             let s = &mut self.slots[idx];
             if d.rebuild != s.rebuild_served && s.rebuild_asked.is_none() {
                 s.rebuild_asked = Some(self.boundary.to_position());
@@ -168,11 +173,16 @@ impl Engine {
             }
             s.definition = d.effective_definition();
             // Same reason as above: a record of the declarations this definition no longer has says
-            // nothing about this one, and the pass may not run again (an emptied set has none).
+            // nothing about this one, and the pass may not run again (an emptied set has none). The
+            // satisfied record is derived, so forgetting it costs nothing but the wait for the pass.
             if s.decl_hash != decl_hash {
                 Self::forget_decl_owed(s);
+                s.covered_keys = Arc::default();
             }
             s.decls = decls;
+            // The key the definition declares, read with the indexes it declares (owner ruling of
+            // 2026-12-03); set before the prune below, which reads it.
+            s.pk_decl = pk;
             s.decl_refused = refused;
             s.decl_hash = decl_hash;
             s.decl_due = Some(Instant::now());
@@ -341,6 +351,7 @@ pub(super) mod tests {
             partial: Vec::new(),
             key_budget: 3072,
             declared_unique: false,
+            decl_pk: None,
         }
     }
 
@@ -447,6 +458,10 @@ pub(super) mod tests {
             // Nothing is declared, so nothing is owed to record either (#278 PR-4).
             decl_owed: Arc::default(),
             decl_owed_unsaved: HashSet::default(),
+            // No definition here declares anything, so no key is declared and nothing is satisfied
+            // by the table's own key (the floors below are positions, not declarations).
+            pk_decl: None,
+            covered_keys: Arc::default(),
         }
     }
 

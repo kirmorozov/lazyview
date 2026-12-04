@@ -34,11 +34,12 @@ use anyhow::{anyhow, bail, ensure, Result};
 use mysql_async::prelude::*;
 
 use super::{
-    q, Conn, KeyPlan, Kind, Product, ServerInfo, MAX_KEY_PARTS, MY_KEY_BYTES, PG_KEY_BYTES,
+    q, unit_index, Conn, KeyPlan, Kind, Product, ServerInfo, MAX_KEY_PARTS, MY_KEY_BYTES,
+    PG_KEY_BYTES,
 };
-use crate::analyze::decls::IndexDecl;
+use crate::analyze::decls::{IndexDecl, PkDecl};
 use crate::metrics::Metrics;
-use crate::mv::Layout;
+use crate::mv::{DeclPk, Layout};
 
 /// How long one online statement may wait for a metadata lock before the pass gives up and
 /// retries later (MDL, online-ddl-research.md item 5).
@@ -96,6 +97,11 @@ pub(crate) struct Actual {
     /// PostgreSQL only: `pg_index.indisvalid = false`, the aftermath of a failed
     /// `CREATE INDEX CONCURRENTLY` that an `IF NOT EXISTS` would silently keep.
     pub(crate) invalid: bool,
+    /// The table's PRIMARY KEY, whichever name the family gives it (`PRIMARY` on the MySQL family,
+    /// `{table}_pkey` on PostgreSQL): `pg_index.indisprimary` there, the name here. The reconcile
+    /// pass asks it of the declared key ([`pk_state`]); nothing else compares a key by name, because
+    /// a declared key's physical name is the engine's, never the user's.
+    pub(crate) primary: bool,
 }
 
 impl Actual {
@@ -347,6 +353,264 @@ impl Refusal {
     }
 }
 
+/// What the failed/satisfied record and `/stats` call a declared key that gave itself no name: the
+/// name every MySQL-family table already gives its key, and the one the plan's records use.
+pub(crate) const PRIMARY_NAME: &str = "PRIMARY";
+
+/// The key a view's definition declares, checked against the layout its tables are built from
+/// (owner ruling of 2026-12-03; the sibling of [`desired`], which does the same job for indexes).
+///
+/// **The rule: accepted iff the declared column SET equals [`Layout::unit_pos`] and the key this
+/// layout gives the table is a PRIMARY KEY. The ORDER is the user's.** The order is exactly what a
+/// key over the same columns can still express — it is InnoDB's clustering choice and PostgreSQL's
+/// index order — so the declaration is honoured for it. What is NOT accepted:
+///
+/// * a different SET (extra columns, or fewer): the engine's key is the view's unit key, which
+///   every writer, [`super::row_index`] and the unit filters depend on, so a second key over other
+///   columns would mean a second UNIQUE over the unit beside the user's — two unique indexes
+///   maintained on every write to buy a clustering preference, and a row-key classification that
+///   would rest on a proof instead of on the text of the code. Refused, with the unit key it asked
+///   for.
+/// * a layout whose key is not a PRIMARY KEY at all (a nullable or TEXT/BLOB/JSON unit column, a
+///   hidden unit column, a view whose rows are not unique per unit, a key over the index budget):
+///   there is no key to name, and inventing one the engine then has to route around is exactly the
+///   degradation the owner ruled against. Refused with the condition it lacks.
+///
+/// A refusal is inert by construction: it is recorded through #469's seam (one ERROR,
+/// `_lazyview_state.failed_indexes`, `/stats`, no retry until the statement's fingerprint changes)
+/// and the layout keeps `decl_pk: None`, so the view runs on the key the engine derived, unbuilt and
+/// unrebuild, with its rows untouched.
+pub(crate) fn plan_pk(
+    view: &str,
+    pk: Option<&PkDecl>,
+    layout: &Layout,
+) -> (Option<DeclPk>, Option<Refusal>) {
+    let Some(pk) = pk else {
+        return (None, None);
+    };
+    let refused = |reason: String| {
+        (
+            None,
+            Some(Refusal {
+                name: pk
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| PRIMARY_NAME.to_string()),
+                stmts: vec![pk.stmt.clone()],
+                reason,
+            }),
+        )
+    };
+    // The declared columns as positions, which is what the key's DDL and every comparison need.
+    // The grammar already checked they are columns the view defines; a layout whose projection
+    // changed under the statement (a definition edited while a build ran) says so here.
+    let mut pos: Vec<usize> = Vec::with_capacity(pk.cols.len());
+    for c in &pk.cols {
+        let Some(i) = (0..layout.n_visible).find(|&i| layout.cols[i].name.eq_ignore_ascii_case(c))
+        else {
+            return refused(format!(
+                "the column `{c}` is not one the view projects; its columns are ({})",
+                layout
+                    .cols
+                    .iter()
+                    .take(layout.n_visible)
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+        };
+        pos.push(i);
+    }
+    // SET equality with the unit key. Order-free here: the order is the part of the declaration the
+    // engine honours, so it must not decide whether the declaration means anything at all.
+    if pos.len() != layout.unit_pos.len() || !layout.unit_pos.iter().all(|u| pos.contains(u)) {
+        return refused(format!(
+            "a view's PRIMARY KEY is its unit key written in another order, not a different set of \
+             columns: it names ({}) while the view's unit key is ({})",
+            pk.cols.join(", "),
+            unit_names(layout),
+        ));
+    }
+    // And the layout must actually give the table a primary key: `unit_index` is the one seam that
+    // decides it, asked with the view's own budget (the tightest of its targets, as every key of the
+    // view is sized), so a declaration accepted here is one the build can render inline on EVERY
+    // target of the view.
+    let plan = KeyPlan::for_layout(layout, Kind::from_key_budget(layout.key_budget));
+    if !matches!(unit_index(layout, &plan), Some((true, _))) {
+        return refused(pk_not_primary(view, layout, &plan));
+    }
+    (
+        Some(DeclPk {
+            pos,
+            name: pk.name.clone(),
+        }),
+        None,
+    )
+}
+
+/// The names of `layout`'s unit columns, comma-separated: what a refusal quotes as the key the view
+/// really has, so the operator reads the difference instead of guessing it.
+fn unit_names(layout: &Layout) -> String {
+    layout
+        .unit_pos
+        .iter()
+        .map(|&p| layout.cols[p].name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The condition `layout` lacks that a declared key needs (see [`plan_pk`]), named in its refusal.
+/// Every arm is a fact the layout holds: the same conditions [`crate::mv::layout_from`] weights
+/// when it sets [`Layout::primary`], plus the budget `unit_index` asks.
+fn pk_not_primary(view: &str, layout: &Layout, plan: &KeyPlan) -> String {
+    let unit: Vec<&crate::mv::MvCol> = layout.unit_pos.iter().map(|&p| &layout.cols[p]).collect();
+    // `identity` is the unit columns exactly when the plan proved the view's rows unique per unit
+    // (`crate::mv::layout_from`), which is the one condition no declaration can supply afterwards.
+    let unique_per_unit = !layout.unit_pos.is_empty() && layout.identity == layout.unit_pos;
+    if !unique_per_unit {
+        return format!(
+            "the rows of view `{view}` are not unique per its unit key ({}), so its table carries \
+             a plain index where the key would be, not a primary key: declare a PRIMARY KEY only \
+             over a GROUP BY the view is unique by",
+            unit_names(layout)
+        );
+    }
+    if let Some(c) = unit.iter().find(|c| c.nullable) {
+        return format!(
+            "its column `{}` is nullable and a PRIMARY KEY cannot hold NULL: declare the key over \
+             columns the view can prove NOT NULL",
+            c.name
+        );
+    }
+    if let Some(c) = unit.iter().find(|c| {
+        c.data_type.contains("text") || c.data_type.contains("blob") || c.data_type == "json"
+    }) {
+        return format!(
+            "its column `{}` is of type {}, which this server will not put in a primary key: \
+             declare the key over the other columns",
+            c.name, c.data_type
+        );
+    }
+    if layout.unit_pos.iter().any(|&p| p >= layout.n_visible) {
+        return format!(
+            "one of its columns is a hidden unit column of the engine's (`_lv_*`), which is not \
+             part of the view an operator declared a key on"
+        );
+    }
+    let parts: Vec<(&crate::mv::MvCol, super::KeyPart)> = unit
+        .iter()
+        .map(|c| (*c, plan.part(c)))
+        .collect();
+    let bytes: Option<u64> = parts.iter().map(|(_, k)| k.full_bytes()).sum();
+    format!(
+        "the key does not fit the index budget of the view's targets: {} parts of {bytes:?} bytes \
+         against {} ({}). Declare it over fewer or shorter columns; lazyview never adds a prefix a \
+         declaration did not write",
+        parts.len(),
+        plan.budget,
+        MAX_KEY_PARTS,
+    )
+}
+
+/// What the reconcile pass must do about a view's declared key, read from the index set its table
+/// really has (see [`pk_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PkState {
+    /// Nothing declared, or a declaration [`plan_pk`] refused: the table keeps the key the engine
+    /// derived, and nothing is owed or recorded for it.
+    None,
+    /// The table's key IS the declared one, so the declaration is satisfied by it: `name` is the
+    /// name the declaration gave the key (`ADD CONSTRAINT n`, else `PRIMARY`) and `cols` the columns
+    /// in the declared order. Both go to `/stats` (`covered_keys`) and the name to one INFO line —
+    /// satisfied, and never pending.
+    Satisfied { name: String, cols: Vec<String> },
+    /// The table's key is not the declared one — absent, or the same columns in another order: the
+    /// ONE rebuild the shadow path applies (a whole new table with the inline key, then the atomic
+    /// swap), never an online `ALTER … ADD/DROP PRIMARY KEY` (the owner's ruling: a key change is
+    /// always a rebuild). Until the swap, the key is what the view runs without, so the pending
+    /// record carries it under `name`.
+    Rebuild { name: String },
+}
+
+/// The declared key of `layout` as the table `have` reports it ([`Actual::primary`]) already is,
+/// must be rebuilt to become, or says nothing about (see [`PkState`]). Compared position by
+/// position: the ORDER is the whole point of a declared key, so a key with the same columns in
+/// another order is not a match.
+pub(crate) fn pk_state(layout: &Layout, have: &[Actual]) -> PkState {
+    let Some(d) = &layout.decl_pk else {
+        return PkState::None;
+    };
+    let cols: Vec<String> = d.pos.iter().map(|&p| layout.cols[p].name.clone()).collect();
+    let name = d.name.clone().unwrap_or_else(|| PRIMARY_NAME.to_string());
+    let Some(actual) = have.iter().find(|h| h.primary) else {
+        return PkState::Rebuild { name };
+    };
+    let is_key = actual.cols.len() == cols.len()
+        && actual
+            .cols
+            .iter()
+            .zip(&cols)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    if is_key {
+        PkState::Satisfied { name, cols }
+    } else {
+        PkState::Rebuild { name }
+    }
+}
+
+/// The columns of the table's own key, lower-case and in the order its DDL writes them, or `None`
+/// when the layout gives the table no primary key at all ([`unit_index`]'s answer).
+///
+/// The plan is the view's own (its budget's widths, see [`Kind::from_key_budget`]), which is the
+/// plan every family of the view renders its key with: `KeyPlan::part` reads the widths the budget
+/// chose, so the answer cannot differ between a view's MySQL and its PostgreSQL target.
+fn pk_key(layout: &Layout) -> Option<Vec<String>> {
+    let plan = KeyPlan::for_layout(layout, Kind::from_key_budget(layout.key_budget));
+    if !matches!(unit_index(layout, &plan), Some((true, _))) {
+        return None;
+    }
+    Some(
+        layout
+            .key_cols()
+            .iter()
+            .map(|&p| layout.cols[p].name.to_ascii_lowercase())
+            .collect(),
+    )
+}
+
+/// Whether the key `key` (as [`pk_key`] renders it) IS the declaration `d`: same columns, same
+/// order, and a kind the key can stand in for.
+fn pk_covers(d: &IndexDecl, key: &[String]) -> bool {
+    !d.fulltext
+        && d.cols.len() == key.len()
+        && d.cols
+            .iter()
+            .zip(key)
+            .all(|(c, k)| c.eq_ignore_ascii_case(k))
+}
+
+/// The declared indexes the table's own PRIMARY KEY covers (rule (d) of the owner's ruling of
+/// 2026-12-03): every plain or UNIQUE declaration whose column list is EXACTLY the key's, in the
+/// same order. The key enforces the same uniqueness over the same columns, so the second structure
+/// would be maintained on every write and consulted by nothing — never created, and reported
+/// satisfied rather than pending or failed (see [`desired`], which drops them from what is wanted,
+/// and [`crate::stats::CoveredKey`], which is what `/stats` says).
+///
+/// A prefix or subset of the key is NOT covered: `UNIQUE (a)` beside `PRIMARY KEY (a, b)` still
+/// forbids two rows agreeing on `a` alone, which the key does not, so it is built like any other
+/// declaration. A `FULLTEXT` over the key's columns is not covered either: full-text search needs
+/// its own index, whatever columns another one holds.
+pub(crate) fn covered_by_pk(decls: &[IndexDecl], layout: &Layout) -> Vec<(String, Vec<String>)> {
+    let Some(key) = pk_key(layout) else {
+        return Vec::new();
+    };
+    decls
+        .iter()
+        .filter(|d| pk_covers(d, &key))
+        .map(|d| (d.name.clone(), d.cols.clone()))
+        .collect()
+}
+
 /// The declared set of one target: every statement validated (its columns are columns of the
 /// view, its kind exists on this target's product, its key fits this family's budget) and
 /// deduplicated by name — E2: the same statement written twice is one index — while the same name
@@ -364,9 +628,15 @@ pub(crate) fn desired(
     naming: &Naming,
 ) -> (Vec<Wanted>, Vec<Refusal>) {
     let plan = KeyPlan::for_layout(layout, srv.family());
+    // Rule (d) of the owner's ruling of 2026-12-03: a declaration whose columns are EXACTLY the
+    // table's primary key IS that key, so it is never created (see [`covered_by_pk`]).
+    let key = pk_key(layout);
     let mut want: Vec<Wanted> = Vec::with_capacity(decls.len());
     let mut refused = Vec::new();
     for d in decls {
+        if key.as_deref().is_some_and(|k| pk_covers(d, k)) {
+            continue;
+        }
         match wanted(view, d, layout, srv, naming, &plan, &want) {
             Ok(Some(w)) => want.push(w),
             // E2: the same index written twice is one index, and refused or kept as one.
@@ -708,6 +978,8 @@ fn group(rows: Vec<(String, Option<String>, i64, String, i64)>) -> Vec<Actual> {
     for (name, col, non_unique, kind, _seq) in rows {
         let fulltext = kind.eq_ignore_ascii_case("FULLTEXT");
         let unique = non_unique == 0;
+        // The MySQL family names its clustered key `PRIMARY`, in every version and product.
+        let primary = name.eq_ignore_ascii_case("PRIMARY");
         match out.iter_mut().find(|a| a.name == name) {
             Some(a) => {
                 if let Some(c) = col {
@@ -722,6 +994,7 @@ fn group(rows: Vec<(String, Option<String>, i64, String, i64)>) -> Vec<Actual> {
                 unique,
                 fulltext,
                 invalid: false,
+                primary,
             }),
         }
     }
@@ -952,12 +1225,13 @@ pub(crate) enum Outcome {
 }
 
 /// The declared half of the resume check (#278, E6 / H5): `true` when the table's index set is
-/// exactly the engine's own keys plus `decls` — nothing hand-made, nothing mismatched. A `false`
-/// answer sends the view to the build path, because a table carrying an index lazyview did not
-/// create is not "the same table" and a rebuild is the only honest way to serve it. A declaration
-/// the target cannot take is not a mismatch here either: it is refused alone and recorded by the
-/// pass that converges the table (see [`Refusal`]), so an `Err` is only the reads of the table's
-/// own index set failing.
+/// exactly the engine's own keys plus `decls` — nothing hand-made, nothing mismatched — and the
+/// table's own key is the one the view declares (a key with the same columns in another order is a
+/// different key, and only a rebuild puts the declared one on it). A `false` answer sends the view to
+/// the build path, because a table carrying an index lazyview did not create is not "the same table"
+/// and a rebuild is the only honest way to serve it. A declaration the target cannot take is not a
+/// mismatch here either: it is refused alone and recorded by the pass that converges the table (see
+/// [`Refusal`]), so an `Err` is only the reads of the table's own index set failing.
 pub(crate) async fn shape_matches(
     conn: &mut Conn,
     srv: &ServerInfo,
@@ -969,17 +1243,26 @@ pub(crate) async fn shape_matches(
     naming: &Naming,
 ) -> Result<bool> {
     let (want, _) = desired(view, decls, layout, srv, naming);
-    let drops = match conn {
+    let (drops, pk) = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
-            plan_changes(table, &want, &have, false, srv).0
+            (
+                plan_changes(table, &want, &have, false, srv).0,
+                pk_state(layout, &have),
+            )
         }
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
-            plan_changes(table, &want, &have, false, srv).0
+            (
+                plan_changes(table, &want, &have, false, srv).0,
+                pk_state(layout, &have),
+            )
         }
     };
-    Ok(drops.is_empty())
+    // A table whose key is not the declared one is not "the same table" either: the shadow rebuild
+    // is the only thing that puts the declared key on it (an online `ALTER … ADD PRIMARY KEY` is
+    // refused by the owner's ruling), so this says "rebuild" and the build path does.
+    Ok(drops.is_empty() && !matches!(pk, PkState::Rebuild { .. }))
 }
 
 /// What the online pass owes `schema`.`table`, before any statement is sent.
@@ -998,12 +1281,21 @@ pub(crate) struct Owed {
     /// longer declares is not here — the table carrying one extra key is not something the view
     /// operates without, so [`converge`] drops it in silence.
     pub names: Vec<String>,
+    /// What the table's own primary key says about the key the view declares (see [`PkState`]):
+    /// satisfied, or owed as a rebuild, which the `names` record carries under its name. The pass
+    /// needs the difference between the two — a satisfied declaration is `/stats`'
+    /// `covered_keys`, an owed one is the one rebuild this pass plans — and only this read can tell
+    /// them.
+    pub pk: PkState,
 }
 
 impl Owed {
     /// Nothing owed: the table carries every declaration this view makes.
     pub(crate) fn none() -> Self {
-        Self { names: Vec::new() }
+        Self {
+            names: Vec::new(),
+            pk: PkState::None,
+        }
     }
 }
 
@@ -1023,7 +1315,7 @@ pub(crate) async fn owed_online(
     // tried again, so the view is without it by the failed record, not by this one. The refused
     // half of the answer is dropped here for exactly that reason — `converge` reports it.
     let (want, _) = desired(view, decls, layout, srv, naming);
-    if want.is_empty() {
+    if want.is_empty() && layout.decl_pk.is_none() {
         return Ok(Owed::none());
     }
     let have = match conn {
@@ -1032,12 +1324,20 @@ pub(crate) async fn owed_online(
     };
     // What the table lacks, the FULLTEXT included (the online `ALTER` would not add that one: the
     // rebuild the live pass plans does, and until it runs the view is without it all the same).
-    let names = want
+    let mut names: Vec<String> = want
         .iter()
         .filter(|w| !have.iter().any(|h| h.matches(w)))
         .map(|w| w.name.clone())
         .collect();
-    Ok(Owed { names })
+    // The declared key rides the same record, under the name the statement gave it: while the one
+    // rebuild this pass plans has not swapped in a table keyed the declared way, the view is without
+    // it (plan §3, "Record/stats while it runs"). A key the table already carries adds nothing here
+    // — that is the `PkState::Satisfied` the pass reports as `/stats`' `covered_keys` instead.
+    let pk = pk_state(layout, &have);
+    if let PkState::Rebuild { name } = &pk {
+        names.push(name.clone());
+    }
+    Ok(Owed { names, pk })
 }
 
 /// Converges the index set of the live table `schema`.`table` to `E ∪ declared` with the family's
@@ -1045,6 +1345,11 @@ pub(crate) async fn owed_online(
 /// sending any statement (E2 (c): "the statement is not re-applied once the shape matches").
 /// The declarations this target refused — by a check or by the server's answer — come back
 /// beside the outcome; they are not part of the table's set (see [`Refusal`]).
+///
+/// A key the view declares that its table does not have answers [`Outcome::Shadow`]: the family has
+/// no online statement for a primary key (and the owner's ruling forbids the one it has — a key
+/// change is always a rebuild), so the caller serves it by the shadow rebuild that renders the key
+/// inline in the new table. This function never sends `ALTER … ADD/DROP PRIMARY KEY`.
 pub(crate) async fn converge(
     conn: &mut Conn,
     srv: &ServerInfo,
@@ -1061,6 +1366,8 @@ pub(crate) async fn converge(
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
             let (drops, adds, shadow) = plan_changes(table, &want, &have, true, srv);
+            // The declared key rides the same verdict as a live FULLTEXT: a rebuild, not a statement.
+            let shadow = shadow || matches!(pk_state(layout, &have), PkState::Rebuild { .. });
             if drops.is_empty() && adds.is_empty() {
                 let o = if shadow {
                     Outcome::Shadow
@@ -1094,13 +1401,28 @@ pub(crate) async fn converge(
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
             let (drops, adds, _) = plan_changes(table, &want, &have, true, srv);
+            let shadow = matches!(pk_state(layout, &have), PkState::Rebuild { .. });
             if drops.is_empty() && adds.is_empty() {
-                return Ok((Outcome::Current, refused));
+                return Ok((
+                    if shadow {
+                        Outcome::Shadow
+                    } else {
+                        Outcome::Current
+                    },
+                    refused,
+                ));
             }
             let more = c
                 .converge_declarations(schema, table, &drops, &adds)
                 .await?;
-            (Outcome::Changed, more)
+            (
+                if shadow {
+                    Outcome::Shadow
+                } else {
+                    Outcome::Changed
+                },
+                more,
+            )
         }
     };
     refused.extend(more);
@@ -1192,6 +1514,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: MY_KEY_BYTES,
             declared_unique: false,
+            decl_pk: None,
         }
     }
 
@@ -1241,6 +1564,9 @@ mod tests {
                 unique: name == "PRIMARY" || name.ends_with("_pkey"),
                 fulltext: false,
                 invalid: false,
+                // The table's key is the one of these two names the family gives it — which is
+                // exactly what each family's read reports (`PRIMARY` there, `indisprimary` here).
+                primary: name == "PRIMARY" || name.ends_with("_pkey"),
                 name,
             })
             .collect()
@@ -1360,6 +1686,8 @@ mod tests {
                 unique: false,
                 fulltext: false,
                 invalid: false,
+                // A user's index, not the table's key: what the reconcile compares by name.
+                primary: false,
             }]
         };
         let mut present = engine_keys("orders");
@@ -1671,6 +1999,8 @@ mod tests {
             unique: false,
             fulltext: true,
             invalid: false,
+            // A FULLTEXT is never the table's key, on either family.
+            primary: false,
         }];
         for dsn in [MYSQL, MARIADB] {
             let (drops, adds, shadow) =
@@ -1747,5 +2077,262 @@ mod tests {
         }
         assert!(collision_index(&server(1205, "for key 'u_a'")).is_none());
         assert!(!is_refusal(&anyhow!("timed out after 5s")));
+    }
+
+    // --------------------------------------------------------------------------- the declared key
+    //
+    // The owner's rule of 2026-12-03, as the engine reads it: a declared key is the view's unit key
+    // written in the operator's order, so (a) the list that equals the derived key is already
+    // satisfied, (b) the same set in another order is one rebuild, (c) another SET is refused, and
+    // (d) any declared index over exactly the table's key is that key and is never created.
+
+    /// A layout whose table really does carry a primary key over `unit`: the same three fields
+    /// `crate::mv::layout_from` sets together (`primary` only when the rows are unique per unit and
+    /// the key fits), asked here directly so a test says which condition it means.
+    fn key_layout(cols: &[MvCol], unit: &[usize], primary: bool) -> Layout {
+        Layout {
+            unit_pos: unit.to_vec(),
+            identity: unit.to_vec(),
+            primary,
+            ..layout(cols)
+        }
+    }
+
+    fn pk(name: Option<&str>, cols: &[&str]) -> PkDecl {
+        PkDecl {
+            table: "orders".to_string(),
+            name: name.map(|n| n.to_string()),
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            stmt: format!(
+                "ALTER TABLE orders ADD {}PRIMARY KEY ({})",
+                name.map(|n| format!("CONSTRAINT {n} ")).unwrap_or_default(),
+                cols.join(", ")
+            ),
+        }
+    }
+
+    /// The three columns every key test uses: `id` and `shop` are the unit, `total` is not.
+    fn trio() -> Vec<MvCol> {
+        vec![
+            col("id", "bigint(20)"),
+            col("shop", "int(11)"),
+            col("total", "int(11)"),
+        ]
+    }
+
+    #[test]
+    fn a_declared_key_is_the_unit_key_in_the_operators_order() {
+        let l = key_layout(&trio(), &[0, 1], true);
+        // (a) the same columns, the same order: accepted, and recorded as the key the table has.
+        let (decl, refused) = plan_pk("orders", Some(&pk(Some("pk_orders"), &["id", "shop"])), &l);
+        assert!(refused.is_none(), "the derived key in its own order: {refused:?}");
+        assert_eq!(decl.as_ref().expect("declared").pos, vec![0, 1]);
+        assert_eq!(
+            decl.as_ref().expect("declared").name.as_deref(),
+            Some("pk_orders"),
+            "the name the statement gave the key is kept as the record's name"
+        );
+        // (b) the same SET in another order: accepted too, and it is the ORDER that reaches the DDL.
+        let (decl, refused) = plan_pk("orders", Some(&pk(None, &["shop", "id"])), &l);
+        assert!(refused.is_none(), "the order is the user's: {refused:?}");
+        assert_eq!(decl.as_ref().expect("declared").pos, vec![1, 0]);
+        assert_eq!(decl.as_ref().expect("declared").name, None);
+        // One spelling the rule does not accept: no declaration at all, and no refusal either.
+        let (decl, refused) = plan_pk("orders", None, &l);
+        assert!(decl.is_none() && refused.is_none(), "nothing declared");
+    }
+
+    #[test]
+    fn a_key_over_another_set_of_columns_is_refused() {
+        // (c) One column more than the unit key…
+        let l = key_layout(&trio(), &[0, 1], true);
+        for cols in [vec!["id"], vec!["id", "shop", "total"], vec!["total"]] {
+            let (decl, refused) = plan_pk("orders", Some(&pk(Some("pk_x"), &cols)), &l);
+            let r = refused.expect("a different SET is not the view's key");
+            assert!(decl.is_none(), "a refused key is never declared: {decl:?}");
+            assert_eq!(r.name, "pk_x", "the record names the constraint as written");
+            assert_eq!(r.stmts, vec![format!(
+                "ALTER TABLE orders ADD CONSTRAINT pk_x PRIMARY KEY ({})",
+                cols.join(", ")
+            )]);
+            assert!(
+                r.reason.contains("unit key") && r.reason.contains("id, shop"),
+                "the refusal quotes the key the view really has, so the operator reads the \
+                 difference: {}",
+                r.reason
+            );
+        }
+        // …and an unnamed one is recorded under the name every MySQL-family table gives its key.
+        let r = plan_pk("orders", Some(&pk(None, &["total"])), &l).1;
+        assert_eq!(r.expect("refused").name, PRIMARY_NAME);
+    }
+
+    #[test]
+    fn a_key_is_refused_with_the_condition_the_view_lacks() {
+        let cols = trio();
+        // The rows are not unique per unit: the table carries a plain index where the key would be.
+        let mut l = key_layout(&cols, &[0, 1], true);
+        l.identity = vec![0];
+        let r = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &l).1;
+        let why = r.expect("not unique per unit").reason;
+        assert!(
+            why.contains("not unique") && why.contains("id, shop"),
+            "the refusal says the view is not unique by its unit key and quotes it: {why}"
+        );
+        // A nullable unit column: a PRIMARY KEY cannot hold one.
+        let mut cols = trio();
+        cols[1].nullable = true;
+        let r = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &key_layout(&cols, &[0, 1], false)).1;
+        let why = r.expect("a nullable column cannot be a key").reason;
+        assert!(
+            why.contains("shop") && why.contains("nullable"),
+            "the refusal names the column and the condition: {why}"
+        );
+        // A TEXT unit column, which this server will not put in a key at all.
+        let mut cols = trio();
+        cols[0] = col("id", "text");
+        let r = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &key_layout(&cols, &[0, 1], false)).1;
+        let why = r.expect("TEXT is not a key column").reason;
+        assert!(
+            why.contains("id") && why.contains("text"),
+            "the refusal names the column and its type: {why}"
+        );
+        // A hidden unit column of the engine's: not part of the view the operator declared a key on.
+        // (`primary: false`: with a hidden column in its unit key the engine's own derivation gives
+        // the table no primary key, which is the situation this arm has to explain.)
+        let mut cols = trio();
+        cols.push(col("_lv_epoch", "bigint(20) unsigned"));
+        let mut l = key_layout(&cols, &[0, 1, 3], false);
+        l.n_visible = 3;
+        let r = plan_pk("orders", Some(&pk(None, &["id", "shop", "_lv_epoch"])), &l).1;
+        let why = r.expect("a hidden column is not the user's to key").reason;
+        assert!(why.contains("_lv_"), "the refusal says it is the engine's column: {why}");
+        // A key over more parts than a key may hold: refused, and no prefix is ever invented.
+        let wide: Vec<MvCol> = (0..17).map(|i| col(&format!("c{i}"), "int(11)")).collect();
+        let unit: Vec<usize> = (0..17).collect();
+        let wide_names: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
+        let wide_refs: Vec<&str> = wide_names.iter().map(|s| s.as_str()).collect();
+        let r = plan_pk("orders", Some(&pk(None, &wide_refs)), &key_layout(&wide, &unit, true)).1;
+        let why = r.expect("the budget refuses it").reason;
+        assert!(
+            why.contains("budget") && why.contains("prefix"),
+            "the refusal says the budget refused it and that lazyview adds no prefix: {why}"
+        );
+    }
+
+    #[test]
+    fn the_table_says_whether_it_already_is_the_declared_key() {
+        let l = key_layout(&trio(), &[0, 1], true);
+        let have = |cols: &[&str], primary: bool| vec![Actual {
+            name: "PRIMARY".to_string(),
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            unique: primary,
+            fulltext: false,
+            invalid: false,
+            primary,
+        }];
+        let declared = |cols: &[&str]| {
+            let (d, _) = plan_pk("orders", Some(&pk(Some("pk_orders"), cols)), &l);
+            Layout {
+                decl_pk: d,
+                ..l.clone()
+            }
+        };
+        // (a) the key the table carries IS the declared one: satisfied, under the declared name.
+        let s = pk_state(&declared(&["id", "shop"]), &have(&["id", "shop"], true));
+        assert_eq!(
+            s,
+            PkState::Satisfied {
+                name: "pk_orders".to_string(),
+                cols: vec!["id".to_string(), "shop".to_string()],
+            },
+            "the same columns in the same order: nothing to build"
+        );
+        // Case is nothing to a column name.
+        assert!(matches!(
+            pk_state(&declared(&["id", "shop"]), &have(&["ID", "SHOP"], true)),
+            PkState::Satisfied { .. }
+        ));
+        // (b) the same columns in another order: the ONE rebuild, and nothing shorter.
+        assert_eq!(
+            pk_state(&declared(&["shop", "id"]), &have(&["id", "shop"], true)),
+            PkState::Rebuild {
+                name: "pk_orders".to_string()
+            },
+            "the order is the whole point of a declared key, so another order is another key"
+        );
+        // A table with no key at all (a plain `_lv_unit` is not one) owes the rebuild too.
+        let plain = vec![Actual {
+            name: "_lv_unit".to_string(),
+            cols: vec!["id".to_string(), "shop".to_string()],
+            unique: false,
+            fulltext: false,
+            invalid: false,
+            primary: false,
+        }];
+        assert!(matches!(
+            pk_state(&declared(&["id", "shop"]), &plain),
+            PkState::Rebuild { .. }
+        ));
+        // And a view that declares no key says nothing about its table's key.
+        assert_eq!(pk_state(&l, &have(&["id", "shop"], true)), PkState::None);
+    }
+
+    #[test]
+    fn the_key_of_the_table_covers_a_declaration_over_exactly_it() {
+        // (d) The table's own PRIMARY KEY is every declared index over exactly its columns, in the
+        // same order: never created, reported satisfied. A prefix of it, and a FULLTEXT over the
+        // same columns, are still built: they forbid or search something the key does not.
+        let l = key_layout(&trio(), &[0, 1], true);
+        let (d, _) = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &l);
+        let l = Layout {
+            decl_pk: d,
+            ..l.clone()
+        };
+        let mut u = decl("u_key", &["id", "shop"]);
+        u.unique = true;
+        let mut u_pre = decl("u_pre", &["id"]);
+        u_pre.unique = true;
+        let mut ft = decl("ft_key", &["id", "shop"]);
+        ft.fulltext = true;
+        let plain = decl("i_key", &["id", "shop"]);
+        let covered = covered_by_pk(&[u.clone(), u_pre.clone(), ft.clone(), plain.clone()], &l);
+        assert_eq!(
+            covered,
+            vec![
+                ("u_key".to_string(), vec!["id".to_string(), "shop".to_string()]),
+                ("i_key".to_string(), vec!["id".to_string(), "shop".to_string()]),
+            ],
+            "a UNIQUE and a plain index over exactly the key are the key; a prefix and a FULLTEXT \
+             are their own structures"
+        );
+        // `desired` agrees with `covered_by_pk` (the two read one layout, so they cannot disagree):
+        // the covered declarations are not wanted at all, so no statement is ever sent for them and
+        // the pending record never holds them.
+        let (want, refused) = desired(
+            "orders",
+            &[u.clone(), u_pre.clone(), ft.clone(), plain.clone()],
+            &l,
+            &srv(MYSQL),
+            &naming(),
+        );
+        assert!(refused.is_empty(), "nothing here is a refusal: {refused:?}");
+        let names: Vec<&str> = want.iter().map(|w| w.declared.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["u_pre", "ft_key"],
+            "the key covers the rest; a prefix UNIQUE is still built"
+        );
+        // Without a declared key the same declarations are all wanted: the coverage is the KEY's,
+        // not a rule about column lists (a `_lv_unit` over two columns is not a primary key).
+        let l = key_layout(&trio(), &[0, 1], false);
+        let (want, _) = desired(
+            "orders",
+            &[u, u_pre, ft, plain],
+            &l,
+            &srv(MYSQL),
+            &naming(),
+        );
+        assert_eq!(want.len(), 4, "no key, so nothing is covered by it");
     }
 }

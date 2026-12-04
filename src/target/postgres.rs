@@ -952,7 +952,8 @@ impl PgConn {
                 "SELECT c.relname::text, i.indisunique, i.indisvalid, am.amname::text, \
                         (SELECT array_agg(a.attname::text ORDER BY x.ord) \
                            FROM unnest(i.indkey) WITH ORDINALITY x(attnum, ord) \
-                           JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum) \
+                           JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum), \
+                        i.indisprimary \
                  FROM pg_index i \
                  JOIN pg_class c ON c.oid = i.indexrelid \
                  JOIN pg_class t ON t.oid = i.indrelid \
@@ -972,6 +973,10 @@ impl PgConn {
                 invalid: !r.get::<_, bool>(2),
                 fulltext: false, // PostgreSQL has no FULLTEXT index type; E9 refuses the kind.
                 cols: r.get::<_, Option<Vec<String>>>(4).unwrap_or_default(),
+                // The table's own key is read from `pg_index`, never from its name: this family
+                // names it `{table}_pkey`, and after a swap it carries the renamed engine name
+                // (`{view}_lv_new_pkey`), which no name test could tell from a user's index.
+                primary: r.get::<_, bool>(5),
             })
             .collect())
     }
@@ -2280,6 +2285,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
             declared_unique: false,
+            decl_pk: None,
         }
     }
 
@@ -2374,6 +2380,54 @@ mod tests {
                 ]
             ),
             "a dropped scale is a real difference"
+        );
+    }
+
+    /// The same ruling as the MySQL family's `a_declared_key_is_written_in_the_order_it_was_declared`:
+    /// the declared order reaches the inline `PRIMARY KEY` of the shadow's `CREATE TABLE`, the NOT
+    /// NULLs stay on the key's columns (a SET, not an order), and the name `ADD CONSTRAINT` gave the
+    /// key is recorded, never rendered — this family's key keeps the name the server computes for the
+    /// table and the swap renames (`{table}_pkey`, then `{view}_lv_new_pkey`), which is what
+    /// `is_engine_key` owns and `index_set` reads back by `pg_index.indisprimary`, never by a name.
+    #[test]
+    fn a_declared_key_is_written_in_the_order_it_was_declared() {
+        let mut l = layout(
+            vec![col("a", "int", "int"), col("b", "int", "int")],
+            2,
+            vec![0, 1],
+            true,
+        );
+        l.identity = vec![0, 1];
+        assert!(
+            create_table_sql(&l, "s", "t", None).contains("PRIMARY KEY (\"a\", \"b\")"),
+            "with no declaration the key keeps the unit order"
+        );
+        l.decl_pk = Some(crate::mv::DeclPk {
+            pos: vec![1, 0],
+            name: Some("pk_t".to_string()),
+        });
+        let sql = create_table_sql(&l, "s", "t", None);
+        assert!(sql.contains("PRIMARY KEY (\"b\", \"a\")"), "{sql}");
+        assert!(!sql.contains("PRIMARY KEY (\"a\", \"b\")"), "{sql}");
+        assert!(
+            !sql.contains("pk_t") && !sql.contains("CONSTRAINT"),
+            "the declared name is recorded for `/stats`, never rendered into the DDL: {sql}"
+        );
+        for c in ["\"a\" integer NOT NULL", "\"b\" integer NOT NULL"] {
+            assert!(sql.contains(c), "{c} of {sql}");
+        }
+        // One key, one structure: the unit index is the key, and `_lv_row` is not needed beside it.
+        assert!(
+            !sql.contains("_lv_unit") && !sql.contains("_lv_row"),
+            "a reordered key is still the key: {sql}"
+        );
+        // The `ON CONFLICT` the writers build reads the same key: the identity columns, whichever
+        // order the key is written in (PostgreSQL accepts the constraint's columns in any order that
+        // covers it — the integration gate proves it on a real server, reordered).
+        let r = row_index(&l, &KeyPlan::for_layout(&l, Kind::Postgres));
+        assert!(
+            matches!(r, Some(RowIndex::Primary)),
+            "the row key is the key itself: {r:?}"
         );
     }
 

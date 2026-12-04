@@ -531,8 +531,10 @@ impl Engine {
         let mut due = Vec::new();
         for (idx, s) in self.slots.iter().enumerate() {
             // A view whose only follow-up statements were refused at parse still has them to
-            // record (owner 2026-12-01): the pass is due for it too, and converges nothing.
-            if (s.decls.is_empty() && s.decl_refused.is_empty())
+            // record (owner 2026-12-01): the pass is due for it too, and converges nothing. The same
+            // is true of a view whose only declaration is its PRIMARY KEY (owner ruling of
+            // 2026-12-03): that one is converged by a rebuild, and this pass is what decides it.
+            if (s.decls.is_empty() && s.decl_refused.is_empty() && s.pk_decl.is_none())
                 || s.next.is_some()
                 || s.waiting.is_some()
             {
@@ -566,7 +568,22 @@ impl Engine {
                 }
             }
             self.save_idx_records(idx).await;
-            if self.slots[idx].decls.is_empty() {
+            // The key the definition declares, resolved against the layout the view's tables were
+            // probed with (owner ruling of 2026-12-03). A declaration the layout refuses — other
+            // columns than the unit key, or a view whose key is not a primary key — is recorded like
+            // an index the target refused, on every target, and then is NOT declared at all: the view
+            // keeps running on the key the engine derived, unbuilt and unrebuild, and nothing here
+            // asks a table for a key the operator was told no to.
+            let mut layout = layout;
+            let (decl_pk, pk_refused) = self.slots[idx].plan_decl_pk(&layout);
+            layout.decl_pk = decl_pk;
+            if let Some(r) = pk_refused {
+                for t in &targets {
+                    self.record_idx_failures(idx, t, vec![r.clone()]).await;
+                }
+            }
+            self.save_idx_records(idx).await;
+            if self.slots[idx].decls.is_empty() && layout.decl_pk.is_none() {
                 let s = &mut self.slots[idx];
                 s.decl_due = None;
                 s.decl_pending = false;
@@ -576,6 +593,11 @@ impl Engine {
             let mut refused: Vec<(String, Vec<target::decls::Refusal>)> = Vec::new();
             let mut waits: Vec<String> = Vec::new();
             let mut shadow = false;
+            // Which of the two things the shadow path is being asked for (see the line at the end):
+            // a declared key its table does not carry, or a declared FULLTEXT the family will not
+            // build online. Both are the same one rebuild; only the reason differs.
+            let mut pk_rebuild = false;
+            let mut fulltext_shadow = false;
             let mut changed = false;
             // (#278, merge of #469 into #484): no `building` write here. The pass writes no view
             // state for a declaration it owes or refused — what it runs without is the pending and
@@ -621,9 +643,22 @@ impl Engine {
                 // Recorded whether or not the set is empty: an empty answer is the table saying it
                 // carries everything, which is also what clears a record an earlier run left behind
                 // (a hand-made `CREATE INDEX` while the engine was down, E4).
-                if let Some(o) = owed {
+                if let Some(o) = &owed {
                     self.set_decl_owed(idx, t, &o.names).await;
                 }
+                // Rules (a) and (d) of the owner's ruling of 2026-12-03: what THIS table's own
+                // primary key already serves, from the index set the read above took.
+                if let Some(o) = &owed {
+                    self.note_covered(idx, &name, t, o, &decls, &layout);
+                }
+                // The one rebuild this pass can plan for a key (the owner's ruling: a key change is
+                // always a rebuild, never an online `ALTER … ADD PRIMARY KEY`), tracked beside the
+                // FULLTEXT that reaches the same path so the line at the end says which.
+                let key_owed = matches!(
+                    owed.as_ref().map(|o| &o.pk),
+                    Some(target::decls::PkState::Rebuild { .. })
+                );
+                pk_rebuild |= key_owed;
                 let r = match self.decl_conn_srv(t).await {
                     Ok((conn, srv)) => {
                         target::decls::converge(
@@ -640,7 +675,12 @@ impl Engine {
                     outcome
                 });
                 match r {
-                    Ok(target::decls::Outcome::Shadow) => shadow = true,
+                    Ok(target::decls::Outcome::Shadow) => {
+                        shadow = true;
+                        if !key_owed {
+                            fulltext_shadow = true;
+                        }
+                    }
                     Ok(target::decls::Outcome::Changed) => {
                         info!(view = %name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
                         changed = true;
@@ -721,9 +761,68 @@ impl Engine {
                 }
             }
             if shadow {
-                info!(view = %name, "a declared FULLTEXT index cannot be built online here; planning a rebuild");
+                // Named honestly, because the two reasons are different promises: a FULLTEXT is a
+                // kind the family has no online statement for, a key is a change the owner's ruling
+                // of 2026-12-03 sends to a rebuild on every family (an online
+                // `ALTER … ADD PRIMARY KEY` is not used anywhere).
+                let what = match (pk_rebuild, fulltext_shadow) {
+                    (true, true) => {
+                        "the PRIMARY KEY the definition declares and a declared FULLTEXT index"
+                    }
+                    (true, false) => "the PRIMARY KEY the definition declares",
+                    (false, true) => "a declared FULLTEXT index this family will not build online",
+                    (false, false) => "a declared index",
+                };
+                info!(view = %name, "{what} cannot be served online; planning the one rebuild that applies it");
                 self.schedule_replan(def_id, false, false);
             }
+        }
+    }
+
+    /// Seats `target`'s half of the `/stats` `covered_keys` record (rules (a) and (d) of the owner's
+    /// ruling of 2026-12-03) from the index set the reconcile read just took: the key the definition
+    /// declares that the table's own primary key already IS, plus every declared index whose columns
+    /// are exactly that key. The answer is derived from the table, never from the definition alone,
+    /// so it says what the view runs with; it is never persisted, and the same read that decides the
+    /// pending record decides it — the two can never disagree about the same table.
+    ///
+    /// Logs once per change (see [`Slot::set_covered`]), because this pass runs every few seconds and
+    /// a key does not start or stop being the declared one more often than a definition changes.
+    pub(super) fn note_covered(
+        &mut self,
+        idx: usize,
+        name: &str,
+        target_name: &str,
+        owed: &target::decls::Owed,
+        decls: &[analyze::IndexDecl],
+        layout: &mv::Layout,
+    ) {
+        let mut covered: Vec<crate::stats::CoveredKey> = Vec::new();
+        if let target::decls::PkState::Satisfied { name: key, cols } = &owed.pk {
+            covered.push(crate::stats::CoveredKey {
+                target: target_name.to_string(),
+                name: key.clone(),
+                columns: cols.clone(),
+                primary: true,
+            });
+        }
+        covered.extend(
+            target::decls::covered_by_pk(decls, layout)
+                .into_iter()
+                .map(|(name, columns)| crate::stats::CoveredKey {
+                    target: target_name.to_string(),
+                    name,
+                    columns,
+                    primary: false,
+                }),
+        );
+        if self.slots[idx].set_covered(target_name, covered.clone()) && !covered.is_empty() {
+            let keys = covered
+                .iter()
+                .map(|c| format!("{} ({})", c.name, c.columns.join(", ")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            info!(view = %name, target = %target_name, "the table's own PRIMARY KEY serves {keys}: satisfied, nothing to build");
         }
     }
 }
@@ -738,12 +837,13 @@ pub(super) fn index_decls(
     def: &str,
 ) -> (
     Vec<analyze::IndexDecl>,
+    Option<analyze::PkDecl>,
     Vec<analyze::RefusedDecl>,
     Vec<analyze::IgnoredClause>,
 ) {
     match analyze::parse_definition(def) {
-        Ok(p) => (p.decls, p.refused, p.ignored),
-        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+        Ok(p) => (p.decls, p.pk, p.refused, p.ignored),
+        Err(_) => (Vec::new(), None, Vec::new(), Vec::new()),
     }
 }
 

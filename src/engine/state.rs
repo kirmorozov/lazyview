@@ -554,6 +554,9 @@ impl Engine {
                     // What the view's tables do not carry yet: the shared list, so a flush costs a
                     // reference count, never a copy (see [`Slot::decl_owed`]).
                     pending_indexes: s.decl_owed.clone(),
+                    // And what their own primary key already serves (see [`Slot::covered_keys`]):
+                    // the same hand-over, and the reason a satisfied declaration is never pending.
+                    covered_keys: s.covered_keys.clone(),
                 }
             })
             .collect();
