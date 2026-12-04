@@ -1113,8 +1113,11 @@ impl Engine {
     /// Whether the saved cursor (where the next start resumes) is verifiably no longer served
     /// by the source: a lost slot. A failed question counts as not lost.
     pub(super) async fn saved_cursor_gone(&mut self) -> bool {
-        let Ok(Some(saved)) =
-            meta::load_position(&mut self.meta, &self.cfg.instance_id, self.flavor).await
+        let (instance, flavor) = (&self.cfg.instance_id, self.flavor);
+        let Ok(Some(saved)) = self
+            .meta
+            .run(async |c| meta::load_position(c, instance, flavor).await)
+            .await
         else {
             return false;
         };

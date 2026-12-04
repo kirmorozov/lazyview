@@ -138,18 +138,21 @@ pub(super) const SRC_TRIES: usize = 5;
 /// start nothing is fenced yet, so there is no verdict to drop). `f` gets the 1-based try
 /// number, so a read can fail its first tries (a test hook). A read that keeps failing is an
 /// `Err`, never a default: a value a correctness guard depends on must stay an error.
-/// R2 replaces this copy with the shared `retry_source`. `src` is a plain connection (the
-/// metadata role's) or a [`SourceConn`], whose given-up connection is re-opened like a lost one.
-pub(super) async fn retry_src<S: Reopened, T, F>(
+/// R2 replaces this copy with the shared `retry_source`. `src` is a [`SourceConn`] of the query
+/// role or of the metadata role: a given-up connection is re-opened like a lost one.
+pub(super) async fn retry_src<T, F>(
     metrics: &Metrics,
     what: &str,
-    src: &mut S,
+    src: &mut SourceConn,
     opts: &Opts,
     lock_wait_s: u64,
     mut f: F,
 ) -> Result<T>
 where
-    F: for<'a> FnMut(usize, &'a mut S) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+    F: for<'a> FnMut(
+        usize,
+        &'a mut SourceConn,
+    ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
 {
     let mut backoff = Duration::from_millis(200);
     let mut try_no = 0;
@@ -169,7 +172,7 @@ where
         metrics.beat();
         if src.gone(&err) {
             match connect_source(opts, lock_wait_s, metrics).await {
-                Ok(c) => src.reopen(c),
+                Ok(c) => src.replace(c),
                 Err(e) => warn!(
                     "{what}: source database still unreachable: {}",
                     e.root_cause()
@@ -179,32 +182,6 @@ where
             tokio::time::sleep(backoff).await;
         }
         backoff = (backoff * 2).min(Duration::from_secs(2));
-    }
-}
-
-/// What [`retry_src`] retries a read on: a connection it re-opens after a connection-class error.
-pub(super) trait Reopened {
-    /// Whether `e`, the answer of the last try, asks for a new connection before the next one.
-    fn gone(&self, e: &anyhow::Error) -> bool;
-    /// `c` in the place of the connection that is gone.
-    fn reopen(&mut self, c: Conn);
-}
-
-impl Reopened for Conn {
-    fn gone(&self, e: &anyhow::Error) -> bool {
-        binlog::is_transient(e)
-    }
-    fn reopen(&mut self, c: Conn) {
-        *self = c;
-    }
-}
-
-impl Reopened for SourceConn {
-    fn gone(&self, e: &anyhow::Error) -> bool {
-        self.lost || binlog::is_transient(e)
-    }
-    fn reopen(&mut self, c: Conn) {
-        self.replace(c);
     }
 }
 
@@ -312,7 +289,9 @@ pub(super) const SRC_PING: Duration = Duration::from_secs(30);
 
 /// A source connection the engine keeps and talks on in line: the query role
 /// (`Engine::src`, the binlog loop's lookups, refresh reads, fences, catalog and position reads,
-/// the startup checks and the resume seed) and the read split's writer session (`ReadRole::ctrl`).
+/// the startup checks and the resume seed), the read split's writer session (`ReadRole::ctrl`) and
+/// the metadata role (`Engine::meta`, #549: the position saves, the state rows, the definitions
+/// reads and the start's own checks of lazyview's tables).
 ///
 /// [`Self::run`] is the only way to the server, so every round trip on it runs under the one
 /// liveness rule (#542; the rule of #379 and #531, through #531's [`super::build::on_source`]):
@@ -321,9 +300,12 @@ pub(super) const SRC_PING: Duration = Duration::from_secs(30);
 /// A silent endpoint ends the statement with a timeout, and the connection is given up: the
 /// statement may still be on it, and a late answer would be read as the answer to the next one. So
 /// nothing is sent on it again. Every later round trip fails at once, without a byte sent, until
-/// [`Engine::heal_src`] puts a new connection in its place (the one reconnect path, which also drops
-/// the verdicts made on the old one). The loop's housekeeping does that on its next turn: a given-up
-/// connection makes the ping due at once.
+/// the role's one reconnect path puts a new connection in its place. For the query role that is
+/// [`Engine::heal_src`], which also drops the verdicts made on the old connection; the loop's
+/// housekeeping runs it on its next turn, because a given-up connection makes the ping due at
+/// once. For the metadata role it is [`Engine::heal_meta`], which [`Engine::meta_failed`] runs
+/// when the next position save, definitions read or state-row restore fails, after the leadership
+/// gate, as it does for a lost connection: the metadata role has no ping.
 pub(super) struct SourceConn {
     conn: Conn,
     /// The endpoint the probe dials: this connection's own DSN.
@@ -388,6 +370,12 @@ impl SourceConn {
     pub(super) fn replace(&mut self, conn: Conn) {
         self.conn = conn;
         self.lost = false;
+    }
+
+    /// Whether `e`, the answer of the last round trip, asks for a new connection before the next
+    /// one: the connection was given up after a silence, or the error is connection-class.
+    pub(super) fn gone(&self, e: &anyhow::Error) -> bool {
+        self.lost || binlog::is_transient(e)
     }
 
     /// Whether the housekeeping ping is due: [`SRC_PING`] after the last one, or at once once the

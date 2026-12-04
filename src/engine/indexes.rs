@@ -80,7 +80,11 @@ impl Engine {
             .filter(|p| p.target == target)
             .cloned()
             .collect();
-        if let Err(e) = meta::set_pending_indexes(&mut self.meta, &name, target, &list).await {
+        let saved = self
+            .meta
+            .run(async |c| meta::set_pending_indexes(c, &name, target, &list).await)
+            .await;
+        if let Err(e) = saved {
             warn!(view = %name, target = %target,
                   "writing _lazyview_state.pending_indexes: {e:#}; kept for the next pass");
             self.slots[idx].decl_owed_unsaved.insert(target.to_string());
@@ -511,7 +515,11 @@ impl Engine {
                 .filter(|f| f.target == t)
                 .cloned()
                 .collect();
-            if let Err(e) = meta::set_failed_indexes(&mut self.meta, &name, &t, &list).await {
+            let saved = self
+                .meta
+                .run(async |c| meta::set_failed_indexes(c, &name, &t, &list).await)
+                .await;
+            if let Err(e) = saved {
                 warn!(view = %name, target = %t, "saving the failed declared indexes: {e:#}; kept for the next pass");
                 self.slots[idx].idx_unsaved.insert(t);
             }

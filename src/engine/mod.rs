@@ -847,8 +847,9 @@ struct Engine {
     /// Source reads: lookups, refresh SELECTs, catalog. Every round trip runs while the source
     /// answers ([`SourceConn`], #542).
     src: SourceConn,
-    /// Metadata writes on the source.
-    meta: Conn,
+    /// The metadata role: the position saves, the state rows, the definitions reads. Every round
+    /// trip runs while its endpoint answers ([`SourceConn`], #549).
+    meta: SourceConn,
     targets: BTreeMap<String, Target>,
     catalog: Catalog,
     slots: Vec<Slot>,
