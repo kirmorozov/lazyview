@@ -51,8 +51,12 @@
 # never green. Until the S2a-tls PR lands its service is not in docker-compose.test.yml and the
 # flavor says so plainly ("pg17-tls is not a service of ...: nothing to start"); reproducing it by
 # hand before then means a per-run project WITH the bridge rule (tmp/lvs-compose-bridge-tls.yml) and
-# a `down -v` as soon as the proof is done:
-#   scripts/pg-tls-cert.sh
+# a `down -v` as soon as the proof is done. Run it from the checkout that OWNS the compose file:
+# docker-compose.test.yml mounts ./tmp/ci-pg-tls, so a run from a worktree must pass the WORKTREE's
+# tmp/ci-pg-tls (the default is the checkout the SCRIPT lives in — passing a different directory than
+# the mount reads serves a leaf signed by one CA against a client pinning the other, and rustls
+# reports exactly that as `invalid peer certificate: BadSignature`):
+#   scripts/pg-tls-cert.sh tmp/ci-pg-tls
 #   docker compose -f docker-compose.test.yml -f docker-compose.local.yml \
 #     -f tmp/lvs-compose-bridge-tls.yml -p pgsrc-tls up -d --wait pg17-tls
 #   LAZYVIEW_TEST_REQUIRE_PG_TLS=1 \
@@ -60,8 +64,8 @@
 #   LAZYVIEW_TEST_PG_TLS_CA=$PWD/tmp/ci-pg-tls/ca.crt \
 #   cargo test --test pgsrc_transport -- --color never --exact --nocapture \
 #     pgsrc_transport_streams_over_tls_verified
-# (tmp/lvs-compose-pg17-tls.yml is the one-service bridge override that run uses; it retires when
-# tmp/lvs-suite.sh gains first-class pg16-tls / pg17-tls flavors.)
+# (tmp/lvs-compose-bridge-tls.yml is the one-service bridge override that run uses; it retires when
+# the S2a-tls service lands in docker-compose.test.yml and the flavor above takes over completely.)
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
