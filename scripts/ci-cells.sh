@@ -127,6 +127,11 @@ tests/*                                  base lts slow
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
 src/target/postgres*                     base lts pgall
 src/dialect/postgres.rs                  base lts pgall pgsrc
+# the shared rustls ClientConfig builder (D11: one provider, ring): the PostgreSQL target connect
+# path (src/target/postgres/connect.rs) and the source walsender (src/pgsrc/walsender.rs) both build
+# their TLS session here, so a change to it runs the pg target legs AND the source legs (the TLS one
+# included: integration-pgsrc runs it in the step "transport over TLS").
+src/tls.rs                               base groups pg multi pgsrc
 src/pgsrc/*                              base pgsrc
 src/pgoutput*                            base pgsrc
 # replication: binlog, positions, GTIDs, fences (version-sensitive: every flavor)
@@ -193,17 +198,21 @@ src/lib.rs                               base lts
 # the cells' --skip args by the rule above, and run for real where ci.yml runs them: m3 in the chaos
 # cells' step "recovery kills", m1 in integration-pg's "recovery kill on a PostgreSQL target" (that
 # step needs the comprehensive set's pg16, so the leg is `pgall`, tests/chaos.rs's shape).
-# The S2a walsender transport (#482) is the same shape: its one test opens a real walsender session
-# and asserts the SERVER's confirmed_flush_lsn, so it needs a PostgreSQL SOURCE; a group cell has
-# none, so tests/common/pg.rs's servers_or_skip would only print a SKIP, which #285's guard turns
-# red. As a leg of `pgsrc` it falls into the cells' --skips by the rule above and runs for real in
-# integration-pgsrc's step "transport stream + ack", on each pin of the floor (pg17..pg19) with the
-# same require-by-name grep gate as the smoke. The binary has no other test, so its default
-# `* cells` leg takes nothing from shard d beyond the filtered one.
+# The S2a walsender transport (#482) is the same shape: its tests open a real walsender session and
+# assert the SERVER's confirmed_flush_lsn, so they need a PostgreSQL SOURCE; a group cell has none, so
+# tests/common/pg.rs's servers_or_skip would only print a SKIP, which #285's guard turns red. As legs
+# of `pgsrc` they fall into the cells' --skips by the rule above and run for real in
+# integration-pgsrc: the plaintext session in "transport stream + ack", on each pin of the floor
+# (pg17..pg19), and the TLS one (S2a-tls) in "transport over TLS" on pg17-tls, the grid's only ssl=on
+# server. The binary has no other test, hence the `* -` line: a third test appears, no leg takes it,
+# and the self-test says so instead of shard d quietly running a session against no source. The loop
+# itself (src/pgsrc/walsender.rs) is proven by the lib tests of `pgsrc::walsender::tests::`, named as
+# a `pgsrc` leg because integration-pgsrc's step "walsender loop" runs them by name.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
 lib                 pgsrc::tests::                                  base pgsrc
+lib                 pgsrc::walsender::tests::                                   base pgsrc
 lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
 lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
 lazyview            *                                               base
@@ -221,6 +230,9 @@ soak                soak_smoke_30m                                  soak soak30
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
 pgsrc_transport     pgsrc_transport_streams_a_commit_and_acks_it_to_the_server  pgsrc
+pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
+pgsrc_transport     *                                                           -
+
 binlog_stream       *                                               cells cluster
 otel_off_free       *                                               base cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
