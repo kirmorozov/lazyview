@@ -850,8 +850,16 @@ fn reg_no_stall_warn_while_a_build_holds_the_floor() {
 /// How many builds of `view` the engine has started: its `building` line, one per first build or
 /// retry of a version that is not live yet (`Engine::start_next`), counted by reading the log
 /// forward line by line ([`engineproc::first_line_with`], never the whole file at once).
+///
+/// The needle is the EVENT text, not the target (#537): the engine's split into modules made this
+/// line read `… lazyview::engine::build: building view=x targets=… `, so a needle carrying the old
+/// one `lazyview::engine` target would never match a build again — and this test would only time
+/// out waiting for a retry that had already been logged. The two spaces are what pin it to one
+/// event: the leading one keeps out the routine rebuild's `rebuilding view=x` (the same text with
+/// a prefix; `tests/common/renamed.rs` counts that line the same way), the trailing one keeps a
+/// shorter view name out of this one's count.
 fn builds_started(eng: &Engine, view: &str) -> usize {
-    let needle = format!("engine: building view={view} ");
+    let needle = format!(" building view={view} ");
     let mut from = 0u64;
     let mut n = 0;
     while engineproc::first_line_with(&eng.log_path, &needle, &mut from).is_some() {

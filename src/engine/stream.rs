@@ -1,0 +1,3144 @@
+//! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
+use crate::accumulate::{
+    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
+    KeySet, UnitChunk, UnitSet, ViewDirty,
+};
+use crate::analyze::{self, Mode, ViewPlan};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::cascade;
+use crate::catalog::{Catalog, TableInfo, TableRef};
+use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::datum::{Datum, Key};
+use crate::engine::build::{first_keyword, statement_target_table};
+use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
+use crate::engine::lag::lag_retry_due;
+use crate::engine::plan::columns_changed;
+use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
+use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
+use crate::engine::*;
+use crate::engine::{
+    CatalogFailures, Drained, ImageRefusal, ImageRefusals, LeaderState, Read, RouteKind, RouteT,
+    Slot, SourceClock, StreamEnd, StreamingGauge, TableNeed, XaTxn, MAX_CATALOG_WARN_KINDS,
+};
+use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::metrics::Metrics;
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::supervisor::{self, Supervisor};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::binlog::events::{Event, EventData};
+use mysql_async::binlog::row::BinlogRow;
+use mysql_async::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, error, info, warn, Level};
+
+impl NeedAcc {
+    /// C-01 (#7): records which columns of the table (as one plan's catalog read describes it) a
+    /// layout of this server leaves out, and which the layout it refuses (`refused`,
+    /// `source::refused_layout`) would. Plans that disagree on the shape keep none.
+    pub(super) fn omits(
+        &mut self,
+        columns: &[crate::catalog::Column],
+        layouts: &[source::Skip],
+        refused: Option<source::Skip>,
+    ) {
+        if layouts.iter().any(|&s| s != source::Skip::None) {
+            let mask: Box<[bool]> = columns
+                .iter()
+                .map(|c| layouts.iter().any(|s| s.omits(c)))
+                .collect();
+            agree(&mut self.omittable, mask);
+        }
+        if let Some(r) = refused {
+            let mask: Box<[bool]> = columns.iter().map(|c| r.omits(c)).collect();
+            let stored = columns
+                .iter()
+                .any(|c| r.omits(c) && c.generated.as_ref().is_some_and(|g| g.stored));
+            agree(&mut self.refused, (mask, stored));
+        }
+    }
+
+    /// Widens the read prefix to `c`: an image that stops below it cannot be read by position.
+    pub(super) fn read(&mut self, c: usize) {
+        self.reads = Some(self.reads.map_or(c, |r| r.max(c)));
+    }
+
+    /// The highest column one alias of `plan` may read: anywhere in its statement, its unit and
+    /// membership columns, its literal image and its partial keys.
+    pub(super) fn read_alias(&mut self, plan: &ViewPlan, ai: usize) {
+        let a = &plan.aliases[ai];
+        let hi = a
+            .referenced
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b)
+            .map(|(c, _)| c)
+            .chain(
+                a.membership
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| **b)
+                    .map(|(c, _)| c),
+            )
+            .chain(a.image_cols.iter().copied())
+            .chain(a.direct_unit.iter().flatten().copied())
+            .chain(
+                plan.partial_of(ai)
+                    .into_iter()
+                    .flat_map(|(_, p)| p.iter().copied()),
+            )
+            .max();
+        if let Some(c) = hi {
+            self.read(c);
+        }
+    }
+
+    /// Up to the last stored column of a shape (a cascade parent, a mapped child: which columns
+    /// the derivation reads is cascade code's business, so every stored one is asked for; a
+    /// generated one above them all is don't-care, a generated one below is needed for the
+    /// positions of the others).
+    pub(super) fn read_shape(&mut self, columns: &[crate::catalog::Column]) {
+        if let Some(c) = columns.iter().rposition(|c| c.generated.is_none()) {
+            self.read(c);
+        }
+    }
+
+    /// A whole-view plan's column mask: `feed_rows` skips the refresh when none of these
+    /// columns changed, so a value misread there would leave the view stale.
+    pub(super) fn read_mask(&mut self, mask: &[bool]) {
+        if let Some(c) = mask.iter().rposition(|b| *b) {
+            self.read(c);
+        }
+    }
+}
+
+/// Whether an image side's absent columns (`zeros`, its present-bitmap's clear bits in order) are
+/// exactly the ones `mask` marks: the side is in the layout the mask describes.
+pub(super) fn absent_exactly(zeros: impl Iterator<Item = usize>, mask: &[bool]) -> bool {
+    zeros.eq(mask
+        .iter()
+        .enumerate()
+        .filter(|(_, &out)| out)
+        .map(|(i, _)| i))
+}
+
+/// The log name of a rows event's kind.
+pub(super) fn rows_kind_name(kind: binlog::RowsKind) -> &'static str {
+    match kind {
+        binlog::RowsKind::Insert => "insert",
+        binlog::RowsKind::Update => "update",
+        binlog::RowsKind::Delete => "delete",
+    }
+}
+
+impl ImageRefusals {
+    /// Whether refusing `key`'s images under `shape` is a question this run has already
+    /// answered and is still owed the answer for: the versions that read the table were
+    /// marked for their re-read and none has taken it yet. `true` means the caller drops this
+    /// event's rows and decides, counts and logs nothing (R1).
+    pub(super) fn holds(&self, key: &TableRef, shape: (u64, u64)) -> bool {
+        self.decided
+            .get(key)
+            .is_some_and(|r| r.shape == Some(shape))
+    }
+
+    /// Records that `key`'s refusal under `shape` has been answered, keeping the WARN clock an
+    /// earlier answer of this table left behind. An entry under another `shape` is a new
+    /// disagreement — a DDL reconciled the table against another catalog, or a catalog that
+    /// answered again un-poisoned it — and this is where it replaces the old one.
+    pub(super) fn latch(&mut self, key: &TableRef, shape: (u64, u64)) {
+        match self.decided.get_mut(key) {
+            Some(r) => r.shape = Some(shape),
+            None => {
+                self.decided.insert(
+                    key.clone(),
+                    ImageRefusal {
+                        shape: Some(shape),
+                        warned: AtomicU64::new(0),
+                    },
+                );
+            }
+        }
+    }
+
+    /// The refused-image line of one table, at most one a minute on its own clock. A refused
+    /// table that keeps streaming is one line, not one per rows event. `level`: WARN for the
+    /// bounded windows (a DDL in flight, a catalog behind the stream), ERROR for a layout the
+    /// release is not measured to write (`source::refused_layout`), which only the operator ends.
+    pub(super) fn report(&self, key: &TableRef, why: &str, level: Level) {
+        if let Some(r) = self.decided.get(key) {
+            crate::accumulate::warn_throttled(&r.warned, || {
+                let table = format!("{}.`{}`", key.0, key.1);
+                if level == Level::ERROR {
+                    error!(
+                        table = %table,
+                        "row images refused: {why}; the views that read the table re-read their source"
+                    );
+                } else {
+                    warn!(
+                        table = %table,
+                        "row images refused: {why}; the views that read the table re-read their source"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Opens the latch of every table `plan` reads: the version that began its round IS the
+    /// re-read those refusals were answered with, so the next refused event of such a table is
+    /// a new decision — its rows are changes that fresh read did not see. Only the answer is
+    /// cleared, never the entry: the WARN clock stays, so a table that keeps being refused
+    /// stays at one line a minute. Called from the two sites that take a version's dirty
+    /// buffer (`live_begin`, `finish_next`); free while nothing is latched.
+    pub(super) fn release(&mut self, plan: &ViewPlan) {
+        if self.decided.is_empty() {
+            return;
+        }
+        for (t, r) in self.decided.iter_mut() {
+            if plan_reads_table(plan, t) {
+                r.shape = None;
+            }
+        }
+    }
+
+    /// The latch of one table, for the unit test that pins one decision per stream: `None` =
+    /// nothing latched (no entry, or released and waiting for the next refused event).
+    #[cfg(test)]
+    pub(super) fn latched(&self, key: &TableRef) -> Option<(u64, u64)> {
+        self.decided.get(key).and_then(|r| r.shape)
+    }
+
+    /// The time of `key`'s last refused-image WARN, `0` where none has been logged: one
+    /// advance is one line (the test's way of counting the throttled WARN).
+    #[cfg(test)]
+    pub(super) fn warned_at(&self, key: &TableRef) -> u64 {
+        self.decided
+            .get(key)
+            .map_or(0, |r| r.warned.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// The wait before the next reconnect, by why the last round ended (review A-02). It runs once
+/// per reconnect, never per event. `streak` counts the consecutive rounds that ended on the same
+/// undecodable position, so a stuck event follows the shared connect shape — 1 s doubling to 30 s
+/// with jitter (`supervisor::Policy::CONNECT`) — and the reader is reading the next event again
+/// within a second of a fixed build replacing this one. Every other reason keeps the pause it had
+/// before A-02: a round that delivered something reconnects after 200 ms, one that died at the
+/// door waits a connect cap. The reader drops nothing on any path: a reconnect re-reads from the
+/// saved boundary.
+pub(super) fn stream_pause(end: Option<StreamEnd>, delivered: bool, streak: u32) -> Duration {
+    match end {
+        Some(StreamEnd::Undecodable) => supervisor::backoff(
+            streak.max(1),
+            supervisor::Policy::CONNECT.base,
+            supervisor::Policy::CONNECT.cap,
+            supervisor::Policy::CONNECT.jitter,
+        ),
+        _ if delivered => Duration::from_millis(200),
+        _ => supervisor::Policy::CONNECT.cap,
+    }
+}
+
+impl Drop for StreamingGauge {
+    fn drop(&mut self) {
+        Metrics::set(&self.0.gauges.streaming, 0);
+    }
+}
+
+/// Minimum time between WARN lines for the same table in [`Engine::note_statement_dml`]: a bulk
+/// job in statement format is one event per statement, so one line per table per interval
+/// carries the count of the rest (review C-03, condition 2).
+pub(super) const STMT_DML_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// While the binlog stream keeps delivering (a backlog), a due flush waits at most this long.
+pub(super) const CATCH_UP_BATCH: Duration = Duration::from_millis(100);
+
+/// Binlog read ahead while a flush runs (see `Engine::flush_draining`): at most this many
+/// events, and at most `Config::mem.drain_max_bytes`, are queued; beyond that the stream waits
+/// (backpressure). The event bound is a constant; the byte bound is a value of `Config`, derived
+/// at startup from the memory the process was given (the total and the rule in [`crate::mem`],
+/// review R-01 / N-06), so the buffers of the engine cannot outgrow the container. A process
+/// with no limit gets the constants the engine carried before: 32 MiB for this queue and 256 MiB
+/// for each of the three holds below (`Config::mem.build_hold_bytes`, `.xa_hold_bytes`,
+/// `.lag_hold_bytes`, documented where they act: `hold_for_builds`, the unrouted rows of a
+/// prepared XA in `on_rows`, and the keys kept for targets that are behind, bounded per target
+/// by the executor hook `exec::Dedup::lag_overflow` (the arm `Config::lag_over_budget` names).
+pub(super) const DRAIN_MAX_EVENTS: usize = 100_000;
+
+/// Queue slots kept once a drained queue is empty again (a larger queue is shrunk to this).
+pub(super) const DRAIN_KEEP_SLOTS: usize = 1024;
+
+/// Estimated memory of one buffered integer id, and of any other key, row image or mark (hash
+/// slot, boxed datums and a short value; wide images count low).
+pub(super) const INT_KEY_BYTES: usize = 16;
+
+pub(super) const KEY_BYTES: usize = 96;
+
+impl SourceClock {
+    /// The source's clock, right now: the local clock shifted by the measured offset (so a
+    /// source whose clock differs from the host's by minutes is still measured against itself).
+    pub(super) fn now(&self) -> u64 {
+        (crate::metrics::unix_now() as i64 + self.offset).max(0) as u64
+    }
+
+    /// The newest change the view has applied, on the source's clock: its own stamp; else the
+    /// oldest change this connection has read (see [`Self::gap_ts`]); else the last heartbeat —
+    /// a view that has read nothing this connection ages from when the server last said its
+    /// dump was empty, never from the epoch.
+    pub(super) fn applied(&self, applied_ts: u64) -> u64 {
+        if applied_ts != 0 {
+            applied_ts
+        } else if self.gap_ts != 0 {
+            self.gap_ts
+        } else {
+            self.head_ts
+        }
+    }
+
+    /// Seconds `applied_ts` is behind the source, saturating:
+    ///
+    /// * `0` while the stream is at its head (a heartbeat arrived after the last change a view
+    ///   reads), the reader is reading, and the view has applied every change read — an idle
+    ///   source, however long idle, is 0 seconds behind, which is what the old "position age"
+    ///   gauge could not say;
+    /// * otherwise the age of the newest applied change on the source's clock, so a backlog
+    ///   after an outage, a reader held by a build's budget, a reconnecting stream and a view
+    ///   whose refresh keeps failing all show a number that grows with the time the source has
+    ///   been ahead.
+    pub(super) fn lag(&self, applied_ts: u64) -> u64 {
+        let applied = self.applied(applied_ts);
+        if self.at_head && self.reading && !self.pending_read && applied >= self.fed_ts {
+            0
+        } else {
+            self.now().saturating_sub(applied)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod clock_tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::connect::role_dsn_tests::*;
+    use crate::engine::connect::*;
+    use crate::engine::fence::lock_task_tests::*;
+    use crate::engine::fence::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::plan::tests::*;
+    use crate::engine::plan::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::routes::tests::*;
+    use crate::engine::routes::*;
+    use crate::engine::slots::tests::*;
+    use crate::engine::slots::*;
+    use crate::engine::startup::managed_service_tests::*;
+    use crate::engine::startup::*;
+    use crate::engine::state::tests::*;
+    use crate::engine::state::*;
+    use crate::engine::*;
+
+    /// Ruling 1, "idle: 0": a stream at its head with a view that has applied everything reads
+    /// 0 seconds behind the source — and stays 0 under a host/source clock skew, because the
+    /// figure is source-clock minus source-clock (the offset never enters the zero branch).
+    #[test]
+    pub(crate) fn idle_is_zero_even_under_clock_skew() {
+        let caught = SourceClock {
+            fed_ts: 2000,
+            gap_ts: 2000,
+            head_ts: 0,
+            at_head: true,
+            reading: true,
+            pending_read: false,
+            offset: 3600, // the source's clock runs an hour ahead of the host's
+        };
+        assert_eq!(caught.lag(2000), 0, "caught up, at head: 0");
+        assert_eq!(
+            caught.lag(0),
+            0,
+            "nothing applied yet, measured against the gap head: 0"
+        );
+    }
+
+    /// Ruling 1, "backlog: the real age": a view that has applied only up to `applied_ts` while
+    /// the source has advanced shows the age of its newest applied change on the source clock.
+    #[test]
+    pub(crate) fn backlog_is_the_real_age() {
+        let now = crate::metrics::unix_now();
+        let applied = now - 30;
+        let c = SourceClock {
+            fed_ts: now,
+            gap_ts: applied,
+            head_ts: 0,
+            at_head: true,
+            reading: true,
+            pending_read: false,
+            offset: 0,
+        };
+        let lag = c.lag(applied);
+        assert!(
+            (29..=32).contains(&lag),
+            "backlog lag {lag} is not ~30s of real age"
+        );
+    }
+
+    /// Ruling 1, "restarted over a gap: about the gap's length": a view that has applied nothing
+    /// since the process started (`applied_ts` 0) is measured against the oldest change this
+    /// connection has read (`gap_ts`), so a backlog that opened while the engine was down reads
+    /// as the gap's length rather than the age of the epoch.
+    #[test]
+    pub(crate) fn restarted_over_a_gap_reports_the_gap() {
+        let now = crate::metrics::unix_now();
+        let gap_start = now - 40;
+        let c = SourceClock {
+            fed_ts: now,
+            gap_ts: gap_start,
+            head_ts: 0,
+            at_head: true,
+            reading: true,
+            pending_read: true, // the queue still holds read-not-applied changes
+            offset: 0,
+        };
+        let lag = c.lag(0);
+        assert!(
+            (38..=44).contains(&lag),
+            "gap lag {lag} is not ~40s (the length of the gap)"
+        );
+    }
+
+    /// Ruling 1, "paused reader: grows": a view caught up on content reads 0 while the reader
+    /// runs, but the same view shows a growing number the moment binlog reading is held — the
+    /// source keeps writing changes nobody is reading.
+    #[test]
+    pub(crate) fn paused_reader_grows() {
+        let now = crate::metrics::unix_now();
+        let applied = now - 5;
+        let caught = SourceClock {
+            fed_ts: applied,
+            gap_ts: applied,
+            head_ts: 0,
+            at_head: true,
+            reading: true,
+            pending_read: false,
+            offset: 0,
+        };
+        assert_eq!(caught.lag(applied), 0, "caught up while reading: 0");
+        let held = SourceClock {
+            reading: false,
+            ..caught
+        };
+        let lag = held.lag(applied);
+        assert!(
+            (4..=8).contains(&lag),
+            "held-reader lag {lag} is not ~5s and growing"
+        );
+    }
+
+    /// Ruling 1's epoch guard: a connection proven behind (a heartbeat whose position was not
+    /// the applied one) before it read a single routed change has no `gap_ts` to age against —
+    /// it ages from the last heartbeat, not from 1970.
+    #[test]
+    pub(crate) fn proven_behind_before_the_first_read_ages_from_the_heartbeat() {
+        let now = crate::metrics::unix_now();
+        let c = SourceClock {
+            fed_ts: 0,
+            gap_ts: 0,
+            head_ts: now - 7,
+            at_head: false,
+            reading: true,
+            pending_read: false,
+            offset: 0,
+        };
+        let lag = c.lag(0);
+        assert!(
+            (5..=10).contains(&lag),
+            "lag {lag} is not ~7s of age since the heartbeat (and never the age of the epoch)"
+        );
+        assert!(
+            lag < 60,
+            "lag {lag} reads the epoch, not the last heartbeat"
+        );
+    }
+}
+
+impl Drained {
+    /// An empty queue bounded by `max_bytes` (see `Config::mem`).
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            bytes: 0,
+            file: None,
+            max_bytes,
+        }
+    }
+
+    /// Queues `r`, read from binlog file `file`. Heartbeats are dropped: they carry nothing, and
+    /// one taken from the queue would move the position to the reader's, past the events queued
+    /// behind it (see `Engine::on_item`); the next one read while idle does that instead.
+    pub(super) fn push(&mut self, r: Read, file: &str) -> usize {
+        let b = match &r {
+            Ok(Some(Item::Rows { event, .. })) => 64 + event.data().len(),
+            Ok(Some(Item::Heartbeat)) => return 0,
+            _ => 64,
+        };
+        if self.queue.is_empty() {
+            self.file = Some(file.to_string());
+        }
+        self.bytes += b;
+        self.queue.push_back((r, b));
+        b
+    }
+
+    /// Whether the queue holds no event the views are still to be handed (see
+    /// [`SourceClock::pending_read`]).
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub(super) fn pop(&mut self) -> Option<Read> {
+        let (r, b) = self.queue.pop_front()?;
+        self.bytes -= b;
+        if self.queue.is_empty() {
+            self.file = None;
+            if self.queue.capacity() > DRAIN_KEEP_SLOTS {
+                self.queue.shrink_to(DRAIN_KEEP_SLOTS);
+            }
+        }
+        Some(r)
+    }
+
+    /// Below both bounds, and not ended by an error or the end of the stream.
+    pub(super) fn open(&self) -> bool {
+        self.queue.len() < DRAIN_MAX_EVENTS
+            && self.bytes < self.max_bytes
+            && !matches!(self.queue.back(), Some((Ok(None) | Err(_), _)))
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.queue.len() >= DRAIN_MAX_EVENTS || self.bytes >= self.max_bytes
+    }
+}
+
+impl Engine {
+    // ---------------------------------------------------------------- streaming
+
+    /// Test hook `LAZYVIEW_TEST_UNDECODABLE_ROWS=<n>` (review A-02): the first `n` rows events the
+    /// reader delivers are handled as undecodable. A server gives no reason to fail to decode an
+    /// event it has just written, so this is how the stuck reader is tested on real servers; the
+    /// handling itself is the real one (`StreamEnd::Undecodable`), so the classification, the
+    /// counters, the backoff ladder and the pinned position all run for real. Cost when unset,
+    /// which is every production run: one `u32` load and a predictable branch per rows event; no
+    /// allocation, no syscall. It keeps no state of its own — the count it compares against is
+    /// the `events_undecodable` counter itself. Only the rows of tables a view reads count: the
+    /// engine's own writes (state, definitions, the fence, the materialized views) come back on
+    /// the same stream and would otherwise spend the budget at arbitrary points.
+    pub(super) fn test_undecodable(&self, item: &Item) -> bool {
+        let n = self.cfg.test_undecodable_rows;
+        if n == 0 {
+            return false;
+        }
+        match item {
+            Item::Rows { table_id, .. } => {
+                let read = self
+                    .table_ids
+                    .get(table_id)
+                    .is_some_and(|(_, route, src, _)| route.is_some() || src.is_some());
+                read && Metrics::get(&self.metrics.events_undecodable) < u64::from(n)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) async fn stream(
+        &mut self,
+        start: Position,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut build_rx = self.build_rx.take().expect("stream runs once");
+        let mut pos = start;
+        // Not even the server's heartbeats for this long: the connection is dead (half-open).
+        let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
+        // The place the reader is stuck on, and how many rounds in a row it has stopped there
+        // (A-02): the position is what makes "log it once" and "grow the backoff" the same state.
+        // It is the round's resume boundary, never the reader's read position — see the round-end
+        // report, where both are named and only the boundary is the key.
+        let mut stuck_at: Option<Position> = None;
+        let mut stuck_streak: u32 = 0;
+        'reconnect: loop {
+            // The core's boundary is where reading starts: on the first connect the resume
+            // position, on a reconnect the last boundary. Buffered ids then pin real positions,
+            // never the empty one that `pending_floor` ignores.
+            self.dedup.core.rewound(pos.clone());
+            self.metrics.beat();
+            // The dump is anchored on the consumed GTID set whenever the reader has one: the
+            // server starts after the set lazyview proved it applied-read, which survives a
+            // rotation, a lost file and (with the start of `run`) a promoted node. Without a
+            // set (GTIDs off, pre-GTID cursor) this is the file/pos dump, exactly as before.
+            // Two conditions hold the anchor back to file/pos, because a wrong set is the one
+            // outcome the resume bar forbids: an unattributable XA COMMIT (`XaEnd`'s gap), and
+            // a MySQL-family set that does not yet contain everything this server has PURGED —
+            // such a dump the server refuses outright ("the source purged required binary
+            // logs"); the file/pos request fails instead with the error the `on_missing_binlog`
+            // policy was written to speak. (Cost note: one status read per connect attempt,
+            // on the connect path; the event path gains nothing.) A third condition holds the
+            // anchor back: a seeding read whose high-water mark the stream has not consumed
+            // through yet — that set claims transactions after `pos` it has not applied, and a
+            // dump anchored on it would skip exactly those.
+            // Which of them held the run back, when a set existed to offer: `set_bytes=0` alone
+            // cannot tell an operator (or a test log) whether the server would refuse this state,
+            // whether the set is not proven yet, or whether there is no set at all. The branch was
+            // taken anyway, so naming it costs a `&'static str`.
+            let mut held_back: Option<&'static str> = None;
+            let mut held_back_pair: Option<String> = None;
+            let mut gtid = if self.gtid_seed_hiw.is_some() {
+                held_back = Some("the seeding read's high-water mark is not consumed through yet");
+                None
+            } else {
+                self.executed_gtid_text()
+            };
+            if gtid.is_none() && held_back.is_none() {
+                held_back = if self.gtid_seed_unproven {
+                    Some("the seed's over-claim can never be proven for this run")
+                } else {
+                    Some("no consumed set: GTIDs off, nothing consumed, or no set in the cursor")
+                };
+            }
+            if gtid.is_some() && !self.xa_gap_no_gtid_dump && self.flavor.is_mysql_family() {
+                let read = binlog::gtid_state(&mut self.src).await;
+                let purged_ok = match &read {
+                    Ok(st) => {
+                        let purged =
+                            source::parse_set(self.flavor, st.purged.as_deref().unwrap_or(""));
+                        mysql::gtid_subset(&purged, &self.executed)
+                    }
+                    // Cannot ask, cannot anchor: a set checked against nothing is no check.
+                    Err(_) => false,
+                };
+                if !purged_ok {
+                    held_back = Some(if read.is_ok() {
+                        "the server has purged a transaction the set does not name"
+                    } else {
+                        "the server's purged set could not be read"
+                    });
+                    gtid = None;
+                }
+            } else if gtid.is_some() && self.xa_gap_no_gtid_dump {
+                held_back = Some("an XA commit arrived without its prepared transaction");
+                gtid = None;
+            }
+            // A fourth condition, MariaDB's own ([`crate::source::maria::dump_state_covers`]): the
+            // server can only *locate* a dump on a state that names every `domain-server` pair it
+            // has written, so a set that never saw such a pair — a writer with its own
+            // `gtid_domain_id`, a restored or multi-source history — cannot anchor a dump at all,
+            // whatever its intervals look like. Asking anyway is not a
+            // slower path but a dead connect (`Could not find GTID state requested by slave in any
+            // binlog files`), which the run reports as a lost position; the file/pos dump asks for
+            // nothing the server has to recognize, so that is the resume that stands. (Cost note:
+            // the same one status read per connect attempt as the purged check above, on the
+            // connect path only.)
+            if gtid.is_some() && self.flavor == Flavor::MariaDb {
+                let unnamed = match binlog::gtid_state(&mut self.src).await {
+                    Ok(st) => source::maria::dump_state_unnamed(
+                        st.binlog_state.as_deref().unwrap_or(""),
+                        gtid.as_deref().unwrap_or(""),
+                    ),
+                    // Cannot ask, cannot anchor: a state checked against nothing is no check.
+                    Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
+                };
+                if let Some(pair) = unnamed {
+                    held_back = Some("the server's state carries a domain this set never saw");
+                    held_back_pair = Some(pair);
+                    gtid = None;
+                }
+            }
+            self.stream_by_gtid = gtid.is_some();
+            // Which of the two anchors this round got, and when the run had a set to offer and did
+            // not use it, which rule said so: the four conditions above can each hold a run back to
+            // file/pos for the whole run, and the difference shows up to the operator only as a
+            // resume that takes longer or rebuilds more than it should. It costs one line per
+            // connect (and is what a resume-by-GTID test can assert on).
+            info!(
+                position = %pos,
+                set_bytes = gtid.as_deref().map_or(0, str::len),
+                held_back = held_back,
+                held_back_pair = held_back_pair.as_deref(),
+                "binlog dump anchored on the {}",
+                if gtid.is_some() { "consumed GTID set" } else { "file and position" }
+            );
+            // A connect is a repeat (the reader resumes from `boundary`, and delete-before-
+            // insert tolerates re-applied events): the one helper with Policy::CONNECT, and no
+            // nested retry inside BinlogReader::connect.
+            let connected = supervisor::retrying(
+                &self.metrics,
+                "connecting the binlog stream",
+                supervisor::Policy::CONNECT,
+                || async {
+                    tokio::time::timeout(
+                        BINLOG_CONNECT_TIMEOUT,
+                        BinlogReader::connect_gtid(
+                            self.binlog_opts.clone(),
+                            self.cfg.server_id,
+                            self.flavor,
+                            &pos,
+                            gtid.as_deref(),
+                            self.cfg.heartbeat,
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("timed out after {BINLOG_CONNECT_TIMEOUT:?}")))
+                },
+            )
+            .await;
+            self.metrics.beat();
+            let mut reader = match connected {
+                Ok(r) => r,
+                Err(e) => {
+                    if Self::binlog_unusable(&e) {
+                        self.on_missing_binlog(&e).await?;
+                        pos = self.boundary.to_position();
+                        continue 'reconnect;
+                    }
+                    if binlog::is_duplicate_server_id(&e) && self.reroll_server_id() {
+                        continue 'reconnect;
+                    }
+                    warn!("binlog connect failed: {e:#}; retrying with the shared policy");
+                    // Still unreachable after a whole policy run: wait one cap, shutdown-aware.
+                    tokio::select! {
+                        _ = tokio::time::sleep(supervisor::Policy::CONNECT.cap) => {}
+                        _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
+                    }
+                    continue 'reconnect;
+                }
+            };
+            // The gauge is published BEFORE the line, as its twin at the round end is (#437): this
+            // line is what a scenario or an operator waits for to learn the dump is open, and the
+            // `SELECT UNIX_TIMESTAMP()` below is a whole round trip to the source — long enough on
+            // a loaded runner for `/metrics` to answer `streaming = 0` to someone who has just
+            // read the line saying it is streaming. Nothing between here and there changes the
+            // fact: the dump is open from the moment `get_binlog_stream` answered.
+            //
+            // `starting` goes to 0 here too, and FIRST (#455): it means "the binlog stream has not
+            // been connected yet", so it is false from the same instant. Lowered after that round
+            // trip, it left `/metrics` saying `streaming 1` and `starting 1` at once for a whole
+            // source round trip, and `/readyz` refusing an engine that was streaming. Lowered
+            // first, a reading that sees `streaming = 1` sees `starting = 0` with it
+            // ([`Metrics::set_and_report`] publishes, the health tracker reads `streaming` first).
+            Metrics::set(&self.metrics.gauges.starting, 0);
+            let _streamed = StreamingGauge(self.metrics.clone());
+            Metrics::set_and_report(
+                &self.metrics.gauges.streaming,
+                1,
+                || info!(position = %pos, "streaming binlog"),
+            );
+            // Freshness (review O-01, ruling 1): a connection knows nothing of the source's
+            // clock until it asks, and has read nothing; the timestamps are per connection, so a
+            // reconnect that re-reads from the boundary starts afresh instead of keeping a head
+            // this connection never saw. It starts believed at the head (the first heartbeat
+            // proves it either way within a heartbeat period) and ages from the connect
+            // instant, never from the epoch.
+            let head_ts = self.clock.now();
+            self.clock = SourceClock {
+                offset: self.clock.offset,
+                reading: true,
+                at_head: true,
+                head_ts,
+                ..Default::default()
+            };
+            self.refresh_source_clock().await;
+            let mut last_event = Instant::now();
+            let mut delivered = false;
+            // Why this round ends, once it breaks (A-02); `None` is a round that ended because the
+            // process is shutting down or the source told the reader to start over.
+            let mut end = None;
+            // What the reader said when it ended the round on an undecodable event: the decoder's
+            // own words, which tell the operator what to do about it (an unreadable compressed
+            // event names the server switch to turn off). Carried to the one line below, which is
+            // where a stream error is reported — logging it here too would print it every round.
+            let mut end_detail: Option<String> = None;
+            // Read while the last flush ran: processed first, in order (see `flush_draining`).
+            let mut drained = Drained::new(self.cfg.mem.drain_max_bytes);
+            loop {
+                Metrics::set(
+                    &self.metrics.gauges.heartbeat_unix,
+                    crate::metrics::unix_now(),
+                );
+                let deadline = self.flush_deadline();
+                // A lag entry's `retry_at` also wakes the loop: the claim and the folding of
+                // a finished detached retry run at their scheduled time, not at the slot's
+                // next due flush (#214 — an entry armed by a just-failed swap would else
+                // wait a whole interval and its target's catch-up could miss a verify).
+                // A definitions change can arrive *during* this round, after `deadline` was
+                // computed above; the sleep branch below is then disabled for the whole round and
+                // the re-read would wait for a binlog event that may never come. Ask the trigger
+                // itself, which is what the deadline was built from.
+                let defs_due = self.defs_dirty.then(Instant::now);
+                let wake = [deadline, self.lag_any().then(|| self.lag_wake()), defs_due]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                let mut idle = false;
+                let mut read = drained.pop();
+                // Freshness: what the queue still holds is read but not yet handed to the views,
+                // so the source is ahead of them until the flush applies it (see `SourceClock`).
+                self.clock.pending_read = !drained.is_empty();
+                if read.is_some() && *shutdown.borrow() {
+                    break 'reconnect;
+                }
+                if read.is_none() {
+                    let sleep_fut = tokio::time::sleep_until(
+                        wake.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
+                            .into(),
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                break 'reconnect;
+                            }
+                        }
+                        Some(done) = build_rx.recv() => self.on_build_done(done),
+                        item = reader.next() => {
+                            last_event = Instant::now();
+                            read = Some(item);
+                        }
+                        // Polled last: fires only while the stream has nothing to deliver.
+                        _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
+                        _ = tokio::time::sleep_until((last_event + silence).into()) => {
+                            // The gauge goes to 0 BEFORE the line (#437): this line is the witness
+                            // the chaos scenario waits on, and `/metrics` must already agree with it
+                            // when the line can be read — see [`Metrics::set_and_report`].
+                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                warn!("no binlog event or heartbeat for {silence:?}; reconnecting")
+                            });
+                            end = Some(StreamEnd::Silence);
+                            break;
+                        }
+                    }
+                }
+                match read {
+                    None => {}
+                    Some(Ok(Some(item))) => {
+                        if !delivered {
+                            delivered = true;
+                        }
+                        Metrics::add(&self.metrics.events, 1);
+                        if self.test_undecodable(&item) {
+                            // Test hook: the same handling as a real mapping failure, so the
+                            // stuck reader of A-02 is testable on a server.
+                            end = Some(StreamEnd::Undecodable);
+                            break;
+                        }
+                        if let Err(e) = self.on_item(&mut reader, item).await {
+                            if source::is_undecodable(&e) {
+                                // A-02, the owner's ruling: an event the decoder cannot map is a
+                                // bug and the process exits rather than skip it, so this line is
+                                // the whole record the operator needs — kind, table and position
+                                // are in the message (`source::Undecodable`'s own words) — and the
+                                // restart loop is what the alert of the observability plan reads.
+                                Metrics::add(&self.metrics.events_undecodable, 1);
+                                error!("binlog reader: {e:#}");
+                            } else {
+                                error!("processing binlog event: {e:#}");
+                            }
+                            return Err(e);
+                        }
+                        if self.xa_orphan_reconnect {
+                            // The orphan XA COMMIT answered: re-read from the saved position,
+                            // where the transaction's PREPARE is (a connect is a repeat the
+                            // delete-before-insert application tolerates).
+                            self.xa_orphan_reconnect = false;
+                            end = Some(StreamEnd::Transient);
+                            break;
+                        }
+                    }
+                    Some(Ok(None)) => {
+                        Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                            warn!("binlog stream closed by server; reconnecting")
+                        });
+                        end = Some(StreamEnd::Closed);
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        if Self::binlog_unusable(&e) {
+                            self.on_missing_binlog(&e).await?;
+                        } else if binlog::is_duplicate_server_id(&e) {
+                            self.reroll_server_id();
+                        } else if source::is_undecodable(&e) {
+                            // A-02: not a network fault, so not the network's schedule. The
+                            // reader stays on this event; the round-end report names the position
+                            // once and the pause backs off like a failed connect. The liveness
+                            // beat below stays: the process *is* alive, the counter is what shows
+                            // the view is not advancing. The message itself goes to that report:
+                            // a `warn!` here would repeat it every round of the backoff.
+                            end = Some(StreamEnd::Undecodable);
+                            end_detail = Some(format!("{e:#}"));
+                        } else {
+                            Metrics::set_and_report(&self.metrics.gauges.streaming, 0, || {
+                                warn!("binlog stream error: {e:#}; reconnecting")
+                            });
+                            end = Some(StreamEnd::Transient);
+                        }
+                        break;
+                    }
+                }
+                // A report that arrived while this round was working the queue is applied by THIS
+                // round's flush. The channel is otherwise read only in the idle select above and in
+                // `hold_for_builds`, so a round that keeps finding work to do — which is exactly
+                // what a black-holed target produces, with every flush spending its connect timeout
+                // — never asks, and a build that finished in the meantime is not applied: the slot
+                // keeps its `next`, `live_begin` defers every later rebuild to it, and the targets
+                // that answer every write freeze at the rows of the last swap (#214).
+                while let Ok(done) = build_rx.try_recv() {
+                    self.on_build_done(done);
+                }
+                // A due flush runs once the stream is drained. While a backlog keeps delivering
+                // (catch-up), it runs only every CATCH_UP_BATCH past its deadline (or at
+                // LAZYVIEW_BATCH_MAX_KEYS), so a backlog is applied in batches rather than one
+                // flush per transaction.
+                let flush = if idle {
+                    self.flush_due()
+                } else {
+                    // `defs_dirty` is asked directly, not through the window. `flush_deadline`
+                    // re-arms the definitions trigger at `now` on every call, so the windowed
+                    // question below — "is the deadline at least CATCH_UP_BATCH in the past?" — is
+                    // false for a trigger pinned to the present, and a stream that keeps delivering
+                    // (heartbeats, another view's rows) postpones the re-read of `_lazyview` for as
+                    // long as it keeps delivering: a declaration appended to a live view went
+                    // unnoticed forever (H5, E4, E6, E1). The other triggers keep the window, so a
+                    // backlog is still applied in batches.
+                    self.defs_dirty || self.flush_due_within(CATCH_UP_BATCH)
+                };
+                if !self.in_txn && flush {
+                    self.flush_draining(&mut reader, &mut drained, &mut last_event)
+                        .await?;
+                    // Once per flush, never per event: the builds a view will be served from, over
+                    // their budget, hold the reader until one is applied — a lagging target's
+                    // whole-view catch-up is dropped past its own budget instead, so one starved
+                    // target never pauses the reader the other views read through (lv-super
+                    // ruling 2026-11-27). This is the ONLY hold left in the engine, and it is
+                    // main's: the per-target lag bound never holds the reader for anything, not even
+                    // for the last maintained target of a view (lv-super ruling 2026-11-29, issue
+                    // #335) — the bound sheds that target's keys into a streamed catch-up instead
+                    // (`exec::Dedup::lag_overflow`, guard S4).
+                    let (dropped, held) = self.build_budget_action();
+                    if !dropped.is_empty() {
+                        self.drop_catch_up_builds(&dropped).await;
+                    }
+                    if held.is_some()
+                        && !self
+                            .hold_for_builds(
+                                &mut reader,
+                                &mut drained,
+                                &mut last_event,
+                                &mut build_rx,
+                                shutdown,
+                            )
+                            .await?
+                    {
+                        break 'reconnect;
+                    }
+                }
+                if !self.in_txn {
+                    if self.lag_any() {
+                        // Claims and folds at their scheduled time (see `lag_wake`), even
+                        // when no slot is due; when one is, the flush already did this.
+                        self.lag_service().await;
+                    }
+                    self.housekeeping().await?;
+                }
+            }
+            // The round is over, so this instance has no stream: the gauge goes to 0 here, ahead of
+            // the report below that names the reason — the same rule `Metrics::set_and_report`
+            // carries (#437): a record of a dead stream must never run while `/metrics` still
+            // answers `streaming`. The three arms that logged their own verdict published this
+            // first; this is the fallback for the ends whose line is the report below (an
+            // undecodable event) and for the ends that need no line at all (a shutdown).
+            // Idempotent, and off the event path: once per round, never per event.
+            Metrics::set(&self.metrics.gauges.streaming, 0);
+            // Why the round ended (A-02): one counter per reason, so `/metrics` separates a
+            // source that keeps cutting the stream from a reader stuck on one event; the stuck
+            // position named once rather than once per retry; and the backoff for a reader that
+            // would otherwise spin on one undecodable event. Counted per round, never per event.
+            // Where the next round reads from, taken here — once per round, never per event — so
+            // that the report below keys the stuck place on the one position this round and the
+            // next agree on (it goes to `pos` a few lines down, see there why that is the key).
+            let resume = self.boundary.to_position();
+            let streak = match end {
+                Some(StreamEnd::Undecodable) => {
+                    Metrics::add(&self.metrics.events_undecodable, 1);
+                    Metrics::add(&self.metrics.stream_reconnect_undecodable, 1);
+                    // The round's resume boundary, not `reader.position()`: that one is "after the
+                    // last event read", and a flush that ran while this round worked the queue read
+                    // ahead past the refused event into `drained` (see `flush_draining`) — the
+                    // position-persist flush does exactly this whenever the reconnect before it was
+                    // slow enough to land inside a round. Naming it made one stuck place two
+                    // positions: the round with such a flush printed the line again and restarted
+                    // the ladder, so a reader stuck on one event was visible only when the machine
+                    // was slow (#449's shard-B red). The boundary cannot drift while the reader is
+                    // stuck: the refused transaction never commits, so every round that comes back
+                    // to it ends at the same boundary. And a real undecodable event never needs the
+                    // guard at all — its `Err` closes the read-ahead (`Drained::open`), so the
+                    // reader stops at the bad event and the two positions cannot part; only the
+                    // test hook, which refuses an item as it is *popped*, can leave the queue full
+                    // past it.
+                    if stuck_at.as_ref() == Some(&resume) {
+                        stuck_streak = stuck_streak.saturating_add(1);
+                    } else {
+                        // Named once per position: another round at the same place says nothing
+                        // new, and the counter is what grows. The decoder's own words ride along:
+                        // the position alone does not tell an operator what to do, and what the
+                        // refused event says (a server switch to turn off, a build to replace) is
+                        // said once here instead of once per round of the backoff. `read_to` keeps
+                        // the reader's own position for the operator: how far it got before
+                        // refusing, which on a stuck queue is ahead of where it will resume.
+                        let total = Metrics::get(&self.metrics.stream_reconnect_undecodable);
+                        let detail = end_detail
+                            .as_deref()
+                            .unwrap_or("the reader refused the event it read");
+                        error!(
+                            position = %resume,
+                            read_to = %reader.position(),
+                            "binlog event cannot be decoded; the reader stays here and backs off \
+                             like a failed connect ({total} reconnects at this position so far): \
+                             {detail}"
+                        );
+                        stuck_at = Some(resume.clone());
+                        stuck_streak = 1;
+                    }
+                    stuck_streak
+                }
+                Some(StreamEnd::Transient) => {
+                    Metrics::add(&self.metrics.stream_reconnect_transient, 1);
+                    0
+                }
+                Some(StreamEnd::Closed) => {
+                    Metrics::add(&self.metrics.stream_reconnect_closed, 1);
+                    0
+                }
+                Some(StreamEnd::Silence) => {
+                    Metrics::add(&self.metrics.stream_reconnect_silence, 1);
+                    0
+                }
+                None => 0,
+            };
+            if streak == 0 {
+                // Any other round, or another event, starts the ladder again.
+                stuck_at = None;
+                stuck_streak = 0;
+            }
+            // Nothing is being read until the next connection is up: a view keeps its last
+            // applied timestamp, so its lag grows from here (review O-01) rather than sticking at
+            // the last published value.
+            self.clock.reading = false;
+            self.clock.at_head = false;
+            let _ = reader.close().await;
+            // Changes of a partially read transaction are kept: re-applying them is harmless.
+            // Its TABLE_MAPs and XA rows are read again from the boundary.
+            self.in_txn = false;
+            self.table_ids.clear();
+            self.xa_current = None;
+            self.txn_foreign = false;
+            // The same value the report above keyed on: the next round reads from here, so a
+            // reader stuck on one event names one position, round after round.
+            pos = resume;
+            // A stream that fails right after connecting backs off like a failed connect; a
+            // reader stuck on one event follows the same ladder (A-02, see `stream_pause`).
+            let pause = stream_pause(end, delivered, streak);
+            self.metrics.beat();
+            tokio::select! {
+                _ = tokio::time::sleep(pause) => {}
+                _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
+            }
+        }
+        if !self.in_txn {
+            if let Err(e) = self.flush().await {
+                debug!("final flush at shutdown: {e:#}");
+            }
+        }
+        // The row's last word, and it has to be the WHOLE cursor. Every save the loop takes is
+        // priced: rewriting a `binlog_cursor` whose set has grown to tens of kilobytes may wait for
+        // a cheaper moment, because it is a statement the data path waits on and every view pays
+        // for it. At this point there is no data path left to protect — the reader is closed, the
+        // reconnect loop is over, the final flush has landed — while the next process to start under
+        // this instance id builds its resume out of exactly this row. A set the run knew and did not
+        // write here is a restart that anchors on file/pos over transactions this run consumed, and
+        // the rule that forbids publishing a position ahead of its set (`pair_publishes_the_rows_set`,
+        // #347) leaves no cheaper answer: the set goes, or the whole cursor waits.
+        // CI's mysql97 leg is the case this is for: `bytes=75114 cost_ms=84868 budget_ms=60000
+        // bound_ms=6000` priced one rewrite out of a 220 ms run (the sample the price extrapolated
+        // from was a 21-byte cursor written in 23 ms), the bound that is supposed to end a hold could
+        // not fire inside the run, and the row was left without its `[g=…]` —
+        // `lifecycle_setup_refuses_and_migrates_a_narrow_cursor_column` red. The startup save is
+        // already forced for the same reason (`persist_position(true)` in the start path); this is
+        // its other end. `persist_position` keeps its own leadership gate, so a fenced instance
+        // still writes nothing, and it saves at `save_floor_of`, so nothing ahead of pending work
+        // is published.
+        if let Err(e) = self.persist_position(true).await {
+            warn!("the cursor save at shutdown failed: {e:#}");
+        }
+        if let Some(sup) = &self.sup {
+            sup.disconnect().await;
+        }
+        for s in &self.slots {
+            if let Some(n) = &s.next {
+                n.task.abort();
+            }
+        }
+        // The loop is over: stop beating and close the lock session, so the named lock goes here
+        // and now rather than making whoever starts the next instance wait for our lease.
+        self.lock_task.stop();
+        info!("stopped");
+        Ok(())
+    }
+
+    /// ER 1236 from the dump thread (except a duplicate server id): the position cannot be
+    /// read on this server (purged, past the end of a file, inside an event after a failover
+    /// or RESET MASTER). Handled like a purged binlog (LAZYVIEW_ON_MISSING_BINLOG).
+    pub(super) fn binlog_unusable(e: &anyhow::Error) -> bool {
+        binlog::is_missing_binlog(e)
+            || (server_code(e) == Some(1236) && !binlog::is_duplicate_server_id(e))
+    }
+
+    /// Whether the saved cursor (where the next start resumes) is verifiably no longer served
+    /// by the source: a lost slot. A failed question counts as not lost.
+    pub(super) async fn saved_cursor_gone(&mut self) -> bool {
+        let Ok(Some(saved)) =
+            meta::load_position(&mut self.meta, &self.cfg.instance_id, self.flavor).await
+        else {
+            return false;
+        };
+        matches!(source::can_resume(&mut self.src, &saved).await, Ok(false))
+    }
+
+    /// The resume point the stream asked for is no longer served: a lost slot. On a source
+    /// that drops them on its own ([`SourceCaps::cursor_purgeable`]) this is an expected event and
+    /// `LAZYVIEW_ON_MISSING_BINLOG` decides what it costs; on one that does not, nothing policy-wise
+    /// explains it and only a fail is honest.
+    pub(super) async fn on_missing_binlog(&mut self, e: &anyhow::Error) -> Result<()> {
+        if !self.caps.cursor_purgeable {
+            bail!(
+                "resume point {} is no longer served by a source that does not lose them: {e:#}",
+                self.boundary
+            );
+        }
+        match self.cfg.on_missing_binlog {
+            MissingBinlog::Fail => {
+                let msg = format!(
+                    "binlog position {} is no longer available: {e:#}",
+                    self.boundary
+                );
+                // 1236 also carries dump errors that leave the position readable: only a saved
+                // file that is verifiably gone marks the views; otherwise the next start resumes.
+                if self.saved_cursor_gone().await {
+                    self.mark_unusable(&msg).await;
+                }
+                Err(anyhow!(msg))
+            }
+            MissingBinlog::Rebuild => {
+                warn!(
+                    "binlog position {} purged; rebuilding all views",
+                    self.boundary
+                );
+                self.boundary = Cursor::from_position(
+                    self.flavor,
+                    &binlog::current_position(&mut self.src).await?,
+                );
+                // A rebuild anchors at the snapshot: the consumed set restarts from there
+                // (resuming by an older set would claim transactions the rebuild covers). The
+                // seed is the state this server reports now — read after the new boundary —
+                // held off saves and dumps by its high-water mark until the stream delivers
+                // everything it over-claims (same race, same gate as the start seeding). The
+                // XA gap that barred the dump belonged to the old anchor: the snapshot covers
+                // that transaction too, so the bar goes away with the re-anchor.
+                self.executed = source::mysql::GtidSet::new();
+                self.executed_text = None;
+                self.executed_dirty = true;
+                self.gtid_seed_hiw = None;
+                // The re-anchor is a fresh start at the snapshot, so the old run's verdict on
+                // the seed goes with the old anchor: the seed read below is taken after the new
+                // boundary and judged again by the same rule.
+                self.gtid_seed_unproven = false;
+                self.xa_gap_no_gtid_dump = false;
+                let st = binlog::gtid_state(&mut self.src).await?;
+                if let Some(g) = st.executed.as_deref().filter(|g| !g.is_empty()) {
+                    let seed = source::parse_set(self.flavor, g);
+                    let hiw = binlog::current_position(&mut self.src).await?;
+                    self.executed = seed;
+                    self.executed_text = None;
+                    self.executed_dirty = true;
+                    self.gtid_seed_hiw = Some(hiw);
+                }
+                let ids: Vec<u64> = self.slots.iter().map(|s| s.def_id).collect();
+                for id in ids {
+                    self.schedule_replan(id, false, false);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Handles one item the reader produced.
+    ///
+    /// `&mut reader` (#492): the TABLE_MAP and DDL arms reconcile and drop the reader's image
+    /// memo, and they are its only writers. Each asks the catalog first and applies the answer,
+    /// so no borrow of the reader spans an `await` and this future stays `Send` for an embedder
+    /// that spawns it; the reads a rows event makes (`rows`, `image_map`, `image_map_shape`) are
+    /// still `&self`, so nothing on that path gained a borrow flag or an atomic.
+    pub(super) async fn on_item(&mut self, reader: &mut BinlogReader, item: Item) -> Result<()> {
+        // Freshness (review O-01): the head moves only on rows of a table a view reads (stamped
+        // in the `Rows` arm below, where the routing lookup already happened): the views chase
+        // changes to the tables they read, so everything else — the engine's own pen (its meta
+        // tables, and the materialized tables it writes, which no view reads unless it is
+        // chained and then routes) and the events that only carry shape or boundaries (query,
+        // gtid, commit, XA) — is like the artificial events that open a stream and leaves the
+        // head where the last change a view cares about put it. Stamping every item instead let
+        // the engine's own per-flush `persist_position` put the head at "now": a view caught up
+        // over a stale backlog read 0 (ruling 1 broken during a backlog), and an idle engine
+        // flickered 1 s between its own write and the next heartbeat (acceptance criterion 1
+        // broken). Only a heartbeat calls the stream at the head: the server sends one when its
+        // dump has nothing left to send. Cost (owner rule): two integer stores, and only on
+        // rows events of tables a view reads — strictly fewer than before, no new lookup.
+        if matches!(item, Item::Heartbeat) {
+            // The payload's position is where the server's dump stood; the stream is at its
+            // head only if the views have applied to exactly there, outside a transaction (the
+            // server drains its socket at once, so a backlog may still sit in the read buffer
+            // while it heartbeats). Either way the heartbeat is the last moment the server was
+            // known empty: a view with nothing read yet ages from here, not from the epoch.
+            let head = reader.heartbeat_head();
+            let applied = self.boundary.to_position();
+            // The payload equality proves the head when the server's payload matches what the
+            // views applied; the position equality does the same when the payload cannot be
+            // trusted (some servers/flavors deliver the dump-empty heartbeat without a payload
+            // position we can match): everything this connection has read is committed, the
+            // queue is empty (the zero branch's `pending_read`), so nothing sits unread between
+            // the applied position and the head the heartbeat just proved.
+            self.clock.at_head = !self.in_txn
+                && ((head != 0 && applied.pos == head && applied.file == reader.position().file)
+                    || applied == *reader.position());
+            self.clock.head_ts = self.clock.now();
+        }
+        match item {
+            Item::Gtid { gtid } => {
+                // Once per transaction (the GTID event opens every one). The set is not
+                // touched here — the number joins it only when the transaction's commit event
+                // proves it fully read (`end_txn`, ruling 6's cost note: no merge, no render,
+                // no set-string rebuild on this path; the one new cost per transaction is a
+                // ~50-byte String clone because both `last_gtid` and the pending slot need
+                // the text).
+                self.pending_gtid = Some(gtid.clone());
+                self.last_gtid = Some(gtid);
+                self.in_txn = true;
+            }
+            Item::TableMap {
+                table_id,
+                schema,
+                table,
+                columns,
+            } => {
+                self.in_txn = true;
+                let key = (schema, table);
+                if !self.readahead.is_empty() {
+                    if let Some(seen) = self.readahead.get_mut(&key) {
+                        *seen = true;
+                    }
+                }
+                // Our own tables: the commit fence's rows are not a foreign change, and no view
+                // reads them. The definitions table counts as ours for this even where the
+                // service may only read it (the schema follows `LAZYVIEW_DEFINITIONS_DATABASE`).
+                // R3 cost (guard #320, finding 3): one shared decision from the two comparisons
+                // this branch chain already made — a foreign table's map pays the two
+                // short-circuiting `key.0` compares the chain did before the definitions split
+                // (each of the two `if`s made one), and the pair `(defs_schema, DEFS)`, which
+                // the remembered-without-a-route test below already compared, is compared once
+                // here and reused, not twice per event. No comparison is added on this path.
+                let on_schema = key.0 == self.schema;
+                let own_defs = key == self.own_defs;
+                if !(own_defs
+                    || (on_schema
+                        && (key.1 == meta::STATUS
+                            || key.1 == meta::STATE
+                            || key.1 == mysql::table())))
+                {
+                    self.txn_foreign = true;
+                }
+                // The definitions table and the commit fence's table are ours: no view reads
+                // them, both are remembered without a route.
+                if own_defs || (on_schema && key.1 == mysql::table()) {
+                    self.table_ids.insert(table_id, (key, None, None, None));
+                    return Ok(());
+                }
+                let route = match self.routes.get(&key).cloned() {
+                    Some(r) => Some(self.check_shapes(&key, r, columns).await),
+                    None => None,
+                };
+                // What a row image of this table must carry for its feeds (review C-02), fixed
+                // for this TABLE_MAP together with the route: never recomputed per event.
+                let need = self.route_need.get(&key).cloned();
+                // Core targets: this table as the core's consumer sees it; an occurrence
+                // planned for another column count re-plans its view (as `check_shapes` does
+                // for outdated plans on routes).
+                let probe = self.dedup.core.source(&key, Some(columns as usize));
+                let mut src = probe.clone();
+                if let Some(s) = &probe {
+                    let mut keep_a = false;
+                    let mut delivered = false;
+                    for t in self.dedup.core.mismatched(s) {
+                        let Some(id) = self.dedup.def_of(t) else {
+                            continue;
+                        };
+                        let p = self
+                            .slots
+                            .iter()
+                            .find(|sl| sl.def_id == id)
+                            .and_then(|sl| sl.live.as_ref())
+                            .filter(|l| !l.frozen)
+                            .map(|l| l.plan.clone());
+                        let Some(p) = p else {
+                            continue;
+                        };
+                        let want = p
+                            .aliases
+                            .iter()
+                            .find(|a| a.table.schema == key.0 && a.table.name == key.1)
+                            .map(|a| a.table.columns.len())
+                            .or_else(|| {
+                                p.cascades
+                                    .iter()
+                                    .find(|c| c.parent.schema == key.0 && c.parent.name == key.1)
+                                    .map(|c| c.parent.columns.len())
+                            })
+                            .or_else(|| {
+                                p.cascades
+                                    .iter()
+                                    .find(|c| c.child == key)
+                                    .map(|c| c.child_table.columns.len())
+                            })
+                            .or_else(|| {
+                                p.tables
+                                    .iter()
+                                    .position(|t| *t == key)
+                                    .and_then(|ti| p.table_columns[ti].as_ref().map(Vec::len))
+                            });
+                        let current = self.current_columns(&key, columns).await;
+                        if want.is_some_and(|n| Some(n) != current)
+                            && !self.replan.contains_key(&id)
+                        {
+                            warn!(table = %key.1, "table definition differs from the view's plan; re-planning");
+                            self.schedule_replan(id, true, false);
+                        }
+                        if self.dedup.replacing(id) {
+                            let prefix = self.core_hold_prefix(id);
+                            if prefix {
+                                // A held equal-shape replace whose registered occurrences,
+                                // cascades and maps all read a positional prefix of the live
+                                // layout (columns added or dropped outside the reads): the old
+                                // registered reads still land on the same columns of this map's
+                                // rows, so (a) keeps the view - fed through a source with no
+                                // column-count skip (`None`: any shape).
+                                keep_a = true;
+                            } else if self.in_txn {
+                                // Mid-transaction the queue may hold this transaction's own
+                                // items: only a fenced flush may apply them. The (b) cache
+                                // takes the view over until the shape settles, and it is
+                                // rebuilt from the source.
+                                if self.dedup.mark_shape_stale(id) {
+                                    self.core_shape_routes = true;
+                                    if let Some(l) = self
+                                        .slots
+                                        .iter_mut()
+                                        .find(|sl| sl.def_id == id)
+                                        .and_then(|sl| sl.live.as_mut())
+                                        .filter(|l| !l.frozen)
+                                    {
+                                        l.dirty.rebuild = true;
+                                        if l.since.is_none() {
+                                            let b = self.boundary.to_position();
+                                            l.since = Some(b);
+                                        }
+                                    }
+                                }
+                            } else {
+                                // The registered reads would index moved columns: this map's
+                                // rows must not go to the core until the replace is delivered.
+                                // The queue holds only rows fed before the DDL - applicable
+                                // under the old plan - so run the jobs and deliver now (the
+                                // drain loop feeds no rows meanwhile), then this map's rows
+                                // flow to the core under the new registration. Nothing is
+                                // lost, so no rebuild.
+                                self.flush_dedup().await;
+                                let mut synced = self.dedup.advance_replacements();
+                                self.restore_lost_caches(&mut synced);
+                                self.move_core_caches(&synced);
+                                delivered = !synced.replaced.is_empty();
+                                if self.dedup.replacing(id) {
+                                    // Jobs in retry hold keep the queue: the rows would skip
+                                    // both writers - (b) takes the view over and it is rebuilt
+                                    // from the source.
+                                    if self.dedup.mark_shape_stale(id) {
+                                        self.core_shape_routes = true;
+                                        if let Some(l) = self
+                                            .slots
+                                            .iter_mut()
+                                            .find(|sl| sl.def_id == id)
+                                            .and_then(|sl| sl.live.as_mut())
+                                            .filter(|l| !l.frozen)
+                                        {
+                                            l.dirty.rebuild = true;
+                                            if l.since.is_none() {
+                                                let b = self.boundary.to_position();
+                                                l.since = Some(b);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if keep_a {
+                        src = self.dedup.core.source(&key, None);
+                    } else if delivered {
+                        // The replace landed: this map's count is the registered one now.
+                        src = self.dedup.core.source(&key, Some(columns as usize));
+                    }
+                }
+                // C-01 (#7): reconcile this table's image layouts against the
+                // catalog — cold path, once per (table, layout): the reader turns
+                // image slots into catalog ordinals for every slot-indexed reader
+                // (`accumulate::value_at` and friends). The TABLE_MAP of every
+                // later transaction of an unchanged table hits the reader's memo
+                // and passes here without the catalog lookup or a rebuild (R3):
+                // only a DDL (which drops the entry) or a new table-map shape
+                // reaches the catalog again. A table no view reads gets no
+                // map (identity), and the core never reads one it cannot index:
+                // `Dedup::layout_refusal` keeps a plan that reads past a generated
+                // column on the viewplan executor, which maps its images.
+                // Only a server measured to compact an image owes a reconciliation:
+                // where every layout is the catalog (the MySQL family, and every
+                // MariaDB release not measured to write base-only images,
+                // `source::image_layouts`) the reader stays main's positional reader —
+                // no catalog lookup, no memo — and a short image is the C-02 guard's
+                // and #321's question, as it always was, except the base-only layout
+                // such a release is not measured to write, which the guard refuses
+                // (`Self::event_refused`). One slice test of at most three entries.
+                if (route.is_some() || src.is_some())
+                    && self.image_layouts.iter().any(|&s| s != source::Skip::None)
+                    && !reader.image_maps_reconciled(&key, columns)
+                {
+                    // #492: the catalog question is asked and answered with no borrow of the
+                    // reader held, and only its answer is applied below, through `&mut reader`
+                    // at this boundary. The reader borrow therefore never spans an `await` — the
+                    // shape an embedder needs: lazy-wire-fire spawns `engine::run`, and that
+                    // future is `Send` only while the reader is `Sync` and nothing is held
+                    // mutably across a suspension point (see the assertion in `binlog::stream`).
+                    // A plain memo field has no other way to be written, and the per-event reads
+                    // — `image_map`, and the fast-path check just above — stay `&self`.
+                    let cands = self.image_layouts;
+                    // #498: a table with no catalog and a catalog that failed to answer are two
+                    // answers here — both refuse the table's rows rather than guess them — but
+                    // only the second is a fault that owes the operator a reason. The
+                    // reconciliation sits at the TABLE_MAP boundary, and a poisoned table re-asks
+                    // the catalog at every TABLE_MAP of the table (its sentinel shape keeps it out
+                    // of `image_maps_reconciled`, so its rows keep arriving and re-enter here): an
+                    // Err logged on sight would emit one line per transaction. The WARN is
+                    // therefore latched once per (table, error kind) by [`CatalogFailures`], never
+                    // per event, and a ROWS event pays nothing for it — the rows path never asks
+                    // the catalog, it reads the reader's memo, which answers a poisoned table
+                    // `Refused` and is refused once per (table, shape) by `Self::drop_unreadable`.
+                    match self.table_info(&key).await {
+                        Ok(info) => {
+                            // The catalog answered — the table is there, or is genuinely gone — so
+                            // a later outage of this table is a fresh question: re-arm its latch.
+                            self.catalog_failures.answered(&key);
+                            match info {
+                                Some(info) => {
+                                    if let Err(e) =
+                                        reader.set_image_maps(key.clone(), &info, columns, cands)
+                                    {
+                                        warn!(
+                                            "row image map for `{}`.`{}` refused: {e} (issue #7): its rows \
+                                           events are refused until the table reconciles",
+                                            key.0, key.1
+                                        );
+                                    }
+                                }
+                                None => reader.poison_image_maps(key.clone()),
+                            }
+                        }
+                        // The catalog itself failed to answer (a connection reset, a permission
+                        // denial, a timeout). Name the reason once per (table, error kind), then
+                        // poison as the plain absent-table case always did — no retry change, and
+                        // the refusal is unconditional: the rows are refused whether or not this
+                        // kind has been named before.
+                        Err(e) => {
+                            self.catalog_failures.report(&key, &format!("{e:#}"));
+                            reader.poison_image_maps(key.clone());
+                        }
+                    }
+                }
+                self.table_ids.insert(table_id, (key, route, src, need));
+            }
+            Item::Rows {
+                table_id,
+                kind,
+                event,
+            } => {
+                self.in_txn = true;
+                let Some((key, route, src, need)) = self.table_ids.get(&table_id).cloned() else {
+                    return Ok(());
+                };
+                // The table id was resolved once by its TABLE_MAP (which decided ours-ness
+                // against the same precomputed pair); one tuple compare on this path, the same
+                // the rows branch made before the definitions split (R3, guard #320).
+                if key == self.own_defs {
+                    self.defs_dirty = true;
+                    self.first_dirty.get_or_insert_with(Instant::now);
+                    return Ok(());
+                }
+                if key.0 == self.schema && key.1 == meta::STATE {
+                    // A state row deleted by hand is written back (see `restore_state_rows`).
+                    if kind == binlog::RowsKind::Delete {
+                        self.state_check = true;
+                        self.first_dirty.get_or_insert_with(Instant::now);
+                    }
+                    return Ok(());
+                }
+                let own =
+                    key.0 == self.schema && (key.1 == meta::STATUS || key.1 == mysql::table());
+                // The rows of a table no view reads are kept only while one prepared
+                // transaction's budget of them lasts (`Config::mem.xa_hold_bytes`, a share of
+                // the total of [`crate::mem`], 256 MiB where there is no container limit): past
+                // it they are dropped, and only a view defined while the transaction was
+                // prepared and reads such a table is then rebuilt. The rows of a table a view
+                // does read are always kept: they are the transaction's own changes, and
+                // dropping them would cost every live view a rebuild.
+                let keep_unrouted = !own
+                    && self
+                        .xa_current
+                        .as_ref()
+                        .is_some_and(|(_, xa)| xa.bytes <= self.cfg.mem.xa_hold_bytes);
+                if route.is_none() && src.is_none() {
+                    // No view reads it now; one defined while this transaction is prepared may.
+                    // Keep its rows so `xa_committed` can feed that view instead of rebuilding it
+                    // (owner rule), up to one prepared transaction's budget of kept rows.
+                    // Review C-02: an image that is not full is never kept. Its values are
+                    // positional and which columns that future view would read is not known yet,
+                    // so it must not be fed compacted ones later: the table joins the rows-dropped
+                    // path and `xa_committed` refreshes a view defined on it from the source.
+                    let short = keep_unrouted && !Self::image_full(&event);
+                    if short {
+                        let at = self.boundary.to_position();
+                        Self::count_short_image(&self.metrics, &key, kind, &at);
+                    }
+                    if let Some((_, xa)) = self.xa_current.as_mut() {
+                        if keep_unrouted && !short {
+                            let rows = reader.rows(table_id, &event)?;
+                            xa.bytes += rows.len() * KEY_BYTES;
+                            xa.rows
+                                .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
+                        } else {
+                            xa.other_tables.insert(key);
+                        }
+                    }
+                    return Ok(());
+                }
+                // Freshness (review O-01, ruling 1): rows of a table a view reads — as a route
+                // or as the core's consumer, the two `None` arms above returned every other
+                // table. This is the newest change handed to the views and (once) the oldest
+                // this connection has read; the non-zero branch of `lag` ages both against the
+                // source's clock, and only a heartbeat may call the stream at the head again.
+                let ts = u64::from(event.header().timestamp());
+                if ts != 0 {
+                    if self.clock.fed_ts == 0 {
+                        self.clock.gap_ts = ts;
+                    }
+                    self.clock.fed_ts = ts;
+                }
+                self.clock.at_head = false;
+                // Telemetry (agreement §3): the source transaction this row event was read under,
+                // remembered per view it marks; those become the span LINKS of the view's refresh
+                // span (N transactions merge into one delivery, so links and never parents). The
+                // core's own consumers have no slot to name here — the engine would need a lookup
+                // the event path does not do — so their transactions are linked by the batch, from
+                // the flush span (`CORE_SLOT`). Off, `tx_parent()` is `None` and this is the whole
+                // cost: no map entry, no `Vec`, nothing per entry (`tests/otel_off_free.rs`).
+                if let Some(p) = reader.tx_parent() {
+                    if let Some(route) = &route {
+                        for r in route.iter() {
+                            self.otel_note_link(r.slot, p);
+                        }
+                    }
+                    if src.is_some() {
+                        self.otel_note_link(OTEL_CORE, p);
+                    }
+                }
+                let since = self.boundary.to_position();
+                if let Some(route) = &route {
+                    self.mark_any(route, &since);
+                }
+                let need_rows = self.xa_current.is_some()
+                    || src.is_some()
+                    || route
+                        .as_ref()
+                        .is_some_and(|rt| rt.iter().any(|r| r.kind != RouteKind::Any));
+                if !need_rows {
+                    return Ok(());
+                }
+                // Review C-02: the event's present-column bitmaps against the set this table's
+                // feeds read — precomputed at route build, tested once per event (one pass of
+                // the two bitmaps, no row decode; the common full image passes without a
+                // marking). A needed real column left out means every positional read of the
+                // image would land on another column's value: nothing of this event is applied.
+                if let Some(nd) = &need {
+                    if Self::event_short(&event, nd) {
+                        if Self::event_refused(&event, nd) {
+                            // C-01 (#7): the base-only layout of a release not measured to write
+                            // it (`source::refused_layout`): the image map's refusal, once per
+                            // table and shape — never a positional read, never the per-event
+                            // whole-view refresh below.
+                            let why = format!(
+                                "a {} image leaves out the table's generated columns (STORED \
+                                 included), a layout this server ({}) is not measured to write \
+                                 (issue #7, `source::image_layouts`)",
+                                rows_kind_name(kind),
+                                self.server_version
+                            );
+                            self.drop_unreadable(reader, &key, &why, Level::ERROR, &since);
+                        } else {
+                            self.note_short_image(
+                                reader,
+                                table_id,
+                                &event,
+                                kind,
+                                &key,
+                                nd,
+                                route.as_ref().map(|r| r.as_slice()),
+                                &since,
+                            )?;
+                        }
+                        if let Some((_, xa)) = self.xa_current.as_mut() {
+                            // The compacted rows must not be re-fed at COMMIT either (above).
+                            xa.other_tables.insert(key);
+                        }
+                        return Ok(());
+                    }
+                }
+                let rows = reader.rows(table_id, &event)?;
+                // C-01 (#7): resolve the image layout once per rows event; an image of a
+                // width no layout the server can log has is never read by guessed positions
+                // — by either executor, since both would be wrong — and the views that read
+                // the table re-read their source rather than lose the change: once per
+                // (table, reconciled shape), not once per event (see `Self::drop_unreadable`).
+                let image = if route.is_some() || src.is_some() {
+                    match Self::rows_image(reader, &key, &rows) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            self.drop_unreadable(reader, &key, &e.to_string(), Level::WARN, &since);
+                            if let Some((_, xa)) = self.xa_current.as_mut() {
+                                // The buffered rows must not be re-fed at COMMIT either.
+                                xa.other_tables.insert(key.clone());
+                            }
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(route) = &route {
+                    self.feed_rows(route, &rows, image.as_ref(), &since);
+                }
+                if let Some(s) = &src {
+                    self.feed_core(s, &rows, None, route.is_none());
+                }
+                if let Some((_, xa)) = self.xa_current.as_mut() {
+                    xa.rows
+                        .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
+                }
+            }
+            Item::XaStart { xid } => {
+                self.in_txn = true;
+                self.in_xa_txn = true;
+                self.xa_current = Some((
+                    xid,
+                    XaTxn {
+                        start: self.boundary.clone(),
+                        rows: Vec::new(),
+                        bytes: 0,
+                        other_tables: HashSet::new(),
+                        prepared_at: Instant::now(),
+                        unpinned: false,
+                        // The GTID of the prepared body belongs to the XA transaction, not to
+                        // the ordinary end-of-transaction merge: it waits here until the
+                        // transaction is resolved (XA COMMIT, XA ROLLBACK, or the ONE PHASE
+                        // commit that ends it right away).
+                        gtid: self.pending_gtid.take(),
+                    },
+                ));
+            }
+            Item::XaPrepare { xid, pos } => {
+                // Prepared rows become visible only at XA COMMIT: keep them to feed again then.
+                self.end_txn(pos);
+                if let Some((x, mut xa)) = self.xa_current.take() {
+                    let key = if x == xid { x } else { xid };
+                    xa.prepared_at = Instant::now();
+                    self.xa_pending.insert(key, xa);
+                }
+                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.after_boundary();
+            }
+            Item::XaEnd { xid, commit, pos } => {
+                // The XA COMMIT / XA ROLLBACK is a transaction of its own: its GTID event opened
+                // it and this event ends it, so `end_txn` merges that number like any commit's
+                // (#319). Kept out, the set the visibility fence waits on (`fence`, the MySQL
+                // family's `WAIT_FOR_EXECUTED_GTID_SET`) lacked it: the server logs an XA COMMIT
+                // before InnoDB makes it visible, the wait returned at once, and a flush that
+                // ended on the commit read its rows as they were before it.
+                match self.xa_pending.remove(&xid) {
+                    Some(mut xa) => {
+                        // The prepared body is resolved either way, so its number joins the set
+                        // too, a rollback's as well. Left out, a GTID dump re-sends that body
+                        // without the rollback that resolved it, and the re-read prepare holds
+                        // every later save back as an open XA transaction.
+                        if let Some(g) = xa.gtid.take() {
+                            self.consume_gtid(&g);
+                        }
+                        if commit {
+                            // Fed before this commit's boundary (`end_txn` below): the dedup core
+                            // releases what a transaction touched when it ends. Fed after it, the
+                            // rows waited for the next transaction to end, which an idle source
+                            // never sends: the view never showed the commit and the position it
+                            // reports stayed pinned at the transaction's start (#319).
+                            self.xa_committed(reader, &xid, xa)?;
+                        }
+                        self.end_txn(pos);
+                    }
+                    None if commit => {
+                        let before = self.end_txn(pos);
+                        // Its prepared body is one the consumed set cannot name (this run never
+                        // read it): the stream anchors on file and position from here (a GTID
+                        // dump on that set would re-send the body on every connect).
+                        self.xa_gap_no_gtid_dump = true;
+                        if self.stream_by_gtid && self.xa_orphan_rollback {
+                            // The dump's own artifact, not a failover: the server does not
+                            // redeliver the body of a transaction it logged prepared before
+                            // this connect, so over a GTID dump the COMMIT alone can reach a
+                            // run that never saw the PREPARE. Answer with a position re-read,
+                            // not with rebuilds: the saved position never passes an open XA
+                            // PREPARE (the pins hold it), so from there the PREPARE comes back
+                            // and this commit is attributed — no view is rebuilt, the rows are
+                            // fed as the transaction's own. The sticky flag above keeps the set
+                            // off every later save and dump. (Cost note: one extra reconnect,
+                            // once per run; the second orphan keeps the rebuild rule.)
+                            info!(%xid, "an XA COMMIT arrived without its prepared transaction over a GTID dump; re-reading the stream by position");
+                            self.xa_orphan_rollback = false;
+                            self.boundary = self.persisted.clone();
+                            self.xa_orphan_reconnect = true;
+                            return Ok(());
+                        }
+                        // Prepared before the position we resumed from (positions are never
+                        // saved past an open XA PREPARE unless it stayed unresolved for longer
+                        // than XA_PIN_MAX): its rows are unknown here. They became visible to
+                        // a read only at this commit — after the run's start snapshot — so
+                        // the same whole-view refresh `accumulate::mark_all` gives the #167
+                        // gap window is exact: `refresh` reads the source once and applies it
+                        // in place (the Global and the unit branches). An incremental view
+                        // never falls back to a rebuild here; a `Mode::Full` view still
+                        // rebuilds, which is what a full mode is by definition.
+                        // Cold path (one unknown commit): nothing added per binlog event, no
+                        // allocation on the hot path; one counter add per view per commit.
+                        warn!(%xid, "XA COMMIT for a transaction prepared before this run; refreshing all views");
+                        for s in self.slots.iter_mut() {
+                            for (d, since) in s
+                                .live
+                                .iter_mut()
+                                .map(|l| (&mut l.dirty, &mut l.since))
+                                .chain(s.next.iter_mut().map(|n| (&mut n.dirty, &mut n.since)))
+                            {
+                                d.all = true;
+                                since.get_or_insert_with(|| before.clone());
+                            }
+                            // Once per commit for this view (the tally folds into /stats at
+                            // the next flush), not per live+next buffer, never per event.
+                            if let Some(l) = s.live.as_mut() {
+                                l.dirty.tally.xa_unknown_commits += 1;
+                            }
+                        }
+                        self.first_dirty.get_or_insert_with(Instant::now);
+                    }
+                    None => {
+                        self.end_txn(pos);
+                    }
+                }
+                self.persist_needed = true;
+                self.after_boundary();
+            }
+            Item::Commit { pos } => {
+                self.end_txn(pos);
+                // One-phase XA commits like a normal transaction; its number moved into the
+                // `XaTxn` at XA START, so it joins the consumed set here (#319: dropped with the
+                // `XaTxn`, the fence did not wait for this commit either).
+                if let Some((_, xa)) = self.xa_current.take() {
+                    if let Some(g) = xa.gtid {
+                        self.consume_gtid(&g);
+                    }
+                }
+                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.after_boundary();
+            }
+            Item::Statement { schema, query, pos } => {
+                self.note_statement_dml(&schema, &query, &pos);
+                let before = self.end_txn(pos);
+                self.txn_foreign = false;
+                self.persist_needed = true;
+                let effects = crate::ddl::statement_effects(&query, &schema);
+                let tables = effects.tables;
+                // Two of the six flags decide what a statement means here. A source that logs no
+                // DDL in its stream (`SourceCaps::ddl_in_stream`) has nothing to reconcile a
+                // layout against — its per-flush catalog re-check is where a change of shape is
+                // found — and one whose emptied table arrives as a message of its own
+                // (`SourceCaps::truncate_logged`) is never asked the keyword, because its
+                // statements never name it. This family logs both as QUERY events, so both flags
+                // read `true` and the arm runs exactly as it did; neither is read per row event.
+                if !tables.is_empty() && self.caps.ddl_in_stream {
+                    tracing::trace!(%query, "statement affects tables {tables:?}");
+                    // C-01 (#7): a DDL boundary — a layout reconciled against the
+                    // old catalog must never be applied to the new one; the next
+                    // TABLE_MAP reconciles against the new catalog. A `(db, "*")`
+                    // effect (a dropped or unanalysable database) drops the memo
+                    // entirely, the way `on_tables_changed` clears the catalog.
+                    for t in &tables {
+                        if t.1 == "*" {
+                            reader.forget_all_image_maps();
+                            break;
+                        }
+                        reader.forget_image_maps(t);
+                    }
+                    self.on_tables_changed(&tables, effects.rows_kept, &before)
+                        .await;
+                    if self.caps.truncate_logged
+                        && first_keyword(&query).eq_ignore_ascii_case("TRUNCATE")
+                    {
+                        self.on_view_table_lost(&tables, &before, "truncated");
+                    } else if !effects.dropped.is_empty() {
+                        // Only removed tables: `DROP INDEX … ON t` names `t` but leaves it.
+                        self.on_view_table_lost(&effects.dropped, &before, "dropped");
+                    }
+                }
+                self.after_boundary();
+            }
+            Item::Heartbeat => {
+                // The server sends heartbeats only while it has nothing else to send. Between
+                // transactions, one moves the boundary to the reader's position: on an idle
+                // source the applied and saved position would stay in the previous file after a
+                // binlog rotation (also a server restart). Pending changes still hold the saved
+                // position back (`pending_floor`). Heartbeats are never queued (`Drained::push`),
+                // so the reader has read nothing past this one.
+                let p = reader.position();
+                if !self.in_txn
+                    && self.xa_current.is_none()
+                    && Cursor::from_position(self.flavor, p) > self.boundary
+                {
+                    self.boundary = Cursor::from_position(self.flavor, p);
+                    self.dedup.boundary(p, Instant::now());
+                    self.persist_needed = true;
+                    self.after_boundary();
+                }
+            }
+            Item::Incident { pos } => {
+                warn!(at = %pos, "INCIDENT event in the binlog: the source reports possibly lost changes");
+            }
+            Item::Other => {}
+        }
+        Ok(())
+    }
+
+    /// Review C-03: with `binlog_format=ROW` a QUERY event carries DDL and administrative
+    /// statements only; a DML statement here was logged in statement format, because the
+    /// executing session twisted its `binlog_format` (not our problem that server or user does
+    /// twisting of session — owner). Its rows are not in the stream, so the views reading the
+    /// table stay wrong and `ready` until they are rebuilt: the WARN is what tells the operator.
+    /// One line per table per [`STMT_DML_LOG_INTERVAL`] with the count of the rest, and never
+    /// the statement text — in statement format it carries the row values (F2 S-08). Row events
+    /// never reach the caller's arm, so they pay nothing for this check; the rare statement
+    /// event pays a keyword scan and a map entry.
+    pub(super) fn note_statement_dml(&mut self, schema: &str, query: &str, pos: &Position) {
+        let kw = first_keyword(query);
+        if !["INSERT", "REPLACE", "UPDATE", "DELETE"]
+            .iter()
+            .any(|k| kw.eq_ignore_ascii_case(k))
+        {
+            return;
+        }
+        let kind = kw.to_ascii_uppercase();
+        let table = statement_target_table(query).unwrap_or_else(|| "*".to_owned());
+        Metrics::add(&self.metrics.statement_events_ignored, 1);
+        let now = Instant::now();
+        let e = self
+            .stmt_dml_last
+            .entry((schema.to_owned(), table))
+            .or_insert((None, 0));
+        let Some(count) = stmt_dml_gate(e, now) else {
+            return; // folded into the next line for this table
+        };
+        warn!(
+            kind = %kind,
+            schema = %schema,
+            at = %pos,
+            count,
+            "DML logged in statement format: its rows never reach the stream, the views \
+             reading the table stay stale until they are rebuilt"
+        );
+    }
+
+    /// A transaction boundary at `pos`; returns the previous one. TABLE_MAP ids are re-sent
+    /// for every transaction, so they are forgotten here.
+    pub(super) fn end_txn(&mut self, pos: Position) -> Position {
+        self.in_txn = false;
+        // The commit arrived: the whole transaction was read (the stream is sequential), so
+        // its number joins the consumed set — once per transaction, the in-place fast path of
+        // `mysql::merge_interval`, allocation only for a first-time source id (ruling 6). An
+        // XA transaction's prepared body waits in its `XaTxn` until it is resolved instead.
+        if let Some(g) = self.pending_gtid.take() {
+            if self.in_xa_txn {
+                if let Some((_, xa)) = self.xa_current.as_mut() {
+                    if xa.gtid.is_none() {
+                        xa.gtid = Some(g);
+                    }
+                }
+            } else {
+                self.consume_gtid(&g);
+            }
+        }
+        self.in_xa_txn = false;
+        self.table_ids.clear();
+        self.dedup.boundary(&pos, Instant::now());
+        std::mem::replace(&mut self.boundary, Cursor::from_position(self.flavor, &pos))
+            .to_position()
+    }
+
+    /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
+    pub(super) fn consume_gtid(&mut self, g: &str) {
+        if source::merge_gtid(self.flavor, &mut self.executed, g) {
+            self.executed_dirty = true;
+        }
+    }
+
+    /// C-01 (#7): a rows event whose image cannot be read at all (its width matches no
+    /// layout this server logs, or its table's map was refused): the rows are not applied
+    /// by guessed positions, so the views that read the table have lost that change and
+    /// re-read their source instead — the whole-view refresh an unreadable image earns
+    /// elsewhere. #321's [`crate::cascade::provable_omission`] answers the *provable* half
+    /// of the same fact (an image omitting exactly the VIRTUAL columns) on the identity
+    /// path: a counted `ViewDirty::short_image` plus `Cache::distrust`, throttled WARN;
+    /// this is the unreadable half, where no layout explains the image at all (the two
+    /// reasonings are follow-up #445), and the base-only image of a release not measured to
+    /// write it (`source::refused_layout`, [`Self::event_refused`]; logged as ERROR, `level`).
+    ///
+    /// What it triggers, and what it does not: one decision per `(table, reconciled shape)`
+    /// — a counted `image_refusals`, one throttled WARN, and the versions that read the
+    /// table marked `rebuild`/`all` for their one re-read. The rows of every later refused
+    /// event are still dropped (an image is never read by guessed positions), and that one
+    /// re-read covers them: it reads the source as of the round that takes it, which already
+    /// holds every change the dropped events carried. So a stream of short images of one
+    /// table costs ONE decision, not one per rows event (R1, the owner's rules: nothing added
+    /// per binlog event, an incremental view never falls back to a rebuild per event,
+    /// warnings throttled). The latch is the reader's own — [`ImageRefusals`], keyed on the
+    /// same `shape` the `TableMaps` memo carries — and [`ImageRefusals::release`] clears it
+    /// when the round that owed the re-read begins, so a table *still* refusing after its
+    /// views were re-read earns one more decision instead of being silently believed.
+    ///
+    /// The cases this path is for are the bounded ones: a DDL in flight, or rows replayed
+    /// from before the catalog was read, put an image of the *other* side of the change next
+    /// to a catalog that has moved; the next TABLE_MAP of the table reconciles it (the
+    /// reader's `image_maps_reconciled` fast path) and the table leaves this path. A table
+    /// permanently outside every layout is refused at plan time (`Dedup::layout_refusal`,
+    /// [`crate::exec::Dedup::map_refusal`]) — that keeps such a plan off the path that reads
+    /// images at all; it is not what bounds this path, because the refused table's rows
+    /// events keep arriving whatever any plan decided, and any *other* view reading the same
+    /// table would otherwise pay a WARN and a marking for each of them.
+    pub(super) fn drop_unreadable(
+        &mut self,
+        reader: &BinlogReader,
+        key: &TableRef,
+        why: &str,
+        level: Level,
+        since: &Position,
+    ) {
+        answer_refusal(
+            &mut self.image_refusals,
+            &mut self.slots,
+            &self.metrics,
+            &mut self.first_dirty,
+            key,
+            reader.image_map_shape(key),
+            why,
+            level,
+            since,
+        );
+    }
+
+    /// C-01 (#7): the image layout of one rows event — the slot map of `key`'s table for this
+    /// image's width, or `None` when the image is read by plain positions
+    /// ([`ImageRead::Positional`]: the server never compacts the table's images, or this one
+    /// is as wide as the catalog). `None` is main's path, #321's `carries` and counted short
+    /// image included; a map is handed out only for an image the server compacted. An error —
+    /// never a guess — when the width matches no layout a compacting server logs.
+    pub(super) fn rows_image(
+        reader: &BinlogReader,
+        key: &TableRef,
+        rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
+    ) -> Result<Option<ImageMap>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let width = rows
+            .first()
+            .and_then(|(b, a)| a.as_ref().or(b.as_ref()))
+            .map_or(0, |r| r.len());
+        match reader.image_map(key, width) {
+            ImageRead::Positional => Ok(None),
+            ImageRead::Mapped(m) => Ok(Some(m)),
+            ImageRead::Refused => Err(anyhow!(
+                "row images of `{}`.`{}` ({} columns) match no image layout this server logs \
+                 (issue #7): refusing to read them by guessed positions; the catalog and the \
+                 table's generated columns disagree — the view retries once they reconcile",
+                key.0,
+                key.1,
+                width
+            )),
+        }
+    }
+
+    /// Asks the source its own time (`SELECT UNIX_TIMESTAMP()`), once, and keeps the difference
+    /// to the local clock (review O-01, ruling 1): a view's lag is then source clock minus
+    /// source clock, so an engine whose host clock is off by minutes still reports 0 for a view
+    /// that is caught up, and a view that is behind shows the real distance. One statement per
+    /// (re)connect and per housekeeping tick — never per event, and no new write anywhere. A
+    /// failed question keeps the last offset: the figures ride the previous measurement until
+    /// the next tick, which is what an idle source (lag 0 by construction) and a brief source
+    /// hiccup both allow.
+    pub(super) async fn refresh_source_clock(&mut self) {
+        match self
+            .src
+            .query_first::<i64, _>("SELECT UNIX_TIMESTAMP()")
+            .await
+        {
+            Ok(Some(src_now)) if src_now > 0 => {
+                self.clock.offset = src_now - crate::metrics::unix_now() as i64;
+                self.last_clock = Instant::now();
+            }
+            Ok(_) => {
+                debug!("SELECT UNIX_TIMESTAMP() gave no answer; keeping the source clock offset")
+            }
+            Err(e) => {
+                debug!("asking the source its clock failed: {e:#}; keeping the source clock offset")
+            }
+        }
+    }
+
+    /// Periodic one-line activity summary, the keepalives of the connections the loop owns, the
+    /// `lag_bytes_held` gauge, and the tick that gives a behind target's hold its END (see
+    /// [`lag_retry_due`]: the bound is asked on this tick, not only when a flush happens to run for
+    /// that view). Leadership is not checked here any more (review A-06): the lock's own task beats
+    /// its own session and this reads, for free, what that task published.
+    pub(super) async fn housekeeping(&mut self) -> Result<()> {
+        if self.last_stats.0.elapsed() >= Duration::from_secs(60) {
+            let now = self.metrics.snapshot();
+            let d = now.since(&self.last_stats.1);
+            if d.events > 0 {
+                debug!(
+                    "last 60s: {} binlog events, {} rows ({} irrelevant), {} units refreshed ({} changed), +{}/-{} rows written, {} flushes",
+                    d.events, d.rows_seen, d.rows_skipped, d.units_refreshed, d.units_changed, d.mv_rows_inserted, d.mv_rows_deleted, d.flushes
+                );
+            }
+            self.last_stats = (Instant::now(), now);
+        }
+        if self.last_src_ping.elapsed() >= Duration::from_secs(30) {
+            self.last_src_ping = Instant::now();
+            if self.src.query_drop("DO 1").await.is_err() {
+                self.heal_src().await;
+            }
+        }
+        // Freshness (review O-01): re-measure the source's clock on this cadence (one statement
+        // per tick, next to the ping above, never per event), and hand the per-view counters to
+        // the aggregator even when no flush has run — a view that stops advancing is exactly the
+        // case that has nothing to flush, and its lag has to move (ruling 1: a held reader and a
+        // stuck view show a growing number, not a stale-but-green one).
+        if self.last_clock.elapsed() >= Duration::from_secs(30) {
+            self.refresh_source_clock().await;
+        }
+        if self.last_publish.elapsed() >= Duration::from_secs(STATS_PUBLISH_INTERVAL) {
+            self.last_publish = Instant::now();
+            self.publish_stats();
+        }
+        // The leadership lock is no longer checked from here (review A-06): the lock's own task
+        // beats its own session and publishes what it found, and this is the cheap read of that.
+        // Once per housekeeping tick, never a round-trip on the metadata connection this loop
+        // shares with the catalog and the position writes — and a replaced instance now learns it
+        // within one beat instead of one minute, whether or not the metadata connection answers.
+        if let LeaderState::Fenced(why) = &*self.leader_state.borrow() {
+            bail!("fenced: {why}");
+        }
+        // What the targets that are behind are owed in total is REPORTED here (review R-01): the
+        // gauge, the `lag_over_budget` counter and one warn per crossing. What acts on them is per
+        // target, at the site that consumes one target's keys (`lag_end`, the executor hook
+        // `exec::Dedup::lag_overflow`) — never a pause of the shared reader, which one behind
+        // target may not cause. Cost (guard R3): one pass over the slots' lag entries per tick,
+        // never per event, and it is this pass that publishes `lag_bytes_held`.
+        //
+        // The same tick is what gives the hold its END in the one maintenance mode that has no
+        // other driver for it. `retry_lag` is reached from `refresh_live`, i.e. only while a flush
+        // runs for that view, so in the sequential mode (`LAZYVIEW_SUPERVISOR=off`) a view that goes
+        // quiet while one of its targets is unreachable never asks the bound again: the kept keys
+        // stay, the floor goes on holding the saved position at them, and the bound that must not be
+        // "a wait on a party that may never return" becomes one. Measured on `232c834`: the last
+        // target of `chaos_tgt_lag_never_returns_sheds_one_target` was still undecided at the
+        // scenario's timeout (`due=None ticks=0`) with 7232 B held. The supervised mode is NOT
+        // driven from here: its retries are claimed by `lag_service`, which is what keeps the one
+        // retry per (view, target) that #391 restored, and a second driver starting `retry_lag`
+        // beside a claim is exactly the double retry that fix removed. Only entries whose own retry
+        // time has come drive it, so `retry_at` stays the throttle, and a healthy instance runs no
+        // round-trip here at all. The decisions still come only from `lag_end`, after that target's
+        // own catch-up was attempted and failed (never before).
+        if self.sup.is_none() {
+            for i in lag_retry_due(Instant::now(), &self.slots) {
+                self.retry_lag(i).await;
+            }
+        }
+        // The gauge says HOW MUCH a behind target is owed; this says WHO. The two are the same rows
+        // (`lag_holder_rows`), so a residual is attributable by construction: one debug line per
+        // holder on this tick's cadence (the same one the activity summary uses), never per event and
+        // never per flush, and nothing at all on an instance with nobody behind. Three families print,
+        // because the gauge counts three: an entry in its version's lag map, the group a DETACHED
+        // catch-up took out of that map (`held_at=Claim` — the family that made run 3 of issue #335
+        // read "10 432 B held, 8 288 B named"), and a finished claim waiting for its fold. Each line
+        // also says what the bound already said about that entry (`shed`) and whether what it owes is
+        // the whole view (`owed_whole_view`), which is the difference between "a retry driver stopped
+        // driving it" and "the fill cannot land". Measured: the residual that cost a run to diagnose by
+        // hand is one grep for this line.
+        let holders = self.lag_holder_rows();
+        let held: usize = holders.iter().map(|h| h.bytes).sum();
+        Metrics::set(&self.metrics.gauges.lag_bytes_held, held as u64);
+        let (logged_n, logged_sum, logged_at) = self.lag_holders_logged;
+        let due = holders.len() != logged_n
+            || held != logged_sum
+            || logged_at.elapsed() >= Duration::from_secs(1);
+        if due {
+            for h in &holders {
+                debug!(view = %h.view, target = %h.target, held_bytes = h.bytes,
+                    held_at = ?h.at, behind_for = ?h.behind_for,
+                    budget = self.cfg.mem.lag_target_bytes, hold_max = ?self.cfg.lag_hold_max,
+                    shed = h.shed, owed_whole_view = h.owed_whole_view,
+                    "lag hold: this behind target still keeps keys");
+            }
+            self.lag_holders_logged = (holders.len(), held, Instant::now());
+        }
+        match self.lag_over_budget() {
+            Some(held) if !self.lag_budget_warned => self.report_lag_over_budget(held),
+            Some(_) => {}
+            None => self.lag_budget_warned = false,
+        }
+        // And when the position itself has stopped, what stopped it (the one pass per second this
+        // is gated to, never per tick).
+        self.report_floor_stall();
+        Ok(())
+    }
+
+    /// Routes that need no row image: any row marks the version stale.
+    pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
+        for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
+            if let Some((plan, d, s)) = self.version_of(*r) {
+                if plan.is_incremental() {
+                    d.rebuild = true;
+                } else {
+                    d.all = true;
+                }
+                s.get_or_insert_with(|| since.clone());
+            }
+        }
+        self.first_dirty.get_or_insert_with(Instant::now);
+    }
+
+    /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
+    /// where a replay re-reads the row (the start of its transaction).
+    pub(super) fn feed_rows(
+        &mut self,
+        route: &[RouteT],
+        rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
+        image: Option<&ImageMap>,
+        since: &Position,
+    ) {
+        let (mut seen, mut skipped) = (0u64, 0u64);
+        // A live version whose cascade cache went into a core target it does not run (a re-plan
+        // `sync` holds back, or a refusal still draining, see `rebuild_routes`): its kept child
+        // rows are gone, so a cascaded or mapped child row cannot be resolved from the parent -
+        // such a change marks the view for a rebuild instead (the rebuild reads the source and
+        // seeds the map afresh) rather than being applied blind.
+        let blind: Vec<bool> = route
+            .iter()
+            .map(|r| {
+                matches!(r.kind, RouteKind::Cascade(_) | RouteKind::MapChild(_))
+                    && self.cache_with_core(r.slot, r.next)
+            })
+            .collect();
+        for (before, after) in rows {
+            seen += 1;
+            for (ri, r) in route.iter().enumerate() {
+                let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
+                    continue;
+                };
+                let fed = match r.kind {
+                    RouteKind::Alias(a) => {
+                        feed_with_image(plan, a, dirty, before.as_ref(), after.as_ref(), image)
+                    }
+                    RouteKind::Cascade(c) => {
+                        if let Some(gap_until) = dirty.cache.gap_until.clone() {
+                            let gap = since < &gap_until;
+                            dirty.cache.gap = gap;
+                            if !gap {
+                                dirty.cache.gap_until = None;
+                            }
+                        }
+                        if !blind[ri] {
+                            feed_cascade_with_image(
+                                plan,
+                                c,
+                                dirty,
+                                before.as_ref(),
+                                after.as_ref(),
+                                image,
+                            )
+                        } else {
+                            dirty.rebuild = true;
+                            ver_since.get_or_insert_with(|| since.clone());
+                            Fed::Recorded
+                        }
+                    }
+                    RouteKind::MapChild(c) => {
+                        if !blind[ri] {
+                            feed_map_with_image(
+                                plan,
+                                c,
+                                dirty,
+                                before.as_ref(),
+                                after.as_ref(),
+                                image,
+                            )
+                        } else {
+                            dirty.rebuild = true;
+                            ver_since.get_or_insert_with(|| since.clone());
+                            Fed::Recorded
+                        }
+                    }
+                    RouteKind::All(ti) => match (before, after, &plan.table_columns[ti]) {
+                        (Some(b), Some(a), Some(cols)) if !columns_changed(b, a, cols, image) => {
+                            Fed::Skipped
+                        }
+                        _ => {
+                            dirty.all = true;
+                            Fed::Recorded
+                        }
+                    },
+                    RouteKind::Any => continue,
+                };
+                dirty.tally.row(fed == Fed::Skipped);
+                match fed {
+                    Fed::Skipped => skipped += 1,
+                    Fed::Recorded => {
+                        ver_since.get_or_insert_with(|| since.clone());
+                    }
+                }
+            }
+        }
+        self.first_dirty.get_or_insert_with(Instant::now);
+        Metrics::add(&self.metrics.rows_seen, seen);
+        Metrics::add(&self.metrics.rows_skipped, skipped);
+    }
+
+    /// Hot path (review C-02): the event's own present-column bitmaps against the prefix this
+    /// table's feeds read — a set precomputed with the routes, never with the event. Once per
+    /// rows event, never per row, and no row decode: the two bitmaps are fields of the event
+    /// header and the rows are not touched here (nor decoded more than they were). A full image
+    /// — every column the event names is present, which is what `binlog_row_image=FULL` writes —
+    /// costs the length compare plus one popcount of the bitmap's own bytes (one word for a
+    /// table of up to 64 columns) per image side, and marks nothing. A non-rows event reads as
+    /// covered; `reader.rows` has the saying there.
+    pub(super) fn event_short(event: &Event, need: &TableNeed) -> bool {
+        let Some(hi) = need.reads else {
+            return false;
+        };
+        match event.read_data() {
+            Ok(Some(EventData::RowsEvent(re))) => {
+                let sides = [re.columns_before_image(), re.columns_after_image()];
+                // Short when an image side the event writes does not carry the whole prefix. A
+                // side it does not write (an insert has no before-image) is covered, and so is
+                // one that carries every column up to the last one the feeds read.
+                // C-01 (#7): a side whose absent columns are all ones a layout of this server
+                // leaves out (generated columns) is that layout, which the reader's image map
+                // reconciles: the feeds read it through the map, never by position. Asked only
+                // of a side that misses part of the prefix, so a full image pays nothing more.
+                sides.into_iter().any(|bits| {
+                    bits.is_some_and(|b| {
+                        !b.get(..=hi).is_some_and(|s| s.all())
+                            && !need
+                                .omittable
+                                .as_ref()
+                                .is_some_and(|om| b.iter_zeros().all(|i| om.get(i) == Some(&true)))
+                    })
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// C-01 (#7): whether a short rows event ([`Self::event_short`]) is in the layout this
+    /// release is not measured to write ([`TableNeed::refused`], `source::refused_layout`): an
+    /// image side whose absent columns are exactly the ones that layout leaves out. Asked only of
+    /// an event the guard already found short, so a full image pays nothing; one pass over the
+    /// two bitmaps, no row decode.
+    pub(super) fn event_refused(event: &Event, need: &TableNeed) -> bool {
+        let Some(mask) = &need.refused else {
+            return false;
+        };
+        match event.read_data() {
+            Ok(Some(EventData::RowsEvent(re))) => {
+                let sides = [re.columns_before_image(), re.columns_after_image()];
+                sides
+                    .into_iter()
+                    .flatten()
+                    .any(|b| absent_exactly(b.iter_zeros(), mask))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether both images of a rows event carry every column the event names (review C-02).
+    /// The rule for a table no view reads yet, where the prefix its feeds would need is not
+    /// known: rows of anything less than a full image are not kept for a view defined inside an
+    /// XA window, because a view of that table would read the compacted values by position.
+    pub(super) fn image_full(event: &Event) -> bool {
+        match event.read_data() {
+            Ok(Some(EventData::RowsEvent(re))) => {
+                let sides = [re.columns_before_image(), re.columns_after_image()];
+                sides.into_iter().all(|bits| bits.is_none_or(|b| b.all()))
+            }
+            _ => true,
+        }
+    }
+
+    /// Counted the short row event and warned (once per interval): review S-08 — kind, schema,
+    /// table and binlog position only, never a row value. Takes the metrics rather than `&self`
+    /// so the XA hold can count while it holds `xa_current` mutably.
+    pub(super) fn count_short_image(
+        metrics: &Metrics,
+        key: &TableRef,
+        kind: binlog::RowsKind,
+        at: &Position,
+    ) {
+        Metrics::add(&metrics.short_row_images, 1);
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        crate::accumulate::warn_throttled(&LAST, || {
+            warn!(
+                kind = rows_kind_name(kind),
+                schema = %key.0,
+                table = %key.1,
+                at = %at,
+                "a row image left out a column the reader needs by position \
+                 (binlog_row_image is not FULL for the writing session, or the global value \
+                 moved after start): such values are never applied; the views that read the \
+                 table are refreshed from the source"
+            );
+        });
+    }
+
+    /// Review C-02: a rows event that left out a real column this table's feeds read. Its
+    /// values are never applied (a compacted image is positional: the missing column shifts
+    /// every value after it). Each version reading the table is answered the cheapest safe
+    /// way: when the event names the unit keys of all its routes on this table — the unit
+    /// columns present in both images — exactly those units are marked and the refresh reads
+    /// their current rows from the source; otherwise the view is marked for one whole-view
+    /// refresh (`accumulate::mark_all`, the #167 path: a refresh, not a rebuild). A version
+    /// that follows a cascade route on this table is charged what the cascade feed charges an
+    /// image it cannot read — the counted `ViewDirty::short_image()` and `Cache::distrust`, the
+    /// #58 sites in accumulate.rs — because the guard above consumes the event and the feed
+    /// never classifies the row itself. (The feed answers such an image with its streamed
+    /// rebuild; the guard keeps its own #167 whole-view answer, main's.) Versions whose rows
+    /// the dedup core's consumer takes always take the whole-view refresh: the consumer is
+    /// copy-set code and cannot tell the compacted image from a full one.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn note_short_image(
+        &mut self,
+        reader: &BinlogReader,
+        table_id: u64,
+        event: &Event,
+        kind: binlog::RowsKind,
+        key: &TableRef,
+        need: &TableNeed,
+        route: Option<&[RouteT]>,
+        since: &Position,
+    ) -> Result<()> {
+        Self::count_short_image(&self.metrics, key, kind, since);
+        // The event's own present-column bitmaps, copied out (the parse of the event does not
+        // outlive the arm that reads it) with whether it writes that side at all. Rare path: an
+        // image short of FULL only.
+        let (sides, has_b, has_a) = match event.read_data() {
+            Ok(Some(EventData::RowsEvent(re))) => (
+                [
+                    re.columns_before_image().map(|b| b.to_bitvec()),
+                    re.columns_after_image().map(|b| b.to_bitvec()),
+                ],
+                matches!(kind, binlog::RowsKind::Update | binlog::RowsKind::Delete),
+                matches!(kind, binlog::RowsKind::Update | binlog::RowsKind::Insert),
+            ),
+            _ => ([None, None], false, false),
+        };
+        let bits = |i: usize| sides[i].as_ref().map(|b| b.as_bitslice());
+        // Whether every column of `cols` stands in each image side the event writes.
+        let cols_ok = |cols: &[u16]| -> bool {
+            [0, 1].into_iter().zip([has_b, has_a]).all(|(i, want)| {
+                !want
+                    || bits(i).is_some_and(|b| {
+                        cols.iter().all(|&c| {
+                            (c as usize) < b.len() && b.get(c as usize).is_some_and(|x| *x)
+                        })
+                    })
+            })
+        };
+        // Marks the units one row change of the `Alias` feed touches, reading a unit column at
+        // its place among the values the image carries (the caller proved those columns
+        // arrived). Both sides of the row are always marked — refreshing a unit that did not
+        // move costs one lookup the refresh makes anyway, missing one that did leaves the view
+        // wrong — through the same three buckets as `accumulate::feed` (direct unit, partial
+        // set, literal image) and in its order, without its change checks: a compacted image
+        // cannot be trusted to say what changed.
+        let mark_units = |plan: &ViewPlan,
+                          ai: usize,
+                          dirty: &mut ViewDirty,
+                          cols: &[u16],
+                          before: Option<&BinlogRow>,
+                          after: Option<&BinlogRow>| {
+            let a = &plan.aliases[ai];
+            // Which bucket `feed` would mark for this alias, sized for the write here.
+            enum Bucket {
+                Units,
+                Partial(usize),
+                Images,
+            }
+            let bucket = if a.direct_unit.is_some() {
+                Bucket::Units
+            } else if let Some((set, _)) = plan.partial_of(ai) {
+                if dirty.partial.len() <= set {
+                    dirty.partial.resize_with(set + 1, UnitSet::default);
+                }
+                Bucket::Partial(set)
+            } else {
+                if dirty.images.len() <= ai {
+                    dirty.images.resize(plan.aliases.len(), KeySet::default());
+                }
+                Bucket::Images
+            };
+            for (row, side, want) in [(before, bits(0), has_b), (after, bits(1), has_a)] {
+                let (Some(row), Some(side), true) = (row, side, want) else {
+                    continue;
+                };
+                // A column's place among the values a compacted image carries: the number of
+                // present columns below it.
+                let key: Key = cols
+                    .iter()
+                    .map(|&c| {
+                        let c = c as usize;
+                        let at = side.get(..c).map_or(0, |s| s.count_ones());
+                        Datum::from_binlog(row.as_ref(at), &a.table.columns[c])
+                    })
+                    .collect();
+                match bucket {
+                    Bucket::Units => dirty.mark(key),
+                    Bucket::Partial(set) => {
+                        let fresh = dirty.partial[set].insert(key);
+                        dirty.tally.id(fresh);
+                    }
+                    Bucket::Images => {
+                        let fresh = dirty.images[ai].insert(key);
+                        dirty.tally.image(fresh);
+                    }
+                }
+            }
+        };
+        if let Some(route) = route {
+            let mut rows: Option<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> = None;
+            let mut done: Vec<(usize, bool)> = Vec::new();
+            for r in route.iter() {
+                if done.contains(&(r.slot, r.next)) {
+                    continue;
+                }
+                done.push((r.slot, r.next));
+                // Unit-wise when every route of this version on this table yields its unit
+                // keys from the images; whole-view otherwise.
+                let mut al: Vec<(usize, &[u16])> = Vec::new();
+                let mut unitwise = true;
+                // Whether this version answers this table through a cascade route: the parent
+                // of a cascading FK, or a child whose rows the cascade map keeps. The caller
+                // consumed the event here (`feed_rows` never runs for it), so the cascade feed
+                // never gets to decide on this image — the whole-view refresh below is the
+                // answer its own unreadable-image sites would have given it (the three
+                // `ViewDirty::short_image` sites in accumulate.rs). That answer is owed here,
+                // charge included. Computed before the scan below, which stops at the first
+                // route that rules out unit-wise marking.
+                let cascade = route.iter().any(|x| {
+                    x.slot == r.slot
+                        && x.next == r.next
+                        && matches!(x.kind, RouteKind::Cascade(_) | RouteKind::MapChild(_))
+                });
+                for (i, x) in route.iter().enumerate() {
+                    if x.slot != r.slot || x.next != r.next {
+                        continue;
+                    }
+                    match x.kind {
+                        RouteKind::Any => {}
+                        RouteKind::Alias(ai) => {
+                            let Some(cols) = need.units.get(i).and_then(|u| u.as_deref()) else {
+                                unitwise = false;
+                                break;
+                            };
+                            if !cols_ok(cols) {
+                                unitwise = false;
+                                break;
+                            }
+                            al.push((ai, cols));
+                        }
+                        _ => {
+                            unitwise = false;
+                            break;
+                        }
+                    }
+                }
+                let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
+                    continue;
+                };
+                if unitwise && plan.is_incremental() {
+                    if rows.is_none() {
+                        rows = Some(reader.rows(table_id, event)?);
+                    }
+                    for (b, a) in rows.as_ref().expect("decoded once") {
+                        for (ai, cols) in &al {
+                            mark_units(plan, *ai, dirty, cols, b.as_ref(), a.as_ref());
+                        }
+                    }
+                } else {
+                    dirty.mark_all(plan);
+                    if cascade {
+                        // The map never classified this row either: same one count per view
+                        // per flush and the same distrust the feed path charges a short image
+                        // with (its answer is the streamed rebuild), so /stats tells the
+                        // operator why the view keeps being answered as a whole.
+                        dirty.short_image();
+                        dirty.cache.distrust = true;
+                    }
+                }
+                ver_since.get_or_insert_with(|| since.clone());
+            }
+        }
+        for (slot, next) in self.core_reads.get(key).cloned().unwrap_or_default() {
+            // The core's consumer reads the image by position and cannot skip a short one:
+            // the whole-view refresh for every version it runs.
+            let Some((plan, dirty, ver_since)) = self.version_of(RouteT {
+                slot,
+                next,
+                kind: RouteKind::Any,
+            }) else {
+                continue;
+            };
+            dirty.mark_all(plan);
+            ver_since.get_or_insert_with(|| since.clone());
+        }
+        self.first_dirty.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
+    /// Hot path, executor (a): the rows of a source table to the dedup core, whose consumer replaces the
+    /// `RouteT` fan-out of live Dedup-route versions (same per-row work, no image kept). `origin`: the replay
+    /// position of rows kept until now (an XA transaction's, at its XA COMMIT); `count`: no `RouteT` counted
+    /// them in `rows_seen`.
+    pub(super) fn feed_core(
+        &mut self,
+        s: &crate::dedup::Source,
+        rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
+        origin: Option<&Position>,
+        count: bool,
+    ) {
+        for (b, a) in rows {
+            match origin {
+                Some(o) => self.dedup.core.row_at(o, s, b.as_ref(), a.as_ref()),
+                None => self.dedup.core.row(s, b.as_ref(), a.as_ref()),
+            }
+        }
+        if count {
+            Metrics::add(&self.metrics.rows_seen, rows.len() as u64);
+        }
+        self.dedup.note_rows(rows.len());
+        self.first_dirty.get_or_insert_with(Instant::now);
+        self.core_events();
+    }
+
+    /// Exactly one authority writes a view: executor (a) while its live version runs with the
+    /// plan its core target was registered under - including while a replace of equal shape
+    /// waits for the queue to drain (`Dedup::plan_matches`: the running target reads the same
+    /// way, unless its registered source reads another column layout, which drops the rows it
+    /// skips). A refused plan, and a refused target still draining, leave the view to executor
+    /// (b), which has their `RouteT`s.
+    /// (b) hot path: `cache_with_core` asks this once per row event for each cascaded/mapped
+    /// route, so the def's slot goes through the existing def→slot index (`idx_of`).
+    pub(super) fn on_core(&self, def_id: u64) -> bool {
+        let Some(i) = self.idx_of(def_id) else {
+            return false;
+        };
+        match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
+            Some(l) => !self.dedup.is_refused(def_id) && self.dedup.plan_matches(def_id, &l.plan),
+            None => false,
+        }
+    }
+
+    /// A held equal-shape replace (`Dedup::replacing`) may keep executor (a) while the table
+    /// already logs another column count: true when every shape the core registered for
+    /// `def_id` - each alias table, cascade parent and map child - is a positional prefix of
+    /// the live plan's shape of the same table (an ALTER added columns after the reads, or
+    /// dropped unread ones), so the registered positional reads still name the same columns
+    /// of the new layout and the rows may be fed without the consumer's column-count skip.
+    /// Anything else (a column moved or dropped inside a read) returns false: the caller
+    /// marks the version shape-stale, executor (b) takes the rows and the view is rebuilt.
+    pub(super) fn core_hold_prefix(&self, def_id: u64) -> bool {
+        let (Some(e), Some(l)) = (
+            self.dedup.entry(def_id),
+            self.slots
+                .iter()
+                .find(|s| s.def_id == def_id)
+                .and_then(|s| s.live.as_ref())
+                .filter(|l| !l.frozen),
+        ) else {
+            return false;
+        };
+        if e.plan.table_columns != l.plan.table_columns
+            || e.plan.aliases.len() != l.plan.aliases.len()
+            || e.plan.cascades.len() != l.plan.cascades.len()
+        {
+            return false;
+        }
+        let prefix = |a: &[crate::catalog::Column], b: &[crate::catalog::Column]| -> bool {
+            a.len() <= b.len() && a.iter().zip(b).all(|(x, y)| Self::same_column(x, y))
+        };
+        e.plan
+            .aliases
+            .iter()
+            .zip(&l.plan.aliases)
+            .all(|(x, y)| prefix(&x.table.columns, &y.table.columns))
+            && e.plan.cascades.iter().zip(&l.plan.cascades).all(|(x, y)| {
+                x.parent.schema == y.parent.schema
+                    && x.parent.name == y.parent.name
+                    && prefix(&x.parent.columns, &y.parent.columns)
+                    && x.child_table.schema == y.child_table.schema
+                    && x.child_table.name == y.child_table.name
+                    && prefix(&x.child_table.columns, &y.child_table.columns)
+            })
+    }
+
+    /// `true`: the live version of `slot` does not run the core target that holds its cascade
+    /// cache (a refusal still drains the target), so executor (b) must not resolve cascaded or
+    /// mapped child rows from a cache it no longer has.
+    pub(super) fn cache_with_core(&self, slot: usize, next: bool) -> bool {
+        if next {
+            return false;
+        }
+        let Some(s) = self.slots.get(slot) else {
+            return false;
+        };
+        match s.live.as_ref().filter(|l| !l.frozen) {
+            Some(_) => self.dedup.entry(s.def_id).is_some() && !self.on_core(s.def_id),
+            None => false,
+        }
+    }
+
+    /// What the dedup core reported: changes with unknown ids take the documented safety net of their
+    /// version (a rebuild, warned at most once a minute, guard R1 c). A cascade-cache gap cannot
+    /// be reported yet: no cascade plan reaches the core (D-6T-cascades), the host's
+    /// `CoreEvent::CascadeGap` handling lives in `tmp/out/lvs-step6/6t/cg-core-partial.patch`
+    /// until cascade-gap-core moves map cascades onto the core.
+    pub(super) fn core_events(&mut self) {
+        for ev in self.dedup.core.events() {
+            // lazyview does not stage XA in the core (F7); other events have no host action.
+            if let crate::dedup::CoreEvent::Unknown { target, why } = ev {
+                let Some(i) = self.dedup.def_of(target).and_then(|id| self.idx_of(id)) else {
+                    continue;
+                };
+                if !self.on_core(self.slots[i].def_id) {
+                    // (b) is the authority: its own apply path reports unknown rows.
+                    continue;
+                }
+                let Some(name) = self
+                    .slots
+                    .get(i)
+                    .filter(|s| s.live.as_ref().is_some_and(|l| !l.frozen))
+                    .map(|s| s.name.clone())
+                else {
+                    continue;
+                };
+                if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
+                    l.dirty.rebuild = true;
+                    if l.since.is_none() {
+                        let b = self.boundary.to_position();
+                        l.since = Some(b);
+                    }
+                }
+                crate::accumulate::warn_throttled(
+                    &LAST_UNKNOWN,
+                    || warn!(view = %name, why, "ids unknown, rebuilding the view"),
+                );
+            }
+        }
+    }
+}
+
+/// Placeholders per statement (the server limit is 65535).
+pub(super) const MAX_FILTER_PARAMS: usize = 60_000;
+
+/// The per-chunk key count of the bounded name read (see [`Engine::name_lookups`]): `query_chunk`
+/// keys, but no more than the statement can carry — `MAX_FILTER_PARAMS` placeholders divided by the
+/// columns per key (`cols`), so a `cols == 2` read chunks at `MAX_FILTER_PARAMS / 2` (not 2 × the
+/// single-column limit), keeping one chunked `IN` per (view, route) per flush within the server cap.
+/// `cols` of 0 (a route with no FK) or a `query_chunk` of 0 still yields at least 1.
+pub(super) fn name_chunk_per(query_chunk: usize, cols: usize) -> usize {
+    query_chunk.min(MAX_FILTER_PARAMS / cols.max(1)).max(1)
+}
+
+/// The rate limit of [`Engine::note_statement_dml`] for one (schema, table) entry: `Some(count)`
+/// when a line is due, `count` being the events it reports (this one plus those folded since the
+/// last line, which the entry forgets as it reports them), and `None` when the event is folded
+/// into the next line for that table. `None` for the time of the last line means "none logged
+/// yet", so the first event always logs and no arithmetic on the clock is needed to say so:
+/// `now - STMT_DML_LOG_INTERVAL` panics when the result would fall before the monotonic clock's
+/// origin — on Linux the boot, so a host up for less than the interval panicked on its first
+/// statement-format DML (review C-03). Split out of the method so the unit test can drive it
+/// without a live engine.
+pub(super) fn stmt_dml_gate(slot: &mut (Option<Instant>, u64), now: Instant) -> Option<u64> {
+    if let Some(last) = slot.0 {
+        if now.duration_since(last) < STMT_DML_LOG_INTERVAL {
+            slot.1 += 1; // folded into the next line for this table
+            return None;
+        }
+    }
+    let count = slot.1 + 1;
+    slot.0 = Some(now);
+    slot.1 = 0;
+    Some(count)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::connect::role_dsn_tests::*;
+    use crate::engine::connect::*;
+    use crate::engine::fence::lock_task_tests::*;
+    use crate::engine::fence::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::plan::tests::*;
+    use crate::engine::plan::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::routes::tests::*;
+    use crate::engine::routes::*;
+    use crate::engine::slots::tests::*;
+    use crate::engine::slots::*;
+    use crate::engine::startup::managed_service_tests::*;
+    use crate::engine::startup::*;
+    use crate::engine::state::tests::*;
+    use crate::engine::state::*;
+    use crate::engine::*;
+
+    /// The drain queue keeps its byte total and the file of its oldest events in step with
+    /// pushes and pops, stops at its bounds and at the end of the stream, and gives back its
+    /// capacity once empty.
+    #[test]
+    pub(crate) fn drained_queue_accounting() {
+        let mut d = Drained::new(crate::mem::MemoryBudget::fallback().drain_max_bytes);
+        assert!(d.open() && !d.full() && d.file.is_none() && d.pop().is_none());
+        d.push(Ok(Some(Item::Heartbeat)), "binlog.000001");
+        assert!(
+            d.file.is_none() && d.bytes == 0 && d.pop().is_none(),
+            "heartbeats are not queued"
+        );
+        d.push(Ok(Some(Item::Other)), "binlog.000001");
+        d.push(Ok(Some(Item::Other)), "binlog.000002");
+        assert_eq!(
+            d.file.as_deref(),
+            Some("binlog.000001"),
+            "the oldest event's file"
+        );
+        assert_eq!(d.bytes, 128);
+        assert!(matches!(d.pop(), Some(Ok(Some(Item::Other)))));
+        assert_eq!((d.bytes, d.file.as_deref()), (64, Some("binlog.000001")));
+        assert!(d.pop().is_some());
+        assert_eq!((d.bytes, d.file.as_deref()), (0, None));
+        d.push(Ok(None), "binlog.000002");
+        assert!(!d.open(), "nothing is read past the end of the stream");
+        d.pop();
+        for _ in 0..DRAIN_MAX_EVENTS {
+            d.push(Ok(Some(Item::Other)), "binlog.000003");
+        }
+        assert!(d.full() && !d.open());
+        while d.pop().is_some() {}
+        assert!(d.queue.capacity() <= DRAIN_KEEP_SLOTS && d.bytes == 0);
+        // The byte bound acts on its own, and it is the value the queue was built with: past
+        // 200 bytes this queue is full with four events (a test makes a budget any size).
+        let mut d = Drained::new(200);
+        for _ in 0..3 {
+            d.push(Ok(Some(Item::Other)), "binlog.000004");
+        }
+        assert!(d.open() && !d.full(), "192 of 200 bytes");
+        d.push(Ok(Some(Item::Other)), "binlog.000004");
+        assert!(d.full() && !d.open(), "256 bytes is over the budget");
+    }
+
+    #[test]
+    pub(crate) fn statement_keywords() {
+        assert_eq!(first_keyword("  TRUNCATE t"), "TRUNCATE");
+        assert_eq!(first_keyword("/* x */ drop table t"), "drop");
+        assert_eq!(first_keyword("-- c\nDROP TABLE t"), "DROP");
+        assert_eq!(first_keyword("/*!40000 DROP */"), "");
+    }
+
+    /// The statement-format DML warning is rate limited per (schema, table): the first event for
+    /// a table logs at once — an entry that has never logged has no time to compare against,
+    /// which is what keeps the clock off the path where subtracting the interval from `now` would
+    /// panic below the clock's origin, a host up for less than the interval (review C-03) — and
+    /// an event inside the interval folds into the line that follows it.
+    #[test]
+    pub(crate) fn the_first_statement_dml_line_logs_at_once() {
+        let t0 = Instant::now();
+        let mut slot = (None, 0u64); // a table never warned about
+        assert_eq!(
+            stmt_dml_gate(&mut slot, t0),
+            Some(1),
+            "the first event logs at once, whatever the host's uptime"
+        );
+        assert_eq!(slot, (Some(t0), 0), "the line stamps its table");
+        assert_eq!(
+            stmt_dml_gate(&mut slot, t0 + Duration::from_secs(59)),
+            None,
+            "an event inside the interval folds instead of logging"
+        );
+        assert_eq!(
+            slot,
+            (Some(t0), 1),
+            "the folded event waits for the next line"
+        );
+        assert_eq!(
+            stmt_dml_gate(&mut slot, t0 + STMT_DML_LOG_INTERVAL),
+            Some(2),
+            "the line that follows carries the folded event too"
+        );
+        assert_eq!(slot, (Some(t0 + STMT_DML_LOG_INTERVAL), 0));
+        assert_eq!(
+            stmt_dml_gate(&mut slot, t0 + STMT_DML_LOG_INTERVAL * 2),
+            Some(1),
+            "a quiet interval reports one event"
+        );
+    }
+
+    /// C-01 (#7), guard R1: the answer to a refused row image is latched per
+    /// `(table, reconciled shape)` — the engine's mirror of the reader's `TableMaps` memo. A
+    /// stream of refused rows events of one table is ONE decision: one `image_refusals` count,
+    /// one latch entry, one WARN line (its clock advances once), and the versions that read the
+    /// table — as a source or as a cascade parent, live or building — marked for their one
+    /// re-read. A view that does not read the table is not touched at all. The latch is not a
+    /// way to stop owing the re-read: when the round that takes it begins (`release`), the next
+    /// refused event is a new decision again, because the rows it drops are changes that fresh
+    /// read did not see.
+    #[test]
+    pub(crate) fn a_stream_of_refused_row_images_is_one_decision_one_count_and_one_line() {
+        use crate::analyze::CascadeRoute;
+        use crate::catalog::{test_catalog::table, FkAction};
+        use crate::metrics::unix_now;
+
+        // The refused table, the view that reads it as a cascade parent's table, and a view of
+        // another table entirely. Generic names, as everywhere here (guard H1).
+        let items: TableRef = ("db".into(), "items".to_string());
+        let (_, items_info) = table("items", &[("id", "int"), ("kind_id", "int")], &[0]);
+        let (_, kinds_info) = table("kinds", &[("id", "int"), ("name", "varchar")], &[0]);
+        let reads_items = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut parent_of_a_cascade = plan("CREATE VIEW w AS SELECT k.id FROM kinds k");
+        parent_of_a_cascade.cascades.push(CascadeRoute {
+            parent: items_info,
+            parent_cols: vec![0],
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::Cascade,
+            unit_from_parent: None,
+            child: ("db".into(), "kinds".to_string()),
+            child_cols: vec![1],
+            traced: false,
+            untraced: None,
+            derived: false,
+            partial_from_parent: vec![],
+            pinned: vec![],
+            reach: None,
+            child_table: kinds_info,
+            map: None,
+            name_cols: None,
+        });
+        let parent_of_a_cascade = Arc::new(parent_of_a_cascade);
+        let unrelated = Arc::new(plan("CREATE VIEW u AS SELECT o.id FROM owners o"));
+        let mut slots = vec![
+            slot(
+                Some(live(&reads_items, false, None)),
+                Some(next(&reads_items, pos("binlog.000001", 100), None)),
+            ),
+            slot(Some(live(&parent_of_a_cascade, false, None)), None),
+            slot(Some(live(&unrelated, false, None)), None),
+        ];
+
+        let m = Metrics::default();
+        let mut refusals = ImageRefusals::default();
+        let mut first_dirty = None;
+        let since = pos("binlog.000001", 4242);
+        // What the reader reconciled this table's layouts from (TABLE_MAP width, catalog
+        // fingerprint) — fixed, which is the permanent-disagreement case the finding was about.
+        let shape = (7u64, 99u64);
+        let why = "row images of `db`.`items` (4 columns) match no image layout this server logs";
+        let ask = |r: &mut ImageRefusals,
+                   slots: &mut [Slot],
+                   first_dirty: &mut Option<Instant>,
+                   shape: (u64, u64)| {
+            answer_refusal(
+                r,
+                slots,
+                &m,
+                first_dirty,
+                &items,
+                shape,
+                why,
+                Level::WARN,
+                &since,
+            )
+        };
+
+        let asked: Vec<bool> = (0..200)
+            .map(|_| ask(&mut refusals, &mut slots, &mut first_dirty, shape))
+            .collect();
+        assert_eq!(
+            asked.iter().filter(|a| **a).count(),
+            1,
+            "200 refused rows events of one table under one shape ask ONE question"
+        );
+        assert_eq!(
+            m.snapshot().image_refusals,
+            1,
+            "the decision is counted once, never per binlog event"
+        );
+        assert_eq!(
+            refusals.decided.len(),
+            1,
+            "one entry, for the refused table"
+        );
+        assert_eq!(
+            refusals.latched(&items),
+            Some(shape),
+            "latched under the reader's own shape, so the memo deciding again re-opens it"
+        );
+        let line = refusals.warned_at(&items);
+        assert!(line > 0, "the one line logged its table and its reason");
+        assert!(
+            first_dirty.is_some(),
+            "the re-read the decision owed is a flush owed"
+        );
+        for (i, s) in slots.iter().enumerate() {
+            let l = s.live.as_ref().unwrap();
+            if i < 2 {
+                assert!(
+                    l.dirty.all && l.dirty.rebuild,
+                    "the view that reads the table as {} owes the whole-source re-read",
+                    if i == 0 {
+                        "its source"
+                    } else {
+                        "a cascade parent"
+                    }
+                );
+                assert_eq!(
+                    l.since,
+                    Some(since.clone()),
+                    "from the refused event's position"
+                );
+            } else {
+                assert!(
+                    l.dirty.is_empty() && l.since.is_none(),
+                    "a view that reads nothing of the table is not touched"
+                );
+            }
+            if let Some(n) = s.next.as_ref() {
+                assert!(
+                    n.dirty.all && n.dirty.rebuild,
+                    "the building version is owed the re-read too"
+                );
+            }
+        }
+
+        // The same stream again, with the latch closed: nothing is decided, counted, marked or
+        // logged. The refused rows are still dropped (the caller's `return`), which is all the
+        // event costs now.
+        for _ in 0..50 {
+            assert!(
+                !ask(&mut refusals, &mut slots, &mut first_dirty, shape),
+                "an event of an already-answered disagreement decides nothing"
+            );
+        }
+        assert_eq!(m.snapshot().image_refusals, 1, "and costs no second count");
+        assert_eq!(refusals.warned_at(&items), line, "nor a second line");
+
+        // The round that owed the re-read begins: the latch opens again.
+        refusals.release(&reads_items);
+        assert!(
+            ask(&mut refusals, &mut slots, &mut first_dirty, shape),
+            "a table still refusing after its view was re-read earns a new decision, \
+             not silence: these rows are changes the fresh read never saw"
+        );
+        assert_eq!(m.snapshot().image_refusals, 2);
+        assert_eq!(refusals.latched(&items), Some(shape));
+        assert_eq!(
+            refusals.warned_at(&items),
+            line,
+            "under a minute has passed ({} s), so the stream still costs one line",
+            unix_now().saturating_sub(line)
+        );
+        assert!(unix_now().saturating_sub(line) < 60);
+
+        // A round of a view that does not read the table does not open it; the table's own
+        // shape moving (a DDL reconciled it against another catalog) does.
+        refusals.release(&unrelated);
+        assert_eq!(
+            refusals.latched(&items),
+            Some(shape),
+            "the re-read of an unrelated view answers nothing"
+        );
+        assert!(
+            ask(&mut refusals, &mut slots, &mut first_dirty, (7, 100)),
+            "the same table outside a new shape is a new disagreement"
+        );
+        assert_eq!(m.snapshot().image_refusals, 3);
+        assert_eq!(refusals.latched(&items), Some((7, 100)));
+    }
+
+    /// #498: a catalog lookup that fails to answer at the TABLE_MAP boundary poisons the table —
+    /// its rows are refused (the `Err` arm of [`Engine::on_item`], and the poisoned memo answering
+    /// `Refused` is the reader's own, pinned by its tests) — and the reason must reach the
+    /// operator. A poisoned table re-asks the catalog at every TABLE_MAP (the poison shape keeps it
+    /// out of `image_maps_reconciled`), so the WARN is latched once per (table, error kind): the
+    /// first failure of a kind names the table and the error in one line; repeats of that kind are
+    /// silent; a different kind for the same table is a new line; a different table is its own
+    /// question; and once the catalog answers the table again the same kind is a fresh line. The
+    /// latch never gates the refusal — the caller poisons whatever this returns.
+    #[test]
+    pub(crate) fn a_failing_catalog_lookup_names_the_table_once_per_error_kind() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let items: TableRef = ("db".into(), "items".to_string());
+        let other: TableRef = ("db".into(), "orders".to_string());
+        let reset = "connection reset by peer (os error 104)";
+        let timeout = "catalog read timed out";
+
+        // Runs `f` under the soak's WARN judge and returns the WARN lines it wrote.
+        let capture = |f: &mut dyn FnMut()| {
+            let warns = Warned::default();
+            tracing::subscriber::with_default(
+                tracing_subscriber::registry::Registry::default().with(warns.clone()),
+                f,
+            );
+            warns.lines()
+        };
+
+        let mut l = CatalogFailures::default();
+
+        // The first failure of a table is one line, naming both the table and the error.
+        let lines = capture(&mut || {
+            assert!(l.report(&items, reset), "the first failure is named");
+        });
+        assert_eq!(lines.len(), 1, "one line for one new failure");
+        assert!(
+            lines[0].contains("`db`.`items`"),
+            "the line names the table: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(reset),
+            "the line names the error: {:?}",
+            lines[0]
+        );
+
+        // The poisoned table re-asks the catalog at every TABLE_MAP of it: 200 re-asks of the SAME
+        // kind cost no further line (their rows are refused regardless, by the caller).
+        let lines = capture(&mut || {
+            for _ in 0..200 {
+                assert!(!l.report(&items, reset));
+            }
+        });
+        assert!(
+            lines.is_empty(),
+            "a repeat of a named kind is silent: {lines:?}"
+        );
+
+        // A different kind for the same table is a new question — named, once, then silent.
+        let lines = capture(&mut || {
+            assert!(l.report(&items, timeout), "a new kind is a new question");
+            assert!(!l.report(&items, timeout));
+        });
+        assert_eq!(lines.len(), 1, "a new kind earns one line");
+        assert!(lines[0].contains(timeout), "and names it: {:?}", lines[0]);
+
+        // A different table is its own question, even under a kind named for another.
+        let lines = capture(&mut || {
+            assert!(l.report(&other, reset));
+        });
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("`db`.`orders`"),
+            "by its own table: {:?}",
+            lines[0]
+        );
+
+        // The catalog answers the table again: its latch is dropped, so a later outage of the very
+        // same kind is a fresh line, not silence.
+        l.answered(&items);
+        let lines = capture(&mut || {
+            assert!(
+                l.report(&items, reset),
+                "re-armed once the catalog answered"
+            );
+        });
+        assert_eq!(lines.len(), 1);
+
+        // The latch is bounded: a source minting a fresh message every re-ask is named up to the
+        // cap, then silent. The refusal never depended on this, so the rows are still refused.
+        let mut big = CatalogFailures::default();
+        let named = (0..(MAX_CATALOG_WARN_KINDS + 50))
+            .filter(|i| big.report(&items, &format!("catalog fault {i}")))
+            .count();
+        assert_eq!(
+            named, MAX_CATALOG_WARN_KINDS,
+            "at most the cap are named for one table, however many distinct kinds arrive"
+        );
+    }
+}

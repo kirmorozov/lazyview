@@ -1,0 +1,636 @@
+//! routes: which table a change is a route on, what its guard omits, and the caches that follow them.
+use crate::analyze::{self, Mode, ViewPlan};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::catalog::{Catalog, TableInfo, TableRef};
+use crate::engine::lag::stale_from;
+use crate::engine::stream::absent_exactly;
+use crate::engine::*;
+use crate::engine::{ImageRefusals, NeedAcc, RouteKind, RouteT, Slot, TableNeed};
+use crate::metrics::Metrics;
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::target;
+use mysql_async::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn, Level};
+
+/// Folds one plan's reading of a per-table fact into `acc`: equal readings keep it, two different
+/// ones (an ALTER between the plans' catalog reads) keep nothing.
+pub(super) fn agree<T: PartialEq>(acc: &mut Option<Option<T>>, v: T) {
+    match acc {
+        None => *acc = Some(Some(v)),
+        Some(Some(m)) if *m == v => {}
+        Some(_) => *acc = Some(None),
+    }
+}
+
+/// The unit columns an incremental `Alias` feed reads straight from the images, in the order
+/// `accumulate::feed` takes its buckets (direct unit, partial set, literal image). `None` when
+/// the set is empty or names a column the table does not have: then only the whole-view
+/// refresh is safe.
+pub(super) fn unit_cols(plan: &ViewPlan, ai: usize) -> Option<Box<[u16]>> {
+    let a = &plan.aliases[ai];
+    let cols: &[usize] = match &a.direct_unit {
+        Some(d) => d,
+        None => match plan.partial_of(ai) {
+            Some((_, p)) => p,
+            None => &a.image_cols,
+        },
+    };
+    (!cols.is_empty() && cols.iter().all(|&c| c < a.table.columns.len()))
+        .then(|| cols.iter().map(|&c| c as u16).collect())
+}
+
+/// Whether `plan` reads `t` — as a source table or as the parent of a cascade: the two ways a
+/// view loses a change when the rows events of one table stop being applied to it.
+pub(super) fn plan_reads_table(plan: &ViewPlan, t: &TableRef) -> bool {
+    plan.tables.contains(t)
+        || plan.cascades.iter().any(|c| {
+            (c.parent.schema.as_str(), c.parent.name.as_str()) == (t.0.as_str(), t.1.as_str())
+        })
+}
+
+/// C-01 (#7): mark every version that reads `key` — live or building — for a whole-source
+/// re-read: the rows of the refused event are lost to it, and only a fresh read of the source
+/// recovers the change (the same re-read an unreliable source or a DDL window already costs a
+/// view, and the same one `accumulate` charges an image it cannot read). Returns how many
+/// versions the marking charged.
+pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Position) -> usize {
+    let mut marked = 0;
+    for s in slots.iter_mut() {
+        for (p, d, v) in s
+            .live
+            .iter_mut()
+            .map(|l| (&l.plan, &mut l.dirty, &mut l.since))
+            .chain(
+                s.next
+                    .iter_mut()
+                    .map(|n| (&n.plan, &mut n.dirty, &mut n.since)),
+            )
+        {
+            if plan_reads_table(p, key) {
+                d.rebuild = true;
+                d.all = true;
+                v.get_or_insert_with(|| since.clone());
+                marked += 1;
+            }
+        }
+    }
+    marked
+}
+
+/// C-01 (#7): the answer one refused rows event earns — decide once, warn throttled, mark the
+/// readers for their one re-read. Free over the four things it touches so the unit test drives
+/// N refused events through the same code [`Engine::drop_unreadable`] runs. Returns whether
+/// this event asked a question that had not been asked yet.
+pub(super) fn answer_refusal(
+    refusals: &mut ImageRefusals,
+    slots: &mut [Slot],
+    metrics: &Metrics,
+    first_dirty: &mut Option<Instant>,
+    key: &TableRef,
+    shape: (u64, u64),
+    why: &str,
+    level: Level,
+    since: &Position,
+) -> bool {
+    if refusals.holds(key, shape) {
+        // The same disagreement, still owed the re-read that answered it: the rows of this
+        // event are dropped (never read by guessed positions) and that is the whole cost.
+        return false;
+    }
+    if mark_reads_table(slots, key, since) == 0 {
+        // Nothing of this run reads the table (a route that outlived its view, say): nothing
+        // is owed, so nothing is latched, counted or logged — the next refused event asks
+        // again, rather than being swallowed by a latch that never marked anyone.
+        return false;
+    }
+    refusals.latch(key, shape);
+    refusals.report(key, why, level);
+    // One count per decision, never per event: the operator's signal that a table's images sit
+    // outside every layout this server logs, counted as the engine had to answer it — not as
+    // the rows it dropped.
+    Metrics::add(&metrics.image_refusals, 1);
+    first_dirty.get_or_insert_with(Instant::now);
+    true
+}
+
+impl Engine {
+    pub(super) fn rebuild_routes(&mut self) {
+        // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
+        let live: Vec<(u64, Arc<ViewPlan>)> = self
+            .slots
+            .iter()
+            .filter_map(|s| {
+                s.live
+                    .as_ref()
+                    .filter(|l| !l.frozen)
+                    .map(|l| (s.def_id, l.plan.clone()))
+            })
+            .collect();
+        let mut synced = self.dedup.sync(&live);
+        for (id, why) in &synced.refused {
+            let name = self
+                .slots
+                .iter()
+                .find(|s| s.def_id == *id)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            info!(
+                view = %name,
+                definition = id,
+                "the dedup core refused the view's plan, it keeps the viewplan executor: {why}"
+            );
+        }
+        // A refused definition whose target held the version's cascade cache comes back with it
+        // (`sync`/`advance_replacements` took it out before `remove_target`): restore it into the
+        // live version, so executor (b) continues with the real map - no rebuild (owner rule).
+        self.restore_lost_caches(&mut synced);
+        // A new or replaced core target runs with the live version's cascade cache (its rows
+        // arrive via `Source`, its hop queries read the source with it): `replace_target`
+        // keeps the OLD target's caches, so a re-plan (DDL, TRUNCATE, replan, every rebuild
+        // and swap) needs the version's freshly built one moved in too. A cache that still
+        // seeds keeps its target held (fed nothing) until its install/drain delivers it.
+        self.move_core_caches(&synced);
+        let mut routes: HashMap<TableRef, Vec<RouteT>> = HashMap::new();
+        // Short-image guards (review C-02) built with the routes: `units` of a table's
+        // accumulator is pushed exactly where its `routes` entry is, keeping them aligned.
+        let mut needs: HashMap<TableRef, NeedAcc> = HashMap::new();
+        let mut core_reads: HashMap<TableRef, Vec<(usize, bool)>> = HashMap::new();
+        let mut stolen_cache: Vec<usize> = Vec::new();
+        for (si, s) in self.slots.iter().enumerate() {
+            let versions = [
+                s.live
+                    .as_ref()
+                    .filter(|l| !l.frozen)
+                    .map(|l| (false, &l.plan)),
+                s.next.as_ref().map(|n| (true, &n.plan)),
+            ];
+            for (next, plan) in versions.into_iter().flatten() {
+                let on_core = !next
+                    && self.dedup.plan_matches(s.def_id, plan)
+                    && !self.dedup.is_refused(s.def_id);
+                if on_core {
+                    // A live version on the core: its rows go to the core's consumer, not to a
+                    // `RouteT` fan-out (a refused plan keeps its routes, draining entry or not).
+                    // Register it as a reader of its alias tables (review C-02): the consumer
+                    // cannot tell a compacted image from a full one (copy-set code), so a short
+                    // image refreshes its view as a whole; its reads still widen the need mask.
+                    for (ai, a) in plan.aliases.iter().enumerate() {
+                        let t = (a.table.schema.clone(), a.table.name.clone());
+                        core_reads.entry(t.clone()).or_default().push((si, next));
+                        let nd = needs.entry(t).or_default();
+                        nd.read_alias(plan, ai);
+                        nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
+                    }
+                    continue;
+                }
+                if !next && !self.dedup.is_refused(s.def_id) && self.dedup.entry(s.def_id).is_some()
+                {
+                    // The executor takes the rows while the core still runs the old plan (a
+                    // re-plan waits for the queue to drain): the version's cascade cache went
+                    // into the target, so the view must rebuild (the rebuild reads the source
+                    // and seeds the map afresh).
+                    stolen_cache.push(si);
+                }
+                if plan.is_incremental() || matches!(plan.mode, Mode::Global) {
+                    for (ai, a) in plan.aliases.iter().enumerate() {
+                        routes
+                            .entry((a.table.schema.clone(), a.table.name.clone()))
+                            .or_default()
+                            .push(RouteT {
+                                slot: si,
+                                next,
+                                kind: RouteKind::Alias(ai),
+                            });
+                        let nd = needs
+                            .entry((a.table.schema.clone(), a.table.name.clone()))
+                            .or_default();
+                        nd.read_alias(plan, ai);
+                        nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
+                        // Only a unit-based (incremental) Alias feed can name its units from
+                        // the image; a Global view's answer to any short image is its single
+                        // whole-view refresh (`mark_all`).
+                        nd.units.push(if plan.is_incremental() {
+                            unit_cols(plan, ai)
+                        } else {
+                            None
+                        });
+                    }
+                } else {
+                    for (ti, t) in plan.tables.iter().enumerate() {
+                        let nd = needs.entry(t.clone()).or_default();
+                        let kind = match plan.table_columns.get(ti) {
+                            // The mask names the columns the statement reads and `feed_rows`
+                            // skips the refresh when none of them changed: a value misread
+                            // there would keep the view stale, so ask for the mask's prefix.
+                            Some(Some(m)) => {
+                                nd.read_mask(m);
+                                RouteKind::All(ti)
+                            }
+                            // Any change refreshes the whole view: a short image asks for
+                            // nothing beyond what that refresh already does.
+                            _ => RouteKind::Any,
+                        };
+                        routes.entry(t.clone()).or_default().push(RouteT {
+                            slot: si,
+                            next,
+                            kind,
+                        });
+                        // A whole-view route reads no unit out of an image.
+                        nd.units.push(None);
+                    }
+                }
+                // (A traced cascade is found through the parent's alias route.)
+                for (ci, c) in plan.cascades.iter().enumerate().filter(|(_, c)| !c.traced) {
+                    routes
+                        .entry((c.parent.schema.clone(), c.parent.name.clone()))
+                        .or_default()
+                        .push(RouteT {
+                            slot: si,
+                            next,
+                            kind: RouteKind::Cascade(ci),
+                        });
+                    let nd = needs
+                        .entry((c.parent.schema.clone(), c.parent.name.clone()))
+                        .or_default();
+                    // Which parent columns the derivation reads is the cascade's own business
+                    // (copy-set code): require every stored one, and answer a short image with
+                    // the whole-view refresh.
+                    nd.read_shape(&c.parent.columns);
+                    nd.omits(&c.parent.columns, self.image_layouts, self.refused_layout);
+                    nd.units.push(None);
+                }
+                for (ci, c) in plan
+                    .cascades
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.map.is_some())
+                {
+                    routes.entry(c.child.clone()).or_default().push(RouteT {
+                        slot: si,
+                        next,
+                        kind: RouteKind::MapChild(ci),
+                    });
+                    let nd = needs.entry(c.child.clone()).or_default();
+                    nd.read_shape(&c.child_table.columns);
+                    nd.omits(
+                        &c.child_table.columns,
+                        self.image_layouts,
+                        self.refused_layout,
+                    );
+                    nd.units.push(None);
+                }
+            }
+        }
+        for si in stolen_cache {
+            if let Some(l) = self.slots[si].live.as_mut().filter(|l| !l.frozen) {
+                l.dirty.rebuild = true;
+                if l.since.is_none() {
+                    let b = self.boundary.to_position();
+                    l.since = Some(b);
+                }
+            }
+        }
+        self.routes = routes.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+        // A source that logs no whole old row (`SourceCaps::old_image`) can never answer an
+        // `Alias` feed's unit keys from an UPDATE's images: the routes that would read them are
+        // answered by the whole-view refresh instead (`TableNeed::units`). Read once per rebuild,
+        // never per event; this family logs FULL images, so every route keeps what it computed.
+        let old_image = self.caps.old_image;
+        self.route_need = needs
+            .into_iter()
+            .map(|(k, a)| {
+                (
+                    k,
+                    Arc::new(TableNeed {
+                        reads: a.reads,
+                        units: if old_image {
+                            a.units.into_boxed_slice()
+                        } else {
+                            a.units.iter().map(|_| None).collect()
+                        },
+                        omittable: a.omittable.flatten(),
+                        refused: a
+                            .refused
+                            .flatten()
+                            .and_then(|(mask, stored)| stored.then_some(mask)),
+                    }),
+                )
+            })
+            .collect();
+        self.core_reads = core_reads;
+        self.table_ids.clear();
+    }
+
+    /// New or replaced core targets (`synced`) run with the live version's cascade cache (their
+    /// rows arrive via `Source`, their hop queries read the source with it): `replace_target`
+    /// keeps the OLD target's caches, so the version's freshly built one moves in. A cache that
+    /// still seeds holds its target (fed nothing) until its install/drain delivers it.
+    /// B2 (owner rule: incremental views never fall back to a full rebuild): a refused
+    /// definition's cascade cache comes back out of its removed core target
+    /// (`Synced::lost_cache`, taken by `exec::Dedup::sync` / `advance_replacements` before
+    /// `remove_target`) - restore it into the live version, so executor (b) keeps resolving
+    /// cascaded and mapped child rows from the real map. Rows the core had already applied sit
+    /// at or after `boundary` (a target that is behind holds it back, see `floor_pins_of`), so no
+    /// replay floor is lowered for them; a version whose own cache is seeding keeps its
+    /// in-flight seed (the build's `deliver_cache` moves the fresh one in).
+    pub(super) fn restore_lost_caches(&mut self, synced: &mut crate::exec::Synced) {
+        for (id, cache) in synced.lost_cache.drain(..) {
+            let Some(i) = self.idx_of(id) else {
+                continue;
+            };
+            if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
+                if !l.dirty.cache.is_seeding() {
+                    l.dirty.cache = cache;
+                }
+            }
+        }
+    }
+
+    pub(super) fn move_core_caches(&mut self, synced: &crate::exec::Synced) {
+        for id in self.dedup.waiting_cache() {
+            let cache = self
+                .slots
+                .iter_mut()
+                .find(|s| s.def_id == id)
+                .and_then(|s| s.live.as_mut())
+                .filter(|l| !l.frozen && !l.dirty.cache.is_seeding())
+                .map(|l| std::mem::take(&mut l.dirty.cache));
+            if let Some(cache) = cache {
+                self.dedup.deliver_cache(id, cache);
+            }
+        }
+        for id in synced.added.iter().chain(synced.replaced.iter()) {
+            let slot = self.slots.iter_mut().find(|s| s.def_id == *id);
+            let live = slot.and_then(|s| s.live.as_mut()).filter(|l| !l.frozen);
+            if let Some(l) = live {
+                // The core runs the new (patched) plan from here on: its source reads the live
+                // column layout again, so (a) takes the view back (see `Dedup::plan_matches`) -
+                // which means its `RouteT` must go (a route that outlives the mark would feed
+                // the view twice), so `rebuild_routes` runs at this flush.
+                if self.dedup.core_shape_stale(*id) {
+                    self.core_shape_routes = true;
+                }
+                self.dedup.clear_shape_stale(*id);
+                if l.dirty.cache.is_seeding() {
+                    self.dedup.hold_for_cache(*id);
+                } else if l.dirty.cache.routes.iter().any(|r| !r.rows.is_empty()) {
+                    // Only a cache with rows goes over: a live version whose rows went to the
+                    // core all along never fed its own map, and `replace_target` kept the old
+                    // target's rows - taking an empty cache would erase them (the consumer then
+                    // expands a parent's change to nothing).
+                    let cache = std::mem::take(&mut l.dirty.cache);
+                    self.dedup.set_cache(*id, cache);
+                }
+            }
+        }
+    }
+
+    /// A build seeds a fresh cascade cache (`build_task`'s `seed_cache`, installed by
+    /// [`Self::finish_next`]): a live version on the core must run its target with it, or the
+    /// consumer expands cascades from a cache that no longer has the rows. The hold lifts as
+    /// soon as the cache is in (the binlog loop feeds no rows in between).
+    pub(super) fn reseed_core_cache(&mut self, def_id: u64) {
+        if !self.on_core(def_id) {
+            return;
+        }
+        let seeding = self
+            .slots
+            .iter()
+            .find(|s| s.def_id == def_id)
+            .and_then(|s| s.live.as_ref())
+            .map(|l| l.dirty.cache.is_seeding())
+            .unwrap_or(true);
+        if seeding {
+            // The build has not finished seeding: the flush's `move_core_caches` delivers it
+            // once it has (the target is fed nothing meanwhile).
+            self.dedup.hold_for_cache(def_id);
+            return;
+        }
+        let cache = self
+            .slots
+            .iter_mut()
+            .find(|s| s.def_id == def_id)
+            .and_then(|s| s.live.as_mut())
+            .filter(|l| l.dirty.cache.routes.iter().any(|r| !r.rows.is_empty()))
+            .map(|l| std::mem::take(&mut l.dirty.cache));
+        if let Some(cache) = cache {
+            self.dedup.hold_for_cache(def_id);
+            self.dedup.deliver_cache(def_id, cache);
+        }
+    }
+
+    pub(super) async fn on_tables_changed(
+        &mut self,
+        tables: &[TableRef],
+        rows_kept: bool,
+        since: &Position,
+    ) {
+        self.shapes.clear();
+        // The tables of this DDL whose rows since the last swap provably decoded with the layout
+        // they had (no TABLE_MAP read in the read-ahead window); the window ends here.
+        let hit_t = |x: &TableRef| {
+            tables
+                .iter()
+                .any(|t| t.0 == x.0 && (t.1 == "*" || t.1 == x.1))
+        };
+        // A DDL against the definitions table itself (the management user's ALTER, or a drop of
+        // the schema that holds it) asks for a reload. R3 cost (guard #320, finding 3): the one
+        // pair (`defs_schema`, DEFS) goes through the same `hit_t` comparison this function
+        // already runs per DDL, instead of a second pair of schema string comparisons per table
+        // of the event; where the definitions schema is the service's own, it is exactly the one
+        // comparison this line made before the split.
+        if hit_t(&self.own_defs) {
+            self.defs_dirty = true;
+        }
+        let clean: Vec<TableRef> = self
+            .readahead
+            .iter()
+            .filter(|(t, seen)| !**seen && hit_t(t))
+            .map(|(t, _)| t.clone())
+            .collect();
+        self.readahead.retain(|t, _| !hit_t(t));
+        for t in tables {
+            if t.1 == "*" {
+                self.catalog.clear();
+            } else {
+                self.catalog.invalidate(t);
+            }
+        }
+        let hit = |x: &TableRef| {
+            tables
+                .iter()
+                .any(|t| t.0 == x.0 && (t.1 == "*" || t.1 == x.1))
+        };
+        let mut todo: Vec<(u64, bool)> = Vec::new();
+        for s in self.slots.iter() {
+            if (s.error.is_some() || s.waiting.is_some())
+                && s.next.is_none()
+                && s.wanted.iter().any(hit)
+            {
+                todo.push((s.def_id, false));
+                continue;
+            }
+            // Tables the view reads, and parents of cascading FKs into them (their column
+            // positions are part of the plan too).
+            let reads = |p: &ViewPlan| {
+                p.tables.iter().any(hit)
+                    || p.cascades
+                        .iter()
+                        .any(|c| hit(&(c.parent.schema.clone(), c.parent.name.clone())))
+            };
+            let affected = s.live.as_ref().map(|l| reads(&l.plan)).unwrap_or(false)
+                || s.next.as_ref().map(|n| reads(&n.plan)).unwrap_or(false)
+                || s.wanted.iter().any(hit);
+            if affected {
+                // A table that is another lazyview's materialized table was swapped (chained
+                // view): rebuild without freezing; anything else is a schema change.
+                let upstream = tables.iter().all(|t| {
+                    t.0 == self.schema
+                        && self.slots.iter().any(|o| {
+                            o.def_id != s.def_id && Self::slot_uses(o, target::base_name(&t.1))
+                        })
+                });
+                todo.push((s.def_id, !upstream));
+            }
+        }
+        for (id, freeze) in todo {
+            // A schema change that keeps every row: the same reads swap in place. Anything else
+            // (a table swapped in or rows removed) rebuilds online.
+            if freeze && rows_kept && self.swap_in_place(id, since, tables, &clean).await {
+                continue;
+            }
+            let from = self.stale_from(id, since, tables);
+            self.schedule_replan_at(id, freeze, false, &from);
+        }
+        if !self.replan.is_empty() || self.defs_dirty {
+            self.first_dirty.get_or_insert_with(Instant::now);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::connect::role_dsn_tests::*;
+    use crate::engine::connect::*;
+    use crate::engine::fence::lock_task_tests::*;
+    use crate::engine::fence::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::plan::tests::*;
+    use crate::engine::plan::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::slots::tests::*;
+    use crate::engine::slots::*;
+    use crate::engine::startup::managed_service_tests::*;
+    use crate::engine::startup::*;
+    use crate::engine::state::tests::*;
+    use crate::engine::state::*;
+    use crate::engine::stream::clock_tests::*;
+    use crate::engine::stream::tests::*;
+    use crate::engine::stream::*;
+    use crate::engine::*;
+
+    /// C-01 (#7): the short-image guard's view of a layout compaction. Where the server logs a
+    /// base-only layout, every generated column may be absent from an image without the image
+    /// being short; where it logs only the non-virtual one, the VIRTUAL ones; where it logs the
+    /// full catalog only, none. Two plans that read the table under different shapes (an ALTER
+    /// between their catalog reads) leave no column omittable.
+    #[test]
+    pub(crate) fn the_guard_omits_only_what_a_layout_of_this_server_leaves_out() {
+        use crate::catalog::{Column, Generated};
+        let generated = |n: &str, stored: bool| {
+            let mut c = Column::simple(n, "int");
+            c.generated = Some(Generated {
+                expr: "(`a` + 1)".into(),
+                stored,
+                deps: Some(vec![1]),
+            });
+            c
+        };
+        let cols = vec![
+            Column::simple("id", "int"),
+            Column::simple("a", "int"),
+            generated("g", false),
+            generated("s", true),
+            Column::simple("x", "int"),
+        ];
+        let all = [
+            source::Skip::None,
+            source::Skip::NonVirtual,
+            source::Skip::Base,
+        ];
+        let mut none = NeedAcc::default();
+        none.omits(&cols, &[source::Skip::None], None);
+        assert_eq!(none.omittable, None, "a full-catalog server omits nothing");
+        let mut base = NeedAcc::default();
+        base.omits(&cols, &all, None);
+        base.omits(&cols, &all, None);
+        assert_eq!(
+            base.omittable.clone().flatten().as_deref(),
+            Some(&[false, false, true, true, false][..])
+        );
+        let mut nv = NeedAcc::default();
+        nv.omits(&cols, &[source::Skip::None, source::Skip::NonVirtual], None);
+        assert_eq!(
+            nv.omittable.flatten().as_deref(),
+            Some(&[false, false, true, false, false][..])
+        );
+        base.omits(&cols[..4], &all, None);
+        assert_eq!(base.omittable, Some(None), "two shapes: nothing omittable");
+
+        // r3c, R1: a release not measured to write base-only images (`source::refused_layout`)
+        // logs the full catalog — nothing omittable — and refuses the base-only layout, whose
+        // mask is every generated column, kept only while it leaves a STORED one out.
+        let mut unmeasured = NeedAcc::default();
+        unmeasured.omits(&cols, &[source::Skip::None], Some(source::Skip::Base));
+        assert_eq!(unmeasured.omittable, None);
+        let refused = unmeasured.refused.clone().flatten();
+        assert_eq!(
+            refused,
+            Some((
+                vec![false, false, true, true, false].into_boxed_slice(),
+                true
+            ))
+        );
+        let virtual_only = vec![
+            Column::simple("id", "int"),
+            Column::simple("a", "int"),
+            generated("g", false),
+        ];
+        let mut nv_only = NeedAcc::default();
+        nv_only.omits(
+            &virtual_only,
+            &[source::Skip::None],
+            Some(source::Skip::Base),
+        );
+        assert_eq!(
+            nv_only.refused.flatten().map(|(_, stored)| stored),
+            Some(false),
+            "nothing STORED to leave out: the non-virtual image main's guards answer"
+        );
+        let mut two = NeedAcc::default();
+        two.omits(&cols, &[source::Skip::None], Some(source::Skip::Base));
+        two.omits(&cols[..4], &[source::Skip::None], Some(source::Skip::Base));
+        assert_eq!(two.refused, Some(None), "two shapes: nothing refused");
+        // The side test: absent exactly the generated columns (`g`, `s`) is the base-only
+        // layout; a MINIMAL non-virtual INSERT (only `g` absent), a before-image of the key
+        // alone, and a full image are not.
+        let mask = [false, false, true, true, false];
+        assert!(absent_exactly([2, 3].into_iter(), &mask));
+        assert!(!absent_exactly([2].into_iter(), &mask));
+        assert!(!absent_exactly([1, 2, 3, 4].into_iter(), &mask));
+        assert!(!absent_exactly(std::iter::empty(), &mask));
+    }
+}

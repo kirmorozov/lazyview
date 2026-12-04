@@ -164,7 +164,14 @@ src/plan_swap.rs                         base groups pg
 src/lookback.rs                          base groups pg
 src/datum.rs                             base groups pg
 # orchestration: the stream loop, flushes, builds, swaps, locks, memory
+# The engine is src/engine/, one file per concern, since the pure-move split, so every module of it
+# is the orchestration code src/engine.rs was and both routes carry the same units. The old path
+# keeps its line: rule 1 needs one for src/engine/* (an unmatched path falls to full, which is wider
+# than the set here and would also hand a PR the heavy set), and rule 8 pins a diff of the old path
+# as the cheap WIP scope (an apostrophe in these blocks would end the single-quoted MAP assignment,
+# so they keep none).
 src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
+src/engine/*                             base lts slow chaos2 supoff cluster soak pg
 src/supervisor.rs                        base lts slow chaos2 supoff soak pg
 src/coord.rs                             base lts slow chaos2 cluster soak pg
 src/mem.rs                               base lts slow chaos2 soak pg

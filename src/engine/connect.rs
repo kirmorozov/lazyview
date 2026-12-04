@@ -1,0 +1,544 @@
+//! connections: the three source roles, the target, retries, and the errors each of them answers.
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::engine::read::{bounded_set_text, lag_error, read_wait_target};
+use crate::engine::Target;
+use crate::engine::*;
+use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::metrics::Metrics;
+use crate::supervisor::{self, Supervisor};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::prelude::*;
+use mysql_async::{Conn, Opts, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, error, info, warn, Level};
+
+pub(crate) fn is_tls_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<mysql_async::Error>(),
+            Some(mysql_async::Error::Io(mysql_async::IoError::Tls(_)))
+        ) || c.to_string().contains("invalid peer certificate")
+    })
+}
+
+pub(super) fn server_code(e: &anyhow::Error) -> Option<u16> {
+    e.chain()
+        .find_map(|c| match c.downcast_ref::<mysql_async::Error>() {
+            Some(mysql_async::Error::Server(se)) => Some(se.code),
+            _ => None,
+        })
+}
+
+/// Privilege errors get the exact GRANT statements appended.
+pub(super) fn with_access_hint(e: anyhow::Error, user: &str, schema: &str) -> anyhow::Error {
+    match server_code(&e) {
+        Some(1045) if !format!("{e:#}").contains("REPLICATION") => e.context(format!(
+            "access denied for user '{user}': check LAZYVIEW_USER / LAZYVIEW_PASSWORD (or the DSN) and that the user may connect from this host"
+        )),
+        Some(1044 | 1045 | 1142 | 1143 | 1227 | 1370) => e.context(format!(
+            "the lazyview database user lacks privileges; as an admin run:\n  \
+             GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '{user}'@'%';\n  \
+             GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, CREATE VIEW, SHOW VIEW ON `{schema}`.* TO '{user}'@'%';\n  \
+             (plus SELECT on any other schema your views read)"
+        )),
+        Some(1049) => e.context(format!("database `{schema}` does not exist; create it first: CREATE DATABASE `{schema}`")),
+        _ => e,
+    }
+}
+
+/// Connects, waiting (with backoff) while the server is unreachable. Authentication and
+/// unknown-database errors are fatal. `Ok(None)` when shutdown was requested.
+pub(super) async fn connect_wait(
+    opts: &Opts,
+    what: &str,
+    metrics: &Metrics,
+    shutdown: &mut watch::Receiver<bool>,
+    lock_wait_s: u64,
+) -> Result<Option<Conn>> {
+    let mut waited = false;
+    loop {
+        // A source connection: a source is always MySQL-family (`postgres://` is rejected for
+        // `LAZYVIEW_DSN` in `crate::config`). The one helper retries transient connect failures
+        // with Policy::CONNECT (jittered, `metrics.beat()` between tries); errors it does not
+        // classify as transient come back here, where the fatal set
+        // (`!is_transient && !is_tls_error`) still ends the wait.
+        match supervisor::retrying(
+            metrics,
+            &format!("waiting for {what}"),
+            supervisor::Policy::CONNECT,
+            || connect_source(opts, lock_wait_s, metrics),
+        )
+        .await
+        {
+            Ok(c) => {
+                if waited {
+                    info!(
+                        "{what} at {}:{} is reachable",
+                        opts.ip_or_hostname(),
+                        opts.tcp_port()
+                    );
+                }
+                return Ok(Some(c));
+            }
+            Err(e) if is_tls_error(&e) => {
+                return Err(e.context(format!(
+                    "TLS to {what} at {}:{} failed; for a private/managed CA set LAZYVIEW_TLS_CA=/path/to/ca.pem \
+                     (the certificate must name this host), or LAZYVIEW_TLS=required to encrypt without verifying it",
+                    opts.ip_or_hostname(),
+                    opts.tcp_port()
+                )))
+            }
+            Err(e) if matches!(server_code(&e), Some(1044 | 1045 | 1049 | 1227)) => {
+                return Err(e.context(format!("connecting to {what}")))
+            }
+            Err(e) => {
+                warn!(
+                    "waiting for {what} at {}:{}: {}; retrying in {:?}",
+                    opts.ip_or_hostname(),
+                    opts.tcp_port(),
+                    e.root_cause(),
+                    supervisor::Policy::CONNECT.cap
+                );
+                waited = true;
+            }
+        }
+        // Still unreachable after a whole policy run: wait one cap, shutdown-aware. Beat
+        // every second meanwhile (as `hold_for_builds` does): the cap equals the stall
+        // limit, so an un-beaten wait of a whole cap would let `/livez` see a heartbeat as
+        // old as the limit says the loop beats - and it does not (health_probe_transitions
+        // samples the age while the database is unreachable). The wake every second is the
+        // same cost the loop already pays between `retrying` rounds.
+        let mut left = supervisor::Policy::CONNECT.cap;
+        while !left.is_zero() {
+            metrics.beat();
+            let step = left.min(Duration::from_secs(1));
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => if *shutdown.borrow() { return Ok(None) },
+                _ = tokio::time::sleep(step) => {}
+            }
+            left -= step;
+        }
+    }
+}
+
+/// Tries of one idempotent read of the source connection before it is given up on
+/// (see [`retry_src`]).
+pub(super) const SRC_TRIES: usize = 5;
+
+/// Repeats one idempotent read of the source connection: [`SRC_TRIES`] tries, 200 ms × 2ⁿ
+/// capped at 2 s, `metrics.beat()` between tries, and a re-opened connection before a retry
+/// after a connection-class error (the reconnect half of [`Engine::heal_src`]: this early in a
+/// start nothing is fenced yet, so there is no verdict to drop). `f` gets the 1-based try
+/// number, so a read can fail its first tries (a test hook). A read that keeps failing is an
+/// `Err`, never a default: a value a correctness guard depends on must stay an error.
+/// R2 replaces this copy with the shared `retry_source`.
+pub(super) async fn retry_src<T, F>(
+    metrics: &Metrics,
+    what: &str,
+    src: &mut Conn,
+    opts: &Opts,
+    lock_wait_s: u64,
+    mut f: F,
+) -> Result<T>
+where
+    F: for<'a> FnMut(usize, &'a mut Conn) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+{
+    let mut backoff = Duration::from_millis(200);
+    let mut try_no = 0;
+    loop {
+        try_no += 1;
+        let err = match f(try_no, src).await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        if try_no >= SRC_TRIES {
+            return Err(err);
+        }
+        warn!(
+            "{what} failed (try {try_no} of {SRC_TRIES}): {}; retrying in {backoff:?}",
+            err.root_cause()
+        );
+        metrics.beat();
+        if binlog::is_transient(&err) {
+            match connect_source(opts, lock_wait_s, metrics).await {
+                Ok(c) => *src = c,
+                Err(e) => warn!(
+                    "{what}: source database still unreachable: {}",
+                    e.root_cause()
+                ),
+            }
+        } else {
+            tokio::time::sleep(backoff).await;
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(2));
+    }
+}
+
+/// One connect attempt to a target (TCP + handshake), well inside the liveness window.
+pub(super) const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Retry delay after `n` consecutive failures of one target: the shared backoff of the one
+/// helper (supervisor), the `Policy::CONNECT` shape (1 s doubling to its 30 s cap, jittered).
+/// The `retry_at` parking of the target is the engine's own.
+pub(super) fn connect_retry_delay(n: u32) -> Duration {
+    let p = supervisor::Policy::CONNECT;
+    supervisor::backoff(n, p.base, p.cap, p.jitter)
+}
+
+/// Part B (lv-super ruling 2026-11-22): counts one failed write to a target by error class on
+/// `/metrics` (`lazyview_target_write_err_*_total`), for a PostgreSQL-family target only — the
+/// MySQL family has no down-observable yet, which is the open question `05-target-down-observ`, and
+/// the suite's MySQL legs must read the same metrics as before. Observability, never policy: no
+/// retry, backoff or `lag_due` decision reads it. One count per failed write ATTEMPT, never per row
+/// and never per binlog event; its two callers are the flush's and the lag retry's own per-target
+/// failure reports, both off the event path.
+///
+/// A free function, not a method: its callers hold a mutable borrow of the engine's slots (the
+/// target map and the metrics are separate fields, so they stay readable beside it).
+pub(super) fn note_target_write_err(
+    targets: &BTreeMap<String, Target>,
+    metrics: &Metrics,
+    t: &str,
+    e: &anyhow::Error,
+) {
+    if !targets
+        .get(t)
+        .is_some_and(|tg| tg.kind == target::Kind::Postgres)
+    {
+        return;
+    }
+    metrics.target_write_err(target::WriteErr::classify(e));
+}
+
+/// Binlog dump connections: connect, register as a replica and request the stream.
+///
+/// Public (issue #248) because it is one of the two bounds a catch-up's length is made of — the
+/// harness sizes its catch-up waits from it and from `supervisor`'s retry numbers, never from a
+/// wall-clock guess.
+pub const BINLOG_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Opens a connection with the service's session settings of the target family `kind` (at most
+/// `lock_wait_s` for a table lock, see [`target::init_session`]).
+pub(super) async fn connect_target(
+    opts: &target::Opts,
+    kind: target::Kind,
+    lock_wait_s: u64,
+    metrics: &Metrics,
+) -> Result<target::Conn> {
+    // One dispatch per connection: the family is chosen there, once.
+    kind.connect(opts, lock_wait_s, metrics).await
+}
+
+/// The Opts of one source role (`LAZYVIEW_TEST_{BINLOG,QUERY,META}_DSN` of `Config`): the
+/// role's own DSN when the network test sets one, `LAZYVIEW_DSN` otherwise. The hooks default
+/// to `Config::dsn` in `config::Config::from_lookup`, so an unset hook leaves every role on the
+/// service's single source endpoint; the `unwrap_or` only covers a hand-built `Config`.
+/// Two endpoints are the same server and schema when host, port and database match: the shape
+/// of the `LAZYVIEW_READ_DSN` refusal at connect (PR G §2 — misconfigured clusters are refused,
+/// not warned; the server-identity check at start closes the same-name-different-host gap).
+pub(super) fn same_endpoint(a: &Opts, b: &Opts) -> bool {
+    a.ip_or_hostname() == b.ip_or_hostname()
+        && a.tcp_port() == b.tcp_port()
+        && a.db_name() == b.db_name()
+}
+
+pub(super) fn role_opts(role: Option<&str>, dsn: &str) -> Result<Opts> {
+    binlog::replica_opts(role.unwrap_or(dsn))
+}
+
+/// Opens a *source* connection (always MySQL-family, §0.2) with the service's
+/// session settings of the MySQL target family.
+pub(super) async fn connect_source(
+    opts: &Opts,
+    lock_wait_s: u64,
+    metrics: &Metrics,
+) -> Result<Conn> {
+    let mut c =
+        match tokio::time::timeout(supervisor::CONNECT_TIMEOUT, Conn::new(opts.clone())).await {
+            Ok(r) => r?,
+            Err(_) => bail!(
+                "connecting to {}:{}: timed out after {:?}",
+                opts.ip_or_hostname(),
+                opts.tcp_port(),
+                supervisor::CONNECT_TIMEOUT,
+            ),
+        };
+    target::init_session(&mut c, target::Kind::Mysql, lock_wait_s, metrics).await?;
+    Ok(c)
+}
+
+/// The session sql_mode of a connection set up by [`connect`] (for pooled connections).
+pub(super) async fn session_sql_mode(conn: &mut Conn) -> Result<String> {
+    let mode: Option<String> = conn
+        .query_first("SELECT CAST(@@SESSION.sql_mode AS CHAR)")
+        .await?;
+    Ok(mode.unwrap_or_default())
+}
+
+/// Identity of the server that writes the binlog: a saved position only means something on
+/// that server. MySQL/Percona: `@@server_uuid`; MariaDB: server id and GTID domain.
+/// `fail_first` (test hook `LAZYVIEW_TEST_FAIL_IDENTITY`) fails the first such `try_no` reads
+/// of one start: a stand-in for a connection blip on this read.
+pub(crate) async fn server_identity(
+    conn: &mut Conn,
+    flavor: Flavor,
+    fail_first: Option<usize>,
+    try_no: usize,
+) -> Result<String> {
+    if fail_first.is_some_and(|n| try_no <= n) {
+        bail!("injected identity failure");
+    }
+    let sql = match flavor {
+        Flavor::MySql | Flavor::Percona => "SELECT CAST(@@server_uuid AS CHAR)",
+        Flavor::MariaDb => "SELECT CAST(CONCAT(@@server_id, ':', @@gtid_domain_id) AS CHAR)",
+    };
+    let v: Option<Option<String>> = conn.query_first(sql).await?;
+    Ok(v.flatten().unwrap_or_default())
+}
+
+impl Engine {
+    /// The write connection of target `t`, (re)connecting if needed. After a failed attempt the
+    /// target fails fast until its backoff expires.
+    pub(super) async fn target_conn(&mut self, t: &str) -> Result<&mut target::Conn> {
+        let metrics = self.metrics.clone();
+        // Every caller resolved `t` through the plan's alias resolution; the neighbours below
+        // (and `prepare_refresh`, `apply_target`) already index the map directly.
+        let target = self.targets.get_mut(t).unwrap();
+        if target.conn.is_none() {
+            if let Some(at) = target.retry_at.filter(|at| *at > Instant::now()) {
+                bail!(
+                    "target {t} is unreachable (next connection attempt in {:.1}s)",
+                    (at - Instant::now()).as_secs_f64()
+                );
+            }
+            let (rows, bytes) = (self.cfg.write_batch_rows, self.cfg.write_batch_bytes);
+            let declared = target.srv.claimed();
+            let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
+                let mut c =
+                    connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
+                        .await?;
+                let (w, srv) = match &mut c {
+                    target::Conn::Mysql(c) => {
+                        target::write_opts_with(c, target.kind, rows, bytes, &metrics, declared)
+                            .await?
+                    }
+                    target::Conn::Postgres(c) => (
+                        c.write_opts(target.kind, rows, bytes).await?,
+                        target::ServerInfo::Postgres,
+                    ),
+                };
+                let mode = match &mut c {
+                    target::Conn::Mysql(c) => session_sql_mode(c).await?,
+                    // A PostgreSQL session has no sql_mode (its five SET statements are
+                    // `target::postgres::session_setup`).
+                    target::Conn::Postgres(_) => String::new(),
+                };
+                Ok::<_, anyhow::Error>((c, w, srv, mode))
+            })
+            .await
+            {
+                Ok(r) => r.with_context(|| format!("connecting to target {t}")),
+                Err(_) => Err(anyhow!(
+                    "connecting to target {t}: timed out after {TARGET_CONNECT_TIMEOUT:?}"
+                )),
+            };
+            metrics.beat();
+            match r {
+                Ok((c, w, srv, mode)) => {
+                    target.conn = Some(c);
+                    target.write = Some(w);
+                    // The server's own answer, read with the write options it already gave: this is
+                    // the target's one product answer from here on (#332).
+                    target.srv = srv;
+                    target.sql_mode = Some(mode);
+                    target.failures = 0;
+                    target.retry_at = None;
+                }
+                Err(e) => {
+                    target.failures += 1;
+                    target.retry_at = Some(Instant::now() + connect_retry_delay(target.failures));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(target.conn.as_mut().unwrap())
+    }
+
+    /// [`Engine::target_conn`] together with the target's one product answer (#332). The two travel
+    /// together because a caller that sends DDL must gate it with the answer of the very connection
+    /// its statements ride, and the connect is where that answer was read.
+    ///
+    /// The connect is asked for twice on purpose: the first pass opens the connection and records the
+    /// server's answer on the target, and only then is the answer safe to copy out — reading it while
+    /// the connection is borrowed would be a second borrow of `Self`. The second call is the cheap
+    /// one: the connection is already there, so it returns it without dialling again.
+    pub(super) async fn target_conn_srv(
+        &mut self,
+        t: &str,
+    ) -> Result<(&mut target::Conn, target::ServerInfo)> {
+        self.target_conn(t).await?;
+        let srv = self.targets[t].srv.clone();
+        Ok((self.target_conn(t).await?, srv))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod role_dsn_tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::fence::lock_task_tests::*;
+    use crate::engine::fence::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::plan::tests::*;
+    use crate::engine::plan::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::routes::tests::*;
+    use crate::engine::routes::*;
+    use crate::engine::slots::tests::*;
+    use crate::engine::slots::*;
+    use crate::engine::startup::managed_service_tests::*;
+    use crate::engine::startup::*;
+    use crate::engine::state::tests::*;
+    use crate::engine::state::*;
+    use crate::engine::stream::clock_tests::*;
+    use crate::engine::stream::tests::*;
+    use crate::engine::stream::*;
+    use crate::engine::*;
+
+    /// The three source roles the network tests aim a fault at (chaos plan F4): unset ⇒ the
+    /// service's own endpoint (a run without the hooks opens nothing new), set ⇒ that role's
+    /// endpoint alone (a Toxiproxy listener in front of the same server).
+    #[test]
+    pub(crate) fn each_source_role_connects_where_its_hook_points() {
+        let dsn = "mysql://lv:p@db:3306/app";
+        for role in [None, Some(dsn)] {
+            let o = role_opts(role, dsn).unwrap();
+            assert_eq!((o.ip_or_hostname(), o.tcp_port()), ("db", 3306));
+            assert_eq!(
+                o.user(),
+                Some("lv"),
+                "the role keeps the service's credentials"
+            );
+        }
+        let o = role_opts(Some("mysql://lv:p@127.0.0.1:3307/app"), dsn).unwrap();
+        assert_eq!(
+            (o.ip_or_hostname(), o.tcp_port()),
+            ("127.0.0.1", 3307),
+            "only the role whose hook is set moves"
+        );
+        // A role's DSN goes through the MySQL-only replica parser, as LAZYVIEW_DSN's does:
+        // `Config` refuses a `postgres://` one earlier, with its own message.
+        assert!(role_opts(Some("not a dsn"), dsn).is_err());
+        assert!(role_opts(Some("postgres://a@b/d"), dsn).is_err());
+    }
+
+    /// The read endpoint's batch wait (PR G): unset, no barrier call is ever made — the target
+    /// is `None` whatever the position state is (the writer's own `fence()` stays the only
+    /// wait, and it is not asked here). Set, it waits for the executed set, falling back to
+    /// the last transaction read (the single-stream floor); with nothing consumed yet there is
+    /// no position to be late for.
+    #[test]
+    pub(crate) fn the_read_barrier_waits_only_for_the_read_endpoint() {
+        // Unset ⇒ no wait, ever.
+        assert_eq!(
+            read_wait_target(false, Some("uuid:1-5"), Some("uuid:5")),
+            None
+        );
+        assert_eq!(read_wait_target(false, None, None), None);
+        // Set: the executed set wins (multi-sid safe, ruling 7).
+        assert_eq!(
+            read_wait_target(true, Some("a:1-5,b:1-2"), Some("b:2")).as_deref(),
+            Some("a:1-5,b:1-2")
+        );
+        // Set, set not yet rendered (empty): the single-stream floor.
+        assert_eq!(
+            read_wait_target(true, Some(""), Some("a:9")).as_deref(),
+            Some("a:9")
+        );
+        // Set, nothing consumed yet (a build before the stream): no wait.
+        assert_eq!(read_wait_target(true, None, None), None);
+        assert_eq!(read_wait_target(true, Some(""), Some("")).as_deref(), None);
+    }
+
+    /// The §5 error table: the endpoint, the position (bounded), the bound, the operator's
+    /// path — and the same text shape for a huge set, truncated, never the whole thing.
+    #[test]
+    pub(crate) fn the_lag_error_names_the_endpoint_the_position_the_bound_and_the_fix() {
+        let e = lag_error("reader:3306", "01ae:1-17", 5000).to_string();
+        for want in [
+            "reader:3306",
+            "01ae:1-17",
+            "5000 ms",
+            "LAZYVIEW_READ_MAX_LAG_MS",
+            "SHOW REPLICA STATUS",
+            "unset LAZYVIEW_READ_DSN",
+            "keeps serving its current state",
+        ] {
+            assert!(e.contains(want), "missing {want} in: {e}");
+        }
+        // A cluster set is bounded in the message.
+        let big = "01ae:".to_string() + &"1-100000,".repeat(100);
+        let e = lag_error("reader:3306", &big, 250).to_string();
+        assert!(e.contains("[…truncated]"), "{e}");
+        assert!(e.len() < big.len() + 600, "{:?}", e.len());
+        // Bounding cuts at a char boundary (the set text is ASCII; the ellipsis proves the
+        // path ran through a multi-byte-safe slice).
+        assert!(bounded_set_text(&big).len() <= 256);
+    }
+
+    /// The connect refusal of PR G §2: host, port and database must all differ from the
+    /// writer's and the metadata role's endpoint.
+    #[test]
+    pub(crate) fn the_read_endpoint_must_be_another_server() {
+        let dsn = "mysql://lv:p@db:3306/app";
+        let w = role_opts(None, dsn).unwrap();
+        let same_host = role_opts(Some("mysql://lv:p@db:3306/app"), dsn).unwrap();
+        assert!(same_endpoint(&same_host, &w));
+        let other_port = role_opts(Some("mysql://lv:p@db:3307/app"), dsn).unwrap();
+        assert!(
+            !same_endpoint(&other_port, &w),
+            "another port is another endpoint"
+        );
+        let other_db = role_opts(Some("mysql://lv:p@db:3306/other"), dsn).unwrap();
+        assert!(
+            !same_endpoint(&other_db, &w),
+            "another database is another endpoint"
+        );
+    }
+
+    /// The lock's own endpoint (review A-06): unset, it is the metadata server's, because the lock
+    /// and the `_lazyview_status` epoch row it fences must stay together; set, the network test
+    /// aims its fault at the lock's session alone.
+    #[test]
+    pub(crate) fn the_lock_role_follows_the_metadata_role_until_it_is_named() {
+        let dsn = "mysql://lv:p@db:3306/app";
+        let meta = "mysql://lv:p@127.0.0.1:3311/app";
+        let lock = "mysql://lv:p@127.0.0.1:3312/app";
+        let of = |test_lock: Option<&str>, test_meta: Option<&str>| {
+            role_opts(test_lock.or(test_meta), dsn).unwrap()
+        };
+        // Nothing set: the lock sits where LAZYVIEW_DSN sits, like every other role.
+        let o = of(None, None);
+        assert_eq!((o.ip_or_hostname(), o.tcp_port()), ("db", 3306));
+        // The metadata hook alone moves the lock too — the epoch row moved, so the lock follows.
+        let o = of(None, Some(meta));
+        assert_eq!((o.ip_or_hostname(), o.tcp_port()), ("127.0.0.1", 3311));
+        // The lock's own hook wins, and moves nothing else.
+        let o = of(Some(lock), Some(meta));
+        assert_eq!((o.ip_or_hostname(), o.tcp_port()), ("127.0.0.1", 3312));
+    }
+}

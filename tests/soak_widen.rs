@@ -597,6 +597,41 @@ fn the_rebuild_rules_set_covers_what_the_engine_treats_as_affected() {
     })
 }
 
+/// The engine's own source, every module of `src/engine/` in one string. The engine is a directory
+/// of concerns (one file per concern, `mod.rs` the records and the module list), and a whole-view
+/// refresh reason lives in whichever concern reports it, so the test below reads all of them: the
+/// text is the same `engine` had as one file, only split.
+fn engine_text() -> String {
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/mod.rs"))
+        .parent()
+        .expect("`src/engine/mod.rs` is the module root of `engine`")
+        .to_path_buf();
+    let mut files: Vec<_> = std::fs::read_dir(&root)
+        .unwrap_or_else(|e| {
+            panic!(
+                "`{}` is readable: the rule's exemption list is checked against it: {e}",
+                root.display()
+            )
+        })
+        .map(|e| e.expect("an entry of `src/engine/`").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "`{}` holds no module: `engine` is a directory of one file per concern",
+        root.display()
+    );
+    files
+        .iter()
+        .map(|p| {
+            std::fs::read_to_string(p)
+                .unwrap_or_else(|e| panic!("`{}` is readable: {e}", p.display()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The third fix, without a server: `check_once` exempts a refresh beyond the ledger only when the
 /// engine's own `last_whole_view_refresh.reason` explains it (`UNOWNED_REASONS`), and only for the
 /// reasons no event of the run can own. The two the rule must keep failing are asserted here too,
@@ -605,13 +640,12 @@ fn the_rebuild_rules_set_covers_what_the_engine_treats_as_affected() {
 /// explains still FAILS).
 #[test]
 fn the_rule_exempts_only_reasons_the_engine_actually_reports() {
-    let engine = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine.rs"))
-        .expect("`src/engine.rs` is readable: the rule's exemption list is checked against it");
+    let engine = engine_text();
     for reason in UNOWNED_REASONS {
         assert!(
             engine.contains(&format!("\"{reason}\"")),
             "`{reason}` is exempted by the soak's F5 rule but is not a reason the engine reports \
-             (`src/engine.rs`, the `built(…, reason)` of the whole-view refresh): the engine renamed \
+             (`src/engine/`, the `built(…, reason)` of the whole-view refresh): the engine renamed \
              it and the rule would silently exempt nothing"
         );
     }

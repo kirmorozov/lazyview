@@ -1,0 +1,1974 @@
+//! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
+use crate::accumulate::{
+    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
+    KeySet, UnitChunk, UnitSet, ViewDirty,
+};
+use crate::analyze::{self, Mode, ViewPlan};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::catalog::{Catalog, TableInfo, TableRef};
+use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::coord;
+use crate::engine::build::seed_cache;
+use crate::engine::connect::{
+    connect_source, connect_wait, retry_src, role_opts, same_endpoint, server_identity,
+    session_sql_mode, with_access_hint,
+};
+use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat};
+use crate::engine::plan::mode_name;
+use crate::engine::stream::stream_pause;
+use crate::engine::*;
+use crate::engine::{
+    BuildKind, CatalogFailures, Engine, ImageRefusals, LeaderState, LeaderWriteGate,
+    LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, StreamEnd, StreamingGauge,
+    Target, Version, Writes,
+};
+use crate::lookback::Lookback;
+use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::metrics::Metrics;
+use crate::mv::{self, BuildTarget, Layout};
+use crate::otel;
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::supervisor::{self, Supervisor};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::prelude::*;
+use mysql_async::{Conn, Opts, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, error, info, warn, Level};
+
+/// Run the service until `shutdown` turns true (or, for `once`, until done). With
+/// `cfg.sync == false` this is the setup and migration run (`lazyview setup`): create and
+/// migrate lazyview's own tables, validate every enabled definition, log its plan, and return.
+pub async fn run(
+    cfg: Config,
+    metrics: Arc<Metrics>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    Metrics::set(&metrics.gauges.heartbeat_unix, crate::metrics::unix_now());
+    let token = cfg.health_token.clone();
+    let health = cfg
+        .health_addr
+        .map(|addr| tokio::spawn(crate::health::serve(addr, metrics.clone(), token)));
+    let result = run_engine(cfg, metrics, &mut shutdown).await;
+    if let Some(h) = health {
+        h.abort();
+    }
+    result
+}
+
+pub(super) async fn run_engine(
+    cfg: Config,
+    metrics: Arc<Metrics>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let replica = binlog::replica_opts(&cfg.dsn);
+    let user = replica
+        .as_ref()
+        .ok()
+        .and_then(|o| o.user().map(str::to_string))
+        .unwrap_or_else(|| "lazyview".into());
+    let schema = replica
+        .as_ref()
+        .ok()
+        .and_then(|o| o.db_name().map(str::to_string))
+        .unwrap_or_default();
+    let r = async {
+        let Some((mut engine, start)) = Engine::start(cfg, metrics, shutdown, replica).await?
+        else {
+            return Ok(());
+        };
+        let Some(start) = start else {
+            return Ok(());
+        };
+        engine.stream(start, shutdown).await
+    }
+    .await;
+    // The last spans go out on the exit path, bounded by a timeout so a collector that has gone
+    // cannot hold a shutdown open. A no-op with telemetry off.
+    otel::shutdown();
+    r.map_err(|e| with_access_hint(e, &user, &schema))
+}
+
+/// Whether the server is Amazon RDS (`@@basedir` under `rdsdbbin`) or Aurora (`@@aurora_version`).
+pub(super) fn is_managed_service(basedir: Option<&str>, aurora: bool) -> bool {
+    basedir.is_some_and(|b| b.contains("rdsdbbin")) || aurora
+}
+
+/// The startup warning for an RDS / Aurora binlog retention (`value` of `mysql.rds_configuration`'s
+/// `binlog retention hours`), `None` when it is at least 12 hours.
+pub(super) fn retention_warning(hours: Option<&str>) -> Option<String> {
+    match hours.and_then(|h| h.trim().parse::<u64>().ok()) {
+        Some(h) if h >= 12 => None,
+        other => Some(format!(
+            "Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume and \
+             rebuilds all views. Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);",
+            other
+                .map(|h| format!("{h} hours"))
+                .unwrap_or_else(|| "not set (binlogs are purged within minutes)".into())
+        )),
+    }
+}
+
+/// Whether to suggest GTIDs: RDS MySQL (not Aurora, where the parameter does not exist as such)
+/// with `gtid_mode` known and not `ON`.
+pub(super) fn wants_gtid_tip(aurora: bool, gtid_mode: Option<&str>) -> bool {
+    !aurora && gtid_mode.is_some_and(|g| !g.eq_ignore_ascii_case("ON"))
+}
+
+/// The verdict of [`adopt_decision`] on resuming a saved cursor on a server other than the one
+/// that wrote it.
+pub(super) enum Adopt {
+    /// The server's GTID state makes the cursor valid: open the stream by GTID, and log the
+    /// identity change as an INFO (a failover is an event, not an error).
+    Resume,
+    /// Stop cleanly; the string names why (and the caller's `on_missing_binlog` policy appends
+    /// the operator's rebuild path). Never a silent resume, never an automatic rebuild.
+    Stop(String),
+}
+
+/// The adoption rules of the resume-by-GTID plan (§2.4), lv-super's ruling 4 as law: a saved
+/// cursor is valid on another server ONLY when its GTID state proves the server has what the
+/// reader consumed and kept everything the reader will still ask for. `saved` is the cursor's
+/// `[g=…]` text (`None`: written before lazyview's GTID cursor or by a `gtid_mode=OFF` server —
+/// the upgrade case, where no server but its own can be trusted with the file/pos); `st` is
+/// what this server reports about itself (`binlog::gtid_state`). Pure — the truth table is
+/// tested without a server.
+pub(super) fn adopt_decision(
+    flavor: source::Flavor,
+    saved: Option<&str>,
+    st: &source::GtidState,
+) -> Adopt {
+    let Some(saved_text) = saved.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Adopt::Stop(
+            "the saved cursor carries no GTID set, so no other server can be verified against \
+             it; turn GTIDs on at the source (MySQL/Percona: gtid_mode=ON and \
+             enforce_gtid_consistency=ON — the cursor may also predate lazyview's GTID cursor) \
+             or accept an explicit rebuild (LAZYVIEW_ON_MISSING_BINLOG=rebuild or \
+             LAZYVIEW_START_MODE=rebuild)"
+                .to_string(),
+        );
+    };
+    if flavor.is_mysql_family()
+        && st
+            .mode
+            .as_deref()
+            .is_some_and(|m| !m.eq_ignore_ascii_case("ON"))
+    {
+        let mode = st.mode.as_deref().unwrap_or("OFF");
+        return Adopt::Stop(format!(
+            "this server runs gtid_mode={mode}, so it cannot answer whether it holds the saved \
+             state (a failover needs GTIDs on across the topology: gtid_mode=ON and \
+             enforce_gtid_consistency=ON; or accept an explicit rebuild with \
+             LAZYVIEW_ON_MISSING_BINLOG=rebuild or LAZYVIEW_START_MODE=rebuild)"
+        ));
+    }
+    let saved = source::parse_set(flavor, saved_text);
+    let executed = st
+        .executed
+        .as_deref()
+        .or(st.binlog_state.as_deref())
+        .unwrap_or_default();
+    let executed = source::parse_set(flavor, executed);
+    if !mysql::gtid_subset(&saved, &executed) {
+        let missing = source::render_set(flavor, &mysql::gtid_missing(&saved, &executed));
+        return Adopt::Stop(format!(
+            "this server has not executed what the saved state consumed (it is missing {missing}, \
+             bounded): the source is older than the views (a restore from an older dump?) or it \
+             replicates without log_replica_updates/wsrep_gtid_mode; accept an explicit rebuild \
+             with LAZYVIEW_ON_MISSING_BINLOG=rebuild or LAZYVIEW_START_MODE=rebuild"
+        ));
+    }
+    let purged = source::parse_set(flavor, st.purged.as_deref().unwrap_or_default());
+    if !mysql::gtid_subset(&purged, &saved) {
+        let missing = source::render_set(flavor, &mysql::gtid_missing(&purged, &saved));
+        return Adopt::Stop(format!(
+            "the source has purged past the saved resume point: its gtid_purged holds {missing}, \
+             which the saved state never consumed (the clean stop before the server's own dump \
+             error); accept an explicit rebuild with LAZYVIEW_ON_MISSING_BINLOG=rebuild or \
+             LAZYVIEW_START_MODE=rebuild"
+        ));
+    }
+    Adopt::Resume
+}
+
+/// Startup warnings for the source's `binlog-do-db` / `binlog-ignore-db` filters: they name the
+/// table's own schema, so an excluded schema is invisible in the binlog. lazyview's schema
+/// (`schema`, the metadata connection's, where the metadata tables and the commit fence live)
+/// must be binlogged, and so must the source DSN's default schema when it differs from it
+/// (source reads). The filters are read once; an unreadable status is debug-logged, not warned.
+pub(super) async fn binlog_filter_checks(
+    conn: &mut Conn,
+    schema: &str,
+    defs_schema: &str,
+    source_schema: Option<&str>,
+) {
+    let (do_db, ignore_db) = match binlog::binlog_filters(conn).await {
+        Ok(f) => f,
+        Err(e) => {
+            debug!(
+                "cannot read the binlog filters at startup: {}",
+                e.root_cause()
+            );
+            return;
+        }
+    };
+    let excluded = |s: &str| binlog::schema_filtered(&do_db, &ignore_db, s);
+    if excluded(schema) {
+        warn!(
+            "binlog-do-db / binlog-ignore-db exclude schema {schema}: lazyview's metadata and \
+             visibility-fence writes are not binlogged, so the fence cannot prove visibility; \
+             remove the filter or include {schema}"
+        );
+    }
+    if let Some(s) = source_schema.filter(|s| *s != schema) {
+        if excluded(s) {
+            warn!(
+                "binlog-do-db / binlog-ignore-db exclude schema {s}: changes to tables in {s} \
+                 never reach lazyview"
+            );
+        }
+    }
+    // The definitions table may live in a schema of its own: a definition the management user
+    // changes there is noticed through the binlog, so a filter that drops that schema means the
+    // service only sees the definitions at the next restart.
+    if defs_schema != schema && excluded(defs_schema) {
+        warn!(
+            "binlog-do-db / binlog-ignore-db exclude the definitions schema {defs_schema}: \
+             changes to {defs_schema}.`{}` are not binlogged to lazyview, so a new or edited \
+             definition is noticed only when the service restarts; remove the filter or include \
+             {defs_schema}",
+            meta::DEFS
+        );
+    }
+}
+
+/// Amazon RDS / Aurora purge binlogs aggressively by default; a short retention means a restart
+/// after an outage cannot resume and must rebuild every view. Warn once at startup.
+pub(super) async fn managed_service_checks(conn: &mut Conn) {
+    let basedir: Option<String> = conn.query_first("SELECT @@basedir").await.unwrap_or(None);
+    let aurora: Option<String> = conn
+        .query_first("SELECT @@aurora_version")
+        .await
+        .unwrap_or(None);
+    if !is_managed_service(basedir.as_deref(), aurora.is_some()) {
+        return;
+    }
+    let hours: Option<Option<String>> = conn
+        .query_first(
+            "SELECT value FROM mysql.rds_configuration WHERE name = 'binlog retention hours'",
+        )
+        .await
+        .unwrap_or(None);
+    if let Some(w) = retention_warning(hours.flatten().as_deref()) {
+        warn!("{w}");
+    }
+    let gtid: Option<String> = conn
+        .query_first("SELECT @@GLOBAL.gtid_mode")
+        .await
+        .unwrap_or(None);
+    if wants_gtid_tip(aurora.is_some(), gtid.as_deref()) {
+        info!("tip: gtid_mode=ON and enforce_gtid_consistency=ON in the RDS parameter group give lazyview an exact commit-visibility fence");
+    }
+}
+
+/// The rebuild request the view's acknowledged rows already carry: the minimum
+/// `rebuild_served` over exactly the rows [`meta::serve_rebuild`] acknowledges — this
+/// definition's state rows under its **current** name and its **current** targets. A target
+/// not built from the request yet keeps the request pending (the minimum stays below the
+/// counter); rows the definition left behind — the name before a rename, a target dropped
+/// by a retarget — are not read, so they can neither pin the view to a rebuild on every
+/// start nor sit counted-but-unacknowledged (guard R1 of #320). No row at all: nothing was
+/// ever served (0), which asks for the build a fresh view needs anyway.
+///
+/// The set equality with `serve_rebuild` is the invariant: whatever this reads, that UPDATE
+/// reaches, and whatever it leaves out, this ignores.
+pub(super) fn served_sofar(
+    states: &HashMap<(String, String), meta::StateRow>,
+    def_id: u64,
+    name: &str,
+    targets: &[String],
+) -> u64 {
+    let mut served: Option<u64> = None;
+    for t in targets {
+        if let Some(r) = states.get(&(name.to_string(), t.clone())) {
+            if r.definition_id == def_id {
+                served = Some(served.map_or(r.rebuild_served, |m| m.min(r.rebuild_served)));
+            }
+        }
+    }
+    served.unwrap_or(0)
+}
+
+impl Engine {
+    /// `Ok(None)`: shutdown requested while waiting for the database or the lock.
+    pub(super) async fn start(
+        cfg: Config,
+        metrics: Arc<Metrics>,
+        shutdown: &mut watch::Receiver<bool>,
+        replica: Result<Opts>,
+    ) -> Result<Option<(Engine, Option<Position>)>> {
+        Metrics::set(&metrics.gauges.starting, 1);
+        // B7: the one `replica_opts` parse (engine B7); the Result arrives from `run_engine`.
+        let src_opts = replica?;
+        // The three source roles each connect on their own DSN (the chaos plan's F4). Unset,
+        // every one of them is LAZYVIEW_DSN, so a run without the hooks opens exactly what it
+        // opened before: one endpoint, three connections to it.
+        // The chaos hook still wins when set (existing chaos routing untouched); `LAZYVIEW_READ_DSN`
+        // is the cluster-reader posture of PR G: the query role alone moves, the binlog, the
+        // metadata and every write stay on LAZYVIEW_DSN. Unset ⇒ identical to today.
+        let query_opts = role_opts(
+            cfg.test_query_dsn.as_deref().or(cfg.read_dsn.as_deref()),
+            &cfg.dsn,
+        )?;
+        let meta_opts = role_opts(cfg.test_meta_dsn.as_deref(), &cfg.dsn)?;
+        let binlog_opts = role_opts(cfg.test_binlog_dsn.as_deref(), &cfg.dsn)?;
+        // Refused at connect, not warned (PR G §2): a read endpoint that is also the writer or
+        // the metadata server makes the split pointless and the fence self-referential.
+        let read_label = if cfg.read_dsn.is_some() {
+            let label = format!("{}:{}", query_opts.ip_or_hostname(), query_opts.tcp_port());
+            let writer = role_opts(None, &cfg.dsn)?;
+            for (name, o) in [
+                ("the source (LAZYVIEW_DSN)", &writer),
+                ("the metadata role", &meta_opts),
+            ] {
+                if same_endpoint(&query_opts, o) {
+                    bail!(
+                        "LAZYVIEW_READ_DSN ({label}) points at {name}: a read endpoint that also \
+                         receives lazyview's writes makes the split pointless and the fence \
+                         self-referential"
+                    );
+                }
+            }
+            label
+        } else {
+            String::new()
+        };
+        let src_label = if cfg.read_dsn.is_some() {
+            format!("read endpoint {read_label} (LAZYVIEW_READ_DSN)")
+        } else {
+            "source database".to_string()
+        };
+        let schema = target::mysql::schema_of(&src_opts, "LAZYVIEW_DSN")?;
+        // The definitions schema (the advanced setup of S-02 / S-03): LAZYVIEW_DEFINITIONS_DATABASE
+        // when set, otherwise the service's own schema, which is the simple setup unchanged. The
+        // definitions table is the management user's: this process only reads and watches it.
+        let defs_schema = cfg
+            .definitions_database
+            .clone()
+            .unwrap_or_else(|| schema.clone());
+        if defs_schema != schema {
+            info!(
+                "definitions table `{defs_schema}`.`{}` (the service reads it only)",
+                meta::DEFS
+            );
+        }
+        let Some(mut src) =
+            connect_wait(&query_opts, &src_label, &metrics, shutdown, cfg.lock_wait_s).await?
+        else {
+            return Ok(None);
+        };
+        let info = binlog::server_info(&mut src).await?;
+        info!(
+            "connected to {} at {}:{}, schema `{schema}`",
+            info.version,
+            query_opts.ip_or_hostname(),
+            query_opts.tcp_port()
+        );
+        let Some(mut meta_conn) = connect_wait(
+            &meta_opts,
+            "source database",
+            &metrics,
+            shutdown,
+            cfg.lock_wait_s,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        // The read endpoint in effect (PR G): the server's own answers decide (§6), on the read
+        // connection itself — grants, the wait function and the GTID state all answer through
+        // it, in the server's own words; identity decides too (a reader that is the writer or
+        // the metadata server in disguise is refused); and the writer-side checks that a
+        // read-only replica cannot answer (its binlog filters, its service checks: properties
+        // of the server the stream comes from) move to a writer connection. Without the
+        // setting, nothing here runs and today's checks stay where they were.
+        let mut read_role = None;
+        if cfg.read_dsn.is_some() {
+            let ctrl_opts = role_opts(None, &cfg.dsn)?;
+            let mut ctrl = connect_source(&ctrl_opts, cfg.lock_wait_s, &metrics)
+                .await
+                .with_context(|| {
+                    "connecting to the source (LAZYVIEW_DSN) for the read split: the probe \
+                         DDL and the writes stay on the writer"
+                        .to_string()
+                })?;
+            let winfo = binlog::server_info(&mut ctrl).await?;
+            if winfo.flavor != info.flavor {
+                bail!(
+                    "the read endpoint runs {}, the source runs {}: the stream is read on the \
+                     source and the SELECTs on the reader must agree on the flavor",
+                    info.version,
+                    winfo.version
+                );
+            }
+            managed_service_checks(&mut ctrl).await;
+            binlog_filter_checks(&mut ctrl, &schema, &defs_schema, ctrl_opts.db_name()).await;
+            let reader_id = server_identity(&mut src, info.flavor, None, 1).await?;
+            let meta_id = server_identity(&mut meta_conn, info.flavor, None, 1).await?;
+            if reader_id == meta_id {
+                bail!(
+                    "LAZYVIEW_READ_DSN points at the metadata server (same server identity): \
+                     the read endpoint must be a different server (PR G §2)"
+                );
+            }
+            let writer_id = server_identity(&mut ctrl, info.flavor, None, 1).await?;
+            if reader_id == writer_id {
+                bail!(
+                    "LAZYVIEW_READ_DSN points at the source server under another name (same \
+                     server identity): the split must be a real second server (PR G §2)"
+                );
+            }
+            let ceil_s = cfg.read_max_lag_ms.div_ceil(1000).max(1);
+            source::read_preflight(&mut src, info.flavor, ceil_s).await?;
+            source::init_read_session(&mut src, info.flavor, ceil_s).await?;
+            let endpoint = read_label;
+            info!(
+                "reads run on {endpoint} ({} ms bound); the stream, the metadata and every \
+                 write stay on the source",
+                cfg.read_max_lag_ms
+            );
+            read_role = Some(ReadRole {
+                endpoint,
+                bound_ms: cfg.read_max_lag_ms,
+                ctrl,
+                ctrl_opts,
+            });
+        } else {
+            managed_service_checks(&mut src).await;
+            binlog_filter_checks(&mut src, &schema, &defs_schema, query_opts.db_name()).await;
+        }
+        // Two runs (owner 2026-11-16): the operations run (the default) never issues DDL on
+        // lazyview's own tables — it checks them through information_schema with SELECT rights
+        // and refuses to start with a `SetupRequired` error (exit code 2) naming `lazyview
+        // setup`. The setup and migration run (`lazyview setup`, today's LAZYVIEW_SYNC=false)
+        // owns all DDL on them. View tables in the targets are not lazyview's own tables: their
+        // DDL stays in the operations run.
+        if cfg.sync {
+            meta::verify(&mut meta_conn, &schema, &defs_schema).await?;
+        } else {
+            meta::ensure(&mut meta_conn, &schema, &defs_schema).await?;
+        }
+        // The leadership state, published by the beat task below and read by every write gate
+        // (ruling 1): the engine holds the receiver, the task the sender. Open before the
+        // supervisor, which is gated by it, and before the lock session. Nothing is proven before
+        // the lock is taken, so the gates start shut; taking the lock is the first proof, published
+        // the moment `LockSession::open` returns, below.
+        let (leader_tx, leader_rx) = watch::channel(LeaderState::Uncertain);
+        // The refresh supervisor, and the two ends of its leadership gate: the write ops ask the
+        // `watch` before they are issued, and the lock task ends the ops already running the moment
+        // the lease stops being provable. `Arc` because both of them share it.
+        let mut sup = Supervisor::new(
+            &cfg.supervisor,
+            &query_opts,
+            &session_sql_mode(&mut src).await?,
+            cfg.lock_wait_s,
+            metrics.clone(),
+        );
+        if let Some(s) = sup.as_mut() {
+            s.set_leader_gate(Arc::new(LeaderWriteGate {
+                state: leader_rx.clone(),
+            }));
+        }
+        let sup = sup.map(Arc::new);
+        // The leadership lock goes on a session of its own (review A-06): `meta_conn` stays what
+        // the catalog, the state rows and the position writes use, and the lock — with the lease
+        // the server enforces on it — is kept alive by the task below, never by this connection or
+        // by the binlog loop. Its endpoint is the metadata one unless a test names another: the
+        // lock and the `_lazyview_status` epoch row it fences must stay on one server.
+        let lock_opts = role_opts(
+            cfg.test_lock_dsn
+                .as_deref()
+                .or(cfg.test_meta_dsn.as_deref()),
+            &cfg.dsn,
+        )?;
+        let Some(session) = coord::LockSession::open(
+            lock_opts,
+            &schema,
+            &cfg.instance_id,
+            &metrics,
+            coord::Lease::from_config(&cfg),
+            shutdown,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        // The lock was just taken: that is the first proof, good for one window like an answered
+        // beat's, and the beat task renews it from its first beat on.
+        publish_leader(
+            &leader_tx,
+            LeaderState::active(tokio::time::Instant::now(), cfg.lock_heartbeat),
+        );
+        let leader = coord::Leadership {
+            lock_name: session.leadership.lock_name.clone(),
+            epoch: session.leadership.epoch,
+        };
+        info!(
+            "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
+            leader.lock_name,
+            cfg.lock_heartbeat.as_secs_f64(),
+            cfg.lock_lease.as_secs_f64()
+        );
+        // The beat task, on the runtime and not on the binlog loop, so a loop occupied past the
+        // lease cannot starve the beats (condition 2). The engine owns the only stop sender: when
+        // it goes, the task stops and closes the session, which releases the named lock at once.
+        let (lock_stop, lock_stop_rx) = watch::channel(false);
+        // The writes this instance can have in flight, for the lock task to end the moment the lease
+        // stops being provable (ruling 1). `LAZYVIEW_SUPERVISOR=off` issues none.
+        let fence = Arc::new(match &sup {
+            Some(s) => Writes::Supervised(s.clone()),
+            None => Writes::None,
+        });
+        tokio::spawn(run_lock_beat(
+            LockSessionBeat {
+                session,
+                instance_id: cfg.instance_id.clone(),
+                epoch: leader.epoch,
+                lock_name: leader.lock_name.clone(),
+            },
+            cfg.lock_heartbeat,
+            metrics.clone(),
+            leader_tx,
+            fence,
+            shutdown.clone(),
+            lock_stop_rx,
+        ));
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            SOURCE_TARGET.to_string(),
+            Target {
+                kind: target::Kind::Mysql,
+                // The source names its product with its scheme when it names one at all; a source
+                // carries no declared indexes, and its own product is `config::Flavor`, so a scheme
+                // the MySQL parser takes without naming a product leaves no claim (#332).
+                srv: target::ServerInfo::declared(
+                    target::Kind::Mysql,
+                    target::Product::from_dsn(&cfg.dsn).ok(),
+                ),
+                opts: target::Opts::Mysql(src_opts.clone()),
+                schema: schema.clone(),
+                conn: None,
+                ddl_conn: None,
+                write: None,
+                sql_mode: None,
+                retry_at: None,
+                failures: 0,
+                ddl_retry_at: None,
+                ddl_failures: 0,
+            },
+        );
+        for (name, dsn) in &cfg.targets {
+            // One scheme read for both facts this entry carries about `dsn`, so the family and the
+            // claimed product can never disagree — and a `postgres://` target simply names no
+            // MySQL-family product, which is an answer and not an error (#332: `Product` gates the
+            // MySQL family's kinds, the family alone answers PostgreSQL's).
+            let srv = target::server_of_dsn(dsn)?;
+            let kind = srv.family();
+            let (_, opts) = target::opts(dsn)?;
+            let ts = target::schema_of(&opts, &format!("target {name}"))?;
+            targets.insert(
+                name.clone(),
+                Target {
+                    kind,
+                    srv,
+                    opts,
+                    schema: ts,
+                    conn: None,
+                    ddl_conn: None,
+                    write: None,
+                    sql_mode: None,
+                    retry_at: None,
+                    failures: 0,
+                    ddl_retry_at: None,
+                    ddl_failures: 0,
+                },
+            );
+        }
+
+        let owned = meta::load_state(&mut meta_conn)
+            .await?
+            .into_iter()
+            .filter(|(_, v)| v.managed)
+            .map(|(k, v)| (k, v.hash))
+            .collect();
+        let (build_tx, build_rx) = mpsc::unbounded_channel();
+        let (lag_tx, lag_rx) = mpsc::unbounded_channel();
+        let cfg_build_concurrency = cfg.build_concurrency;
+        match cfg.supervisor.mode {
+            crate::config::SupervisorMode::Off => {
+                info!("refreshes run sequentially (LAZYVIEW_SUPERVISOR=off)")
+            }
+            mode => {
+                if mode == crate::config::SupervisorMode::Adaptive {
+                    info!("adaptive limiter not implemented yet; using fixed limits");
+                }
+                info!(
+                    "refreshes run concurrently: {} source reads, {} writes per target",
+                    cfg.supervisor.max_source, cfg.supervisor.max_target
+                );
+            }
+        }
+        let zero = Position {
+            file: String::new(),
+            pos: 0,
+        };
+        // The one total every byte budget was derived from, and where it came from (the line an
+        // operator reads when comparing the container's limit with the buffers, review N-06).
+        info!("{}", cfg.mem.summary());
+        let mut dedup = crate::exec::Dedup::new(
+            zero.clone(),
+            cfg.batch_max_keys.max(1),
+            cfg.query_chunk.max(1),
+            // The core's own bound is a share of the same total; above it its caller stops
+            // reading (dedup::over_bound), never allocates past it.
+            cfg.mem.dedup_max_bytes,
+        );
+        // C-01 (#7): on a server that logs generated columns out of its row images, a plan
+        // reading past the first of them cannot be served by the core, whose consumer indexes
+        // an image by catalog position: `Dedup::layout_refusal` keeps such a plan on the
+        // viewplan executor, which reads the images through the reader's image map.
+        // The capabilities are chosen here, once (`Flavor::detect`), because the layouts are one
+        // of their answers: a source that writes its generated columns into the row image
+        // (`SourceCaps::generated_in_image`) has the full-catalog layout only, whatever its
+        // flavor measured, so the reader's image map and the refused-layout guard have nothing to
+        // reconcile. Nothing else about a row event reads a flag, and none of this is per event.
+        let caps = info.flavor.detect();
+        let image_layouts: &'static [source::Skip] = if caps.generated_in_image {
+            &[source::Skip::None]
+        } else {
+            source::image_layouts(info.flavor, &info.version)
+        };
+        let refused_layout = if caps.generated_in_image {
+            None
+        } else {
+            source::refused_layout(info.flavor, &info.version)
+        };
+        dedup.set_image_layouts(image_layouts);
+        // The lag bound's policy travels to the executor with the other budgets: the arm
+        // `LAZYVIEW_LAG_OVER_BUDGET` names, what ONE target behind may hold, and how long the
+        // engine holds a behind target's keys at all. The binlog reader loop has no branch on it
+        // (guard S4); `lag_overflow` is the only place that reads the arm.
+        // (The merge kept HEAD's `let mut dedup` binding, so main's `let mut dedup = dedup;`
+        // rebind is not needed: both setters run on the same mutable binding.)
+        dedup.set_lag_policy(crate::exec::LagPolicy {
+            arm: cfg.lag_over_budget,
+            target_bytes: cfg.mem.lag_target_bytes,
+            hold_max: cfg.lag_hold_max,
+        });
+        // Detached: the task ends when the engine, owner of its only sender, is dropped.
+        let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
+        drop(stats_task);
+        let mut e = Engine {
+            cfg,
+            metrics,
+            query_opts,
+            read_role,
+            meta_opts,
+            binlog_opts,
+            schema,
+            own_defs: (defs_schema.clone(), meta::DEFS.to_string()),
+            defs_schema,
+            flavor: info.flavor,
+            caps,
+            server_version: info.version.clone(),
+            image_layouts,
+            refused_layout,
+            src,
+            meta: meta_conn,
+            targets,
+            catalog: Catalog::default(),
+            slots: Vec::new(),
+            def_names: HashMap::new(),
+            def_owners: HashMap::new(),
+            prior_names: HashMap::new(),
+            owned,
+            routes: HashMap::new(),
+            route_need: HashMap::new(),
+            core_reads: HashMap::new(),
+            table_ids: HashMap::new(),
+            shapes: HashMap::new(),
+            readahead: HashMap::new(),
+            image_refusals: ImageRefusals::default(),
+            catalog_failures: CatalogFailures::default(),
+            xa_current: None,
+            xa_pending: HashMap::new(),
+            defs_dirty: false,
+            state_check: false,
+            shown: HashMap::new(),
+            replan: HashMap::new(),
+            failures: HashMap::new(),
+            defs_recheck: None,
+            last_src_ping: Instant::now(),
+            // Freshness (review O-01): before the first connect the engine is believed at the
+            // head (the first heartbeat proves it either way) and ages from the start instant.
+            clock: SourceClock {
+                at_head: true,
+                head_ts: crate::metrics::unix_now(),
+                ..Default::default()
+            },
+            last_clock: Instant::now(),
+            last_publish: Instant::now(),
+            boundary: Cursor::none(info.flavor),
+            persisted: Cursor::none(info.flavor),
+            persisted_at: Position {
+                file: String::new(),
+                pos: 0,
+            },
+            last_persist: Instant::now(),
+            last_set_write: None,
+            last_cheap_write: None,
+            set_pending: false,
+            set_held_logged: false,
+            set_held_since: None,
+            set_refusals: 0,
+            in_txn: false,
+            txn_foreign: false,
+            persist_needed: false,
+            first_dirty: None,
+            core_shape_routes: false,
+            last_gtid: None,
+            pending_gtid: None,
+            xa_gap_no_gtid_dump: false,
+            in_xa_txn: false,
+            executed: source::mysql::GtidSet::new(),
+            executed_text: None,
+            executed_dirty: false,
+            gtid_seed_hiw: None,
+            gtid_seed_unproven: false,
+            replay_until: None,
+            replay_unread: Vec::new(),
+            read_node: None,
+            stream_by_gtid: false,
+            xa_orphan_reconnect: false,
+            xa_orphan_rollback: true,
+            snapshot_fence: None,
+            snapshot_watermark: info.flavor.snapshot_position_is_watermark(),
+            commit_fence: None,
+            commit_fenced: None,
+            fence_warned: false,
+            generation: 0,
+            build_tx,
+            build_rx: Some(build_rx),
+            build_slots: Arc::new(tokio::sync::Semaphore::new(cfg_build_concurrency)),
+            leader,
+            leader_state: leader_rx,
+            leader_hold: None,
+            lock_task: LockTask {
+                stop: Some(lock_stop),
+            },
+            ready_logged: false,
+            lag_budget_warned: false,
+            floor_held: None,
+            floor_checked: Instant::now(),
+            floor_warned_at: None,
+            flush_wrote: Vec::new(),
+            otel_links: HashMap::new(),
+            otel_batch: None,
+            refreshed: HashSet::new(),
+            last_touch: Instant::now(),
+            last_stats: (Instant::now(), Default::default()),
+            stats_tx,
+            sup,
+            lag_holders_logged: (0, 0, Instant::now()),
+            lag_retries: HashMap::new(),
+            lag_claim_seq: 0,
+            lag_tx,
+            lag_rx,
+            lag_held: VecDeque::new(),
+            dedup,
+            stmt_dml_last: HashMap::new(),
+        };
+
+        if !e.cfg.sync {
+            let defs = meta::load_definitions(&mut e.meta, &e.defs_schema).await?;
+            // Validate definitions only (usable in CI: non-zero exit on any problem).
+            let mut bad = 0;
+            let mut names: HashMap<String, u64> = HashMap::new();
+            let stored = meta::load_state(&mut e.meta).await.unwrap_or_default();
+            for d in defs.iter().filter(|d| d.enabled) {
+                match e
+                    .parse_and_plan(&d.effective_definition(), &d.targets, None, &HashMap::new())
+                    .await
+                {
+                    Ok(p) => {
+                        if let Some(other) = names.insert(p.name.clone(), d.id) {
+                            bad += 1;
+                            error!(
+                                "definition #{}: view `{}` is also defined by #{other}",
+                                d.id, p.name
+                            );
+                        } else {
+                            info!(
+                                "definition #{}: `{}` ok — {} → {}",
+                                d.id,
+                                p.name,
+                                p.mode,
+                                d.targets.join(",")
+                            );
+                            let ap = crate::access::AccessPlan::of(&p);
+                            info!("{ap}");
+                            for t in &d.targets {
+                                let key = (p.name.clone(), t.clone());
+                                let fp = stored
+                                    .get(&key)
+                                    .and_then(|s| s.access.as_deref())
+                                    .and_then(crate::access::AccessPlan::fingerprint_of);
+                                match fp {
+                                    Some(f) if f == ap.fingerprint => {
+                                        info!(view = %p.name, target = %t, "access same")
+                                    }
+                                    Some(f) => info!(
+                                        view = %p.name,
+                                        target = %t,
+                                        "access changed (stored {f}, now {})",
+                                        ap.fingerprint
+                                    ),
+                                    None => {
+                                        info!(view = %p.name, target = %t, "access new (no state)")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        bad += 1;
+                        error!("definition #{}: {err:#}", d.id);
+                    }
+                }
+            }
+            if bad > 0 {
+                bail!("{bad} invalid definition(s)");
+            }
+            info!(
+                "setup run: metadata ready, {} definition(s) valid, not streaming \
+                 (start the operations run with `lazyview run`)",
+                names.len()
+            );
+            return Ok(Some((e, None)));
+        }
+
+        let (stored, row_at) =
+            meta::load_position_row(&mut e.meta, &e.cfg.instance_id, e.flavor).await?;
+        let mut rebuild_all =
+            matches!(e.cfg.start_mode, StartMode::Rebuild | StartMode::Once) || stored.is_none();
+        let mut start = match &stored {
+            Some(p) if !rebuild_all => p.clone(),
+            _ => Cursor::from_position(e.flavor, &binlog::current_position(&mut e.src).await?),
+        };
+        // A position saved on another server (failover, restore, RESET MASTER) may name a file
+        // that exists here too, with other contents.
+        // An unreadable identity must not open the resume guard: retry, then refuse to start on a
+        // saved position we cannot attribute to this server.
+        let id_flavor = e.flavor;
+        let id_fail = e.cfg.test_fail_identity;
+        let identity = match retry_src(
+            &e.metrics,
+            "reading the server identity",
+            &mut e.src,
+            &e.query_opts,
+            e.cfg.lock_wait_s,
+            |try_no, src| Box::pin(server_identity(src, id_flavor, id_fail, try_no)),
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(_) if stored.is_none() => String::new(), // nothing to check against: fresh start
+            Err(e) => return Err(e).context("cannot read the source server identity"),
+        };
+        let saved_identity = meta::load_identity(&mut e.meta, &e.cfg.instance_id)
+            .await?
+            .filter(|s| !s.is_empty());
+        // `(why, gone)`: `gone` = the saved file verifiably no longer exists on the source.
+        let unusable = if rebuild_all {
+            None
+        } else if let Some(saved) =
+            saved_identity.filter(|s| !identity.is_empty() && *s != identity)
+        {
+            // A different server (promotion, restore, rebuilt copy): the saved `file:pos`
+            // means nothing here, but the GTID state can make the cursor valid on it — the
+            // adoption rules of the resume-by-GTID plan (and lv-super's ruling 4: resume ONLY
+            // when the saved set is a subset of this server's executed set, never otherwise).
+            // A failed question is an error, never a silent verdict either way.
+            let st = binlog::gtid_state(&mut e.src).await?;
+            match adopt_decision(e.flavor, start.gtid(), &st) {
+                Adopt::Resume => {
+                    info!(
+                        "resuming on server {identity}: its GTID state covers the saved set of \
+                         {start} (written by server {saved}); the stream opens by GTID"
+                    );
+                    None
+                }
+                Adopt::Stop(why) => Some((
+                    format!(
+                        "saved binlog position {start} was written by server {saved}, but the \
+                         source is server {identity} (failover, restore or RESET MASTER?): {why}"
+                    ),
+                    false,
+                )),
+            }
+        } else if !source::can_resume(&mut e.src, &start).await? {
+            Some((
+                format!("saved binlog position {start} is no longer available on the server"),
+                true,
+            ))
+        } else {
+            None
+        };
+        if let Some((why, gone)) = unusable {
+            match e.cfg.on_missing_binlog {
+                MissingBinlog::Fail => {
+                    let msg = format!(
+                        "{why}; set LAZYVIEW_ON_MISSING_BINLOG=rebuild or LAZYVIEW_START_MODE=rebuild"
+                    );
+                    // Only a purged file makes the views stale for good. A server mismatch can be
+                    // undone (the right server back): the rows stay, and that start resumes.
+                    if gone {
+                        e.mark_unusable(&msg).await;
+                    }
+                    bail!(msg)
+                }
+                MissingBinlog::Rebuild => {
+                    warn!("{why}; rebuilding all views");
+                    rebuild_all = true;
+                    start = Cursor::from_position(
+                        e.flavor,
+                        &binlog::current_position(&mut e.src).await?,
+                    );
+                }
+            }
+        }
+        // #393: what the run before this one applied lies between the saved position and the
+        // binlog end read here — it held the lock this run has now taken, and a replaced instance
+        // starts no write once its lock is unproven — so until the saved position passes it, the
+        // targets of one view may stand at different points of the replay (`replay_until`). One
+        // read per start; a rebuild resumes no table and has nothing to reconcile.
+        if !rebuild_all {
+            e.replay_until = Some(binlog::current_position(&mut e.src).await?);
+        }
+        if !identity.is_empty() {
+            meta::save_identity(&mut e.meta, &e.cfg.instance_id, &identity).await?;
+        }
+        // Seed the consumed set (ruling 6: once per run, never on the event path). A resumed
+        // cursor brings its own: it was only ever persisted at the stream's own boundary, so
+        // it is complete up to the saved position and every later save and dump extends from
+        // it. A start with no saved set (first run, or a re-anchor at a snapshot) must seed
+        // from the server or the set would under-claim everything committed before the stream
+        // opened — those transactions are in the builds' snapshot, and a GTID dump anchored on
+        // an under-claiming set would redeliver and re-apply them. The state is read after the
+        // start position was taken, so it can only over-claim transactions committed at or
+        // after that read: those sit after `start`, the stream delivers them and merges them at
+        // commit anyway, and until the saved position reaches `gtid_seed_hiw` the set rides no
+        // save and anchors no dump. Empty/absent executed state (GTIDs off, pre-GTID cursor,
+        // fresh server) seeds nothing: the file/pos and identity rules answer alone.
+        e.gtid_seed_hiw = match start.gtid() {
+            Some(g) => {
+                e.executed = source::parse_set(e.flavor, g);
+                None
+            }
+            None => {
+                let st = binlog::gtid_state(&mut e.src).await?;
+                match st.executed.as_deref().filter(|g| !g.is_empty()) {
+                    Some(g) => {
+                        let seed = source::parse_set(e.flavor, g);
+                        // The high-water read comes last: every transaction the seed claims
+                        // was committed by now, hence is logged at or before this position.
+                        let hiw = binlog::current_position(&mut e.src).await?;
+                        e.executed = seed;
+                        // A start ahead of that mark is a position this server never wrote (a
+                        // hand-edited or salvaged status row, a source rolled back behind its
+                        // own saved cursor). No stream started there delivers the transactions
+                        // between the mark and the start, so the gate below could never be
+                        // consumed: the seed would ride saves and anchor dumps with its
+                        // over-claim unproven, and a resume would skip what the views never
+                        // applied. Such a set is unusable for the whole run; the file/pos dump
+                        // is what the operator needs to hear about, in the server's own words.
+                        if start.to_position() > hiw {
+                            e.gtid_seed_unproven = true;
+                            None
+                        } else {
+                            Some(hiw)
+                        }
+                    }
+                    None => None,
+                }
+            }
+        };
+        e.executed_text = None;
+        e.executed_dirty = true;
+        // The status row already holds this cursor: `persisted` starts from it, so a save held
+        // below the boundary keeps the set the row carries instead of losing it. The two pre-cursor
+        // columns start from what the ROW says they hold, not from `start`: a takeover's row is
+        // inserted with them empty (`coord`'s `bump_epoch`), and a run that assumed they already
+        // named its own start concluded on its first flush that they were current and wrote them
+        // again never — leaving the row every operator's first query reads silent about where the run
+        // began, which is what `lifecycle_bootstrap_and_live_definitions` waits 60 s for. `('', 0)`
+        // is no real position, so the first save moves them.
+        e.persisted = start.clone();
+        e.persisted_at = row_at;
+        // Telemetry is opt-in (`OTEL_CONFIG_FILE`, default off) and starts here, once the source's
+        // identity is known: the resource carries it, and everything the copy-set module may not
+        // read for itself arrives as a parameter of `init` (see `src/otel.rs`'s header). Off — no
+        // file named, or a path that is not one — this builds no provider and no exporter at all.
+        // The engine's `instance_id` is deliberately not offered: it names the position row, the
+        // named lock and the fence, and telemetry must not use it (lv-super ruling 2026-11-22).
+        otel::init(&otel::Host {
+            config_file: e.cfg.otel_config_file.as_deref(),
+            service_name: "lazyview",
+            service_version: env!("CARGO_PKG_VERSION"),
+            // The scope and span-name prefix lazyview's own telemetry carries (#466): the copy-set
+            // module names its spans after the host, and lazyview names itself `lazyview`.
+            scope: "lazyview",
+            source: (!identity.is_empty()).then_some(identity.as_str()),
+        });
+        e.boundary = start.clone();
+        // Read the definitions only now that `start` is fixed: a definition committed while the engine
+        // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
+        // definition is a no-op). Read before the position, a commit in between was in neither and its
+        // view was never built.
+        let defs = meta::load_definitions(&mut e.meta, &e.defs_schema).await?;
+        e.load_slots(defs, !rebuild_all).await?;
+        e.rebuild_routes();
+
+        if e.slots.is_empty() {
+            info!(
+                "no views defined yet; add one with: INSERT INTO `{}`.`_lazyview` (definition) VALUES ('CREATE VIEW my_view AS SELECT ...')",
+                e.defs_schema
+            );
+        }
+        if e.cfg.start_mode == StartMode::Once {
+            e.wait_builds().await?;
+            info!("LAZYVIEW_START_MODE=once: all views built");
+            return Ok(Some((e, None)));
+        }
+        e.persist_position(true).await?;
+        e.update_gauges();
+        Ok(Some((e, Some(start.to_position()))))
+    }
+
+    pub(super) fn idx_of(&self, def_id: u64) -> Option<usize> {
+        self.slots.iter().position(|s| s.def_id == def_id)
+    }
+
+    /// Re-establishes the source-read connection after a connection-class error.
+    pub(super) async fn heal_src(&mut self) {
+        match connect_source(&self.query_opts, self.cfg.lock_wait_s, &self.metrics).await {
+            Ok(c) => {
+                self.src = c;
+                // The new connection probes the commit order again (and re-creates a dropped
+                // fence table).
+                self.commit_fence = None;
+                self.commit_fenced = None;
+                // …and the read-node role: a failover may have moved the endpoint.
+                self.read_node = None;
+                // and re-probes the consistent snapshot: a verdict made on the dead connection
+                // must not survive the reconnect.
+                self.snapshot_fence = None;
+                // The read endpoint (PR G): the session guard rides the connection, so it is
+                // re-set on the new one; if it cannot come back the batch's GTID wait remains
+                // the freshness bound (never a silent stale read), so this heal warns rather
+                // than fails. The writer-side connection of the split heals too: the probe
+                // DDL needs it, and a failover may have moved the endpoint under us.
+                if let Some(rr) = self.read_role.as_mut() {
+                    let ceil_s = rr.ceil_s();
+                    if let Err(e) =
+                        source::init_read_session(&mut self.src, self.flavor, ceil_s).await
+                    {
+                        warn!("the read endpoint's session guard could not be restored: {e:#}");
+                    }
+                    // A probe of the writer connection (rare path: heals only): a dead one is
+                    // replaced, the probe DDL needs it alive.
+                    if rr.ctrl.query_drop("SELECT 1").await.is_err() {
+                        match connect_source(&rr.ctrl_opts, self.cfg.lock_wait_s, &self.metrics)
+                            .await
+                        {
+                            Ok(c) => rr.ctrl = c,
+                            Err(e) => warn!(
+                                "the writer connection of the read split is still unreachable: {}",
+                                e.root_cause()
+                            ),
+                        }
+                    }
+                }
+                info!("reconnected to source database");
+            }
+            Err(e) => warn!("source database still unreachable: {}", e.root_cause()),
+        }
+        self.metrics.beat();
+    }
+
+    /// Re-opens the metadata connection after a connection-class error. Nothing leadership-related
+    /// is settled here any more (review A-06): the lock died with this connection only while it
+    /// rode it, and it does not any more. The lock's own task holds and re-confirms it on its own
+    /// session and fences this instance if another has taken it, and `meta::save_position` still
+    /// refuses the position write of an instance whose epoch moved. `Ok(false)`: still
+    /// unreachable, try again later.
+    pub(super) async fn heal_meta(&mut self) -> Result<bool> {
+        let conn = connect_source(&self.meta_opts, self.cfg.lock_wait_s, &self.metrics).await;
+        self.metrics.beat();
+        match conn {
+            Ok(c) => {
+                self.meta = c;
+                info!("metadata connection re-established");
+                Ok(true)
+            }
+            Err(e) => {
+                warn!("metadata connection still unreachable: {}", e.root_cause());
+                Ok(false)
+            }
+        }
+    }
+
+    /// Initial slot creation at startup. With `resume`, valid existing tables become live (per
+    /// target; the others are built). The rebuild counter already served is read once here from
+    /// `_lazyview_state` — per start, never per definition reload or binlog event. The read is
+    /// never defaulted: a failure to read the service's own rows must not look like "nothing
+    /// served" and turn every acknowledged request into an unasked rebuild (guard R1 of #320).
+    pub(super) async fn load_slots(&mut self, defs: Vec<meta::DefRow>, resume: bool) -> Result<()> {
+        let defs: Vec<meta::DefRow> = defs.into_iter().filter(|d| d.enabled).collect();
+        self.index_definitions(&defs);
+        // One read of the service's own state rows feeds the name fallback and the served
+        // values: per start, never per definition reload or binlog event. Through `retry_src` —
+        // the one retry policy at the network edge, which re-opens the connection on a
+        // connection-class error and WARNs the cause of every spent try — and it stays an error:
+        // defaulting to empty would start every slot at `rebuild_served = 0` and rebuild every
+        // view that ever had a request, on nothing but a failed read of the service's own table.
+        // A start that cannot read its state fails; whoever supervises the process retries the
+        // whole start.
+        let fail_state = self.cfg.test_fail_state_read;
+        let states = retry_src(
+            &self.metrics,
+            "reading _lazyview_state (the served rebuild counters)",
+            &mut self.meta,
+            &self.meta_opts,
+            self.cfg.lock_wait_s,
+            |try_no, conn| {
+                Box::pin(async move {
+                    if fail_state.is_some_and(|n| try_no <= n) {
+                        bail!("LAZYVIEW_TEST_FAIL_STATE_READ: injected failure of the state read")
+                    }
+                    meta::load_state(conn).await
+                })
+            },
+        )
+        .await?;
+        let mut prior: HashMap<u64, String> = HashMap::new();
+        for ((name, _), r) in &states {
+            // Among a definition's state rows the name is the same; a leftover `#<id>` row (a
+            // definition that did not parse) never wins over the real name.
+            match prior.get_mut(&r.definition_id) {
+                Some(p) if p.starts_with('#') && !name.starts_with('#') => *p = name.clone(),
+                Some(_) => {}
+                None => {
+                    prior.insert(r.definition_id, name.clone());
+                }
+            }
+        }
+        self.prior_names = prior;
+        for d in &defs {
+            let idx = self.new_slot(d);
+            // #278: what the last run recorded as failed is known before anything is tried again.
+            self.load_idx_records(idx, &states);
+            let Some(plan) = self.plan_slot(idx, d).await else {
+                continue;
+            };
+            self.slots[idx].name = plan.name.clone();
+            // The request already served, over exactly the rows `serve_rebuild` acknowledges:
+            // this definition's rows under its current name and current targets. Leftovers of a
+            // rename or a dropped target are outside both sets and must not pin the view to a
+            // rebuild on every start (guard R1 of #320).
+            self.slots[idx].rebuild_served = served_sofar(&states, d.id, &plan.name, &d.targets);
+            let mut build = d.targets.clone();
+            if d.rebuild != self.slots[idx].rebuild_served {
+                info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
+                self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
+                self.slots[idx].rebuild_ack = Some(d.rebuild);
+            } else if resume {
+                match self.try_resume(idx, &plan).await {
+                    Ok(rest) => build = rest,
+                    Err(e) => warn!(view = %plan.name, "cannot resume, rebuilding: {e:#}"),
+                }
+            }
+            if build.is_empty() {
+                continue;
+            }
+            // What resume did not find live is built onto the live version (`Rejoin`); with no live
+            // version at all this is the view's first build (`Replace`).
+            let kind = if self.slots[idx].live.is_some() {
+                BuildKind::Rejoin
+            } else {
+                BuildKind::Replace
+            };
+            let name = plan.name.clone();
+            self.start_next(idx, plan, name, build, kind).await;
+        }
+        // Chained views defined before an upstream that was resumed after them.
+        let live: Vec<String> = self
+            .slots
+            .iter()
+            .filter_map(|s| s.live.as_ref())
+            .filter(|l| l.targets.iter().any(|t| t == SOURCE_TARGET))
+            .map(|l| l.name.clone())
+            .collect();
+        for name in live {
+            self.wake_waiting(&name);
+        }
+        // Tables of definitions deleted/disabled/renamed while lazyview was stopped.
+        let used: HashSet<(String, String)> = self
+            .slots
+            .iter()
+            .flat_map(|s| {
+                let mut v: Vec<(String, String)> = s
+                    .targets
+                    .iter()
+                    .map(|t| (s.name.clone(), t.clone()))
+                    .collect();
+                if let Some(l) = &s.live {
+                    v.extend(l.targets.iter().map(|t| (l.name.clone(), t.clone())));
+                }
+                if let Some(n) = &s.next {
+                    v.extend(n.targets.iter().map(|t| (n.name.clone(), t.clone())));
+                }
+                v.extend(s.retired.iter().cloned());
+                v
+            })
+            .collect();
+        let orphans: Vec<(String, String)> = self
+            .owned
+            .keys()
+            .filter(|k| !used.contains(*k))
+            .cloned()
+            .collect();
+        for (name, t) in orphans {
+            info!(view = %name, target = %t, "definition no longer exists; removing its table");
+            self.drop_owned(&name, &t).await;
+        }
+        // State rows without a table of definitions deleted or disabled while lazyview was
+        // stopped (views in error, waiting or never built): nothing else removes them.
+        if let Ok(rows) = meta::load_state(&mut self.meta).await {
+            for ((name, t), r) in rows {
+                if !r.managed && !used.contains(&(name.clone(), t.clone())) {
+                    if let Err(e) = meta::delete_state(&mut self.meta, &name, &t).await {
+                        warn!("deleting state row {name}@{t}: {e:#}");
+                    }
+                }
+            }
+        }
+        // Tables marked as lazyview's in its own schema that no state row records (a crash
+        // between creating or swapping a table and recording it).
+        if self.cfg.drop_removed {
+            let marked: Vec<String> = self
+                .meta
+                .exec(
+                    "SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_COMMENT LIKE ?",
+                    (&self.schema, format!("{}%", target::MARKER_PREFIX)),
+                )
+                .await
+                .unwrap_or_default();
+            for table in marked {
+                let base = target::base_name(&table).to_string();
+                if used.contains(&(base, SOURCE_TARGET.to_string()))
+                    || self
+                        .owned
+                        .contains_key(&(table.clone(), SOURCE_TARGET.to_string()))
+                {
+                    continue;
+                }
+                // Target DDL: behind the one leadership gate (ruling 1, A-06). Startup reclaim runs
+                // Active, so this is a guard, not a behaviour change: a not-provable instance drops
+                // nothing, and the next Active pass reclaims the orphan.
+                if leader_holds(&self.leader_state) {
+                    continue;
+                }
+                info!(table = %table, "removing a table lazyview created for a definition that no longer exists");
+                if let Err(e) =
+                    target::mysql::drop_table(&mut self.meta, &self.schema, &table, &self.metrics)
+                        .await
+                {
+                    warn!("dropping {table}: {e:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn new_slot(&mut self, d: &meta::DefRow) -> usize {
+        let def = d.effective_definition();
+        let parsed = analyze::parse_definition(&def).ok();
+        // #278 (D1/D6): the declared index set rides with the slot, and the pass that converges
+        // the view's tables to it is due at once — every live view is re-checked after a restart
+        // (E5 (c), E6 (c)), and a view that declares nothing waits on nothing.
+        let decls: Vec<analyze::IndexDecl> =
+            parsed.as_ref().map(|p| p.decls.clone()).unwrap_or_default();
+        let decl_refused = parsed
+            .as_ref()
+            .map(|p| p.refused.clone())
+            .unwrap_or_default();
+        let decl_ignored = parsed
+            .as_ref()
+            .map(|p| p.ignored.clone())
+            .unwrap_or_default();
+        let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
+        // A definition that does not parse (any more) keeps the name it had — in its own row, or
+        // in the state row the last run left — so its last good table stays (it is in error, not
+        // deleted) and its error is visible under the name users know it by.
+        //
+        // #278 (E8): the current text is asked first, before the row and the state row. A script
+        // whose view statement is fine and whose only fault is a refused follow-up declaration
+        // still names its view — the head parsed, and the name is in the head — so the refusal
+        // lands on the row the user reads instead of on `#<id>`, and a rename that came in the
+        // same broken script is not undone by the older name the last run left behind.
+        let name = parsed
+            .as_ref()
+            .map(|p| p.name.clone())
+            .or_else(|| analyze::definition_name(&def))
+            .or_else(|| d.name.clone())
+            .or_else(|| self.prior_names.get(&d.id).cloned())
+            .unwrap_or_else(|| format!("#{}", d.id));
+        self.slots.push(Slot {
+            def_id: d.id,
+            name,
+            wanted: parsed
+                .map(|p| analyze::referenced_tables(&p.query, &self.schema))
+                .unwrap_or_default(),
+            hash: analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def)),
+            definition: def,
+            decls,
+            decl_hash,
+            decl_due: Some(Instant::now()),
+            decl_fails: 0,
+            // A fresh build creates its declarations on the shadow table (`apply_shadow`), so the
+            // table that is swapped in already carries them: nothing is owed yet.
+            decl_pending: false,
+            decl_refused,
+            // Their WARN is owed by [`Engine::note_ignored`] just below, once the slot (and its
+            // name) exists: a definition read for the first time says each of them once.
+            decl_ignored: Vec::new(),
+            // Read back by `load_idx_records` at startup, before the first resume or build.
+            idx_failed: Arc::default(),
+            idx_unsaved: BTreeSet::new(),
+            idx_collided: BTreeSet::new(),
+            // The same for the record the operator reads. A resumed view re-seats what the previous
+            // run left recorded (`try_resume`); a built one starts empty and the pass fills it.
+            decl_owed: Arc::default(),
+            decl_owed_unsaved: HashSet::default(),
+            targets: d.targets.clone(),
+            live: None,
+            next: None,
+            error: None,
+            retired: Vec::new(),
+            last_full: None,
+            stale_since: None,
+            waiting: None,
+            blocked: None,
+            retry_at: None,
+            down: BTreeMap::new(),
+            last_plan: None,
+            last_plan_head: None,
+            refresh_failures: 0,
+            replan_after: false,
+            rebuild_asked: None,
+            // The value that decides a rebuild request is set after the plan (load_slots,
+            // `served_sofar`); a slot without a plan never asks, and `reload_definitions`
+            // re-checks every slot whose plan it can make.
+            rebuild_served: 0,
+            rebuild_ack: None,
+            plan_timed_out: None,
+            stats: Default::default(),
+            applied_ts: 0,
+        });
+        let idx = self.slots.len() - 1;
+        self.note_ignored(idx, decl_ignored);
+        idx
+    }
+
+    /// Whether another definition uses `name` (current, live, building or still retiring).
+    pub(super) fn name_taken(&self, idx: usize, name: &str) -> bool {
+        self.slots
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != idx && Self::slot_uses(s, name))
+    }
+
+    pub(super) fn slot_uses(s: &Slot, name: &str) -> bool {
+        s.name == name
+            || s.live.as_ref().map(|l| l.name == name).unwrap_or(false)
+            || s.next.as_ref().map(|n| n.name == name).unwrap_or(false)
+            || s.retired.iter().any(|(n, _)| n == name)
+    }
+
+    /// Existing tables are reused per target: a ready state with the same definition hash and a
+    /// table whose columns match the plan's layout. Returns the targets that still need a build
+    /// (unreachable ones included: they are built once they answer).
+    pub(super) async fn try_resume(
+        &mut self,
+        idx: usize,
+        plan: &Arc<ViewPlan>,
+    ) -> Result<Vec<String>> {
+        let s = &self.slots[idx];
+        let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
+        // #471: the hashes this view's own statement may have been saved under (a one-statement
+        // definition is saved whole, its `;` included; one with declarations, by the statement
+        // alone), so a declaration appended or removed while the engine was stopped resumes.
+        let saved = analyze::body_hashes(&s.definition);
+        let state = meta::load_state(&mut self.meta).await?;
+        let candidates: Vec<String> = targets
+            .iter()
+            .filter(|t| {
+                let key = (name.clone(), t.to_string());
+                self.owned.get(&key).is_some_and(|h| saved.contains(h))
+                    && state.get(&key).map(|r| r.state == "ready").unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(targets);
+        }
+        // The probe is DDL (a `CREATE OR REPLACE VIEW` read back): it stays on the writer
+        // connection, where a read-only replica cannot refuse it (PR G §2, R-03).
+        let mut layout = match &mut self.read_role {
+            Some(rr) => mv::probe(&mut rr.ctrl, &self.schema, plan).await?,
+            None => mv::probe(&mut self.src, &self.schema, plan).await?,
+        };
+        // #278: the declarations this view's definition carries, for the index checks below. The
+        // resume gate takes all of them: an index recorded failed that is still on the table (a
+        // stop between the record and the pass that drops it) is not a hand-made one, and the
+        // converge below drops it.
+        let slot_decls = self.slots[idx].decls.clone();
+        // The index budget of this view's tables: the tightest of the targets it has (T3.1).
+        layout.key_budget = target::min_key_budget(
+            targets
+                .iter()
+                .filter_map(|t| self.targets.get(t).map(|s| s.kind)),
+        );
+        let mut resumed = Vec::new();
+        for t in candidates {
+            let ts = self.targets[&t].schema.clone();
+            let kind = self.targets[&t].kind;
+            // #278 (E7 (c) PG): the physical names this view's declarations take on this target.
+            let naming = self.decl_naming(&t, &name);
+            // Columns as the layout's, and the unique index rows are upserted by (tables
+            // built before upserts lack `_lv_row`: rebuilt once).
+            let fits = match self.target_conn_srv(&t).await {
+                Ok((conn, srv)) => match conn.table_columns(&ts, &name).await {
+                    Ok(c) if target::layout_matches(kind, &layout, &c) => {
+                        conn.has_row_index(&ts, &name, &layout).await.unwrap_or(false)
+                            // #278 (E6): a table carrying an index lazyview never created is not the
+                            // table this definition describes. It is rebuilt, not resumed — the only
+                            // honest way to serve a hand-made index, and the reason the view goes
+                            // through `building` (so a test can watch it converge).
+                            && target::decls::shape_matches(
+                                conn,
+                                &srv,
+                                &ts,
+                                &name,
+                                &name,
+                                &layout,
+                                &slot_decls,
+                                &naming,
+                            )
+                            .await
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                },
+                Err(_) => false,
+            };
+            if fits {
+                resumed.push(t);
+            }
+        }
+        if resumed.is_empty() {
+            return Ok(targets);
+        }
+        // Seed the in-memory cascade cache on the source (plain reads, no transaction), and end
+        // the gap window at the binlog position read right after the seed: a parent replayed from
+        // before it is a gap (the seed read may have seen its children already moved), one
+        // replayed from at or after it was seen by no seed read and expands correctly from its
+        // own images. (The Cascade arm of feed_rows clears gap_until once the log passes it.)
+        // One wait before the seed (PR G §3.4): the cache is built from reads on the read
+        // connection. The gap window then ends at a position of the **source's** binlog: the
+        // reader's own snapshot coordinates name its relaying log, never the writer's stream,
+        // so under the read split the position is read on the writer connection.
+        self.read_barrier().await?;
+        let mut cache = seed_cache(&mut self.src, plan).await?;
+        cache.gap_until = Some(match &mut self.read_role {
+            Some(rr) => binlog::current_position(&mut rr.ctrl).await?,
+            None => binlog::current_position(&mut self.src).await?,
+        });
+        let rest: Vec<String> = targets
+            .iter()
+            .filter(|t| !resumed.contains(t))
+            .cloned()
+            .collect();
+        info!(view = %name, targets = %resumed.join(","), "resuming existing materialized table");
+        // The state rows say `ready` already (as written by the run that built them). A row saved
+        // under another form of the same statement (#471) takes the hash the view has now.
+        for t in &resumed {
+            let key = (name.clone(), t.clone());
+            if self.owned.get(&key).is_some_and(|h| *h != hash) {
+                let def_id = self.slots[idx].def_id;
+                self.set_state(&name, t, def_id, &hash, Some(plan.as_ref()), "ready", None)
+                    .await;
+            }
+        }
+        let (mode, detail) = mode_name(plan);
+        let ap = crate::access::AccessPlan::of(plan);
+        for t in &resumed {
+            let shown = ShownState {
+                definition_id: self.slots[idx].def_id,
+                hash: hash.clone(),
+                mode: mode.to_string(),
+                detail: detail.clone(),
+                route: Some(ap.route_name().to_string()),
+                access: Some(ap.to_string()),
+                state: "ready".to_string(),
+                error: None,
+            };
+            self.shown.insert((name.clone(), t.clone()), shown);
+        }
+        // #278 (P7): the declared indexes are converged on the resumed tables BEFORE the version is
+        // installed. `/readyz` asks every view for a live version, so this install is the moment the
+        // view becomes servable: converging first means no client and no test (E5) ever sees a live
+        // view whose table is missing an index its own definition declares. Each target converges
+        // to what it still wants: a declaration recorded failed there (the record was read back by
+        // `load_idx_records`) is never tried again, and it is the same list the pass asks about
+        // below, so a declaration is never both failed and pending (#278, the merge of #469 and
+        // #484). A refusal is recorded and forgotten (owner 2026-12-01), the view is resumed
+        // `ready` all the same; a pass that got no answer is retried by the online pass with its
+        // backoff, and a FULLTEXT the family cannot add online is left to the rebuild that the
+        // live pass plans.
+        //
+        // #278 (PR-4): the pass has the live pass's shape and its connection, and the rule that
+        // made that connection is the reason this one exists. `converge` sends an online `ALTER`,
+        // which waits for the table's exclusive metadata lock; on the writer connection
+        // (`target_conn`) it paid the session's general `lock_wait_timeout` — 60 s of the config
+        // default — with the flush thread stopped, so one declaration whose lock was held kept the
+        // whole service from serving at all. On the pass's own connection ([`Self::decl_conn`]) the
+        // wait costs `MDL_WAIT_S` and the retry is the live pass's (`idx_resume_never_ready_before_
+        // declared_index` measured the difference: a minute of a service that answered nothing).
+        //
+        // And it asks BEFORE it sends: the table's index set is read while the question can still be
+        // answered, recorded as what the view runs without, and the row is never written for an index
+        // — a resumed view says `ready`, which is what its rows are worth, and a declaration the pass
+        // owes is the pending record, `/stats` and the gauge (lv-super ruling 2026-12-02, owner
+        // "recording error and let view operate with degradation").
+        let metrics = self.metrics.clone();
+        let mut refused: Vec<(String, Vec<target::decls::Refusal>)> = Vec::new();
+        let mut retry = false;
+        for t in &resumed {
+            let Some(td) = self.targets.get(t) else {
+                continue;
+            };
+            let ts = td.schema.clone();
+            let naming = self.decl_naming(t, &name);
+            // What this target still wants: a declaration recorded failed here is forgotten, and an
+            // index of it that is still on the table is dropped like any undeclared one. It is the
+            // list both seams below use, so a refused declaration is never asked about and never
+            // recorded pending.
+            let slot_decls = self.slots[idx].decls_for(t);
+            // What the run that died left owed, re-seated so `/stats` and the row speak from the
+            // first flush. Written by this engine's own earlier run, so it needs no write back.
+            if let Some(r) = state.get(&(name.clone(), t.clone())) {
+                if !r.pending_indexes.is_empty() {
+                    let list = Arc::make_mut(&mut self.slots[idx].decl_owed);
+                    list.retain(|p| p.target != *t);
+                    list.extend(r.pending_indexes.iter().cloned());
+                }
+            }
+            let owed = match self.decl_conn_srv(t).await {
+                Ok((conn, srv)) => target::decls::owed_online(
+                    conn,
+                    &srv,
+                    &ts,
+                    &name,
+                    &name,
+                    &layout,
+                    &slot_decls,
+                    &naming,
+                )
+                .await
+                .ok(),
+                // The connection itself is the failure the arms below report; asking nothing.
+                Err(_) => None,
+            };
+            // Recorded whether or not the set is empty: an empty answer is the table saying it
+            // carries everything, which is also what clears a record the previous run left behind
+            // (a hand-made `CREATE INDEX` while the engine was down, #278 E4).
+            if let Some(o) = owed {
+                self.set_decl_owed(idx, t, &o.names).await;
+            }
+            let r = match self.decl_conn_srv(t).await {
+                Ok((conn, srv)) => {
+                    target::decls::converge(
+                        conn,
+                        &srv,
+                        &ts,
+                        &name,
+                        &name,
+                        &layout,
+                        &slot_decls,
+                        &metrics,
+                        &naming,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            let r = r.map(|(outcome, no)| {
+                if !no.is_empty() {
+                    refused.push((t.clone(), no));
+                }
+                outcome
+            });
+            match r {
+                Ok(target::decls::Outcome::Changed) | Ok(target::decls::Outcome::Current) => {
+                    self.set_decl_owed(idx, t, &[]).await;
+                }
+                // A FULLTEXT the family will not add to a live table: owed, and the rebuild the live
+                // pass plans is the one that adds it. The record says so until then.
+                Ok(target::decls::Outcome::Shadow) => {}
+                Err(e) if target::decls::is_mdl_wait(&e) => {
+                    debug!(view = %name, target = %t, "declared index reconcile at resume waits on a metadata lock: {e:#}");
+                    retry = true;
+                }
+                // No answer at all is not a verdict: the online pass retries it with its backoff.
+                Err(e) => {
+                    self.drop_decl_conn_on(t, &e);
+                    warn!(view = %name, target = %t, "declared index reconcile at resume got no answer; the online pass retries it: {t}: {e:#}");
+                    retry = true;
+                }
+            }
+        }
+        let parse = self.slots[idx].parse_refusals();
+        for (t, mut no) in refused {
+            no.extend(parse.iter().cloned());
+            self.record_idx_failures(idx, &t, no).await;
+        }
+        // A pass that parked or failed is the live pass's to retry — promptly, on its own backoff,
+        // with the record saying what the view runs without in the meantime. Nothing here puts the
+        // view in `error` for an index: the pass that owes one writes no view state at all.
+        if retry {
+            self.slots[idx].decl_due = Some(Instant::now());
+        }
+        self.save_idx_records(idx).await;
+        let catalog_head = self.plan_head(idx, plan);
+        self.slots[idx].live = Some(Version {
+            plan: plan.clone(),
+            layout,
+            name,
+            targets: resumed,
+            dirty: ViewDirty {
+                images: vec![KeySet::default(); plan.aliases.len()],
+                cache,
+                ..Default::default()
+            },
+            frozen: false,
+            since: None,
+            lag: BTreeMap::new(),
+            behind: BTreeMap::new(),
+            recent: Lookback::default(),
+            catalog_head,
+            table_heads: HashMap::new(),
+        });
+        self.slots[idx].sync_declared_unique();
+        Ok(rest)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod managed_service_tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::connect::role_dsn_tests::*;
+    use crate::engine::connect::*;
+    use crate::engine::fence::lock_task_tests::*;
+    use crate::engine::fence::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::plan::tests::*;
+    use crate::engine::plan::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::routes::tests::*;
+    use crate::engine::routes::*;
+    use crate::engine::slots::tests::*;
+    use crate::engine::slots::*;
+    use crate::engine::state::tests::*;
+    use crate::engine::state::*;
+    use crate::engine::stream::clock_tests::*;
+    use crate::engine::stream::tests::*;
+    use crate::engine::stream::*;
+    use crate::engine::*;
+
+    #[test]
+    pub(crate) fn rds_and_aurora_are_recognised() {
+        assert!(is_managed_service(Some("/rdsdbbin/mysql-8.4.8.R1/"), false));
+        assert!(is_managed_service(Some("/usr/"), true));
+        assert!(is_managed_service(None, true));
+        assert!(!is_managed_service(Some("/usr/"), false));
+        assert!(!is_managed_service(None, false));
+    }
+
+    #[test]
+    pub(crate) fn retention_below_twelve_hours_warns() {
+        assert!(retention_warning(Some("12")).is_none());
+        assert!(retention_warning(Some(" 24 ")).is_none());
+        assert!(retention_warning(Some("11")).unwrap().contains("11 hours"));
+        assert!(retention_warning(Some("0")).unwrap().contains("0 hours"));
+        for unset in [None, Some(""), Some("NULL"), Some("x")] {
+            assert!(
+                retention_warning(unset).unwrap().contains("not set"),
+                "{unset:?}"
+            );
+        }
+    }
+
+    #[test]
+    pub(crate) fn gtid_tip_only_for_known_off_modes_off_aurora() {
+        assert!(wants_gtid_tip(false, Some("OFF")));
+        assert!(wants_gtid_tip(false, Some("OFF_PERMISSIVE")));
+        assert!(wants_gtid_tip(false, Some("ON_PERMISSIVE")));
+        assert!(!wants_gtid_tip(false, Some("ON")));
+        assert!(!wants_gtid_tip(false, Some("on")));
+        assert!(!wants_gtid_tip(false, None));
+        assert!(!wants_gtid_tip(true, Some("OFF")));
+    }
+
+    /// The adoption truth table of plan §2.4 (lv-super ruling 4, binding): resume ONLY when
+    /// `saved ⊆ executed` and `purged ⊆ saved`; every other case is a clean stop naming the
+    /// reason — never a silent resume, never an automatic rebuild.
+    #[test]
+    pub(crate) fn adoption_truth_table() {
+        use source::{Flavor, GtidState};
+        let u = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+        let v = "c80aa942-1111-2222-3333-c80aa9429562";
+        let st = |mode: Option<&str>, executed: Option<&str>, purged: Option<&str>| GtidState {
+            mode: mode.map(str::to_string),
+            executed: executed.map(str::to_string),
+            purged: purged.map(str::to_string),
+            binlog_state: None,
+        };
+        // The promoted replica: everything consumed is executed, nothing purged is missing.
+        assert!(matches!(
+            adopt_decision(
+                Flavor::MySql,
+                Some(&format!("{u}:1-10:12,{v}:3")),
+                &st(
+                    Some("ON"),
+                    Some(&format!("{u}:1-20,{v}:1-5")),
+                    Some(&format!("{u}:1-5")),
+                ),
+            ),
+            Adopt::Resume
+        ));
+        // The new server lacks a consumed source id at all: lossy failover — stop, naming it.
+        match adopt_decision(
+            Flavor::MySql,
+            Some(&format!("{u}:1-10,{v}:3")),
+            &st(Some("ON"), Some(&format!("{u}:1-20")), None),
+        ) {
+            Adopt::Stop(w) => {
+                assert!(w.contains(v) && w.contains(":3"), "{w}");
+            }
+            Adopt::Resume => panic!("a server that never executed a consumed sid must not resume"),
+        }
+        // A gap inside a consumed sid (restored older than the saved state): stop, naming the
+        // missing range.
+        match adopt_decision(
+            Flavor::MySql,
+            Some(&format!("{u}:1-10")),
+            &st(Some("ON"), Some(&format!("{u}:1-5")), None),
+        ) {
+            Adopt::Stop(w) => assert!(w.contains(&format!("{u}:6-10")), "{w}"),
+            Adopt::Resume => panic!("an older restore must not resume"),
+        }
+        // Purged past the saved state: the pre-check stops before the server's dump error.
+        match adopt_decision(
+            Flavor::MySql,
+            Some(&format!("{u}:1-10")),
+            &st(
+                Some("ON"),
+                Some(&format!("{u}:1-20")),
+                Some(&format!("{u}:1-15")),
+            ),
+        ) {
+            Adopt::Stop(w) => {
+                assert!(
+                    w.contains("purged") && w.contains(&format!("{u}:11-15")),
+                    "{w}"
+                );
+            }
+            Adopt::Resume => panic!("a purged resume point must stop cleanly"),
+        }
+        // The upgrade case: a pre-GTID cursor on a new server cannot be verified — stop with
+        // both operator paths in the message.
+        for no_set in [None, Some(""), Some("   ")] {
+            match adopt_decision(
+                Flavor::MySql,
+                no_set,
+                &st(Some("ON"), Some(&format!("{u}:1-9")), None),
+            ) {
+                Adopt::Stop(w) => {
+                    assert!(w.contains("gtid_mode=ON"), "{w}");
+                    assert!(w.contains("LAZYVIEW_ON_MISSING_BINLOG=rebuild"), "{w}");
+                }
+                Adopt::Resume => panic!("a cursor without a set never verifies on a new server"),
+            }
+        }
+        // GTIDs off (and a transitional mode): the server cannot answer — stop naming gtid_mode.
+        for mode in ["OFF", "OFF_PERMISSIVE", "ON_PERMISSIVE"] {
+            match adopt_decision(
+                Flavor::MySql,
+                Some(&format!("{u}:1-10")),
+                &st(Some(mode), Some(""), Some("")),
+            ) {
+                Adopt::Stop(w) => assert!(w.contains(&format!("gtid_mode={mode}")), "{w}"),
+                Adopt::Resume => panic!("a non-ON gtid_mode must not resume by set"),
+            }
+        }
+        // MariaDB: the pair list over `gtid_binlog_state`, same bar.
+        assert!(matches!(
+            adopt_decision(
+                Flavor::MariaDb,
+                Some("0-1-10,0-2-5"),
+                &GtidState {
+                    mode: None,
+                    executed: None,
+                    purged: Some("0-1-3".into()),
+                    binlog_state: Some("0-1-12,0-2-7".into()),
+                },
+            ),
+            Adopt::Resume
+        ));
+        match adopt_decision(
+            Flavor::MariaDb,
+            Some("0-1-10,0-2-5"),
+            &GtidState {
+                mode: None,
+                executed: None,
+                purged: None,
+                binlog_state: Some("0-1-12".into()), // the 0-2 pair was never written here
+            },
+        ) {
+            Adopt::Stop(w) => assert!(w.contains("0-2-1-5"), "{w}"),
+            Adopt::Resume => panic!("a missing pair must stop cleanly"),
+        }
+        // The named difference is bounded interval math, including a hole inside a range.
+        let s = |t: &str| source::parse_set(Flavor::MySql, t);
+        let miss = source::mysql::gtid_missing(&s("u:1-10"), &s("u:1-5:8"));
+        assert_eq!(source::mysql::render_set(&miss), "u:6-7,u:9-10");
+    }
+
+    /// A-02: the wait before a reconnect is the network's schedule for a network fault and the
+    /// connect ladder for a reader stuck on one undecodable event — never the flat 200 ms, which
+    /// is what made the stuck reader an endless hot loop with green probes. The bounds are the
+    /// ladder's because [`supervisor::backoff`] jitters (0.5 .. 1.5 of the step).
+    #[test]
+    pub(crate) fn stream_pause_backs_off_for_an_undecodable_event() {
+        for streak in 1..=6u32 {
+            let step = (Duration::from_secs(1) * (1u32 << (streak - 1)))
+                .min(supervisor::Policy::CONNECT.cap);
+            let p = stream_pause(Some(StreamEnd::Undecodable), true, streak);
+            assert!(
+                p >= step.mul_f64(0.49) && p <= step.mul_f64(1.51),
+                "streak {streak}: {p:?} is not the {step:?} connect step with jitter"
+            );
+            assert!(p > Duration::from_millis(200), "streak {streak}: {p:?}");
+        }
+        // The first round of a streak already backs off: `streak` counts the round that just ended.
+        assert!(
+            stream_pause(Some(StreamEnd::Undecodable), false, 0) >= Duration::from_millis(500),
+            "a stuck reader never reconnects on the network's short timer"
+        );
+        // Every other reason keeps exactly the pause it had before A-02: 200 ms once something was
+        // delivered this connection, a connect cap when the round died at the door.
+        for end in [
+            Some(StreamEnd::Transient),
+            Some(StreamEnd::Closed),
+            Some(StreamEnd::Silence),
+            None,
+        ] {
+            assert_eq!(
+                stream_pause(end, true, 3),
+                Duration::from_millis(200),
+                "{end:?}"
+            );
+            assert_eq!(
+                stream_pause(end, false, 3),
+                supervisor::Policy::CONNECT.cap,
+                "{end:?}"
+            );
+        }
+    }
+
+    /// #437 (main red at run 46393924884): a round-end line about the dump stream is a witness —
+    /// the chaos scenario waits for `no binlog event or heartbeat` and then reads the `streaming`
+    /// gauge, and an operator who alerts on it reads `/metrics`. Published while the gauge still
+    /// says 1, both are told the instance is streaming a link the engine has just given up on, and
+    /// the scenario cries "the fault never landed" at an engine that had already declared the stream
+    /// dead. So every one of those lines is written inside [`Metrics::set_and_report`]'s `record`,
+    /// after the gauge has gone to 0: what a round-end line can witness is a state the engine has
+    /// already published.
+    #[test]
+    pub(crate) fn the_stream_down_record_is_published_after_the_gauge() {
+        let m = Metrics::default();
+        Metrics::set(&m.gauges.streaming, 1);
+        let seen = std::cell::Cell::new(u64::MAX);
+        Metrics::set_and_report(&m.gauges.streaming, 0, || {
+            seen.set(Metrics::get(&m.gauges.streaming))
+        });
+        assert_eq!(
+            seen.get(),
+            0,
+            "the record of a dead stream ran while `streaming` still said it was up"
+        );
+        // And the gauge says so afterwards, not only while the line was written.
+        assert_eq!(Metrics::get(&m.gauges.streaming), 0);
+    }
+
+    /// The other half of the same lie (#437): `streaming = 1` is published when a dump opens, and
+    /// the round-end block that clears it is on the loop's *continue* path. A round that leaves by
+    /// `?` instead — an unusable binlog, a `housekeeping` round that fails — never reaches that
+    /// block, and the gauge kept saying `streaming` after the stream task was over.
+    /// [`StreamingGauge`] is what covers those exits, so it must clear on scope exit by itself.
+    #[test]
+    pub(crate) fn a_stream_round_clears_the_gauge_when_it_leaves_early() {
+        let m = Arc::new(Metrics::default());
+        Metrics::set(&m.gauges.streaming, 1);
+        // Stands in for a round that returns out of the reconnect loop without its round-end block.
+        {
+            let _round = StreamingGauge(m.clone());
+            assert_eq!(
+                Metrics::get(&m.gauges.streaming),
+                1,
+                "the guard may not touch the gauge while the round is open"
+            );
+        }
+        assert_eq!(
+            Metrics::get(&m.gauges.streaming),
+            0,
+            "`streaming` stayed published after the round that published it was gone"
+        );
+    }
+}

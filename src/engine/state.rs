@@ -1,0 +1,1115 @@
+//! `_lazyview_state`: the rows lazyview writes about itself, the saved position, and the published figures.
+use crate::accumulate::{
+    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
+    KeySet, UnitChunk, UnitSet, ViewDirty,
+};
+use crate::analyze::{self, Mode, ViewPlan};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::engine::fence::XA_PIN_MAX;
+use crate::engine::lag::{
+    pair_publishes_the_rows_set, save_floor_of, set_write_affordable, set_write_budget,
+    set_write_due, set_write_hold_bound,
+};
+use crate::engine::plan::{mode_name, pending_ids};
+use crate::engine::startup::served_sofar;
+use crate::engine::*;
+use crate::engine::{LiveRefresh, ShownState, Slot, WaitingFor};
+use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::metrics::Metrics;
+use crate::otel;
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn, Level};
+
+/// The once-a-minute clocks of the `Engine::core_events` warnings (guard R1 c; one per warning).
+pub(super) static LAST_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+
+/// The batch-wide bucket of [`Engine::otel_links`]: the source transactions that came through the
+/// dedup core, which the engine cannot attribute to a view without a lookup the event path does not
+/// pay. The flush span links these; a view's refresh span links its own slot. `usize::MAX` is never
+/// a slot index, so the two never collide.
+pub(super) const OTEL_CORE: usize = usize::MAX;
+
+/// Cadence of the per-view statistics hand-over to the aggregator *outside* a flush (review
+/// O-01): a view that stops advancing has nothing to flush, yet its `source_lag_seconds` has to
+/// move, so housekeeping republishes on this cadence. One batch per interval, never per event.
+pub(super) const STATS_PUBLISH_INTERVAL: u64 = 15;
+
+impl Engine {
+    pub(super) async fn set_state(
+        &mut self,
+        name: &str,
+        target: &str,
+        def_id: u64,
+        hash: &str,
+        plan: Option<&ViewPlan>,
+        state: &str,
+        err: Option<&str>,
+    ) {
+        let (mode, detail) = plan.map(mode_name).unwrap_or(("unknown", None));
+        let ap = plan.map(crate::access::AccessPlan::of);
+        let route_text = ap.as_ref().map(|a| a.route_name().to_string());
+        let access_text = ap.as_ref().map(|a| a.to_string());
+        self.shown.insert(
+            (name.to_string(), target.to_string()),
+            ShownState {
+                definition_id: def_id,
+                hash: hash.to_string(),
+                mode: mode.to_string(),
+                detail: detail.clone(),
+                route: route_text.clone(),
+                access: access_text.clone(),
+                state: state.to_string(),
+                error: err.map(str::to_string),
+            },
+        );
+        // The leadership gate (ruling 1) on the one path that writes `_lazyview_state`: what the
+        // views look like from here is recorded for the operator-facing reads, but the row itself
+        // is the new leader's to write — it owns the same instance id, and a replaced instance that
+        // kept writing them would make the state rows say what only this instance knows.
+        if self.leader_holds_writes() {
+            debug!("state row of {name}@{target} held: the leadership lock does not allow new writes right now");
+            return;
+        }
+        let r = meta::set_state(
+            &mut self.meta,
+            StateUpdate {
+                name,
+                target,
+                definition_id: def_id,
+                hash,
+                mode,
+                detail: detail.as_deref(),
+                route: ap.as_ref().map(|a| a.route_name()),
+                access: access_text.as_deref(),
+                state,
+                error: err,
+                // Ownership is recorded only once our table is in place under `name`.
+                managed: state == "ready",
+                // A row INSERTed here (a first build, a rename's new name, a retarget's new
+                // target) is written at the request value the view is built at, so it does not
+                // ask for a rebuild at the next start; an existing row keeps the value
+                // `serve_rebuild` gave it (the column is not in the UPDATE list).
+                rebuild_served: self
+                    .slots
+                    .iter()
+                    .find(|s| s.def_id == def_id)
+                    .map_or(0, |s| s.rebuild_served),
+            },
+        )
+        .await;
+        if let Err(e) = r {
+            warn!("writing _lazyview_state for {name}@{target}: {e:#}");
+        }
+        if state == "ready" {
+            self.owned
+                .insert((name.to_string(), target.to_string()), hash.to_string());
+        }
+        if state != "error" {
+            if let Err(e) = meta::delete_stale_state(&mut self.meta, def_id, name).await {
+                warn!("deleting stale state rows of {name}: {e:#}");
+            }
+        }
+    }
+
+    /// A failed metadata statement: connection-class errors heal the connection and are retried
+    /// later; anything else (a changed epoch, a statement the server refuses) is fatal.
+    pub(super) async fn meta_failed(&mut self, e: anyhow::Error, what: &str) -> Result<()> {
+        if !binlog::is_transient(&e) {
+            return Err(e.context(what.to_string()));
+        }
+        // The leadership gate (ruling 1) covers the metadata connection too: while the lock cannot
+        // be proven, nothing is re-issued through it after a reconnect — a verdict the server gives
+        // us (a changed epoch, a refused statement) is still fatal above, and the new leader owns
+        // these rows. Waiting for the next beat is what an uncertain one does instead.
+        if self.leader_holds_writes() {
+            warn!("{what}: {}; the leadership lock does not allow new writes, waiting for the next beat", e.root_cause());
+            return Ok(());
+        }
+        warn!("{what}: {}; reconnecting", e.root_cause());
+        self.heal_meta().await.map(|_| ())
+    }
+
+    /// lazyview exits because the views cannot be kept up to date from here (the saved binlog
+    /// file is verifiably gone from the source): every state row says so (`error` with `why`), so
+    /// whoever reads `_lazyview_overview` sees stale views instead of `ready` ones. Not
+    /// resumable: the next start that can run rebuilds them (and writes their state again).
+    pub(super) async fn mark_unusable(&mut self, why: &str) {
+        // The leadership gate (ruling 1): writing `error` over the state rows of this instance is
+        // the new leader's job, so a gated instance — one that is replaced, or cannot prove its
+        // lease — leaves the rows the replacement is about to own alone.
+        if self.leader_holds_writes() {
+            warn!("not recording the stop in _lazyview_state ({why}): the leadership lock does not allow this instance to write");
+            return;
+        }
+        let reason = format!("stale: lazyview stopped: {why}");
+        if let Err(e) = meta::mark_all_error(&mut self.meta, &reason).await {
+            warn!("recording the stop in _lazyview_state: {e:#}");
+        }
+    }
+
+    /// The whole view is in error (state `error` on every target, keeping the mode of its latest
+    /// plan); it no longer holds back the saved position.
+    pub(super) async fn slot_error(&mut self, idx: usize, err: &anyhow::Error) {
+        let msg = format!("{err:#}");
+        error!(view = %self.slots[idx].name, "{msg}");
+        let s = &mut self.slots[idx];
+        s.error = Some(msg.clone());
+        s.waiting = None;
+        s.blocked = None;
+        s.stale_since = None;
+        let (name, id, hash, targets, plan) = (
+            s.name.clone(),
+            s.def_id,
+            s.hash.clone(),
+            s.targets.clone(),
+            s.last_plan.clone(),
+        );
+        for t in targets {
+            self.set_state(&name, &t, id, &hash, plan.as_deref(), "error", Some(&msg))
+                .await;
+        }
+        self.update_blocked(&name, 0).await;
+    }
+
+    /// The view is being built and a transient cause is delaying the swap of its new table (a
+    /// reader holds the table's metadata lock, guard R1 on #254): state `building` with the
+    /// reason in `last_error`, never `error` — that state tells an operator to act, and the
+    /// stall alerts key on it. The retry that follows (`schedule_replan`) is what swaps it.
+    pub(super) async fn slot_building(&mut self, idx: usize, err: &anyhow::Error) {
+        let msg = format!("{err:#}");
+        warn!(view = %self.slots[idx].name, "{msg}");
+        let (name, id, hash, targets, plan) = (
+            self.slots[idx].name.clone(),
+            self.slots[idx].def_id,
+            self.slots[idx].hash.clone(),
+            self.slots[idx].targets.clone(),
+            self.slots[idx].last_plan.clone(),
+        );
+        for t in targets {
+            self.set_state(
+                &name,
+                &t,
+                id,
+                &hash,
+                plan.as_deref(),
+                "building",
+                Some(&msg),
+            )
+            .await;
+        }
+    }
+
+    /// A chained view whose upstream lazyview table is not built yet: state `waiting` (not an
+    /// error); it is planned when the upstream is swapped in (see [`Self::wake_waiting`]). While
+    /// the upstream is in error (or blocked itself) the state is `error`, naming the upstream's
+    /// error, and goes back to `waiting` when the upstream is built again.
+    pub(super) async fn slot_waiting(&mut self, idx: usize, upstream: &str) {
+        let s = &mut self.slots[idx];
+        if s.waiting.as_deref() != Some(upstream) {
+            info!(view = %s.name, "waiting for upstream view `{upstream}` to be built");
+        }
+        s.waiting = Some(upstream.to_string());
+        s.error = None;
+        s.stale_since = None;
+        s.blocked = None;
+        self.show_waiting(idx, true, 0).await;
+    }
+
+    /// Writes the state of waiting view `idx`: `waiting`, or `error` while its upstream is in
+    /// error. `force`: also when that did not change.
+    pub(super) async fn show_waiting(&mut self, idx: usize, force: bool, depth: usize) {
+        let s = &self.slots[idx];
+        let Some(upstream) = s.waiting.clone() else {
+            return;
+        };
+        let blocked = self
+            .slots
+            .iter()
+            .find(|o| o.def_id != s.def_id && o.name == upstream)
+            .and_then(|o| o.error.as_deref().or(o.blocked.as_deref()))
+            .map(|e| format!("upstream view `{upstream}` is in error: {e}"));
+        if !force && blocked == s.blocked {
+            return;
+        }
+        let (name, id, hash, targets) =
+            (s.name.clone(), s.def_id, s.hash.clone(), s.targets.clone());
+        if let Some(b) = &blocked {
+            warn!(view = %name, "{b}");
+        }
+        self.slots[idx].blocked = blocked.clone();
+        let (state, msg) = match blocked {
+            Some(b) => ("error", b),
+            None => ("waiting", WaitingFor(upstream).to_string()),
+        };
+        for t in targets {
+            self.set_state(&name, &t, id, &hash, None, state, Some(&msg))
+                .await;
+        }
+        self.update_blocked(&name, depth + 1).await;
+    }
+
+    /// Updates the views waiting for `upstream` after its error state changed (down the chain
+    /// of views waiting for those).
+    pub(super) async fn update_blocked(&mut self, upstream: &str, depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        let waiting: Vec<usize> = (0..self.slots.len())
+            .filter(|&i| self.slots[i].waiting.as_deref() == Some(upstream))
+            .collect();
+        for i in waiting {
+            Box::pin(self.show_waiting(i, false, depth)).await;
+        }
+    }
+
+    /// Writes the state rows of current views that were deleted (by hand: lazyview deletes only
+    /// those of removed tables and names) back as last written, so `_lazyview_overview` does not
+    /// show NULL until a restart.
+    pub(super) async fn restore_state_rows(&mut self) -> Result<()> {
+        // (ruling 1) A write path of the coordination store, so the same gate: rows deleted while
+        // this instance cannot prove its lock are restored by whoever can.
+        if self.leader_holds_writes() {
+            return Ok(());
+        }
+        let present: HashSet<(String, String)> = meta::state_keys(&mut self.meta)
+            .await?
+            .into_iter()
+            .collect();
+        let missing: Vec<((String, String), ShownState)> = self
+            .slots
+            .iter()
+            .flat_map(|s| s.targets.iter().map(|t| (s.name.clone(), t.clone())))
+            .filter(|k| !present.contains(k))
+            .filter_map(|k| self.shown.get(&k).cloned().map(|v| (k, v)))
+            .collect();
+        for ((name, target), v) in missing {
+            info!(view = %name, %target, "state row was deleted; writing it again");
+            meta::set_state(
+                &mut self.meta,
+                StateUpdate {
+                    name: &name,
+                    target: &target,
+                    definition_id: v.definition_id,
+                    hash: &v.hash,
+                    mode: &v.mode,
+                    detail: v.detail.as_deref(),
+                    route: v.route.as_deref(),
+                    access: v.access.as_deref(),
+                    state: &v.state,
+                    error: v.error.as_deref(),
+                    managed: self.owned.contains_key(&(name.clone(), target.clone())),
+                    // The row is INSERTed again as it was last written: the value the view was
+                    // built at, not a request for a fresh rebuild.
+                    rebuild_served: self
+                        .slots
+                        .iter()
+                        .find(|s| s.def_id == v.definition_id)
+                        .map_or(0, |s| s.rebuild_served),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Plans views waiting for `upstream` (just swapped in on the source).
+    pub(super) fn wake_waiting(&mut self, upstream: &str) {
+        let ids: Vec<u64> = self
+            .slots
+            .iter()
+            .filter(|s| s.waiting.as_deref() == Some(upstream))
+            .map(|s| s.def_id)
+            .collect();
+        for id in ids {
+            self.schedule_replan(id, false, false);
+        }
+    }
+
+    pub(super) fn update_gauges(&mut self) {
+        let g = &self.metrics.gauges;
+        let n = |f: &dyn Fn(&Slot) -> bool| self.slots.iter().filter(|s| f(s)).count() as u64;
+        let (total, ready, errors) = (
+            self.slots.len() as u64,
+            n(&|s| s.live.is_some() && s.error.is_none()),
+            n(&|s| s.error.is_some() || s.blocked.is_some()),
+        );
+        Metrics::set(&g.views, total);
+        Metrics::set(&g.views_ready, ready);
+        Metrics::set(&g.views_building, n(&|s| s.next.is_some()));
+        Metrics::set(&g.views_error, errors);
+        let all_ready = total > 0
+            && ready + errors == total
+            && self
+                .slots
+                .iter()
+                .all(|s| s.next.is_none() || s.live.is_some());
+        if all_ready && !self.ready_logged {
+            if errors > 0 {
+                info!(
+                    "ready: {ready} view(s) live, {errors} in error (see `{}`._lazyview_overview)",
+                    self.schema
+                );
+            } else {
+                info!("ready: {ready} view(s) live");
+            }
+        }
+        self.ready_logged = all_ready;
+    }
+
+    /// Remembers that a row of source transaction `p` marked view `slot`, for that view's refresh
+    /// span's LINKS (agreement §3). Capped at [`otel::MAX_LINKS`] per view, so a batch that touched
+    /// a view a million times costs a bounded `Vec`, and only ever with telemetry on.
+    pub(super) fn otel_note_link(&mut self, slot: usize, p: otel::TraceParent) {
+        let v = self.otel_links.entry(slot).or_default();
+        if v.len() < otel::MAX_LINKS {
+            v.push(p);
+        }
+    }
+
+    /// The `lazyview.view.refresh` span of one view's refresh: a child of this batch's flush span,
+    /// linked to the source transactions whose rows marked this view. `None` — with nothing built,
+    /// no `String`, no `Vec` — whenever telemetry is off, which is the whole off-is-free cost
+    /// (one atomic load; `tests/otel_off_free.rs`).
+    pub(super) fn otel_refresh_span(&mut self, i: usize, st: &LiveRefresh) -> Option<otel::Span> {
+        if !otel::enabled() {
+            return None;
+        }
+        let parent = self.otel_batch;
+        let links = self.otel_links.remove(&i).unwrap_or_default();
+        let (def_id, name, targets) = (st.def_id, st.name.clone(), st.targets.len() as u64);
+        let (mode, _) = mode_name(&st.plan);
+        let forced = st.dirty.all;
+        let keys = pending_ids(&st.dirty, &st.plan);
+        Some(otel::span(otel::span::VIEW_REFRESH, |a| {
+            a.u64(otel::attr::VIEW_ID, def_id);
+            a.str(otel::attr::VIEW_NAME, name);
+            a.str(otel::attr::MODE, mode);
+            a.u64(otel::attr::TARGETS, targets);
+            a.u64(otel::attr::KEYS, keys);
+            a.bool(otel::attr::FORCED, forced);
+            a.u64(otel::attr::LINKS, links.len() as u64);
+            a.links(&links);
+            if let Some(p) = parent {
+                a.parent_from(&p);
+            }
+        }))
+    }
+
+    /// The slot's own account of why its floor cannot move, for [`Engine::report_floor_stall`]:
+    /// what it maintains, what it owes and to whom, what it has buffered, and what work of its own
+    /// is in flight. The floor is a minimum over exactly these, so a position that has stood still
+    /// for minutes is a claim about one of them — and the witness has to say which, or the line
+    /// prints a position and a guess (the state of the three CI reds of 2026-11-27).
+    ///
+    /// Cost (guard R3): one formatted line per stalled view per minute, off every hot path.
+    pub(super) fn slot_witness(&self, i: usize) -> String {
+        let Some(s) = self.slots.get(i) else {
+            return String::new();
+        };
+        let common = format!(
+            "error={} stale={} in_flight={} swapping={} catch_up={} build_targets=[{}] waiting={} replan={}",
+            s.error.is_some(),
+            s.stale_since.is_some(),
+            s.next.is_some(),
+            s.next.as_ref().is_some_and(|n| n.swapping),
+            s.next.as_ref().is_some_and(|n| n.catch_up),
+            s.next
+                .as_ref()
+                .map(|n| n.targets.join(","))
+                .unwrap_or_default(),
+            s.waiting.is_some(),
+            self.replan.contains_key(&s.def_id),
+        );
+        let Some(l) = s.live.as_ref() else {
+            return format!("live=none {common}");
+        };
+        let now = Instant::now();
+        let owed: Vec<String> = l
+            .lag
+            .iter()
+            .map(|(t, g)| {
+                format!(
+                    "{t}(all={} down={} units={} due={} failures={})",
+                    g.all,
+                    g.down,
+                    g.units.len() + g.partial.iter().map(UnitSet::len).sum::<usize>(),
+                    g.retry_at <= now,
+                    g.failures,
+                )
+            })
+            .collect();
+        let d = &l.dirty;
+        format!(
+            "frozen={} maintained=[{}] owed=[{}] behind=[{}] buffered(units={} images={} marks={} \
+             holds={} partial={} all={} rebuild={}) in_flight_since={} build_done={} claims={} {common}",
+            l.frozen,
+            l.targets.join(","),
+            owed.join(","),
+            l.behind.keys().cloned().collect::<Vec<_>>().join(","),
+            d.units.len(),
+            d.images.iter().map(KeySet::len).sum::<usize>(),
+            d.marks.len(),
+            d.holds.len(),
+            d.partial.iter().map(UnitSet::len).sum::<usize>(),
+            d.all,
+            d.rebuild,
+            s.next
+                .as_ref()
+                .and_then(|n| n.since.as_ref())
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            s.next.as_ref().is_some_and(|n| n.done.is_some()),
+            self.lag_retries.keys().filter(|(j, _)| *j == i).count(),
+        )
+    }
+
+    pub(super) fn key_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|s| s.live.as_ref())
+            .filter(|l| !l.frozen)
+            .map(|l| l.dirty.key_count())
+            .sum()
+    }
+
+    /// Hands every view's counters since the last flush to the statistics aggregator: one
+    /// non-blocking channel send per flush, no lock (see src/stats.rs).
+    pub(super) fn publish_stats(&mut self) {
+        let schema = &self.schema;
+        let views = self
+            .slots
+            .iter_mut()
+            .map(|s| {
+                let plan = s
+                    .live
+                    .as_ref()
+                    .map(|l| &l.plan)
+                    .or(s.next.as_ref().map(|n| &n.plan))
+                    .or(s.last_plan.as_ref());
+                let mode = plan.map(|p| mode_name(p).0).unwrap_or("unknown");
+                let (tally, pending, cached) = match s.live.as_mut() {
+                    Some(l) => {
+                        let mut t = std::mem::take(&mut l.dirty.tally);
+                        // Rows the core's consumer skipped are not counted by `feed_rows`
+                        // (that is executor (b)'s path): lift them into the engine's counter
+                        // as this tally takes them.
+                        let core_t = self.dedup.tally(s.def_id);
+                        crate::metrics::Metrics::add(
+                            &self.metrics.rows_skipped,
+                            core_t.rows_skipped,
+                        );
+                        t.add(&core_t);
+                        (
+                            t,
+                            pending_ids(&l.dirty, &l.plan) + self.dedup.pending(s.def_id),
+                            l.dirty
+                                .cache
+                                .routes
+                                .iter()
+                                .map(|r| r.rows.len() as u64)
+                                .sum(),
+                        )
+                    }
+                    None => Default::default(),
+                };
+                crate::metrics::Metrics::add(&self.metrics.cascade_rows, tally.cascade_rows);
+                // Freshness (review O-01): a view left with nothing buffered has applied every
+                // change it was handed, so its stamp is the head it was fed to — one `u64` store
+                // per flush per view, never per event. A view with work kept, a build in flight,
+                // an error, or one waiting on an upstream or a blocked upstream keeps its older
+                // stamp, and its lag then grows with the time the source has been ahead.
+                let settled = pending == 0
+                    && s.error.is_none()
+                    && s.blocked.is_none()
+                    && s.waiting.is_none()
+                    && s.next.is_none()
+                    && s.live.as_ref().is_some_and(|l| {
+                        !l.frozen && l.dirty.is_empty() && l.lag.is_empty() && l.behind.is_empty()
+                    });
+                if settled && self.clock.fed_ts > s.applied_ts {
+                    s.applied_ts = self.clock.fed_ts;
+                }
+                let source_lag_seconds = self.clock.lag(s.applied_ts);
+                crate::stats::Fold {
+                    view: format!("{schema}.{}", s.name),
+                    mode,
+                    tally,
+                    flush: std::mem::take(&mut s.stats),
+                    pending,
+                    cascade_cached_rows: cached,
+                    // The streak the alerting reads (O-02): one u32 read per view per flush,
+                    // no new per-event work (`Slot::refresh_failures` moves only on a refresh
+                    // outcome; its zeroing is the success path's `std::mem::take`).
+                    refresh_failures: u64::from(s.refresh_failures),
+                    source_lag_seconds,
+                    // #278 (owner 2026-12-02): the view's degraded mark, a reference count per
+                    // flush (the list moves only when a declaration fails or changes).
+                    failed_indexes: s.idx_failed.clone(),
+                    // What the view's tables do not carry yet: the shared list, so a flush costs a
+                    // reference count, never a copy (see [`Slot::decl_owed`]).
+                    pending_indexes: s.decl_owed.clone(),
+                }
+            })
+            .collect();
+        self.stats_tx.send(views);
+    }
+
+    /// Writes the fixed-size `binlog_file`/`binlog_pos` half and **times** it, which is the second
+    /// thing the price needs: the run's sample of what one statement costs on this meta link *now*
+    /// (its size is known exactly — [`meta::cheap_save_bytes`]). Its only caller is the probe in
+    /// [`Self::price_set_write`], and the position it publishes is checked by
+    /// [`pair_publishes_the_rows_set`]: this statement measures the link, it does not move the resume
+    /// point.
+    pub(super) async fn save_pair_and_time(&mut self, at: &Position) -> Result<()> {
+        pair_publishes_the_rows_set(at, &self.persisted_at)?;
+        let began = Instant::now();
+        meta::save_position_pair(&mut self.meta, &self.cfg.instance_id, at, self.leader.epoch)
+            .await?;
+        let took = began.elapsed();
+        // A fixed-size statement that cost more than the loop's own interval is the link saying it
+        // has changed — the fact every price here turns on. Said out loud, so a leg that timed out
+        // can be read off its own log instead of reconstructed from a toxiproxy dump.
+        if took >= self.cfg.position_persist_interval {
+            debug!(
+                elapsed_ms = took.as_millis() as u64,
+                bytes = meta::cheap_save_bytes(at, &self.cfg.instance_id, self.leader.epoch),
+                budget_ms = self.cfg.target_timeout.as_millis() as u64,
+                "the fixed-size position save cost more than one flush interval: the meta link is \
+                 slower than the last time this run measured it"
+            );
+        }
+        self.last_cheap_write = Some((
+            Instant::now(),
+            took,
+            meta::cheap_save_bytes(at, &self.cfg.instance_id, self.leader.epoch),
+        ));
+        Ok(())
+    }
+
+    pub(super) async fn persist_position(&mut self, force: bool) -> Result<()> {
+        // The leadership gate (ruling 1): the saved position is a row of the coordination store,
+        // and an instance whose lock it cannot prove does not own it — the replacement writes it
+        // under the same instance id. Held back rather than failed: `persist_needed` stays armed,
+        // so the save follows the next beat. `meta::save_position`'s `WHERE epoch = ?` stays as the
+        // backstop for a save that began while the beat was still believed.
+        if self.leader_holds_writes() {
+            debug!("position save held: the leadership lock does not allow new writes right now");
+            return Ok(());
+        }
+        // The holds of the XA transactions still open or prepared (see [`save_floor_of`]): their
+        // rows sit in memory and a source read cannot see them, so the save waits for the cursor
+        // before them and a restart re-reads the transaction. One that has been prepared for
+        // longer than `XA_PIN_MAX` is reported once and stops holding the position back.
+        // A source that never logs a transaction as prepared (`SourceCaps::two_phase`) has no
+        // hold of this kind to wait for: nothing can reach `xa_pending`, so the scan runs only
+        // where a PREPARE exists at all. Once per save, never per event.
+        let mut unresolved: Option<Position> = None;
+        let mut hold = |start: &Cursor| {
+            if start.is_some() {
+                let at = start.to_position();
+                if unresolved.as_ref().is_none_or(|p| at < *p) {
+                    unresolved = Some(at);
+                }
+            }
+        };
+        if self.caps.two_phase {
+            for (xid, xa) in self.xa_pending.iter_mut() {
+                if !xa.start.is_some() {
+                    continue;
+                }
+                if xa.prepared_at.elapsed() > XA_PIN_MAX {
+                    if !xa.unpinned {
+                        xa.unpinned = true;
+                        warn!(%xid, start = %xa.start, "XA transaction prepared over {XA_PIN_MAX:?} ago is still unresolved; the saved position no longer waits for it (if it commits after a restart, every view is rebuilt)");
+                    }
+                    continue;
+                }
+                hold(&xa.start);
+            }
+        }
+        if let Some((_, xa)) = &self.xa_current {
+            hold(&xa.start);
+        }
+        let pos = save_floor_of(
+            &self.boundary.to_position(),
+            &self.slots,
+            |id| self.dedup.pinned(id),
+            unresolved.as_ref(),
+        );
+        // #393: the replay window closes once nothing before its mark is pending anywhere — every
+        // change the run before may have left on one target and not another is applied to all of
+        // them, or held for a target behind as keys resolved on every target. From here the
+        // targets a refresh writes hold the same rows again, and one of them answers for all.
+        if self.replay_until.as_ref().is_some_and(|u| pos >= *u) {
+            self.replay_until = None;
+            self.replay_unread.clear();
+            debug!(position = %pos, "replay window closed: the targets of every view hold the same rows again");
+        }
+        // Nothing has anything to store: the position the row holds did not move since the last time
+        // the reader was allowed to claim it (`persist_needed`, so a run that read nothing of its own
+        // writes nothing), the cursor column already carries the set this run has (`set_pending`,
+        // cleared by the save that wrote it), and the consumed set has not grown since
+        // (`executed_dirty`, the one thing that can make the row's cursor wrong without moving the
+        // position). Look again one interval later (the flush deadline is `last_persist` + interval;
+        // leaving it in the past would spin the loop).
+        let position_moved = self.persist_needed && pos != self.persisted_at;
+        if !force && !position_moved && !self.set_pending && !self.executed_dirty {
+            self.last_persist = Instant::now();
+            return Ok(());
+        }
+        // Attach the GTID state (ruling 6: the render lives here and at the fence, not on the
+        // event path). The set may only ride a position that covers it: while the save is held
+        // below the boundary (pending rows, an XA pin) the merged set has already run ahead of
+        // `pos`, and an over-claiming set would let a GTID resume skip un-applied transactions
+        // — so the save keeps the set it last carried, and the grown set is saved with the
+        // position that catches up to it. A seed from the server's state is held back the same
+        // way until the stream has consumed through its high-water mark (`gtid_seed_hiw`):
+        // until then the set claims transactions that sit after `pos` and have not been
+        // delivered, and a below-that save must read as no set at all, not as a stale one.
+        if self.gtid_seed_hiw.as_ref().is_some_and(|h| pos >= *h) {
+            self.gtid_seed_hiw = None;
+        }
+        // A set that failed to attribute an XA COMMIT under-claims: the dump gate already
+        // refuses it, and so must the save — a cursor keeping it would let the NEXT process
+        // anchor a dump on it and redeliver that commit as "prepared before this run" (which
+        // rebuilds every view, once per restart). Shed it and the file/pos rules answer.
+        let gtid = if self.xa_gap_no_gtid_dump {
+            None
+        } else if self.gtid_seed_hiw.is_none() && pos == self.boundary.to_position() {
+            self.executed_gtid_text()
+        } else if self.gtid_seed_hiw.is_none() && !self.executed.is_empty() {
+            self.persisted.gtid().map(str::to_string)
+        } else {
+            None
+        };
+        self.persist_needed = true;
+        let wanted = Cursor::from_position(self.flavor, &pos).with_gtid(gtid);
+        // Two halves of one row, written by what they cost. The whole row — `binlog_file`/`binlog_pos`
+        // and `binlog_cursor` in one statement, so the row never holds a position ahead of the set
+        // written with it — costs the size of the consumed set: tens of kilobytes on a long-lived or
+        // fragmented source, which on the link the chaos suite fragments to one byte per 2 ms is a
+        // 150-to-470-second statement, and the flush loop that waits for it stops consuming the stream
+        // altogether (CI run 45896362347: `chaos_both_sides_fragmented` red on five flavors with six
+        // flushes and 3.5 KB of tail left unconsumed in 120 s). So:
+        //
+        //  - the **whole row** goes when the set the row holds is not the set this run has *and* the
+        //    price says one statement of that size is inside what the data path already allows
+        //    ([`Self::set_write_affordable`], read off the per-byte cost this run's own timed statements
+        //    report — [`Self::price_set_write`] makes sure that reading is current), or when `force` says
+        //    the run is starting or ending —
+        //    where nothing waits on the statement and the row must tell the whole truth (the confirmed
+        //    rule of 2026-11-26: a clean stop writes both halves whatever they cost);
+        //  - the **position alone** never goes on its own: what the row's `binlog_file`/`binlog_pos`
+        //    columns may publish is the position belonging to the set the row carries, and nothing
+        //    else ([`pair_publishes_the_rows_set`]). Everything else in this function is that rule. A
+        //    refused rewrite therefore writes nothing at all and is asked again on the next interval,
+        //    so it costs a longer replay after a restart — never a stale position, never a shed set,
+        //    and never a position the row's set does not back. And a refusal is a **delay, never a
+        //    denial**: once the run has owed this set for [`SET_WRITE_HOLD_BOUND_MULTIPLIER`] flush
+        //    intervals with nothing waiting to apply, [`set_write_due`] sends the row regardless of
+        //    price — the whole row, never half of it, so the bound buys the row's truth without ever
+        //    putting the position ahead of its set.
+        //
+        // The save is the engine's own word that the row holds this cursor byte for byte:
+        // `meta::save_position` refuses a cursor the column cannot hold whole with an error naming
+        // its size, the limit and the cause (a pathologically fragmented `gtid_executed`) — never
+        // shortened, and `meta::MAX_CURSOR_BYTES` says why: the set is what a resume on another
+        // server is checked against, so shedding it (what #356 did) silently disables resume-by-GTID
+        // for the long-lived clusters whose set outgrows a column. An error here stops the run: a
+        // position we cannot prove is stored is a resume we cannot prove is safe.
+        // Whether the row's cursor column would say something new — decided **without rendering the
+        // set**, because this is the flush path and the set is tens of kilobytes: the cursor's text is
+        // its position plus an optional `[g=…]`, so the position and the two set texts answer that
+        // question between them. The text is rendered once below, and only when it did change, because
+        // what the price needs of it is a length.
+        let text_changed = pos != self.persisted_at || self.persisted.gtid() != wanted.gtid();
+        let wanted_text = text_changed.then(|| wanted.to_string());
+        let text_len = wanted_text.as_ref().map_or(0, String::len);
+        // Priced before the decision, by the rule in [`Self::price_set_write`]: a sample of the link
+        // older than the write it predicts describes a link the run may no longer be on, and the pair
+        // save is the statement that finds out — sent for the row's own position, so measuring costs
+        // a statement and not a claim about the resume point.
+        let cost = if text_changed {
+            self.price_set_write(text_len, !force).await?
+        } else {
+            None
+        };
+        // What the loop can spend on a statement it waits for depends on whether it has work waiting:
+        // the floor below the boundary means rows are still unapplied, and a save then competes with
+        // applying them (see [`set_write_budget`], which is where both bounds come from).
+        let backlog = pos < self.boundary.to_position();
+        let budget = set_write_budget(
+            backlog,
+            self.cfg.target_timeout,
+            self.cfg.position_persist_interval,
+        );
+        let cursor_due = text_changed
+            && (force
+                || self.set_write_due(
+                    cost,
+                    budget,
+                    backlog,
+                    // How long a set has been owed without reaching the row: armed by the refusal
+                    // below, cleared by the save that ends the hold. The clock behind the bound in
+                    // [`set_write_due`], counted in the loop's own intervals by way of the clock
+                    // that schedules them.
+                    self.set_held_since.map(|since| since.elapsed()),
+                ));
+        if text_changed && !cursor_due {
+            // The streak the bound counts: whoever refuses, arms the clock, so a price that never
+            // relents cannot hold the row past `SET_WRITE_HOLD_BOUND_MULTIPLIER` intervals.
+            self.set_held_since.get_or_insert_with(Instant::now);
+            self.set_refusals += 1;
+        }
+        if !cursor_due && text_changed && !self.set_held_logged {
+            // A held-back rewrite is otherwise invisible: the cursor column simply stops growing and
+            // nothing says which rule held it or against what number — the same reason a set-less
+            // dump anchor has to name `held_back=`. Once per hold, not once per flush.
+            self.set_held_logged = true;
+            info!(
+                bytes = text_len,
+                cost_ms = cost.map_or(0, |c| c.as_millis() as u64),
+                budget_ms = budget.as_millis() as u64,
+                backlog,
+                refusals = self.set_refusals as u64,
+                held_ms = self
+                    .set_held_since
+                    .map_or(0, |since| since.elapsed().as_millis() as u64),
+                bound_ms =
+                    set_write_hold_bound(self.cfg.position_persist_interval).as_millis() as u64,
+                // Whether the bound can end this hold at all: `false` says the loop has work waiting,
+                // and then the price rules alone until it does not — the row lags, by design.
+                bound_fires = !backlog,
+                last_set_write_ms = self
+                    .last_set_write
+                    .map_or(0, |(_, d, _)| d.as_millis() as u64),
+                last_set_bytes = self.last_set_write.map_or(0, |(_, _, n)| n as u64),
+                pair_write_ms = self
+                    .last_cheap_write
+                    .map_or(0, |(_, d, _)| d.as_millis() as u64),
+                pair_age_ms = self.pair_sample_age().map_or(0, |d| d.as_millis() as u64),
+                pair_sample = self.last_cheap_write.is_some(),
+                "the cursor's set is not saved this time: the priced rewrite would cost more than \
+                 one statement of the data path may cost; nothing is published, the row keeps the \
+                 position its set belongs to"
+            );
+        }
+        if cursor_due {
+            // Said *before* the await, deliberately. The line after it can only print if the statement
+            // returns, and a save the loop ends up waiting out is precisely the case a stalled flush
+            // has to be read from: rA8, mysql84, base seed 465737730495 accepted an 82,924-byte rewrite
+            // on a link sliced a moment earlier and left `flushes` frozen at 24 with no line of any
+            // kind in the log, because the only line this path had printed afterwards.
+            debug!(
+                bytes = text_len,
+                cost_ms = cost.map_or(0, |c| c.as_millis() as u64),
+                budget_ms = budget.as_millis() as u64,
+                backlog,
+                "the status row's whole cursor goes: position and set in one statement"
+            );
+            // One span per save of the replay position: a child of the flush that asked for it (a root
+            // when the engine saved at startup). Off: nothing built. An interval whose rewrite the price
+            // refused builds no span either — there was no save to trace.
+            let mut otel_persist = if otel::enabled() {
+                let parent = self.otel_batch;
+                let epoch = self.leader.epoch;
+                Some(otel::span(otel::span::POSITION_PERSIST, |a| {
+                    a.u64(otel::attr::EPOCH, epoch);
+                    if let Some(p) = parent {
+                        a.parent_from(&p);
+                    }
+                }))
+            } else {
+                None
+            };
+            let began = Instant::now();
+            let saved = meta::save_position(
+                &mut self.meta,
+                &self.cfg.instance_id,
+                &wanted,
+                self.leader.epoch,
+            )
+            .await;
+            if let Some(s) = otel_persist.as_mut() {
+                match &saved {
+                    Ok(_) => {
+                        s.set_str(otel::attr::SOURCE_POSITION, pos.to_string());
+                        s.ok();
+                    }
+                    Err(_) => s.fail("meta"),
+                }
+            }
+            let saved = saved?;
+            let took = began.elapsed();
+            // Measured on the real link, which is the only clock the price can use: this statement's
+            // own bytes are one of the two rates a cursor rewrite is priced with.
+            self.last_set_write = Some((Instant::now(), took, text_len));
+            // The accepted half of the same honesty as the refusal below: a leg that times out with
+            // no line in its log cannot say which statement it waited on, and these legs are exactly
+            // where that question is the finding.
+            debug!(
+                bytes = text_len,
+                cost_ms = cost.map_or(0, |c| c.as_millis() as u64),
+                elapsed_ms = took.as_millis() as u64,
+                pair_age_ms = self.pair_sample_age().map_or(0, |d| d.as_millis() as u64),
+                "the status row's whole cursor went: position and set in one statement"
+            );
+            if !set_write_affordable(cost, budget) {
+                // The bound's decision rather than the price's, logged apart from the accept line
+                // because the two are indistinguishable there — and this is the difference between a
+                // row that lags and a row that froze: the number the refusal called unaffordable is
+                // the number the loop has now waited on, once, deliberately.
+                info!(
+                    bytes = text_len,
+                    cost_ms = cost.map_or(0, |c| c.as_millis() as u64),
+                    budget_ms = budget.as_millis() as u64,
+                    refusals = self.set_refusals as u64,
+                    held_ms = self
+                        .set_held_since
+                        .map_or(0, |since| since.elapsed().as_millis() as u64),
+                    "a save may be delayed, never denied: the row went past its hold bound"
+                );
+            }
+            self.set_held_since = None;
+            self.set_refusals = 0;
+            self.set_held_logged = false;
+            // What the row holds, which `save_position` has just measured and read back byte for byte:
+            // `persisted`'s set is the one later saves carry forward when the position is held below
+            // the boundary (ruling 6).
+            self.persisted = saved;
+            self.persisted_at = pos.clone();
+        }
+        // A refused rewrite publishes **nothing**. The first version of this branch sent the
+        // fixed-size `binlog_file`/`binlog_pos` half at the position the run had merely *read*, so the
+        // row kept the last set a save afforded while its position columns ran ahead of it — and
+        // those two columns are exactly what a reader that does not parse the cursor trusts: an
+        // older build resuming from them (`meta::save_position`'s own promise that they "stay filled
+        // through the bump, so an older build and the harness still find the position there"), an
+        // operator's `SELECT * FROM _lazyview_status`, and `load_position`'s no-cursor fallback. A
+        // position no durable set backs is #347's loss in the other direction: such a reader starts
+        // past events nothing recorded as consumed, and never sees them. CI measured it as
+        // `chaos_lock_blackhole_takeover` red on four flavors — "the saved position went backwards
+        // from `binlog.000003:2709040` to `binlog.000003:2542134` while the replaced instance was
+        // still running": the takeover seeded its start from the row's set, and its first save pulled
+        // the position columns back down to where that set actually was. The same lie is why
+        // `chaos_src_binlog_catchup_after_a_slow_reconnect` stopped reproducing its own shape (21.7 s
+        // where the leg needs a slow catch-up): a start from the runaway pair had less to read.
+        //
+        // What a refusal now costs is what it always should have cost and what the comment above
+        // promises: a longer replay after a restart, never a position the row cannot back with a set.
+        // The loop keeps asking — `set_pending` below stays true while the row lags, and
+        // `last_persist` spaces the attempts — and the probe above is still what keeps the price
+        // honest, because a probe writes what the row already holds and so measures the link without
+        // deciding anything about the resume point.
+        // Held back: save again once the pending changes are applied.
+        self.persist_needed = pos < self.boundary.to_position();
+        // Still owed: the row does not say what this run would say. Asked the same allocation-free
+        // way as above, and of the row as the saves left it.
+        self.set_pending = pos != self.persisted_at || self.persisted.gtid() != wanted.gtid();
+        self.last_persist = Instant::now();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::connect::role_dsn_tests::*;
+    use crate::engine::connect::*;
+    use crate::engine::fence::lock_task_tests::*;
+    use crate::engine::fence::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::plan::tests::*;
+    use crate::engine::plan::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::routes::tests::*;
+    use crate::engine::routes::*;
+    use crate::engine::slots::tests::*;
+    use crate::engine::slots::*;
+    use crate::engine::startup::managed_service_tests::*;
+    use crate::engine::startup::*;
+    use crate::engine::stream::clock_tests::*;
+    use crate::engine::stream::tests::*;
+    use crate::engine::stream::*;
+    use crate::engine::*;
+
+    /// The served-rebuild floor a restart keeps covers exactly the rows `meta::serve_rebuild`
+    /// acknowledges (guard R1 of #320): a leftover of a rename, a row of a dropped target or a
+    /// target the request has not served yet cannot pin the view to a rebuild on every start,
+    /// and a view whose acknowledged rows all carry the request must not ask for one.
+    #[test]
+    pub(crate) fn the_served_minimum_reads_exactly_the_acknowledged_rows() {
+        fn row(definition_id: u64, rebuild_served: u64) -> meta::StateRow {
+            meta::StateRow {
+                definition_id,
+                hash: "h".into(),
+                state: "ready".into(),
+                managed: true,
+                access: None,
+                rebuild_served,
+                failed_indexes: Vec::new(),
+                pending_indexes: Vec::new(),
+            }
+        }
+        fn rows(v: &[((&str, &str), u64, u64)]) -> HashMap<(String, String), meta::StateRow> {
+            v.iter()
+                .map(|((n, t), d, s)| ((n.to_string(), t.to_string()), row(*d, *s)))
+                .collect()
+        }
+        let t = |s: &str| s.to_string();
+        let targets = || [t("t1"), t("t2")];
+
+        // Both acknowledged rows carry request 7: nothing pending.
+        let states = rows(&[(("v", "t1"), 3, 7), (("v", "t2"), 3, 7)]);
+        assert_eq!(served_sofar(&states, 3, "v", &targets()), 7);
+
+        // The rename to `v` left its old-name row at 2, and a dropped target left a row at 1:
+        // outside the acknowledged set, so neither pins the view to a rebuild (the bug: the old
+        // minimum read every row the definition ever wrote, so this state rebuilt `v` on every
+        // start forever).
+        let states = rows(&[
+            (("v", "t1"), 3, 7),
+            (("v", "t2"), 3, 7),
+            (("v_old", "t1"), 3, 2),
+            (("v", "t_gone"), 3, 1),
+        ]);
+        assert_eq!(served_sofar(&states, 3, "v", &targets()), 7);
+
+        // A target the request has not served yet keeps it pending: the minimum is over the
+        // rows that are acknowledged, so the lower one wins.
+        let states = rows(&[(("v", "t1"), 3, 7), (("v", "t2"), 3, 5)]);
+        assert_eq!(served_sofar(&states, 3, "v", &targets()), 5);
+
+        // Nothing acknowledged anywhere: 0, so a fresh view asks for the build it needs.
+        let states = rows(&[(("other", "t1"), 9, 4)]);
+        assert_eq!(served_sofar(&states, 3, "v", &targets()), 0);
+
+        // A target with no row at all does not drag the minimum: it is built anyway (no row
+        // means no table to go live), and `serve_rebuild` reaches its row once it exists.
+        let states = rows(&[(("v", "t1"), 3, 7)]);
+        assert_eq!(served_sofar(&states, 3, "v", &targets()), 7);
+    }
+
+    /// The rule the fixed-size position statement obeys, measured at the shape CI caught:
+    /// `chaos_lock_blackhole_takeover` failed on four flavors because a refused set write had moved
+    /// `binlog_file`/`binlog_pos` to `binlog.000003:2709040` while the `binlog_cursor` in the same row
+    /// still described `binlog.000003:2542134`. The takeover seeded its start from the set — the only
+    /// half that is a resume point — and its first save pulled the position columns back, which is the
+    /// "went backwards" the leg named. A reader that trusts those columns (an older build, the
+    /// no-cursor fallback, an operator) would have started at the higher number and never read the
+    /// 166,906 bytes between them.
+    #[test]
+    pub(crate) fn the_position_columns_never_publish_ahead_of_the_set_the_row_carries() {
+        let row = Position {
+            file: "binlog.000003".into(),
+            pos: 2_542_134,
+        };
+        // The row's own position: allowed, because it says nothing the set does not back — this is
+        // what the probe writes while it measures the link.
+        pair_publishes_the_rows_set(&row, &row).expect("the row's own position is publishable");
+        // The position the run has merely read: refused, at any distance.
+        let read = Position {
+            file: "binlog.000003".into(),
+            pos: 2_709_040,
+        };
+        let e = pair_publishes_the_rows_set(&read, &row)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("2709040") && e.contains("2542134"),
+            "the refusal has to name both positions, the one it was asked for and the one the row's \
+             set belongs to: {e}"
+        );
+        // A file the set's position does not name is refused too: a lower `pos` in a later file is
+        // ahead, and comparing numbers alone would have let it through.
+        let later_file = Position {
+            file: "binlog.000004".into(),
+            pos: 4,
+        };
+        assert!(pair_publishes_the_rows_set(&later_file, &row).is_err());
+        // And a position behind the row's own is refused as well: it is not what the row's set says,
+        // so publishing it would be a save deciding the row's meaning on its own.
+        assert!(pair_publishes_the_rows_set(
+            &Position {
+                file: "binlog.000003".into(),
+                pos: 2_542_133,
+            },
+            &row
+        )
+        .is_err());
+    }
+
+    /// The bound on a refusal, pinned at the two numbers CI measured — the direction the price has
+    /// to win, and the direction it must not.
+    #[test]
+    pub(crate) fn a_refused_save_is_delayed_and_never_denied_when_the_loop_has_nothing_waiting() {
+        // The chaos legs' `LAZYVIEW_POSITION_PERSIST_MS=200`, and the no-backlog bound of a
+        // 60 s `Config::target_timeout`.
+        let interval = Duration::from_millis(200);
+        let budget = set_write_budget(true, Duration::from_secs(60), interval);
+        // 83,512 bytes — the size CI's fragmentation legs put on the row — at a link sliced to a byte
+        // per 2 ms: what `chaos_both_sides_fragmented` prices, and what CI run 45896362347 showed the
+        // apply loop cannot survive waiting on ("3.5 KB of tail unconsumed in 120 s").
+        let sliced = Duration::from_secs(167);
+        // Work waiting: the price rules outright, at any age. This is the direction the bound must
+        // not touch, or the starvation that PR exists to prevent comes back.
+        assert!(!set_write_due(Some(sliced), budget, true, None, interval));
+        assert!(!set_write_due(
+            Some(sliced),
+            budget,
+            true,
+            Some(set_write_hold_bound(interval) * 4),
+            interval
+        ));
+        // Idle but inside the bound: the price still rules. The bound is a last resort, not a bypass.
+        assert!(!set_write_due(
+            Some(sliced),
+            budget,
+            false,
+            Some(set_write_hold_bound(interval) - Duration::from_millis(1)),
+            interval
+        ));
+        // Idle and past the bound: the row goes. This is the assertion CI's shard D is the
+        // counterexample for — `visibility_gtid_fence_covers_xa_commit` waiting 180 s (193.3 s and
+        // 197.3 s of wall clock, mysql97 and percona97, base seed 843114013558) for `binlog_file`/
+        // `binlog_pos` to pass a marker that a self-sustaining refusal never let them reach.
+        assert!(set_write_due(
+            Some(sliced),
+            budget,
+            false,
+            Some(set_write_hold_bound(interval)),
+            interval
+        ));
+        // Nothing measured yet, or something cheap: no bound needed, the price already said yes.
+        assert!(set_write_due(None, budget, true, None, interval));
+        assert!(set_write_due(
+            Some(Duration::from_millis(5)),
+            budget,
+            true,
+            None,
+            interval
+        ));
+        // And the bound is intervals, not a wall-clock guess: thirty of them, whatever one is. At the
+        // shipped 1 s interval that is 30 s, about six saves inside the harness's 180 s `t_catchup()`.
+        assert_eq!(set_write_hold_bound(interval), Duration::from_secs(6));
+        assert_eq!(
+            set_write_hold_bound(Duration::from_secs(1)),
+            Duration::from_secs(30)
+        );
+    }
+}

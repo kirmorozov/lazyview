@@ -1,0 +1,1552 @@
+//! fencing: the leadership lock, the write gate, and what an instance that lost both must not do.
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::catalog::{Catalog, TableInfo, TableRef};
+use crate::coord;
+use crate::engine::connect::retry_src;
+use crate::engine::read::read_wait_target;
+use crate::engine::*;
+use crate::engine::{Beat, LeaderState, LeaderWriteGate, LockSessionBeat, Writes, XaTxn};
+use crate::metrics::Metrics;
+use crate::mv::{self, BuildTarget, Layout};
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::binlog::row::BinlogRow;
+use mysql_async::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn, Level};
+
+/// An XA transaction left prepared longer than this stops holding back the saved position
+/// (with a warning): its rows stay in memory, but a restart cannot re-read them anymore.
+pub(super) const XA_PIN_MAX: Duration = Duration::from_secs(3600);
+
+impl LeaderState {
+    /// `Active`, proven by an answer of the lock session at `answered` (or the lock just taken).
+    pub(super) fn active(answered: tokio::time::Instant, heartbeat: Duration) -> LeaderState {
+        LeaderState::Active {
+            until: answered + proof_window(heartbeat),
+        }
+    }
+
+    /// Whether a new write may start now: `Active`, with its proof not yet run out. The clock read
+    /// is `tokio`'s, the beat loop's own (#375); outside a paused test clock it is `std`'s.
+    pub(super) fn allows_writes(&self) -> bool {
+        matches!(self, LeaderState::Active { until } if tokio::time::Instant::now() < *until)
+    }
+}
+
+/// How long an answered beat proves the lock (lv-super ruling 1, 2026-11-16): two periods. The
+/// lock task enters `Uncertain` at the same bound, and `Lease::new` keeps the lease at four periods
+/// or more, so a gate that opens on a proof inside this window opens on a lease that still holds.
+pub(super) fn proof_window(heartbeat: Duration) -> Duration {
+    2 * heartbeat
+}
+
+/// The lock session as the beat task sees it: two calls, either of which can fail. Its own trait
+/// so the task's state machine can be driven by a script in a unit test, with no server behind it.
+pub(super) trait LockBeat: Send {
+    /// Keeps the session from going silent and reports whether it still holds the lock. `Err`
+    /// means the session cannot be trusted: it is dropped and `rejoin` opens a new one.
+    fn beat(&mut self) -> impl Future<Output = Result<Beat>> + Send;
+
+    /// Takes the lock again on a re-opened session. `Err` with a transient cause means the lock
+    /// server is simply away — try again on the next beat; any other `Err` means this instance
+    /// was replaced.
+    fn rejoin(&mut self) -> impl Future<Output = Result<()>> + Send;
+}
+
+impl<B: coord::LockBackend> LockBeat for LockSessionBeat<B> {
+    async fn beat(&mut self) -> Result<Beat> {
+        if self.session.beat().await? {
+            Ok(Beat::Held)
+        } else {
+            Ok(Beat::Taken(format!(
+                "another session holds the leadership lock `{}` while we hold epoch {}",
+                self.lock_name, self.epoch
+            )))
+        }
+    }
+
+    async fn rejoin(&mut self) -> Result<()> {
+        self.session.rejoin(&self.instance_id).await
+    }
+}
+
+/// What the lock task asks of the refresh supervisor the moment the lease stops being provable
+/// (lv-super ruling 1, 2026-11-16): end the target writes this instance has already started, at
+/// once. The lease must not expire with a write of ours still running, or the replacement's
+/// refresh of the same rows becomes the older of two writers.
+///
+/// A trait so the beat task's state machine can be driven by a script in a unit test with no target
+/// behind it, for the same reason [`LockBeat`] exists.
+pub(super) trait WriteFence: Send + Sync + 'static {
+    /// Ends the write ops in flight through the zombie fence (§4.3) and reports how many the
+    /// servers confirmed gone. Bounded per op by `supervisor::FENCE_WAIT`, and called on a
+    /// transition of the lock state — never per row, never per binlog event.
+    fn stop_writes(&self) -> impl Future<Output = usize> + Send;
+}
+
+impl WriteFence for Writes {
+    async fn stop_writes(&self) -> usize {
+        match self {
+            Writes::Supervised(s) => s.fence_writes_in_flight().await,
+            Writes::None => 0,
+        }
+    }
+}
+
+impl supervisor::LeaderGate for LeaderWriteGate {
+    fn check(&self, endpoint: &str) -> Result<()> {
+        match &*self.state.borrow() {
+            LeaderState::Fenced(why) => Err(anyhow!("fenced: {why}")),
+            s if s.allows_writes() => Ok(()),
+            // `Uncertain`, or an `Active` whose proof ran out before the lock task could say so.
+            _ => Err(anyhow!(
+                "{endpoint}: the leadership lock has not answered a beat; no new writes until it is confirmed again"
+            )),
+        }
+    }
+}
+
+impl LockTask {
+    /// Ends the beat task, which takes the lock session with it: the named lock is released now
+    /// instead of when the lease ends. `Engine::stream` calls this as it ends; `Drop` is the same
+    /// call for the paths that never get there (a fatal error, a panic, a dropped engine).
+    pub(super) fn stop(&mut self) {
+        // Dropping the last sender is the stop signal: a `watch` answers `changed()` at once,
+        // forever, on a closed channel — and `take` is how one drops it from here.
+        drop(self.stop.take());
+    }
+}
+
+impl Drop for LockTask {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The one leadership gate every write path asks (lv-super ruling 1, A-06): `true` means no *new*
+/// write may start here, because this instance is either the replaced one (`Fenced`) or the one
+/// whose beats have stopped being answered (`Uncertain`, or an `Active` whose proof has run out by
+/// the clock: the gate does not wait for the lock task to say so, #472). It is an atomic `watch`
+/// read and a clock read — no allocation, no round trip — so calling it from every write path
+/// (flush, the position save, the meta writes, the target DDL: `drop_shadow`, `drop_table`, the swap
+/// and its rename) costs nothing on the event path, and there is a single predicate to keep correct
+/// rather than a check copied to each site. The refresh supervisor's write ops reach the same
+/// predicate through [`supervisor::LeaderGate`] ([`LeaderWriteGate`]).
+pub(crate) fn leader_holds(state: &watch::Receiver<LeaderState>) -> bool {
+    !state.borrow().allows_writes()
+}
+
+/// The words every path the leadership gate holds says, so a caller can tell "this instance is not
+/// the one allowed to write" from "the peer did not answer". The two must never be counted the same:
+/// `Lag::failures` reports a peer that does not answer and takes it down at `LAG_MAX_FAILURES`, and a
+/// gate refusal is this process's own condition — a fenced instance whose builds are refused would
+/// otherwise report every healthy target it has down. Same shape as `target::is_lock_wait_timeout`.
+pub(crate) const LEADER_HOLD_WORDS: &str = "the leadership lock does not allow new writes";
+
+pub(super) fn is_leader_hold(e: &anyhow::Error) -> bool {
+    e.to_string().contains(LEADER_HOLD_WORDS)
+}
+
+/// Publishes the state unless it already says that, so a beat that changes nothing wakes nobody.
+/// A beat that renews an `Active` proof stores the new deadline without a notification (`watch`'s
+/// documented silent modification): the gates read it on their next borrow, and only a change of
+/// verdict wakes a receiver.
+pub(super) fn publish_leader(state: &watch::Sender<LeaderState>, next: LeaderState) {
+    state.send_if_modified(|cur| {
+        if *cur == next {
+            return false;
+        }
+        let renewal = matches!(
+            (&*cur, &next),
+            (LeaderState::Active { .. }, LeaderState::Active { .. })
+        );
+        *cur = next;
+        !renewal
+    });
+}
+
+/// The lock task's own verdict that this instance has been replaced: counted, logged at WARN with
+/// both epochs, and published for the engine to stop with (review A-06 condition 3). The session
+/// goes with the task, so the replacement never waits on a lock we no longer hold.
+pub(super) fn fence_leader(metrics: &Metrics, state: &watch::Sender<LeaderState>, why: String) {
+    Metrics::add(&metrics.leader_fenced, 1);
+    warn!("fenced: {why}; this instance is the replaced one and stops at its next check");
+    publish_leader(state, LeaderState::Fenced(why));
+}
+
+/// (lv-super ruling 1, 2026-11-16) Two periods without an answered beat: this instance can no
+/// longer prove it holds the lock, so it stops issuing writes — the same gates `Fenced` closes, and
+/// for the same reason: whoever takes the lock must not find two writers of the same rows — and the
+/// writes it has already started are ended through the zombie fence rather than left to run to
+/// `LAZYVIEW_TARGET_TIMEOUT_MS`. One entry and one count per episode of uncertainty; the beat that
+/// answers, or the rejoin that confirms the same epoch, publishes `Active` again.
+///
+/// The fence runs on a task of its own (at most one at a time): the beats must not wait for it,
+/// because a beat task that goes silent is exactly what loses the lease.
+pub(super) fn hold_writes<F: WriteFence>(
+    metrics: &Metrics,
+    state: &watch::Sender<LeaderState>,
+    fence: &Arc<F>,
+    fencing: &mut Option<JoinHandle<usize>>,
+    uncertain_after: Duration,
+) {
+    if !matches!(*state.borrow(), LeaderState::Active { .. }) {
+        return;
+    }
+    Metrics::add(&metrics.leader_uncertain, 1);
+    warn!("leadership lock: no beat answered for {uncertain_after:?}; holding every write gate until the lock is confirmed again");
+    publish_leader(state, LeaderState::Uncertain);
+    if fencing.as_ref().is_none_or(JoinHandle::is_finished) {
+        let fence = fence.clone();
+        *fencing = Some(tokio::spawn(async move { fence.stop_writes().await }));
+    }
+}
+
+/// Ends the write ops this instance started before it goes: one of ours must not commit after the
+/// replacement's, so here the fence *is* awaited (unlike the `Uncertain` entry, where the beats have
+/// to keep running). Bounded per op by `supervisor::FENCE_WAIT`.
+pub(super) async fn quarantine_writes<F: WriteFence>(
+    fencing: &mut Option<JoinHandle<usize>>,
+    fence: &Arc<F>,
+) {
+    match fencing.take() {
+        Some(h) => {
+            let _ = h.await;
+        }
+        None => {
+            fence.stop_writes().await;
+        }
+    }
+}
+
+/// Stops a fence still running when the instance ends for a reason that is not a takeover: the
+/// process is leaving, and an unfinished KILL of a connection that dies with it is not worth the
+/// wait. What could not be confirmed stays parked, as it does for a timed-out write.
+pub(super) fn stop_fencing(fencing: &mut Option<JoinHandle<usize>>) {
+    if let Some(h) = fencing.take() {
+        h.abort();
+    }
+}
+
+/// The leadership lock's own task (review A-06): one bounded statement per `heartbeat` on the
+/// lock's own session, which keeps the server from ever seeing that session go silent while this
+/// instance lives — the lease exists to end a *lost* node's session, never a live one's — and
+/// which notices a lock someone else has taken within one beat instead of at the binlog loop's
+/// next 60 s check (a check that loop could also be too busy to run).
+///
+/// A beat that cannot be answered is not fatal: the session is dropped, a fresh one is opened and
+/// the lock and the epoch confirmed again (`coord::LockSession::rejoin`), so a GC pause, a CPU
+/// starvation or a proxy blip never ends a healthy instance with builds running. Only a rejoin
+/// that finds the lock held elsewhere, or the epoch moved, says this instance was replaced.
+///
+/// What two periods of unanswered beats do say (ruling 1) is `Uncertain`: the gates close and the
+/// writes in flight are fenced, because the lease — the server's clock, which we cannot read — may
+/// already be running out. `Lease::new` demands a lease of at least `4 x heartbeat` so that all of
+/// this, and one more beat to confirm the lock on the way back, ends before the lease does.
+///
+/// The task ends — and with it the session, which releases the named lock — only when the engine
+/// says its loop is over (`stop`: [`LockTask::stop`] after the cursor save at shutdown, or
+/// `LockTask`'s `Drop` on every other way out: an error, a panic, a dropped engine). The shutdown
+/// signal does NOT end it (#438): the engine is still writing after that signal — the start's
+/// forced save, the final flush, the cursor save at shutdown — and a lock released there let a
+/// standby, or an instance that was starting, take over and bump the epoch under a leader that
+/// had not written its last. The signal keeps the one job it had that is not the lock's: a fence
+/// still running is not waited for by a process that is leaving.
+///
+/// A panic in the task is the one way out that leaves the engine running, and the session is
+/// this function's, not the beat loop's, so that way out still keeps the order a takeover keeps:
+/// the gates close (`Fenced`, which also stops the engine at its next check), the writes in
+/// flight are ended through the fence, and only then does the session go. Before, the panic
+/// dropped the session, and the lock with it, under gates that still read `Active`: nothing holds
+/// this task's handle, and a dropped `watch` sender leaves its last value standing.
+pub(super) async fn run_lock_beat<D: LockBeat + Send + 'static, F: WriteFence>(
+    mut d: D,
+    heartbeat: Duration,
+    metrics: Arc<Metrics>,
+    state: watch::Sender<LeaderState>,
+    fence: Arc<F>,
+    shutdown: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+) {
+    let beats = std::panic::AssertUnwindSafe(beat_until_stop(
+        &mut d, heartbeat, &metrics, &state, &fence, shutdown, stop,
+    ));
+    if let Err(p) = futures_util::FutureExt::catch_unwind(beats).await {
+        let why = format!(
+            "the leadership lock's own task panicked ({}) with the lock still ours",
+            panic_text(p.as_ref())
+        );
+        error!("{why}; every write gate closes and the writes in flight are ended before the lock is released");
+        publish_leader(&state, LeaderState::Fenced(why));
+        quarantine_writes(&mut None, &fence).await;
+    }
+    // `d` goes here, and the session with it: the named lock is released now and not before.
+}
+
+/// What a caught panic said, for its log line: `panic!` carries a `&str` or a formatted `String`.
+pub(super) fn panic_text(p: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s
+    } else {
+        "no message"
+    }
+}
+
+/// [`run_lock_beat`]'s beat loop. It borrows the session, so however it ends — `stop`, a fence,
+/// or a panic — the session outlives it.
+pub(super) async fn beat_until_stop<D: LockBeat, F: WriteFence>(
+    d: &mut D,
+    heartbeat: Duration,
+    metrics: &Metrics,
+    state: &watch::Sender<LeaderState>,
+    fence: &Arc<F>,
+    mut shutdown: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let uncertain_after = proof_window(heartbeat);
+    // The loop's own clock is `tokio::time`'s, not `std`'s, because the two windows below and the
+    // sleeps that bound them must be measured by the same clock (#375): with a `std::time::Instant`
+    // here, the beats' progress depended on the runner's scheduler as well as on the beats, and a
+    // loaded CI runner could stretch the wall time of one unanswered beat past `uncertain_after`
+    // and close the gates on a single blip. A paused clock (the tests) now moves this only when a
+    // beat period passes; outside one, `tokio::time::Instant` is the very instant `std` reads.
+    let mut last_ok = tokio::time::Instant::now();
+    let mut fencing: Option<JoinHandle<usize>> = None;
+    let mut watch_shutdown = true;
+    loop {
+        match d.beat().await {
+            Ok(Beat::Held) => {
+                metrics.leader_beat_ok();
+                last_ok = tokio::time::Instant::now();
+                publish_leader(state, LeaderState::active(last_ok, heartbeat));
+            }
+            Ok(Beat::Taken(why)) => {
+                quarantine_writes(&mut fencing, fence).await;
+                fence_leader(metrics, state, why);
+                return;
+            }
+            Err(e) => {
+                Metrics::add(&metrics.leader_beat_failures, 1);
+                warn!(
+                    "leadership lock: beat failed ({}); rejoining",
+                    e.root_cause()
+                );
+                // The beat that just failed answered nothing, so the clock may already have run
+                // past the two-beat window: close the gates now, before (and independently of) the
+                // rejoin. The rejoin is itself bounded below, but this check fires the `Uncertain`
+                // transition on time wherever the rejoin happens to be (lv-super ruling 1, A-06).
+                if last_ok.elapsed() >= uncertain_after {
+                    hold_writes(metrics, state, fence, &mut fencing, uncertain_after);
+                }
+                // A rejoin whose session statements cannot be answered must not stall the beat task
+                // (it is the task that is supposed to notice the lease ending). Each statement is
+                // bounded to a heartbeat in `coord`; bound the whole attempt too, and treat a stall
+                // as a transient deferral so the gates stay closed and the next beat tries again.
+                match tokio::time::timeout(uncertain_after, d.rejoin()).await {
+                    Ok(Ok(())) => {
+                        metrics.leader_beat_ok();
+                        last_ok = tokio::time::Instant::now();
+                        publish_leader(state, LeaderState::active(last_ok, heartbeat));
+                        info!("leadership lock: session re-opened, the lock and epoch confirmed; still the active instance");
+                    }
+                    // The lock server is away (or a rejoin statement went unanswered): the lease is
+                    // the server's own clock, so this instance keeps its lock there for now and the
+                    // next beat tries again. The failed beat already counted; a deferred rejoin is
+                    // not a second one, and the gates stay closed until a beat or rejoin answers.
+                    Ok(Err(e)) if binlog::is_transient(&e) => {
+                        warn!("leadership lock: rejoin deferred ({})", e.root_cause());
+                        // One rejoin per beat, whatever the wait below does. A link that refuses a
+                        // connection outright answers in microseconds — `GET_LOCK(name, 0)` never
+                        // waits and a proxy that closes the socket fails at once — so without this
+                        // the beat task retries back to back: hundreds of connects a second against
+                        // the server it is waiting for, and a `leader_beat_failures` counter that
+                        // counts the retry rather than the beats. Cost stays one statement per
+                        // `LAZYVIEW_LOCK_HEARTBEAT_MS` (lv-super ruling 1).
+                        tokio::time::sleep(heartbeat).await;
+                    }
+                    // The rejoin could not be completed inside the uncertainty window: same as a
+                    // deferred rejoin — the link is not answering, so stay `Uncertain`.
+                    Err(_) => {
+                        warn!("leadership lock: rejoin timed out after {uncertain_after:?}; staying uncertain");
+                    }
+                    // The lock answered and said this instance is the replaced one (the lock is held
+                    // elsewhere, or the epoch moved while we were away): fence and stop.
+                    Ok(Err(e)) => {
+                        quarantine_writes(&mut fencing, fence).await;
+                        fence_leader(metrics, state, format!("{e:#}"));
+                        return;
+                    }
+                }
+            }
+        }
+        // The bound, checked once per pass: a beat that hung until its timeout answered nothing
+        // either, and the time it hung for counts towards this. One answered beat resets it.
+        if last_ok.elapsed() >= uncertain_after {
+            hold_writes(metrics, state, fence, &mut fencing, uncertain_after);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(heartbeat) => {}
+            // The process is leaving: a fence still running is not worth its wait. The lock is
+            // NOT released here — the engine still writes until `stop` (#438). A closed shutdown
+            // channel is watched no more (`changed()` would answer it at once, every turn).
+            r = shutdown.changed(), if watch_shutdown => match r {
+                Ok(()) if *shutdown.borrow() => stop_fencing(&mut fencing),
+                Ok(()) => {}
+                Err(_) => watch_shutdown = false,
+            },
+            // The engine's loop is over (or the engine went): release the lock now rather than
+            // hold it until the lease does.
+            _ = stop.changed() => {
+                stop_fencing(&mut fencing);
+                return
+            },
+        }
+    }
+}
+
+impl Engine {
+    /// Another replica uses our server id. A random LAZYVIEW_SERVER_ID is re-rolled (`true`:
+    /// reconnect right away); a configured one can only be reported (`false`: keep retrying).
+    pub(super) fn reroll_server_id(&mut self) -> bool {
+        if self.cfg.server_id_fixed {
+            error!(
+                server_id = self.cfg.server_id,
+                "another replica connects with the same server id; set a unique LAZYVIEW_SERVER_ID"
+            );
+            return false;
+        }
+        let old = self.cfg.server_id;
+        self.cfg.server_id = crate::config::random_server_id();
+        info!(
+            old,
+            new = self.cfg.server_id,
+            "server id collision with another replica; using a new random server id"
+        );
+        true
+    }
+
+    /// XA COMMIT of a transaction read in this run: its rows become visible now.
+    pub(super) fn xa_committed(
+        &mut self,
+        reader: &BinlogReader,
+        xid: &str,
+        xa: XaTxn,
+    ) -> Result<()> {
+        let mut by_table: Vec<(
+            TableRef,
+            binlog::RowsKind,
+            Vec<(Option<BinlogRow>, Option<BinlogRow>)>,
+        )> = Vec::new();
+        for (t, kind, b, a) in xa.rows {
+            match by_table.last_mut() {
+                Some((lt, lk, v)) if *lt == t && *lk == kind => v.push((b, a)),
+                _ => by_table.push((t, kind, vec![(b, a)])),
+            }
+        }
+        for (t, _kind, rows) in by_table {
+            if let Some(route) = self.routes.get(&t).cloned() {
+                self.mark_any(&route, &xa.start.to_position());
+                // C-01 (#7): the staged rows decode under the layout they were
+                // read with; resolve it again (the map outlives the transaction). Rows
+                // whose image cannot be read are dropped as a whole, and the disagreement
+                // costs the views that read the table ONE re-read of their source (latched
+                // per table and shape, see [`Self::drop_unreadable`]) — never a read by
+                // guessed positions.
+                match Self::rows_image(reader, &t, &rows) {
+                    Ok(image) => {
+                        self.feed_rows(&route, &rows, image.as_ref(), &xa.start.to_position())
+                    }
+                    Err(e) => self.drop_unreadable(
+                        reader,
+                        &t,
+                        &e.to_string(),
+                        Level::WARN,
+                        &xa.start.to_position(),
+                    ),
+                }
+            }
+            if let Some(s) = self.dedup.core.source(&t, None) {
+                self.feed_core(
+                    &s,
+                    &rows,
+                    Some(&xa.start.to_position()),
+                    !self.routes.contains_key(&t),
+                );
+            }
+        }
+        // Only the tables whose rows were dropped (past `Config::mem.xa_hold_bytes`) still cost a view a
+        // rebuild: say so, it is the one case this run could not trace the change.
+        if xa.other_tables.is_empty() {
+            return Ok(());
+        }
+        for s in self.slots.iter_mut() {
+            for (p, d, since) in s
+                .live
+                .iter_mut()
+                .map(|l| (&l.plan, &mut l.dirty, &mut l.since))
+                .chain(
+                    s.next
+                        .iter_mut()
+                        .map(|n| (&n.plan, &mut n.dirty, &mut n.since)),
+                )
+            {
+                let reads = p.tables.iter().any(|t| xa.other_tables.contains(t))
+                    || p.cascades.iter().any(|c| {
+                        xa.other_tables
+                            .contains(&(c.parent.schema.clone(), c.parent.name.clone()))
+                    });
+                if reads {
+                    warn!(view = %s.name, xid, "a view defined while this XA transaction was prepared reads a table whose rows were dropped; rebuilding it");
+                    d.rebuild = true;
+                    d.all = true;
+                    since.get_or_insert_with(|| xa.start.to_position());
+                }
+            }
+        }
+        self.first_dirty.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- flush
+
+    /// The leadership gates (review A-06 condition 3, lv-super ruling 1): one `watch` borrow — an
+    /// atomic read, no allocation, no round trip — asked before any *new* work is issued and never
+    /// per binlog event: the flush entry, the position save, the state-row writes, and a failed
+    /// metadata statement. `true` means nothing new may start here: this instance is either the
+    /// replaced one (`Fenced`, which ends the loop with the fatal error naming both epochs) or the
+    /// one that cannot prove its lease right now (`Uncertain`, which an answered beat restores).
+    ///
+    /// The refresh supervisor's write ops are gated by the same state, through
+    /// [`supervisor::LeaderGate`]; `leader_hold` is what keeps the loop off a closed gate.
+    pub(super) fn leader_holds_writes(&self) -> bool {
+        leader_holds(&self.leader_state)
+    }
+
+    /// Waits until the transactions read from the binlog are visible to readers: binlog events
+    /// are shipped before the engine commit completes.
+    pub(super) fn exact_fence(&self) -> bool {
+        (self.flavor.is_mysql_family() && self.last_gtid.is_some())
+            || self.snapshot_fence == Some(true)
+            || self.commit_fence == Some(true)
+    }
+
+    /// `false`: the last transaction read is not visible yet (a wait timed out), so nothing
+    /// may be read from the sources now.
+    ///
+    /// The mechanisms are the flavor's (`mysql::gtid_wait`, `maria::snapshot_position`,
+    /// `mysql::commit_order`); the engine keeps only the caches (`snapshot_fence`,
+    /// `snapshot_watermark`, `commit_fence`, `commit_fenced`), the retry policy (`retry_src`) and
+    /// the `LAZYVIEW_VISIBILITY_DELAY_MS` fallback. Which mechanism is a fence at all is the
+    /// flavor's answer too: `snapshot_watermark` says whether waiting on the consistent-snapshot
+    /// position proves anything (`Flavor::snapshot_position_is_watermark`).
+    pub(super) async fn fence(&mut self) -> bool {
+        // Read endpoint (PR G §3.1): the one wait of the flush is the executed **set** at the
+        // operator's bound, on the read connection (visibility is a server property: one wait
+        // covers every read of the flush, the supervised pool included — it shares the
+        // endpoint). The timing fallbacks below (`LAZYVIEW_VISIBILITY_DELAY_MS`, the commit-
+        // order row, the snapshot wait) are writer-node mechanisms and are NEVER taken for a
+        // reader: a failed wait fails the reads of this flush (everything stays buffered for
+        // the next one), it never answers from rows the reader has not applied.
+        if self.read_role.is_some() {
+            let t = read_wait_target(
+                true,
+                self.executed_gtid_text().as_deref(),
+                self.last_gtid.as_deref(),
+            );
+            let Some(g) = t else { return true };
+            match self.read_wait_on(&g).await {
+                Ok(()) => return true,
+                Err(e) => {
+                    if binlog::is_transient(&e) {
+                        self.heal_src().await;
+                    }
+                    warn!("read endpoint not caught up: {e:#}");
+                    return false;
+                }
+            }
+        }
+        // MySQL / Percona with GTIDs: `WAIT_FOR_EXECUTED_GTID_SET` (see `mysql::gtid_wait`) on
+        // the whole tracked set, not just the last transaction read (ruling 7): on a
+        // multi-source topology (Galera, PXC, GR) the node must execute transactions of many
+        // source ids, and waiting on only the last one approves reads that still miss others.
+        // The set renders once per flush (the text is cached until the next merge).
+        if self.flavor.is_mysql_family() {
+            let target = self.executed_gtid_text().or_else(|| self.last_gtid.clone());
+            if let Some(g) = target {
+                let r = mysql::gtid_wait(&mut self.src, &g).await;
+                self.metrics.beat();
+                match r {
+                    // 0: executed; 1: timed out.
+                    Ok(Some(Some(0))) => return true,
+                    Ok(Some(Some(_))) => {
+                        warn!("transaction not visible after 5 s (WAIT_FOR_EXECUTED_GTID_SET timed out); retrying");
+                        return false;
+                    }
+                    Ok(_) => debug!("gtid fence returned NULL"),
+                    Err(e) => {
+                        debug!("gtid fence unavailable: {e}");
+                        if binlog::is_transient(&e) {
+                            self.heal_src().await;
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        // The consistent-snapshot wait (`maria::snapshot_position` behind `visible_upto`) is a
+        // fence only where the reported position is a committed-transaction watermark
+        // (`snapshot_watermark`, the flavor's answer): MariaDB's is. The MySQL family reports its
+        // raw binlog write position, which has already passed transactions still in flight that
+        // the snapshot itself cannot read (Percona Server 8.4: the position advanced past an
+        // in-flight update whose row the snapshot still showed as old), so waiting on it would
+        // approve a stale read. Those flavors take the GTID wait above and the commit-order row
+        // below; a server that reports no position at all (MySQL Community) rules itself out.
+        if self.snapshot_watermark && self.snapshot_fence != Some(false) && self.boundary.is_some()
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut pause = Duration::from_millis(1);
+            loop {
+                match self.visible_upto().await {
+                    Ok(Some(p)) => {
+                        self.snapshot_fence = Some(true);
+                        if p >= self.boundary.to_position() {
+                            return true;
+                        }
+                        if Instant::now() >= deadline {
+                            warn!("transaction not visible after 5 s (consistent snapshot behind the binlog position read); retrying");
+                            return false;
+                        }
+                        self.metrics.beat();
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(Duration::from_millis(50));
+                    }
+                    Ok(None) => {
+                        debug!("no binlog snapshot position; using LAZYVIEW_VISIBILITY_DELAY_MS");
+                        self.snapshot_fence = Some(false);
+                        break;
+                    }
+                    Err(e) => {
+                        debug!("snapshot fence unavailable: {e:#}");
+                        if binlog::is_transient(&e) {
+                            self.heal_src().await;
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // The commit-order fence (`mysql::commit_order`, through `src/fence.rs` which only that
+        // file calls): one row of our own, committed after every transaction read. It runs
+        // whenever the consistent-snapshot wait is not the fence in force: the flavor says its
+        // position is no watermark (the MySQL family), or the server ruled itself out by
+        // reporting none. It is a WRITER-side mechanism: on a read-only node (the role probe of
+        // `mysql::read_node`, asked once per connection) the row could not be written — the
+        // wait then falls through to the visibility delay exactly as on a server that rules the
+        // mechanism out, and with GTIDs on the wait above already returned. The engine keeps
+        // only the caches and the `LAZYVIEW_VISIBILITY_DELAY_MS` fallback.
+        if (self.snapshot_fence == Some(false) || !self.snapshot_watermark)
+            && self.boundary.is_some()
+        {
+            if self.read_node.is_none() {
+                self.read_node = mysql::read_node(&mut self.src).await.ok();
+            }
+            if self.read_node != Some(true) {
+                let mut state = FenceState {
+                    snapshot: self.snapshot_fence,
+                    commit_order: self.commit_fence,
+                    committed: self.commit_fenced.clone(),
+                };
+                let fallback = self.fallback_wait();
+                let mut report = crate::source::FenceReport::default();
+                match mysql::commit_order(
+                    &mut self.src,
+                    &self.boundary.to_position(),
+                    &self.cfg.instance_id,
+                    &fallback,
+                    &mut state,
+                    &mut report,
+                    &mut || self.metrics.beat(),
+                )
+                .await
+                {
+                    Ok(mysql::CommitStep::Written) => {
+                        self.keep_fence_state(state);
+                        if let Some(w) = report.fence_warn {
+                            self.warn_fence(w);
+                        }
+                        return true;
+                    }
+                    Ok(mysql::CommitStep::RuledOut) => {
+                        self.keep_fence_state(state);
+                        if let Some(w) = report.fence_warn {
+                            self.warn_fence(w);
+                        }
+                    }
+                    Err(e) => {
+                        self.keep_fence_state(state);
+                        if binlog::is_transient(&e) {
+                            self.heal_src().await;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        if !self.cfg.visibility_delay.is_zero() {
+            tokio::time::sleep(self.cfg.visibility_delay).await;
+        }
+        true
+    }
+
+    /// The binlog position up to which every transaction is visible, from a consistent
+    /// snapshot (`None`: the server does not report one, e.g. MySQL Community).
+    pub(super) async fn visible_upto(&mut self) -> Result<Option<Position>> {
+        // A transient failure here used to end the flush's exact fence: repeat the whole read
+        // (the boundary shape of `retry_src`), and let the caller fall back to the visibility
+        // delay only once the tries are spent.
+        let fail = self.cfg.test_fail_snapshot;
+        retry_src(
+            &self.metrics,
+            "reading the binlog snapshot position",
+            &mut self.src,
+            &self.query_opts,
+            self.cfg.lock_wait_s,
+            |try_no, src| Box::pin(crate::source::maria::snapshot_position(src, fail, try_no)),
+        )
+        .await
+    }
+
+    /// Writes the commit-order caches back after one wait: the engine owns
+    /// them, the source only reads and updates them for one wait.
+    pub(super) fn keep_fence_state(&mut self, state: FenceState) {
+        self.snapshot_fence = state.snapshot;
+        self.commit_fence = state.commit_order;
+        self.commit_fenced = state.committed;
+    }
+
+    /// The fallback wait as the WARN names it: the configured `LAZYVIEW_VISIBILITY_DELAY_MS`.
+    pub(super) fn fallback_wait(&self) -> String {
+        match self.cfg.visibility_delay.as_millis() {
+            0 => "waits LAZYVIEW_VISIBILITY_DELAY_MS (0 ms: no wait) instead".to_string(),
+            ms => format!("waits LAZYVIEW_VISIBILITY_DELAY_MS ({ms} ms) instead"),
+        }
+    }
+
+    /// Logs a commit-fence WARN once per engine (one engine per process).
+    pub(super) fn warn_fence(&mut self, what: impl std::fmt::Display) {
+        if !std::mem::replace(&mut self.fence_warned, true) {
+            warn!("{what}");
+        }
+    }
+
+    /// Saves the position replay must restart from: never past a change still pending (see
+    /// [`Self::pending_floor`]) or an open prepared XA transaction (its rows must be re-read
+    /// after a restart to be applied at XA COMMIT), unless that one stayed unresolved for
+    /// longer than [`XA_PIN_MAX`]. The boundary is a real resume point (`Cursor::is_some`), so
+    /// it needs no guard here; [`meta::load_position`] is the one place that can hand back no
+    /// cursor at all (nothing saved yet, or a row of an older build).
+    /// The consumed set as the flavor's canonical `[g=…]` text, rendered only when a merge has
+    /// changed it (ruling 6: once per flush where a cursor is persisted or compared, never on
+    /// the event path); `None` until the reader has consumed a GTID — a pre-GTID cursor text,
+    /// byte for byte. `None` for the whole run too when the seed's claim could not be proven
+    /// (`gtid_seed_unproven`): an unproven set must ride no save and anchor no dump.
+    pub(super) fn executed_gtid_text(&mut self) -> Option<String> {
+        if self.executed_dirty {
+            self.executed_text = if self.executed.is_empty() || self.gtid_seed_unproven {
+                None
+            } else {
+                Some(source::render_set(self.flavor, &self.executed))
+            };
+            self.executed_dirty = false;
+        }
+        self.executed_text.clone()
+    }
+}
+
+#[cfg(test)]
+pub(super) mod lock_task_tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::connect::role_dsn_tests::*;
+    use crate::engine::connect::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::plan::tests::*;
+    use crate::engine::plan::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::routes::tests::*;
+    use crate::engine::routes::*;
+    use crate::engine::slots::tests::*;
+    use crate::engine::slots::*;
+    use crate::engine::startup::managed_service_tests::*;
+    use crate::engine::startup::*;
+    use crate::engine::state::tests::*;
+    use crate::engine::state::*;
+    use crate::engine::stream::clock_tests::*;
+    use crate::engine::stream::tests::*;
+    use crate::engine::stream::*;
+    use crate::engine::*;
+    use crate::supervisor::LeaderGate;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// One scripted answer of the lock session's beat.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Script {
+        /// Answered, and the lock is still ours.
+        Held,
+        /// Answered, and another session holds the lock now.
+        Taken,
+        /// No answer within the beat's bound: the session is gone and `rejoin` is due.
+        Lost,
+        /// The beat panics: a bug in the task, with the lock still ours.
+        Panic,
+        /// No answer yet: the beat is still waiting on a link that says nothing (the real beat's
+        /// bound has not run out). The task stays in it until the run ends.
+        Silent,
+    }
+
+    /// What a rejoin after a lost session answers.
+    #[derive(Debug, Clone)]
+    pub(crate) enum Rejoin {
+        /// The lock server cannot be reached (a transient error): the beat is retried, the
+        /// instance keeps its lock for now.
+        Away,
+        /// The lock is held elsewhere or the epoch moved: this instance is the replaced one.
+        Replaced(&'static str),
+        /// The lock and the same epoch came back: still the leader.
+        Held,
+    }
+
+    /// `Active` with a proof no test outlives: the gates read the clock now, and a test that only
+    /// means "the answered leader" must not depend on how fast the runner reaches its assert. The
+    /// lock task replaces it with its own proof at its first answered beat.
+    pub(crate) fn proven() -> LeaderState {
+        LeaderState::active(tokio::time::Instant::now(), Duration::from_secs(3600))
+    }
+
+    /// What a published state says, without the deadline an `Active` carries.
+    pub(crate) fn verdict(s: &LeaderState) -> &'static str {
+        match s {
+            LeaderState::Active { .. } => "active",
+            LeaderState::Uncertain => "uncertain",
+            LeaderState::Fenced(_) => "fenced",
+        }
+    }
+
+    pub(crate) fn verdicts(states: &[LeaderState]) -> Vec<&'static str> {
+        states.iter().map(verdict).collect()
+    }
+
+    /// The [`LockBeat`] seam driven by a script: the lock task's whole state machine, with no
+    /// server behind it.
+    pub(crate) struct Scripted {
+        beats: VecDeque<Script>,
+        rejoins: VecDeque<Rejoin>,
+        /// Closed when the script is through — the way the engine's drop ends the task.
+        stop: Option<watch::Sender<bool>>,
+        beats_done: Arc<AtomicUsize>,
+        rejoins_done: Arc<AtomicUsize>,
+        /// What the write gates read, for the record of the release.
+        gate: watch::Receiver<LeaderState>,
+        /// Filled when the session is dropped: the moment the named lock is released.
+        released: Arc<std::sync::Mutex<Option<Released>>>,
+    }
+
+    /// The release of the named lock, seen from the session's side: when it was dropped and what
+    /// stood around it. The log has no line for it (a lock goes with its session), so the tests
+    /// read it here.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Released {
+        /// The engine had said its loop is over (the script's stop) before the session went.
+        after_stop: bool,
+        /// What the write gates read as the session went.
+        gate: LeaderState,
+    }
+
+    impl Drop for Scripted {
+        fn drop(&mut self) {
+            *self.released.lock().unwrap() = Some(Released {
+                after_stop: self.stop.is_none(),
+                gate: self.gate.borrow().clone(),
+            });
+        }
+    }
+
+    impl LockBeat for Scripted {
+        async fn beat(&mut self) -> Result<Beat> {
+            self.beats_done.fetch_add(1, Ordering::Relaxed);
+            match self.beats.pop_front() {
+                None => {
+                    drop(self.stop.take());
+                    Ok(Beat::Held)
+                }
+                Some(Script::Held) => Ok(Beat::Held),
+                Some(Script::Taken) => Ok(Beat::Taken(
+                    "another session holds the leadership lock `lazyview:7` while we hold epoch 2"
+                        .to_string(),
+                )),
+                Some(Script::Lost) => Err(anyhow!(
+                    "the lock session did not answer a beat within 20 ms"
+                )),
+                Some(Script::Panic) => panic!("a bug in the lock's beat"),
+                Some(Script::Silent) => std::future::pending().await,
+            }
+        }
+
+        async fn rejoin(&mut self) -> Result<()> {
+            self.rejoins_done.fetch_add(1, Ordering::Relaxed);
+            match self.rejoins.pop_front() {
+                None => Ok(()),
+                Some(Rejoin::Away) => Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "the lock server is away",
+                ))),
+                Some(Rejoin::Replaced(why)) => Err(anyhow!(why)),
+                Some(Rejoin::Held) => Ok(()),
+            }
+        }
+    }
+
+    /// The [`WriteFence`] seam: counts the times the lock task asked for the writes in flight to be
+    /// ended, and says that no server confirmed any of them gone (which is what a fence that has to
+    /// park its ids looks like to the caller).
+    pub(crate) struct ScriptedFence {
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl WriteFence for ScriptedFence {
+        async fn stop_writes(&self) -> usize {
+            self.stops.fetch_add(1, Ordering::Relaxed) + 1
+        }
+    }
+
+    pub(crate) struct Run {
+        state: LeaderState,
+        metrics: Arc<Metrics>,
+        beats: usize,
+        rejoins: usize,
+        /// Times the lock task asked for the in-flight writes to be ended.
+        fences: usize,
+        /// Every state the task published, in order (the final one is `state`).
+        published: Vec<LeaderState>,
+        /// When the session, and the named lock with it, went.
+        released: Released,
+    }
+
+    /// Runs the lock task over a script and reports what it left behind. The task ends by itself
+    /// when it fences, and with the script otherwise (the driver closes the stop channel), so a
+    /// run that needs neither would hang and fails on the bound below instead.
+    ///
+    /// The runtime's clock starts paused (#375), which is what makes a script mean what it says:
+    /// every `sleep(heartbeat)` in [`run_lock_beat`] advances the clock by exactly one period and
+    /// costs no wall time, so `last_ok.elapsed()` can only ever be a whole number of periods and
+    /// one `Script::Lost` can never be measured as two unanswered beats however loaded the runner
+    /// is. The 5 s bound below is virtual time on that clock, so a run that never ends fails on
+    /// it rather than hanging. `tokio`'s `test-util` (Cargo.toml's `[dev-dependencies]`) is what
+    /// the paused clock needs; it reaches no release build.
+    pub(crate) fn drive(beats: &[Script], rejoins: &[Rejoin]) -> Run {
+        drive_signalled(beats, rejoins, false)
+    }
+
+    /// [`drive`], with the process's shutdown signal raised before the task's first beat when
+    /// `shutdown` is set (the shape of a stop that arrives while the engine is still writing, #438).
+    pub(crate) fn drive_signalled(beats: &[Script], rejoins: &[Rejoin], shutdown: bool) -> Run {
+        drive_on(beats, rejoins, shutdown, |d| d)
+    }
+
+    /// The same script one layer down, as a [`coord::LockBackend`]: the run then goes through the
+    /// engine's own [`LockSessionBeat`] and [`coord::LockSession`], the composition every backend's
+    /// session is beaten by — the MySQL named lock, and the control store's PostgreSQL advisory
+    /// lock once it is wired in (#444) — with no server behind it.
+    pub(crate) struct Backend(Scripted);
+
+    impl coord::LockBackend for Backend {
+        type Session = ();
+
+        fn lease_statements(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        async fn open(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn try_hold(&mut self, _: &mut ()) -> Result<coord::Take> {
+            Ok(coord::Take::Held)
+        }
+
+        async fn beat(&mut self, _: &mut ()) -> Result<bool> {
+            Ok(matches!(self.0.beat().await?, Beat::Held))
+        }
+
+        async fn rejoin(&mut self, _: &mut (), _: &coord::Leadership, _: &str) -> Result<()> {
+            self.0.rejoin().await
+        }
+    }
+
+    /// [`drive_signalled`] through a lock session on the scripted [`Backend`].
+    pub(crate) fn drive_session(beats: &[Script], shutdown: bool) -> Run {
+        drive_on(beats, &[], shutdown, |d| LockSessionBeat {
+            session: coord::LockSession::held(
+                Backend(d),
+                (),
+                Duration::from_millis(20),
+                coord::Leadership {
+                    lock_name: "lazyview:7".to_string(),
+                    epoch: 2,
+                },
+            ),
+            instance_id: "i7".to_string(),
+            epoch: 2,
+            lock_name: "lazyview:7".to_string(),
+        })
+    }
+
+    pub(crate) fn drive_on<D: LockBeat + 'static>(
+        beats: &[Script],
+        rejoins: &[Rejoin],
+        shutdown: bool,
+        wrap: impl FnOnce(Scripted) -> D,
+    ) -> Run {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (beats_done, rejoins_done) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (tx, rx) = watch::channel(proven());
+        let released = Arc::new(std::sync::Mutex::new(None));
+        let d = Scripted {
+            beats: beats.iter().copied().collect(),
+            rejoins: rejoins.iter().cloned().collect(),
+            stop: Some(stop_tx),
+            beats_done: beats_done.clone(),
+            rejoins_done: rejoins_done.clone(),
+            gate: rx.clone(),
+            released: released.clone(),
+        };
+        let metrics = Arc::new(Metrics::default());
+        let (sd, sd_rx) = watch::channel(false);
+        if shutdown {
+            sd.send(true).expect("the task's receiver is alive");
+        }
+        let stops = Arc::new(AtomicUsize::new(0));
+        let published = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let ended = rt
+            .block_on(async {
+                // The history of what the task published: the last value of a `watch` says nothing
+                // about the states the gates stood closed in between.
+                let rec = {
+                    let published = published.clone();
+                    let mut rec = tx.subscribe();
+                    tokio::spawn(async move {
+                        while rec.changed().await.is_ok() {
+                            published
+                                .lock()
+                                .unwrap()
+                                .push(rec.borrow_and_update().clone());
+                        }
+                    })
+                };
+                let r = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    run_lock_beat(
+                        wrap(d),
+                        Duration::from_millis(5),
+                        metrics.clone(),
+                        tx,
+                        Arc::new(ScriptedFence {
+                            stops: stops.clone(),
+                        }),
+                        sd_rx,
+                        stop_rx,
+                    ),
+                )
+                .await;
+                // The recorder ends with the sender; give it its last look before the runtime
+                // goes, so a state published on the way out is not missed.
+                let _ = tokio::time::timeout(Duration::from_millis(100), rec).await;
+                r
+            })
+            .is_ok();
+        assert!(
+            ended,
+            "the lock task must end: fenced, or with the script and its stop"
+        );
+        let state = (*rx.borrow()).clone();
+        let states = std::mem::take(&mut *published.lock().unwrap());
+        let released = released.lock().unwrap().take();
+        Run {
+            state,
+            metrics,
+            beats: beats_done.load(Ordering::Relaxed),
+            rejoins: rejoins_done.load(Ordering::Relaxed),
+            fences: stops.load(Ordering::Relaxed),
+            published: states,
+            released: released.expect("the task's end drops the session"),
+        }
+    }
+
+    /// The guard every run above rests on: the beat loop reads a clock the script moves, not the
+    /// runner's. Five hundred periods of beat time pass in no wall time at all — the margin below
+    /// is one second of the runner's time for 2.5 s of beat time, which no busy CI runner can eat.
+    /// Drop `start_paused` from [`drive`] and this is the test that says so before a scripted
+    /// `Script::Lost` starts meaning "however long the scheduler got round in" (#375).
+    #[test]
+    pub(crate) fn the_beat_clock_is_the_scripts_not_the_runners() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let wall = std::time::Instant::now();
+        let (beat_time, wall_time) = rt.block_on(async {
+            let before = tokio::time::Instant::now();
+            tokio::time::sleep(500 * Duration::from_millis(5)).await;
+            (before.elapsed(), wall.elapsed())
+        });
+        assert!(
+            beat_time >= Duration::from_secs(2),
+            "the beat clock must move with the beats: {beat_time:?} of beat time, {wall_time:?} \
+             of wall time"
+        );
+        assert!(
+            wall_time < Duration::from_secs(1),
+            "{wall_time:?} of wall time for {beat_time:?} of beat time: the clock is the runner's, \
+             not the script's, and how far one beat is worth depends on how loaded the machine is"
+        );
+    }
+
+    /// A healthy instance: every beat answered, the state stays `Active`, the beat clock moves,
+    /// and nothing is counted as a failure.
+    #[test]
+    pub(crate) fn a_beat_answers_and_we_stay_the_leader() {
+        let r = drive(&[Script::Held, Script::Held, Script::Held], &[]);
+        assert_eq!(verdict(&r.state), "active");
+        assert_eq!(
+            r.beats, 4,
+            "the script's three beats, plus the one that finds it through and ends the task"
+        );
+        assert_eq!(r.rejoins, 0, "no rejoin without a lost session");
+        assert_eq!(Metrics::get(&r.metrics.leader_beat_failures), 0);
+        assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
+        assert!(
+            Metrics::get(&r.metrics.gauges.leader_last_beat_ok) > 0,
+            "the beat marks the lock's own clock"
+        );
+    }
+
+    /// #438: the shutdown signal does not end the lock task. The engine still writes after it — the
+    /// start's forced save, the final flush, the cursor save at shutdown — and a session dropped at
+    /// the signal released the lock to an instance that bumped the epoch under a leader with writes
+    /// to go: CI's `selftest_engines_answer_on_the_ports_they_report` (percona84, seed 122290864469)
+    /// stopped engine #0 while it was still starting, engine #2 took the lock with its first
+    /// `GET_LOCK` (no "standing by"), and engine #0's save read the epoch it no longer owned. In a
+    /// rolling restart the same release lets a standby write the targets beside a leader whose
+    /// final flush is still running. The task beats on through the signal and ends only with
+    /// `stop`, the engine's word that its last write is done. The same holds through a lock
+    /// session on any backend (#444), the way the engine beats one.
+    #[test]
+    pub(crate) fn the_shutdown_signal_keeps_the_lock_until_the_engine_has_written_its_last() {
+        let script = [Script::Held, Script::Held, Script::Held];
+        for (via, r) in [
+            ("the beat seam", drive_signalled(&script, &[], true)),
+            ("a lock session", drive_session(&script, true)),
+        ] {
+            assert!(
+                r.released.after_stop,
+                "{via}: the session, and the named lock with it, went before the engine's stop: \
+                 {:?}",
+                r.released
+            );
+            assert_eq!(
+                r.beats, 4,
+                "{via}: the lock session must be beaten through the shutdown signal until the \
+                 engine's stop (three scripted beats and the one that ends the script); a task \
+                 that returned at the signal dropped the session, and the named lock with it"
+            );
+            assert!(
+                matches!(r.state, LeaderState::Active { .. }),
+                "{via}: nothing was taken from us: {:?}",
+                r.state
+            );
+            assert_eq!(r.fences, 0, "{via}: and nothing was fenced");
+        }
+    }
+
+    /// The beat task's one way out that leaves the engine running: a panic in the task. It keeps
+    /// the order a takeover keeps — the gates close, the writes in flight are ended, and only then
+    /// does the session go — so the lock is never free while this instance can still write. The
+    /// state is `Fenced`, so the engine stops at its next check with the panic named. The same
+    /// holds for a panic inside a lock session's backend (#444), the way the engine beats one.
+    #[test]
+    pub(crate) fn a_panic_in_the_lock_task_closes_the_gates_and_ends_the_writes_before_the_lock_goes(
+    ) {
+        let script = [Script::Held, Script::Panic];
+        for (via, r) in [
+            ("the beat seam", drive(&script, &[])),
+            ("a lock session", drive_session(&script, false)),
+        ] {
+            let why = match &r.state {
+                LeaderState::Fenced(why) => why.clone(),
+                other => {
+                    panic!("{via}: a panicked lock task must leave the gates closed for good: {other:?}")
+                }
+            };
+            assert!(
+                why.contains("panicked") && why.contains("a bug in the lock's beat"),
+                "{via}: the engine's fatal error names the panic: {why}"
+            );
+            assert_eq!(
+                r.fences, 1,
+                "{via}: the writes in flight are ended before the lock goes"
+            );
+            assert!(
+                matches!(r.released.gate, LeaderState::Fenced(_)),
+                "{via}: the session went while the gates still read {:?}: a free lock under an \
+                 engine that still writes",
+                r.released.gate
+            );
+            assert_eq!(r.beats, 2, "{via}");
+        }
+    }
+
+    /// The beat answers and the lock is someone else's: fenced at once, counted, and the reason
+    /// names the lock and our epoch for the log and the engine's fatal error.
+    #[test]
+    pub(crate) fn a_beat_that_says_the_lock_is_taken_elsewhere_fences_us() {
+        let r = drive(&[Script::Held, Script::Taken], &[]);
+        let why = match &r.state {
+            LeaderState::Fenced(why) => why.clone(),
+            other => panic!("expected Fenced, got {other:?}"),
+        };
+        assert!(
+            why.contains("lazyview:7") && why.contains("epoch 2"),
+            "{why}"
+        );
+        assert_eq!(Metrics::get(&r.metrics.leader_fenced), 1);
+        assert_eq!(r.beats, 2, "the task stops beating once it has fenced us");
+        assert_eq!(
+            r.rejoins, 0,
+            "an answered beat that says `taken` needs no rejoin"
+        );
+    }
+
+    /// The gate every write of this instance asks — the flush, the state row, the position save, the
+    /// swap, the shadow DDL and every chunk of a build's fill (`mv::fill`'s `hold`) — is this one
+    /// predicate. Its truth table belongs here rather than in a chaos run that may never have a build
+    /// due: only an answered, held lease writes. `Uncertain` closes the same gates as `Fenced` (the
+    /// lease may be running out under us and another instance may take the lock at any moment), and
+    /// the way back is the beat that answers. #265's fill gate is this predicate asked per chunk, so
+    /// what it refuses and what it allows is decided here.
+    #[test]
+    pub(crate) fn the_leadership_gate_closes_on_anything_but_an_answered_lease() {
+        let (tx, rx) = watch::channel(proven());
+        assert!(!leader_holds(&rx), "the answered leader writes");
+        tx.send_replace(LeaderState::Uncertain);
+        assert!(
+            leader_holds(&rx),
+            "a lease nobody answered for two beats starts no new write"
+        );
+        tx.send_replace(LeaderState::Fenced("epoch 3 > 2".into()));
+        assert!(leader_holds(&rx), "the replaced instance writes nothing");
+        tx.send_replace(proven());
+        assert!(
+            !leader_holds(&rx),
+            "and the beat that answers opens the gate again"
+        );
+        tx.send_replace(LeaderState::Active {
+            until: tokio::time::Instant::now(),
+        });
+        assert!(
+            leader_holds(&rx),
+            "an answer two periods old proves nothing, whatever the lock task last said (#472)"
+        );
+    }
+
+    /// #472: a frozen process — `SIGSTOP`, a paused VM, a host whose plug was pulled — wakes with
+    /// every task runnable at once, and the scheduler picks which of them runs first. The flush can
+    /// ask its gate before the lock task has said a word about the time that passed, so the gate
+    /// cannot wait for the task to say it: two periods without an answered beat close it on the
+    /// clock alone (ruling 1). On the paused clock: the first beat answers, the clock jumps far past
+    /// the lease in one step (the freeze), and the beat after the wake has not been answered yet.
+    /// While the task's last word is still `Active`, both gates — the engine's and the refresh
+    /// supervisor's — must already refuse.
+    #[test]
+    pub(crate) fn a_woken_instance_writes_nothing_before_its_lock_task_has_spoken() {
+        let heartbeat = Duration::from_millis(5);
+        let (tx, rx) = watch::channel(proven());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (_signal, signal_rx) = watch::channel(false);
+        let beats = Arc::new(AtomicUsize::new(0));
+        let d = Scripted {
+            beats: [Script::Held, Script::Silent].into_iter().collect(),
+            rejoins: VecDeque::new(),
+            stop: Some(stop_tx),
+            beats_done: beats.clone(),
+            rejoins_done: Arc::new(AtomicUsize::new(0)),
+            gate: rx.clone(),
+            released: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _task = tokio::spawn(run_lock_beat(
+                d,
+                heartbeat,
+                Arc::new(Metrics::default()),
+                tx,
+                Arc::new(ScriptedFence {
+                    stops: Arc::new(AtomicUsize::new(0)),
+                }),
+                signal_rx,
+                stop_rx,
+            ));
+            tokio::task::yield_now().await;
+            assert_eq!(beats.load(Ordering::Relaxed), 1, "the first beat ran");
+            assert!(!leader_holds(&rx), "the answered leader writes");
+            // The freeze: M2's lease is four beats; the clock moves over forty in one step.
+            tokio::time::advance(40 * heartbeat).await;
+            assert!(
+                matches!(*rx.borrow(), LeaderState::Active { .. }),
+                "the premise: the lock task has not spoken since the wake, its last word stands: \
+                 {:?}",
+                *rx.borrow()
+            );
+            assert!(
+                leader_holds(&rx),
+                "a woken instance passed its write gate on a beat answered {:?} ago — far past the \
+                 lease another instance has taken the lock on — because its lock task had not run \
+                 yet: the flush, the state rows and the position save all start from here",
+                40 * heartbeat
+            );
+            let gate = LeaderWriteGate { state: rx.clone() };
+            let e = gate
+                .check("items")
+                .expect_err("the supervisor's write ops ask the same proof");
+            assert!(e.to_string().contains("leadership lock"), "{e}");
+        });
+    }
+
+    /// Our own gate refusing is not a peer that does not answer, and the difference is policy, not
+    /// wording: a hold leaves `Lag::failures` alone (which reports a target down at
+    /// `LAG_MAX_FAILURES`), so a fenced instance cannot report every healthy target it maintains down.
+    /// The match is by these words, so the messages that stop a build or a fill are built by the one
+    /// function that says them ([`crate::mv::fill_hold`], and the build task's own refusal) and are
+    /// asserted against them HERE: a rewording that drops the words fails a unit test, not the next
+    /// run whose lagging target gets blamed for its own engine's fence.
+    #[test]
+    pub(crate) fn our_own_refusal_is_not_reported_as_a_peer_that_does_not_answer() {
+        for msg in [
+            crate::mv::fill_hold("w_x", "is left to the instance that holds the lock"),
+            crate::mv::fill_hold("w_x", "stopped after 4096 row(s)"),
+            anyhow::anyhow!(
+                "{LEADER_HOLD_WORDS}; the build of `w_x` is left to the instance that holds the lock"
+            ),
+        ] {
+            assert!(is_leader_hold(&msg), "a gate refusal must read as a hold: {msg}");
+        }
+        for msg in [
+            anyhow::anyhow!("connect to t1 timed out after 2000 ms"),
+            anyhow::anyhow!("the lock session is gone; rejoin before beating it"),
+            anyhow::anyhow!("the leadership lock has not answered a beat"),
+        ] {
+            assert!(!is_leader_hold(&msg), "{msg} is not our gate saying no");
+        }
+    }
+
+    /// A session that dies and comes back with the same epoch (a GC pause, a proxy blip): the
+    /// instance keeps leading, with the failure counted and no fence — the case condition 2 is
+    /// about, and the reason the beats are not run from the binlog loop.
+    #[test]
+    pub(crate) fn a_lost_session_rejoined_on_the_same_epoch_keeps_us_active() {
+        let r = drive(&[Script::Held, Script::Lost, Script::Held], &[Rejoin::Held]);
+        assert_eq!(verdict(&r.state), "active");
+        assert_eq!(Metrics::get(&r.metrics.leader_beat_failures), 1);
+        assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
+        assert_eq!(r.rejoins, 1);
+        assert_eq!(
+            r.beats, 4,
+            "the third beat answers: the same epoch, still the leader"
+        );
+    }
+
+    /// A rejoin that finds another instance holding the lock (or the epoch moved while we were
+    /// away): this one is the replaced one, and it is fenced on the spot.
+    #[test]
+    pub(crate) fn a_rejoin_that_finds_the_lock_gone_elsewhere_fences_us() {
+        let r = drive(
+            &[Script::Held, Script::Lost],
+            &[Rejoin::Replaced(
+                "another lazyview instance took over while disconnected (epoch Some(3), ours 2); stopping",
+            )],
+        );
+        let why = match &r.state {
+            LeaderState::Fenced(why) => why.clone(),
+            other => panic!("expected Fenced, got {other:?}"),
+        };
+        assert!(why.contains("epoch Some(3), ours 2"), "{why}");
+        assert_eq!(Metrics::get(&r.metrics.leader_fenced), 1);
+        assert_eq!(r.rejoins, 1);
+    }
+
+    /// A lock server that is simply away defers the rejoin, it does not fence anyone: our session
+    /// and its lease are the server's business, and a healthy instance with builds running must
+    /// never be ended by a network fault.
+    #[test]
+    pub(crate) fn a_lock_server_that_is_away_only_defers_the_rejoin() {
+        let r = drive(
+            &[Script::Held, Script::Lost, Script::Lost, Script::Held],
+            &[Rejoin::Away, Rejoin::Away, Rejoin::Held],
+        );
+        assert_eq!(
+            verdict(&r.state),
+            "active",
+            "an unreachable lock server is not a takeover"
+        );
+        assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
+        assert_eq!(
+            Metrics::get(&r.metrics.leader_beat_failures),
+            2,
+            "one count per beat that went unanswered, a deferred rejoin is not a second one"
+        );
+        assert_eq!(r.rejoins, 2);
+    }
+
+    /// Ruling 1: two periods without an answered beat close the write gates — `Uncertain`, which is
+    /// not a verdict — and the target writes this instance has already started are ended at once
+    /// rather than left to run out `LAZYVIEW_TARGET_TIMEOUT_MS`: the lease must not expire with one
+    /// of ours still running. The beat that answers opens the gates again, and an instance that
+    /// never lost the lock is never fenced.
+    #[test]
+    pub(crate) fn two_periods_without_an_answer_close_the_gates_and_fence_the_writes() {
+        let r = drive(
+            &[Script::Held, Script::Lost, Script::Lost, Script::Held],
+            &[Rejoin::Away, Rejoin::Away],
+        );
+        assert_eq!(
+            verdicts(&r.published),
+            ["uncertain", "active"],
+            "closed by two unanswered beats, opened by the beat that answered"
+        );
+        assert_eq!(verdict(&r.state), "active", "the lock was ours throughout");
+        assert_eq!(
+            Metrics::get(&r.metrics.leader_uncertain),
+            1,
+            "one entry per episode of uncertainty, not one per beat"
+        );
+        assert_eq!(
+            r.fences, 1,
+            "the writes in flight were ended as the gates closed, not when the beat came back"
+        );
+        assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
+        assert_eq!(r.rejoins, 2, "one per beat that could not be answered");
+    }
+
+    /// A single unanswered beat is not two: one blip and a rejoin on the same epoch never closes a
+    /// gate — the false alarm that would stall a healthy instance's refreshes (condition 2's worry,
+    /// now for the gates too).
+    #[test]
+    pub(crate) fn one_unanswered_beat_closes_nothing() {
+        let r = drive(&[Script::Held, Script::Lost, Script::Held], &[Rejoin::Held]);
+        assert_eq!(r.published, Vec::new(), "never left `Active`");
+        assert_eq!(verdict(&r.state), "active");
+        assert_eq!(Metrics::get(&r.metrics.leader_uncertain), 0);
+        assert_eq!(r.fences, 0, "nothing was in flight to end");
+    }
+
+    /// Ruling 1, the way back: the gates reopen on a rejoin that confirms the same epoch — the same
+    /// proof `Active` has always required, given after the gates were closed.
+    #[test]
+    pub(crate) fn a_rejoin_that_confirms_the_epoch_reopens_the_gates() {
+        let r = drive(
+            &[Script::Held, Script::Lost, Script::Lost, Script::Lost],
+            &[Rejoin::Away, Rejoin::Away, Rejoin::Held],
+        );
+        assert_eq!(
+            verdicts(&r.published),
+            ["uncertain", "active"],
+            "the confirmed rejoin, not the next beat, is what reopened them"
+        );
+        assert_eq!(Metrics::get(&r.metrics.leader_fenced), 0);
+        assert_eq!(Metrics::get(&r.metrics.leader_beat_failures), 3);
+    }
+
+    /// A replaced instance leaves no write of ours behind to commit after the replacement's: the
+    /// in-flight writes are fenced before the fatal state is published, on both ways out — the beat
+    /// that answers "someone else holds it", and the rejoin that finds the epoch moved.
+    #[test]
+    pub(crate) fn a_fenced_instance_ends_the_writes_it_started_before_it_exits() {
+        let r = drive(&[Script::Held, Script::Taken], &[]);
+        assert!(matches!(r.state, LeaderState::Fenced(_)), "{:?}", r.state);
+        assert_eq!(
+            r.fences, 1,
+            "quarantined through the zombie fence before the exit was published"
+        );
+        assert_eq!(r.published.len(), 1, "one publish: the fenced state itself");
+
+        let r = drive(
+            &[Script::Held, Script::Lost],
+            &[Rejoin::Replaced(
+                "another lazyview instance took over while disconnected (epoch Some(3), ours 2); stopping",
+            )],
+        );
+        assert!(matches!(r.state, LeaderState::Fenced(_)), "{:?}", r.state);
+        assert_eq!(r.fences, 1, "the same, on the rejoin's verdict");
+    }
+
+    /// The gate the refresh supervisor asks before issuing a write op: `Active` lets it through, and
+    /// both states that are not `Active` refuse it — `Uncertain` with the reason an operator needs
+    /// (the beat, not a takeover), `Fenced` with the epochs — and so does an `Active` whose proof
+    /// has run out, with `Uncertain`'s reason, before the lock task has said so (#472).
+    #[test]
+    pub(crate) fn the_write_gate_refuses_every_state_but_active() {
+        let (tx, rx) = watch::channel(proven());
+        let gate = LeaderWriteGate { state: rx };
+        gate.check("items").expect("the active instance writes");
+        for (closed, how) in [
+            (LeaderState::Uncertain, "uncertain"),
+            (
+                LeaderState::Active {
+                    until: tokio::time::Instant::now(),
+                },
+                "a proof run out",
+            ),
+        ] {
+            tx.send_replace(closed);
+            let e = gate.check("items").unwrap_err().to_string();
+            assert!(
+                e.contains("items")
+                    && e.contains("leadership lock")
+                    && e.contains("confirmed again"),
+                "{how}: {e}"
+            );
+        }
+        tx.send_replace(LeaderState::Fenced("epoch 3, ours 2".to_string()));
+        let e = gate.check("items").unwrap_err().to_string();
+        assert!(e.contains("epoch 3, ours 2"), "{e}");
+    }
+}
