@@ -2648,6 +2648,21 @@ struct Engine {
     /// file/pos rules answer alone, which is how a position this server never wrote is caught by
     /// the server's own dump error instead of being resumed over.
     gtid_seed_unproven: bool,
+    /// The replay window of a run that resumed from a saved position (#393): the source's binlog
+    /// end, read once at the start. The run before this one saved its position only after a
+    /// flush had written every target, so it may have left the targets of one view at different
+    /// points of the changes this run replays — a crash or a takeover between two targets'
+    /// writes, or a target behind whose outage the saved position waited for. Until the saved
+    /// position passes this mark, a read of the materialized rows ([`Self::read_materialized`])
+    /// asks every target of the view, not the first one that answers: a target ahead no longer
+    /// holds the rows through which the replay must find what a target behind still owes.
+    /// Cleared by the save that passes it ([`Self::persist_position`]); `None` on a fresh start
+    /// and a rebuild, where no table is resumed.
+    replay_until: Option<Position>,
+    /// `(view table, target)`: targets whose materialized rows did not answer a read inside the
+    /// replay window. Only that target's own rows could name what the replay owes it, so it is
+    /// not written by that refresh and is owed the whole view ([`Self::note_refresh`]).
+    replay_unread: Vec<(String, String)>,
     /// The read node role probe (`mysql::read_node`) of the node behind `src`: `Some(true)`
     /// makes the commit-order fence row — a writer-side mechanism — skip; visibility is then
     /// the GTID wait or the snapshot position. `None` until probed on this connection.
@@ -4144,6 +4159,8 @@ impl Engine {
             executed_dirty: false,
             gtid_seed_hiw: None,
             gtid_seed_unproven: false,
+            replay_until: None,
+            replay_unread: Vec::new(),
             read_node: None,
             stream_by_gtid: false,
             xa_orphan_reconnect: false,
@@ -4343,6 +4360,14 @@ impl Engine {
                     );
                 }
             }
+        }
+        // #393: what the run before this one applied lies between the saved position and the
+        // binlog end read here — it held the lock this run has now taken, and a replaced instance
+        // starts no write once its lock is unproven — so until the saved position passes it, the
+        // targets of one view may stand at different points of the replay (`replay_until`). One
+        // read per start; a rebuild resumes no table and has nothing to reconcile.
+        if !rebuild_all {
+            e.replay_until = Some(binlog::current_position(&mut e.src).await?);
         }
         if !identity.is_empty() {
             meta::save_identity(&mut e.meta, &e.cfg.instance_id, &identity).await?;
@@ -12707,6 +12732,7 @@ impl Engine {
                     .map(|(p, _)| (t.clone(), p))
             })
             .collect();
+        let unread = self.take_replay_unread(name);
         let s = &mut self.slots[i];
         if !s.idx_collided.is_empty() {
             s.idx_collided
@@ -12792,6 +12818,28 @@ impl Engine {
                     posted_all: false,
                 },
             );
+        }
+        // #393: a target whose rows did not answer inside the replay window owes what no key list
+        // can name — the run before may have left it behind the others, and only its own rows
+        // could say which units the replay still owes it. It is owed the whole view, the debt the
+        // bound's first stage hands a target ([`Self::lag_shed_to_build`]), paid by the same
+        // streamed catch-up build; it holds no key sets from here on.
+        let now = Instant::now();
+        for t in &unread {
+            if !owe_excluded_target(l, t, &RoundDebt::WholeView { posted: false }, &floor, now) {
+                continue;
+            }
+            if let Some(g) = l.lag.get_mut(t.as_str()) {
+                g.units = UnitSet::default();
+                g.partial.clear();
+                g.posted = UnitSet::default();
+                g.posted_partial = Vec::new();
+            }
+            warn!(view = %name, target = %t,
+                "this target's rows did not answer while the run replays changes the run before \
+                 it may have applied to the other targets only: which of its rows they touch only \
+                 its own rows can say, so it is owed the whole view, which the streamed catch-up \
+                 build fills");
         }
         // The kept keys change hands here, by the rule of [`hand_kept_keys`]: a target the bound
         // reported shed is handed nothing, and every other owed entry gets this refresh's sets both
@@ -13995,11 +14043,16 @@ impl Engine {
         self.derive_pending(plan, dirty).await?;
         let mut units = dirty.units.clone();
         let rebuild = dirty.rebuild;
+        // The targets the lookups read (#393): `targets`, or every target of the view inside the
+        // replay window of a resumed run. Which of them did not answer is this attempt's alone.
+        self.forget_replay_unread(table);
+        let wider = self.replay_consult(table, targets);
+        let consult = wider.as_deref().unwrap_or(targets);
         self.lookups(
             plan,
             layout,
             &dirty.images,
-            (targets, table),
+            (consult, table),
             (recent, since),
             &mut units,
         )
@@ -14008,7 +14061,7 @@ impl Engine {
             plan,
             layout,
             (&dirty.marks, &dirty.holds),
-            (targets, table),
+            (consult, table),
             &mut units,
         )
         .await?;
@@ -14016,10 +14069,11 @@ impl Engine {
             plan,
             layout,
             &dirty.name_pending,
-            (targets, table),
+            (consult, table),
             &mut units,
         )
         .await?;
+        failed.extend(self.replay_unread_failed(table, targets));
         work.ids_resolved = (units.len() - resolve.0) as u64;
         work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
         let partial = dirty.partial.clone();
@@ -14134,11 +14188,15 @@ impl Engine {
             self.derive_pending(plan, dirty).await?;
             p.rebuild |= dirty.rebuild;
             let mut units = dirty.units.clone();
+            // The targets the lookups read (#393): see the same lines in `refresh`.
+            self.forget_replay_unread(table);
+            let wider = self.replay_consult(table, targets);
+            let consult = wider.as_deref().unwrap_or(targets);
             self.lookups(
                 plan,
                 layout,
                 &dirty.images,
-                (targets, table),
+                (consult, table),
                 (recent, since),
                 &mut units,
             )
@@ -14147,7 +14205,7 @@ impl Engine {
                 plan,
                 layout,
                 (&dirty.marks, &dirty.holds),
-                (targets, table),
+                (consult, table),
                 &mut units,
             )
             .await?;
@@ -14155,10 +14213,11 @@ impl Engine {
                 plan,
                 layout,
                 &dirty.name_pending,
-                (targets, table),
+                (consult, table),
                 &mut units,
             )
             .await?;
+            p.failed.extend(self.replay_unread_failed(table, targets));
             p.work.ids_resolved = (units.len() - resolve.0) as u64;
             p.work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
             p.partial = dirty.partial.clone();
@@ -14170,6 +14229,10 @@ impl Engine {
         }
         let mut jobs = Vec::new();
         for t in targets {
+            // Failed before the run: a target the replay window could not read (#393).
+            if p.failed.iter().any(|(f, _)| f == t) {
+                continue;
+            }
             if connect {
                 if let Err(e) = self.target_conn(t).await {
                     p.failed.push((t.clone(), e.context(format!("target {t}"))));
@@ -15056,6 +15119,17 @@ impl Engine {
     /// first target of `targets` that answers, `source` first (they hold the same rows). Each
     /// family renders the statement for its own target: the same read, no MySQL-only path
     /// (M-02). One statement per chunk of the lookup, never per row.
+    ///
+    /// Inside the replay window of a resumed run (`replay_until`, #393) the targets may NOT hold
+    /// the same rows: a flush that wrote `source` and then lost the process before `t1` was
+    /// written is replayed with `source` already past the change, so `source` alone no longer
+    /// names the units `t1` still owes (a deleted row reached through a lineage alias: no source
+    /// row holds it, and only `t1`'s materialized rows still do). There every target in
+    /// `targets` is read and the rows are put together — the units are a set, so a row two
+    /// targets hold counts once. A target that does not answer is remembered in
+    /// `replay_unread` (its refresh owes it the whole view); one that answers with a server error
+    /// fails the read as before. The extra reads are the window's alone: one per target per
+    /// chunk of a lookup, after a restart, never per binlog event.
     async fn read_materialized(
         &mut self,
         targets: &[String],
@@ -15063,8 +15137,12 @@ impl Engine {
         layout: &Layout,
         filter: target::MvFilter<'_>,
     ) -> Result<Vec<Vec<Value>>> {
+        // A live version's table only: a new version's shadow table was built by this run on
+        // every target, so its targets cannot have been left apart.
+        let every = self.replay_live(table).is_some();
         let mut order: Vec<&String> = targets.iter().filter(|t| *t == SOURCE_TARGET).collect();
         order.extend(targets.iter().filter(|t| *t != SOURCE_TARGET));
+        let mut got: Option<Vec<Vec<Value>>> = None;
         let mut last = None;
         for t in order {
             let ts = self.targets[t.as_str()].schema.clone();
@@ -15085,20 +15163,106 @@ impl Engine {
             };
             Metrics::add(&self.metrics.mv_queries, 1);
             match r {
-                Ok(rows) => return Ok(rows),
+                Ok(rows) if !every => return Ok(rows),
+                Ok(rows) => match got.as_mut() {
+                    Some(all) => all.extend(rows),
+                    None => got = Some(rows),
+                },
                 Err(e) if server_code(&e).is_some() && !binlog::is_transient(&e) => {
                     return Err(e.context(format!("reading the materialized table on target {t}")))
                 }
                 Err(e) => {
-                    // Unreachable or timed out: the next target holds the same rows.
+                    // Unreachable or timed out: the next target holds the same rows — except
+                    // inside the replay window, where this target's rows are its own to answer.
                     self.targets.get_mut(t.as_str()).unwrap().conn = None;
+                    if every && !self.replay_unread.iter().any(|(v, x)| v == table && x == t) {
+                        self.replay_unread.push((table.to_string(), t.clone()));
+                    }
                     last = Some(e);
                 }
             }
         }
-        Err(last
-            .unwrap_or_else(|| anyhow!("no target"))
-            .context("reading the materialized table: no target answered"))
+        got.ok_or_else(|| {
+            last.unwrap_or_else(|| anyhow!("no target"))
+                .context("reading the materialized table: no target answered")
+        })
+    }
+
+    /// The targets a refresh of `table` reads the materialized rows of (#393): the ones it writes,
+    /// and — inside the replay window only — every other target of the live version that is
+    /// behind and still owed keys. A target behind resolves nothing of its own while the window
+    /// is closed: the targets that are written hold the rows it is owed through (it was handed
+    /// every unit of every refresh it missed, `hand_kept_keys`). In the window it may hold rows
+    /// no target written now holds, so it is asked too. One owed the whole view, or released,
+    /// has nothing to answer for. `None` (the usual case): read `targets`, no allocation.
+    fn replay_consult(&self, table: &str, targets: &[String]) -> Option<Vec<String>> {
+        let l = self.replay_live(table)?;
+        let extra = l.targets.iter().filter(|t| {
+            !targets.contains(t) && !l.lag.get(t.as_str()).is_some_and(|g| g.all || g.shed)
+        });
+        let mut all = targets.to_vec();
+        all.extend(extra.cloned());
+        Some(all)
+    }
+
+    /// The live version whose table is `table`, while the replay window of a resumed run is open
+    /// (#393); `None` outside it at the cost of one branch. In the window: one scan of the slots
+    /// per read of the materialized rows.
+    fn replay_live(&self, table: &str) -> Option<&Version> {
+        self.replay_until.as_ref()?;
+        self.slots
+            .iter()
+            .filter_map(|s| s.live.as_ref())
+            .find(|l| l.name == table)
+    }
+
+    /// The targets of this refresh of `table` that did not answer a materialized read inside the
+    /// replay window (#393), as targets the refresh failed on before writing: it writes them
+    /// nothing, and [`Self::note_refresh`] owes them the whole view. Empty outside the window.
+    fn replay_unread_failed(
+        &self,
+        table: &str,
+        targets: &[String],
+    ) -> Vec<(String, anyhow::Error)> {
+        self.replay_unread
+            .iter()
+            .filter(|(v, t)| v == table && targets.contains(t))
+            .map(|(_, t)| {
+                let e = anyhow!(
+                    "target {t}: its rows of `{table}` did not answer while this run replays \
+                     changes the run before it may have applied to other targets only; it is \
+                     written nothing now and is owed the whole view"
+                );
+                (t.clone(), e)
+            })
+            .collect()
+    }
+
+    /// Forgets which targets of `table` did not answer an earlier attempt of its refresh: an
+    /// attempt that failed before [`Self::note_refresh`] leaves them, and only the attempt about to
+    /// read decides what a target owes (#393). Nothing to do outside the replay window.
+    fn forget_replay_unread(&mut self, table: &str) {
+        if !self.replay_unread.is_empty() {
+            self.replay_unread.retain(|(v, _)| v != table);
+        }
+    }
+
+    /// Takes the targets of `table` that did not answer a materialized read inside the replay
+    /// window (`replay_unread`, #393).
+    fn take_replay_unread(&mut self, table: &str) -> Vec<String> {
+        if self.replay_unread.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.replay_unread.retain(|(v, t)| {
+            if v == table {
+                out.push(t.clone());
+                false
+            } else {
+                true
+            }
+        });
+        out
     }
 
     /// Looks up the units of the rows obtained by replacing every alias in `parts` by its images
@@ -15438,6 +15602,15 @@ impl Engine {
             |id| self.dedup.pinned(id),
             unresolved.as_ref(),
         );
+        // #393: the replay window closes once nothing before its mark is pending anywhere — every
+        // change the run before may have left on one target and not another is applied to all of
+        // them, or held for a target behind as keys resolved on every target. From here the
+        // targets a refresh writes hold the same rows again, and one of them answers for all.
+        if self.replay_until.as_ref().is_some_and(|u| pos >= *u) {
+            self.replay_until = None;
+            self.replay_unread.clear();
+            debug!(position = %pos, "replay window closed: the targets of every view hold the same rows again");
+        }
         // Nothing has anything to store: the position the row holds did not move since the last time
         // the reader was allowed to claim it (`persist_needed`, so a run that read nothing of its own
         // writes nothing), the cursor column already carries the set this run has (`set_pending`,

@@ -716,6 +716,217 @@ fn reg_crash_between_a_chunks_statements_keeps_its_units() {
     });
 }
 
+/// #393, the two-target form of #399: a flush writes every target of a view and the position is
+/// saved once all of them took it, so a crash or a takeover that lands after `source` took a
+/// flush's writes and before `t1` did is replayed by the next run with the two targets at two
+/// different points. The replay found a lineage alias's units through the materialized rows of
+/// the first target that answered — `source`, which no longer holds the deleted customer's rows —
+/// and through the source tables, which hold no row of it either: it re-derived nothing for `t1`,
+/// and `t1` kept the deleted customer's rows for good. That is `chaos_lock_blackhole_takeover`'s
+/// red on main (run 47146696294, job 144404663957, mariadb123, seed 628707028759): `w_hop_partners`
+/// on `t1` kept two rows of an entity the source had deleted, after a takeover that landed between
+/// the two targets' writes.
+///
+/// The cut is placed, not raced: triggers refuse every write to `t1`'s tables, so `source` applies
+/// the delete and `t1` refuses it, and the run is crashed once both are seen; the triggers go
+/// before the next run starts. Two views take the two answers of the replay window: on
+/// `r_tg_units` (no row identity, the CI view's shape) `t1` answers the replay's read, and its own
+/// rows name the orders it still owes; on `r_tg_keyed`, `t1`'s table is held by `LOCK TABLES …
+/// WRITE` while the replay reads it, so `t1` cannot say what it owes there, and it must be owed
+/// the whole view (the streamed catch-up) rather than the units `source` alone can name. Both are
+/// compared exactly on both targets once the lock is gone and the new run caught up.
+#[test]
+fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
+    scenario("reg_cut_targets", |ctx| async move {
+        let t1 = ctx.new_db("reg_cut_tg_t1").await?;
+        let specs = vec![
+            ViewSpec::new(
+                "r_tg_units",
+                Kind::Incremental,
+                "SELECT o.id, o.status, p.id AS pay_id, p.amount, c.name FROM orders o \
+                 LEFT JOIN payments p ON p.order_id = o.id \
+                 LEFT JOIN customers c ON c.id = o.customer_id",
+            )
+            .with_targets("source,t1"),
+            ViewSpec::new(
+                "r_tg_keyed",
+                Kind::Incremental,
+                "SELECT o.id, o.status, c.name FROM orders o \
+                 LEFT JOIN customers c ON c.id = o.customer_id",
+            )
+            .with_targets("source,t1"),
+        ];
+        let mut ov = target_env(&[("t1", &t1.dsn)]);
+        ov.push(("LAZYVIEW_POSITION_PERSIST_MS".into(), "50".into()));
+        ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+        let (db, mut eng) = setup(
+            &ctx,
+            "reg_cut_targets",
+            &[
+                "CREATE TABLE payments (id INT PRIMARY KEY, order_id INT NOT NULL, \
+                 amount DECIMAL(10,2) NOT NULL)",
+                "INSERT INTO payments VALUES (100, 10, 5.00), (101, 10, 7.50), (102, 11, 9.00), \
+                 (103, 12, 1.00)",
+            ],
+            &specs,
+            &ov_refs(&ov),
+        )
+        .await?;
+        let tmap: std::collections::HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let none = std::collections::HashMap::new();
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &tmap,
+            &none,
+            &specs,
+            "both targets built",
+        )
+        .await?;
+        let mut c = db.conn().await?;
+        let mut tc = t1.conn().await?;
+        // A position past the build saved, as in #399: the replay starts after the seed, so only
+        // the customer's delete can name orders 10 and 11 to it.
+        let built = server_position(&mut c).await?;
+        exec(
+            &mut c,
+            "INSERT INTO orders (id, customer_id, status) VALUES (9998, 2, 'paid')",
+        )
+        .await?;
+        let dbr = &db;
+        wait_until("a position past the build saved", t_ready(), || {
+            let built = built.clone();
+            async move { Ok(soakchaos::saved_position(dbr).await? >= built) }
+        })
+        .await?;
+        for s in &specs {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                exec(
+                    &mut tc,
+                    &format!(
+                        "CREATE TRIGGER lv_cut_{0}_{1} BEFORE {1} ON {0} FOR EACH ROW \
+                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lazyview test: t1 refuses writes'",
+                        s.name, op
+                    ),
+                )
+                .await?;
+            }
+        }
+        // Orders 10 and 11 keep their rows with no customer; only `c`'s lineage leads to them.
+        exec(&mut c, "DELETE FROM customers WHERE id = 1").await?;
+        let after = server_position(&mut c).await?;
+        // `source` took the delete and `t1` refused it: the two targets now stand at two points.
+        let log = eng.log_path.clone();
+        let refused: Vec<String> = specs
+            .iter()
+            .map(|s| format!("view={} target=t1", s.name))
+            .collect();
+        wait_until(
+            "source applied the delete and t1 refused it",
+            t_ready(),
+            || {
+                let (log, refused) = (log.clone(), refused.clone());
+                async move {
+                    let mut sc = dbr.conn().await?;
+                    let left = scalar_i64(
+                        &mut sc,
+                        "SELECT (SELECT COUNT(*) FROM r_tg_units WHERE name = 'ann') \
+                     + (SELECT COUNT(*) FROM r_tg_keyed WHERE name = 'ann')",
+                    )
+                    .await?;
+                    sc.disconnect().await.ok();
+                    let text = std::fs::read_to_string(&log).unwrap_or_default();
+                    let cut = refused.iter().all(|v| {
+                        text.lines()
+                            .any(|l| l.contains("write failed") && l.contains(v.as_str()))
+                    });
+                    Ok(left == 0 && cut)
+                }
+            },
+        )
+        .await?;
+        eng.crash().await?;
+        // What makes this the replay of a cut between two targets, and not something else: the
+        // saved position is before the delete (it waited for `t1`), so the next run replays it; and
+        // `t1` is still a target the next run resumes (its state rows `ready`), not one it builds.
+        let saved = soakchaos::saved_position(&db).await?;
+        ensure!(
+            saved < after,
+            "the crashed run saved {saved}, past the customer's delete (which ends before \
+             {after}): the next run would not replay it, so this scenario would prove nothing"
+        );
+        for s in &specs {
+            let rows = view_state(&mut c, &s.name).await?;
+            ensure!(
+                rows.iter()
+                    .any(|r| r.target.as_deref() == Some("t1") && r.state == "ready"),
+                "`{}` on t1 is not `ready` after the crash ({rows:?}): the next run would build \
+                 it rather than resume it",
+                s.name
+            );
+        }
+        for s in &specs {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                exec(&mut tc, &format!("DROP TRIGGER lv_cut_{}_{op}", s.name)).await?;
+            }
+        }
+        // `t1`'s `r_tg_keyed` cannot answer the replay's read: a session of ours holds it.
+        let mut lk = t1.conn().await?;
+        exec(&mut lk, "LOCK TABLES r_tg_keyed WRITE").await?;
+        let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
+        // The lock is held until the replay is past the customer's delete, which a run shows one
+        // of two ways: it asked `t1` about the locked table, got no answer and wrote `t1` nothing
+        // there (`write failed … view=r_tg_keyed target=t1` — its position then waits for `t1`);
+        // or it never asked `t1` and reports itself applied past the delete.
+        let behind = "view=r_tg_keyed target=t1";
+        let log = eng.log_path.clone();
+        let m = eng.metrics.clone();
+        wait_until("the replay past the customer's delete", t_ready(), || {
+            let (log, m, after) = (log.clone(), m.clone(), after.clone());
+            async move {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                let asked = text
+                    .lines()
+                    .any(|l| l.contains("write failed") && l.contains(behind));
+                Ok(asked || m.applied().is_some_and(|a| a >= after))
+            }
+        })
+        .await?;
+        exec(&mut lk, "UNLOCK TABLES").await?;
+        lk.disconnect().await.ok();
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &tmap,
+            &none,
+            &specs,
+            "replayed after a crash between two targets' writes",
+        )
+        .await?;
+        // Which answer each view took: the locked table is owed the whole view, the one that
+        // answered is caught up from the units its own rows named.
+        let text = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        let owed = |v: &str| {
+            text.lines().any(|l| {
+                l.contains("is owed the whole view") && l.contains(&format!("view={v} target=t1"))
+            })
+        };
+        ensure!(
+            owed("r_tg_keyed") && !owed("r_tg_units"),
+            "the run owed t1 the whole view of r_tg_keyed: {}, of r_tg_units: {} (expected \
+             only the table whose rows could not answer) — log {}",
+            owed("r_tg_keyed"),
+            owed("r_tg_units"),
+            eng.log_path.display()
+        );
+        tc.disconnect().await.ok();
+        eng.stop().await
+    });
+}
+
 /// R4 on the #399 fix: which views the arm `rows_identified` gained (a joined table whose whole
 /// row key is one of the columns the unit is read from) routes to the keyed chunk write, over the
 /// shop workload of `tests/common`. Every keyed shape is the same join written an equivalent way:
