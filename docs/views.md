@@ -521,6 +521,21 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   needs its rows: the engine logs `build failed: the source read stopped after N row(s): the peer
   stopped answering …` at WARN, the view's row reads `error` with that reason, and the build is
   retried with backoff once the source answers again.
+* The engine's own work on the source follows the same rule. While one of the binlog loop's round
+  trips to the source waits — a flush's reads and its visibility fence, the catalog and position
+  reads of a re-plan, the loop's 30 s `DO 1` ping, the start checks, the resume seed — the engine
+  opens a connection of its own to the source every `LAZYVIEW_TARGET_TIMEOUT_MS`; one that gets
+  through the 10 s connect bound means the source is only busy and the statement runs on. A source
+  that answers nothing fails that statement: the view's refresh is logged `refresh failed: … the
+  peer stopped answering while a long statement ran …` at WARN and retried with backoff, and the
+  loop replaces its source connection on its next turn (`reconnected to source database` at INFO,
+  or `source database still unreachable` at WARN, then again every 30 s while the silence lasts).
+  What the view owes stays buffered meanwhile and the loop keeps running — it still answers
+  [`/livez`](operations.md#health-endpoints), stops when asked, and picks up where it was once the
+  source answers again, with no restart.
+* A target that answers nothing while a start checks whether its table can be resumed is not
+  resumed: it is built once it answers (`the resume check got no answer from the target` at WARN),
+  the path an unreachable target already takes.
 * Changing `targets` builds the view on the new targets, then drops it from the removed ones.
 
 ## Changes while running
