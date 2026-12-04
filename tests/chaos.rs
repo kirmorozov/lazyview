@@ -1274,8 +1274,12 @@ fn chaos_src_slow_recovers() {
 ///   new column plus one of a column the old definition reads land while the processlist shows the
 ///   rename waiting. They are one statement, so one rows event: `rows_seen` moving past it proves
 ///   the engine read it before the rename could run;
-/// * **right after the swap**: three updates of the new column, each in a flush of its own
-///   (`flushes` moves between them), from the first flush the new version runs.
+/// * **across the swap**: one writer, back to back, from before the gate opens until the new
+///   version has run five flushes, alternating label-only updates with updates of `qty` (read by
+///   both definitions, so the core has work queued when the swap lands). This is the window of
+///   #380's cause (#385, fixed by #395): a replace of the core's consumer held while its queue
+///   was busy left the old definition classifying rows after the swap, and a label-only change
+///   was skipped as irrelevant.
 ///
 /// The view must then equal its oracle at convergence, and each touched row must carry the
 /// value its last update wrote.
@@ -1347,7 +1351,7 @@ async fn definition_change_on_a_throttled_query_role(ctx: &Arc<Ctx>, toxi: &Toxi
         .filter_map(|r| r[0].as_deref().and_then(|s| s.parse().ok()))
         .collect();
     ensure!(all.len() >= 100, "the seed left {} items", all.len());
-    let picked = draw_ids(&all, 7, ctx.sub_seed("ids"));
+    let picked = draw_ids(&all, 44, ctx.sub_seed("ids"));
     let (building, gated, gated_qty, after) =
         (picked[0], [picked[1], picked[2]], picked[3], &picked[4..]);
 
@@ -1438,25 +1442,53 @@ async fn definition_change_on_a_throttled_query_role(ctx: &Arc<Ctx>, toxi: &Toxi
         "the RENAME stopped waiting before the gate was released: the gated update did not land \
          between the fill and the swap"
     );
+    // Across the swap: one writer, back to back, from before the gate opens until the new
+    // version has run `AFTER_SWAP` flushes: label-only updates (the new column) on half of its
+    // ids, `qty` updates (a column both definitions read, so the core has work when the swap
+    // lands) on the other half.
+    const AFTER_SWAP: u64 = 5;
+    let (stop, stopped) = watch::channel(false);
+    let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let writer = {
+        let (db, writes) = (db.clone(), writes.clone());
+        let ids = after.to_vec();
+        tokio::spawn(async move {
+            let mut w = db.conn().await?;
+            let mut n = 0u64;
+            while !*stopped.borrow() {
+                let id = ids[n as usize % ids.len()];
+                let sql = if (n as usize % ids.len()) % 2 == 0 {
+                    format!("UPDATE items SET label = 'w{n}' WHERE id = {id}")
+                } else {
+                    format!("UPDATE items SET qty = qty + 1 WHERE id = {id}")
+                };
+                exec(&mut w, &sql).await?;
+                n += 1;
+                writes.store(n, Ordering::Relaxed);
+            }
+            w.disconnect().await.ok();
+            Ok::<u64, anyhow::Error>(n)
+        })
+    };
+    wait_until("the writer to be writing", t_catchup(), || async {
+        Ok(writes.load(Ordering::Relaxed) > 0)
+    })
+    .await?;
     exec(&mut gate, "COMMIT").await?;
     gate.disconnect().await.ok();
     wait_rebuilt(&mut c, &mut eng, "vm_items", &old_hash, t_ready()).await?;
+    let flushes = m.flushes.load(Ordering::Relaxed);
+    wait_until("the new version's first flushes", t_catchup(), || async {
+        Ok(m.flushes.load(Ordering::Relaxed) >= flushes + AFTER_SWAP)
+    })
+    .await?;
+    let _ = stop.send(true);
+    let written = writer.await.context("the writer panicked")??;
     ctx.log(format!(
-        "swapped: build-window id {building}, gated ids {gated:?} (+ qty of {gated_qty})"
+        "swapped: build-window id {building}, gated ids {gated:?} (+ qty of {gated_qty}), \
+         {written} writes across the swap on {} ids",
+        after.len()
     ));
-
-    for (k, id) in after.iter().enumerate() {
-        let flushes = m.flushes.load(Ordering::Relaxed);
-        exec(
-            &mut c,
-            &format!("UPDATE items SET label = 'after-{k}-{id}' WHERE id = {id}"),
-        )
-        .await?;
-        wait_until("a flush after the update", t_catchup(), || async {
-            Ok(m.flushes.load(Ordering::Relaxed) > flushes)
-        })
-        .await?;
-    }
 
     eng.wait_caught_up(&mut c, t_catchup()).await?;
     let touched = picked
