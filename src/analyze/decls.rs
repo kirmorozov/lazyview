@@ -917,7 +917,7 @@ pub(crate) fn accept(
 /// named statically ([`view_columns`]).
 ///
 /// Both index checks answer from this one rule. The parse check ([`check`]) reads it directly;
-/// the target check ([`crate::target::decls::desired`]) validates a declaration against the
+/// the target check in the target decls module (desired) validates a declaration against the
 /// materialized layout, whose visible column names ARE these: `ViewPlan::output_names` carries
 /// this function's list half (src/analyze/build.rs) and `mv::layout_from` renames the probed
 /// columns positionally with it — so a declaration names what the target table actually has, and
