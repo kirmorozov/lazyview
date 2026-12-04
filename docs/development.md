@@ -150,6 +150,11 @@ line naming what was ignored (`src/config.rs`).
   `LAZYVIEW_TEST_SCALE` (default 1) scales the size, and `LAZYVIEW_TEST_TIMEOUT_S` sets the per-run
   timeout (default 900 × scale). `LAZYVIEW_TEST_LOG` sets the engine log filter (falls back to
   `RUST_LOG`, default `lazyview=debug,warn`).
+* An engine-log assertion matches the **event text**, never the target: the target is the
+  `module_path!()` of the file the call lives in (`lazyview::engine::build`, …, `src/engine/`), so
+  it changes whenever code moves between files — the harness counts the build line by its text
+  (`" building view="`, `tests/common/renamed.rs`). A synthetic fixture line in a harness self-test
+  may carry any target; there it is only bytes fed to a parser.
 * `LAZYVIEW_TEST_EXCLUSIVE=<flavor>=<container>,...` enables `tests/exclusive.rs`: scenarios that
   restart a server (`docker restart`), purge its binlogs, kill its sessions or need it idle. Only
   name a container no one else uses (for example one from a compose project of your own).

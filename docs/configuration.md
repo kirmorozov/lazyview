@@ -234,7 +234,7 @@ the source plus 1 + `LAZYVIEW_MAX_TARGET_CONCURRENCY` on each other target, besi
 | `LAZYVIEW_LIVENESS_BOOT_STALL_SECS` | `900` | `/livez` limit while the engine boots (before the first binlog connect, also after a standby takes over); never lower than `LAZYVIEW_LIVENESS_STALL_SECS` |
 | `LAZYVIEW_READY_DISCONNECT_GRACE_SECS` | `30` | `/readyz` tolerates a disconnected binlog stream this long |
 | `LAZYVIEW_READY_REQUIRE_ALL` | `false` | `true`: a view in error makes `/readyz` fail |
-| `RUST_LOG` | `info` | log filter, for example `debug` or `lazyview=debug,warn`. `info` logs lifecycle events and problems only |
+| `RUST_LOG` | `info` | log filter, for example `debug` or `lazyview=debug,warn`. `info` logs lifecycle events and problems only. Engine events carry the target of their own module (`lazyview::engine::build`, `::stream`, …, `src/engine/`), so `lazyview::engine::stream=debug` turns on the binlog loop's own lines without the rest of the engine |
 | `LAZYVIEW_LOG_FORMAT` | `text` | `json` writes one JSON object per line |
 | `NO_COLOR` | — | set to anything to disable colored output (colors are only used on a terminal anyway) |
 | `OTEL_CONFIG_FILE` | — (off) | the standard declarative-configuration file: its path is the switch *and* the config. Unset is off; the path of an existing readable file turns telemetry on and that file says everything; any other value is off with one `WARN`. See [OpenTelemetry](#opentelemetry) |
