@@ -44,7 +44,11 @@ impl Engine {
         };
         let (name, targets) = (l.name.clone(), l.targets.clone());
         for t in &targets {
-            if let Err(e) = meta::set_last_error(&mut self.meta, &name, t, err).await {
+            let written = self
+                .meta
+                .run(async |c| meta::set_last_error(c, &name, t, err).await)
+                .await;
+            if let Err(e) = written {
                 warn!("writing _lazyview_state.last_error of {name}@{t}: {e:#}");
             }
             if let Some(st) = self.shown.get_mut(&(name.clone(), t.clone())) {

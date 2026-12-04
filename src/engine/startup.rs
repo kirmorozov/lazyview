@@ -379,7 +379,7 @@ impl Engine {
             query_opts.ip_or_hostname(),
             query_opts.tcp_port()
         );
-        let Some(mut meta_conn) = connect_wait(
+        let Some(meta_conn) = connect_wait(
             &meta_opts,
             "source database",
             &metrics,
@@ -390,6 +390,8 @@ impl Engine {
         else {
             return Ok(None);
         };
+        // From here on, every round trip on the metadata role runs while its endpoint answers (#549).
+        let mut meta_conn = SourceConn::new(meta_conn, &meta_opts, cfg.target_timeout, &metrics);
         // The read endpoint in effect (PR G): the server's own answers decide (§6), on the read
         // connection itself — grants, the wait function and the GTID state all answer through
         // it, in the server's own words; identity decides too (a reader that is the writer or
@@ -426,7 +428,9 @@ impl Engine {
             let reader_id = src
                 .run(async |c| server_identity(c, info.flavor, None, 1).await)
                 .await?;
-            let meta_id = server_identity(&mut meta_conn, info.flavor, None, 1).await?;
+            let meta_id = meta_conn
+                .run(async |c| server_identity(c, info.flavor, None, 1).await)
+                .await?;
             if reader_id == meta_id {
                 bail!(
                     "LAZYVIEW_READ_DSN points at the metadata server (same server identity): \
@@ -475,9 +479,13 @@ impl Engine {
         // owns all DDL on them. View tables in the targets are not lazyview's own tables: their
         // DDL stays in the operations run.
         if cfg.sync {
-            meta::verify(&mut meta_conn, &schema, &defs_schema).await?;
+            meta_conn
+                .run(async |c| meta::verify(c, &schema, &defs_schema).await)
+                .await?;
         } else {
-            meta::ensure(&mut meta_conn, &schema, &defs_schema).await?;
+            meta_conn
+                .run(async |c| meta::ensure(c, &schema, &defs_schema).await)
+                .await?;
         }
         // The leadership state, published by the beat task below and read by every write gate
         // (ruling 1): the engine holds the receiver, the task the sender. Open before the
@@ -617,7 +625,8 @@ impl Engine {
             );
         }
 
-        let owned = meta::load_state(&mut meta_conn)
+        let owned = meta_conn
+            .run(async |c| meta::load_state(c).await)
             .await?
             .into_iter()
             .filter(|(_, v)| v.managed)
@@ -811,11 +820,18 @@ impl Engine {
         };
 
         if !e.cfg.sync {
-            let defs = meta::load_definitions(&mut e.meta, &e.defs_schema).await?;
+            let defs = e
+                .meta
+                .run(async |c| meta::load_definitions(c, &e.defs_schema).await)
+                .await?;
             // Validate definitions only (usable in CI: non-zero exit on any problem).
             let mut bad = 0;
             let mut names: HashMap<String, u64> = HashMap::new();
-            let stored = meta::load_state(&mut e.meta).await.unwrap_or_default();
+            let stored = e
+                .meta
+                .run(async |c| meta::load_state(c).await)
+                .await
+                .unwrap_or_default();
             for d in defs.iter().filter(|d| d.enabled) {
                 match e
                     .parse_and_plan(&d.effective_definition(), &d.targets, None, &HashMap::new())
@@ -878,8 +894,10 @@ impl Engine {
             return Ok(Some((e, None)));
         }
 
-        let (stored, row_at) =
-            meta::load_position_row(&mut e.meta, &e.cfg.instance_id, e.flavor).await?;
+        let (stored, row_at) = e
+            .meta
+            .run(async |c| meta::load_position_row(c, &e.cfg.instance_id, e.flavor).await)
+            .await?;
         let mut rebuild_all =
             matches!(e.cfg.start_mode, StartMode::Rebuild | StartMode::Once) || stored.is_none();
         let mut start = match &stored {
@@ -915,7 +933,9 @@ impl Engine {
             Err(_) if stored.is_none() => String::new(), // nothing to check against: fresh start
             Err(e) => return Err(e).context("cannot read the source server identity"),
         };
-        let saved_identity = meta::load_identity(&mut e.meta, &e.cfg.instance_id)
+        let saved_identity = e
+            .meta
+            .run(async |c| meta::load_identity(c, &e.cfg.instance_id).await)
             .await?
             .filter(|s| !s.is_empty());
         // `(why, gone)`: `gone` = the saved file verifiably no longer exists on the source.
@@ -996,7 +1016,9 @@ impl Engine {
             );
         }
         if !identity.is_empty() {
-            meta::save_identity(&mut e.meta, &e.cfg.instance_id, &identity).await?;
+            e.meta
+                .run(async |c| meta::save_identity(c, &e.cfg.instance_id, &identity).await)
+                .await?;
         }
         // Seed the consumed set (ruling 6: once per run, never on the event path). A resumed
         // cursor brings its own: it was only ever persisted at the stream's own boundary, so
@@ -1078,7 +1100,10 @@ impl Engine {
         // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
         // definition is a no-op). Read before the position, a commit in between was in neither and its
         // view was never built.
-        let defs = meta::load_definitions(&mut e.meta, &e.defs_schema).await?;
+        let defs = e
+            .meta
+            .run(async |c| meta::load_definitions(c, &e.defs_schema).await)
+            .await?;
         e.load_slots(defs, !rebuild_all).await?;
         e.rebuild_routes();
 
@@ -1154,7 +1179,9 @@ impl Engine {
         self.metrics.beat();
     }
 
-    /// Re-opens the metadata connection after a connection-class error. Nothing leadership-related
+    /// Re-opens the metadata connection after a connection-class error, or after a round trip gave
+    /// it up because its endpoint stopped answering ([`SourceConn`], #549): the one reconnect path
+    /// of the metadata role, run by [`Self::meta_failed`]. Nothing leadership-related
     /// is settled here any more (review A-06): the lock died with this connection only while it
     /// rode it, and it does not any more. The lock's own task holds and re-confirms it on its own
     /// session and fences this instance if another has taken it, and `meta::save_position` still
@@ -1165,7 +1192,7 @@ impl Engine {
         self.metrics.beat();
         match conn {
             Ok(c) => {
-                self.meta = c;
+                self.meta.replace(c);
                 info!("metadata connection re-established");
                 Ok(true)
             }
@@ -1204,7 +1231,7 @@ impl Engine {
                     if fail_state.is_some_and(|n| try_no <= n) {
                         bail!("LAZYVIEW_TEST_FAIL_STATE_READ: injected failure of the state read")
                     }
-                    meta::load_state(conn).await
+                    conn.run(async |c| meta::load_state(c).await).await
                 })
             },
         )
@@ -1302,10 +1329,14 @@ impl Engine {
         }
         // State rows without a table of definitions deleted or disabled while lazyview was
         // stopped (views in error, waiting or never built): nothing else removes them.
-        if let Ok(rows) = meta::load_state(&mut self.meta).await {
+        if let Ok(rows) = self.meta.run(async |c| meta::load_state(c).await).await {
             for ((name, t), r) in rows {
                 if !r.managed && !used.contains(&(name.clone(), t.clone())) {
-                    if let Err(e) = meta::delete_state(&mut self.meta, &name, &t).await {
+                    let gone = self
+                        .meta
+                        .run(async |c| meta::delete_state(c, &name, &t).await)
+                        .await;
+                    if let Err(e) = gone {
                         warn!("deleting state row {name}@{t}: {e:#}");
                     }
                 }
@@ -1316,11 +1347,14 @@ impl Engine {
         if self.cfg.drop_removed {
             let marked: Vec<String> = self
                 .meta
-                .exec(
-                    "SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES \
-                     WHERE TABLE_SCHEMA = ? AND TABLE_COMMENT LIKE ?",
-                    (&self.schema, format!("{}%", target::MARKER_PREFIX)),
-                )
+                .run(async |c| {
+                    Ok(c.exec(
+                        "SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES \
+                         WHERE TABLE_SCHEMA = ? AND TABLE_COMMENT LIKE ?",
+                        (&self.schema, format!("{}%", target::MARKER_PREFIX)),
+                    )
+                    .await?)
+                })
                 .await
                 .unwrap_or_default();
             for table in marked {
@@ -1339,10 +1373,12 @@ impl Engine {
                     continue;
                 }
                 info!(table = %table, "removing a table lazyview created for a definition that no longer exists");
-                if let Err(e) =
-                    target::mysql::drop_table(&mut self.meta, &self.schema, &table, &self.metrics)
-                        .await
-                {
+                let (schema, metrics) = (&self.schema, &self.metrics);
+                let dropped = self
+                    .meta
+                    .run(async |c| target::mysql::drop_table(c, schema, &table, metrics).await)
+                    .await;
+                if let Err(e) = dropped {
                     warn!("dropping {table}: {e:#}");
                 }
             }
@@ -1469,7 +1505,7 @@ impl Engine {
         // definition is saved whole, its `;` included; one with declarations, by the statement
         // alone), so a declaration appended or removed while the engine was stopped resumes.
         let saved = analyze::body_hashes(&s.definition);
-        let state = meta::load_state(&mut self.meta).await?;
+        let state = self.meta.run(async |c| meta::load_state(c).await).await?;
         let candidates: Vec<String> = targets
             .iter()
             .filter(|t| {

@@ -603,7 +603,11 @@ impl Engine {
         }
         if !self.refreshed.is_empty() && self.last_touch.elapsed() >= Duration::from_secs(10) {
             let names: Vec<String> = self.refreshed.drain().collect();
-            if let Err(e) = meta::touch_refreshed(&mut self.meta, &names).await {
+            let touched = self
+                .meta
+                .run(async |c| meta::touch_refreshed(c, &names).await)
+                .await;
+            if let Err(e) = touched {
                 warn!("recording refresh times: {e:#}");
             }
             self.last_touch = Instant::now();

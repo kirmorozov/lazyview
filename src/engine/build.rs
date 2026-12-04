@@ -92,7 +92,10 @@ impl Engine {
         let state = if routine {
             HashMap::new()
         } else {
-            meta::load_state(&mut self.meta).await.unwrap_or_default()
+            self.meta
+                .run(async |c| meta::load_state(c).await)
+                .await
+                .unwrap_or_default()
         };
         let specs: Vec<BuildSpec> = targets
             .iter()
@@ -1196,9 +1199,11 @@ impl Engine {
                 let served = s.rebuild_ack.take();
                 s.rebuild_asked = None;
                 if let Some(v) = served {
-                    if let Err(e) =
-                        meta::serve_rebuild(&mut self.meta, def_id, &n.name, &n.targets, v).await
-                    {
+                    let acked = self
+                        .meta
+                        .run(async |c| meta::serve_rebuild(c, def_id, &n.name, &n.targets, v).await)
+                        .await;
+                    if let Err(e) = acked {
                         warn!(view = %n.name, "acknowledging _lazyview.rebuild: {e:#}");
                     } else {
                         // One INFO line per served request, so a management user who keeps typing

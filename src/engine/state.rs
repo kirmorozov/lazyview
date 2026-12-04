@@ -76,33 +76,30 @@ impl Engine {
             debug!("state row of {name}@{target} held: the leadership lock does not allow new writes right now");
             return;
         }
-        let r = meta::set_state(
-            &mut self.meta,
-            StateUpdate {
-                name,
-                target,
-                definition_id: def_id,
-                hash,
-                mode,
-                detail: detail.as_deref(),
-                route: ap.as_ref().map(|a| a.route_name()),
-                access: access_text.as_deref(),
-                state,
-                error: err,
-                // Ownership is recorded only once our table is in place under `name`.
-                managed: state == "ready",
-                // A row INSERTed here (a first build, a rename's new name, a retarget's new
-                // target) is written at the request value the view is built at, so it does not
-                // ask for a rebuild at the next start; an existing row keeps the value
-                // `serve_rebuild` gave it (the column is not in the UPDATE list).
-                rebuild_served: self
-                    .slots
-                    .iter()
-                    .find(|s| s.def_id == def_id)
-                    .map_or(0, |s| s.rebuild_served),
-            },
-        )
-        .await;
+        let u = StateUpdate {
+            name,
+            target,
+            definition_id: def_id,
+            hash,
+            mode,
+            detail: detail.as_deref(),
+            route: ap.as_ref().map(|a| a.route_name()),
+            access: access_text.as_deref(),
+            state,
+            error: err,
+            // Ownership is recorded only once our table is in place under `name`.
+            managed: state == "ready",
+            // A row INSERTed here (a first build, a rename's new name, a retarget's new
+            // target) is written at the request value the view is built at, so it does not
+            // ask for a rebuild at the next start; an existing row keeps the value
+            // `serve_rebuild` gave it (the column is not in the UPDATE list).
+            rebuild_served: self
+                .slots
+                .iter()
+                .find(|s| s.def_id == def_id)
+                .map_or(0, |s| s.rebuild_served),
+        };
+        let r = self.meta.run(async |c| meta::set_state(c, u).await).await;
         if let Err(e) = r {
             warn!("writing _lazyview_state for {name}@{target}: {e:#}");
         }
@@ -111,16 +108,22 @@ impl Engine {
                 .insert((name.to_string(), target.to_string()), hash.to_string());
         }
         if state != "error" {
-            if let Err(e) = meta::delete_stale_state(&mut self.meta, def_id, name).await {
+            let deleted = self
+                .meta
+                .run(async |c| meta::delete_stale_state(c, def_id, name).await)
+                .await;
+            if let Err(e) = deleted {
                 warn!("deleting stale state rows of {name}: {e:#}");
             }
         }
     }
 
     /// A failed metadata statement: connection-class errors heal the connection and are retried
-    /// later; anything else (a changed epoch, a statement the server refuses) is fatal.
+    /// later, and so does a statement whose endpoint stopped answering (#549: the connection was
+    /// given up, see [`SourceConn`]); anything else (a changed epoch, a statement the server
+    /// refuses) is fatal. The error is logged whole, so the line names a silence as such.
     pub(super) async fn meta_failed(&mut self, e: anyhow::Error, what: &str) -> Result<()> {
-        if !binlog::is_transient(&e) {
+        if !self.meta.gone(&e) {
             return Err(e.context(what.to_string()));
         }
         // The leadership gate (ruling 1) covers the metadata connection too: while the lock cannot
@@ -128,10 +131,10 @@ impl Engine {
         // us (a changed epoch, a refused statement) is still fatal above, and the new leader owns
         // these rows. Waiting for the next beat is what an uncertain one does instead.
         if self.leader_holds_writes() {
-            warn!("{what}: {}; the leadership lock does not allow new writes, waiting for the next beat", e.root_cause());
+            warn!("{what}: {e:#}; the leadership lock does not allow new writes, waiting for the next beat");
             return Ok(());
         }
-        warn!("{what}: {}; reconnecting", e.root_cause());
+        warn!("{what}: {e:#}; reconnecting");
         self.heal_meta().await.map(|_| ())
     }
 
@@ -148,7 +151,11 @@ impl Engine {
             return;
         }
         let reason = format!("stale: lazyview stopped: {why}");
-        if let Err(e) = meta::mark_all_error(&mut self.meta, &reason).await {
+        let marked = self
+            .meta
+            .run(async |c| meta::mark_all_error(c, &reason).await)
+            .await;
+        if let Err(e) = marked {
             warn!("recording the stop in _lazyview_state: {e:#}");
         }
     }
@@ -277,7 +284,9 @@ impl Engine {
         if self.leader_holds_writes() {
             return Ok(());
         }
-        let present: HashSet<(String, String)> = meta::state_keys(&mut self.meta)
+        let present: HashSet<(String, String)> = self
+            .meta
+            .run(async |c| meta::state_keys(c).await)
             .await?
             .into_iter()
             .collect();
@@ -290,30 +299,27 @@ impl Engine {
             .collect();
         for ((name, target), v) in missing {
             info!(view = %name, %target, "state row was deleted; writing it again");
-            meta::set_state(
-                &mut self.meta,
-                StateUpdate {
-                    name: &name,
-                    target: &target,
-                    definition_id: v.definition_id,
-                    hash: &v.hash,
-                    mode: &v.mode,
-                    detail: v.detail.as_deref(),
-                    route: v.route.as_deref(),
-                    access: v.access.as_deref(),
-                    state: &v.state,
-                    error: v.error.as_deref(),
-                    managed: self.owned.contains_key(&(name.clone(), target.clone())),
-                    // The row is INSERTed again as it was last written: the value the view was
-                    // built at, not a request for a fresh rebuild.
-                    rebuild_served: self
-                        .slots
-                        .iter()
-                        .find(|s| s.def_id == v.definition_id)
-                        .map_or(0, |s| s.rebuild_served),
-                },
-            )
-            .await?;
+            let u = StateUpdate {
+                name: &name,
+                target: &target,
+                definition_id: v.definition_id,
+                hash: &v.hash,
+                mode: &v.mode,
+                detail: v.detail.as_deref(),
+                route: v.route.as_deref(),
+                access: v.access.as_deref(),
+                state: &v.state,
+                error: v.error.as_deref(),
+                managed: self.owned.contains_key(&(name.clone(), target.clone())),
+                // The row is INSERTed again as it was last written: the value the view was
+                // built at, not a request for a fresh rebuild.
+                rebuild_served: self
+                    .slots
+                    .iter()
+                    .find(|s| s.def_id == v.definition_id)
+                    .map_or(0, |s| s.rebuild_served),
+            };
+            self.meta.run(async |c| meta::set_state(c, u).await).await?;
         }
         Ok(())
     }
@@ -569,7 +575,9 @@ impl Engine {
     pub(super) async fn save_pair_and_time(&mut self, at: &Position) -> Result<()> {
         pair_publishes_the_rows_set(at, &self.persisted_at)?;
         let began = Instant::now();
-        meta::save_position_pair(&mut self.meta, &self.cfg.instance_id, at, self.leader.epoch)
+        let (instance, epoch) = (&self.cfg.instance_id, self.leader.epoch);
+        self.meta
+            .run(async |c| meta::save_position_pair(c, instance, at, epoch).await)
             .await?;
         let took = began.elapsed();
         // A fixed-size statement that cost more than the loop's own interval is the link saying it
@@ -829,13 +837,11 @@ impl Engine {
                 None
             };
             let began = Instant::now();
-            let saved = meta::save_position(
-                &mut self.meta,
-                &self.cfg.instance_id,
-                &wanted,
-                self.leader.epoch,
-            )
-            .await;
+            let (instance, epoch) = (&self.cfg.instance_id, self.leader.epoch);
+            let saved = self
+                .meta
+                .run(async |c| meta::save_position(c, instance, &wanted, epoch).await)
+                .await;
             if let Some(s) = otel_persist.as_mut() {
                 match &saved {
                     Ok(_) => {
