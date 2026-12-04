@@ -130,7 +130,7 @@ fn reg_slow_planning_is_bounded() {
             );
         }
         // A new definition is planned (and built) again. The state row of a view in `error` is
-        // left alone until the engine gets as far as writing `building` (src/engine.rs
+        // left alone until the engine gets as far as writing `building` (src/engine/build.rs:61
         // `start_next`), so it still shows the *previous* definition's error when the wait
         // starts: a plain `wait_ready` here measured a fixed 5 s error grace from the UPDATE
         // against a row that says nothing about the new definition, and on #449's degraded
@@ -767,7 +767,7 @@ fn reg_rebuild_hand_off_survives_a_crash() {
 /// exactly this line at startup — `the reported position has not advanced …: a build in flight of
 /// a version that is not live yet` — counted as an unexpected WARN by the soak's §4
 /// (`tests/common/soakcheck.rs`). The bound's own side, a stall that is real, is the deterministic
-/// gate in `src/engine.rs` (`a_position_held_by_a_running_build_is_not_a_stall`).
+/// gate in `src/engine/lag.rs:2637` (`a_position_held_by_a_running_build_is_not_a_stall`).
 #[test]
 fn reg_no_stall_warn_while_a_build_holds_the_floor() {
     scenario("reg_stall_build", |ctx| async move {

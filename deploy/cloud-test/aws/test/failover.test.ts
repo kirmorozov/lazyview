@@ -296,7 +296,7 @@ test('the Aurora MySQL groups ask for nothing Aurora cannot be asked for at crea
     const group = groupOfCluster(template, clusterOfRow(template, row).properties);
     // GTIDs on Aurora are only *sometimes* modifiable — a staged transition and a reboot — so a
     // group cannot ask for them when the cluster is created; the row runs the no-GTID case, which
-    // the enhanced binlog keeps exact. `src/engine.rs:117-119` withholds the GTID tip here too.
+    // the enhanced binlog keeps exact. `src/engine/startup.rs:117-119` withholds the GTID tip here too.
     assert.ok(!(GTID_MODE_PARAMETER in (group.Parameters as object)), `${row.id}: GTIDs cannot be asked for at create time on this engine`);
     assert.ok(!(ENFORCE_GTID_CONSISTENCY_PARAMETER in (group.Parameters as object)), row.id);
     // The fence reads the enhanced binlog's status instead; a variable that decides nothing on this

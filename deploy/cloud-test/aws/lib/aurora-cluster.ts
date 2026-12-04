@@ -20,7 +20,7 @@
  *   enhanced binlog is also the only way to read the log while it is written. It needs
  *   `binlog_backup` and `binlog_replication_globaldb` off, which is what AWS's own prerequisites for
  *   reading an Aurora binlog say. GTIDs are not asked for: on Aurora the parameter is only
- *   *sometimes* modifiable (a staged transition plus a reboot), and `src/engine.rs:117-119` withholds
+ *   *sometimes* modifiable (a staged transition plus a reboot), and `src/engine/startup.rs:117-119` withholds
  *   the GTID advice on Aurora too, "where the parameter does not exist as such".
  *
  * Cost: a cluster bills one instance of the row's class per node, so a row costs its instance class

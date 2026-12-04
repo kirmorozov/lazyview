@@ -10,7 +10,7 @@ name: ci
 #   DOCS-ONLY pull_request -> lint + `unit tests` (which has nothing to run and says so): minutes.
 #   DRAFT pull_request     -> lint, helm, unit tests (from the build-tests artifact), deny, features.
 #                             No server, no container. Workers push WIP at least every 60 min (host rule).
-#   pull_request (ready)   -> the same, plus what its paths select: e.g. orchestration code (src/engine.rs)
+#   pull_request (ready)   -> the same, plus what its paths select: e.g. orchestration code (src/engine/*)
 #                             the latest-LTS cells with the slow tier, chaos on mysql84 + mariadb1011, the
 #                             supervisor-off cells, the cluster lanes, the bounded soak and pg18; SQL-shaping
 #                             and replication code every blocking flavor; tests/chaos.rs the chaos binary on
@@ -310,10 +310,10 @@ jobs:
     # resume-on-another-node suites are tests/failover_source.rs (PR F, after this one); the suites
     # this lane runs stream the binlog of both writers for real.
     name: cluster (async pair, mysql84 + mariadb114)
-    # The `scope` job decides (scripts/ci-cells.sh, unit `cluster`): every push and manual run, never
-    # the nightly or a draft, and a ready PR when its diff touches the resume-by-GTID path (src/binlog*,
-    # src/source, src/fence*, src/meta.rs, src/engine.rs, src/coord.rs, src/config.rs, the cluster
-    # suites and families, ci.yml).
+    # The `scope` job decides (scripts/ci-cells.sh, unit `cluster`): every push and manual run,
+    # never the nightly or a draft, and a ready PR when its diff touches the resume-by-GTID path
+    # (src/binlog*, src/source, src/fence*, src/meta.rs, src/engine/*, src/coord.rs, src/config.rs,
+    # the cluster suites and families, ci.yml).
     if: needs.scope.outputs.cluster == 'true'
     needs: scope
     runs-on: ubuntu-24.04
@@ -457,10 +457,10 @@ jobs:
     # node 1's write (wsrep_sync_wait), and every member's gtid_binlog_state covers node 1's domain-42
     # state - the subset question a resume on that node asks. SST (mariabackup) is the real minute.
     name: cluster (galera, mariadb 11.4)
-    # The `scope` job decides (scripts/ci-cells.sh, unit `cluster`): every push and manual run, never
-    # the nightly or a draft, and a ready PR when its diff touches the resume-by-GTID path (src/binlog*,
-    # src/source, src/fence*, src/meta.rs, src/engine.rs, src/coord.rs, src/config.rs, the cluster
-    # suites and families, ci.yml).
+    # The `scope` job decides (scripts/ci-cells.sh, unit `cluster`): every push and manual run,
+    # never the nightly or a draft, and a ready PR when its diff touches the resume-by-GTID path
+    # (src/binlog*, src/source, src/fence*, src/meta.rs, src/engine/*, src/coord.rs, src/config.rs,
+    # the cluster suites and families, ci.yml).
     if: needs.scope.outputs.cluster == 'true'
     needs: scope
     runs-on: ubuntu-24.04
@@ -600,10 +600,10 @@ jobs:
     #   0 [ERROR] [MY-013236] [Server] The designated data directory /var/lib/mysql/ is unusable.
     #   0 [ERROR] [MY-010119] [Server] Aborting
     name: cluster (pxc, percona xtradb 8.4)
-    # The `scope` job decides (scripts/ci-cells.sh, unit `cluster`): every push and manual run, never
-    # the nightly or a draft, and a ready PR when its diff touches the resume-by-GTID path (src/binlog*,
-    # src/source, src/fence*, src/meta.rs, src/engine.rs, src/coord.rs, src/config.rs, the cluster
-    # suites and families, ci.yml).
+    # The `scope` job decides (scripts/ci-cells.sh, unit `cluster`): every push and manual run,
+    # never the nightly or a draft, and a ready PR when its diff touches the resume-by-GTID path
+    # (src/binlog*, src/source, src/fence*, src/meta.rs, src/engine/*, src/coord.rs, src/config.rs,
+    # the cluster suites and families, ci.yml).
     if: needs.scope.outputs.cluster == 'true'
     needs: scope
     runs-on: ubuntu-24.04
@@ -762,10 +762,10 @@ jobs:
     #       connecting to the donor server...'
     #     fixed by group_replication_recovery_get_public_key=ON on the three services.
     name: cluster (group replication, mysql 8.4)
-    # The `scope` job decides (scripts/ci-cells.sh, unit `cluster`): every push and manual run, never
-    # the nightly or a draft, and a ready PR when its diff touches the resume-by-GTID path (src/binlog*,
-    # src/source, src/fence*, src/meta.rs, src/engine.rs, src/coord.rs, src/config.rs, the cluster
-    # suites and families, ci.yml).
+    # The `scope` job decides (scripts/ci-cells.sh, unit `cluster`): every push and manual run,
+    # never the nightly or a draft, and a ready PR when its diff touches the resume-by-GTID path
+    # (src/binlog*, src/source, src/fence*, src/meta.rs, src/engine/*, src/coord.rs, src/config.rs,
+    # the cluster suites and families, ci.yml).
     if: needs.scope.outputs.cluster == 'true'
     needs: scope
     runs-on: ubuntu-24.04

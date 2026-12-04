@@ -810,9 +810,9 @@ fn chaos_src_binlog_reset_mid_txn() {
 }
 
 // The engine's own connect bounds, mirrored here because the product keeps them `pub(crate)`:
-// `BINLOG_CONNECT_TIMEOUT` (src/engine.rs) and `Policy::CONNECT` (src/supervisor.rs). Every
-// wait below is sized from these numbers, never from a guess.
-const BH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20); // engine.rs: BINLOG_CONNECT_TIMEOUT
+// `BINLOG_CONNECT_TIMEOUT` (src/engine/connect.rs:224) and `Policy::CONNECT` (src/supervisor.rs).
+// Every wait below is sized from these numbers, never from a guess.
+const BH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20); // connect.rs: BINLOG_CONNECT_TIMEOUT
 const BH_CONNECT_ATTEMPTS: u32 = 5; // supervisor.rs: Policy::CONNECT.attempts
 const BH_CONNECT_BASE: Duration = Duration::from_secs(1); // supervisor.rs: Policy::CONNECT.base
 const BH_CONNECT_CAP: Duration = Duration::from_secs(30); // supervisor.rs: Policy::CONNECT.cap
@@ -827,9 +827,10 @@ fn bh_backoff_max(n: u32) -> Duration {
 
 /// What a failed recovery proof of the black-hole scenario reports (#264): how many times the
 /// stream actually came back (each successful reconnect logs one `streaming binlog` line,
-/// src/engine.rs; the attempts themselves log at debug only), the `supervisor_retries` delta
-/// since the proved tick, and where `applied` ended — so a real never-comes-back (the
-/// production path of G3/G5) is attributable in one run instead of needing a rerun.
+/// src/engine/stream.rs:742; the attempts themselves log at debug only), the
+/// `supervisor_retries` delta since the proved tick, and where `applied` ended — so a real
+/// never-comes-back (the production path of G3/G5) is attributable in one run instead of
+/// needing a rerun.
 fn bh_recovery_evidence(f: &Fix, retries_at_proof: u64) -> String {
     let reconnects = std::fs::read_to_string(&f.eng.log_path)
         .map(|t| t.lines().filter(|l| l.contains("streaming binlog")).count())
@@ -964,9 +965,9 @@ fn chaos_src_binlog_blackhole() {
         f.disarm("binlog", "black-hole").await?;
         // The engine may be anywhere in a CONNECT run when the toxic goes away: inside one
         // attempt (≤ the connect timeout) or inside the one-cap wait that follows a whole
-        // failed run (src/engine.rs), so the recovery waits cover the rest of a run — every
-        // attempt plus every backoff between attempts — plus one cap, before the run that
-        // connects succeeds. All three proofs below share this one budget (#264).
+        // failed run (src/engine/stream.rs:716), so the recovery waits cover the rest of a
+        // run — every attempt plus every backoff between attempts — plus one cap, before the
+        // run that connects succeeds. All three proofs below share this one budget (#264).
         let connect_run =
             Duration::from_secs(u64::from(BH_CONNECT_ATTEMPTS) * BH_CONNECT_TIMEOUT.as_secs())
                 + (1..BH_CONNECT_ATTEMPTS)
@@ -979,19 +980,18 @@ fn chaos_src_binlog_blackhole() {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1))
         };
-        // The proof is delivery, not registration (#264). The `streaming` gauge is set the
-        // moment `BinlogReader::connect` returns — registered as a replica, zero events read
-        // (src/engine.rs) — and the engine's saved position lags `applied` by the save
+        // The proof is delivery, not registration (#264). The `streaming` gauge is set the moment
+        // `BinlogReader::connect` returns — registered as a replica, zero events read
+        // (src/engine/stream.rs:738) — and the engine's saved position lags `applied` by the save
         // cadence (soakchaos::saved_position), so the old `f.streaming()` + one-shot
-        // `wait_applied(&saved)` + `ensure!(d.events > 0)` could sample the real window
-        // between registration and the first counted event (src/engine.rs counts at delivery)
-        // and cry "never came back" on a stream that recovers a moment later. What proves
-        // recovery instead: the `events` counter (incremented at delivery) moving past its
-        // value at disarm, and `applied` reaching the source's binlog end captured *after*
-        // disarm — the writers wrote behind the removed toxic the whole time (direct links,
-        // §3), so only a stream that came back and delivered can apply it. The streaming
-        // gauge stays as the first gate: a stream that never re-registers fails there, and
-        // delivery cannot start without it.
+        // `wait_applied(&saved)` + `ensure!(d.events > 0)` could sample the real window between
+        // registration and the first counted event (src/engine/stream.rs:835 counts at delivery)
+        // and cry "never came back" on a stream that recovers a moment later. What proves recovery
+        // instead: the `events` counter (incremented at delivery) moving past its value at disarm,
+        // and `applied` reaching the source's binlog end captured *after* disarm — the writers
+        // wrote behind the removed toxic the whole time (direct links, §3), so only a stream that
+        // came back and delivered can apply it. The streaming gauge stays as the first gate: a
+        // stream that never re-registers fails there, and delivery cannot start without it.
         let at_disarm = f.eng.snapshot().events;
         let mut c = f.db.conn().await?;
         let head = server_position(&mut c).await?;
@@ -1634,7 +1634,7 @@ fn chaos_src_blackhole_mid_build_read() {
 // on every attempt — must be visible on the scrape. `lazyview_view_refresh_failures` climbs to
 // the shipped rule's threshold while `ready`, `/readyz` and `lazyview_views_error` say nothing;
 // `lazyview_refresh_errors_total` (the backstop rule's series) keeps climbing; the next
-// success clears the streak (src/stats.rs, src/engine.rs `publish_stats`).
+// success clears the streak (src/stats.rs, src/engine/state.rs:483 `publish_stats`).
 // ---------------------------------------------------------------------------------------------
 
 /// The `max` of the `name{view="…"}` series of a `/metrics` body (`None` when the scrape has
@@ -1751,26 +1751,26 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     // The fault: the refresh's read of the source dies mid-result-set, on every attempt and on
     // every retry. `limit_data` passes `bytes` of the downstream and then ends the stream, and its
     // budget belongs to the connection, so a reconnect does not escape it; a failed refresh keeps
-    // its changes for the next attempt (src/engine.rs `live_end`), so the retry reads the same rows
-    // and dies in the same place — the streak of `REFRESH_ERROR_SHOWN_AFTER` forms on the backoff
-    // ladder. Two faults were tried here first and are the wrong fault on this link, both for the
-    // same reason: they kill the flush's *fence* read as well, and a flush that cannot take its
-    // fence never attempts a refresh at all, so `refresh_failures` would never move — the link
-    // outage (`toxi.disable`, every connect refused) and the black hole (`timeout{timeout:0}`,
-    // §2.6, and these reads carry no timeout of their own).
-    // The fan-out is what makes the read big enough to die, and the budget is what makes it die
-    // EVERY time: the refresh's source reads are chunked through the supervisor's pools
-    // (`chunk_size` ≤ `LAZYVIEW_QUERY_CHUNK` = 1000 rows, ≥ `supervisor::MIN_CHUNK`,
-    // src/supervisor.rs), so the budget must sit under the bytes of the SMALLEST chunked read,
-    // not under the bytes of the whole result. S-5's quarter-of-the-result budget (tried here
-    // first) fits every single chunk — a chunk read lands on a pool connection of its own with
-    // a fresh budget — so the chunked retries complete between the cuts and the streak never
-    // forms: on mariadb123 in CI run 44474008134 that was 71 failed refreshes, no view past
-    // attempt 2. A quarter of ONE fan row's bytes times `MIN_CHUNK` (derived from the same
-    // statements again, never a magic guess), floored at what the flush's fence reads still
-    // need to pass through (a few hundred bytes of `SHOW MASTER STATUS` /
-    // `SELECT @@gtid_binlog_pos`): every chunked read of the held fan rows (≥ 100 rows, ≈ 1.5 KB
-    // on the wire) crosses the budget in its first result packet and the attempt dies.
+    // its changes for the next attempt (src/engine/refresh.rs:598 `live_end`), so the retry reads
+    // the same rows and dies in the same place — the streak of `REFRESH_ERROR_SHOWN_AFTER` forms
+    // on the backoff ladder. Two faults were tried here first and are the wrong fault on this
+    // link, both for the same reason: they kill the flush's *fence* read as well, and a flush that
+    // cannot take its fence never attempts a refresh at all, so `refresh_failures` would never
+    // move — the link outage (`toxi.disable`, every connect refused) and the black hole
+    // (`timeout{timeout:0}`, §2.6, and these reads carry no timeout of their own). The fan-out is
+    // what makes the read big enough to die, and the budget is what makes it die EVERY time: the
+    // refresh's source reads are chunked through the supervisor's pools (`chunk_size` ≤
+    // `LAZYVIEW_QUERY_CHUNK` = 1000 rows, ≥ `supervisor::MIN_CHUNK`, src/supervisor.rs), so the
+    // budget must sit under the bytes of the SMALLEST chunked read, not under the bytes of the
+    // whole result. S-5's quarter-of-the-result budget (tried here first) fits every single chunk
+    // — a chunk read lands on a pool connection of its own with a fresh budget — so the chunked
+    // retries complete between the cuts and the streak never forms: on mariadb123 in CI run
+    // 44474008134 that was 71 failed refreshes, no view past attempt 2. A quarter of ONE fan row's
+    // bytes times `MIN_CHUNK` (derived from the same statements again, never a magic guess),
+    // floored at what the flush's fence reads still need to pass through (a few hundred bytes of
+    // `SHOW MASTER STATUS` / `SELECT @@gtid_binlog_pos`): every chunked read of the held fan rows
+    // (≥ 100 rows, ≈ 1.5 KB on the wire) crosses the budget in its first result packet and the
+    // attempt dies.
     const FANOUT: usize = 8_000;
     let entities = ids.seed_entities.max(2) as usize;
     let fan_rows = |n: usize, from: i64| {
@@ -2107,7 +2107,7 @@ fn slow_target_reported(log_path: &std::path::Path, target: &str, from_offset: u
 }
 
 /// The engine's own reports, inside the window that starts at byte `from_offset` of `log_path`,
-/// that writes to `target` fell behind: `mark_behind_targets` (`src/engine.rs:5890`) logs
+/// that writes to `target` fell behind: `mark_behind_targets` (`src/engine/flush.rs:250`) logs
 /// `writes to this target are behind` with `target = <name>` when a flush leaves a live target's
 /// entry over its byte budget, naming the bytes the stream moved past the position that flush
 /// applied and the budget they crossed — the numbers `fmt_snapshot` does not print and
@@ -2605,23 +2605,23 @@ async fn tgt_blackhole(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     assert_no_rebuilds(&eng, &db, &specs, &before, sname)?;
     // Guard R1 (owner rule 2026-11-26), on the one site where a lagging target provably owed the
     // whole view. What the engine's log can prove is the ROUTING, and the line that carries it is
-    // the claim's own: `lag refresh claimed view=<v> target=<t> all=<bool>` (`src/engine.rs:10075`)
-    // is printed only by `lag_service`'s and `retry_lag`'s claim, and the claim is the hand-off to
-    // `refresh`/`prepare_refresh`, whose `dirty.all` arm is the in-memory read (`mv::read_source`
-    // with `chunk: None`). So an `all=true` claim is exactly the violation the guard is about, in
-    // either maintenance mode, and both claim paths `debug_assert!` the same rule (the sequential
-    // `retry_lag` claim logs nothing, so for that path the assert, live in these debug binaries,
-    // is the guard). What the log CANNOT prove is the absence of a whole-source read in general:
-    // `whole-view refresh: reading the source again` is main's own line for the whole version
-    // (reason "a global aggregate view recomputes its one row", `log_whole_refresh`), which every
-    // one-row aggregate of this spec hits on the cadence while all its targets are served, and the
-    // same line for a lagging target would look identical. Grepping it here asserted a rule main
-    // never had and failed runs whose catch-up was correctly built (the 2026-11-27 bar probe:
-    // `target caught up` had been logged, the debt paid, and the witness still fired on the
-    // aggregate's cadence read).
-    // One read of the log for the whole witness: the owner's rule on test waiting (poll through
-    // `wait_until`, never a sleep loop) covers reading a growing log file inside a loop as well,
-    // and N views of one run is one pass over the file (`soakchaos::log_lines`).
+    // the claim's own: `lag refresh claimed view=<v> target=<t> all=<bool>`
+    // (`src/engine/lag.rs:1891`) is printed only by `lag_service`'s and `retry_lag`'s claim, and
+    // the claim is the hand-off to `refresh`/`prepare_refresh`, whose `dirty.all` arm is the
+    // in-memory read (`mv::read_source` with `chunk: None`). So an `all=true` claim is exactly the
+    // violation the guard is about, in either maintenance mode, and both claim paths
+    // `debug_assert!` the same rule (the sequential `retry_lag` claim logs nothing, so for that
+    // path the assert, live in these debug binaries, is the guard). What the log CANNOT prove is
+    // the absence of a whole-source read in general: `whole-view refresh: reading the source
+    // again` is main's own line for the whole version (reason "a global aggregate view recomputes
+    // its one row", `log_whole_refresh`), which every one-row aggregate of this spec hits on the
+    // cadence while all its targets are served, and the same line for a lagging target would look
+    // identical. Grepping it here asserted a rule main never had and failed runs whose catch-up
+    // was correctly built (the 2026-11-27 bar probe: `target caught up` had been logged, the debt
+    // paid, and the witness still fired on the aggregate's cadence read). One read of the log for
+    // the whole witness: the owner's rule on test waiting (poll through `wait_until`, never a
+    // sleep loop) covers reading a growing log file inside a loop as well, and N views of one run
+    // is one pass over the file (`soakchaos::log_lines`).
     let log = soakchaos::log_lines(&eng.log_path)?;
     for s in &specs {
         let view = format!("view={} ", s.name);
@@ -3570,7 +3570,7 @@ const LAG_AGGREGATE_ABOVE_ALL: u64 = 1 << 30;
 const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 
 /// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
-/// housekeeping tick (see `lag_holder_rows` in `src/engine.rs`), deduplicated per
+/// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), deduplicated per
 /// (view, target, where) and printed with the total against the gauge. Read back from the log and not
 /// from the maps on purpose: the question a red asks is "who holds these bytes according to the
 /// engine", and run 3 of issue #335 is the case this pins — the gauge said 10 432 B, the named holders
@@ -3636,7 +3636,8 @@ fn lag_holders(eng: &Engine) -> String {
 
 /// The bound's own decisions for this engine, in the order it made them, one `view/target action`
 /// per line with the bytes and the time behind the decision was taken on (the engine's `lag bound:
-/// decided` lines, src/engine.rs). Together with [`lag_holders`] this is the whole accounting of a
+/// decided` lines, src/engine/lag.rs:1704). Together with [`lag_holders`] this is the whole
+/// accounting of a
 /// run on stdout: which entries were asked, what they were holding, what came back, and whether any
 /// entry was asked twice. `failures=` shows the `retry_at` throttle working (a target decided once
 /// per backoff step, never per tick).
@@ -4371,7 +4372,8 @@ fn chaos_both_sides_fragmented() {
 //     session, so the replacement streams within the bound — release, not only detection (cond. 1);
 //  2. an instance whose write path is behind for longer than the lease is NOT replaced: the beats
 //     are answered by their own task, so a busy engine never loses its lock (condition 2 — the
-//     regression test for the days the lock rode the binlog loop, `src/coord.rs`, `src/engine.rs`);
+//     regression test for the days the lock rode the binlog loop, `src/coord.rs`,
+//     `src/engine/fence.rs:306`);
 //  3. an instance that has lost its lock writes nothing: neither the one whose beats stop being
 //     answered (`Uncertain`, every write gate closed, lv-super ruling 1 of 2026-11-16) nor the
 //     frozen one of the owner's "pull the plug / power out case" (SIGSTOP, 2026-11-17) writes a
@@ -4647,14 +4649,15 @@ fn chaos_lock_blackhole_takeover() {
         );
         // What it *reports* as its applied position is not a write, and the gates do not close the
         // reader — they must not: reading the binlog writes nothing, and an instance that stopped
-        // reading could never learn it had been replaced. `after_boundary` moves that position on the
-        // read path itself (`Item::Commit` / `Item::Heartbeat`, src/engine.rs), so a replaced instance
-        // whose stream is still delivering moves it while not one row reaches a target (#393: it was
-        // this line, not a write, that the nightly caught). "Wrote nothing since the gate closed" is
-        // what the counters above and the saved row below decide — lv-super's ruling D on #356. What
-        // has to hold is the two claims being consistent, so that is what is asserted here: a position
-        // that moved *with* a statement is the fencing bug; a position that moved while every write
-        // counter stood where the closed gate left it is the reader doing its job.
+        // reading could never learn it had been replaced. `after_boundary` (src/engine/lag.rs:863)
+        // moves that position on the read path itself (the `Item::Commit` / `Item::Heartbeat`
+        // arms, src/engine/stream.rs:1785, `:1839`), so a replaced instance whose stream is still
+        // delivering moves it while not one row reaches a target (#393: it was this line, not a
+        // write, that the nightly caught). "Wrote nothing since the gate closed" is what the
+        // counters above and the saved row below decide — lv-super's ruling D on #356. What has to
+        // hold is the two claims being consistent, so that is what is asserted here: a position
+        // that moved *with* a statement is the fencing bug; a position that moved while every
+        // write counter stood where the closed gate left it is the reader doing its job.
         let since_gate = f.eng.snapshot().since(&held);
         let applied_now = f.eng.applied();
         ensure!(
@@ -4733,7 +4736,8 @@ fn chaos_lock_blackhole_takeover() {
 
 /// A replaced instance must not build either, and must not blame the target for declining. This is
 /// the scenario that CI's seed 318559673185 caught and no test had: the whole-view catch-up
-/// `lag_build` gives a lagging target (`mv::fill` into `<name>__lv_new`, src/engine.rs) ran on the
+/// `lag_build` gives a lagging target (`mv::fill` into `<name>__lv_new`,
+/// src/engine/build.rs:2007) ran on the
 /// instance whose lock link had just gone silent. Its kept engine log reads four lag refreshes
 /// refused by the gate (`the leadership lock has not answered a beat`) and then
 /// `building view=w_total_amount targets=source` with `mv_rows_inserted: 1` — rows put into the very
@@ -5132,11 +5136,12 @@ impl Woken {
 /// bar: it counts statements against the target, and its sites include three reads *of* the target —
 /// `mv::read_old` (`src/mv.rs:1570`), the first statement of every write op (`src/supervisor.rs:1164`);
 /// `mv::target_units` (`src/mv.rs:1249`, no caller today); and the client's materialized read
-/// (`src/engine.rs:9312`, the query path, which no scenario here takes). A replaced instance whose
-/// write op was admitted before its own beat found the takeover therefore issues that read on its way
-/// out and writes nothing: mysql97 seed 608035583973 (run 46069607081, job 140755328056, #420) stood
-/// at rows 261 and rebuilds 7 while statements went 7 to 9, with the fence refusing all four write ops
-/// the log names (`write failed: target source: fenced: ...`). The property is *writes nothing*; the
+/// (`src/engine/read.rs:450`, the query path, which no scenario here takes). A replaced instance
+/// whose write op was admitted before its own beat found the takeover therefore issues that read
+/// on its way out and writes nothing: mysql97 seed 608035583973 (run 46069607081, job
+/// 140755328056, #420) stood at rows 261 and rebuilds 7 while statements went 7 to 9, with the
+/// fence refusing all four write ops the log names (`write failed: target source: fenced: ...`).
+/// The property is *writes nothing*; the
 /// statement count is evidence, never the bar (lv-super's ruling 2026-11-27).
 #[derive(Clone, Copy, Debug)]
 struct AtRest {

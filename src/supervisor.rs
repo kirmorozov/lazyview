@@ -128,7 +128,7 @@ pub const CONNECT_ATTEMPTS: u32 = Policy::CONNECT.attempts;
 /// The first wait between two connect attempts (`Policy::CONNECT` doubles it per try).
 pub const CONNECT_BACKOFF_BASE: Duration = Policy::CONNECT.base;
 /// The longest wait between two connect attempts, and the extra wait a wholly failed
-/// `Policy::CONNECT` run pays before the next run (`engine.rs`, the stream loop).
+/// `Policy::CONNECT` run pays before the next run (`src/engine/stream.rs:716`, the stream loop).
 pub const CONNECT_BACKOFF_CAP: Duration = Policy::CONNECT.cap;
 /// Whether `Policy::CONNECT` jitters its waits (so a bound must use [`backoff_max`]).
 pub const CONNECT_JITTER: bool = Policy::CONNECT.jitter;
@@ -980,13 +980,13 @@ impl Supervisor {
     }
 }
 
-/// Minimum time between overload-retry WARN lines for the same op of the same engine (the
-/// shape of `STMT_DML_LOG_INTERVAL` in `engine.rs`). The per-try line is DEBUG and sits below
+/// Minimum time between overload-retry WARN lines for the same op of the same engine (the shape of
+/// `STMT_DML_LOG_INTERVAL` in `src/engine/stream.rs:255`). The per-try line is DEBUG and sits below
 /// the default level, so an engine lagging minutes behind a degraded target produced no visible
-/// line at all (#260 — review N-02's defect class: the retry itself is designed backpressure,
-/// the blindness is the bug). One WARN per (`what`, engine) per interval carries the folded
-/// tries; the counters (`supervisor_overload_errors`, `supervisor_retries`) stay the exact
-/// evidence, they are unchanged.
+/// line at all (#260 — review N-02's defect class: the retry itself is designed backpressure, the
+/// blindness is the bug). One WARN per (`what`, engine) per interval carries the folded tries; the
+/// counters (`supervisor_overload_errors`, `supervisor_retries`) stay the exact evidence, they are
+/// unchanged.
 const OVERLOAD_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// The rate-limit table behind that WARN, keyed by (`what`, engine): the engine identity is the
 /// address of its `Metrics`' `view_stats` `Registry`, unique per engine and pinned alive by the

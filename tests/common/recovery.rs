@@ -967,10 +967,11 @@ pub fn specs(views: &[View]) -> Vec<ViewSpec> {
 }
 
 /// One whole-view build, as the engine itself announced it: `info!(view = …, targets = …, …,
-/// "building")` (`src/engine.rs:5157`). Exactly one of that line or its routine twin
-/// `debug!("rebuilding")` (:5155) is written per build, and every one of them — routine or not —
-/// moves `full_rebuilds` once (:5166). That pair of facts is what tells the two things the counter
-/// conflates apart, and why the counter is never read on its own (see [`assert_first_builds`]).
+/// "building")` (`src/engine/build.rs:184`). Exactly one of that line or its routine twin
+/// `debug!("rebuilding")` (`:182`) is written per build, and every one of them — routine or
+/// not — moves `full_rebuilds` once (`:193`). That pair of facts is what tells the two things the
+/// counter conflates apart, and why the counter is never read on its own (see
+/// [`assert_first_builds`]).
 #[derive(Debug)]
 pub struct Build {
     /// The `view=` field.
@@ -989,14 +990,14 @@ pub struct BuildLog {
     pub builds: Vec<Build>,
     /// Every line carrying the word `rebuilding` — the engine's own words for handing a view it
     /// already maintains incrementally to the whole-view path:
-    /// `warn!("{why}; rebuilding all views")` (`src/engine.rs:3685`),
-    /// `warn!("cannot resume, rebuilding: {e:#}")` (:4682) and
-    /// `warn!("binlog position {…} purged; rebuilding all views")` (:6598). All three are `warn!`,
-    /// so the harness's default engine filter `lazyview=info,warn`
+    /// `warn!("{why}; rebuilding all views")` (`src/engine/startup.rs:945`),
+    /// `warn!("cannot resume, rebuilding: {e:#}")` (`:1202`) and
+    /// `warn!("binlog position {…} purged; rebuilding all views")` (`src/engine/stream.rs:1150`).
+    /// All three are `warn!`, so the harness's default engine filter `lazyview=info,warn`
     /// (tests/common/engineproc.rs:998-1004) shows them without `LAZYVIEW_TEST_LOG`. The per-view
-    /// routine marker at :5155 is `debug!` and joins this list only when `LAZYVIEW_TEST_LOG` puts
-    /// debug on the filter — which is why it is never the only proof, and why
-    /// [`assert_first_builds`] also reads the counter against the `building` lines.
+    /// routine marker at `src/engine/build.rs:182` is `debug!` and joins this list only when
+    /// `LAZYVIEW_TEST_LOG` puts debug on the filter — which is why it is never the only proof,
+    /// and why [`assert_first_builds`] also reads the counter against the `building` lines.
     pub rebuilt: Vec<String>,
 }
 
@@ -1056,7 +1057,8 @@ pub fn build_log(path: &std::path::Path) -> Result<BuildLog> {
 /// The `(view, target)` pairs a process started **now** still owes a whole-view build of, read from
 /// the engine's own metadata: the definitions of `defs` whose state row is not `ready` **and**
 /// `managed` — exactly the test `try_resume` applies before it lets a live table go unbuilt
-/// (`src/engine.rs:4914-4929`; `managed` is what puts a row into the `owned` map at :3372). Read it
+/// (`src/engine/startup.rs:1433-1434`; `managed` is what puts a row into the `owned` map at
+/// `src/engine/state.rs:306`). Read it
 /// where the previous instance is provably dead and the next one does not exist yet: that is the
 /// table the next start itself reads to decide what resumes, so it is the honest baseline — every
 /// view live before the kill leaves the budget **empty**, and an empty budget is the `delta == 0` the
@@ -1104,7 +1106,8 @@ pub fn assert_no_rebuild_markers(who: &str, window: &str, log: &BuildLog) -> Res
     ensure!(
         log.rebuilt.is_empty(),
         "{who} wrote {} `rebuilding` line(s) in {window}: the engine's own words for handing a view \
-         it maintains incrementally to the whole-view path (src/engine.rs:3685, :4682, :6598):\n{}",
+         it maintains incrementally to the whole-view path (src/engine/startup.rs:945, :1202, \
+         src/engine/stream.rs:1150):\n{}",
         log.rebuilt.len(),
         log.rebuilt.join("\n"),
     );
@@ -1118,8 +1121,9 @@ pub fn assert_no_rebuild_markers(who: &str, window: &str, log: &BuildLog) -> Res
 ///   fallbacks gave up on the incremental path;
 /// * `counter` (the process's own `full_rebuilds`, [`Scraped::counter`] `"full_rebuilds"`) moved
 ///   exactly as often as the log shows a `building` line: the routine rebuild of a live view moves
-///   the same counter (`src/engine.rs:5166`) and logs only `debug!` (:5155), invisible under the
-///   harness's `lazyview=info,warn` filter, so a counter ahead of the lines *is* that rebuild;
+///   the same counter (`src/engine/build.rs:193`) and logs only `debug!` (`:182`), invisible
+///   under the harness's `lazyview=info,warn` filter, so a counter ahead of the lines *is* that
+///   rebuild;
 /// * every `(view, target)` those lines name is in `owed` — the pairs that were not live when the
 ///   process started ([`owed_first_builds`], read before it existed). A pair `owed` does not name was
 ///   `ready` and `managed` before the process was spawned: building it is the defect class this suite
@@ -1139,8 +1143,8 @@ pub fn assert_first_builds(
         counter as usize == log.builds.len(),
         "{who} counted {counter} whole-view build(s) in {window} while its own log shows {} \
          `building` line(s): the extra {} moved `full_rebuilds` without announcing a first build, \
-         which is the routine rebuild of a live view (the two share src/engine.rs:5166 and differ \
-         only in :5155's `debug!`); its builds were {:?} and it legitimately owed {:?}",
+         which is the routine rebuild of a live view (the two share src/engine/build.rs:193 and \
+         differ only in `:182`'s `debug!`); its builds were {:?} and it legitimately owed {:?}",
         log.builds.len(),
         counter.saturating_sub(log.builds.len() as u64),
         log.builds.iter().map(|b| &b.line).collect::<Vec<_>>(),
@@ -1185,9 +1189,9 @@ pub fn assert_no_rebuild_in_window(
     ensure!(
         delta == 0,
         "{who} moved `full_rebuilds` {delta} time(s) across {window} after its first build was done: \
-         an incrementally maintained view was handed to the whole-view path (src/engine.rs:5166 \
-         counts a first build and a routine rebuild alike, so past the first build a move is a \
-         rebuild); its rebuild lines were {:?}",
+         an incrementally maintained view was handed to the whole-view path \
+         (src/engine/build.rs:193 counts a first build and a routine rebuild alike, so past the \
+         first build a move is a rebuild); its rebuild lines were {:?}",
         log.rebuilt,
     );
     Ok(())

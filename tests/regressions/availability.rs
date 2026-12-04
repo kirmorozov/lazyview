@@ -642,8 +642,8 @@ fn reg_unparseable_definition_keeps_its_table() {
             ensure!(now == good, "{when}: r_keep changed: {now:?} vs {good:?}");
         }
         // The row is in `error` from the unparsable definition and stays there until the engine
-        // gets as far as writing `building` for the fixed one (src/engine.rs `start_next`), so a
-        // plain `wait_ready` here would measure its 5 s error grace against a row that says
+        // gets as far as writing `building` for the fixed one (src/engine/build.rs:61 `start_next`),
+        // so a plain `wait_ready` here would measure its 5 s error grace against a row that says
         // nothing about the fix — the fixed window that turned #449's shard B red at
         // UPDATE + 5.0 s. The wait is the recovery itself, with the engine's own progress rule as
         // its patience, and the row is then required to carry the NEW definition's hash.
@@ -777,7 +777,7 @@ async fn sql_mode_scenario(ctx: &Ctx, db: &Db) -> Result<()> {
 /// probes the fence again. The retry assertions run only where the probe is the fence, which the
 /// flavor answers (`Flavor::snapshot_position_is_watermark`, `src/source/mod.rs`); where it is
 /// not, reaching the probe would be the bug, so that is asserted the other way. Which fence each
-/// flavor gets (the engine's `fence`, `src/engine.rs`):
+/// flavor gets (the engine's `fence`, `src/engine/fence.rs:551`):
 ///
 /// - MariaDB: the consistent-snapshot position. Its pair is a watermark of committed
 ///   transactions and there is no GTID wait, so this is the flavor that probes the snapshot and

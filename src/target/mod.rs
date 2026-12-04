@@ -478,8 +478,8 @@ pub enum Opts {
     Postgres(String),
 }
 
-/// Parses a target DSN once: its family and options (`src/engine.rs`, at startup). The
-/// MySQL-family parser stays in [`crate::binlog`]: a target DSN is not a replica DSN.
+/// Parses a target DSN once: its family and options (`src/engine/startup.rs:581`, at startup).
+/// The MySQL-family parser stays in [`crate::binlog`]: a target DSN is not a replica DSN.
 pub fn opts(dsn: &str) -> Result<(Kind, Opts)> {
     match Kind::from_dsn(dsn)? {
         Kind::Mysql => Ok((Kind::Mysql, Opts::Mysql(crate::binlog::replica_opts(dsn)?))),
