@@ -1275,14 +1275,14 @@ fn chaos_src_slow_recovers() {
 ///   rename waiting. They are one statement, so one rows event: `rows_seen` moving past it proves
 ///   the engine read it before the rename could run;
 /// * **across the swap**: one writer, back to back, from before the gate opens until the new
-///   version has run five flushes, alternating label-only updates with updates of `qty` (read by
-///   both definitions, so the core has work queued when the swap lands). This is the window of
-///   #380's cause (#385, fixed by #395): a replace of the core's consumer held while its queue
-///   was busy left the old definition classifying rows after the swap, and a label-only change
-///   was skipped as irrelevant.
+///   version has run five flushes, alternating label-only updates (each on a row no later write
+///   touches, so nothing repairs one that is skipped) with updates of `qty` (read by both
+///   definitions, so the core has work queued when the swap lands). This is the window of #380's
+///   cause (#385, fixed by #395): a replace of the core's consumer held while its queue was busy
+///   left the old definition classifying rows after the swap, and a label-only change was
+///   skipped as irrelevant.
 ///
-/// The view must then equal its oracle at convergence, and each touched row must carry the
-/// value its last update wrote.
+/// The view must then equal its oracle at convergence, `label` included on every row.
 #[test]
 fn chaos_query_definition_change_keeps_every_update_of_the_new_column() {
     let _one = toxi::exclusive();
@@ -1451,15 +1451,27 @@ async fn definition_change_on_a_throttled_query_role(ctx: &Arc<Ctx>, toxi: &Toxi
     let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let writer = {
         let (db, writes) = (db.clone(), writes.clone());
-        let ids = after.to_vec();
+        // A label-only update is the LAST write its row ever gets (a fresh id each time, never
+        // revisited), so a skipped one is never repaired by a later update, as #380's row was
+        // not; the `qty` updates cycle over ids of their own.
+        let qty_ids = after.to_vec();
+        let label_ids: Vec<i64> = all
+            .iter()
+            .copied()
+            .filter(|i| !picked.contains(i))
+            .collect();
         tokio::spawn(async move {
             let mut w = db.conn().await?;
-            let mut n = 0u64;
+            let (mut n, mut next_label) = (0u64, 0usize);
             while !*stopped.borrow() {
-                let id = ids[n as usize % ids.len()];
-                let sql = if (n as usize % ids.len()) % 2 == 0 {
-                    format!("UPDATE items SET label = 'w{n}' WHERE id = {id}")
+                let sql = if n % 2 == 0 && next_label < label_ids.len() {
+                    next_label += 1;
+                    format!(
+                        "UPDATE items SET label = 'w{n}' WHERE id = {}",
+                        label_ids[next_label - 1]
+                    )
                 } else {
+                    let id = qty_ids[n as usize % qty_ids.len()];
                     format!("UPDATE items SET qty = qty + 1 WHERE id = {id}")
                 };
                 exec(&mut w, &sql).await?;
@@ -1491,23 +1503,18 @@ async fn definition_change_on_a_throttled_query_role(ctx: &Arc<Ctx>, toxi: &Toxi
     ));
 
     eng.wait_caught_up(&mut c, t_catchup()).await?;
-    let touched = picked
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
     let stale = rows(
         &mut c,
-        &format!(
-            "SELECT i.id, i.label, v.label FROM items i JOIN vm_items v ON v.id = i.id \
-             WHERE i.id IN ({touched}) AND NOT (i.label <=> v.label)"
-        ),
+        "SELECT i.id, i.label, v.label FROM items i JOIN vm_items v ON v.id = i.id \
+         WHERE NOT (i.label <=> v.label) ORDER BY i.id",
     )
     .await?;
     ensure!(
         stale.is_empty(),
-        "rows of vm_items kept a label the source had replaced (id, source, view): {stale:?}; \
-         build-window id {building}, gated ids {gated:?}, after-swap ids {after:?}"
+        "{} row(s) of vm_items kept a label the source had replaced (id, source, view; first \
+         10): {:?}; build-window id {building}, gated ids {gated:?}",
+        stale.len(),
+        &stale[..stale.len().min(10)]
     );
     verify(
         ctx,
