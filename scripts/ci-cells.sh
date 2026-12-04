@@ -208,6 +208,11 @@ src/lib.rs                               base lts
 # and the self-test says so instead of shard d quietly running a session against no source. The loop
 # itself (src/pgsrc/walsender.rs) is proven by the lib tests of `pgsrc::walsender::tests::`, named as
 # a `pgsrc` leg because integration-pgsrc's step "walsender loop" runs them by name.
+# The #521 TLS legs of `lib` are that shape on the target side: the two verify_full_* tests of
+# src/target/postgres/connect.rs open a real TLS connection to the pg16-tls target, and only the
+# comprehensive set starts that service, so in a group cell they would only print a SKIP. As a leg
+# of `pgall` (the unit of the pg=full tier, the one that puts pg16-tls in SERVICES) they run for real
+# in integration-pg's step "PostgreSQL target TLS leg", which greps each name and refuses a SKIP.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -215,6 +220,7 @@ lib                 pgsrc::tests::                                  base pgsrc
 lib                 pgsrc::walsender::tests::                                   base pgsrc
 lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
 lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
+lib                 target::postgres::connect::tests::verify_full_  pgall
 lazyview            *                                               base
 regressions         reg_multi_target_with_one_down                  cells multi
 targets             targets_                                        cells multi

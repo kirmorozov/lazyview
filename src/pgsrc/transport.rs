@@ -625,9 +625,9 @@ fn take_param(p: &str) -> Param {
         return Param::Other;
     };
     if k.eq_ignore_ascii_case("sslmode") {
-        Param::Mode(crate::tls::percent_decode(v))
+        Param::Mode(crate::secrets::percent_decode(v))
     } else if k.eq_ignore_ascii_case("sslrootcert") {
-        Param::Root(crate::tls::percent_decode(v))
+        Param::Root(crate::secrets::percent_decode(v))
     } else {
         Param::Other
     }

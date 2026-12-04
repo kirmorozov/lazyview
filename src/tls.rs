@@ -3,8 +3,12 @@
 //! One file, one builder, two callers: the target (`src/target/postgres/connect.rs`) and the
 //! walsender source (`src/pgsrc/walsender.rs`). They must speak the same TLS rules — the source's
 //! row is explicit that it uses "the same sslmode/root-cert rules the PG TARGET already uses" —
-//! and two copies of the rules drift. The builder names the `ring` provider explicitly rather
-//! than taking the process default: `rustls::ClientConfig::builder()` would use whatever
+//! and two copies of the rules drift. What each side reads OUT of its DSN differs (the target maps
+//! `sslmode` onto a `TlsPolicy` in `parse_target_dsn`, the source has its own mode table), so that
+//! stays with the caller; what both put INTO rustls is here, and the `%XX` decoding both use is
+//! [`crate::secrets::percent_decode`], the inverse of `src/config.rs`'s `encode`. The builder names
+//! the `ring` provider explicitly rather than taking the process default:
+//! `rustls::ClientConfig::builder()` would use whatever
 //! `CryptoProvider` the process settled on, which belongs to `mysql_async`, and a second provider
 //! in the tree is what broke MySQL-family TLS in CI run 46887816894 (the full story is the
 //! `pgwire-replication` comment in [`Cargo.toml`](../../Cargo.toml)). `cargo tree` carries no
@@ -41,50 +45,4 @@ pub(crate) fn client_config(rootcert: Option<&str>) -> Result<rustls::ClientConf
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth())
-}
-
-/// Pulls `sslrootcert=<path>` (and only it) out of the DSN's parameter block; the path is
-/// percent-decoded the way `src/config.rs` encodes it.
-pub(crate) fn split_sslrootcert(dsn: &str) -> (std::borrow::Cow<'_, str>, Option<String>) {
-    let Some((base, query)) = dsn.split_once('?') else {
-        return (dsn.into(), None);
-    };
-    let mut kept = Vec::new();
-    let mut root = None;
-    for p in query.split('&') {
-        match p.strip_prefix("sslrootcert=") {
-            Some(v) => root = Some(percent_decode(v)),
-            None => kept.push(p),
-        }
-    }
-    if root.is_none() {
-        return (dsn.into(), None);
-    }
-    let d = if kept.is_empty() {
-        base.to_string().into()
-    } else {
-        format!("{base}?{}", kept.join("&")).into()
-    };
-    (d, root)
-}
-
-/// The `%XX` form `src/config.rs`'s `encode` produces (a file path is otherwise literal). Also
-/// used by the source's DSN reading (`src/pgsrc/transport.rs`, `split_tls_params`), so one decoder
-/// reads what one encoder wrote.
-pub(crate) fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }

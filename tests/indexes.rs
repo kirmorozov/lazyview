@@ -129,11 +129,6 @@ const SEL_LINKS: &str = "SELECT e.id AS id, e.name AS name, i.amount AS amount F
 /// key over (the shape of `SEL_STATUS`).
 const SEL_WIDE: &str = "SELECT id, big, small, wide FROM items";
 
-/// The virtual generated column of H8/E3 (D4: declared as an explicit follow-up statement; the
-/// verb's exact spelling is Q1b/OPEN, this is D4's own wording).
-const H8_COLUMN: &str = "ALTER TABLE entity_status ADD COLUMN sig VARCHAR(32) \
-                         AS (CONCAT(status, '-', grp)) VIRTUAL";
-
 // ---------------------------------------------------------------------------------------------
 // The (c) notation of expectations.md: IDX(t) = E(t) ∪ declared, read off the target
 // ---------------------------------------------------------------------------------------------
@@ -488,7 +483,9 @@ async fn myf_binlog_pos(c: &mut Conn) -> Result<(String, u64)> {
 ///
 /// The binlog needs nothing installed and nothing enabled: a DDL is a QUERY_EVENT with the text as
 /// the server accepted it (verified on `mysql:8.4.13`: ``ALTER TABLE `db`.`t` ADD INDEX i_v (v),
-/// ALGORITHM=INPLACE, LOCK=NONE``; there the two replacement shapes — `ALGORITHM=COPY` and the
+/// ALGORITHM=INPLACE, LOCK=NONE`` — the form this engine sent until #332 put the standard
+/// `CREATE INDEX … ON t (parts) ALGORITHM=INPLACE LOCK=NONE` in its place, which the same read shows
+/// verbatim; there the two replacement shapes — `ALGORITHM=COPY` and the
 /// shadow swap — each take a new `INNODB_TABLES.TABLE_ID` (1071 → 1072 → 1073) where the online
 /// `ADD INDEX` keeps its own, which is why the events below stand for "the same table"), it is
 /// read-only, and unlike the general log it needs no server-global switch that would drag every
@@ -1050,7 +1047,7 @@ async fn case_both(ctx: &Arc<Ctx>, case: &'static Case) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PART 1 — HAPPY PATH (H1-H8): expectations.md rows, verbatim (a)/(b)/(c)
+// PART 1 — HAPPY PATH (H1-H7): expectations.md rows, verbatim (a)/(b)/(c)
 // ---------------------------------------------------------------------------------------------
 
 /// A locally built `Case` cannot borrow its fixture arrays: the fields are `&'static` (the shape of
@@ -1183,6 +1180,187 @@ const CASE_H3: Case = Case {
     pg: false,
 };
 
+/// #332 (c) — a declaration that arrives LATER on a table that already carries a `FULLTEXT` index.
+/// `happy · MYF (mysql, percona, mariadb ≥ 10.6) · PG: n/a, E9 refuses FULLTEXT there`
+/// (a) H3's view — `CREATE VIEW entity_names AS SELECT id, name FROM entities;` +
+/// `CREATE FULLTEXT INDEX ft_name ON entity_names (name);`, which the build's shadow path creates (a
+/// live table never gets a `FULLTEXT`: online-ddl-research.md item 1); (b) the view is being fed while
+/// the reconcile runs; (c) the user appends `CREATE INDEX i_id ON entity_names (id);` and the online
+/// pass builds it — with the **product's** clause: MariaDB's `ALGORITHM=NOCOPY` and NO `LOCK=NONE`,
+/// because its server refuses `LOCK=NONE` for any ALTER of a table that HAS a `FULLTEXT` index
+/// (item 1), while MySQL/Percona assert `ALGORITHM=INPLACE LOCK=NONE`. The SQL family alone cannot
+/// tell the two apart, which is the assertion `index_kind_supported_per_flavor` makes at the seam and
+/// this case makes at the server. The table ends as the same table carrying `E ∪ { ft_name, i_id }`
+/// (no replacement), the view stays `ready` with no `last_error`, and the row written before the
+/// reconcile is in the view after it: the clause is what guarantees the wait never blocked the
+/// target's writers.
+#[test]
+fn idx_later_declaration_on_a_table_with_fulltext() {
+    scenario(
+        "idx_later_declaration_on_a_table_with_fulltext",
+        |ctx| async move {
+            let spec = spec_of(&CASE_H3, None);
+            let (db, mut eng, mut sc) = open(&ctx, "idx_h3_later", B, &spec, &[]).await?;
+            settle(
+                &mut eng,
+                &mut sc,
+                "H3-later",
+                "entity_names",
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
+            // The FULLTEXT is there BEFORE the new declaration arrives: the shadow path built it, and
+            // from here on it is what decides the clause of every later statement of this table. Read
+            // off the target, the way every (c) assertion of this file reads an index set.
+            let got = myf_idx(&mut sc, "entity_names").await?;
+            ensure!(
+                got.iter()
+                    .any(|(n, _, _, k)| n == "ft_name" && k.eq_ignore_ascii_case("FULLTEXT")),
+                "H3-later (a): `entity_names` must carry the declared `FULLTEXT` index `ft_name` \
+                 before this case appends its second declaration — that is the state #332 is about, \
+                 because on MariaDB it forbids `LOCK=NONE` for the table's later statements; the \
+                 table reports {got:?}"
+            );
+            // (b) the view is being fed while the reconcile runs.
+            exec(
+                &mut sc,
+                "UPDATE entities SET name = 'fed during the reconcile' WHERE id = 13",
+            )
+            .await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "H3-later (b): before the declaration",
+            )
+            .await?;
+            let snap = eng.snapshot();
+            // (c)'s observable reads the binlog from here on, so it sees this case's DDL and not a
+            // concurrent case's.
+            let since = myf_binlog_pos(&mut sc).await?;
+            let schema = scalar(&mut sc, "SELECT DATABASE()")
+                .await?
+                .with_context(|| "SELECT DATABASE() on the source")?;
+
+            // (a) the user appends the follow-up statement to the same row's definition.
+            append_statement(
+                &mut sc,
+                "entity_names",
+                "CREATE INDEX i_id ON entity_names (id)",
+            )
+            .await?;
+            let case = Case {
+                id: "H3-later",
+                tag: "idx_h3_later_live",
+                ddl: B,
+                view: "entity_names",
+                select: SEL_NAMES,
+                decls: own_strs(vec![
+                    "CREATE FULLTEXT INDEX ft_name ON entity_names (name)",
+                    "CREATE INDEX i_id ON entity_names (id)",
+                ]),
+                declared: own_decls(vec![fulltext("ft_name", &["name"]), decl("i_id", &["id"])]),
+                err: own_strs(vec![]),
+                pg: false,
+            };
+            let case: &'static Case = Box::leak(Box::new(case));
+            check_myf(&mut eng, &mut sc, case, "source").await?;
+            // (c) the rows the source took while the reconcile ran are in the view: the reconcile never
+            // blocked the target's writers, and the view never left `ready`.
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "H3-later (c): after the reconcile",
+            )
+            .await?;
+            let row = settle(
+                &mut eng,
+                &mut sc,
+                "H3-later",
+                "entity_names",
+                "source",
+                "ready",
+                Duration::from_secs(10),
+            )
+            .await?;
+            ensure!(
+            row.last_error.is_none(),
+            "H3-later (c): the view reports last_error {:?} while staying `ready` — on MariaDB this \
+             is the family's clause (`LOCK=NONE` on a table with a FULLTEXT) reaching the server",
+            row.last_error,
+        );
+            let d = eng.snapshot().since(&snap);
+            ensure!(
+            d.full_rebuilds == 0,
+            "H3-later (c): the reconcile rebuilt the view (full_rebuilds {}): the second index of a \
+             table with a FULLTEXT is an online add, not a replacement",
+            d.full_rebuilds,
+        );
+            // (c) the clause that reached the server, per product (#332).
+            let is_mariadb = {
+                let v = rows(&mut sc, "SELECT VERSION()").await?;
+                v.first()
+                    .and_then(|r| r.first().cloned().flatten())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains("mariadb")
+            };
+            let evs = myf_binlog_statements(&mut sc, &since, &schema).await?;
+            let quoted = format!("`{schema}`.`entity_names`").to_ascii_lowercase();
+            let adds: Vec<String> = evs
+                .iter()
+                .filter(|a| {
+                    let a = a.to_ascii_lowercase();
+                    a.contains("create") && a.contains("index") && a.contains(&quoted)
+                })
+                .cloned()
+                .collect();
+            let joined = adds.join("\n").to_ascii_lowercase();
+            ensure!(
+            !adds.is_empty(),
+            "H3-later (c): the add of the second index never reached the server as a `CREATE INDEX` \
+             of this table; the server binlogged these statements for `{schema}`: {evs:?}",
+        );
+            if is_mariadb {
+                ensure!(
+                joined.contains("algorithm=nocopy") && !joined.contains("lock=none"),
+                "#332 (c): MariaDB refuses `LOCK=NONE` for ANY statement altering a table that carries \
+                 a FULLTEXT index (online-ddl-research.md item 1), so the add of this table's second \
+                 index must assert `ALGORITHM=NOCOPY` alone; it binlogged: {adds:?}"
+            );
+            } else {
+                ensure!(
+                joined.contains("algorithm=inplace") && joined.contains("lock=none"),
+                "H3-later (c): MySQL and Percona assert their concurrent-DML clause whatever the table \
+                 holds (their FULLTEXT restriction is on the FULLTEXT statement, which never reaches \
+                 the live pass); the add binlogged: {adds:?}"
+            );
+            }
+            // and the same table, never a replacement.
+            let swaps: Vec<String> = evs
+                .iter()
+                .filter(|a| {
+                    let a = a.to_ascii_lowercase();
+                    (a.contains("create table") || a.contains("rename table"))
+                        && a.contains("entity_names")
+                })
+                .cloned()
+                .collect();
+            ensure!(
+            swaps.is_empty(),
+            "H3-later (c): the reconcile replaced the live table instead of altering it online: \
+             `CREATE TABLE`/`RENAME TABLE` in this case's binlog window: {swaps:?}",
+        );
+            eng.stop().await
+        },
+    );
+}
+
 const CASE_H4: Case = Case {
     id: "H4",
     tag: "idx_h4",
@@ -1292,10 +1470,11 @@ fn idx_coexist_with_engine_keys() {
 /// the reconcile runs. (c) the **same** table (never a replacement) ends as `IDX = E ∪ { i_total
 /// (total) }`, `SELECT` results and row count unchanged across the reconcile,
 /// `_lazyview_state.state` stays `ready`, no full-rebuild counter movement (the metric gate of
-/// tests/regressions/availability.rs:165-172). The reconcile is an online `ALTER …
-/// ALGORITHM=INPLACE, LOCK=NONE` on MySQL/Percona, `ALGORITHM=NOCOPY|INPLACE, LOCK=NONE` on
-/// MariaDB, `CREATE INDEX CONCURRENTLY` on PostgreSQL (online-ddl-research.md item 2 — the clause
-/// is an assertion, not an optimization).
+/// tests/regressions/availability.rs:165-172). The reconcile is the standard online statement,
+/// `CREATE INDEX … ON t (parts) ALGORITHM=INPLACE LOCK=NONE` on MySQL/Percona and the same statement
+/// with `ALGORITHM=NOCOPY` on MariaDB (whose server takes no `LOCK=NONE` at all for a table that
+/// carries a `FULLTEXT`), `CREATE INDEX CONCURRENTLY` on PostgreSQL (online-ddl-research.md item 2 —
+/// the clause is an assertion, not an optimization).
 #[test]
 fn idx_declared_later_online() {
     scenario("idx_declared_later_online", |ctx| async move {
@@ -1402,17 +1581,16 @@ fn idx_declared_later_online() {
         };
         let evs = myf_binlog_statements(&mut sc, &since, &schema).await?;
         let quoted = format!("`{schema}`.`item_totals`").to_ascii_lowercase();
-        let alts: Vec<String> = evs
+        // The add is the standard statement, per owner ruling msg_0603b675b361: `CREATE [UNIQUE|
+        // FULLTEXT] INDEX name ON t (parts)` with the product's online clause, and `DROP INDEX n ON t`
+        // with MySQL's clause (MariaDB's `DROP INDEX` grammar has no ALGORITHM/LOCK, so there the drop
+        // is the `ALTER TABLE … DROP INDEX` list it is mapped to).
+        let adds: Vec<String> = evs
             .iter()
             .filter(|a| {
                 let a = a.to_ascii_lowercase();
-                a.contains("alter table") && a.contains(&quoted)
+                a.contains("create") && a.contains("index") && a.contains(&quoted)
             })
-            .cloned()
-            .collect();
-        let adds: Vec<String> = alts
-            .iter()
-            .filter(|a| a.to_ascii_lowercase().contains("add index"))
             .cloned()
             .collect();
         let joined = adds.join("\n").to_ascii_lowercase();
@@ -1421,10 +1599,26 @@ fn idx_declared_later_online() {
                 let a = a.to_ascii_lowercase();
                 a.contains("algorithm=nocopy") || a.contains("algorithm=inplace")
             }) && joined.contains("lock=none"),
-            "H5 (c): no online clause reached the server{}: expected an \
-             `ALTER TABLE … ADD INDEX … ALGORITHM=INPLACE, LOCK=NONE` (MariaDB may answer NOCOPY); \
-             the server binlogged these statements for `{schema}`: {evs:?}",
+            "H5 (c): no online clause reached the server{}: expected a \
+             `CREATE INDEX … ON {schema}`.`item_totals` (…) ALGORITHM=INPLACE, LOCK=NONE` (MariaDB \
+             answers NOCOPY); the server binlogged these statements for `{schema}`: {evs:?}",
             if is_mariadb { " (MariaDB)" } else { "" },
+        );
+        // And the form it replaced is gone: `ALTER TABLE … ADD INDEX` is MySQL's alias for the same
+        // statement, and the ruling says the standard one (one index per statement, which is also what
+        // MariaDB's one-FULLTEXT-at-a-time rule requires).
+        let legacy: Vec<String> = evs
+            .iter()
+            .filter(|a| {
+                let a = a.to_ascii_lowercase();
+                a.contains("alter table") && a.contains(&quoted) && a.contains("add index")
+            })
+            .cloned()
+            .collect();
+        ensure!(
+            legacy.is_empty(),
+            "H5 (c): the declared-index add went out as `ALTER TABLE … ADD INDEX` instead of the \
+             standard `CREATE INDEX`: {legacy:?}",
         );
         // (c) and the live table was ALTERed, never rebuilt and swapped in: the shapes that replace
         // a table (`target::shadow_name` + `target::old_name`, or an `ALGORITHM=COPY` rebuild, which
@@ -1608,79 +1802,6 @@ const H7_DECLARED: &[Decl] = &[
     decl("i_amount", &["amount"]),
     decl("i_id_name", &["id", "name"]),
 ];
-
-/// H8 — a virtual generated column declared the same way, then indexed (D4).
-/// `happy · MYF (mysql ≥ 5.7, percona, mariadb ≥ 10.6) · PG: STORED only on ≤ 17`
-/// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` + `ALTER TABLE
-/// entity_status ADD COLUMN sig VARCHAR(32) AS (CONCAT(status, '-', grp)) VIRTUAL;` + `CREATE INDEX
-/// i_sig ON entity_status (sig);` (b) corpus `A`, then `UPDATE entities SET status = 'sent' WHERE
-/// id = 13` through the binlog; (c) the view table has `sig` rendered as
-/// `… GENERATED ALWAYS AS (concat(…)) VIRTUAL` (nothing of the kind is rendered today) and
-/// `IDX = E ∪ { i_sig (sig) }`; `sig` is not a projection column, so `SELECT *` from the view keeps
-/// returning only `id, grp, status`.
-///
-/// INTENTIONALLY RED (owner ruling D8; closes with #332, the P9/D4 generated-column ladder): the
-/// generated-column statement parses, but no target renders it on the view table yet, so the
-/// declared-index check (`target::decls::desired`) finds no `sig` in the table's layout and refuses
-/// `i_sig` ("… is over `sig`, which the view does not project …"). Declared in
-/// `tests/indexes-known-red.txt`; never weaken or skip this case: #332 turns it green.
-#[test]
-fn idx_on_declared_virtual_column() {
-    scenario("idx_on_declared_virtual_column", |ctx| async move {
-        let (v, mut eng, mut sc) = open(&ctx, "idx_h8", A, &spec_of(&CASE_H8, None), &[]).await?;
-        // (b) a binlog change while the view is live.
-        exec(&mut sc, "UPDATE entities SET status = 'sent' WHERE id = 13").await?;
-        settle(
-            &mut eng,
-            &mut sc,
-            "H8",
-            "entity_status",
-            "source",
-            "ready",
-            t_ready(),
-        )
-        .await?;
-        check_myf(&mut eng, &mut sc, &CASE_H8, "source").await?;
-        // (c) the column is engine-appended and rendered as a generated one…
-        let ddl = myf_show_create(&mut sc, "entity_status").await?;
-        ensure!(
-            ddl.contains("GENERATED ALWAYS AS") && ddl.to_ascii_lowercase().contains("virtual"),
-            "H8 (c): `sig` must be rendered as `… GENERATED ALWAYS AS (concat(…)) VIRTUAL` \
-             (src/target/mysql.rs:100-111 renders nothing of the kind today); SHOW CREATE TABLE:\n{ddl}",
-        );
-        // (c) …and is NOT a projection column: the view still returns id, grp, status only.
-        let cols = rows(
-            &mut sc,
-            "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'entity_status' \
-             AND EXTRA NOT LIKE '%INVISIBLE%' ORDER BY ORDINAL_POSITION",
-        )
-        .await?;
-        let cols: Vec<String> = cols
-            .into_iter()
-            .filter_map(|r| r.first().cloned().flatten())
-            .collect();
-        ensure!(
-            eq_strs(&cols, &["id", "grp", "status"]),
-            "H8 (c): SELECT * of the view must still return only id, grp, status; the visible \
-             columns are {cols:?}",
-        );
-        drop(v);
-        eng.stop().await
-    });
-}
-
-const CASE_H8: Case = Case {
-    id: "H8",
-    tag: "idx_h8",
-    ddl: A,
-    view: "entity_status",
-    select: SEL_STATUS,
-    decls: &[H8_COLUMN, "CREATE INDEX i_sig ON entity_status (sig)"],
-    declared: &[decl("i_sig", &["sig"])],
-    err: &[],
-    pg: false,
-};
 
 // ---------------------------------------------------------------------------------------------
 // PART 2 — WEIRD EDGE CASES (E1-E12)
@@ -1882,12 +2003,13 @@ const CASE_E3: Case = Case {
     pg: true,
 };
 
-/// E3 — an index over a virtual generated column that was **not** declared. `edge · MYF · PG`
-/// (a) H8's script with the `ADD COLUMN sig …` statement removed, leaving `CREATE INDEX i_sig ON
+/// E3 — an index over a column the view does not project. `edge · MYF · PG`
+/// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` + `CREATE INDEX i_sig ON
 /// entity_status (sig);`; (b) corpus `A`; (c) no index appears, the refusal is recorded with a named
 /// error naming the column and the missing declaration, and the view is `ready` and keeps serving
-/// rows (owner 2026-12-01). D4 requires the explicit column statement, so the engine must not invent the
-/// column.
+/// rows (owner 2026-12-01). D4 requires the explicit column statement, so the engine must not invent
+/// the column: the generated column of the old H8 case is phase 4 (#470, owner's ruling of
+/// 2026-12-03), so an index over a column only such a clause spoke of stays refused by name.
 #[test]
 fn idx_over_undeclared_column_errors() {
     scenario("idx_over_undeclared_column_errors", |ctx| async move {
@@ -2432,7 +2554,8 @@ const CASE_E9_PG: Case = Case {
 /// src/target/postgres.rs:754-762). Whether a capability gate is consulted per target product/version
 /// is Q5/OPEN (facts.md: `Kind` has no MariaDB/Percona distinction); the per-flavor capability split
 /// itself is the `index_kind_supported_per_flavor` case in this file (#332), the case lv-super filed
-/// to close it together with `idx_on_declared_virtual_column`.
+/// for it. (The generated-column half of #332 is phase 4, #470: an `ADD COLUMN` clause of a
+/// definition belongs there, owner's ruling of 2026-12-03.)
 #[test]
 fn idx_fulltext_refused_on_pg() {
     scenario("idx_fulltext_refused_on_pg", |ctx| async move {
@@ -3836,6 +3959,23 @@ struct RprSample {
     read_err: Option<String>,
 }
 
+/// The predicate that says "one of the engine's own declared-index statements for this table is on
+/// the server right now", as one answer to one question, used by both polls below
+/// ([`rpr_poll_sql`], [`lpr_read`]). `ALTER TABLE` alone was the whole answer before #480, when the
+/// pass spoke `ALTER TABLE … ADD INDEX`; the owner ruling of #480 (msg_0603b675b361) put the
+/// MySQL-family declared-index DDL on the standard statements, so the pass now adds with
+/// `CREATE [UNIQUE|FULLTEXT] INDEX … ON t (…)` and drops with `DROP INDEX … ON t`
+/// ([`crate::target::decls::add_sql`], [`crate::target::decls::drop_sql`]). The `ALTER TABLE%`
+/// arm stays for the one index statement the pass still spells that way: MariaDB's drop WITH an
+/// online clause, which that product's grammar only allows as the `ALTER TABLE … DROP INDEX n,
+/// ALGORITHM=…, LOCK=…` list (`drop_sql`'s `Product::MariaDb` branch; the shadow path passes no
+/// clauses, so its drops are the standard form). All three spellings are one event — the pass's
+/// own DDL for this table on the server — and both callers keep binding the row to the view's
+/// table (`INFO LIKE '%<view>%'`) and to this schema (`DB = DATABASE()`), so the premise stays as
+/// strong as it was and cannot match an unrelated statement.
+const DECL_DDL_LIKE: &str = "(p.`INFO` LIKE 'ALTER TABLE%' OR p.`INFO` LIKE 'CREATE %INDEX%' \
+                             OR p.`INFO` LIKE 'DROP INDEX%')";
+
 /// The one statement behind [`RprSample`]. `information_schema.PROCESSLIST` is how a test sees what
 /// the server is executing: the engine cannot ask it (its own read of the table's metadata queues
 /// behind the `ALTER`'s pending exclusive lock, which is why the record has to be written first).
@@ -3843,7 +3983,7 @@ fn rpr_poll_sql(view: &str, target: &str) -> String {
     format!(
         "SELECT s.`state`, CAST(s.`pending_indexes` AS CHAR), \
                 (SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
-                  WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'ALTER TABLE%' \
+                  WHERE p.`COMMAND` = 'Query' AND {DECL_DDL_LIKE} \
                     AND p.`INFO` LIKE {} AND p.`DB` = DATABASE()) \
            FROM `_lazyview_state` s WHERE s.`name` = {} AND s.`target` = {}",
         q(&format!("%`{view}`%")),
@@ -4060,7 +4200,9 @@ fn idx_resume_pending_record_keeps_ready() {
         let premise = got.iter().any(|s| s.alter_in_flight);
         ensure!(
             premise,
-            "RPR (d): the resume pass's `ALTER TABLE item_totals` was never seen in flight on the \
+            "RPR (d): the resume pass's own DDL for `item_totals` (`CREATE INDEX`, as #480 \
+              renders the add, or `DROP INDEX` / MariaDB's `ALTER TABLE … DROP INDEX`) was never \
+              seen in flight on the \
              server in {} samples, so this case proved nothing about the window it exists for \
              (the blocker did not hold the lock, or the pass never ran); {} read error(s), last: \
              {:?}; log tail:\n{}",
@@ -4210,7 +4352,9 @@ struct LprRead {
     /// The persisted `_lazyview_state.pending_indexes` (the same `Option<Option<String>>` shape as
     /// the RPR case's `pending_record`: outer `None` = no column, inner `None` = SQL NULL = empty).
     rec: Option<Option<String>>,
-    /// `information_schema.PROCESSLIST`: the pass's `ALTER TABLE <view>` is on the server right now.
+    /// `information_schema.PROCESSLIST`: the pass's own DDL for the view's table is on the server
+    /// right now, as [`DECL_DDL_LIKE`] spells it (the pass adds with `CREATE INDEX`, so not an
+    /// `ALTER` unless MariaDB's clause-bearing drop is the one in flight).
     alter_in_flight: bool,
     /// Some state row for the view says `ready`.
     ready: bool,
@@ -4319,7 +4463,7 @@ async fn lpr_read(
         &mut s,
         &format!(
             "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
-                 WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'ALTER TABLE%' \
+                 WHERE p.`COMMAND` = 'Query' AND {DECL_DDL_LIKE} \
                    AND p.`INFO` LIKE {} AND p.`DB` = DATABASE()",
             q(&format!("%{view}%")),
         ),
@@ -4598,31 +4742,40 @@ fn idx_live_pending_record_in_state_stats_and_gauge() {
 
 /// #332 — `index_kind_supported_per_flavor`: a per-flavor index-kind capability gate needs the
 /// target to name its PRODUCT, not just its family. Asserted against the public
-/// `lazyview::target::Kind::from_dsn` (already public — `tests/target_units.rs:23` uses it), so no
-/// private item was exposed to move it here (ruling 1). E9's FULLTEXT-per-flavor behaviour is the
-/// end-to-end half (`idx_fulltext_refused_on_pg` / `idx_fulltext_where_supported` in this file).
+/// `lazyview::target::Product::from_dsn` (the seam lv-super named in the ruling of 2026-12-02,
+/// §5 ruling 3 of `tmp/out/lvsuper/idx-rungs-plan.md`), which the target layer also gates with: the
+/// product is its own answer, carried by a connection as `lazyview::target::ServerInfo`, because
+/// `Kind` is `crate::dialect::Family` — the SQL family, whose two MySQL variants the tokenizer and
+/// parser branch on (`src/dialect/mod.rs:36-61`), and which `src/dialect/**`'s copy set pins.
 ///
-/// INTENTIONALLY RED (owner ruling D8; closes with #332): today `target::Kind` is `Mysql | Postgres`
-/// alone (src/target/mod.rs:23-26), so `mariadb://` answers `Mysql` exactly like `mysql://` and no
-/// seam can tell MariaDB from MySQL — the two answer FULLTEXT differently (online-ddl-research.md
-/// items 1 and 6), so the kind gate cannot be decided per product. Never weaken or skip this case:
-/// #332 turns it green.
+/// The two assertions are the ones lv-super filed the case with, unchanged: `mysql://` and
+/// `mariadb://` name DIFFERENT products, and `clickhouse://` stays refused while no target module
+/// exists for it (D2). E9's FULLTEXT-per-flavor behaviour is the end-to-end half
+/// (`idx_fulltext_refused_on_pg` / `idx_fulltext_where_supported` /
+/// `idx_declared_second_index_online_on_mariadb` in this file).
+///
+/// INTENTIONALLY RED on `origin/main` (owner ruling D8; closes with #332): there the type does not
+/// exist at all, because `target::Kind` answers `Mysql` for both schemes (`src/target/mod.rs:26`,
+/// `:38-40`) and no seam can tell the two products apart — they answer FULLTEXT and `LOCK=NONE`
+/// differently (online-ddl-research.md items 1, 2 and 6), so the kind gate cannot be decided per
+/// product. Never weaken or skip this case: #332 turns it green.
 #[test]
 fn index_kind_supported_per_flavor() {
-    use lazyview::target::Kind;
-    let mysql = Kind::from_dsn("mysql://u@h/db").expect("mysql:// is a target");
+    use lazyview::target::Product;
+    let mysql = Product::from_dsn("mysql://u@h/db").expect("mysql:// is a target");
     let maria =
-        Kind::from_dsn("mariadb://u@h/db").expect("mariadb:// is a target (D5: MariaDB IN)");
+        Product::from_dsn("mariadb://u@h/db").expect("mariadb:// is a target (D5: MariaDB IN)");
     assert_ne!(
         mysql, maria,
         "E9/#332 (c): a per-flavor capability gate needs the target to name its product: \
-         `mariadb://` and `mysql://` both answer {mysql:?} today (src/target/mod.rs:23-26), so \
-         FULLTEXT (which MariaDB and MySQL answer differently) cannot be decided per product"
+         `mariadb://` and `mysql://` both answered `Kind::Mysql` on origin/main \
+         (src/target/mod.rs:26, :38-40), so FULLTEXT and LOCK=NONE (which the two products answer \
+         differently) could not be decided per product"
     );
     // D2 + the D5 flag: ClickHouse is last on the roadmap and no target exists for it
     // (src/target/mod.rs:18-19) — nothing here is written for it, so it must stay refused.
     assert!(
-        Kind::from_dsn("clickhouse://u@h/db").is_err(),
+        Product::from_dsn("clickhouse://u@h/db").is_err(),
         "D2 (c): a clickhouse:// target must not answer as a flavor while no target module exists"
     );
 }

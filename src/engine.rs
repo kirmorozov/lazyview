@@ -477,6 +477,14 @@ fn served_sofar(
 struct Target {
     /// The target family, from the DSN's scheme.
     kind: target::Kind,
+    /// What this target's server **is**, as one answer (#332): the DSN's claim until the connection
+    /// asks the server, the server's answer from then on. `Engine::target_conn` and
+    /// [`Engine::decl_conn`] set it while connecting, and it is the only thing the declared-index
+    /// gate and the online clauses read — this replaces the two per-statement version sniffs the
+    /// target layer used to keep (`target::decls::product`, `mysql::for_server`'s `mariadb` test).
+    /// Cloned out to each pass, because the answer belongs to the connection whose statements those
+    /// are.
+    srv: target::ServerInfo,
     opts: target::Opts,
     schema: String,
     conn: Option<target::Conn>,
@@ -3931,6 +3939,13 @@ impl Engine {
             SOURCE_TARGET.to_string(),
             Target {
                 kind: target::Kind::Mysql,
+                // The source names its product with its scheme when it names one at all; a source
+                // carries no declared indexes, and its own product is `config::Flavor`, so a scheme
+                // the MySQL parser takes without naming a product leaves no claim (#332).
+                srv: target::ServerInfo::declared(
+                    target::Kind::Mysql,
+                    target::Product::from_dsn(&cfg.dsn).ok(),
+                ),
                 opts: target::Opts::Mysql(src_opts.clone()),
                 schema: schema.clone(),
                 conn: None,
@@ -3944,12 +3959,19 @@ impl Engine {
             },
         );
         for (name, dsn) in &cfg.targets {
-            let (kind, opts) = target::opts(dsn)?;
+            // One scheme read for both facts this entry carries about `dsn`, so the family and the
+            // claimed product can never disagree — and a `postgres://` target simply names no
+            // MySQL-family product, which is an answer and not an error (#332: `Product` gates the
+            // MySQL family's kinds, the family alone answers PostgreSQL's).
+            let srv = target::server_of_dsn(dsn)?;
+            let kind = srv.family();
+            let (_, opts) = target::opts(dsn)?;
             let ts = target::schema_of(&opts, &format!("target {name}"))?;
             targets.insert(
                 name.clone(),
                 Target {
                     kind,
+                    srv,
                     opts,
                     schema: ts,
                     conn: None,
@@ -5663,15 +5685,20 @@ impl Engine {
                 );
             }
             let (rows, bytes) = (self.cfg.write_batch_rows, self.cfg.write_batch_bytes);
+            let declared = target.srv.claimed();
             let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
                 let mut c =
                     connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
                         .await?;
-                let w = match &mut c {
+                let (w, srv) = match &mut c {
                     target::Conn::Mysql(c) => {
-                        target::write_opts_with(c, target.kind, rows, bytes, &metrics).await?
+                        target::write_opts_with(c, target.kind, rows, bytes, &metrics, declared)
+                            .await?
                     }
-                    target::Conn::Postgres(c) => c.write_opts(target.kind, rows, bytes).await?,
+                    target::Conn::Postgres(c) => (
+                        c.write_opts(target.kind, rows, bytes).await?,
+                        target::ServerInfo::Postgres,
+                    ),
                 };
                 let mode = match &mut c {
                     target::Conn::Mysql(c) => session_sql_mode(c).await?,
@@ -5679,7 +5706,7 @@ impl Engine {
                     // `target::postgres::session_setup`).
                     target::Conn::Postgres(_) => String::new(),
                 };
-                Ok::<_, anyhow::Error>((c, w, mode))
+                Ok::<_, anyhow::Error>((c, w, srv, mode))
             })
             .await
             {
@@ -5690,9 +5717,12 @@ impl Engine {
             };
             metrics.beat();
             match r {
-                Ok((c, w, mode)) => {
+                Ok((c, w, srv, mode)) => {
                     target.conn = Some(c);
                     target.write = Some(w);
+                    // The server's own answer, read with the write options it already gave: this is
+                    // the target's one product answer from here on (#332).
+                    target.srv = srv;
                     target.sql_mode = Some(mode);
                     target.failures = 0;
                     target.retry_at = None;
@@ -5727,12 +5757,23 @@ impl Engine {
                     (at - Instant::now()).as_secs_f64()
                 );
             }
+            let declared = target.srv.claimed();
             let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
                 let mut c =
                     connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
                         .await?;
                 target::decls::prepare_session(&mut c, &metrics).await?;
-                Ok::<_, anyhow::Error>(c)
+                // The product answer of THIS connection, asked once at connect: it is the connection
+                // the declared-index pass sends its DDL on, so it is the answer the gate and the
+                // online clauses are taken from (#332).
+                let srv = match &mut c {
+                    target::Conn::Mysql(c) => {
+                        target::ServerInfo::detect(c, declared, &format!("target {t}'s index DDL"))
+                            .await?
+                    }
+                    target::Conn::Postgres(_) => target::ServerInfo::Postgres,
+                };
+                Ok::<_, anyhow::Error>((c, srv))
             })
             .await
             {
@@ -5746,8 +5787,11 @@ impl Engine {
             };
             metrics.beat();
             match r {
-                Ok(c) => {
+                Ok((c, srv)) => {
                     target.ddl_conn = Some(c);
+                    // Same DSN, same server: this is the same answer [`Engine::target_conn`] records,
+                    // and the pass reads this connection's.
+                    target.srv = srv;
                     target.ddl_failures = 0;
                     target.ddl_retry_at = None;
                 }
@@ -5760,6 +5804,32 @@ impl Engine {
             }
         }
         Ok(target.ddl_conn.as_mut().unwrap())
+    }
+
+    /// [`Engine::target_conn`] together with the target's one product answer (#332). The two travel
+    /// together because a caller that sends DDL must gate it with the answer of the very connection
+    /// its statements ride, and the connect is where that answer was read.
+    ///
+    /// The connect is asked for twice on purpose: the first pass opens the connection and records the
+    /// server's answer on the target, and only then is the answer safe to copy out — reading it while
+    /// the connection is borrowed would be a second borrow of `Self`. The second call is the cheap
+    /// one: the connection is already there, so it returns it without dialling again.
+    async fn target_conn_srv(
+        &mut self,
+        t: &str,
+    ) -> Result<(&mut target::Conn, target::ServerInfo)> {
+        self.target_conn(t).await?;
+        let srv = self.targets[t].srv.clone();
+        Ok((self.target_conn(t).await?, srv))
+    }
+
+    /// [`Engine::decl_conn`] with the target's one product answer, exactly as
+    /// [`Engine::target_conn_srv`] does for the write connection: the declared-index pass runs on
+    /// this one, so this is the answer its statements are built from.
+    async fn decl_conn_srv(&mut self, t: &str) -> Result<(&mut target::Conn, target::ServerInfo)> {
+        self.decl_conn(t).await?;
+        let srv = self.targets[t].srv.clone();
+        Ok((self.decl_conn(t).await?, srv))
     }
 
     /// Drops the declared-index pass's connection after a statement failed on it: a server-side
@@ -5824,8 +5894,8 @@ impl Engine {
             let naming = self.decl_naming(&t, &name);
             // Columns as the layout's, and the unique index rows are upserted by (tables
             // built before upserts lack `_lv_row`: rebuilt once).
-            let fits = match self.target_conn(&t).await {
-                Ok(conn) => match conn.table_columns(&ts, &name).await {
+            let fits = match self.target_conn_srv(&t).await {
+                Ok((conn, srv)) => match conn.table_columns(&ts, &name).await {
                     Ok(c) if target::layout_matches(kind, &layout, &c) => {
                         conn.has_row_index(&ts, &name, &layout).await.unwrap_or(false)
                             // #278 (E6): a table carrying an index lazyview never created is not the
@@ -5834,7 +5904,7 @@ impl Engine {
                             // through `building` (so a test can watch it converge).
                             && target::decls::shape_matches(
                                 conn,
-                                kind,
+                                &srv,
                                 &ts,
                                 &name,
                                 &name,
@@ -5935,7 +6005,7 @@ impl Engine {
             let Some(td) = self.targets.get(t) else {
                 continue;
             };
-            let (kind, ts) = (td.kind, td.schema.clone());
+            let ts = td.schema.clone();
             let naming = self.decl_naming(t, &name);
             // What this target still wants: a declaration recorded failed here is forgotten, and an
             // index of it that is still on the table is dropped like any undeclared one. It is the
@@ -5951,10 +6021,10 @@ impl Engine {
                     list.extend(r.pending_indexes.iter().cloned());
                 }
             }
-            let owed = match self.decl_conn(t).await {
-                Ok(conn) => target::decls::owed_online(
+            let owed = match self.decl_conn_srv(t).await {
+                Ok((conn, srv)) => target::decls::owed_online(
                     conn,
-                    kind,
+                    &srv,
                     &ts,
                     &name,
                     &name,
@@ -5973,11 +6043,11 @@ impl Engine {
             if let Some(o) = owed {
                 self.set_decl_owed(idx, t, &o.names).await;
             }
-            let r = match self.decl_conn(t).await {
-                Ok(conn) => {
+            let r = match self.decl_conn_srv(t).await {
+                Ok((conn, srv)) => {
                     target::decls::converge(
                         conn,
-                        kind,
+                        &srv,
                         &ts,
                         &name,
                         &name,
@@ -6121,6 +6191,7 @@ impl Engine {
                     decls: self.slots[idx].decls_for(t),
                     opts: self.targets[t].opts.clone(),
                     kind: self.targets[t].kind,
+                    srv: self.targets[t].srv.clone(),
                     schema: self.targets[t].schema.clone(),
                     marker: target::marker(&name, def_id),
                     check_side: !routine
@@ -10617,9 +10688,12 @@ impl Engine {
         let phys = target::decls::collision_index(e)?;
         let s = &self.slots[i];
         let l = s.live.as_ref()?;
-        let kind = self.targets.get(target)?.kind;
+        // The target's one product answer (#332): the same the statements on its connection were
+        // built from, so the `Wanted` this looks its `Wanted` up for cannot be gated by a
+        // different product than the one the failing write rode.
+        let srv = self.targets.get(target)?.srv.clone();
         let naming = self.decl_naming(target, &s.name);
-        let (want, _) = target::decls::desired(&s.name, &s.decls, &l.layout, kind, &naming);
+        let (want, _) = target::decls::desired(&s.name, &s.decls, &l.layout, &srv, &naming);
         let w = want
             .iter()
             .find(|w| w.unique && w.name.eq_ignore_ascii_case(&phys))?;
@@ -10630,7 +10704,8 @@ impl Engine {
 
     /// #278 (P7): the online half of the feature — converges the index set of every live view whose
     /// pass is due to *what the engine owns ∪ what the definition declares*, with the family's online
-    /// DDL (H5: `ALGORITHM=INPLACE, LOCK=NONE` on MySQL, the INPLACE fallback on MariaDB, `CREATE
+    /// DDL (H5: `CREATE INDEX … ON t (parts) ALGORITHM=INPLACE LOCK=NONE` on MySQL, MariaDB's
+    /// `NOCOPY` with the INPLACE fallback, `CREATE
     /// INDEX CONCURRENTLY` on PostgreSQL). It is what turns "the user edited `_lazyview.definition`"
     /// (E5) and "someone made an index by hand" (E4) into the shape the definition asks for — no
     /// rebuild, and no movement of `full_rebuilds`.
@@ -10720,7 +10795,7 @@ impl Engine {
                 let Some(td) = self.targets.get(t) else {
                     continue;
                 };
-                let (kind, schema) = (td.kind, td.schema.clone());
+                let schema = td.schema.clone();
                 // #278 (E7 (c) PG): computed before the connection borrow, which takes `&mut self`.
                 let naming = self.decl_naming(t, &name);
                 // What this target still wants: a declaration recorded failed here is forgotten,
@@ -10744,9 +10819,9 @@ impl Engine {
                 // written here at all: an index is an optimisation, so a view whose table does not
                 // carry one of its declared indexes serves its rows and stays `ready` (lv-super
                 // ruling 2026-12-02, owner "let view operate with degradation").
-                let owed = match self.decl_conn(t).await {
-                    Ok(conn) => target::decls::owed_online(
-                        conn, kind, &schema, &name, &name, &layout, &decls, &naming,
+                let owed = match self.decl_conn_srv(t).await {
+                    Ok((conn, srv)) => target::decls::owed_online(
+                        conn, &srv, &schema, &name, &name, &layout, &decls, &naming,
                     )
                     .await
                     .ok(),
@@ -10759,10 +10834,10 @@ impl Engine {
                 if let Some(o) = owed {
                     self.set_decl_owed(idx, t, &o.names).await;
                 }
-                let r = match self.decl_conn(t).await {
-                    Ok(conn) => {
+                let r = match self.decl_conn_srv(t).await {
+                    Ok((conn, srv)) => {
                         target::decls::converge(
-                            conn, kind, &schema, &name, &name, &layout, &decls, &metrics, &naming,
+                            conn, &srv, &schema, &name, &name, &layout, &decls, &metrics, &naming,
                         )
                         .await
                     }
@@ -12791,12 +12866,8 @@ impl Engine {
                         // paid the black-holed target's connect timeout until the build failed
                         // outright and was retried on the connect backoff, and the healthy
                         // targets stayed two rows stale past the oracle's 90 s
-                        // (`wc_child_only` on mysql80). The rebuild flag survives instead: the
-                        // untraceable cascade is re-derived on the next round, when a target
-                        // that was behind is maintained again, and the keys this refresh did
-                        // carry stay owed in the entries the feed above made. An incremental
-                        // target is never answered with a whole-view refresh
-                        // (`lag_after_build_fail`), so there is nothing to record beyond that.
+                        // (`wc_child_only` on mysql80). What the targets left out are owed for it
+                        // is recorded below, before the build starts (#391).
                         let all: Vec<String> = l
                             .targets
                             .iter()
@@ -12810,6 +12881,38 @@ impl Engine {
                             l.dirty.rebuild = true;
                             self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
                         } else {
+                            // #391: what this rebuild re-derives is not knowable per key, so a
+                            // target it leaves out owes the WHOLE view, not the units the flushes
+                            // named. The record is its lag entry's `all`, as `live_begin` makes it
+                            // for the targets its Full-mode rebuild and its no-target round leave
+                            // out, and the catch-up is the streamed build ([`Self::lag_build`]),
+                            // never a refresh that reads the view into memory (guard R1). Without
+                            // it the units retry of the target left out wrote what was named,
+                            // `lag_end` reported it caught up and readmitted it, and it kept every
+                            // row this rebuild removed from the other targets, for good (the cascade
+                            // that emptied a group in `reg_rebuild_while_a_target_lags_owes_it_the_view`).
+                            // The debt also keeps it out of the flush path until that build swaps in:
+                            // a units claim cannot fold an `all` it did not carry ([`Self::lag_subtract`]),
+                            // so the target cannot rejoin this version while its rebuild runs and then
+                            // be missing from the targets of the version the rebuild swaps in.
+                            // `posted: false`: no catch-up build of this slot reads now (its `next` is
+                            // empty, this arm's condition). A target the bound released is passed over
+                            // by [`owe_excluded_target`]. Cost (guard R3): one entry feed per target
+                            // left out, per rebuild round; nothing per binlog event.
+                            let since = live_since
+                                .clone()
+                                .unwrap_or_else(|| self.boundary.to_position());
+                            let now = Instant::now();
+                            for t in &lagging {
+                                l.behind.remove(t.as_str());
+                                owe_excluded_target(
+                                    l,
+                                    t,
+                                    &RoundDebt::WholeView { posted: false },
+                                    &since,
+                                    now,
+                                );
+                            }
                             // The routine build holds nothing ([`building_floor`]) and `since`
                             // is cleared below, so the slot is pinned here until that build swaps
                             // in (it starts at the boundary, past the change, so its swap releases
@@ -13169,9 +13272,10 @@ impl Engine {
     /// build as before.
     ///
     /// Where the whole-view debt comes from, and how it is paid (guard R1, owner rule 2026-11-26):
-    /// a `Lag` entry holds `all` from four sites only — this one, the two `live_begin` feeds (a
-    /// rebuild with no target left to write to, and the targets a Full-mode rebuild excludes), and
-    /// main's behind-flag seed in [`Self::lag_due`], which copies the buffer's own verdict. None of
+    /// a `Lag` entry holds `all` from five sites only — this one, the two `live_begin` feeds (a
+    /// rebuild with no target left to write to, and the targets a Full-mode rebuild excludes), the
+    /// targets an Incremental view's rebuild leaves out (`live_end`, #391), and main's behind-flag
+    /// seed in [`Self::lag_due`], which copies the buffer's own verdict. None of
     /// them ever reaches `refresh`: what the whole view is owed to ONE target, the streamed build
     /// delivers ([`Self::lag_build`]), because `refresh`'s `dirty.all` arm collects the view in
     /// memory (`mv::read_source(…, chunk: None …)` + one `mv::prepare`) and is priced for
@@ -13219,7 +13323,8 @@ impl Engine {
     /// The whole-view catch-up of one lagging target: the slot's own streamed build (`start_next`
     /// → `build_task` → `mv::fill`, one batch into `<name>__lv_new` at a time, then the swap),
     /// which is how a target is ever given the whole view. It is what the `all` debt of
-    /// [`Self::lag_after_build_fail`] and of the two `live_begin` feeds owes, in either
+    /// [`Self::lag_after_build_fail`], of the two `live_begin` feeds and of `live_end`'s rebuild
+    /// that leaves a lagging target out (#391) owes, in either
     /// maintenance mode, and it exists so that catching up ONE target never runs `refresh`'s
     /// `dirty.all` arm: that reads the whole view into memory (`mv::read_source(…, chunk: None …)`
     /// with one `mv::prepare` after it), which the owner's memory rule of 2026-11-26 leaves to
@@ -15958,6 +16063,11 @@ struct BuildSpec {
     target: String,
     opts: target::Opts,
     kind: target::Kind,
+    /// The target's product answer as its DSN claims it (#332): the pre-flight validation of the
+    /// declarations below runs before any connect, so the claim is the answer it has, and
+    /// [`prepare_target`] then asks the server on the connection its shadow DDL rides. Both read one
+    /// type, so the check and the statements it guards cannot disagree about what the target is.
+    srv: target::ServerInfo,
     schema: String,
     /// Ownership marker (table comment) of this view's tables: a table carrying it is ours
     /// even without a state row (a crash between the swap and the state update).
@@ -16163,7 +16273,7 @@ async fn prepare_target(
     layout: &Layout,
     (batch_rows, batch_bytes): (usize, usize),
     metrics: &Metrics,
-) -> Result<(target::Conn, mv::WriteOpts)> {
+) -> Result<(target::Conn, mv::WriteOpts, target::ServerInfo)> {
     let (t, ts) = (&spec.target, &spec.schema);
     let mut c = match tokio::time::timeout(
         TARGET_CONNECT_TIMEOUT * 3,
@@ -16180,12 +16290,25 @@ async fn prepare_target(
         Err(_) => bail!("connecting to target {t}: timed out"),
     };
     // The batch limits come from the family's own connection (engine.rs:2232's pattern): the
-    // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5).
-    let w = match &mut c {
+    // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5). The same read of
+    // `@@version` gives this connection its product answer, which is what the shadow table's DDL is
+    // built from (#332: one product answer per connection, asked once).
+    let (w, srv) = match &mut c {
         target::Conn::Mysql(mc) => {
-            target::write_opts_with(mc, spec.kind, batch_rows, batch_bytes, metrics).await
+            target::write_opts_with(
+                mc,
+                spec.kind,
+                batch_rows,
+                batch_bytes,
+                metrics,
+                spec.srv.claimed(),
+            )
+            .await
         }
-        target::Conn::Postgres(pc) => pc.write_opts(spec.kind, batch_rows, batch_bytes).await,
+        target::Conn::Postgres(pc) => pc
+            .write_opts(spec.kind, batch_rows, batch_bytes)
+            .await
+            .map(|w| (w, target::ServerInfo::Postgres)),
     }
     .with_context(|| format!("target {t}"))?;
     let ours = |m: Option<String>| m.as_deref() == Some(spec.marker.as_str());
@@ -16209,7 +16332,11 @@ async fn prepare_target(
     target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
         .await
         .with_context(|| format!("creating the shadow table on target {t}"))?;
-    Ok((c, w))
+    // #278 (D6, owner 2026-12-01): the declared indexes are NOT built here. They arrive on the
+    // filled shadow table in `build_task`, where a UNIQUE the rows do not allow is the server's
+    // refusal of that one index rather than a fill that dies on its first duplicate row. This
+    // connection's product answer travels with it (#332): those statements ride this link.
+    Ok((c, w, srv))
 }
 
 /// Seeds this build's in-memory cascade cache from the source before the table is filled: a
@@ -16321,13 +16448,13 @@ async fn build_task(
                 continue;
             }
             match prepare_target(spec, &name, &layout, batch, &metrics).await {
-                Ok((c, w)) => conns.push((c, spec.schema.clone(), w, spec)),
+                Ok((c, w, srv)) => conns.push((c, spec.schema.clone(), w, spec, srv)),
                 Err(e) => failed.push((spec.target.clone(), e)),
             }
         }
         if !conns.is_empty() {
             let mut bt: Vec<BuildTarget> = Vec::new();
-            for (c, s, w, _) in conns.iter_mut() {
+            for (c, s, w, _, _) in conns.iter_mut() {
                 bt.push(BuildTarget {
                     conn: c,
                     schema: s.clone(),
@@ -16344,15 +16471,16 @@ async fn build_task(
             // cannot take it: error 1846). After the fill, not before: a UNIQUE the rows do not
             // allow is then the server's refusal of that one index (with the duplicate it names),
             // which the build records and goes on without — never a fill that dies on its first
-            // duplicate row. Cost: one ALTER (or CREATE INDEX) per declared index per build.
+            // duplicate row. Cost: one CREATE INDEX per declared index per build. The gate and the
+            // statements read THIS connection's product answer, not the DSN's claim (#332).
             let mut gone = Vec::new();
-            for (k, (c, ts, _, spec)) in conns.iter_mut().enumerate() {
+            for (k, (c, ts, _, spec, srv)) in conns.iter_mut().enumerate() {
                 if filled.failed.iter().any(|(f, _)| *f == k) {
                     continue;
                 }
                 match target::decls::apply_shadow(
                     c,
-                    spec.kind,
+                    srv,
                     ts,
                     &target::shadow_name(&name),
                     &name,
@@ -16383,7 +16511,7 @@ async fn build_task(
             for (k, e) in out {
                 // Dropped, not disconnected: a polite QUIT on a link that just failed could wait on
                 // it, and the old `?` exit dropped these connections the same way.
-                let (c, _, _, spec) = conns.remove(k);
+                let (c, _, _, spec, _) = conns.remove(k);
                 drop(c);
                 failed.push((
                     spec.target.clone(),
@@ -16395,7 +16523,7 @@ async fn build_task(
         // the engine, which swaps (and retries) the rest as for any build.
         let mut swapped = Vec::new();
         let mut lock_wait = Vec::new();
-        for (c, ts, _, spec) in conns.iter_mut() {
+        for (c, ts, _, spec, _) in conns.iter_mut() {
             if !swap || leader_holds(&leader) {
                 // The same gate as the swap task and the loop's tail (ruling 2, A-06): the rename a
                 // swap performs is a write to a target, and an instance that cannot prove the lock
@@ -16425,7 +16553,7 @@ async fn build_task(
                 }
             }
         }
-        for (c, _, _, _) in conns {
+        for (c, _, _, _, _) in conns {
             let _ = c.disconnect().await;
         }
         if let Some(c) = ctrl {
