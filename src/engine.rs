@@ -477,6 +477,14 @@ fn served_sofar(
 struct Target {
     /// The target family, from the DSN's scheme.
     kind: target::Kind,
+    /// What this target's server **is**, as one answer (#332): the DSN's claim until the connection
+    /// asks the server, the server's answer from then on. `Engine::target_conn` and
+    /// [`Engine::decl_conn`] set it while connecting, and it is the only thing the declared-index
+    /// gate and the online clauses read — this replaces the two per-statement version sniffs the
+    /// target layer used to keep (`target::decls::product`, `mysql::for_server`'s `mariadb` test).
+    /// Cloned out to each pass, because the answer belongs to the connection whose statements those
+    /// are.
+    srv: target::ServerInfo,
     opts: target::Opts,
     schema: String,
     conn: Option<target::Conn>,
@@ -1011,7 +1019,9 @@ fn lag_holders_of<'a>(
 /// family were argued from an applied position and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloorPin<'a> {
-    /// A view whose definition changed and is not reconciled yet.
+    /// A view whose live table misses changes no buffer covers ([`Slot::stale_since`]): a
+    /// definition or source change not reconciled yet, or a change the live version could not
+    /// trace and handed to a rebuild. Held until a build started after it is swapped in.
     Stale { def_id: u64 },
     /// What the live version still owes its table: the replay position of its oldest buffered
     /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]).
@@ -1051,7 +1061,9 @@ impl FloorPin<'_> {
     /// waits, so this line reads like the reports that already name them.
     fn what(&self) -> &'static str {
         match self {
-            FloorPin::Stale { .. } => "a definition change not reconciled yet",
+            FloorPin::Stale { .. } => {
+                "a change the live table misses until a rebuild started after it swaps in"
+            }
             FloorPin::LiveSince { .. } => "changes the live version still owes its table",
             FloorPin::Dedup { .. } => "an id the dedup core holds",
             FloorPin::Lookback { .. } => "images remembered for a lookup still to run",
@@ -1245,13 +1257,16 @@ fn pending_floor_of(
 /// `None`. The one rule the saved position and the reported one share, so neither can claim more
 /// than the other (C1, #345 #319).
 ///
-/// A routine build leaves the live version maintained as usual, so that version's own `since`
-/// holds the floor and the build holds nothing extra back. Any other build — a new definition or
-/// targets, a source schema change that froze the live version, a first build — is what the view
-/// will be served from once it swaps, and it reflects only what its read saw at `started`
-/// ([`Next::started`]). Every change after that is kept for it in memory alone, in a shadow table
-/// a restart throws away, so the floor stops at the read: a restart re-reads from there and
-/// buffers them again instead of leaving the view without them.
+/// A routine build leaves the live version maintained as usual: the changes that version applies
+/// are held by its own `since`, so the build holds nothing extra back for them. A change the live
+/// version could NOT apply (its round asked for a rebuild) is not one of those: the round that
+/// hands it to the build clears `since` ([`since_after_round`]), and the slot's
+/// [`Slot::stale_since`] holds it instead ([`hand_rebuild_to_build`], [`stale_from`]). Any other
+/// build — a new definition or targets, a source schema change that froze the live version, a
+/// first build — is what the view will be served from once it swaps, and it reflects only what
+/// its read saw at `started` ([`Next::started`]). Every change after that is kept for it in memory
+/// alone, in a shadow table a restart throws away, so the floor stops at the read: a restart
+/// re-reads from there and buffers them again instead of leaving the view without them.
 fn building_floor(s: &Slot) -> Option<&Position> {
     let n = s.next.as_ref()?;
     let routine = s
@@ -1259,6 +1274,71 @@ fn building_floor(s: &Slot) -> Option<&Position> {
         .as_ref()
         .is_some_and(|l| Arc::ptr_eq(&l.plan, &n.plan) && !l.frozen);
     (!routine).then_some(&n.started)
+}
+
+/// Whether the view that holds the floor has a build **still coming**: its task has not finished
+/// and its report has not arrived (`Next::done`). A still position behind such a build is not a
+/// stall (#511) — the floor it holds, the build's own read for a version that is not live yet and
+/// the live version's buffer for the routine rebuild, cannot move until that build reports and
+/// swaps, so the line would say "nothing is coming" while something is. Measured on 2026-12-03:
+/// the 28 first builds of `reg_cascade_refusal_seed_replay` took 36.6 s together on mariadb123
+/// against a 30 s bound, and one Full rebuild with its swap took 38 s on a loaded host; both read
+/// as an unexpected WARN in the soak's §4 (`tests/common/soakcheck.rs`).
+///
+/// What is left to report is what the line was written for: a flush that never completes
+/// ([`FloorPin::LiveSince`], [`FloorPin::Dedup`], [`FloorPin::Lookback`]), a rebuild that was
+/// never claimed for a change the live table misses ([`FloorPin::Stale`] with no `next`), a
+/// whole-view debt whose catch-up build was never claimed ([`FloorPin::Lag`] with `all` and no
+/// `next` behind it), and a build whose report went missing — a task that is over with `done`
+/// still `None` has stopped making progress, which is the state [`Engine::lost_build_report`]
+/// escalates. What a running build still has to do is bounded by its own statement timeouts and
+/// by the byte budget that drops a catch-up attempt, and each of those reports itself. Only the
+/// pinned view's own slot is asked: a build of another view explains nothing about this one.
+fn a_build_is_coming(slots: &[Slot], def_id: u64) -> bool {
+    slots
+        .iter()
+        .find(|s| s.def_id == def_id)
+        .and_then(|s| s.next.as_ref())
+        .is_some_and(|n| n.done.is_none() && !n.task.is_finished())
+}
+
+/// Pins a slot's `stale_since` (`stale`) at `since`: the live table misses a change from there on
+/// that no buffer of the live version covers any more. Lowered, never raised, so an older miss
+/// keeps its position. Both floors read the pin ([`floor_pins_of`]), and only the swap of a
+/// whole build (not a partial one) that started at or after it releases it
+/// ([`Engine::finish_next`]): that is the one kind of build that shows the change. Cost: one
+/// position compare per hand-off, never per binlog event.
+fn stale_from(stale: &mut Option<Position>, since: Option<Position>) {
+    if let Some(p) = since {
+        if stale.as_ref().is_none_or(|s| p < *s) {
+            *stale = Some(p);
+        }
+    }
+}
+
+/// [`Engine::live_end`]'s hand-off of a change the live version could not apply (its round asked
+/// for a rebuild) to the build already in flight in `s`, whatever kind it is: routine, partial (a
+/// lagging target's catch-up or a down target's rejoin) or a new version. `since` is the live
+/// version's own position for the round (at or before the change), which the round then clears
+/// ([`since_after_round`]), so the slot is pinned there ([`stale_from`]): nothing else holds it.
+/// [`building_floor`] holds nothing for a routine or partial build, a new version's read can be
+/// past the change, and `n.since` is not a pin at all. Without the pin `applied()` and the saved
+/// position passed the change while the live table did not show it, and a crash in that window
+/// left the view without it for good (#507).
+///
+/// The build owes the rebuild too (`n.dirty.rebuild`): its swap hands the flag to the live
+/// version, so a build that started before the change, or a partial one, is followed by a routine
+/// rebuild, and that one releases the pin. A build that fails or is dropped hands the flag back
+/// the same way (`take_back`).
+fn hand_rebuild_to_build(s: &mut Slot, since: Option<Position>) {
+    let Some(n) = s.next.as_mut() else {
+        return;
+    };
+    n.dirty.rebuild = true;
+    if let Some(p) = since.clone() {
+        n.since.get_or_insert(p);
+    }
+    stale_from(&mut s.stale_since, since);
 }
 
 /// What a statement of `bytes` costs at the **worst** per-byte rate the run measured on the meta
@@ -1509,7 +1589,9 @@ struct Slot {
     /// Tables the definition reads (to retry a failed definition when they change/appear).
     wanted: Vec<TableRef>,
     /// Readers see a table that misses changes no dirty set covers (source DDL, upstream view
-    /// swapped) since this position, until a build started after it is swapped in.
+    /// swapped, or a change the live version could not trace and handed to a rebuild:
+    /// [`hand_rebuild_to_build`], [`stale_from`]) since this position, until a build started after
+    /// it is swapped in.
     stale_since: Option<Position>,
     /// Chained view waiting for its upstream lazyview table to be built first.
     waiting: Option<String>,
@@ -1952,6 +2034,61 @@ impl ImageRefusals {
         self.decided
             .get(key)
             .map_or(0, |r| r.warned.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// The most distinct catalog-error kinds named for one table before the latch stops naming new
+/// ones (#498). One catalog outage is a handful of messages per table — a connection reset, a
+/// permission denial, a timeout — so the cap is never reached in practice; it only bounds the
+/// latch against a source that would otherwise mint a fresh message at every TABLE_MAP. Past it
+/// the rows are still refused (the caller poisons regardless), only new messages are not named —
+/// the line that matters is already on the log.
+const MAX_CATALOG_WARN_KINDS: usize = 16;
+
+/// #498: the catalog-lookup-failure WARN latch — the mirror of [`ImageRefusals`] one step
+/// earlier. When the catalog itself fails to answer a table at the TABLE_MAP boundary (a
+/// connection reset, a permission denial, a timeout), the table is poisoned and its rows refused,
+/// which is right but silent: the operator sees refused rows with no reason. The reason is
+/// logged at WARN here, once per (table, error kind). A poisoned table re-asks the catalog at
+/// every TABLE_MAP of the table (the poison shape keeps it out of `image_maps_reconciled`, so the
+/// rows keep arriving and re-enter the boundary), so without this latch each re-ask would log the
+/// same line again — the latch is what keeps the WARN off the per-event path. Bounded to
+/// [`MAX_CATALOG_WARN_KINDS`] kinds per table, and cleared for a table when the catalog answers it
+/// again, so a later outage of the same kind earns a fresh line rather than silence.
+#[derive(Default)]
+struct CatalogFailures {
+    /// table → the error kinds already named for it.
+    warned: HashMap<TableRef, HashSet<String>>,
+}
+
+impl CatalogFailures {
+    /// Names the failure of `key` whose kind is `kind` at WARN, the first time this
+    /// (table, kind) is seen, and answers whether a line was written. A kind already named for
+    /// the table answers `false` and logs nothing (the rows are refused regardless, by the
+    /// caller); a different `kind` is a new question and logs. Past the per-table cap new kinds
+    /// are likewise silent. The line names both the table and the error, so refused rows can be
+    /// read off the log.
+    fn report(&mut self, key: &TableRef, kind: &str) -> bool {
+        let kinds = self.warned.entry(key.clone()).or_default();
+        if kinds.contains(kind) || kinds.len() >= MAX_CATALOG_WARN_KINDS {
+            return false;
+        }
+        kinds.insert(kind.to_string());
+        warn!(
+            "catalog lookup for `{}`.`{}` failed: {kind} (issue #498): its rows events are \
+             refused until the catalog answers",
+            key.0, key.1
+        );
+        true
+    }
+
+    /// The catalog answered `key` (its definition, or a clean absence), so the table is reachable
+    /// again: drop its latch, so a later failure of the same kind is named again rather than
+    /// silenced by the last outage. Free while no table is latched.
+    fn answered(&mut self, key: &TableRef) {
+        if !self.warned.is_empty() {
+            self.warned.remove(key);
+        }
     }
 }
 
@@ -2405,6 +2542,12 @@ struct Engine {
     /// event (see [`Engine::drop_unreadable`]). Empty, and one `HashMap` check per refusal, on
     /// the path that reads an image it *can* read.
     image_refusals: ImageRefusals,
+    /// #498: the catalog-lookup failures already named per table, so a table the catalog keeps
+    /// refusing is one WARN per (table, error kind) across the TABLE_MAP re-asks its poison leaves
+    /// open, not one per event (see [`CatalogFailures`] and the TABLE_MAP arm of
+    /// [`Engine::on_item`]). Empty, and one `HashMap` check per refused lookup, outside a catalog
+    /// outage.
+    catalog_failures: CatalogFailures,
     /// XA transaction being read: (xid, position before it, rows of routed tables).
     xa_current: Option<(String, XaTxn)>,
     /// Prepared XA transactions awaiting XA COMMIT / ROLLBACK.
@@ -3803,6 +3946,13 @@ impl Engine {
             SOURCE_TARGET.to_string(),
             Target {
                 kind: target::Kind::Mysql,
+                // The source names its product with its scheme when it names one at all; a source
+                // carries no declared indexes, and its own product is `config::Flavor`, so a scheme
+                // the MySQL parser takes without naming a product leaves no claim (#332).
+                srv: target::ServerInfo::declared(
+                    target::Kind::Mysql,
+                    target::Product::from_dsn(&cfg.dsn).ok(),
+                ),
                 opts: target::Opts::Mysql(src_opts.clone()),
                 schema: schema.clone(),
                 conn: None,
@@ -3816,12 +3966,19 @@ impl Engine {
             },
         );
         for (name, dsn) in &cfg.targets {
-            let (kind, opts) = target::opts(dsn)?;
+            // One scheme read for both facts this entry carries about `dsn`, so the family and the
+            // claimed product can never disagree — and a `postgres://` target simply names no
+            // MySQL-family product, which is an answer and not an error (#332: `Product` gates the
+            // MySQL family's kinds, the family alone answers PostgreSQL's).
+            let srv = target::server_of_dsn(dsn)?;
+            let kind = srv.family();
+            let (_, opts) = target::opts(dsn)?;
             let ts = target::schema_of(&opts, &format!("target {name}"))?;
             targets.insert(
                 name.clone(),
                 Target {
                     kind,
+                    srv,
                     opts,
                     schema: ts,
                     conn: None,
@@ -3940,6 +4097,7 @@ impl Engine {
             shapes: HashMap::new(),
             readahead: HashMap::new(),
             image_refusals: ImageRefusals::default(),
+            catalog_failures: CatalogFailures::default(),
             xa_current: None,
             xa_pending: HashMap::new(),
             defs_dirty: false,
@@ -5541,15 +5699,20 @@ impl Engine {
                 );
             }
             let (rows, bytes) = (self.cfg.write_batch_rows, self.cfg.write_batch_bytes);
+            let declared = target.srv.claimed();
             let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
                 let mut c =
                     connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
                         .await?;
-                let w = match &mut c {
+                let (w, srv) = match &mut c {
                     target::Conn::Mysql(c) => {
-                        target::write_opts_with(c, target.kind, rows, bytes, &metrics).await?
+                        target::write_opts_with(c, target.kind, rows, bytes, &metrics, declared)
+                            .await?
                     }
-                    target::Conn::Postgres(c) => c.write_opts(target.kind, rows, bytes).await?,
+                    target::Conn::Postgres(c) => (
+                        c.write_opts(target.kind, rows, bytes).await?,
+                        target::ServerInfo::Postgres,
+                    ),
                 };
                 let mode = match &mut c {
                     target::Conn::Mysql(c) => session_sql_mode(c).await?,
@@ -5557,7 +5720,7 @@ impl Engine {
                     // `target::postgres::session_setup`).
                     target::Conn::Postgres(_) => String::new(),
                 };
-                Ok::<_, anyhow::Error>((c, w, mode))
+                Ok::<_, anyhow::Error>((c, w, srv, mode))
             })
             .await
             {
@@ -5568,9 +5731,12 @@ impl Engine {
             };
             metrics.beat();
             match r {
-                Ok((c, w, mode)) => {
+                Ok((c, w, srv, mode)) => {
                     target.conn = Some(c);
                     target.write = Some(w);
+                    // The server's own answer, read with the write options it already gave: this is
+                    // the target's one product answer from here on (#332).
+                    target.srv = srv;
                     target.sql_mode = Some(mode);
                     target.failures = 0;
                     target.retry_at = None;
@@ -5605,12 +5771,23 @@ impl Engine {
                     (at - Instant::now()).as_secs_f64()
                 );
             }
+            let declared = target.srv.claimed();
             let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
                 let mut c =
                     connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
                         .await?;
                 target::decls::prepare_session(&mut c, &metrics).await?;
-                Ok::<_, anyhow::Error>(c)
+                // The product answer of THIS connection, asked once at connect: it is the connection
+                // the declared-index pass sends its DDL on, so it is the answer the gate and the
+                // online clauses are taken from (#332).
+                let srv = match &mut c {
+                    target::Conn::Mysql(c) => {
+                        target::ServerInfo::detect(c, declared, &format!("target {t}'s index DDL"))
+                            .await?
+                    }
+                    target::Conn::Postgres(_) => target::ServerInfo::Postgres,
+                };
+                Ok::<_, anyhow::Error>((c, srv))
             })
             .await
             {
@@ -5624,8 +5801,11 @@ impl Engine {
             };
             metrics.beat();
             match r {
-                Ok(c) => {
+                Ok((c, srv)) => {
                     target.ddl_conn = Some(c);
+                    // Same DSN, same server: this is the same answer [`Engine::target_conn`] records,
+                    // and the pass reads this connection's.
+                    target.srv = srv;
                     target.ddl_failures = 0;
                     target.ddl_retry_at = None;
                 }
@@ -5638,6 +5818,32 @@ impl Engine {
             }
         }
         Ok(target.ddl_conn.as_mut().unwrap())
+    }
+
+    /// [`Engine::target_conn`] together with the target's one product answer (#332). The two travel
+    /// together because a caller that sends DDL must gate it with the answer of the very connection
+    /// its statements ride, and the connect is where that answer was read.
+    ///
+    /// The connect is asked for twice on purpose: the first pass opens the connection and records the
+    /// server's answer on the target, and only then is the answer safe to copy out — reading it while
+    /// the connection is borrowed would be a second borrow of `Self`. The second call is the cheap
+    /// one: the connection is already there, so it returns it without dialling again.
+    async fn target_conn_srv(
+        &mut self,
+        t: &str,
+    ) -> Result<(&mut target::Conn, target::ServerInfo)> {
+        self.target_conn(t).await?;
+        let srv = self.targets[t].srv.clone();
+        Ok((self.target_conn(t).await?, srv))
+    }
+
+    /// [`Engine::decl_conn`] with the target's one product answer, exactly as
+    /// [`Engine::target_conn_srv`] does for the write connection: the declared-index pass runs on
+    /// this one, so this is the answer its statements are built from.
+    async fn decl_conn_srv(&mut self, t: &str) -> Result<(&mut target::Conn, target::ServerInfo)> {
+        self.decl_conn(t).await?;
+        let srv = self.targets[t].srv.clone();
+        Ok((self.decl_conn(t).await?, srv))
     }
 
     /// Drops the declared-index pass's connection after a statement failed on it: a server-side
@@ -5702,8 +5908,8 @@ impl Engine {
             let naming = self.decl_naming(&t, &name);
             // Columns as the layout's, and the unique index rows are upserted by (tables
             // built before upserts lack `_lv_row`: rebuilt once).
-            let fits = match self.target_conn(&t).await {
-                Ok(conn) => match conn.table_columns(&ts, &name).await {
+            let fits = match self.target_conn_srv(&t).await {
+                Ok((conn, srv)) => match conn.table_columns(&ts, &name).await {
                     Ok(c) if target::layout_matches(kind, &layout, &c) => {
                         conn.has_row_index(&ts, &name, &layout).await.unwrap_or(false)
                             // #278 (E6): a table carrying an index lazyview never created is not the
@@ -5712,7 +5918,7 @@ impl Engine {
                             // through `building` (so a test can watch it converge).
                             && target::decls::shape_matches(
                                 conn,
-                                kind,
+                                &srv,
                                 &ts,
                                 &name,
                                 &name,
@@ -5813,7 +6019,7 @@ impl Engine {
             let Some(td) = self.targets.get(t) else {
                 continue;
             };
-            let (kind, ts) = (td.kind, td.schema.clone());
+            let ts = td.schema.clone();
             let naming = self.decl_naming(t, &name);
             // What this target still wants: a declaration recorded failed here is forgotten, and an
             // index of it that is still on the table is dropped like any undeclared one. It is the
@@ -5829,10 +6035,10 @@ impl Engine {
                     list.extend(r.pending_indexes.iter().cloned());
                 }
             }
-            let owed = match self.decl_conn(t).await {
-                Ok(conn) => target::decls::owed_online(
+            let owed = match self.decl_conn_srv(t).await {
+                Ok((conn, srv)) => target::decls::owed_online(
                     conn,
-                    kind,
+                    &srv,
                     &ts,
                     &name,
                     &name,
@@ -5851,11 +6057,11 @@ impl Engine {
             if let Some(o) = owed {
                 self.set_decl_owed(idx, t, &o.names).await;
             }
-            let r = match self.decl_conn(t).await {
-                Ok(conn) => {
+            let r = match self.decl_conn_srv(t).await {
+                Ok((conn, srv)) => {
                     target::decls::converge(
                         conn,
-                        kind,
+                        &srv,
                         &ts,
                         &name,
                         &name,
@@ -5999,6 +6205,7 @@ impl Engine {
                     decls: self.slots[idx].decls_for(t),
                     opts: self.targets[t].opts.clone(),
                     kind: self.targets[t].kind,
+                    srv: self.targets[t].srv.clone(),
                     schema: self.targets[t].schema.clone(),
                     marker: target::marker(&name, def_id),
                     check_side: !routine
@@ -6832,8 +7039,10 @@ impl Engine {
         let mut pos = start;
         // Not even the server's heartbeats for this long: the connection is dead (half-open).
         let silence = (self.cfg.heartbeat * 3).max(Duration::from_secs(15));
-        // The event the reader is stuck on, and how many rounds in a row it has stopped there
+        // The place the reader is stuck on, and how many rounds in a row it has stopped there
         // (A-02): the position is what makes "log it once" and "grow the backoff" the same state.
+        // It is the round's resume boundary, never the reader's read position — see the round-end
+        // report, where both are named and only the boundary is the key.
         let mut stuck_at: Option<Position> = None;
         let mut stuck_streak: u32 = 0;
         'reconnect: loop {
@@ -7231,30 +7440,50 @@ impl Engine {
             // source that keeps cutting the stream from a reader stuck on one event; the stuck
             // position named once rather than once per retry; and the backoff for a reader that
             // would otherwise spin on one undecodable event. Counted per round, never per event.
+            // Where the next round reads from, taken here — once per round, never per event — so
+            // that the report below keys the stuck place on the one position this round and the
+            // next agree on (it goes to `pos` a few lines down, see there why that is the key).
+            let resume = self.boundary.to_position();
             let streak = match end {
                 Some(StreamEnd::Undecodable) => {
                     Metrics::add(&self.metrics.events_undecodable, 1);
                     Metrics::add(&self.metrics.stream_reconnect_undecodable, 1);
-                    let at = reader.position().clone();
-                    if stuck_at.as_ref() == Some(&at) {
+                    // The round's resume boundary, not `reader.position()`: that one is "after the
+                    // last event read", and a flush that ran while this round worked the queue read
+                    // ahead past the refused event into `drained` (see `flush_draining`) — the
+                    // position-persist flush does exactly this whenever the reconnect before it was
+                    // slow enough to land inside a round. Naming it made one stuck place two
+                    // positions: the round with such a flush printed the line again and restarted
+                    // the ladder, so a reader stuck on one event was visible only when the machine
+                    // was slow (#449's shard-B red). The boundary cannot drift while the reader is
+                    // stuck: the refused transaction never commits, so every round that comes back
+                    // to it ends at the same boundary. And a real undecodable event never needs the
+                    // guard at all — its `Err` closes the read-ahead (`Drained::open`), so the
+                    // reader stops at the bad event and the two positions cannot part; only the
+                    // test hook, which refuses an item as it is *popped*, can leave the queue full
+                    // past it.
+                    if stuck_at.as_ref() == Some(&resume) {
                         stuck_streak = stuck_streak.saturating_add(1);
                     } else {
                         // Named once per position: another round at the same place says nothing
                         // new, and the counter is what grows. The decoder's own words ride along:
                         // the position alone does not tell an operator what to do, and what the
                         // refused event says (a server switch to turn off, a build to replace) is
-                        // said once here instead of once per round of the backoff.
+                        // said once here instead of once per round of the backoff. `read_to` keeps
+                        // the reader's own position for the operator: how far it got before
+                        // refusing, which on a stuck queue is ahead of where it will resume.
                         let total = Metrics::get(&self.metrics.stream_reconnect_undecodable);
                         let detail = end_detail
                             .as_deref()
                             .unwrap_or("the reader refused the event it read");
                         error!(
-                            position = %at,
+                            position = %resume,
+                            read_to = %reader.position(),
                             "binlog event cannot be decoded; the reader stays here and backs off \
                              like a failed connect ({total} reconnects at this position so far): \
                              {detail}"
                         );
-                        stuck_at = Some(at);
+                        stuck_at = Some(resume.clone());
                         stuck_streak = 1;
                     }
                     stuck_streak
@@ -7290,7 +7519,9 @@ impl Engine {
             self.table_ids.clear();
             self.xa_current = None;
             self.txn_foreign = false;
-            pos = self.boundary.to_position();
+            // The same value the report above keyed on: the next round reads from here, so a
+            // reader stuck on one event names one position, round after round.
+            pos = resume;
             // A stream that fails right after connecting backs off like a failed connect; a
             // reader stuck on one event follows the same ladder (A-02, see `stream_pause`).
             let pause = stream_pause(end, delivered, streak);
@@ -7992,22 +8223,46 @@ impl Engine {
                     // A plain memo field has no other way to be written, and the per-event reads
                     // — `image_map`, and the fast-path check just above — stay `&self`.
                     let cands = self.image_layouts;
-                    // No catalog, or a catalog that failed to answer, is one answer here: the
-                    // rows of the table are refused rather than guessed.
-                    let info: Option<_> = self.table_info(&key).await.unwrap_or_default();
-                    match info {
-                        Some(info) => {
-                            if let Err(e) =
-                                reader.set_image_maps(key.clone(), &info, columns, cands)
-                            {
-                                warn!(
-                                    "row image map for `{}`.`{}` refused: {e} (issue #7): its rows \
-                                   events are refused until the table reconciles",
-                                    key.0, key.1
-                                );
+                    // #498: a table with no catalog and a catalog that failed to answer are two
+                    // answers here — both refuse the table's rows rather than guess them — but
+                    // only the second is a fault that owes the operator a reason. The
+                    // reconciliation sits at the TABLE_MAP boundary, and a poisoned table re-asks
+                    // the catalog at every TABLE_MAP of the table (its sentinel shape keeps it out
+                    // of `image_maps_reconciled`, so its rows keep arriving and re-enter here): an
+                    // Err logged on sight would emit one line per transaction. The WARN is
+                    // therefore latched once per (table, error kind) by [`CatalogFailures`], never
+                    // per event, and a ROWS event pays nothing for it — the rows path never asks
+                    // the catalog, it reads the reader's memo, which answers a poisoned table
+                    // `Refused` and is refused once per (table, shape) by `Self::drop_unreadable`.
+                    match self.table_info(&key).await {
+                        Ok(info) => {
+                            // The catalog answered — the table is there, or is genuinely gone — so
+                            // a later outage of this table is a fresh question: re-arm its latch.
+                            self.catalog_failures.answered(&key);
+                            match info {
+                                Some(info) => {
+                                    if let Err(e) =
+                                        reader.set_image_maps(key.clone(), &info, columns, cands)
+                                    {
+                                        warn!(
+                                            "row image map for `{}`.`{}` refused: {e} (issue #7): its rows \
+                                           events are refused until the table reconciles",
+                                            key.0, key.1
+                                        );
+                                    }
+                                }
+                                None => reader.poison_image_maps(key.clone()),
                             }
                         }
-                        None => reader.poison_image_maps(key.clone()),
+                        // The catalog itself failed to answer (a connection reset, a permission
+                        // denial, a timeout). Name the reason once per (table, error kind), then
+                        // poison as the plain absent-table case always did — no retry change, and
+                        // the refusal is unconditional: the rows are refused whether or not this
+                        // kind has been named before.
+                        Err(e) => {
+                            self.catalog_failures.report(&key, &format!("{e:#}"));
+                            reader.poison_image_maps(key.clone());
+                        }
                     }
                 }
                 self.table_ids.insert(table_id, (key, route, src, need));
@@ -10063,6 +10318,16 @@ impl Engine {
         }
     }
 
+    /// The bound of [`Self::report_floor_stall`]: [`FLOOR_STALL_WARN`], or what the test hook
+    /// `LAZYVIEW_TEST_FLOOR_STALL_MS` names — a test that has to see a stall mature, or to prove
+    /// that one never matures while a build holds the floor, waits on its own clock instead of
+    /// half a minute of the engine's (#511).
+    fn floor_stall_bound(&self) -> Duration {
+        self.cfg
+            .test_floor_stall_ms
+            .map_or(FLOOR_STALL_WARN, Duration::from_millis)
+    }
+
     /// A reported position that stops moving is the one failure `/stats` cannot explain: it
     /// prints the number, never the reason. Once the reader is ahead of the published position
     /// and that has not closed for [`FLOOR_STALL_WARN`], name the pin — which view, which target,
@@ -10071,7 +10336,12 @@ impl Engine {
     /// `applied` that does not move) and want different answers; on 2026-11-27 three CI reds of
     /// the "a target never catches up" family were argued from a position and nothing else.
     ///
-    /// At most one pass over the slots per second, and one line per minute of a continuing stall
+    /// A build of the pinned view that is still running is none of those answers: the position
+    /// cannot move while the build holds the floor, so the line keeps silent for as long as the
+    /// build is coming ([`a_build_is_coming`], #511).
+    ///
+    /// At most one pass over the slots per second for the floor (plus the short look
+    /// [`a_build_is_coming`] takes for one `Next`), and one line per minute of a continuing stall
     /// (the `floor_held` and `floor_warned_at` latches), so it is never per event and never per
     /// tick. The counters stay the alerting signal (`/livez`'s beat, `lag_over_budget`); this is
     /// the diagnosis an operator or a CI log reads once something is already wrong.
@@ -10081,10 +10351,39 @@ impl Engine {
         }
         self.floor_checked = Instant::now();
         let read = self.boundary.to_position();
-        let floor = self.pending_floor(false);
-        if floor >= read {
+        // The floor and its witness in the same pass: `floor_pin_of` keeps only the pins below the
+        // read position, so its `None` is exactly the `pending_floor(false) >= read` this used to
+        // ask first — the floor still costs one pass over the slots per second.
+        let Some((pin, floor)) =
+            floor_pin_of(&read, &self.slots, |id| self.dedup.pinned(id), false)
+        else {
             // Nothing read is unapplied: the engine publishes everything it has, the one state in
             // which a still position means nothing is wrong (an idle engine over a quiet source).
+            self.floor_held = None;
+            self.floor_warned_at = None;
+            return;
+        };
+        // What the line names, taken now and by reference: the pins borrow `self.slots` and the
+        // latches below want `&mut self`. Nothing is formatted here — the strings are worth
+        // building only for a line that is really printed, so they stay below the two bounds.
+        let def_id = pin.def_id();
+        let lag_target = match &pin {
+            FloorPin::Lag { target, .. } => Some(*target),
+            _ => None,
+        };
+        // #511: while a build of the view that holds the floor is running, something IS coming.
+        // The floor it holds — the build's own read for a version that is not live yet, the live
+        // version's buffer for the routine rebuild — cannot move until that build reports and
+        // swaps, so the bound was never one build's length: the 28 first builds of
+        // `reg_cascade_refusal_seed_replay` took 36.6 s together on mariadb123 and one Full
+        // rebuild with its swap took 38 s on a loaded host, and every one of those printed this
+        // line and cost the soak its §4. Nothing is latched here either: a position that stopped
+        // because of the build has no stall to report, and one that outlives it starts its clock
+        // from the second the build's excuse is gone.
+        if a_build_is_coming(&self.slots, def_id) {
+            // Both latches go with the excuse: the position gets its own 30 s once the build is
+            // over, which is what covers the bounded step after a report — the swap, waiting for
+            // its metadata lock — instead of naming it a stall the second the build reports.
             self.floor_held = None;
             self.floor_warned_at = None;
             return;
@@ -10092,7 +10391,7 @@ impl Engine {
         let now = Instant::now();
         match &self.floor_held {
             Some((at, since)) if *at == floor => {
-                if *since + FLOOR_STALL_WARN > now {
+                if *since + self.floor_stall_bound() > now {
                     return;
                 }
                 if self
@@ -10109,22 +10408,18 @@ impl Engine {
                 return;
             }
         }
-        let Some((pin, at)) = floor_pin_of(&read, &self.slots, |id| self.dedup.pinned(id), false)
-        else {
-            return;
-        };
         let view = self
             .slots
             .iter()
-            .find(|s| s.def_id == pin.def_id())
+            .find(|s| s.def_id == def_id)
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        let target = match pin {
-            FloorPin::Lag { target, .. } => target.to_string(),
-            _ => self
+        let target = match lag_target {
+            Some(target) => target.to_string(),
+            None => self
                 .slots
                 .iter()
-                .find(|s| s.def_id == pin.def_id())
+                .find(|s| s.def_id == def_id)
                 .and_then(|s| s.live.as_ref())
                 .and_then(|l| {
                     l.lag
@@ -10143,11 +10438,11 @@ impl Engine {
         let why = self
             .slots
             .iter()
-            .position(|s| s.def_id == pin.def_id())
+            .position(|s| s.def_id == def_id)
             .map(|i| self.slot_witness(i))
             .unwrap_or_default();
         let held = now.duration_since(self.floor_held.as_ref().expect("just latched").1);
-        warn!(view = %view, target = %target, since = %at, read = %read, held_s = held.as_secs(),
+        warn!(view = %view, target = %target, since = %floor, read = %read, held_s = held.as_secs(),
               why = %why,
               "the reported position has not advanced for {}s: {}",
               held.as_secs(),
@@ -10436,9 +10731,12 @@ impl Engine {
         let phys = target::decls::collision_index(e)?;
         let s = &self.slots[i];
         let l = s.live.as_ref()?;
-        let kind = self.targets.get(target)?.kind;
+        // The target's one product answer (#332): the same the statements on its connection were
+        // built from, so the `Wanted` this looks its `Wanted` up for cannot be gated by a
+        // different product than the one the failing write rode.
+        let srv = self.targets.get(target)?.srv.clone();
         let naming = self.decl_naming(target, &s.name);
-        let (want, _) = target::decls::desired(&s.name, &s.decls, &l.layout, kind, &naming);
+        let (want, _) = target::decls::desired(&s.name, &s.decls, &l.layout, &srv, &naming);
         let w = want
             .iter()
             .find(|w| w.unique && w.name.eq_ignore_ascii_case(&phys))?;
@@ -10449,7 +10747,8 @@ impl Engine {
 
     /// #278 (P7): the online half of the feature — converges the index set of every live view whose
     /// pass is due to *what the engine owns ∪ what the definition declares*, with the family's online
-    /// DDL (H5: `ALGORITHM=INPLACE, LOCK=NONE` on MySQL, the INPLACE fallback on MariaDB, `CREATE
+    /// DDL (H5: `CREATE INDEX … ON t (parts) ALGORITHM=INPLACE LOCK=NONE` on MySQL, MariaDB's
+    /// `NOCOPY` with the INPLACE fallback, `CREATE
     /// INDEX CONCURRENTLY` on PostgreSQL). It is what turns "the user edited `_lazyview.definition`"
     /// (E5) and "someone made an index by hand" (E4) into the shape the definition asks for — no
     /// rebuild, and no movement of `full_rebuilds`.
@@ -10539,7 +10838,7 @@ impl Engine {
                 let Some(td) = self.targets.get(t) else {
                     continue;
                 };
-                let (kind, schema) = (td.kind, td.schema.clone());
+                let schema = td.schema.clone();
                 // #278 (E7 (c) PG): computed before the connection borrow, which takes `&mut self`.
                 let naming = self.decl_naming(t, &name);
                 // What this target still wants: a declaration recorded failed here is forgotten,
@@ -10563,9 +10862,9 @@ impl Engine {
                 // written here at all: an index is an optimisation, so a view whose table does not
                 // carry one of its declared indexes serves its rows and stays `ready` (lv-super
                 // ruling 2026-12-02, owner "let view operate with degradation").
-                let owed = match self.decl_conn(t).await {
-                    Ok(conn) => target::decls::owed_online(
-                        conn, kind, &schema, &name, &name, &layout, &decls, &naming,
+                let owed = match self.decl_conn_srv(t).await {
+                    Ok((conn, srv)) => target::decls::owed_online(
+                        conn, &srv, &schema, &name, &name, &layout, &decls, &naming,
                     )
                     .await
                     .ok(),
@@ -10578,10 +10877,10 @@ impl Engine {
                 if let Some(o) = owed {
                     self.set_decl_owed(idx, t, &o.names).await;
                 }
-                let r = match self.decl_conn(t).await {
-                    Ok(conn) => {
+                let r = match self.decl_conn_srv(t).await {
+                    Ok((conn, srv)) => {
                         target::decls::converge(
-                            conn, kind, &schema, &name, &name, &layout, &decls, &metrics, &naming,
+                            conn, &srv, &schema, &name, &name, &layout, &decls, &metrics, &naming,
                         )
                         .await
                     }
@@ -12321,6 +12620,14 @@ impl Engine {
             // Rebuild into a shadow; at most one rebuild runs and at most one is pending. Changes
             // during a running build mark it for one more rebuild; a pending re-plan (a retry
             // with backoff) rebuilds instead.
+            //
+            // The floor needs no pin here (#507): every arm returns before `live_end`, so the
+            // version keeps its `since` while its table misses the changes the rebuild answers.
+            // Only the swap of a whole build replaces that version, and the build's read shows
+            // those changes; what came after the read travels in `n.dirty` with `n.since` and
+            // becomes the new version's buffer and position. A partial build's swap keeps this
+            // version and hands it the `all` flag back with `n.since` (`finish_next`), as a failed
+            // or dropped build does (`take_back`).
             let live_since = l.since.clone();
             if let Some(n) = s.next.as_mut() {
                 n.dirty.all = true;
@@ -12593,11 +12900,8 @@ impl Engine {
                 };
                 if dirty.rebuild {
                     let live_since = l.since.clone();
-                    if let Some(n) = s.next.as_mut() {
-                        n.dirty.rebuild = true;
-                        if let Some(p) = live_since {
-                            n.since.get_or_insert(p);
-                        }
+                    if s.next.is_some() {
+                        hand_rebuild_to_build(s, live_since);
                     } else if full_due && !replan_pending {
                         debug!(view = %name, "affected rows unknown (cascading FK / overflow); rebuilding online");
                         // #214 (target isolation): the targets this round excludes are not
@@ -12605,12 +12909,8 @@ impl Engine {
                         // paid the black-holed target's connect timeout until the build failed
                         // outright and was retried on the connect backoff, and the healthy
                         // targets stayed two rows stale past the oracle's 90 s
-                        // (`wc_child_only` on mysql80). The rebuild flag survives instead: the
-                        // untraceable cascade is re-derived on the next round, when a target
-                        // that was behind is maintained again, and the keys this refresh did
-                        // carry stay owed in the entries the feed above made. An incremental
-                        // target is never answered with a whole-view refresh
-                        // (`lag_after_build_fail`), so there is nothing to record beyond that.
+                        // (`wc_child_only` on mysql80). What the targets left out are owed for it
+                        // is recorded below, before the build starts (#391).
                         let all: Vec<String> = l
                             .targets
                             .iter()
@@ -12624,6 +12924,43 @@ impl Engine {
                             l.dirty.rebuild = true;
                             self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
                         } else {
+                            // #391: what this rebuild re-derives is not knowable per key, so a
+                            // target it leaves out owes the WHOLE view, not the units the flushes
+                            // named. The record is its lag entry's `all`, as `live_begin` makes it
+                            // for the targets its Full-mode rebuild and its no-target round leave
+                            // out, and the catch-up is the streamed build ([`Self::lag_build`]),
+                            // never a refresh that reads the view into memory (guard R1). Without
+                            // it the units retry of the target left out wrote what was named,
+                            // `lag_end` reported it caught up and readmitted it, and it kept every
+                            // row this rebuild removed from the other targets, for good (the cascade
+                            // that emptied a group in `reg_rebuild_while_a_target_lags_owes_it_the_view`).
+                            // The debt also keeps it out of the flush path until that build swaps in:
+                            // a units claim cannot fold an `all` it did not carry ([`Self::lag_subtract`]),
+                            // so the target cannot rejoin this version while its rebuild runs and then
+                            // be missing from the targets of the version the rebuild swaps in.
+                            // `posted: false`: no catch-up build of this slot reads now (its `next` is
+                            // empty, this arm's condition). A target the bound released is passed over
+                            // by [`owe_excluded_target`]. Cost (guard R3): one entry feed per target
+                            // left out, per rebuild round; nothing per binlog event.
+                            let since = live_since
+                                .clone()
+                                .unwrap_or_else(|| self.boundary.to_position());
+                            let now = Instant::now();
+                            for t in &lagging {
+                                l.behind.remove(t.as_str());
+                                owe_excluded_target(
+                                    l,
+                                    t,
+                                    &RoundDebt::WholeView { posted: false },
+                                    &since,
+                                    now,
+                                );
+                            }
+                            // The routine build holds nothing ([`building_floor`]) and `since`
+                            // is cleared below, so the slot is pinned here until that build swaps
+                            // in (it starts at the boundary, past the change, so its swap releases
+                            // the pin): the in-flight arm's rule ([`hand_rebuild_to_build`], #507).
+                            stale_from(&mut self.slots[i].stale_since, live_since);
                             self.start_next(i, plan, name, all, BuildKind::Replace)
                                 .await;
                         }
@@ -12636,18 +12973,22 @@ impl Engine {
                 // above applied everything its buffer carried, and each arm of the rebuild case
                 // leaves the version owing exactly one of two things — the rebuild flag on its own
                 // buffer (`l.dirty.rebuild = true`, which `is_empty` counts, so the position stays,
-                // as it must: that rebuild is still owed from that position) or the build in flight
-                // (which holds its own pin, `building_floor`, and `n.since` for what was handed to
-                // it). What no arm may leave is a `Some` with an empty buffer behind it, and this is
-                // the only place that can say whether the buffer was applied: `live_begin` takes the
-                // buffer when a round starts and keeps `since` set while it runs — the in-flight
-                // case, where the position MUST hold the floor back, since those changes are in
-                // neither the table nor the slot — and returns `None` for an empty one, so a `Some`
-                // left here is never cleared again: no further round of this slot ever begins, and
-                // the reported position stands still for the rest of the run while the reader
-                // reads on. That is the freeze `chaos_tgt_bandwidth_starvation` and
-                // `chaos_tgt_pg_bandwidth_starvation` print in CI as a position and nothing else
-                // (`binlog_backpressure: 0` in both dumps rules out the reader pausing), and
+                // as it must: that rebuild is still owed from that position) or a build (the one in
+                // flight, or the routine one just started), with the slot pinned at this position
+                // by `stale_since` until a build started after it swaps in (`hand_rebuild_to_build`,
+                // `stale_from`). Neither the build nor `n.since` holds that position: a routine or
+                // partial build pins nothing (`building_floor`), and `floor_pins_of` never reads
+                // `n.since` (#507). What no arm may leave is a `Some` with an empty buffer behind
+                // it, and this is the only place that can say whether the buffer was applied:
+                // `live_begin` takes the buffer when a round starts and keeps `since` set while it
+                // runs — the in-flight case, where the position MUST hold the floor back, since
+                // those changes are in neither the table nor the slot — and returns `None` for an
+                // empty one, so a `Some` left here is never cleared again: no further round of
+                // this slot ever begins, and the reported position stands still for the rest of
+                // the run while the reader reads on. That is the freeze
+                // `chaos_tgt_bandwidth_starvation` and `chaos_tgt_pg_bandwidth_starvation` print
+                // in CI as a position and nothing else (`binlog_backpressure: 0` in both dumps
+                // rules out the reader pausing), and
                 // `#265`'s R1 made it common: a lagging target's catch-up is now a build, so a
                 // round that asks for a rebuild lands while `s.next` is occupied far more often,
                 // which is the arm that hands the rebuild away and drained the buffer.
@@ -12974,9 +13315,10 @@ impl Engine {
     /// build as before.
     ///
     /// Where the whole-view debt comes from, and how it is paid (guard R1, owner rule 2026-11-26):
-    /// a `Lag` entry holds `all` from four sites only — this one, the two `live_begin` feeds (a
-    /// rebuild with no target left to write to, and the targets a Full-mode rebuild excludes), and
-    /// main's behind-flag seed in [`Self::lag_due`], which copies the buffer's own verdict. None of
+    /// a `Lag` entry holds `all` from five sites only — this one, the two `live_begin` feeds (a
+    /// rebuild with no target left to write to, and the targets a Full-mode rebuild excludes), the
+    /// targets an Incremental view's rebuild leaves out (`live_end`, #391), and main's behind-flag
+    /// seed in [`Self::lag_due`], which copies the buffer's own verdict. None of
     /// them ever reaches `refresh`: what the whole view is owed to ONE target, the streamed build
     /// delivers ([`Self::lag_build`]), because `refresh`'s `dirty.all` arm collects the view in
     /// memory (`mv::read_source(…, chunk: None …)` + one `mv::prepare`) and is priced for
@@ -13024,7 +13366,8 @@ impl Engine {
     /// The whole-view catch-up of one lagging target: the slot's own streamed build (`start_next`
     /// → `build_task` → `mv::fill`, one batch into `<name>__lv_new` at a time, then the swap),
     /// which is how a target is ever given the whole view. It is what the `all` debt of
-    /// [`Self::lag_after_build_fail`] and of the two `live_begin` feeds owes, in either
+    /// [`Self::lag_after_build_fail`], of the two `live_begin` feeds and of `live_end`'s rebuild
+    /// that leaves a lagging target out (#391) owes, in either
     /// maintenance mode, and it exists so that catching up ONE target never runs `refresh`'s
     /// `dirty.all` arm: that reads the whole view into memory (`mv::read_source(…, chunk: None …)`
     /// with one `mv::prepare` after it), which the owner's memory rule of 2026-11-26 leaves to
@@ -15748,8 +16091,12 @@ const LAG_MAX_FAILURES: u32 = 5;
 
 /// How long the reported position may stand still while the reader is ahead of it before the
 /// engine says *why* ([`Engine::report_floor_stall`]). Well past any bounded wait the engine
-/// itself takes — a connect cycle, a statement timeout, one build — so the line means "something
-/// is owed and nothing is coming", not "the engine is busy".
+/// itself takes — a connect cycle, a statement timeout — so the line means "something is owed and
+/// nothing is coming", not "the engine is busy". It is NOT one build's length and does not try to
+/// be: a build holds the floor at its own read for as long as it runs (36.6 s measured for the 28
+/// first builds of a soak together, 38 s for one Full rebuild with its swap), and a stall check
+/// that fired during it only cried wolf (#511) — [`a_build_is_coming`] is what keeps this line for
+/// the waits it describes.
 const FLOOR_STALL_WARN: Duration = Duration::from_secs(30);
 
 /// One target of a build, with the ownership checks it needs there.
@@ -15757,6 +16104,11 @@ struct BuildSpec {
     target: String,
     opts: target::Opts,
     kind: target::Kind,
+    /// The target's product answer as its DSN claims it (#332): the pre-flight validation of the
+    /// declarations below runs before any connect, so the claim is the answer it has, and
+    /// [`prepare_target`] then asks the server on the connection its shadow DDL rides. Both read one
+    /// type, so the check and the statements it guards cannot disagree about what the target is.
+    srv: target::ServerInfo,
     schema: String,
     /// Ownership marker (table comment) of this view's tables: a table carrying it is ours
     /// even without a state row (a crash between the swap and the state update).
@@ -15962,7 +16314,7 @@ async fn prepare_target(
     layout: &Layout,
     (batch_rows, batch_bytes): (usize, usize),
     metrics: &Metrics,
-) -> Result<(target::Conn, mv::WriteOpts)> {
+) -> Result<(target::Conn, mv::WriteOpts, target::ServerInfo)> {
     let (t, ts) = (&spec.target, &spec.schema);
     let mut c = match tokio::time::timeout(
         TARGET_CONNECT_TIMEOUT * 3,
@@ -15979,12 +16331,25 @@ async fn prepare_target(
         Err(_) => bail!("connecting to target {t}: timed out"),
     };
     // The batch limits come from the family's own connection (engine.rs:2232's pattern): the
-    // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5).
-    let w = match &mut c {
+    // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5). The same read of
+    // `@@version` gives this connection its product answer, which is what the shadow table's DDL is
+    // built from (#332: one product answer per connection, asked once).
+    let (w, srv) = match &mut c {
         target::Conn::Mysql(mc) => {
-            target::write_opts_with(mc, spec.kind, batch_rows, batch_bytes, metrics).await
+            target::write_opts_with(
+                mc,
+                spec.kind,
+                batch_rows,
+                batch_bytes,
+                metrics,
+                spec.srv.claimed(),
+            )
+            .await
         }
-        target::Conn::Postgres(pc) => pc.write_opts(spec.kind, batch_rows, batch_bytes).await,
+        target::Conn::Postgres(pc) => pc
+            .write_opts(spec.kind, batch_rows, batch_bytes)
+            .await
+            .map(|w| (w, target::ServerInfo::Postgres)),
     }
     .with_context(|| format!("target {t}"))?;
     let ours = |m: Option<String>| m.as_deref() == Some(spec.marker.as_str());
@@ -16008,7 +16373,11 @@ async fn prepare_target(
     target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
         .await
         .with_context(|| format!("creating the shadow table on target {t}"))?;
-    Ok((c, w))
+    // #278 (D6, owner 2026-12-01): the declared indexes are NOT built here. They arrive on the
+    // filled shadow table in `build_task`, where a UNIQUE the rows do not allow is the server's
+    // refusal of that one index rather than a fill that dies on its first duplicate row. This
+    // connection's product answer travels with it (#332): those statements ride this link.
+    Ok((c, w, srv))
 }
 
 /// Seeds this build's in-memory cascade cache from the source before the table is filled: a
@@ -16120,13 +16489,13 @@ async fn build_task(
                 continue;
             }
             match prepare_target(spec, &name, &layout, batch, &metrics).await {
-                Ok((c, w)) => conns.push((c, spec.schema.clone(), w, spec)),
+                Ok((c, w, srv)) => conns.push((c, spec.schema.clone(), w, spec, srv)),
                 Err(e) => failed.push((spec.target.clone(), e)),
             }
         }
         if !conns.is_empty() {
             let mut bt: Vec<BuildTarget> = Vec::new();
-            for (c, s, w, _) in conns.iter_mut() {
+            for (c, s, w, _, _) in conns.iter_mut() {
                 bt.push(BuildTarget {
                     conn: c,
                     schema: s.clone(),
@@ -16143,15 +16512,16 @@ async fn build_task(
             // cannot take it: error 1846). After the fill, not before: a UNIQUE the rows do not
             // allow is then the server's refusal of that one index (with the duplicate it names),
             // which the build records and goes on without — never a fill that dies on its first
-            // duplicate row. Cost: one ALTER (or CREATE INDEX) per declared index per build.
+            // duplicate row. Cost: one CREATE INDEX per declared index per build. The gate and the
+            // statements read THIS connection's product answer, not the DSN's claim (#332).
             let mut gone = Vec::new();
-            for (k, (c, ts, _, spec)) in conns.iter_mut().enumerate() {
+            for (k, (c, ts, _, spec, srv)) in conns.iter_mut().enumerate() {
                 if filled.failed.iter().any(|(f, _)| *f == k) {
                     continue;
                 }
                 match target::decls::apply_shadow(
                     c,
-                    spec.kind,
+                    srv,
                     ts,
                     &target::shadow_name(&name),
                     &name,
@@ -16182,7 +16552,7 @@ async fn build_task(
             for (k, e) in out {
                 // Dropped, not disconnected: a polite QUIT on a link that just failed could wait on
                 // it, and the old `?` exit dropped these connections the same way.
-                let (c, _, _, spec) = conns.remove(k);
+                let (c, _, _, spec, _) = conns.remove(k);
                 drop(c);
                 failed.push((
                     spec.target.clone(),
@@ -16194,7 +16564,7 @@ async fn build_task(
         // the engine, which swaps (and retries) the rest as for any build.
         let mut swapped = Vec::new();
         let mut lock_wait = Vec::new();
-        for (c, ts, _, spec) in conns.iter_mut() {
+        for (c, ts, _, spec, _) in conns.iter_mut() {
             if !swap || leader_holds(&leader) {
                 // The same gate as the swap task and the loop's tail (ruling 2, A-06): the rename a
                 // swap performs is a write to a target, and an instance that cannot prove the lock
@@ -16224,7 +16594,7 @@ async fn build_task(
                 }
             }
         }
-        for (c, _, _, _) in conns {
+        for (c, _, _, _, _) in conns {
             let _ = c.disconnect().await;
         }
         if let Some(c) = ctrl {
@@ -18275,6 +18645,172 @@ mod tests {
         );
     }
 
+    /// #511: one stopped position, seen from the states of the view that holds it. A build still
+    /// running is the one that is not a stall — the floor it holds cannot move until that build
+    /// reports and swaps — and the rest are exactly what the line was written for: a flush that
+    /// never completes, a whole-view debt whose catch-up was never claimed, a build whose report
+    /// went missing, and a stalled view whose neighbour happens to be building. `Engine` is built
+    /// by `run`, not by a test, so what a test reaches is this decision; the latch and the WARN
+    /// line read nothing else.
+    #[test]
+    fn a_position_held_by_a_running_build_is_not_a_stall() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let boundary = pos("binlog.000009", 500);
+        // A runtime kept alive for the tasks these versions carry: a runtime drops the tasks it
+        // spawned once it goes, and a dropped task reads as one that is OVER — which is what
+        // `idle_task`'s handle is, the build whose task came back without its report.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime for a build that is still running");
+        let running = || rt.spawn(async { std::future::pending::<()>().await });
+        let report = || Built {
+            layout: layout(),
+            failed: Vec::new(),
+            swapped: vec!["t1".to_string()],
+            lock_wait: Vec::new(),
+            cache: crate::cascade::Cache::default(),
+            refused: Vec::new(),
+        };
+
+        // A build of a version that is not live yet, still running: the position stops at its
+        // read, and warning there is what cost the soak its §4.
+        let mut n = next(&p, pos("binlog.000004", 90), None);
+        n.task = running();
+        let slots = [slot(None, Some(n))];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::Building {
+                def_id: 7,
+                catch_up: false
+            }),
+            "the pin still names the build, for the line that would follow it"
+        );
+        assert!(
+            a_build_is_coming(&slots, 7),
+            "a build still running is something coming"
+        );
+
+        // Its task over and its report never arrived: the build stopped making progress, so a
+        // position frozen behind it is the stall worth naming (`lost_build_report` escalates it).
+        let slots = [slot(None, Some(next(&p, pos("binlog.000004", 90), None)))];
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a task over with no report is not coming"
+        );
+
+        // The report came and the swap did not: the witness's `build_done=true`, a state an
+        // operator has to be told about.
+        let mut n = next(&p, pos("binlog.000004", 90), None);
+        n.done = Some(Ok(report()));
+        let slots = [slot(None, Some(n))];
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a build that reported is not coming"
+        );
+
+        // A target owed the whole view whose catch-up build was never claimed: no `next` at all,
+        // so nothing is coming and the line is the only thing that says so.
+        let owed = |l: &mut Version| {
+            let mut g = lag(("binlog.000005", 100), false);
+            g.all = true;
+            l.lag = [("t1".to_string(), g)].into_iter().collect();
+        };
+        let mut l = live(&p, false, Some(pos("binlog.000008", 480)));
+        owed(&mut l);
+        let slots = [slot(Some(l), None)];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::Lag {
+                def_id: 7,
+                target: "t1",
+                all: true
+            }),
+            "the whole-view debt, not a units wait"
+        );
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a catch-up never claimed is not coming"
+        );
+
+        // The same debt with its catch-up build running now: the floor is still the debt's, and
+        // the debt is being paid one read at a time.
+        let mut l = live(&p, false, Some(pos("binlog.000008", 480)));
+        owed(&mut l);
+        let mut n = next(&p, pos("binlog.000005", 120), None);
+        n.catch_up = true;
+        n.task = running();
+        let slots = [slot(Some(l), Some(n))];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::Lag {
+                def_id: 7,
+                target: "t1",
+                all: true
+            }),
+            "a catch-up builds the live plan, so the debt stays the floor (#508's `building_floor`)"
+        );
+        assert!(
+            a_build_is_coming(&slots, 7),
+            "the catch-up is running: the position moves when it swaps"
+        );
+
+        // A flush that never completes: the live version's own buffer, no build in the slot.
+        let slots = [slot(
+            Some(live(&p, false, Some(pos("binlog.000004", 400)))),
+            None,
+        )];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "the buffer the live version owes its table"
+        );
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a flush that never completes is the stall the line is for"
+        );
+
+        // The same flush stalled behind the ROUTINE rebuild of its own view — the other shape of
+        // the red: a routine build adds no pin of its own, but its report and its swap are what
+        // the position waits for, and both run in its task.
+        let mut n = next(&p, pos("binlog.000004", 410), None);
+        n.task = running();
+        let slots = [slot(
+            Some(live(&p, false, Some(pos("binlog.000004", 400)))),
+            Some(n),
+        )];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "the routine build holds no floor of its own"
+        );
+        assert!(
+            a_build_is_coming(&slots, 7),
+            "and yet the position waits on that build"
+        );
+
+        // A neighbour's build is no excuse: this view's flush stalled while ANOTHER view builds,
+        // which is the state the line exists to name.
+        let other = Arc::new(plan("CREATE VIEW w AS SELECT i.id FROM items i"));
+        let mut n = next(&other, pos("binlog.000004", 410), None);
+        n.task = running();
+        let mut slots = vec![slot(
+            Some(live(&p, false, Some(pos("binlog.000004", 400)))),
+            None,
+        )];
+        let mut neighbour = slot(None, Some(n));
+        neighbour.def_id = 8;
+        slots.push(neighbour);
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "this view's buffer is the lower pin"
+        );
+        assert!(
+            !a_build_is_coming(&slots, 7),
+            "a build of another view explains nothing about this one"
+        );
+    }
+
     /// What ONE behind target keeps is one function (`lag_entry_held`) now, and the case it used to
     /// miss is the whole-view debt: `lag_build` drives an entry whose only debt is `all` (recompute
     /// the single row here) or `posted_all` (a flush fed it again since), that path never reaches
@@ -18923,8 +19459,9 @@ mod tests {
     /// The other half of the rule, so the fix above is not "the position stops for every build":
     /// a routine rebuild (the live version keeps its plan and is not frozen) is maintained as
     /// usual, so it holds nothing back that the live version's own buffer does not hold — and an
-    /// empty buffer lets the save reach the reader's head, which is what `LAZYVIEW_FULL_REFRESH_MS`
-    /// rebuilds and every "affected ids unknown" rebuild depend on.
+    /// empty buffer lets the save reach the reader's head once nothing is left to show. The change
+    /// an "affected ids unknown" rebuild answers is not in that buffer: the slot's `stale_since`
+    /// holds it until the rebuild swaps (#507, the next test).
     #[test]
     fn a_routine_rebuild_holds_the_position_no_further_than_its_live_version() {
         let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
@@ -18953,6 +19490,63 @@ mod tests {
             since,
             "the live version's own debt, not the routine build's read"
         );
+    }
+
+    /// #507: a round that meets a change it cannot trace hands it to a build and then clears the
+    /// live version's `since` (`since_after_round`). Whatever build is in flight, the reported and
+    /// the saved position stop at the hand-off until a build that shows the change swaps in. Before
+    /// the fix a routine and a partial build held nothing and a new version held only its read, so
+    /// both positions passed a change the live table did not show, and a crash there lost it for
+    /// good. The build carries the debt (`n.dirty.rebuild`), so a build that cannot show the change
+    /// is followed by the routine rebuild that releases the pin.
+    #[test]
+    fn a_rebuild_handed_to_a_build_in_flight_holds_both_floors() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let boundary = pos("binlog.000009", 9000);
+        // The live version owed the round from here; the untraced change is at or after it.
+        let handed = pos("binlog.000005", 500);
+        let mut routine = next(&p, pos("binlog.000002", 200), None);
+        routine.routine = true;
+        // A lagging target's catch-up: partial, same plan, so `building_floor` holds nothing.
+        let mut catch_up = next(&p, pos("binlog.000002", 200), None);
+        catch_up.partial = true;
+        catch_up.catch_up = true;
+        // A re-plan (its own plan) whose read is past the change: it holds only that read, and
+        // the old table serves until it swaps.
+        let replan = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let replacing = next(&replan, pos("binlog.000006", 600), None);
+        for (kind, n) in [
+            ("routine", routine),
+            ("partial", catch_up),
+            ("new version", replacing),
+        ] {
+            let mut s = slot(Some(live(&p, false, None)), Some(n));
+            hand_rebuild_to_build(&mut s, Some(handed.clone()));
+            assert!(
+                s.next.as_ref().is_some_and(|n| n.dirty.rebuild),
+                "{kind}: the build owes the rebuild"
+            );
+            let slots = [s];
+            assert_eq!(
+                pending_floor_of(&boundary, &slots, |_| None, false),
+                handed,
+                "{kind}: applied() passed a change the live table does not show"
+            );
+            assert_eq!(
+                save_floor_of(&boundary, &slots, |_| None, None),
+                handed,
+                "{kind}: the saved position passed it, so a restart never reads it again"
+            );
+        }
+        // A miss pinned later (a source change noted after this round began) is lowered to the
+        // hand-off, never kept above it.
+        let mut s = slot(
+            Some(live(&p, false, None)),
+            Some(next(&p, pos("binlog.000002", 200), None)),
+        );
+        s.stale_since = Some(pos("binlog.000007", 700));
+        hand_rebuild_to_build(&mut s, Some(handed.clone()));
+        assert_eq!(s.stale_since, Some(handed));
     }
 
     fn server(code: u16) -> anyhow::Error {
@@ -19340,6 +19934,106 @@ mod tests {
         );
         assert_eq!(m.snapshot().image_refusals, 3);
         assert_eq!(refusals.latched(&items), Some((7, 100)));
+    }
+
+    /// #498: a catalog lookup that fails to answer at the TABLE_MAP boundary poisons the table —
+    /// its rows are refused (the `Err` arm of [`Engine::on_item`], and the poisoned memo answering
+    /// `Refused` is the reader's own, pinned by its tests) — and the reason must reach the
+    /// operator. A poisoned table re-asks the catalog at every TABLE_MAP (the poison shape keeps it
+    /// out of `image_maps_reconciled`), so the WARN is latched once per (table, error kind): the
+    /// first failure of a kind names the table and the error in one line; repeats of that kind are
+    /// silent; a different kind for the same table is a new line; a different table is its own
+    /// question; and once the catalog answers the table again the same kind is a fresh line. The
+    /// latch never gates the refusal — the caller poisons whatever this returns.
+    #[test]
+    fn a_failing_catalog_lookup_names_the_table_once_per_error_kind() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let items: TableRef = ("db".into(), "items".to_string());
+        let other: TableRef = ("db".into(), "orders".to_string());
+        let reset = "connection reset by peer (os error 104)";
+        let timeout = "catalog read timed out";
+
+        // Runs `f` under the soak's WARN judge and returns the WARN lines it wrote.
+        let capture = |f: &mut dyn FnMut()| {
+            let warns = Warned::default();
+            tracing::subscriber::with_default(
+                tracing_subscriber::registry::Registry::default().with(warns.clone()),
+                f,
+            );
+            warns.lines()
+        };
+
+        let mut l = CatalogFailures::default();
+
+        // The first failure of a table is one line, naming both the table and the error.
+        let lines = capture(&mut || {
+            assert!(l.report(&items, reset), "the first failure is named");
+        });
+        assert_eq!(lines.len(), 1, "one line for one new failure");
+        assert!(
+            lines[0].contains("`db`.`items`"),
+            "the line names the table: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(reset),
+            "the line names the error: {:?}",
+            lines[0]
+        );
+
+        // The poisoned table re-asks the catalog at every TABLE_MAP of it: 200 re-asks of the SAME
+        // kind cost no further line (their rows are refused regardless, by the caller).
+        let lines = capture(&mut || {
+            for _ in 0..200 {
+                assert!(!l.report(&items, reset));
+            }
+        });
+        assert!(
+            lines.is_empty(),
+            "a repeat of a named kind is silent: {lines:?}"
+        );
+
+        // A different kind for the same table is a new question — named, once, then silent.
+        let lines = capture(&mut || {
+            assert!(l.report(&items, timeout), "a new kind is a new question");
+            assert!(!l.report(&items, timeout));
+        });
+        assert_eq!(lines.len(), 1, "a new kind earns one line");
+        assert!(lines[0].contains(timeout), "and names it: {:?}", lines[0]);
+
+        // A different table is its own question, even under a kind named for another.
+        let lines = capture(&mut || {
+            assert!(l.report(&other, reset));
+        });
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("`db`.`orders`"),
+            "by its own table: {:?}",
+            lines[0]
+        );
+
+        // The catalog answers the table again: its latch is dropped, so a later outage of the very
+        // same kind is a fresh line, not silence.
+        l.answered(&items);
+        let lines = capture(&mut || {
+            assert!(
+                l.report(&items, reset),
+                "re-armed once the catalog answered"
+            );
+        });
+        assert_eq!(lines.len(), 1);
+
+        // The latch is bounded: a source minting a fresh message every re-ask is named up to the
+        // cap, then silent. The refusal never depended on this, so the rows are still refused.
+        let mut big = CatalogFailures::default();
+        let named = (0..(MAX_CATALOG_WARN_KINDS + 50))
+            .filter(|i| big.report(&items, &format!("catalog fault {i}")))
+            .count();
+        assert_eq!(
+            named, MAX_CATALOG_WARN_KINDS,
+            "at most the cap are named for one table, however many distinct kinds arrive"
+        );
     }
 }
 

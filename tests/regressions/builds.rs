@@ -14,9 +14,19 @@ fn reg_slow_planning_is_bounded() {
             Kind::Incremental,
             "SELECT id, status FROM orders",
         )];
+        // The two numbers the hook is built from, named once because every bound this test holds
+        // the engine to is derived from them, never a window guessed at: planning is refused
+        // after `plan_timeout`, and the abandoned planner keeps sleeping for `plan_delay`. A
+        // binlog loop queued behind that planner could only refresh r_fast once it woke, so
+        // anything sooner than `plan_delay` is the loop running free.
+        const PLAN_TIMEOUT_MS: u64 = 1_000;
+        const PLAN_DELAY_MS: u64 = 20_000;
+        let plan_timeout_s = PLAN_TIMEOUT_MS.to_string();
+        let plan_delay_s = format!("/*slow*/:{PLAN_DELAY_MS}");
+        let plan_delay = Duration::from_millis(PLAN_DELAY_MS);
         let ov = [
-            ("LAZYVIEW_PLAN_TIMEOUT_MS", "1000"),
-            ("LAZYVIEW_TEST_PLAN_DELAY", "/*slow*/:12000"),
+            ("LAZYVIEW_PLAN_TIMEOUT_MS", plan_timeout_s.as_str()),
+            ("LAZYVIEW_TEST_PLAN_DELAY", plan_delay_s.as_str()),
         ];
         let (db, mut eng) = setup(&ctx, "reg_plan_budget", &[], &specs, &ov).await?;
         let mut c = db.conn().await?;
@@ -26,13 +36,23 @@ fn reg_slow_planning_is_bounded() {
             "INSERT INTO _lazyview (name, definition) VALUES ('r_slow', 'SELECT id FROM orders /*slow*/')",
         )
         .await?;
-        let row = wait_state(&mut c, &mut eng, "r_slow", "error", Duration::from_secs(8)).await?;
+        // `error` must show up soon after `plan_timeout` rejected the plan; the number is the
+        // wait's ceiling, not a window — the wait ends at the transition itself.
+        let row = wait_state(
+            &mut c,
+            &mut eng,
+            "r_slow",
+            "error",
+            Duration::from_millis(PLAN_TIMEOUT_MS * 8),
+        )
+        .await?;
         ensure!(
             row.last_error.as_deref()
                 == Some("planning took longer than 1 s; simplify the definition or raise LAZYVIEW_PLAN_TIMEOUT_MS"),
             "r_slow: {row:?}"
         );
-        // While the abandoned planner still sleeps, r_fast follows its source promptly.
+        // While the abandoned planner still sleeps, r_fast follows its source promptly: the bound
+        // is the hook's own delay, not a window (see above).
         let t1 = Instant::now();
         exec(&mut c, "UPDATE orders SET status = 'held' WHERE id = 11").await?;
         loop {
@@ -42,26 +62,82 @@ fn reg_slow_planning_is_bounded() {
                 break;
             }
             ensure!(
-                t1.elapsed() < Duration::from_secs(3),
-                "r_fast not refreshed within 3 s while a planner is stuck"
+                t1.elapsed() < plan_delay,
+                "r_fast was not refreshed while a planner is stuck ({:?})",
+                t1.elapsed()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         ensure!(
-            t.elapsed() < Duration::from_secs(11),
+            t.elapsed() < plan_delay,
             "the stuck planner held the engine up ({:?})",
             t.elapsed()
         );
-        // A change to a table it reads re-plans views in error, but not this one.
+        // The control for the assertion after the trigger is driven below: a view in `error`
+        // because a table it reads has no such column IS re-planned when that table changes
+        // (`Engine::on_tables_changed`), and this is the same trigger the timed-out view must
+        // ignore. Without it, "nothing happened" would also be true of an engine that never
+        // re-plans anything. Its row is in `error` from before the ALTER, so the wait that
+        // follows tolerates `error` rather than holding it to a 5 s grace.
+        let extra = ViewSpec::new("r_extra", Kind::Incremental, "SELECT id, extra FROM orders");
+        add_definition(&mut c, &extra.definition, None).await?;
+        wait_state(&mut c, &mut eng, "r_extra", "error", t_ready()).await?;
         exec(&mut c, "ALTER TABLE orders ADD COLUMN extra INT NULL").await?;
-        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        specs.push(extra);
+        wait_ready_tolerant(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         verify(&ctx, &mut eng, &db, &specs, "after ALTER").await?;
-        // Keep the fixed sleep: nothing must happen in this window — a re-plan of the timed-out
-        // view would add a second timeout, and there is no value to poll for.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let n = eng.snapshot().plans_timed_out;
-        ensure!(n == 1, "planned again after timing out: {n} timeouts");
-        // A new definition is planned (and built) again.
+        // The timed-out definition is not planned again while it has not changed. "Nothing
+        // happens" is proven by driving the trigger, never by watching a fixed window: each round
+        // changes a table the errored views read (the DDL is the trigger that reaches them) and
+        // waits for the engine to apply up to the source position, so a pass says the engine was
+        // live and applied what it was fed — not merely that no timeout had been counted yet.
+        // A re-plan of the timed-out definition would run into `plan_timeout` again and come out
+        // as a second one (checked again at the end, by which time any attempt from the last
+        // round has had its full `plan_timeout` to be counted).
+        const DRIVES: usize = 5;
+        let mut sc = db.conn().await?;
+        for i in 1..=DRIVES {
+            let id = 100 + i as i64;
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO orders (id, customer_id, status) VALUES ({id}, 1, 'drive{i}')"
+                ),
+            )
+            .await?;
+            exec(
+                &mut c,
+                &format!("ALTER TABLE orders ADD COLUMN drv{i} INT NULL"),
+            )
+            .await?;
+            eng.wait_caught_up_progressive(&mut sc, t_catchup()).await?;
+            let s: Option<String> = typed_first(
+                &mut c,
+                &format!("SELECT status FROM r_fast WHERE id = {id}"),
+            )
+            .await?;
+            let want = format!("drive{i}");
+            ensure!(
+                s.as_deref() == Some(want.as_str()),
+                "round {i}: r_fast did not take the row the engine was just fed ({s:?}, \
+                 expected {want:?})"
+            );
+            let n = eng.snapshot().plans_timed_out;
+            ensure!(
+                n == 1,
+                "round {i} of {DRIVES}: the definition that timed out was planned again after a \
+                 change to a table it reads: {n} timeouts"
+            );
+        }
+        // A new definition is planned (and built) again. The state row of a view in `error` is
+        // left alone until the engine gets as far as writing `building` (src/engine.rs
+        // `start_next`), so it still shows the *previous* definition's error when the wait
+        // starts: a plain `wait_ready` here measured a fixed 5 s error grace from the UPDATE
+        // against a row that says nothing about the new definition, and on #449's degraded
+        // runner that write took 5 s, so the test died at UPDATE + 5.0 s exactly. The wait is
+        // the recovery itself (its patience is the engine's own progress rule), and the row is
+        // then required to carry the NEW definition's hash: the comparison is at convergence.
+        let old_hash = current_hash(&mut c, "r_slow").await?;
         exec(
             &mut c,
             "UPDATE _lazyview SET definition = 'CREATE VIEW r_slow AS SELECT id FROM orders' WHERE id = (SELECT definition_id FROM `_lazyview_state` WHERE `name` = 'r_slow' LIMIT 1)",
@@ -72,8 +148,19 @@ fn reg_slow_planning_is_bounded() {
             Kind::Incremental,
             "SELECT id FROM orders",
         ));
-        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        wait_ready_tolerant(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let now = current_hash(&mut c, "r_slow").await?;
+        ensure!(
+            now.is_some() && now != old_hash,
+            "r_slow is ready but its state row still carries the definition it was fixed from \
+             ({old_hash:?} → {now:?})"
+        );
         verify(&ctx, &mut eng, &db, &specs, "after the definition changed").await?;
+        let n = eng.snapshot().plans_timed_out;
+        ensure!(
+            n == 1,
+            "the timed-out definition was planned again during the test: {n} timeouts"
+        );
         eng.stop().await
     });
 }
@@ -361,6 +448,400 @@ fn reg_null_unit_on_nullable_unique_index() {
                 "{what}: fell back to a rebuild: {}",
                 fmt_snapshot(&d)
             );
+        }
+        eng.stop().await
+    });
+}
+
+/// #507's tables. `fl_child` has no key, so no cascade map can keep its rows: a parent delete's
+/// cascade is an untraced change, answered by a routine rebuild. Where InnoDB cascades inside the
+/// storage engine no binlog carries the child rows; where the server cascades at the SQL layer
+/// and logs them (`cascades_logged`: MySQL 9.x with `innodb_native_foreign_keys=OFF`), the live
+/// version applies those rows itself and the rebuild is asked for all the same (the MySQL family
+/// traces a cascade from its parent). `fl_full` is read by a Full-mode view alone, `fl_tick` by
+/// `r_floor_tick` alone: its changes drive the engine's flushes ([`tick_twice`]).
+const FLOOR_DDL: &[&str] = &[
+    "CREATE TABLE fl_parent (id INT PRIMARY KEY, label VARCHAR(10) NOT NULL)",
+    "CREATE TABLE fl_child (pid INT NOT NULL, grp INT NOT NULL, v INT NOT NULL, \
+     FOREIGN KEY (pid) REFERENCES fl_parent (id) ON DELETE CASCADE)",
+    "CREATE TABLE fl_full (k INT PRIMARY KEY, v INT NOT NULL)",
+    "CREATE TABLE fl_tick (id INT PRIMARY KEY, n INT NOT NULL)",
+    "INSERT INTO fl_parent VALUES (1, 'a'), (2, 'b')",
+    "INSERT INTO fl_child VALUES (1, 1, 10), (1, 2, 20), (2, 1, 5), (2, 2, 7)",
+    "INSERT INTO fl_full VALUES (1, 1), (2, 2)",
+    "INSERT INTO fl_tick VALUES (1, 0)",
+];
+
+/// One try of a swap waits this long for its table's metadata lock: past every wait of these
+/// tests, so a swap a [`SwapGate`] holds waits for the gate and never gives up on its own.
+const FLOOR_SWAP_WAIT: (&str, &str) = ("LAZYVIEW_SWAP_LOCK_WAIT_S", "3600");
+
+/// Full-mode views rebuild on every flush, whatever cadence a CI leg gives test engines.
+const FLOOR_NO_CADENCE: (&str, &str) = ("LAZYVIEW_FULL_REFRESH_MS", "0");
+
+fn floor_cascade_view() -> ViewSpec {
+    ViewSpec::new(
+        "r_floor_cascade",
+        Kind::Incremental,
+        "SELECT c.grp, COUNT(*) AS n, SUM(c.v) AS s FROM fl_child c GROUP BY c.grp",
+    )
+}
+
+fn floor_tick_view() -> ViewSpec {
+    ViewSpec::new(
+        "r_floor_tick",
+        Kind::Incremental,
+        "SELECT id, n FROM fl_tick",
+    )
+}
+
+/// Holds the swap of a view's next build, so the window between a hand-off and its swap stays
+/// open for as long as the test needs it, on every server: placed by a gate, not by a build delay
+/// that a fast server outruns. An open transaction that has read the view's table holds the
+/// table's metadata lock, and the `RENAME TABLE` that swaps a finished build in waits for it
+/// ([`FLOOR_SWAP_WAIT`]) until the gate ends. The transaction reads `READ COMMITTED`, so the
+/// gate's own session sees the view's current rows while it holds the lock (a read from any other
+/// session queues behind the waiting rename).
+struct SwapGate {
+    conn: mysql_async::Conn,
+    schema: String,
+}
+
+impl SwapGate {
+    async fn hold(db: &Db, view: &str) -> Result<Self> {
+        let mut conn = db.conn().await?;
+        exec(
+            &mut conn,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        )
+        .await?;
+        exec(&mut conn, "START TRANSACTION").await?;
+        let _: Option<i64> = typed_first(&mut conn, format!("SELECT COUNT(*) FROM {view}")).await?;
+        Ok(Self {
+            conn,
+            schema: db.name.clone(),
+        })
+    }
+
+    /// The sessions whose rename of a table of this schema waits for a metadata lock: the swap
+    /// this gate holds (one gate at a time per schema).
+    fn swaps_waiting(&self) -> String {
+        format!(
+            "INFO LIKE 'RENAME TABLE %' AND LOCATE({}, INFO) > 0 AND STATE LIKE '%metadata lock%'",
+            q(&format!("{}.", ident(&self.schema)))
+        )
+    }
+
+    /// Waits (bounded) until the view's next build is in flight with its swap held here: the
+    /// server shows the build's rename waiting for the table's metadata lock. By state, not by
+    /// time: the build has read the source and filled its shadow table, and nothing can swap it
+    /// in while the gate holds.
+    async fn wait_swap_held(&self, db: &Db) -> Result<()> {
+        let filter = self.swaps_waiting();
+        let filter = filter.as_str();
+        wait_until(
+            "the build's swap to wait on the gate",
+            t_catchup(),
+            || async move {
+                let mut c = db.conn().await?;
+                let n = session_ids(&mut c, filter).await?.len();
+                c.disconnect().await.ok();
+                Ok(n > 0)
+            },
+        )
+        .await
+    }
+
+    /// Ends the gate: the swap it held goes ahead.
+    async fn release(mut self) -> Result<()> {
+        exec(&mut self.conn, "COMMIT").await?;
+        self.conn.disconnect().await.ok();
+        Ok(())
+    }
+
+    /// Ends the gate after the engine was killed. The dead engine's rename may still wait on the
+    /// server, which notices a client is gone only on its own schedule: a gate released under it
+    /// would let that rename swap the dead engine's build in after the crash. So the rename is
+    /// killed, and the gate ends once the server shows no rename of this schema waiting.
+    async fn release_after_crash(self, db: &Db) -> Result<()> {
+        let filter = self.swaps_waiting();
+        let filter = filter.as_str();
+        wait_until(
+            "the dead engine's swap to be gone",
+            t_catchup(),
+            || async move {
+                let mut c = db.conn().await?;
+                let ids = session_ids(&mut c, filter).await?;
+                for id in &ids {
+                    if let Err(e) = exec(&mut c, &format!("KILL {id}")).await {
+                        // 1094 (unknown thread): the server dropped the session meanwhile.
+                        if server_code(&e) != Some(1094) {
+                            return Err(e);
+                        }
+                    }
+                }
+                c.disconnect().await.ok();
+                Ok(ids.is_empty())
+            },
+        )
+        .await?;
+        self.release().await
+    }
+}
+
+/// Drives the engine through a whole flush that begins after this call: each tick is a change to
+/// `fl_tick`, waited for until `r_floor_tick` shows it. The second tick is read after the first
+/// one was applied, so the flush that applies it begins after the first tick's flush ended: once
+/// it shows, the first tick's flush ran to its end, its position save and its `applied()` report
+/// included. A claim that nothing passed a change is then checked after the engine was driven,
+/// not after a stretch of time.
+async fn tick_twice(db: &Db, c: &mut mysql_async::Conn) -> Result<()> {
+    for _ in 0..2 {
+        exec(c, "UPDATE fl_tick SET n = n + 1 WHERE id = 1").await?;
+        let want: Option<i64> = typed_first(c, "SELECT n FROM fl_tick WHERE id = 1").await?;
+        wait_until(
+            "r_floor_tick to show the tick",
+            t_catchup(),
+            || async move {
+                let mut t = db.conn().await?;
+                let seen: Option<i64> =
+                    typed_first(&mut t, "SELECT n FROM r_floor_tick WHERE id = 1").await?;
+                t.disconnect().await.ok();
+                Ok(seen == want)
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// #507: a parent delete that cascades into the keyless `fl_child` is a change the live version
+/// cannot trace, so its round hands it to a routine rebuild ("affected rows unknown ...
+/// rebuilding online"). `applied()` must not report the delete before that rebuild shows it.
+/// The round cleared its own position when it handed the change away, and a routine build holds
+/// nothing, so `applied()` passed the delete while the view still counted the deleted rows for the
+/// whole build (CI's `reg_cascade_short_image_minimal` red on mysql84 took the same arm). The
+/// rebuild's swap is held by a [`SwapGate`], two ticks drive a whole flush past the hand-off, and
+/// `applied()` must still be short of the delete; once the gate lets the swap go, `applied()`
+/// passes the delete and the view shows it. A server that logs the cascaded rows takes the same
+/// hand-off and the same rule (its live table already has the rows). The Full-mode leg asserts
+/// the same promise for that arm, which holds it through the live version's own position. It reads
+/// a table of its own: `applied()` is one floor over every view, and a Full rebuild in flight
+/// would hide the incremental leg.
+#[test]
+fn reg_rebuild_hand_off_holds_applied() {
+    scenario("reg_floor_applied", |ctx| async move {
+        let specs = vec![
+            floor_cascade_view(),
+            ViewSpec::new(
+                "r_floor_full",
+                Kind::Full,
+                "SELECT k, v FROM fl_full WHERE NOW() > '2000-01-01'",
+            ),
+            floor_tick_view(),
+        ];
+        let ov = [FLOOR_SWAP_WAIT, FLOOR_NO_CADENCE];
+        let (db, mut eng) = setup(&ctx, "reg_floor_applied", FLOOR_DDL, &specs, &ov).await?;
+        let full = eng
+            .wait_log_line("mode=full rebuild", Duration::from_secs(5))
+            .await?;
+        ensure!(
+            full.contains("view=r_floor_full"),
+            "the Full-mode leg must be planned in full mode: {full}"
+        );
+        let mut c = db.conn().await?;
+        let gate = SwapGate::hold(&db, "r_floor_cascade").await?;
+        exec(&mut c, "DELETE FROM fl_parent WHERE id = 1").await?;
+        let deleted = server_position(&mut c).await?;
+        eng.wait_log_line("affected rows unknown", t_catchup())
+            .await?;
+        gate.wait_swap_held(&db).await?;
+        tick_twice(&db, &mut c).await?;
+        let applied = eng.applied();
+        ensure!(
+            applied.as_ref().is_some_and(|a| *a < deleted),
+            "applied() passed the parent delete at {deleted} while the rebuild that shows it was \
+             still to swap in: applied {applied:?}"
+        );
+        gate.release().await?;
+        eng.wait_applied(&deleted, t_catchup()).await?;
+        check_views(&db, &specs)
+            .await
+            .context("applied() passed the parent delete before its rebuild showed it")?;
+        let gate = SwapGate::hold(&db, "r_floor_full").await?;
+        exec(&mut c, "UPDATE fl_full SET v = v + 10 WHERE k = 1").await?;
+        let updated = server_position(&mut c).await?;
+        gate.wait_swap_held(&db).await?;
+        tick_twice(&db, &mut c).await?;
+        let applied = eng.applied();
+        ensure!(
+            applied.as_ref().is_some_and(|a| *a < updated),
+            "applied() passed a Full-mode change at {updated} while the rebuild that shows it was \
+             still to swap in: applied {applied:?}"
+        );
+        gate.release().await?;
+        eng.wait_applied(&updated, t_catchup()).await?;
+        check_views(&db, &specs)
+            .await
+            .context("applied() passed a Full-mode change before its rebuild showed it")?;
+        eng.stop().await
+    });
+}
+
+/// #507, the crash half: the engine dies after the position was saved between the hand-off of an
+/// untraced change and the swap of the rebuild that answers it. The restart resumes from the
+/// saved position, so that position must not be past the change: the replay reads the delete
+/// again, the rebuild is asked for again and the view converges. Before the fix the save had
+/// passed the delete, the restart resumed past it, and the view kept the deleted rows for good.
+/// The crash is placed, not raced: a [`SwapGate`] holds the rebuild's swap (the build is in flight
+/// by the server's own account), two ticks drive a whole flush, its save included, past the
+/// hand-off, and the view is checked to still miss the delete when the engine dies. A server that
+/// logs the cascaded rows has the delete in the live table already, so the crash leaves its view
+/// nothing to recover and that leg checks that the restart converges as well;
+/// `reg_rebuild_hand_off_holds_applied` asserts the hand-off's floor there too.
+#[test]
+fn reg_rebuild_hand_off_survives_a_crash() {
+    scenario("reg_floor_crash", |ctx| async move {
+        let specs = vec![floor_cascade_view(), floor_tick_view()];
+        let ov = [
+            FLOOR_SWAP_WAIT,
+            FLOOR_NO_CADENCE,
+            ("LAZYVIEW_POSITION_PERSIST_MS", "50"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_floor_crash", FLOOR_DDL, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        let logged = cascades_logged(&mut c).await?;
+        let mut gate = SwapGate::hold(&db, "r_floor_cascade").await?;
+        exec(&mut c, "DELETE FROM fl_parent WHERE id = 1").await?;
+        let deleted = server_position(&mut c).await?;
+        eng.wait_log_line("affected rows unknown", t_catchup())
+            .await?;
+        gate.wait_swap_held(&db).await?;
+        tick_twice(&db, &mut c).await?;
+        let counted: Option<i64> = typed_first(
+            &mut gate.conn,
+            "SELECT CAST(SUM(n) AS SIGNED) FROM r_floor_cascade",
+        )
+        .await?;
+        let rows: Option<i64> =
+            typed_first(&mut gate.conn, "SELECT COUNT(*) FROM fl_child").await?;
+        if logged {
+            ensure!(
+                counted == rows,
+                "the server logs the cascaded rows, yet the view counts {counted:?} child rows \
+                 and the source holds {rows:?}"
+            );
+        } else {
+            ensure!(
+                counted != rows,
+                "the view shows the delete ({counted:?} child rows) while the rebuild's swap \
+                 waits: the crash would not fall inside the window"
+            );
+        }
+        ctx.log(format!(
+            "crash between the hand-off and the swap: saved {}, delete at {deleted}, cascaded rows \
+             logged: {logged}",
+            soakchaos::saved_position(&db).await?
+        ));
+        eng.crash().await?;
+        gate.release_after_crash(&db).await?;
+        let mut eng = ctx.start_engine(&db, &ov[1..])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after a crash between the hand-off and the swap",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
+/// #511: a build in flight holds the floor at its own read, so the reported position CANNOT move
+/// while it runs — and the stall bound is not one build's length (36.6 s measured for the 28 first
+/// builds of a soak together, 38 s for one Full rebuild with its swap). Here the hooks make the
+/// bound 1 s and the two first builds outlast it fifteen times over, with the source writing so
+/// the reader runs ahead of a position that cannot move: the run must stay quiet. What was red was
+/// exactly this line at startup — `the reported position has not advanced …: a build in flight of
+/// a version that is not live yet` — counted as an unexpected WARN by the soak's §4
+/// (`tests/common/soakcheck.rs`). The bound's own side, a stall that is real, is the deterministic
+/// gate in `src/engine.rs` (`a_position_held_by_a_running_build_is_not_a_stall`).
+#[test]
+fn reg_no_stall_warn_while_a_build_holds_the_floor() {
+    scenario("reg_stall_build", |ctx| async move {
+        let mut specs = vec![ViewSpec::new(
+            "r_fast",
+            Kind::Incremental,
+            "SELECT id, status FROM orders",
+        )];
+        let ov = [
+            ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1000"),
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*hold_floor*/:15000"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_stall_build", &[], &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        // The two views whose first builds sleep, added to a running engine: each holds the
+        // floor at the read it started from, and the engine's own writes (the shadow tables,
+        // the state rows) plus the inserts below carry the reader past it. The marker is a
+        // comment, so the server still parses the definition.
+        let slow = [
+            ViewSpec::new(
+                "r_slow1",
+                Kind::Incremental,
+                "SELECT id, customer_id, status FROM orders /*hold_floor*/",
+            ),
+            ViewSpec::new(
+                "r_slow2",
+                Kind::Incremental,
+                "SELECT id, name, note FROM customers /*hold_floor*/",
+            ),
+        ];
+        for spec in &slow {
+            add_definition(&mut c, &spec.definition, None).await?;
+            specs.push(spec.clone());
+        }
+        // Deterministic gate that the builds really are in flight (no observation window): the
+        // state row says `building`, and the sleep that followed it is fifteen of these bounds.
+        wait_state(
+            &mut c,
+            &mut eng,
+            "r_slow1",
+            "building",
+            Duration::from_secs(10),
+        )
+        .await?;
+        for i in 0..4 {
+            exec(
+                &mut c,
+                &format!("INSERT INTO orders VALUES ({}, {i}, 'new')", 100 + i),
+            )
+            .await?;
+        }
+        // The line the fix must never print, searched in this engine's own log (one file per start,
+        // `Ctx::start_engine`), read forward from its first byte so no volume of later lines can
+        // hide it (`engineproc::first_line_with`, issue #438).
+        let stall_line = |eng: &Engine| -> Option<String> {
+            let mut from = 0u64;
+            engineproc::first_line_with(&eng.log_path, "has not advanced for", &mut from)
+        };
+        if let Some(line) = stall_line(&eng) {
+            bail!("the position-stall WARN fired while the builds were in flight: {line}");
+        }
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after first builds that outlasted the stall bound",
+        )
+        .await?;
+        // And read the whole log again once the run is over: the builds are done, so anything the
+        // engine printed about a stalled position — during the builds or after them — is here.
+        if let Some(line) = stall_line(&eng) {
+            bail!("the position-stall WARN fired by the end of the run: {line}");
         }
         eng.stop().await
     });

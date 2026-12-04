@@ -59,7 +59,9 @@ name: ci
 # integration-multi, integration-pg (PostgreSQL
 # as a TARGET: every supported major, on the baseline source mysql84), integration-pg-multi (the same
 # target grid the other way round: every MySQL-family source on the baseline target pg16) and
-# integration-pgsrc (PostgreSQL as a SOURCE, every major). The integration matrix runs ONE build
+# integration-pgsrc (PostgreSQL as a SOURCE: pg17 + pg18 + pg19, the three majors the owner's
+# source floor of 2026-12-03 keeps -- below 17 the source refuses at connect). The integration
+# matrix runs ONE build
 # (`build-tests`, once; the unit tests run from the same artifact, so a run compiles the test profile
 # once) and then only RUN jobs -- (server group x binary shard) cells that download
 # the binaries from the build artifact, start their group's servers with ONE `docker compose up`
@@ -2061,10 +2063,10 @@ jobs:
           #                                            coverage: no CI job ran it before either.
           #   pgsrc_replication_decodes_..._delete   -> runs for real: integration-pgsrc, steps that
           #                                            run the pgsrc_replication binary with
-          #                                            --exact on that test over pg14..pg18
+          #                                            --exact on that test over pg17..pg19
           #   pgsrc_transport_streams_a_commit_...   -> runs for real: integration-pgsrc, the step
           #                                            "transport stream + ack": that binary,
-          #                                            --exact on this test, pg14..pg19, with the
+          #                                            --exact on this test, pg17..pg19, with the
           #                                            same require-by-name grep gate as the smoke
           #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
           #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
@@ -3184,28 +3186,33 @@ jobs:
         run: docker compose down -v
 
   integration-pgsrc:
-    # PostgreSQL maintained as a SOURCE (owner ruling "CI follows the source", phase 3). The
-    # source-side mirror of the target grid, on the same six image pins integration-pg uses as
-    # targets: pg14 (the AWS-only tier) + pg15 + pg16 (the supported baseline) + pg17 + pg18 +
+    # PostgreSQL maintained as a SOURCE (owner ruling "CI follows the source", phase 3), on the
+    # three majors the owner's source floor keeps (2026-12-03: "let it be 17+"): pg17 + pg18 +
     # pg19 (the latest GA, 19.0 shipped) all BLOCKING, folded into ONE job on one runner (the repo is
     # runner-bound; like integration-multi, versions are folded into a single job rather than one
-    # job per version, so this adds no jobs to the run). The gate has three parts, each required to
+    # job per version, so this adds no jobs to the run). The floor is not a CI preference:
+    # `src/pgsrc/transport.rs` refuses a source below 17 at connect, with the owner's text and no
+    # path below it, so pg14/pg15/pg16 have no source code left to run — they stay in
+    # docker-compose.test.yml because the TARGET jobs (integration-pg, integration-pg-multi)
+    # still read every supported major, 14-19. The gate has three parts, each required to
     # pass and checked by name so a skip cannot leave the job green: (1) the PG-as-source code
-    # landed so far — the Postgres parse profile (S4b, a regression to refusal fails) and the
-    # pg_catalog row mapping (#210), the phase-1 named lib tests; (2) the phase-3 logical-replication
+    # landed so far — the Postgres parse profile (S4b, a regression to refusal fails), the
+    # pg_catalog row mapping (#210) and the source floor itself (16 refused with the owner's
+    # text, 17 accepted), the phase-1 named lib tests; (2) the phase-3 logical-replication
     # smoke, tests/pgsrc_replication.rs: it creates the replication slot + publication on the live
     # pin, streams a pgoutput INSERT/UPDATE/DELETE out of the slot and decodes it end to end with
     # the crate's public lazyview::pgoutput decoder, asserting the row images round-trip. Each
     # version runs against its own server via LAZYVIEW_TEST_PG_DSNS + LAZYVIEW_TEST_REQUIRE_PG=1
     # (no pinned test may skip). pg19's smoke was continue-on-error while the major was the
     # postgres:19rc2 pre-release; the matrix rule made it blocking the moment 19.0 shipped. Part (3),
-    # the S2a walsender transport (tests/pgsrc_transport.rs), runs on the same six pins: it opens a
-    # real walsender session (replication=database startup, CREATE_REPLICATION_SLOT,
-    # START_REPLICATION), streams a committed INSERT out of the slot and, once the caller acks the
-    # commit, asserts the server recorded that position as the slot's confirmed_flush_lsn — the
-    # standby status update the SQL smoke never sends. Same per-major grid, same require-by-name gate
+    # the S2a walsender transport (tests/pgsrc_transport.rs), runs on the same three pins: it opens a
+    # real walsender session (replication=database startup, the floor's version read,
+    # CREATE_REPLICATION_SLOT, START_REPLICATION), streams a committed INSERT out of the slot and,
+    # once the caller acks the commit, asserts the server recorded that position as the slot's
+    # confirmed_flush_lsn — the standby status update the SQL smoke never sends. Same per-major grid,
+    # same require-by-name gate
     # (LAZYVIEW_TEST_REQUIRE_PG=1 + LAZYVIEW_TEST_STRICT=pgsrc_ + a grep gate: a skip cannot be green).
-    name: integration (postgres source, pg14 + pg15 + pg16 + pg17 + pg18 + pg19 blocking)
+    name: integration (postgres source, pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
     needs: [scope, build-tests]
@@ -3213,7 +3220,7 @@ jobs:
     timeout-minutes: 45
     env:
       COMPOSE_FILE: docker-compose.test.yml
-      SERVICES: pg14 pg15 pg16 pg17 pg18 pg19
+      SERVICES: pg17 pg18 pg19
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-pg, on the source side: start servers, download the
             # build-tests artifact (this job compiles nothing), wait, print versions
@@ -3299,11 +3306,12 @@ jobs:
           for s in $SERVICES; do
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
-      # (1) The PG-as-source code landed so far (phase 1): the parse profile (S4b) and the
-      # pg_catalog row mapping (#210). Version-independent unit tests, run once (on the pg16 leg).
-      - name: postgres source code (parse profile + pg_catalog)
+      # (1) The PG-as-source code landed so far (phase 1): the parse profile (S4b), the pg_catalog
+      # row mapping (#210) and the source floor (16 refused with the owner's text, 17 accepted).
+      # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
+      - name: postgres source code (parse profile + pg_catalog + source floor)
         env:
-          LAZYVIEW_TEST_PG_DSNS: pg16=postgres://lv:lv@127.0.0.1:35432/lvtest
+          LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
           LAZYVIEW_TEST_REQUIRE_PG: "1"
         run: |
@@ -3317,6 +3325,8 @@ jobs:
             pgsrc::tests::keys_need_whole_not_null_columns \
             pgsrc::tests::foreign_keys_keep_only_the_cascading_actions \
             pgsrc::tests::views_are_refused_naming_replica_identity \
+            pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17 \
+            pgsrc::transport::tests::the_version_answer_must_be_one_number \
             2>&1 | tee "$LV_TEST_LOGS/pg-source-tests.log"
           for t in dialect::postgres::tests::parse_profile_is_the_postgresql_one \
                    dialect::postgres::tests::pg_only_constructs_are_refused \
@@ -3324,16 +3334,18 @@ jobs:
                    pgsrc::tests::pg_type_inverse_matches_the_target_map \
                    pgsrc::tests::keys_need_whole_not_null_columns \
                    pgsrc::tests::foreign_keys_keep_only_the_cascading_actions \
-                   pgsrc::tests::views_are_refused_naming_replica_identity; do
+                   pgsrc::tests::views_are_refused_naming_replica_identity \
+                   pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17 \
+                   pgsrc::transport::tests::the_version_answer_must_be_one_number; do
             grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pg-source-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
-      # (2) The phase-3 logical-replication smoke on the live pin, per source major: the five GA
-      # majors that are blocking in the grid (pg14 is the AWS-only tier, pg19 the latest GA) plus the
-      # baseline. Each version gets its own server via LAZYVIEW_TEST_PG_DSNS (its own host port),
+      # (2) The phase-3 logical-replication smoke on the live pin, per source major: the three
+      # majors the source floor keeps (pg17 + pg18, then pg19 the latest GA). Each version gets its
+      # own server via LAZYVIEW_TEST_PG_DSNS (its own host port),
       # LAZYVIEW_TEST_REQUIRE_PG=1 (a missing server fails) and LAZYVIEW_TEST_STRICT=pgsrc_ (a SKIP
       # fails), so a missing or skipped run fails the grep gate. The binaries came from the
       # build-tests artifact above; each version only runs (fast).
-      - name: logical replication smoke (pg16 + pg15 + pg17 + pg18 + pg14 + pg19, blocking)
+      - name: logical replication smoke (pg17 + pg18 + pg19, blocking)
         run: |
           smoke() {
             local name=$1 port=$2 log="$LV_TEST_LOGS/smoke-$1.log"
@@ -3344,15 +3356,14 @@ jobs:
             grep -q "^test pgsrc_replication_decodes_insert_update_delete \.\.\. ok$" "$log" \
               || { echo "::error::$name: pgsrc_replication_decodes_insert_update_delete did not run and pass"; exit 1; }
           }
-          smoke pg16 35432
-          smoke pg15 35431
           smoke pg17 35433
           smoke pg18 35434
-          smoke pg14 35436
           smoke pg19 35437
-      # (3) The S2a walsender transport leg on the live pin, per source major (the six majors, same
-      # grid and same require-by-name gate as the smoke). tests/pgsrc_transport.rs drives the transport
-      # exactly as the engine will: a walsender session (replication=database startup), CREATE_REPLICATION_SLOT
+      # (3) The S2a walsender transport leg on the live pin, per source major (the three majors the
+      # floor keeps, same grid and same require-by-name gate as the smoke). tests/pgsrc_transport.rs
+      # drives the transport
+      # exactly as the engine will: a walsender session (replication=database startup), the floor's
+      # version read, CREATE_REPLICATION_SLOT
       # + START_REPLICATION on that session, one committed INSERT streamed out of the slot, then
       # acknowledge(commit.end) — and the assertion is made on the SERVER: pg_replication_slots.confirmed_flush_lsn
       # must BE the acked position. This is the standby status update, the one message the SQL smoke's
@@ -3361,7 +3372,7 @@ jobs:
       # (a SKIP of a pgsrc_ test fails) + the grep gate (it must run for real and pass): a skip cannot
       # be green. Objects are named per run and torn down before the asserts, so nothing is left on the
       # shared server and this leg does not disturb the smoke that runs beside it.
-      - name: transport stream + ack (pg16 + pg15 + pg17 + pg18 + pg14 + pg19, blocking)
+      - name: transport stream + ack (pg17 + pg18 + pg19, blocking)
         run: |
           transport() {
             local name=$1 port=$2 log="$LV_TEST_LOGS/transport-$1.log"
@@ -3372,11 +3383,8 @@ jobs:
             grep -q "^test pgsrc_transport_streams_a_commit_and_acks_it_to_the_server \.\.\. ok$" "$log" \
               || { echo "::error::$name: pgsrc_transport_streams_a_commit_and_acks_it_to_the_server did not run and pass"; exit 1; }
           }
-          transport pg16 35432
-          transport pg15 35431
           transport pg17 35433
           transport pg18 35434
-          transport pg14 35436
           transport pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The

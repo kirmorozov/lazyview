@@ -286,7 +286,14 @@ fn reg_dependent_of_view_in_error_shows_its_error() {
             listed == 3,
             "the troubleshooting query lists {listed} of the 3 views in error"
         );
-        // Fixing the upstream builds the whole chain.
+        // Fixing the upstream builds the whole chain. All three rows still show the *previous*
+        // definitions' error when the wait starts — the engine leaves a row alone until it gets
+        // as far as writing `building` (src/engine.rs `start_next`) — so a plain `wait_ready`
+        // here measures its 5 s error grace against rows that say nothing about the fix, which is
+        // the fixed window that turned #449's shard B red at UPDATE + 5.0 s. The wait is the
+        // recovery itself, with the engine's own progress rule as its patience, and the row is
+        // then required to carry the NEW definition's hash.
+        let old_hash = current_hash(&mut c, "lz_bad").await?;
         let bad = definition_id(&mut c, "lz_bad").await?;
         exec(
             &mut c,
@@ -300,7 +307,13 @@ fn reg_dependent_of_view_in_error_shows_its_error() {
             ViewSpec::new("lz_dep", Kind::Chained, "SELECT * FROM lz_bad"),
             ViewSpec::new("lz_dep2", Kind::Chained, "SELECT * FROM lz_dep"),
         ];
-        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        wait_ready_tolerant(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let now = current_hash(&mut c, "lz_bad").await?;
+        ensure!(
+            now.is_some() && now != old_hash,
+            "lz_bad is ready but its state row still carries the definition it was fixed from \
+             ({old_hash:?} → {now:?})"
+        );
         exec(&mut c, "INSERT INTO orders VALUES (14, 2, 'new')").await?;
         verify(
             &ctx,

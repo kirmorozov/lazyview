@@ -44,6 +44,12 @@
 //!   are the stream layer's (S2g) — a transport that dropped them silently into `Data` would lie
 //!   about transaction boundaries, so they are dropped *as events* and documented here, while the
 //!   commit boundary the caller needs to ack from is [`Event::Commit`].
+//! - **It reads no server below PostgreSQL 17.** The owner's floor for a SOURCE (2026-12-03),
+//!   stated once at [`MIN_SOURCE_MAJOR`] and enforced by [`check_server_version`] inside
+//!   [`ReplicationStream::open`]: the session is refused before a slot or a publication exists,
+//!   and nothing below the floor has a code path — no branch on the major, no degraded mode, no
+//!   fallback. PostgreSQL as a TARGET is not this rule and keeps every supported major
+//!   (`src/target/postgres.rs`, pg14-pg19).
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -137,7 +143,9 @@ pub struct ReplicationStream {
 impl ReplicationStream {
     /// Connects a walsender session for `dsn` (the same connection string form the PostgreSQL
     /// target uses) and proves it works: startup with `replication=database` (`client/worker.rs:302`),
-    /// authentication, and one `IDENTIFY_SYSTEM` round trip inside [`Options::connect_timeout`].
+    /// authentication, one `IDENTIFY_SYSTEM` round trip inside [`Options::connect_timeout`], and
+    /// the server's own answer to the source floor ([`check_server_version`], which refuses a
+    /// PostgreSQL below 17 before a slot or a publication is touched).
     ///
     /// The slot is not created and replication has not started, so a caller that already has a slot
     /// (a managed service that makes slots through its own API) goes straight to
@@ -160,6 +168,11 @@ impl ReplicationStream {
                 .identify_system()
                 .await
                 .context("IDENTIFY_SYSTEM on the walsender session")?;
+            // The floor is read here, on this session, before anything the server has to keep:
+            // a source below it is refused with nothing left behind (no slot, no publication,
+            // and an unstarted session is what `Drop` aborts).
+            let version = read_server_version(&mut client).await?;
+            check_server_version(version)?;
             Ok::<_, anyhow::Error>(client)
         })
         .await
@@ -339,6 +352,67 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
     })
 }
 
+/// The floor of PostgreSQL as a SOURCE (owner ruling 2026-12-03: "let it be 17+"). There is no
+/// path below it, in this module or anywhere else: 17 is the first major whose logical slots can
+/// fail over and survive `pg_upgrade`, whose `pg_replication_slots` says why a slot was
+/// invalidated, and whose `CREATE_REPLICATION_SLOT` takes the option syntax the source needs, so
+/// every capability the S-series reads is in the floor's own spelling — no branch on the major,
+/// no fallback. PostgreSQL as a TARGET is a different rule and keeps every supported major, 14-19
+/// (`src/target/postgres.rs`), which is why this sits on the source's connect and not in the
+/// family's code.
+const MIN_SOURCE_MAJOR: u32 = 17;
+
+/// The floor as a decision on the one number the server reports. `server_version_num` is
+/// `major * 10000 + minor` from 10 on (`170000` is 17.0, `160016` is 16.16) and
+/// `major * 10000 + minor * 100` before it (`90624` is 9.6), so one integer division names the
+/// major the operator has to hear about. A major newer than the grid is accepted, the way the
+/// target accepts one: refusing the future would be a second, undocumented floor.
+fn check_server_version(server_version_num: u32) -> Result<()> {
+    let major = server_version_num / 10000;
+    if major < MIN_SOURCE_MAJOR {
+        let supported = MIN_SOURCE_MAJOR;
+        bail!(
+            "PostgreSQL {major} as a source is not supported yet; supported: {supported} and newer"
+        );
+    }
+    Ok(())
+}
+
+/// The server's own `server_version_num`, read on the walsender session this stream is about to
+/// use: a `replication=database` backend answers ordinary queries as well as replication commands
+/// (the crate's own gated-session test runs `SELECT 41 + 1`, `tests/integration_postgres.rs:884`),
+/// so the floor needs no second connection and no second driver. The same statement the target
+/// reads at connect (`src/target/postgres.rs`), because it is the same question.
+async fn read_server_version(client: &mut ReplicationClient) -> Result<u32> {
+    let rows = client
+        .simple_query("SELECT current_setting('server_version_num')::int8")
+        .await
+        .context("reading server_version_num on the walsender session")?;
+    server_version_num(&rows)
+}
+
+/// The one cell of that answer as the integer [`check_server_version`] decides on. Simple-query
+/// rows are text, so this is a parse and nothing else; an answer that is not one number is an
+/// error rather than a version to guess, because a source whose version cannot be read is a
+/// source whose floor cannot be proven.
+fn server_version_num(rows: &[QueryRow]) -> Result<u32> {
+    let cell = rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|c| c.as_ref())
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .ok_or_else(|| {
+            anyhow!(
+                "server_version_num: the server answered with {} row(s) and no value in the first \
+                 column",
+                rows.len()
+            )
+        })?;
+    cell.trim()
+        .parse::<u32>()
+        .with_context(|| format!("server_version_num `{cell}` is not a version number"))
+}
+
 /// The DSN's connection parameters as the crate needs them, taken through `tokio_postgres`'s own
 /// parser so both halves of lazyview read one connection string the same way.
 fn replication_config(
@@ -494,6 +568,60 @@ mod tests {
         assert!(e.to_string().contains("no consistent_point"), "{e}");
         let e = consistent_point("lv_s", &[slot_row("lv_s", "not-an-lsn")]).unwrap_err();
         assert!(e.to_string().contains("`not-an-lsn`"), "{e}");
+    }
+
+    /// The floor as the owner stated it (2026-12-03: "let it be 17+"), on the number a real
+    /// server answers: pg16.16 is `160016` and is refused with the text the operator reads, and
+    /// every major from the floor up — the grid's 17/18/19 and the majors after them — is accepted
+    /// by the same call. The refusal is the whole behaviour below the floor: there is no fallback
+    /// to test, because there is no fallback to run.
+    #[test]
+    fn the_source_floor_refuses_16_and_accepts_17() {
+        let e = check_server_version(160016).unwrap_err().to_string();
+        assert_eq!(
+            e, "PostgreSQL 16 as a source is not supported yet; supported: 17 and newer",
+            "the refusal, word for word"
+        );
+        // Each major names itself, in both spellings PostgreSQL has ever used for the number
+        // (`140018` is 14.18, `90624` is 9.6), so the operator is never told about a major the
+        // server did not report.
+        for (num, major) in [(90624, "9"), (140018, "14"), (150013, "15"), (160000, "16")] {
+            let e = check_server_version(num).unwrap_err().to_string();
+            assert!(
+                e.starts_with(&format!(
+                    "PostgreSQL {major} as a source is not supported yet"
+                )),
+                "server_version_num {num}: {e}"
+            );
+            assert!(
+                e.ends_with("; supported: 17 and newer"),
+                "server_version_num {num}: {e}"
+            );
+        }
+        for num in [170000, 170004, 180002, 190000, 200000] {
+            check_server_version(num)
+                .unwrap_or_else(|e| panic!("server_version_num {num} is a supported source: {e}"));
+        }
+    }
+
+    /// The answer the floor decides on is the one cell of one row; anything else fails loudly
+    /// instead of becoming a version, because a version that cannot be read is a floor that
+    /// cannot be proven.
+    #[test]
+    fn the_version_answer_must_be_one_number() {
+        let row = |t: &str| vec![Some(Bytes::from(t.to_string()))];
+        assert_eq!(server_version_num(&[row("170004")]).unwrap(), 170004);
+        assert_eq!(server_version_num(&[row(" 190000 ")]).unwrap(), 190000);
+        let e = server_version_num(&[]).unwrap_err().to_string();
+        assert!(e.contains("0 row(s)"), "{e}");
+        let e = server_version_num(&[vec![]]).unwrap_err().to_string();
+        assert!(e.contains("no value in the first column"), "{e}");
+        let e = server_version_num(&[vec![None]]).unwrap_err().to_string();
+        assert!(e.contains("no value in the first column"), "{e}");
+        let e = server_version_num(&[row("PostgreSQL 17.4")])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`PostgreSQL 17.4`"), "{e}");
     }
 
     #[test]

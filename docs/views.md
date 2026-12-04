@@ -46,6 +46,9 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
 * The `CREATE VIEW` form accepts what `SHOW CREATE VIEW` prints:
   `CREATE [OR REPLACE] [ALGORITHM=…] [DEFINER=…] [SQL SECURITY …] VIEW name [(columns)] AS SELECT …
   [WITH CHECK OPTION]`.
+* The same `definition` may carry the view's index declarations after its own statement, each
+  after a `;`: `CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <view> (<cols>)`.
+  See [declared indexes](#declared-indexes).
 * A column list (`CREATE VIEW v (a, b, c) AS SELECT …`) renames the result columns in order. It
   must have as many names as the SELECT has columns.
 * Unqualified table names refer to `LAZYVIEW_DATABASE`. Other schemas work when qualified
@@ -502,6 +505,7 @@ maintained) until an atomic `RENAME TABLE` swap.
 |---|---|
 | new definition | built in the background into `<name>__lv_new`, then renamed into place |
 | `UPDATE _lazyview SET definition = …` | the new version is built next to the live one; changes during the build are buffered and applied; then swapped |
+| appending a `CREATE INDEX …` declaration to the definition, or changing or removing one | the view's indexes are reconciled online, no rebuild; the view's own statement is compared without the `;` that ends it, so appending after `…;` keeps the table too, as does appending while lazyview was stopped. A `FULLTEXT` the family will not add to a live table is the exception: the view is rebuilt online once to take it ([declared indexes](#declared-indexes)) |
 | new `name` for the same `_lazyview.id`, or another view name in its `CREATE VIEW` statement | the new table is built; the old one is dropped after the new one is live. `name` follows the statement's view name |
 | `targets` changed | built on the new targets; removed targets are dropped after the swap |
 | `enabled = 0` or row deleted | the table is dropped (with `LAZYVIEW_DROP_REMOVED=true`, the default) |
@@ -520,6 +524,50 @@ not noticed: lazyview keeps maintaining the table on top of them, so rows that a
 again stay wrong. Repair such a view by bumping its rebuild counter
 (`UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = …`, see
 [rebuilding a view](#rebuilding-a-view)).
+
+## Declared indexes
+
+A definition may carry `CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <view> (<cols>)` statements after
+the view's own statement: they declare secondary indexes on the view's table. lazyview converges
+the table to its declarations with the family's online DDL and keeps it converged — the same
+statements the build runs on the shadow table, applied online to the live one.
+
+**A declared index that cannot be built is recorded and forgotten.** Whatever the reason — the
+statement is refused at parse (an unsupported form, another table's name, a column the view does
+not define), the target refuses it (an over-budget key, an index kind the target has not got, a
+UNIQUE the rows do not satisfy, with the duplicate key the server names), or a later write breaks
+a UNIQUE that was built (that index is dropped) — lazyview logs ONE `ERROR` line naming the view,
+the target, the index and the reason, records it in `_lazyview_state.failed_indexes`, and keeps
+maintaining the view without it. The view stays `ready`; `last_error` is not used for it; nothing
+is rebuilt; the declaration is never tried again — not by a later pass, not by a restart — until
+it changes. Changing the declaration (its text, or the view's own statement) clears its record and
+gives it one new attempt. Fix the data or the statement, then edit the declaration.
+
+A failed index never stalls the view: the rows the broken UNIQUE refused are applied once the
+index is dropped. A view table that carries a declared UNIQUE is therefore written with care:
+of the rows a refresh writes, those whose key the table does not hold yet go as plain `INSERT`s,
+after the upserts and before the deletes — MySQL's `ON DUPLICATE KEY UPDATE` fires on *any*
+unique index and would overwrite the other row, keys included. A unique value that moves between
+rows in one batch of changes (two rows trading it, a deleted row handing it to a new one, or a
+row whose key changes while the value stays) fails the declared index the same way: it is dropped
+and recorded, and the view stays correct — the broken index is the user's problem, not the view's.
+Declare a UNIQUE only on columns whose values do not move between rows. Views without a declared
+UNIQUE are written exactly as before, and PostgreSQL targets are unchanged: their upsert names the
+row key only, so a collision through a declared index is the server's refusal naming it, never an
+overwrite. A key that changes only to a spelling its collation deems equal (a `_ci` key `abc`
+renamed `ABC`) is not a new row: the server refuses its plain `INSERT` on the row's own key, and
+the row is upserted in place instead, its stored key taking the new spelling while the declared
+index stays. On a PostgreSQL target keys compare by their bytes, so there such a rename is a real
+change of key.
+
+A `FULLTEXT` the family will not add to a live table (MySQL refuses it under `LOCK=NONE`) is not
+a failure: the view is rebuilt online once, and the shadow table of that rebuild carries the
+index.
+
+Appending a declaration to a definition never rebuilds the view: the index set is reconciled
+online. This holds when the definition was written with a trailing `;`, and when the append
+happens while lazyview is stopped. Changing the view's own statement still builds the new version
+online ([changes while running](#changes-while-running)).
 
 ## Metadata tables
 
@@ -555,6 +603,7 @@ lazyview, so the audit log attributes every definition change to whoever made it
 | `managed` | `1` once lazyview created the table; only such tables are ever replaced or dropped |
 | `rebuild_served` | the `_lazyview.rebuild` value this view and target were last built from, so a request is pending while `rebuild <> rebuild_served` ([rebuilding a view](#rebuilding-a-view)) |
 | `last_error` | the error message in state `error` |
+| `failed_indexes` | JSON list of the declared indexes this view and target operate without: `[{"index", "fingerprint", "reason", "since_unix"}]`, `NULL` when none. Written once per failure; a restart reads it back, so nothing in it is tried again until its declaration changes. Also shown by `_lazyview_overview` ([declared indexes](#declared-indexes)) |
 | `refreshed_at` | last time the table was built or refreshed |
 | `updated_at` | last change of this row |
 
@@ -567,9 +616,10 @@ lazyview built one).
 `binlog_pos`) and the fencing `epoch`, which grows each time an instance takes over.
 
 `_lazyview_overview`: a view that joins definitions and state: `id`, `name`, `target`,
-`enabled`, `state`, `mode`, `detail`, `route`, `access`, `last_error`, `refreshed_at`,
-`definition_updated_at`, `definition`. It is created by the setup run in the service's own schema
-next to the status tables — the operations run does not require it — and it reads the definitions
+`enabled`, `state`, `mode`, `detail`, `route`, `access`, `last_error`, `failed_indexes`,
+`refreshed_at`, `definition_updated_at`, `definition`. It is created by the setup run in the
+service's own schema next to the status tables — the operations run does not require it — and it
+reads the definitions
 table through its schema qualifier (`LAZYVIEW_DEFINITIONS_DATABASE` or `LAZYVIEW_DATABASE`). It is
 `SQL SECURITY INVOKER`, so whoever reads it needs `SELECT` on the definitions table as well as on
 the overview. A definition that never got a state row shows up with NULL state. `route` is `dedup`,
