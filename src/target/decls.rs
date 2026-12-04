@@ -12,15 +12,19 @@
 //! Two seams apply the same plan:
 //!
 //! * the **shadow** table of a build, before it is filled ([`apply_shadow`]): a freshly created,
-//!   empty table takes plain `ALTER … ADD INDEX` statements, which is also how a FULLTEXT index
-//!   arrives — MySQL-family FULLTEXT can never be built online (online-ddl-research.md item 1),
-//!   and the shadow path is the only place it may be.
-//! * the **live** table ([`converge`], `online = true`): every statement carries the family's
-//!   online clause explicitly — `ALGORITHM=INPLACE, LOCK=NONE` on MySQL/Percona,
-//!   `ALGORITHM=NOCOPY, LOCK=NONE` (then `INPLACE`) on MariaDB, `CREATE INDEX CONCURRENTLY` on
-//!   PostgreSQL — because the clause is an assertion that the server refused to copy the table,
-//!   not an optimization. A FULLTEXT that is missing from a live table is not attempted at all:
-//!   the caller serves it by the shadow path.
+//!   empty table takes plain `CREATE [UNIQUE|FULLTEXT] INDEX` statements with no online clause at
+//!   all, which is also how a FULLTEXT index arrives — MySQL-family FULLTEXT can never be built
+//!   online (online-ddl-research.md item 1), and the shadow path is the only place it may be.
+//! * the **live** table ([`converge`], `online = true`): every statement carries the product's
+//!   online clause explicitly — `CREATE [UNIQUE|FULLTEXT] INDEX … ON t (…)` and
+//!   `DROP INDEX … ON t` with `ALGORITHM=INPLACE, LOCK=NONE` on MySQL/Percona, and on MariaDB
+//!   `ALGORITHM=NOCOPY, LOCK=NONE` (then `ALGORITHM=NOCOPY` alone where the table already carries a
+//!   `FULLTEXT`, which forbids `LOCK=NONE` outright) with the drop spelled `ALTER TABLE … DROP INDEX`
+//!   because MariaDB's `DROP INDEX` grammar has no algorithm or lock option — `CREATE INDEX
+//!   CONCURRENTLY` on PostgreSQL. The clause is an assertion that the server refused to copy the
+//!   table, not an optimization, and it is the product's answer that decides its shape (#332). A
+//!   `FULLTEXT` that is missing from a live table is not attempted at all: the caller serves it by
+//!   the shadow path.
 //!
 //! The session runs the DDL with a small `lock_wait_timeout`, so an idle transaction holding a
 //! metadata lock costs one short failed statement and a retry on the engine's backoff rather
@@ -29,7 +33,9 @@
 use anyhow::{anyhow, bail, ensure, Result};
 use mysql_async::prelude::*;
 
-use super::{q, Conn, KeyPlan, Kind, MAX_KEY_PARTS, MY_KEY_BYTES, PG_KEY_BYTES};
+use super::{
+    q, Conn, KeyPlan, Kind, Product, ServerInfo, MAX_KEY_PARTS, MY_KEY_BYTES, PG_KEY_BYTES,
+};
 use crate::analyze::decls::IndexDecl;
 use crate::metrics::Metrics;
 use crate::mv::Layout;
@@ -151,6 +157,119 @@ fn fulltext_capable(col: &crate::mv::MvCol) -> bool {
     )
 }
 
+/// What one MySQL-family product will and will not do with a declared index (#332): the gate is
+/// driven per **product**, because the two products of the MySQL family answer `FULLTEXT` and
+/// `LOCK=NONE` differently and the SQL family alone cannot tell them apart. Every entry is a
+/// documented server behaviour, cited where it is set — never a preference — and the last one is
+/// precisely the reason the red case of #332 demanded a product answer. The rule that MariaDB adds
+/// only one `FULLTEXT` at a time (online-ddl-research.md item 1) needs no entry: it is what the
+/// pass's one-index-per-statement form satisfies (see [`mysql_apply`]).
+struct KindRules {
+    /// A `FULLTEXT` index may only be built over character and text columns. Both products: InnoDB
+    /// indexes `CHAR`/`VARCHAR`/`TEXT` (MySQL 8.4 §15.1.15 "Full-Text Indexes": "can include only
+    /// `CHAR`, `VARCHAR`, and `TEXT` columns"; MariaDB's Full-text Indexes page agrees), so E9's
+    /// named refusal is a truth of both products that the table still carries per product.
+    fulltext_needs_text: bool,
+    /// A `FULLTEXT` index of a **live** table can never be built online, so it belongs to the shadow
+    /// path (online-ddl-research.md item 1: MySQL permits no concurrent DML and answers `LOCK=NONE`
+    /// with error 1846, and its first `FULLTEXT` rebuilds the table for the hidden `FTS_DOC_ID`;
+    /// MariaDB needs the same one-time INPLACE rebuild).
+    fulltext_never_online: bool,
+    /// `LOCK=NONE` is refused while the table carries a `FULLTEXT` index: MariaDB, "once a table HAS
+    /// a FULLTEXT index, no ALTER can run with `LOCK=NONE` at all" (online-ddl-research.md item 1).
+    /// The clause then asserts the copy-free algorithm alone, which is still an assertion — a server
+    /// that would copy the table refuses rather than blocking the writers. Before #332 the clause was
+    /// asserted whatever the table held, so a second declared index on a view table that already
+    /// carried a `FULLTEXT` could never be built on MariaDB.
+    lock_none_needs_no_fulltext: bool,
+}
+
+/// MySQL, and Percona Server for MySQL with it ([`Product`]'s note says why they share a row).
+const MYSQL_RULES: KindRules = KindRules {
+    fulltext_needs_text: true,
+    fulltext_never_online: true,
+    lock_none_needs_no_fulltext: false,
+};
+
+/// MariaDB: the copy-free algorithm is `NOCOPY`, and no `LOCK=NONE` at all on a table that already
+/// has a `FULLTEXT` (online-ddl-research.md items 1 and 2).
+const MARIADB_RULES: KindRules = KindRules {
+    fulltext_needs_text: true,
+    fulltext_never_online: true,
+    lock_none_needs_no_fulltext: true,
+};
+
+/// The kind gate of one product. A PostgreSQL target is gated by its family instead: `FULLTEXT` is
+/// no index type PostgreSQL has at all, so there is no product to be per- about.
+fn rules(product: Product) -> &'static KindRules {
+    match product {
+        Product::Mysql => &MYSQL_RULES,
+        Product::MariaDb => &MARIADB_RULES,
+    }
+}
+
+/// The name a refusal gives a product, in the family's own vocabulary (`target mysql`, `target
+/// mariadb`), so an operator reading `_lazyview_state.last_error` learns which product refused.
+fn product_name(product: Product) -> &'static str {
+    match product {
+        Product::Mysql => "mysql",
+        Product::MariaDb => "mariadb",
+    }
+}
+
+/// Which online algorithm one statement asserts. The products spell their copy-free form
+/// differently ([`MYSQL_RULES`] / [`MARIADB_RULES`]); `Inplace` is the documented fallback for a
+/// shape the server has no `NOCOPY` for, still an assertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Algorithm {
+    /// The product's own online form: `INPLACE` on MySQL, `NOCOPY` on MariaDB.
+    Native,
+    /// Plain `INPLACE`, after the server refused the product's first choice.
+    Inplace,
+}
+
+/// The online clauses one MySQL-family statement carries, as the product and the index set of the
+/// table it targets decide them (`have_fulltext`: whether that table already carries a `FULLTEXT`
+/// index). They are an ASSERTION, never an optimization (D6): `ALGORITHM`/`LOCK` are written so a
+/// server that would copy the table or block the writers refuses with an error instead.
+///
+/// `sep` separates the two clauses, and it is the caller's grammar that decides it: `CREATE INDEX`
+/// and `DROP INDEX … ON t` take `[algorithm_option | lock_option] …`, options written after the
+/// statement with no commas (MySQL 8.4 §15.1.15, §15.1.27), while the `ALTER TABLE` list MariaDB's
+/// `DROP INDEX` is mapped to is a comma-separated `alter_option` list (MariaDB's `ALTER TABLE`). The
+/// text has no leading separator: each renderer puts the one its statement needs in front
+/// ([`add_sql`], [`drop_sql`]).
+fn online_clause(product: Product, algorithm: Algorithm, have_fulltext: bool, sep: &str) -> String {
+    let alg = match (product, algorithm) {
+        (Product::Mysql, _) => "INPLACE",
+        (Product::MariaDb, Algorithm::Native) => "NOCOPY",
+        (Product::MariaDb, Algorithm::Inplace) => "INPLACE",
+    };
+    let mut out = format!("ALGORITHM={alg}");
+    if !(rules(product).lock_none_needs_no_fulltext && have_fulltext) {
+        out.push_str(sep);
+        out.push_str("LOCK=NONE");
+    }
+    out
+}
+
+/// Whether a failed statement failed because the server refuses the algorithm it was asserted with
+/// (the one case with a documented second form, see [`Algorithm::Inplace`]).
+fn refused_algorithm(e: &anyhow::Error) -> bool {
+    format!("{e:?}").to_ascii_lowercase().contains("algorithm")
+}
+
+/// The second form to retry with after the server refused the algorithm it was asserted with:
+/// MariaDB's `NOCOPY` has the documented `INPLACE` fallback (online-ddl-research.md item 2), and
+/// MySQL, whose first choice already is `INPLACE`, has none — sending the same clause again would
+/// only queue a second pending exclusive metadata lock for an answer the server already gave.
+fn algorithm_fallback(product: Product) -> Option<Algorithm> {
+    match product {
+        Product::Mysql => None,
+        Product::MariaDb => Some(Algorithm::Inplace),
+    }
+}
+
 /// The budget error of a declared key that does not fit (E11 (c)): it quotes the seam's own
 /// numbers, names the index and the view, and says whose budget was too tight.
 fn budget_error(view: &str, d: &IndexDecl, plan: &KeyPlan) -> anyhow::Error {
@@ -228,23 +347,27 @@ impl Refusal {
     }
 }
 
-/// The declared set of one target family: every statement validated (its columns are columns of
-/// the view, its kind exists on this family, its key fits this family's budget) and deduplicated
-/// by name — E2: the same statement written twice is one index — while the same name with a
-/// different shape is refused rather than applied in some arbitrary order. A statement that fails
-/// a check is refused alone ([`Refusal`]); the others are still wanted.
+/// The declared set of one target: every statement validated (its columns are columns of the
+/// view, its kind exists on this target's product, its key fits this family's budget) and
+/// deduplicated by name — E2: the same statement written twice is one index — while the same name
+/// with a different shape is refused rather than applied in some arbitrary order. A statement that
+/// fails a check is refused alone ([`Refusal`]); the others are still wanted.
+///
+/// `srv` is the target's product answer (#332): the kind gate of the MySQL family reads the
+/// **product** ([`rules`]) and only the key budget and the naming rules the SQL [`Kind`], because the
+/// two products of one family answer `FULLTEXT` differently.
 pub(crate) fn desired(
     view: &str,
     decls: &[IndexDecl],
     layout: &Layout,
-    kind: Kind,
+    srv: &ServerInfo,
     naming: &Naming,
 ) -> (Vec<Wanted>, Vec<Refusal>) {
-    let plan = KeyPlan::for_layout(layout, kind);
+    let plan = KeyPlan::for_layout(layout, srv.family());
     let mut want: Vec<Wanted> = Vec::with_capacity(decls.len());
     let mut refused = Vec::new();
     for d in decls {
-        match wanted(view, d, layout, kind, naming, &plan, &want) {
+        match wanted(view, d, layout, srv, naming, &plan, &want) {
             Ok(Some(w)) => want.push(w),
             // E2: the same index written twice is one index, and refused or kept as one.
             Ok(None) => {
@@ -267,11 +390,12 @@ fn wanted(
     view: &str,
     d: &IndexDecl,
     layout: &Layout,
-    kind: Kind,
+    srv: &ServerInfo,
     naming: &Naming,
     plan: &KeyPlan,
     want: &[Wanted],
 ) -> Result<Option<Wanted>> {
+    let kind = srv.family();
     let plan = *plan;
     ensure!(!d.cols.is_empty(), "index `{}` declares no column", d.name);
     ensure!(
@@ -302,15 +426,19 @@ fn wanted(
                 }
             )
         })?;
-        if d.fulltext && matches!(kind, Kind::Mysql) {
-            ensure!(
-                fulltext_capable(col),
-                "index kind FULLTEXT is not supported on target mysql for `{view}.{}`: the \
-                 column is `{}`, and InnoDB builds FULLTEXT indexes only over character and \
-                 text columns; index a text column instead",
-                col.name,
-                col.column_type
-            );
+        if d.fulltext {
+            if let Some(p) = srv.product() {
+                let r = rules(p);
+                ensure!(
+                    !r.fulltext_needs_text || fulltext_capable(col),
+                    "index kind FULLTEXT is not supported on target {} for `{view}.{}`: the \
+                     column is `{}`, and InnoDB builds FULLTEXT indexes only over character and \
+                     text columns; index a text column instead",
+                    product_name(p),
+                    col.name,
+                    col.column_type
+                );
+            }
         }
         parts.push((col, whole_part(col, plan.part(col))));
     }
@@ -439,7 +567,7 @@ fn declared_length(column_type: &str) -> Option<u64> {
 }
 
 /// What one pass must do: `(drops, adds)`, and whether a change cannot be made online on this
-/// family (a missing FULLTEXT index on a MySQL-family table that is already live: the caller must
+/// product (a missing FULLTEXT index on a MySQL-family table that is already live: the caller must
 /// serve it by the shadow path, never by a write-blocking `ALTER`).
 ///
 /// `table` is the table whose index set `have` reports, and it is what decides an engine key
@@ -450,7 +578,7 @@ pub(crate) fn plan_changes(
     want: &[Wanted],
     have: &[Actual],
     online: bool,
-    family: Kind,
+    srv: &ServerInfo,
 ) -> (Vec<String>, Vec<Wanted>, bool) {
     let mut drops: Vec<String> = Vec::new();
     let mut adds: Vec<Wanted> = Vec::new();
@@ -471,10 +599,19 @@ pub(crate) fn plan_changes(
         if have.iter().any(|h| h.matches(w)) {
             continue;
         }
-        if online && w.fulltext && matches!(family, Kind::Mysql) {
-            // MySQL: "Permits Concurrent DML: No", error 1846 on `LOCK=NONE`, and the first
-            // FULLTEXT rebuilds the hidden FTS_DOC_ID; MariaDB allows one FULLTEXT at a time and
-            // no `LOCK=NONE` at all afterwards. So this is the shadow path's, never a live ALTER.
+        // The same rule is consulted per product (#332): both products of the MySQL family refuse a
+        // live `FULLTEXT`, and a PostgreSQL target has no product to ask — its `FULLTEXT` declaration
+        // was refused by `desired` already, so nothing reaches here to be gated.
+        //
+        // MySQL: "Permits Concurrent DML: No", error 1846 on `LOCK=NONE`, and the first
+        // FULLTEXT rebuilds the hidden FTS_DOC_ID; MariaDB allows one FULLTEXT at a time and
+        // no `LOCK=NONE` at all afterwards. So this is the shadow path's, never a live ALTER.
+        if online
+            && w.fulltext
+            && srv
+                .product()
+                .is_some_and(|p| rules(p).fulltext_never_online)
+        {
             shadow = true;
             continue;
         }
@@ -483,55 +620,67 @@ pub(crate) fn plan_changes(
     (drops, adds, shadow)
 }
 
-/// The statement that adds `w` to `t`. `ADD INDEX` (not `ADD KEY`) and the online clauses are
-/// written as one token: they are asserted to have reached the server (H5 (c) reads them out of
-/// `performance_schema`), and a form the digest rewrites would make the assertion unobservable.
+/// The statement that adds `w` to `t`: standard `CREATE [UNIQUE|FULLTEXT] INDEX … ON t (…)` with the
+/// product's online clause (owner ruling msg_0603b675b361: the MySQL-family declared-index DDL uses
+/// the standard CREATE/DROP INDEX statements, not `ALTER TABLE … ADD INDEX`, which is MySQL's own
+/// alias for the former). `ADD INDEX` (not `ADD KEY`) and the online clauses were written as one
+/// token before and are still written as one token here: they are asserted to have reached the
+/// server (H5 (c) reads them out of the target's own statements), and a form the digest rewrites
+/// would make the assertion unobservable. One index per statement, the form that satisfies MariaDB's
+/// "only one FULLTEXT at a time" ([`mysql_apply`]).
 fn add_sql(schema: &str, table: &str, w: &Wanted, clauses: &str) -> String {
     let kind = if w.fulltext {
-        "FULLTEXT INDEX"
+        "FULLTEXT "
     } else if w.unique {
-        "UNIQUE INDEX"
+        "UNIQUE "
     } else {
-        "INDEX"
+        ""
+    };
+    // The clauses are options of THIS statement, so they follow a space, not the `ALTER`-list comma.
+    let tail = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" {clauses}")
     };
     format!(
-        "ALTER TABLE {}.{q} ADD {kind} {name} ({parts}){clauses}",
+        "CREATE {kind}INDEX {name} ON {}.{t} ({parts}){tail}",
         q(schema),
-        q = q(table),
+        t = q(table),
         name = q(&w.name),
         parts = w.parts,
     )
 }
 
-/// The statement that drops an index of `t`.
-fn drop_sql(schema: &str, table: &str, name: &str, clauses: &str) -> String {
-    format!(
-        "ALTER TABLE {}.{t} DROP INDEX {n}{clauses}",
-        q(schema),
-        t = q(table),
-        n = q(name),
-    )
-}
-
-/// The online clauses of the MySQL family, per product (online-ddl-research.md item 2: the
-/// clause is an assertion, never an optimization, and the two products spell it differently).
-enum Product {
-    Mysql,
-    MariaDb,
-}
-
-/// Which MySQL-family product this target is: the target layer has no `Kind` per product yet
-/// (P10), so the version string is asked of the server itself, where the answer is.
-async fn product(conn: &mut mysql_async::Conn) -> Result<Product> {
-    let v: String = conn
-        .query_first("SELECT CAST(VERSION() AS CHAR)")
-        .await?
-        .unwrap_or_default();
-    Ok(if v.to_ascii_lowercase().contains("mariadb") {
-        Product::MariaDb
-    } else {
-        Product::Mysql
-    })
+/// The statement that drops an index of `t`, per product. MySQL's `DROP INDEX … ON t` takes
+/// `ALGORITHM`/`LOCK` (MySQL 8.4 §15.1.27); MariaDB's grammar for the statement has neither option
+/// (MariaDB's DROP INDEX page: `DROP INDEX [IF EXISTS] index_name ON tbl_name [WAIT n|NOWAIT]`), so
+/// MariaDB spells the same assertion as the `ALTER TABLE` list it is mapped to, with the clause as
+/// another element of that list. Both forms are the drop of exactly one named index.
+fn drop_sql(schema: &str, table: &str, name: &str, product: Product, clauses: &str) -> String {
+    if clauses.is_empty() {
+        return format!(
+            "DROP INDEX {n} ON {}.{t}",
+            q(schema),
+            t = q(table),
+            n = q(name),
+        );
+    }
+    match product {
+        // MySQL/Percona: the statement takes the clauses as its own options, so they follow a space.
+        Product::Mysql => format!(
+            "DROP INDEX {n} ON {}.{t} {clauses}",
+            q(schema),
+            t = q(table),
+            n = q(name),
+        ),
+        // MariaDB: another element of the `ALTER TABLE` list, so a comma.
+        Product::MariaDb => format!(
+            "ALTER TABLE {}.{t} DROP INDEX {n}, {clauses}",
+            q(schema),
+            t = q(table),
+            n = q(name),
+        ),
+    }
 }
 
 /// The indexes of `schema`.`table` as the MySQL family reports them (`information_schema`
@@ -615,10 +764,15 @@ async fn mysql_stmt(
 }
 
 /// The whole MySQL-family pass: `SET lock_wait_timeout`, the drops, then the adds, each statement
-/// its own online DDL. MariaDB's `NOCOPY` is tried first and `INPLACE` is the fallback (a clause
-/// the server refuses is an error, never a silent copy). An add the server refuses
-/// ([`is_refusal`]) is that declaration's [`Refusal`] and the next add still runs; a lock wait or
-/// a lost link ends the pass with the error, for the engine to retry.
+/// its own online DDL. The product's own copy-free algorithm is tried first and `INPLACE` is the
+/// fallback (a clause the server refuses is an error, never a silent copy). An add the server
+/// refuses ([`is_refusal`]) is that declaration's [`Refusal`] and the next add still runs; a lock
+/// wait or a lost link ends the pass with the error, for the engine to retry.
+///
+/// `srv` is the connection's one product answer (#332) and `have_fulltext` says whether the table
+/// `schema`.`table` already carries a `FULLTEXT` index: both decide the clause of every statement
+/// (see [`online_clause`]), which is why the pass is handed the answer instead of asking the server
+/// itself as it used to.
 async fn mysql_apply(
     conn: &mut mysql_async::Conn,
     schema: &str,
@@ -627,62 +781,101 @@ async fn mysql_apply(
     adds: &[Wanted],
     online: bool,
     metrics: &Metrics,
+    srv: &ServerInfo,
+    have_fulltext: bool,
 ) -> Result<Vec<Refusal>> {
     let mut refused = Vec::new();
     if drops.is_empty() && adds.is_empty() {
         return Ok(refused);
     }
-    let product = product(conn).await?;
+    // The pass is the MySQL arm of `converge`/`apply_shadow`, so the family is MySQL's by
+    // construction. `None` would mean a caller handed this arm a PostgreSQL answer, which no caller
+    // does; MySQL is then the default that fails LOUDLY rather than silently — its clause is the
+    // assertion MariaDB's server refuses on a table with a `FULLTEXT`, so a wrong default surfaces as
+    // a refused statement, never as an unasserted copy.
+    let product = srv.product().unwrap_or(Product::Mysql);
     let session = format!("SET SESSION lock_wait_timeout = {MDL_WAIT_S}");
     mysql_stmt(conn, "setting the reconcile lock wait", session, metrics).await?;
-    // The online clauses are assertions: `ALGORITHM`/`LOCK` are written so that a server that
-    // would copy the table refuses with an error instead of blocking the writers (D6).
-    let clauses = if online {
-        match product {
-            Product::Mysql => ", ALGORITHM=INPLACE, LOCK=NONE",
-            Product::MariaDb => ", ALGORITHM=NOCOPY, LOCK=NONE",
+    // The two statements' grammars separate their options differently, so each pass gets its own
+    // spelling of the same assertion: `CREATE INDEX … (…)` and `DROP INDEX … ON t` take
+    // `[algorithm_option | lock_option] …` with no commas (MySQL 8.4 §15.1.15, §15.1.27), while the
+    // `ALTER TABLE` list MariaDB's `DROP INDEX` is mapped to separates its `alter_option`s with
+    // commas. A comma where the grammar takes a space is a syntax error, and so the other way round.
+    let clause = |algorithm: Algorithm, sep: &str| {
+        if online {
+            online_clause(product, algorithm, have_fulltext, sep)
+        } else {
+            String::new()
         }
-    } else {
-        ""
     };
+    let add_sep = " ";
+    let drop_sep = if product == Product::MariaDb {
+        ", "
+    } else {
+        " "
+    };
+    // The one statement per index below is not an accident of style: MariaDB adds "only one FULLTEXT
+    // at a time" (online-ddl-research.md item 1), so a pass that folded two adds — or a drop and an
+    // add — into one `ALTER TABLE` list would be refused on that product. Every statement here is one
+    // index, which is the form that satisfies the rule on both products.
+    let fallback = algorithm_fallback(product);
     for name in drops {
-        let sql = drop_sql(schema, table, name, clauses);
+        let sql = drop_sql(
+            schema,
+            table,
+            name,
+            product,
+            &clause(Algorithm::Native, drop_sep),
+        );
         match mysql_stmt(conn, "dropping a stale index", sql.clone(), metrics).await {
             Ok(()) => {}
-            // MariaDB has no NOCOPY for this shape: the same statement with INPLACE is the
-            // documented answer, and it is still an online assertion.
-            Err(e)
-                if online
-                    && matches!(product, Product::MariaDb)
-                    && format!("{e:?}").to_ascii_lowercase().contains("algorithm") =>
-            {
-                mysql_stmt(
-                    conn,
-                    "dropping a stale index (INPLACE)",
-                    drop_sql(schema, table, name, ", ALGORITHM=INPLACE, LOCK=NONE"),
-                    metrics,
-                )
-                .await?;
-            }
+            Err(e) if online && refused_algorithm(&e) => match fallback {
+                // The product's first choice was not INPLACE: the same statement with INPLACE is
+                // the documented answer, and it is still an online assertion.
+                Some(f) => {
+                    mysql_stmt(
+                        conn,
+                        "dropping a stale index (INPLACE)",
+                        drop_sql(schema, table, name, product, &clause(f, drop_sep)),
+                        metrics,
+                    )
+                    .await?;
+                }
+                // The statement already asserted this product's own online form: a server that
+                // refused it has no second form to take, and sending it again would be a second
+                // queue for the same exclusive metadata lock.
+                None => return Err(e),
+            },
             Err(e) => return Err(e),
         }
     }
     for w in adds {
-        let sql = add_sql(schema, table, w, clauses);
-        let r = match mysql_stmt(conn, "creating a declared index", sql.clone(), metrics).await {
-            Err(e)
-                if online
-                    && matches!(product, Product::MariaDb)
-                    && format!("{e:?}").to_ascii_lowercase().contains("algorithm") =>
-            {
-                mysql_stmt(
-                    conn,
-                    "creating a declared index (INPLACE)",
-                    add_sql(schema, table, w, ", ALGORITHM=INPLACE, LOCK=NONE"),
-                    metrics,
-                )
-                .await
-            }
+        // The product's own copy-free clause first; where the server refuses that clause and the
+        // product has a documented second form, the same statement with INPLACE (#332).
+        let r = match mysql_stmt(
+            conn,
+            "creating a declared index",
+            add_sql(schema, table, w, &clause(Algorithm::Native, add_sep)),
+            metrics,
+        )
+        .await
+        {
+            Err(e) if online && refused_algorithm(&e) => match fallback {
+                Some(f) => {
+                    mysql_stmt(
+                        conn,
+                        "creating a declared index (INPLACE)",
+                        add_sql(schema, table, w, &clause(f, add_sep)),
+                        metrics,
+                    )
+                    .await
+                }
+                // The statement already asserted this product's own online form: a server that
+                // refused it has no second form to take, and sending it again would be a second
+                // queue for the same exclusive metadata lock. The answer is still the server's
+                // verdict on this declaration, so the match below records it.
+                None => Err(e),
+            },
             r => r,
         };
         match r {
@@ -761,11 +954,13 @@ pub(crate) enum Outcome {
 /// The declared half of the resume check (#278, E6 / H5): `true` when the table's index set is
 /// exactly the engine's own keys plus `decls` — nothing hand-made, nothing mismatched. A `false`
 /// answer sends the view to the build path, because a table carrying an index lazyview did not
-/// create is not "the same table" and a rebuild is the only honest way to serve it; an `Err` is a
-/// declaration the target cannot take at all, which the build reports as the build's own failure.
+/// create is not "the same table" and a rebuild is the only honest way to serve it. A declaration
+/// the target cannot take is not a mismatch here either: it is refused alone and recorded by the
+/// pass that converges the table (see [`Refusal`]), so an `Err` is only the reads of the table's
+/// own index set failing.
 pub(crate) async fn shape_matches(
     conn: &mut Conn,
-    kind: Kind,
+    srv: &ServerInfo,
     schema: &str,
     table: &str,
     view: &str,
@@ -773,15 +968,15 @@ pub(crate) async fn shape_matches(
     decls: &[IndexDecl],
     naming: &Naming,
 ) -> Result<bool> {
-    let (want, _) = desired(view, decls, layout, kind, naming);
+    let (want, _) = desired(view, decls, layout, srv, naming);
     let drops = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
-            plan_changes(table, &want, &have, false, kind).0
+            plan_changes(table, &want, &have, false, srv).0
         }
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
-            plan_changes(table, &want, &have, false, kind).0
+            plan_changes(table, &want, &have, false, srv).0
         }
     };
     Ok(drops.is_empty())
@@ -816,7 +1011,7 @@ impl Owed {
 /// set, no DDL. [`converge`] is the pass itself: this asks, that does.
 pub(crate) async fn owed_online(
     conn: &mut Conn,
-    kind: Kind,
+    srv: &ServerInfo,
     schema: &str,
     table: &str,
     view: &str,
@@ -827,7 +1022,7 @@ pub(crate) async fn owed_online(
     // A declaration the target refuses (#278, #469) is not owed: it is recorded failed and never
     // tried again, so the view is without it by the failed record, not by this one. The refused
     // half of the answer is dropped here for exactly that reason — `converge` reports it.
-    let (want, _) = desired(view, decls, layout, kind, naming);
+    let (want, _) = desired(view, decls, layout, srv, naming);
     if want.is_empty() {
         return Ok(Owed::none());
     }
@@ -852,7 +1047,7 @@ pub(crate) async fn owed_online(
 /// beside the outcome; they are not part of the table's set (see [`Refusal`]).
 pub(crate) async fn converge(
     conn: &mut Conn,
-    kind: Kind,
+    srv: &ServerInfo,
     schema: &str,
     table: &str,
     view: &str,
@@ -861,11 +1056,11 @@ pub(crate) async fn converge(
     metrics: &Metrics,
     naming: &Naming,
 ) -> Result<(Outcome, Vec<Refusal>)> {
-    let (want, mut refused) = desired(view, decls, layout, kind, naming);
+    let (want, mut refused) = desired(view, decls, layout, srv, naming);
     let (outcome, more) = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
-            let (drops, adds, shadow) = plan_changes(table, &want, &have, true, kind);
+            let (drops, adds, shadow) = plan_changes(table, &want, &have, true, srv);
             if drops.is_empty() && adds.is_empty() {
                 let o = if shadow {
                     Outcome::Shadow
@@ -874,7 +1069,21 @@ pub(crate) async fn converge(
                 };
                 return Ok((o, refused));
             }
-            let more = mysql_apply(c, schema, table, &drops, &adds, true, metrics).await?;
+            // What the table already holds decides the clause of every statement it is about to
+            // receive: on MariaDB a table carrying a FULLTEXT takes no LOCK=NONE at all (#332).
+            let have_fulltext = have.iter().any(|a| a.fulltext);
+            let more = mysql_apply(
+                c,
+                schema,
+                table,
+                &drops,
+                &adds,
+                true,
+                metrics,
+                srv,
+                have_fulltext,
+            )
+            .await?;
             let o = if shadow {
                 Outcome::Shadow
             } else {
@@ -884,7 +1093,7 @@ pub(crate) async fn converge(
         }
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
-            let (drops, adds, _) = plan_changes(table, &want, &have, true, kind);
+            let (drops, adds, _) = plan_changes(table, &want, &have, true, srv);
             if drops.is_empty() && adds.is_empty() {
                 return Ok((Outcome::Current, refused));
             }
@@ -915,7 +1124,7 @@ pub(crate) async fn converge(
 /// creates them here like every other family.
 pub(crate) async fn apply_shadow(
     conn: &mut Conn,
-    kind: Kind,
+    srv: &ServerInfo,
     schema: &str,
     table: &str,
     view: &str,
@@ -924,22 +1133,23 @@ pub(crate) async fn apply_shadow(
     metrics: &Metrics,
     naming: &Naming,
 ) -> Result<Vec<Refusal>> {
-    if matches!(kind, Kind::Postgres) && conn.table_kind(schema, view).await?.is_some() {
+    if matches!(srv.family(), Kind::Postgres) && conn.table_kind(schema, view).await?.is_some() {
         return Ok(Vec::new());
     }
-    let (want, mut refused) = desired(view, decls, layout, kind, naming);
+    let (want, mut refused) = desired(view, decls, layout, srv, naming);
     if want.is_empty() {
         return Ok(refused);
     }
     let more = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
-            let (drops, adds, _) = plan_changes(table, &want, &have, false, kind);
-            mysql_apply(c, schema, table, &drops, &adds, false, metrics).await?
+            let (drops, adds, _) = plan_changes(table, &want, &have, false, srv);
+            // An empty shadow table: no online clause, and no FULLTEXT of its own yet.
+            mysql_apply(c, schema, table, &drops, &adds, false, metrics, srv, false).await?
         }
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
-            let (drops, adds, _) = plan_changes(table, &want, &have, false, kind);
+            let (drops, adds, _) = plan_changes(table, &want, &have, false, srv);
             c.converge_declarations(schema, table, &drops, &adds)
                 .await?
         }
@@ -1002,6 +1212,17 @@ mod tests {
             taken: Vec::new(),
         }
     }
+
+    /// The product answer of one target DSN, before its server has been asked: every gate below is
+    /// reached through the same seam `Engine::new` uses (#332), so a test that says "MariaDB" says it
+    /// the way an operator does — with `mariadb://`.
+    fn srv(dsn: &str) -> ServerInfo {
+        crate::target::server_of_dsn(dsn).expect("a target DSN the target layer takes")
+    }
+
+    const MYSQL: &str = "mysql://u@h/db";
+    const MARIADB: &str = "mariadb://u@h/db";
+    const POSTGRES: &str = "postgres://u@h/db";
 
     /// The engine's own index set of one table, as the target reports it: MySQL's `PRIMARY`, the
     /// primary-key constraint's index PostgreSQL names for that table, and the engine's `_lv_*`
@@ -1084,23 +1305,23 @@ mod tests {
         let l = layout(&[col("id", "int"), col("total", "decimal(10,2)")]);
         // (a) declared: the user's spelling survives on both families (MySQL names per table; on
         // PostgreSQL this name is not shared, so `Naming` leaves it alone).
-        for kind in [Kind::Mysql, Kind::Postgres] {
+        for dsn in [MYSQL, POSTGRES] {
             let (w, refused) = desired(
                 "orders",
                 &[decl("orders_pkey_hist", &["total"])],
                 &l,
-                kind,
+                &srv(dsn),
                 &naming(),
             );
             assert!(
                 refused.is_empty(),
-                "{kind:?}: a declaration named `orders_pkey_hist` is not in the engine's \
+                "{dsn}: a declaration named `orders_pkey_hist` is not in the engine's \
                  namespace and must be accepted as the user's own: {refused:?}"
             );
             assert_eq!(w.len(), 1, "one declaration is one index");
             assert_eq!(
                 w[0].name, "orders_pkey_hist",
-                "{kind:?}: the name must stay exactly as the user wrote it"
+                "{dsn}: the name must stay exactly as the user wrote it"
             );
         }
         // (b) the name the engine DOES own on this view's table stays refused, so the tightening
@@ -1109,7 +1330,7 @@ mod tests {
             "orders",
             &[decl("orders_pkey", &["total"])],
             &l,
-            Kind::Postgres,
+            &srv(POSTGRES),
             &naming(),
         );
         assert!(
@@ -1129,7 +1350,7 @@ mod tests {
             "orders",
             &[decl("orders_pkey_hist", &["total"])],
             &l,
-            Kind::Mysql,
+            &srv(MYSQL),
             &naming(),
         );
         let mine = || {
@@ -1144,7 +1365,7 @@ mod tests {
         let mut present = engine_keys("orders");
         present.extend(mine());
 
-        let (drops, adds, _) = plan_changes("orders", &want, &present, true, Kind::Mysql);
+        let (drops, adds, _) = plan_changes("orders", &want, &present, true, &srv(MYSQL));
         assert!(
             drops.is_empty() && adds.is_empty(),
             "E2 (c): the table already carries E ∪ declared, so a repeated pass sends nothing; \
@@ -1152,7 +1373,7 @@ mod tests {
         );
 
         let (drops, adds, _) =
-            plan_changes("orders", &want, &engine_keys("orders"), true, Kind::Mysql);
+            plan_changes("orders", &want, &engine_keys("orders"), true, &srv(MYSQL));
         assert!(
             drops.is_empty(),
             "H6 (c): not one engine key may be dropped, whatever the user declared; drops={drops:?}"
@@ -1164,7 +1385,7 @@ mod tests {
              declared key, not passed over as engine property"
         );
 
-        let (drops, adds, _) = plan_changes("orders", &[], &present, true, Kind::Mysql);
+        let (drops, adds, _) = plan_changes("orders", &[], &present, true, &srv(MYSQL));
         assert_eq!(
             drops,
             vec!["orders_pkey_hist".to_string()],
@@ -1173,11 +1394,306 @@ mod tests {
              share"
         );
         assert!(adds.is_empty());
-        let (drops, _, _) = plan_changes("orders", &[], &engine_keys("orders"), true, Kind::Mysql);
+        let (drops, _, _) = plan_changes("orders", &[], &engine_keys("orders"), true, &srv(MYSQL));
         assert!(
             drops.is_empty(),
             "and with nothing declared, nothing of the engine's own set is dropped; drops={drops:?}"
         );
+    }
+
+    /// A `FULLTEXT` declaration of one E9 script, as the parser hands it to this module.
+    fn ft_decl(name: &str, cols: &[&str]) -> IndexDecl {
+        IndexDecl {
+            name: name.to_string(),
+            table: "orders".to_string(),
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            unique: false,
+            fulltext: true,
+            stmt: format!(
+                "CREATE FULLTEXT INDEX {name} ON orders ({})",
+                cols.join(", ")
+            ),
+        }
+    }
+
+    /// One declared index in the shape the renderers take (`parts` as `fit_key` renders it).
+    fn wanted(name: &str, unique: bool, fulltext: bool) -> Wanted {
+        Wanted {
+            name: name.to_string(),
+            declared: name.to_string(),
+            stmts: vec![format!(
+                "CREATE {}INDEX {name} ON orders (`total`)",
+                if unique {
+                    "UNIQUE "
+                } else if fulltext {
+                    "FULLTEXT "
+                } else {
+                    ""
+                }
+            )],
+            cols: vec!["total".to_string()],
+            parts: "`total`".to_string(),
+            unique,
+            fulltext,
+        }
+    }
+
+    /// E9's named refusal, seen per **product** (#332): InnoDB builds a `FULLTEXT` index over
+    /// character and text columns on both, and the refusal an operator reads in the record of
+    /// `_lazyview_state.failed_indexes` names the product that gave it — `target mariadb` on a
+    /// `mariadb://` target, never the family's name alone.
+    #[test]
+    fn fulltext_is_gated_by_the_product_that_answers_it() {
+        let l = layout(&[
+            col("id", "int"),
+            col("total", "decimal(10,2)"),
+            col("name", "varchar(64)"),
+        ]);
+        for (dsn, named) in [(MYSQL, "mysql"), (MARIADB, "mariadb")] {
+            let (w, refused) = desired(
+                "orders",
+                &[ft_decl("ft_total", &["total"])],
+                &l,
+                &srv(dsn),
+                &naming(),
+            );
+            assert!(
+                w.is_empty() && refused.len() == 1,
+                "{dsn}: InnoDB builds no FULLTEXT index over a DECIMAL (E9), so the declaration \
+                 is refused alone: want={w:?} refused={refused:?}"
+            );
+            let msg = &refused[0].reason;
+            assert!(
+                refused[0].name == "ft_total"
+                    && msg.contains("FULLTEXT")
+                    && msg.contains(&format!("target {named}"))
+                    && msg.contains("decimal"),
+                "{dsn}: the refusal must name the kind, the product that refused, and the column \
+                 type it refused: {msg}"
+            );
+            // The same declaration over a text column is accepted on both products: what the two
+            // differ about is what a FULLTEXT may do ONLINE, not whether it exists.
+            let (w, refused) = desired(
+                "orders",
+                &[ft_decl("ft_name", &["name"])],
+                &l,
+                &srv(dsn),
+                &naming(),
+            );
+            assert!(
+                refused.is_empty() && w.len() == 1,
+                "{dsn}: a FULLTEXT over VARCHAR(64) is a declaration this product takes: \
+                 want={w:?} refused={refused:?}"
+            );
+            assert!(w[0].fulltext, "and it stays the kind the user wrote");
+        }
+    }
+
+    /// The per-product half of #332, in the two places the family used to answer alone: the live
+    /// `FULLTEXT` add belongs to the shadow path on **both** products, and the clause of every other
+    /// statement is the product's — including the case the red case's flavor stood for, a secondary
+    /// index on a view table that already carries a `FULLTEXT`, which on MariaDB may not assert
+    /// `LOCK=NONE` at all (online-ddl-research.md items 1 and 2).
+    ///
+    /// The separators are part of the assertion: `CREATE INDEX … (…)` and `DROP INDEX … ON t` take
+    /// their options space-separated (`[algorithm_option | lock_option] …`, MySQL 8.4 §15.1.15 and
+    /// §15.1.27), and only the `ALTER TABLE` list MariaDB's drop is mapped to separates its options
+    /// with commas. Measured, not remembered: the comma form of the add answers
+    /// `ERROR 1064 … near ' LOCK=NONE'` on the pinned servers.
+    #[test]
+    fn the_online_clause_is_the_products_answer_not_the_families() {
+        let (s, t) = ("db", "item_totals");
+        // (a) the add, in the standard form (owner ruling msg_0603b675b361), each product spelling
+        // its own copy-free algorithm.
+        assert_eq!(
+            add_sql(
+                s,
+                t,
+                &wanted("i_total", false, false),
+                &online_clause(Product::Mysql, Algorithm::Native, false, " ")
+            ),
+            "CREATE INDEX `i_total` ON `db`.`item_totals` (`total`) ALGORITHM=INPLACE LOCK=NONE",
+            "MySQL/Percona: the statement and the clause the H5 (c) assertion reads back"
+        );
+        assert_eq!(
+            add_sql(
+                s,
+                t,
+                &wanted("i_total", false, false),
+                &online_clause(Product::MariaDb, Algorithm::Native, false, " ")
+            ),
+            "CREATE INDEX `i_total` ON `db`.`item_totals` (`total`) ALGORITHM=NOCOPY LOCK=NONE",
+            "MariaDB: NOCOPY is its online form (online-ddl-research.md item 2)"
+        );
+        // (b) THE case #332's flavor stood for: the table already carries a FULLTEXT, so MariaDB
+        // refuses `LOCK=NONE` outright. The clause still asserts the copy-free algorithm, so it is
+        // still an assertion and never a silent copy.
+        assert_eq!(
+            add_sql(
+                s,
+                t,
+                &wanted("i_total", false, false),
+                &online_clause(Product::MariaDb, Algorithm::Native, true, " ")
+            ),
+            "CREATE INDEX `i_total` ON `db`.`item_totals` (`total`) ALGORITHM=NOCOPY",
+            "a second declared index of a table with a FULLTEXT is buildable on MariaDB, and this is \
+             the statement that builds it — before #332 the family's clause carried LOCK=NONE and the \
+             server refused it"
+        );
+        assert!(
+            online_clause(Product::Mysql, Algorithm::Native, true, " ").contains("LOCK=NONE"),
+            "MySQL keeps its concurrent-DML assertion: its FULLTEXT rule is about the FULLTEXT \
+             statement, which never reaches the live pass at all"
+        );
+        // (c) the kinds of the standard statement.
+        assert!(
+            add_sql(s, t, &wanted("u_id", true, false), "")
+                .starts_with("CREATE UNIQUE INDEX `u_id` ON `db`.`item_totals` "),
+            "UNIQUE is the standard prefix of one statement, not an ALTER option"
+        );
+        assert!(
+            add_sql(s, t, &wanted("ft_name", false, true), "")
+                .starts_with("CREATE FULLTEXT INDEX `ft_name` ON "),
+            "and FULLTEXT likewise"
+        );
+        // (d) the drop, per product. MySQL's `DROP INDEX … ON t` takes ALGORITHM/LOCK as its own
+        // options; MariaDB's grammar for the statement has neither, so MariaDB spells the same
+        // assertion as the `ALTER TABLE` list its statement is mapped to — with that list's commas.
+        assert_eq!(
+            drop_sql(
+                s,
+                t,
+                "i_total",
+                Product::Mysql,
+                &online_clause(Product::Mysql, Algorithm::Native, false, " ")
+            ),
+            "DROP INDEX `i_total` ON `db`.`item_totals` ALGORITHM=INPLACE LOCK=NONE"
+        );
+        assert_eq!(
+            drop_sql(
+                s,
+                t,
+                "i_total",
+                Product::MariaDb,
+                &online_clause(Product::MariaDb, Algorithm::Native, false, ", ")
+            ),
+            "ALTER TABLE `db`.`item_totals` DROP INDEX `i_total`, ALGORITHM=NOCOPY, LOCK=NONE"
+        );
+        assert_eq!(
+            drop_sql(
+                s,
+                t,
+                "i_total",
+                Product::MariaDb,
+                &online_clause(Product::MariaDb, Algorithm::Native, true, ", ")
+            ),
+            "ALTER TABLE `db`.`item_totals` DROP INDEX `i_total`, ALGORITHM=NOCOPY"
+        );
+        // (e) no statement of the pass is the ALTER form any more, none adds two indexes at once
+        // (MariaDB adds one FULLTEXT at a time: online-ddl-research.md item 1), and no add separates
+        // its options with the ALTER-list comma, which this statement's grammar refuses.
+        for p in [Product::Mysql, Product::MariaDb] {
+            for hf in [false, true] {
+                let a = add_sql(
+                    s,
+                    t,
+                    &wanted("i", false, false),
+                    &online_clause(p, Algorithm::Native, hf, " "),
+                );
+                assert!(
+                    !a.to_ascii_lowercase().contains("alter table"),
+                    "{p:?} have_fulltext={hf}: the add is the standard statement: {a}"
+                );
+                let after_key = a.rsplit(')').next().unwrap_or_default();
+                assert!(
+                    !after_key.contains(','),
+                    "{p:?} have_fulltext={hf}: `CREATE INDEX` takes \
+                     `[algorithm_option | lock_option] …`, so no option of this statement is \
+                     comma-separated: {a}"
+                );
+                let d = drop_sql(
+                    s,
+                    t,
+                    "i",
+                    p,
+                    &online_clause(
+                        p,
+                        Algorithm::Native,
+                        hf,
+                        if p == Product::MariaDb { ", " } else { " " },
+                    ),
+                );
+                assert!(
+                    !d.to_ascii_lowercase().contains("add index"),
+                    "{p:?} have_fulltext={hf}: the drop drops one index: {d}"
+                );
+            }
+        }
+        // (f) the shadow table takes no clause: an empty table nobody reads, and this is where a
+        // FULLTEXT arrives (item 1: it can never be built online).
+        assert_eq!(
+            add_sql(s, t, &wanted("i_total", false, false), ""),
+            "CREATE INDEX `i_total` ON `db`.`item_totals` (`total`)"
+        );
+        assert_eq!(
+            drop_sql(s, t, "i_total", Product::MariaDb, ""),
+            "DROP INDEX `i_total` ON `db`.`item_totals`",
+            "with no clause to assert, the standard statement is short enough for both products"
+        );
+        // (g) the second form of a refused clause exists where a second form exists.
+        assert_eq!(
+            online_clause(Product::MariaDb, Algorithm::Inplace, false, ", "),
+            "ALGORITHM=INPLACE, LOCK=NONE"
+        );
+        assert_eq!(
+            algorithm_fallback(Product::MariaDb),
+            Some(Algorithm::Inplace)
+        );
+        assert!(
+            algorithm_fallback(Product::Mysql).is_none(),
+            "MySQL's first choice already is INPLACE: a refusal has no second form, and sending the \
+             same clause again would only queue a second pending exclusive metadata lock"
+        );
+        // (h) and the plan still sends a live FULLTEXT to the rebuild, on both products, while the
+        // ordinary index of a table that carries a FULLTEXT stays an ordinary online add.
+        let ft = Wanted {
+            name: "ft_name".to_string(),
+            declared: "ft_name".to_string(),
+            stmts: vec!["CREATE FULLTEXT INDEX ft_name ON orders (`name`)".to_string()],
+            cols: vec!["name".to_string()],
+            parts: "`name`".to_string(),
+            unique: false,
+            fulltext: true,
+        };
+        let have_ft = vec![Actual {
+            name: "ft_name".to_string(),
+            cols: vec!["name".to_string()],
+            unique: false,
+            fulltext: true,
+            invalid: false,
+        }];
+        for dsn in [MYSQL, MARIADB] {
+            let (drops, adds, shadow) =
+                plan_changes("orders", std::slice::from_ref(&ft), &[], true, &srv(dsn));
+            assert!(
+                shadow && adds.is_empty() && drops.is_empty(),
+                "{dsn}: a FULLTEXT missing from a live table is never a write-blocking ALTER"
+            );
+            let (drops, adds, shadow) = plan_changes(
+                "orders",
+                &[ft.clone(), wanted("i_total", false, false)],
+                &have_ft,
+                true,
+                &srv(dsn),
+            );
+            assert!(
+                !shadow
+                    && adds.iter().map(|w| w.name.as_str()).collect::<Vec<_>>() == vec!["i_total"]
+                    && drops.is_empty(),
+                "{dsn}: the table's existing FULLTEXT forbids LOCK=NONE, not the index: the second \
+                 index is built online beside it; drops={drops:?} adds={adds:?} shadow={shadow}"
+            );
+        }
     }
 
     /// The owner's failure rule at the check seam (2026-12-01): a declaration the target cannot
@@ -1194,7 +1710,7 @@ mod tests {
                 decl("i_id", &["id"]),
             ],
             &l,
-            Kind::Mysql,
+            &srv(MYSQL),
             &naming(),
         );
         assert_eq!(
