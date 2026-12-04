@@ -125,9 +125,13 @@ async fn pgsrc_slot_lifecycle_create_current_drop() {
         }
     }
     let e = twice.expect_err("the same name twice is an error, not a second slot");
+    // The whole chain, not `e.to_string()`: `Slot::create` wraps the server's answer with
+    // `.with_context`, and anyhow prints only that outermost text, so the needle — the server's
+    // `replication slot "…" already exists` — is reachable only through the alternate Display.
+    let words = format!("{e:#}");
     assert!(
-        e.to_string().contains("already exists"),
-        "the server's own words: {e}"
+        words.contains("already exists"),
+        "the server's own words: {words}"
     );
     assert!(dropped.expect("`drop` removes the slot"));
     assert!(
