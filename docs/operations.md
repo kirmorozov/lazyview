@@ -257,9 +257,18 @@ None of these states holds the binlog reader. A target that stops accepting writ
 failure in its `_lazyview_state` row — `state` and `last_error` on that `(name, target)` — while
 the view's other targets stay current; what it is owed is kept and retried, never dropped and
 never answered by a rebuild of the view. A behind target caught up from its kept keys counts
-one `target_catchups`. Failed writes to PostgreSQL-family targets are counted per error class in
-`target_write_err_reset`, `_closed`, `_terminated`, `_server`, `_connect` and `_other` (per failed
-write attempt, never per row); `lazyview_target_down` below says whether the target is down now.
+one `target_catchups`. What a target owes is normally keys, and it becomes the whole view in three
+cases: its kept keys reached the deadline above; the view was rebuilt on the targets that answer
+anyway, because the change could not be traced to keys — a cascading foreign key the cascade cache
+cannot keep ([foreign keys](views.md#foreign-key-cascades)), a lookup that overflowed, or another
+untraced change — and a target behind at that moment is then owed everything, not the keys the
+flushes named; or a resumed run could not read its rows while replaying what the run before it may
+have written to some targets only ([restart and resume](#restart-and-resume)). Each of the three is
+paid by the same streamed catch-up build, and it counts one `target_catchups` and logs `target
+caught up` only once that build has been swapped in. Failed writes to PostgreSQL-family targets are
+counted per error class in `target_write_err_reset`, `_closed`, `_terminated`, `_server`, `_connect`
+and `_other` (per failed write attempt, never per row); `lazyview_target_down` below says whether
+the target is down now.
 
 The leadership lock ([duplicate instances](#duplicate-instances-and-hot-standby)) keeps its own
 counters: `leader_beat_failures` (beats of the lock's own session that were not answered: the
@@ -488,6 +497,19 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   position and releases its lock.
 * Being killed is safe as well. The changes since the saved position are applied again, and that
   gives the same result.
+* A view on several targets is written target by target, and the position is saved only once every
+  target took the flush. So a run killed or replaced between two targets' writes can leave one
+  target ahead of another, and the changes it applied to one and not the other are replayed on top
+  of rows that differ. The run that resumes reads the source's binlog end once, at its start, and
+  until its saved position passes that mark it reads the view's rows on every target a change is
+  written to — and on every other target of the view that is behind and still owed keys — rather
+  than on the first target that answers, then puts the rows together: the targets no longer hold
+  the same rows, so one target's rows cannot say what another still owes. A target whose rows do
+  not answer such a read (unreachable, or past `LAZYVIEW_TARGET_TIMEOUT_MS`) is written nothing by
+  that flush and is owed the whole view, which the streamed catch-up build fills; the engine logs
+  a WARN naming the view and the target, and `target_catchups` counts it once that build is
+  swapped in ([metrics](#metrics)). After the mark nothing changes: the targets hold the same rows
+  again and one of them answers for all.
 * While idle, the position is saved every `LAZYVIEW_POSITION_PERSIST_MS` (5 s). It also moves on
   while nothing is written: after a binlog rotation (`FLUSH BINARY LOGS`, a server restart) the
   saved and reported position follow the server into the new file at the next heartbeat

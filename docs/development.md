@@ -255,12 +255,23 @@ same section), `cte`, `ddl`, `efficiency`, `exclusive`, `generated_facts`
 (row-image facts of VIRTUAL/STORED generated columns), `harness_selftest`, `health`, `indexes`
 (user-declared secondary indexes and generated columns on view tables), `lifecycle`, `migration`,
 `otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_replication` (the
-PostgreSQL-as-source logical-replication smoke), `pgsrc_transport` (the S2a walsender transport:
-one real walsender session — startup with `replication=database`, `CREATE_REPLICATION_SLOT ...
+PostgreSQL-as-source logical-replication smoke), `pgsrc_slot` (the S2c slot lifecycle on an
+ordinary session: the slot of one `LAZYVIEW_INSTANCE_ID` — `slot_name` — is created by
+`pg_create_logical_replication_slot` with `failover => true`, read back from `pg_replication_slots`
+and dropped, with `drop` idempotent; its second test makes the same failover assertion about the
+slot the walsender command `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput (SNAPSHOT 'nothing',
+FAILOVER true)` makes, and checks the text lazyview prints for an operator's slot that lacks the
+flag — `ALTER_REPLICATION_SLOT <slot> (FAILOVER true)`, run on a replication connection, never a
+write to `pg_replication_slots`, which is a view. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs both tests
+by name in `integration-pgsrc`'s step "slot lifecycle (pg17 + pg18 + pg19, blocking)" — the only
+job that runs them, since a group cell has no PostgreSQL source to create a slot on:
+`scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin on `tests/pgsrc_slot.rs` and
+`src/pgsrc/slot.rs` route that), `pgsrc_transport` (the S2a walsender transport: one real walsender
+session — startup with `replication=database`, `CREATE_REPLICATION_SLOT ...
 LOGICAL pgoutput`, `START_REPLICATION SLOT ... LOGICAL` — carrying one committed INSERT out of the
 slot, which the test then acks, with the assertion made on the server: the slot's
 `confirmed_flush_lsn` in `pg_replication_slots` must BE the acked position; needs
-`LAZYVIEW_TEST_PG_DSNS`, and CI runs it per major `pg14`–`pg19` in `integration-pgsrc`'s step
+`LAZYVIEW_TEST_PG_DSNS`, and CI runs it per major `pg17`–`pg19` in `integration-pgsrc`'s step
 "transport stream + ack" — the only job that runs it, since a group cell has no PostgreSQL source
 to read from: `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin that route), `regressions`,
 `rename_invariance`, `soak`,
@@ -613,9 +624,12 @@ Workflows in `.github/workflows/`:
   source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the daemon; a run of the `pg`
   unit alone gets the newest GA major, `pg19`, and `pgall` or a full run the whole grid),
   `integration-pg-multi` (every MySQL-family source against the baseline target `pg16`; the
-  `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE, every major, with the
-  logical-replication smoke and the `pgsrc_transport` walsender test in steps of their own, each
-  run per major with the test's own name grepped out of its log so a skip cannot be green).
+  `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE over the majors its floor keeps,
+  `pg17` + `pg18` + `pg19` — `MIN_SOURCE_MAJOR` in `src/pgsrc/transport.rs`; `pg14`–`pg16` stay in
+  `docker-compose.test.yml` because the TARGET jobs read every major), with the
+  logical-replication smoke, the `pgsrc_transport` walsender test and the `pgsrc_slot` slot
+  lifecycle in steps of their own, each run per major with the test's own name grepped out of its
+  log so a skip cannot be green).
 * The high-availability lanes prove the resume-by-GTID path on real topologies — the compose
   services behind the `cluster` profile, which `scripts/test-servers.sh` and a plain
   `docker compose up` never start: `failover-async` (an async pair per flavor — `mysql84` and
