@@ -1337,4 +1337,180 @@ fn reg_whole_view_refresh_sweeps_the_view_in_chunks() {
     });
 }
 
+/// One `<field>=<number>` of the sweep's closing INFO line (`chunks` of `... chunks=116 ...`).
+fn log_field(line: &str, field: &str) -> Option<u64> {
+    let rest = line.split_once(&format!(" {field}="))?.1;
+    rest.chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+/// R-02, composite unit: the sweep of
+/// [`reg_whole_view_refresh_sweeps_the_view_in_chunks`] over a view whose unit is a *pair*
+/// (`GROUP BY l.gid, l.pos`). Everything the chunking is derived from is per-column here, where a
+/// one-column unit takes a fast path: `mv::keys_chunk` cannot fold a pair into
+/// `UnitChunk::Ints` (that shape is a single integer), so a chunk filter binds a parameter per unit
+/// column of every key it holds, `mv::chunk_limit` divides the statement's parameter
+/// budget by the unit's column count, both cursors order by the pair, and the vanished-unit delete
+/// keys on the pair too. `LAZYVIEW_QUERY_CHUNK=2` against three positions per group cuts every chunk
+/// *through* a group, never on one of its boundaries, and the units the gap window takes are the
+/// middle position of four groups and the outer two of two more, so a chunk filter that stopped at
+/// (or ordered by) the first column alone would leave a unit the source no longer has in the view, or
+/// take one it still has: `verify` at convergence says which.
+#[test]
+fn reg_whole_view_refresh_sweeps_a_composite_unit_in_chunks() {
+    scenario("reg_sweep_chunks_pair", |ctx| async move {
+        // 40 groups x 3 positions = 120 composite units, two to a chunk: far more than one round
+        // applies, so the sweep has to cross rounds, and far more than the one statement the whole
+        // read was.
+        const GROUPS: u32 = 40;
+        const POSITIONS: u32 = 3;
+        const ROWS: u32 = 2; // source rows per unit, so COUNT(*) and SUM(*) are facts of the unit
+        let eid = |g: u32, p: u32, r: u32| ((g - 1) * POSITIONS + (p - 1)) * ROWS + (r - 1) + 1;
+        let (mut ents, mut links, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for g in 1..=GROUPS {
+            for p in 1..=POSITIONS {
+                for r in 1..=ROWS {
+                    let e = eid(g, p, r);
+                    // Both columns of the unit carry into the aggregate, and no pair survives the
+                    // two being swapped, so a chunk read against the wrong pair cannot look right.
+                    let s = g * 100 + p;
+                    ents.push(format!("({e}, 'e{e}')"));
+                    links.push(format!("({g}, {e}, {p})"));
+                    vals.push(format!("({e}, 11, {s})"));
+                }
+            }
+        }
+        let groups: Vec<String> = (1..=GROUPS).map(|g| format!("({g}, 'g{g}')")).collect();
+        let mut ddl: Vec<String> = vec![
+            "CREATE TABLE grp (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+            "CREATE TABLE ent (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+            "CREATE TABLE ent_link (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+             pos INT NOT NULL, PRIMARY KEY (gid, eid), \
+             FOREIGN KEY (eid) REFERENCES ent (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+             FOREIGN KEY (gid) REFERENCES grp (gid) ON DELETE CASCADE ON UPDATE CASCADE)"
+                .into(),
+            "CREATE TABLE ent_val (vid BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, \
+             eid INT UNSIGNED NOT NULL, aid SMALLINT UNSIGNED NOT NULL, val INT NULL, \
+             UNIQUE KEY ent_val_aid (eid, aid), \
+             FOREIGN KEY (eid) REFERENCES ent (eid) ON DELETE CASCADE ON UPDATE CASCADE)"
+                .into(),
+        ];
+        ddl.push(format!("INSERT INTO grp VALUES {}", groups.join(", ")));
+        ddl.push(format!("INSERT INTO ent VALUES {}", ents.join(", ")));
+        ddl.push(format!("INSERT INTO ent_link VALUES {}", links.join(", ")));
+        ddl.push(format!(
+            "INSERT INTO ent_val (eid, aid, val) VALUES {}",
+            vals.join(", ")
+        ));
+        let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
+        let specs = vec![ViewSpec::new(
+            "r_sweep_gp",
+            Kind::Incremental,
+            "SELECT l.gid, l.pos, COUNT(*) AS n, SUM(v.val) AS s FROM ent_link l \
+             JOIN ent_val v ON v.eid = l.eid AND v.aid = 11 GROUP BY l.gid, l.pos",
+        )];
+        // The sweep is the unsupervised whole-view refresh, and the chunk size is what makes it one;
+        // two units of a two-column key is what makes the chunk filter bind four parameters.
+        let ov = [
+            ("LAZYVIEW_QUERY_CHUNK", "2"),
+            ("LAZYVIEW_SUPERVISOR", "off"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_sweep_chunks_pair", &ddl, &specs, &ov).await?;
+        let mut sc = db.conn().await?;
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the build").await?;
+        // The gap window, as the single-column case and the #167 tests make it: parents deleted while
+        // the engine is down, each in its own transaction, replayed from before the startup seed
+        // against a target the deletes left holding their units. Which units go is what makes this
+        // the composite arm: the middle position of four groups, and the outer two of two more, so
+        // every group that loses a unit keeps one on both sides of it and the vanished-unit read can
+        // only answer the question by the pair, never by the group alone.
+        let mut del: Vec<String> = Vec::new();
+        for g in [3u32, 7, 11, 15] {
+            del.push(format!(
+                "DELETE FROM ent WHERE eid IN ({}, {})",
+                eid(g, 2, 1),
+                eid(g, 2, 2)
+            ));
+        }
+        for g in [5u32, 9] {
+            for p in [1u32, 3] {
+                del.push(format!(
+                    "DELETE FROM ent WHERE eid IN ({}, {})",
+                    eid(g, p, 1),
+                    eid(g, p, 2)
+                ));
+            }
+        }
+        let del: Vec<&str> = del.iter().map(String::as_str).collect();
+        let mut eng = replay_after_restart(&ctx, &db, eng, &del, &ov).await?;
+        wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
+        // A new engine counts from zero, so its baseline is its start (#426).
+        let f0 = lazyview::Snapshot::default();
+        // The sweep is under way: its one INFO line is printed where the refresh begins.
+        eng.wait_log_line("whole-view refresh: reading the source again", t_catchup())
+            .await?;
+        // A unit that arrives while the cursors are open. It shares its first column with units both
+        // cursors have walked already, so it is one neither pass can reach any more (the source's
+        // result set was opened before it existed, the target does not have it yet) and only the
+        // round's buffer can bring it.
+        exec_all(
+            &mut sc,
+            &[
+                "INSERT INTO ent VALUES (900, 'late-a'), (901, 'late-b')",
+                "INSERT INTO ent_link VALUES (7, 900, 4), (7, 901, 4)",
+                "INSERT INTO ent_val (eid, aid, val) VALUES (900, 11, 704), (901, 11, 704)",
+            ],
+        )
+        .await?;
+        // Its end, waited for as the event it is (the engine's own bounded log wait, no window).
+        let line = eng
+            .wait_log_line("swept the view in chunks", t_catchup())
+            .await?;
+        ctx.log(&line);
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "the units the deletes took, and the one that arrived mid-sweep",
+        )
+        .await?;
+        let d = eng.snapshot().since(&f0);
+        let s = eng.stats_of(&db, "r_sweep_gp")?;
+        // The cursors walked pairs, not one column of them: the source's reported the 112 units the
+        // deletes left, the target's the 120 its table still held (and one more is what the late unit
+        // arrives as, by the buffer). Either cursor projected down to `gid` alone would report 40.
+        let (chunks, src_units, tgt_units) = (
+            log_field(&line, "chunks").context("the swept line has no chunk count")?,
+            log_field(&line, "source_units").context("the swept line has no source unit count")?,
+            log_field(&line, "target_units").context("the swept line has no target unit count")?,
+        );
+        // Chunked, not one read: the whole read this branch replaced is one source query for the view,
+        // this is one per chunk of the source's units plus one per chunk of the target's, each binding
+        // two parameters per key. Interleaved, not one long await: more chunks than a round applies
+        // went through more than one flush. Paid by a refresh, never a rebuild or a re-plan
+        // (`full_rebuilds`, `builds`), with the gap that owed it actually there (`cascade_gaps`:
+        // without it the view would never have owed a whole read, and the waits above would have been
+        // waits for nothing).
+        ensure!(
+            chunks >= 80
+                && src_units >= 100
+                && tgt_units >= 100
+                && d.source_queries >= 60
+                && d.flushes >= 2
+                && d.full_rebuilds == 0
+                && s.cascade_gaps >= 1
+                && s.builds == 0,
+            "the composite whole view was not swept in chunks across rounds: {} {s:?}",
+            fmt_snapshot(&d)
+        );
+        eng.stop().await
+    });
+}
+
 // Helpers of the mv-level JSON unit tests (they drive `mv::apply` directly).
