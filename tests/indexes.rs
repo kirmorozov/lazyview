@@ -5027,6 +5027,20 @@ fn index_kind_supported_per_flavor() {
 // can see: that a real server ends up with one key in the declared order and keeps taking writes.
 // ---------------------------------------------------------------------------------------------
 
+/// Corpus `B` for the declared-`PRIMARY KEY` cases: the same two tables, but every `items` row has an
+/// `owner_id` of its own. Those cases declare a `UNIQUE` over the PREFIX of the key (`u_pre
+/// (owner_id)`) to prove rule (d) is about the exact column list and nothing else, and a prefix is
+/// only a structure the server will accept if the rows can satisfy it — with two groups of one owner
+/// the build dies with `1062 Duplicate entry` and the case is about the data, not about the key.
+/// `owner_id` is an ordinary column of `items` with no constraint on it, so the plan still derives the
+/// unit from the `GROUP BY` and minimizes nothing.
+const BP: &[&str] = &[
+    "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL)",
+    "CREATE TABLE items (id INT PRIMARY KEY, owner_id INT NOT NULL, amount DECIMAL(10,2) NOT NULL)",
+    "INSERT INTO entities VALUES (1,'alpha'),(2,'beta'),(3,'gamma')",
+    "INSERT INTO items VALUES (1,1,10.50),(2,2,20.25),(3,3,5.00),(4,4,7.75),(5,5,0.00)",
+];
+
 /// A view whose derived unit is TWO columns: `GROUP BY owner_id, amount` is one row per pair, so the
 /// table's key is `PRIMARY KEY (owner_id, amount)` and a declaration can state the same SET of columns
 /// in the other ORDER — the only shape the ruling of 2026-12-03 makes the engine rebuild for.
@@ -5143,7 +5157,7 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
             let case = Case {
                 id: "PK-a",
                 tag: "lvt_pk_a",
-                ddl: B,
+                ddl: BP,
                 view: "v_pair",
                 select: SEL_PAIR,
                 decls: &[
@@ -5192,8 +5206,30 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
             "PK-a (d): a UNIQUE over a PREFIX of the key forbids something the key does not, so it \
              is its own structure and must be built: {got:?}"
         );
-            // (c) `/stats`: satisfied, never pending, nothing failed.
-            let st = eng.stats_of(&db, "v_pair")?;
+            // (c) `/stats`: satisfied, never pending, nothing failed. The record is derived from the
+            // table by the reconcile pass and never persisted (so it cannot drift from the server),
+            // which also means it arrives on that pass's own schedule: wait for the pass to have
+            // spoken, with no fixed sleep, then assert what it said.
+            let deadline = std::time::Instant::now() + t_ready();
+            let st = loop {
+                eng.check_alive()?;
+                let st = eng.stats_of(&db, "v_pair")?;
+                if !st.covered_keys.is_empty()
+                    && st.pending_indexes.is_empty()
+                    && st.failed_indexes.is_empty()
+                {
+                    break st;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "PK-a (c): /stats never came to say the key is satisfied and nothing is owed or \
+                     refused: covered {:?}, pending {:?}, failed {:?}",
+                    st.covered_keys,
+                    st.pending_indexes,
+                    st.failed_indexes
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
             let covered: Vec<(String, Vec<String>, bool)> = st
                 .covered_keys
                 .iter()
@@ -5312,7 +5348,7 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
             let case = Case {
                 id: "PK-b",
                 tag: "lvt_pk_b",
-                ddl: B,
+                ddl: BP,
                 view: "v_pair",
                 select: SEL_PAIR,
                 decls: &[
@@ -5364,14 +5400,34 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
                 !got.iter().any(|(n, ..)| n == "pk_pair" || n == "_lv_unit"),
                 "PK-b (b): the declaration built a structure of its own: {got:?}"
             );
-            let st = eng.stats_of(&db, "v_pair")?;
-            ensure!(
-                st.covered_keys.iter().any(|k| k.primary
-                    && k.name == "pk_pair"
-                    && k.columns == vec!["amount".to_string(), "owner_id".to_string()]),
-                "PK-b (b): /stats reports the key as the operator wrote it (name and order): {:?}",
-                st.covered_keys
-            );
+            // `/stats` is the reconcile pass's answer, read off the table, never persisted: the pass
+            // that PLANS this rebuild cannot call the key satisfied (the table does not carry it until
+            // the swap), so the record of it arrives on the next drift pass. Wait for that pass, with
+            // no fixed sleep — and never a stale record either: the loop only accepts the key in the
+            // order the operator wrote it.
+            let deadline = std::time::Instant::now() + t_ready();
+            let st = loop {
+                eng.check_alive()?;
+                let st = eng.stats_of(&db, "v_pair")?;
+                if st.covered_keys.iter().any(|k| {
+                    k.primary
+                        && k.name == "pk_pair"
+                        && k.columns == vec!["amount".to_string(), "owner_id".to_string()]
+                }) && st.pending_indexes.is_empty()
+                    && st.failed_indexes.is_empty()
+                {
+                    break st;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "PK-b (b): /stats never reported the key as the operator wrote it (name, order, \
+                     nothing pending, nothing refused): covered {:?}, pending {:?}, failed {:?}",
+                    st.covered_keys,
+                    st.pending_indexes,
+                    st.failed_indexes
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
             ensure!(
                 st.pending_indexes.is_empty() && st.failed_indexes.is_empty(),
                 "PK-b: a reordered key is neither pending nor refused: {:?} / {:?}",
@@ -5387,7 +5443,7 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
                 "PK-b (c): after the rebuild on the reordered key",
             )
             .await?;
-            exec(&mut sc, "INSERT INTO items VALUES (6, 2, 1.25)").await?;
+            exec(&mut sc, "INSERT INTO items VALUES (6, 6, 1.25)").await?;
             exec(&mut sc, "DELETE FROM items WHERE id = 5").await?;
             verify(
                 &ctx,
@@ -5445,7 +5501,7 @@ fn pk_declared_over_another_set_is_refused() {
             let case = Case {
                 id: "PK-c",
                 tag: "lvt_pk_c",
-                ddl: B,
+                ddl: BP,
                 view: "v_pair",
                 select: SEL_PAIR,
                 decls: &["ALTER TABLE v_pair ADD CONSTRAINT pk_bad PRIMARY KEY (total)"],
@@ -5533,7 +5589,7 @@ fn pk_declared_over_another_set_is_refused() {
 const CASE_PK_PG: Case = Case {
     id: "PK-pg",
     tag: "lvt_pk_pg",
-    ddl: B,
+    ddl: BP,
     view: "v_pair",
     select: SEL_PAIR,
     decls: &[
@@ -5591,14 +5647,14 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
             // oracle computes it — an `ON CONFLICT` that named no constraint would leave the engine
             // stuck on this statement instead.
             exec(&mut sc, "UPDATE items SET amount = amount + 5 WHERE id = 2").await?;
-            exec(&mut sc, "INSERT INTO items VALUES (6, 2, 1.25)").await?;
+            exec(&mut sc, "INSERT INTO items VALUES (6, 6, 1.25)").await?;
             exec(&mut sc, "DELETE FROM items WHERE id = 5").await?;
             let want: Vec<(i32, String, i64)> = vec![
                 (1, "10.50".to_string(), 1),
-                (1, "25.25".to_string(), 1),
-                (2, "1.25".to_string(), 1),
-                (2, "5.00".to_string(), 1),
-                (3, "7.75".to_string(), 1),
+                (2, "25.25".to_string(), 1),
+                (3, "5.00".to_string(), 1),
+                (4, "7.75".to_string(), 1),
+                (6, "1.25".to_string(), 1),
             ];
             let sql = format!(
                 "SELECT owner_id, amount::text, total FROM \"{}\".\"v_pair\" \
