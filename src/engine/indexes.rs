@@ -269,6 +269,59 @@ impl Engine {
         }
     }
 
+    /// One target's turn of the declared-index pass, the live pass's
+    /// ([`Self::reconcile_declarations`]) and the resume pass's alike: the table is asked what it
+    /// lacks, the answer is recorded as pending, and then the table is converged (#278 PR-4: asked
+    /// BEFORE the `ALTER` goes out, because once the statement is on the server a read of the
+    /// table's metadata queues behind its pending exclusive lock).
+    ///
+    /// Both round trips run on the pass's own connection ([`Self::decl_conn`], #278 MDL: a
+    /// metadata-lock wait there costs this connection's `MDL_WAIT_S`, never the writers'), inside the
+    /// binlog loop. So they run only while the target answers (#530, the rule of #379,
+    /// [`target::while_answering`]): every `LAZYVIEW_TARGET_TIMEOUT_MS`, a connect of its own must
+    /// get through within the engine's connect bound. A slow target is waited for, because an online
+    /// index on a large table takes as long as it takes. A silent one ends this target's turn with a
+    /// timeout: no answer and no verdict. The caller drops the connection
+    /// ([`Self::drop_decl_conn_on`]), the pending record stays, and the pass is retried on its
+    /// backoff. The binlog loop never waits for an answer that is not coming. A read that got no
+    /// answer ends the turn as well: it may still be on that connection, so nothing more is sent
+    /// there.
+    pub(super) async fn reconcile_target(
+        &mut self,
+        idx: usize,
+        t: &str,
+        name: &str,
+        layout: &crate::mv::Layout,
+    ) -> Result<(target::decls::Outcome, Vec<target::decls::Refusal>)> {
+        let td = &self.targets[t];
+        let (schema, opts, kind) = (td.schema.clone(), td.opts.clone(), td.kind);
+        let (every, metrics) = (self.cfg.target_timeout, self.metrics.clone());
+        // #278 (E7 (c) PG): the physical names, computed before the connection borrow.
+        let naming = self.decl_naming(t, name);
+        // What this target still wants: a declaration recorded failed here is forgotten, and an
+        // index of it that is still on the table is dropped like any undeclared one. Both calls
+        // below use this one list, so a declaration is never both failed and pending.
+        let decls = self.slots[idx].decls_for(t);
+        let (conn, srv) = self.decl_conn_srv(t).await?;
+        let owed =
+            target::decls::owed_online(conn, &srv, &schema, name, name, layout, &decls, &naming);
+        let owed = target::while_answering(&opts, kind, every, &metrics, owed).await;
+        match owed {
+            // Recorded whether or not the set is empty: an empty answer is the table saying it
+            // carries everything, which also clears a record an earlier run left behind (a
+            // hand-made `CREATE INDEX` while the engine was down, E4).
+            Ok(o) => self.set_decl_owed(idx, t, &o.names).await,
+            Err(e) if supervisor::timed_out(&e) => return Err(e),
+            // Any other failure of the read asks nothing: `converge` reports the table's answer.
+            Err(_) => {}
+        }
+        let (conn, srv) = self.decl_conn_srv(t).await?;
+        let converge = target::decls::converge(
+            conn, &srv, &schema, name, name, layout, &decls, &metrics, &naming,
+        );
+        target::while_answering(&opts, kind, every, &metrics, converge).await
+    }
+
     /// #278 (E7 (c) PG): how the declared indexes of `view` are to be NAMED on `target`.
     ///
     /// A MySQL-family server names indexes per table, so every declaration keeps the spelling the
@@ -525,7 +578,6 @@ impl Engine {
         // reader that holds it is about to finish.
         const MDL_PARK: Duration = Duration::from_secs(2);
         let now = Instant::now();
-        let metrics = self.metrics.clone();
         // Collected first: the pass takes `&mut self` for the target connection, so no slot may be
         // borrowed while it runs.
         let mut due = Vec::new();
@@ -582,15 +634,9 @@ impl Engine {
             // the failed record, and the view stays `ready` (lv-super ruling 2026-12-02, owner
             // "let view operate with degradation"; #484 removed the write this branch still had).
             for t in &targets {
-                let Some(td) = self.targets.get(t) else {
+                if !self.targets.contains_key(t) {
                     continue;
-                };
-                let schema = td.schema.clone();
-                // #278 (E7 (c) PG): computed before the connection borrow, which takes `&mut self`.
-                let naming = self.decl_naming(t, &name);
-                // What this target still wants: a declaration recorded failed here is forgotten,
-                // and an index of it that is still on the table is dropped like any undeclared one.
-                let decls = self.slots[idx].decls_for(t);
+                }
                 // #278 (MDL): the pass's OWN connection (`Engine::decl_conn`), never
                 // `target_conn`. Online DDL waits for the table's exclusive metadata lock, and a
                 // pending exclusive request queues every later DML on that table behind it: sent on
@@ -600,39 +646,17 @@ impl Engine {
                 // `MDL_WAIT_S` and nothing else; the writer keeps its own connection and keeps
                 // flowing, and the retry is the `MDL_PARK` below.
                 //
-                // #278 (PR-4): the table is asked what it lacks BEFORE the `ALTER` goes out, because
-                // that is the only moment the question can still be answered — once the statement is
-                // on the server, a read of the table's metadata queues behind its pending exclusive
-                // lock. What it lacks is recorded as pending (`_lazyview_state.pending_indexes`,
-                // `/stats`, the gauge) and stays recorded while the statement waits and while the
-                // pass is retried; the pass that converges the set clears it. The view's row is not
-                // written here at all: an index is an optimisation, so a view whose table does not
-                // carry one of its declared indexes serves its rows and stays `ready` (lv-super
-                // ruling 2026-12-02, owner "let view operate with degradation").
-                let owed = match self.decl_conn_srv(t).await {
-                    Ok((conn, srv)) => target::decls::owed_online(
-                        conn, &srv, &schema, &name, &name, &layout, &decls, &naming,
-                    )
-                    .await
-                    .ok(),
-                    // The connection itself is the failure the arms below report; asking nothing.
-                    Err(_) => None,
-                };
-                // Recorded whether or not the set is empty: an empty answer is the table saying it
-                // carries everything, which is also what clears a record an earlier run left behind
-                // (a hand-made `CREATE INDEX` while the engine was down, E4).
-                if let Some(o) = owed {
-                    self.set_decl_owed(idx, t, &o.names).await;
-                }
-                let r = match self.decl_conn_srv(t).await {
-                    Ok((conn, srv)) => {
-                        target::decls::converge(
-                            conn, &srv, &schema, &name, &name, &layout, &decls, &metrics, &naming,
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e),
-                };
+                // #278 (PR-4): what the table lacks is recorded as pending
+                // (`_lazyview_state.pending_indexes`, `/stats`, the gauge) before the `ALTER` goes
+                // out, and stays recorded while the statement waits and while the pass is retried;
+                // the pass that converges the set clears it. The view's row is not written here at
+                // all: an index is an optimisation, so a view whose table does not carry one of its
+                // declared indexes serves its rows and stays `ready` (lv-super ruling 2026-12-02,
+                // owner "let view operate with degradation").
+                //
+                // #530: a target that goes silent here ends its own turn, never the binlog loop
+                // (`Engine::reconcile_target`).
+                let r = self.reconcile_target(idx, t, &name, &layout).await;
                 let r = r.map(|(outcome, no)| {
                     if !no.is_empty() {
                         refused.push((t.clone(), no));
