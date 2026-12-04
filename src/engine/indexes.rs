@@ -705,6 +705,10 @@ impl Engine {
                 //
                 // #530: a target that goes silent here ends its own turn, never the binlog loop
                 // (`Engine::reconcile_target`).
+                // Whether THIS target owes its key, kept apart from `pk_rebuild` (which is the run's
+                // total across targets) so a second target's `FULLTEXT` is not mislabelled because
+                // the first one owed a key.
+                let mut key_owed = false;
                 let r = self
                     .reconcile_target(idx, t, &name, &layout)
                     .await
@@ -714,6 +718,7 @@ impl Engine {
                         // tracked beside the FULLTEXT that reaches the same path so the line at the
                         // end says which. It comes out of the pass's own read of the table: once the
                         // statement is on the server the table cannot be asked again (#278).
+                        key_owed = rec.key_owed;
                         pk_rebuild |= rec.key_owed;
                         if !rec.refused.is_empty() {
                             refused.push((t.clone(), rec.refused));
