@@ -1,0 +1,739 @@
+//! the plan: parse, validate, replan, and the shape checks a version must pass before it serves.
+use crate::accumulate::{
+    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
+    KeySet, UnitChunk, UnitSet, ViewDirty,
+};
+use crate::analyze::{self, Mode, ViewPlan};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::catalog::{Catalog, TableInfo, TableRef};
+use crate::engine::*;
+use crate::engine::{BuildKind, CaseClash, PlanTimedOut, RouteKind, RouteT, Version, WaitingFor};
+use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::metrics::Metrics;
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::supervisor::{self, Supervisor};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::binlog::row::BinlogRow;
+use mysql_async::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, error, info, warn, Level};
+
+/// Whether an UPDATE changed any column marked in `cols`. Images that are not full rows
+/// (`binlog_row_image` other than FULL) count as changed; so do partial JSON updates.
+/// C-01 (#7): a full image is as wide as its layout — the catalog unmapped, the map under a
+/// compacted layout — and the columns are compared by the feeds' one comparator,
+/// [`accumulate::changed_mapped`]: by position with no map (main's comparator), at the slots
+/// the image really uses under one, where a marked column the layout leaves out counts as
+/// changed (its change could be invisible in the image). A full view's route carries no catalog
+/// entry, so it does not compare such a column through its base columns: on a release measured
+/// to write base-only images, an UPDATE of a table whose read STORED column is in no slot costs
+/// the full view its refresh, as it does on main (where that image is short).
+pub(super) fn columns_changed(
+    before: &BinlogRow,
+    after: &BinlogRow,
+    cols: &[bool],
+    image: Option<&ImageMap>,
+) -> bool {
+    let width = image.map_or(cols.len(), ImageMap::len);
+    before.len() != width
+        || after.len() != width
+        || accumulate::changed_mapped(before, after, cols, image, None)
+}
+
+/// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
+/// row.
+pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
+    (d.units.len() + d.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
+        + u64::from(d.all && matches!(plan.mode, Mode::Global))
+}
+
+pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
+    match &plan.mode {
+        Mode::Spj => ("incremental", Some("spj".into())),
+        Mode::Grouped => ("incremental", Some("grouped".into())),
+        Mode::Global => ("incremental", Some("global".into())),
+        Mode::Full(r) => ("full", Some(r.chars().take(255).collect())),
+    }
+}
+
+impl Engine {
+    // ---------------------------------------------------------------- definitions & planning
+
+    pub(super) async fn table_info(&mut self, t: &TableRef) -> Result<Option<Arc<TableInfo>>> {
+        self.catalog.get(&mut self.src, &t.0, &t.1, self.caps).await
+    }
+
+    /// Parses and plans a definition against the current catalog, except for the tables in
+    /// `pinned` (their definitions as given). `own_def` excludes the slot itself from the
+    /// chained-view check.
+    pub(super) async fn parse_and_plan(
+        &mut self,
+        definition: &str,
+        targets: &[String],
+        own_def: Option<u64>,
+        pinned: &HashMap<TableRef, Arc<TableInfo>>,
+    ) -> Result<ViewPlan> {
+        let parsed = analyze::parse_definition(definition)?;
+        if let Some(sch) = &parsed.schema {
+            if *sch != self.schema {
+                bail!(
+                    "schema-qualified view name `{sch}`.`{}` is not supported: views are created in the lazyview schema `{}` (and in each target's schema); write CREATE VIEW {} AS ...",
+                    parsed.name, self.schema, parsed.name
+                );
+            }
+        }
+        for t in targets {
+            if !self.targets.contains_key(t) {
+                bail!("unknown target `{t}` (configure LAZYVIEW_TARGETS / LAZYVIEW_TARGET_<NAME>_DSN)");
+            }
+        }
+        let tables = analyze::referenced_tables(&parsed.query, &self.schema);
+        let mut infos = HashMap::new();
+        for t in &tables {
+            if t.0 == self.schema && t.1 == parsed.name {
+                // Named like a table it reads that lazyview did not build: that is a name clash
+                // (the documented refusal), not a view reading itself.
+                let marker = own_def.map(|id| target::marker(&parsed.name, id));
+                let ours = self
+                    .owned
+                    .contains_key(&(parsed.name.clone(), SOURCE_TARGET.to_string()))
+                    || (marker.is_some()
+                        && target::mysql::table_marker(&mut self.src, &self.schema, &parsed.name)
+                            .await?
+                            == marker);
+                if !ours {
+                    if let Some(kind) =
+                        target::mysql::table_kind(&mut self.src, &self.schema, &parsed.name).await?
+                    {
+                        if targets.iter().any(|t| t == SOURCE_TARGET) {
+                            bail!(
+                                "refusing to replace existing {} `{}`.`{}` on target {SOURCE_TARGET} that lazyview does not manage (the view reads it: give the view another name)",
+                                kind.to_lowercase(),
+                                self.schema,
+                                parsed.name
+                            );
+                        }
+                        bail!(
+                            "view `{}` is named like the {} `{}`.`{}` it reads: give the view another name",
+                            parsed.name,
+                            kind.to_lowercase(),
+                            self.schema,
+                            parsed.name
+                        );
+                    }
+                }
+                bail!("view `{}` cannot read itself", parsed.name);
+            }
+            // Chained views: an upstream MV must exist on the source to be watched.
+            if let Some(up) = self
+                .slots
+                .iter()
+                .find(|s| Some(s.def_id) != own_def && t.0 == self.schema && s.name == t.1)
+            {
+                if !up.targets.iter().any(|x| x == SOURCE_TARGET) {
+                    bail!("view reads `{}`, which is materialized only on other instances; chained views need the upstream view on target `source`", t.1);
+                }
+            }
+            let info = match pinned.get(t) {
+                Some(i) => Some(i.clone()),
+                None => self.table_info(t).await?,
+            };
+            match info {
+                Some(info) => {
+                    infos.insert(t.clone(), info);
+                }
+                // Another definition materializes it but it is not built yet: plan once it is.
+                None if t.0 == self.schema
+                    && self
+                        .def_names
+                        .get(&t.1)
+                        .is_some_and(|id| Some(*id) != own_def) =>
+                {
+                    return Err(WaitingFor(t.1.clone()).into())
+                }
+                None => bail!("table `{}`.`{}` does not exist", t.0, t.1),
+            }
+        }
+        // Base tables of SQL views (the view is maintained by full rebuilds over them).
+        let mut vq: Vec<(TableRef, usize)> = infos
+            .values()
+            .flat_map(|i| i.view_bases.iter().map(|b| (b.clone(), 0)))
+            .collect();
+        while let Some((t, depth)) = vq.pop() {
+            if infos.contains_key(&t) || depth > 16 {
+                continue;
+            }
+            if let Some(info) = self.table_info(&t).await? {
+                vq.extend(info.view_bases.iter().map(|b| (b.clone(), depth + 1)));
+                infos.insert(t, info);
+            }
+        }
+        // Stored / loadable functions read tables lazyview cannot see.
+        let calls = analyze::function_calls(&parsed.query);
+        if !calls.is_empty() {
+            let routines: Vec<(String, String)> = self
+                .src
+                .query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'")
+                .await
+                .unwrap_or_default();
+            let udfs: Vec<String> = self
+                .src
+                .query("SELECT CAST(name AS CHAR) FROM mysql.func")
+                .await
+                .unwrap_or_default();
+            for (sch, f) in &calls {
+                let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
+                let stored = routines
+                    .iter()
+                    .any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f));
+                let udf = udfs.iter().any(|u| u.eq_ignore_ascii_case(f));
+                if stored || udf {
+                    bail!(
+                        "view calls {} function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct",
+                        if udf { "loadable" } else { "stored" }
+                    );
+                }
+            }
+        }
+        // Dependency cycles through other lazyview tables.
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut stack: Vec<String> = tables
+            .iter()
+            .filter(|t| t.0 == self.schema)
+            .map(|t| t.1.clone())
+            .collect();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if n == parsed.name {
+                bail!(
+                    "cyclic view dependency: `{}` (indirectly) reads itself",
+                    parsed.name
+                );
+            }
+            for o in self
+                .slots
+                .iter()
+                .filter(|o| Some(o.def_id) != own_def && Self::slot_uses(o, &n))
+            {
+                for p in [
+                    o.live.as_ref().map(|l| &l.plan),
+                    o.next.as_ref().map(|x| &x.plan),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    stack.extend(
+                        p.tables
+                            .iter()
+                            .filter(|t| t.0 == self.schema)
+                            .map(|t| t.1.clone()),
+                    );
+                }
+            }
+        }
+        // Parents of cascading foreign keys: this family logs no rows for a cascade
+        // (`SourceCaps::cascades_logged` = false), so the plan cannot trace one without the
+        // parent's own layout and every parent of the view's tables is read here. A source that
+        // logs the cascaded rows answers `true` and needs no parent preload: the child's rows
+        // carry the change, which is what the flag is for.
+        let mut queue: Vec<(TableRef, usize)> = if self.caps.cascades_logged {
+            Vec::new()
+        } else {
+            infos
+                .values()
+                .flat_map(|i| i.cascades.iter().map(|f| (f.parent.clone(), 0)))
+                .collect()
+        };
+        while let Some((t, depth)) = queue.pop() {
+            if infos.contains_key(&t) || depth > 8 {
+                continue;
+            }
+            if let Some(info) = self.table_info(&t).await? {
+                queue.extend(info.cascades.iter().map(|f| (f.parent.clone(), depth + 1)));
+                infos.insert(t, info);
+            }
+        }
+        let plan = self.plan_bounded(definition, &parsed, infos).await?;
+        // Why each cascade the view rebuilds on cannot be traced (the analyzer's reason).
+        let mut reasons: Vec<String> = plan
+            .cascades
+            .iter()
+            .filter(|c| c.unit_from_parent.is_none() && !c.traced && !c.derived && c.map.is_none())
+            .map(|c| {
+                c.untraced.clone().unwrap_or_else(|| {
+                    format!(
+                        "`{}` cascades into `{}`.`{}`",
+                        c.parent.name, c.child.0, c.child.1
+                    )
+                })
+            })
+            .collect();
+        reasons.sort();
+        reasons.dedup();
+        let mapped: Vec<String> = plan
+            .cascades
+            .iter()
+            .filter(|c| c.map.is_some())
+            .map(|c| format!("`{}` -> `{}`", c.parent.name, c.child.1))
+            .collect();
+        if !mapped.is_empty() && plan.is_incremental() {
+            debug!(view = %plan.name, routes = %mapped.join(", "), "follows cascades through the cascade map");
+        }
+        if !reasons.is_empty() && plan.is_incremental() {
+            warn!(view = %plan.name, reasons = %reasons.join("; "), "reads a child of a cascading foreign key whose units cannot be derived from the parent; parent deletes/updates trigger an online rebuild");
+        }
+        Ok(plan)
+    }
+
+    /// Plans off the loop's thread, within `LAZYVIEW_PLAN_TIMEOUT_MS`: a definition that plans
+    /// pathologically slowly must not stall every view (and, past
+    /// `LAZYVIEW_LIVENESS_STALL_SECS`, make `/livez` restart the process, which plans it again).
+    pub(super) async fn plan_bounded(
+        &mut self,
+        definition: &str,
+        parsed: &analyze::ParsedDef,
+        infos: HashMap<TableRef, Arc<TableInfo>>,
+    ) -> Result<ViewPlan> {
+        let (parsed, schema) = (parsed.clone(), self.schema.clone());
+        let delay = self
+            .cfg
+            .test_plan_delay
+            .as_ref()
+            .filter(|(marker, _)| definition.contains(marker.as_str()))
+            .map(|(_, d)| *d);
+        // A detached thread, not `spawn_blocking`: the runtime would wait for an abandoned
+        // planner at shutdown.
+        let (tx, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("lazyview-plan".into())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                if let Some(d) = delay {
+                    std::thread::sleep(d);
+                }
+                let _ = tx.send(analyze::plan(&parsed, &schema, &infos));
+            })
+            .context("starting the planner thread")?;
+        self.metrics.beat();
+        let r = tokio::time::timeout(self.cfg.plan_timeout, rx).await;
+        self.metrics.beat();
+        match r {
+            Ok(Ok(plan)) => {
+                let plan = plan?;
+                self.refuse_for_source(&plan)?;
+                Ok(plan)
+            }
+            Ok(Err(_)) => Err(anyhow!("planning failed: the planner panicked")),
+            Err(_) => {
+                Metrics::add(&self.metrics.plans_timed_out, 1);
+                Err(PlanTimedOut(self.cfg.plan_timeout).into())
+            }
+        }
+    }
+
+    /// Refuses an incremental plan that the source cannot maintain from its row images.
+    /// Full-refresh plans re-read the source and are never refused here. C-01 (#7) is the
+    /// cascade-map arm ([`crate::exec::Dedup::map_refusal`]): one decision per plan, beside the
+    /// layout decision that keeps core plans off positional image reads, never re-decided per
+    /// row. Both C-01 arms decide on `image_layouts`, which offers the base-only layout only to a
+    /// release measured to write it (`source::image_layouts`): everywhere else they refuse
+    /// nothing. Reading a REAL column positioned after a VIRTUAL one is no longer refused (issue
+    /// #7): the reader maps an image of any logged width by name and the planner inlines the
+    /// VIRTUAL column to its exact declared form, so such a plan is maintained like any other.
+    pub(super) fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
+        if matches!(plan.mode, Mode::Full(_)) {
+            return Ok(());
+        }
+        if let Some(why) = crate::exec::Dedup::map_refusal(plan, self.image_layouts) {
+            bail!("{why}");
+        }
+        // C-01 (#7): a STORED generated column a layout leaves out is computed at refresh from
+        // the base columns the image carries (`accumulate::Derivation`); a plan that would need
+        // it where no exact computation exists, or where no refresh comes in between (a lineage
+        // key, a cascade map's parent key), is refused here, once, naming the column.
+        let stored_omitted = self.image_layouts.contains(&source::Skip::Base);
+        if let Some(why) = crate::accumulate::derive_refusal(
+            plan,
+            stored_omitted,
+            &format!("the server ({})", self.server_version),
+        ) {
+            bail!("{why}");
+        }
+        Ok(())
+    }
+
+    /// Queues a re-plan + rebuild. `retry` applies exponential backoff (failed attempts);
+    /// `freeze` stops maintaining the live version meanwhile (its plan no longer matches the
+    /// source schema).
+    pub(super) fn schedule_replan(&mut self, def_id: u64, freeze: bool, retry: bool) {
+        let at = self.boundary.to_position();
+        self.schedule_replan_at(def_id, freeze, retry, &at);
+    }
+
+    /// As [`Self::schedule_replan`]; unless it is a retry (the view is in error then), readers
+    /// see a stale view from `since` on until a rebuild started after it is swapped in.
+    pub(super) fn schedule_replan_at(
+        &mut self,
+        def_id: u64,
+        freeze: bool,
+        retry: bool,
+        since: &Position,
+    ) {
+        let delay = if retry {
+            let n = self.failures.entry(def_id).or_insert(0);
+            *n += 1;
+            // The one backoff maths; the definition is parsed once per plan (plan_bounded),
+            // planning being a pure function of it.
+            supervisor::backoff(*n, Duration::from_secs(1), Duration::from_secs(300), false)
+        } else {
+            Duration::ZERO
+        };
+        let due = Instant::now() + delay;
+        let e = self.replan.entry(def_id).or_insert((due, freeze));
+        e.0 = e.0.min(due);
+        e.1 |= freeze;
+        if !retry {
+            if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
+                if s.live.is_some() || s.next.is_some() {
+                    s.stale_since.get_or_insert_with(|| since.clone());
+                }
+            }
+        }
+        self.first_dirty.get_or_insert_with(Instant::now);
+    }
+
+    /// The source's binlog position now (right after a catalog read: every DDL that read saw is
+    /// before it); `None` if it cannot be read.
+    pub(super) async fn catalog_head(&mut self) -> Option<Position> {
+        binlog::current_position(&mut self.src).await.ok()
+    }
+
+    /// [`Version::catalog_head`] of `plan` in slot `idx`: that of the slot's latest plan or of
+    /// its live version when it is one of those, else unknown.
+    pub(super) fn plan_head(&self, idx: usize, plan: &Arc<ViewPlan>) -> Option<Position> {
+        let s = &self.slots[idx];
+        if s.last_plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, plan)) {
+            return s.last_plan_head.clone();
+        }
+        s.live
+            .as_ref()
+            .filter(|l| Arc::ptr_eq(&l.plan, plan))
+            .and_then(Version::plan_head)
+    }
+
+    /// A definition that cannot be planned (yet).
+    pub(super) async fn plan_failed(&mut self, idx: usize, e: &anyhow::Error) {
+        if e.downcast_ref::<PlanTimedOut>().is_some() {
+            self.slots[idx].plan_timed_out = Some(self.slots[idx].hash.clone());
+        }
+        match e.downcast_ref::<WaitingFor>() {
+            Some(w) => {
+                let up = w.0.clone();
+                self.slot_waiting(idx, &up).await
+            }
+            None => self.slot_error(idx, e).await,
+        }
+    }
+
+    /// Plans definition `d` for slot `idx`, name checks included. Failures and waits are
+    /// recorded on the slot (`None`).
+    pub(super) async fn plan_slot(
+        &mut self,
+        idx: usize,
+        d: &meta::DefRow,
+    ) -> Option<Arc<ViewPlan>> {
+        let id = d.id;
+        let plan = match self
+            .parse_and_plan(
+                &d.effective_definition(),
+                &d.targets,
+                Some(id),
+                &HashMap::new(),
+            )
+            .await
+        {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                self.plan_failed(idx, &e).await;
+                return None;
+            }
+        };
+        self.slots[idx].last_plan = Some(plan.clone());
+        self.slots[idx].last_plan_head = self.catalog_head().await;
+        let clash = match self.check_name(d, &plan).await {
+            Err(e) => Some(e),
+            Ok(()) if self.name_taken(idx, &plan.name) => Some(anyhow!(
+                "another definition already materializes `{}`",
+                plan.name
+            )),
+            Ok(()) => None,
+        };
+        if let Some(e) = clash {
+            // The name belongs to another view (its state rows): this one shows as `#<id>`,
+            // unless only the letter case differs.
+            if self.slots[idx].live.is_none() && e.downcast_ref::<CaseClash>().is_none() {
+                self.slots[idx].name = format!("#{id}");
+            }
+            self.slot_error(idx, &e).await;
+            return None;
+        }
+        self.slots[idx].waiting = None;
+        Some(plan)
+    }
+
+    /// Plan, change buffer and "oldest unapplied change" of the routed version.
+    pub(super) fn version_of(
+        &mut self,
+        r: RouteT,
+    ) -> Option<(&ViewPlan, &mut ViewDirty, &mut Option<Position>)> {
+        let s = self.slots.get_mut(r.slot)?;
+        if r.next {
+            s.next
+                .as_mut()
+                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since))
+        } else {
+            s.live
+                .as_mut()
+                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since))
+        }
+    }
+
+    pub(super) fn plan_of(&self, r: RouteT) -> Option<&Arc<ViewPlan>> {
+        let s = self.slots.get(r.slot)?;
+        if r.next {
+            s.next.as_ref().map(|n| &n.plan)
+        } else {
+            s.live.as_ref().map(|l| &l.plan)
+        }
+    }
+
+    /// Checks routed plans against the column count of a TABLE_MAP. A plan built for another
+    /// shape cannot decode the rows: they are skipped for it when they predate the plan (its
+    /// build already read them), and the view is re-planned when the plan is outdated (DDL
+    /// that was not seen as a statement). Other views of the table are unaffected.
+    pub(super) async fn check_shapes(
+        &mut self,
+        key: &TableRef,
+        routes: Arc<Vec<RouteT>>,
+        columns: u64,
+    ) -> Arc<Vec<RouteT>> {
+        let expected = |plan: &ViewPlan, kind: RouteKind| match kind {
+            RouteKind::Alias(a) => Some(plan.aliases[a].table.columns.len()),
+            RouteKind::Cascade(c) => Some(plan.cascades[c].parent.columns.len()),
+            RouteKind::MapChild(c) => Some(plan.cascades[c].child_table.columns.len()),
+            RouteKind::All(ti) => plan.table_columns[ti].as_ref().map(Vec::len),
+            RouteKind::Any => None,
+        };
+        let mismatch =
+            |plan: &ViewPlan, kind| expected(plan, kind).is_some_and(|n| n as u64 != columns);
+        if !routes.iter().any(|r| {
+            self.plan_of(*r)
+                .map(|p| mismatch(p, r.kind))
+                .unwrap_or(false)
+        }) {
+            return routes;
+        }
+        let current = self.current_columns(key, columns).await;
+        let mut kept = Vec::with_capacity(routes.len());
+        let mut outdated = Vec::new();
+        for r in routes.iter() {
+            let Some(plan) = self.plan_of(*r) else {
+                continue;
+            };
+            if !mismatch(plan, r.kind) {
+                kept.push(*r);
+                continue;
+            }
+            if expected(plan, r.kind) != current {
+                outdated.push(self.slots[r.slot].def_id);
+            }
+        }
+        outdated.sort_unstable();
+        outdated.dedup();
+        for id in outdated {
+            if !self.replan.contains_key(&id) {
+                warn!(table = %key.1, "table definition differs from the view's plan; re-planning");
+                self.schedule_replan(id, true, false);
+            }
+        }
+        Arc::new(kept)
+    }
+
+    /// The column count `key` really has now (the `current` of [`Self::check_shapes`], read
+    /// once per (table, TABLE_MAP shape) until the next DDL clears the cache).
+    pub(super) async fn current_columns(&mut self, key: &TableRef, columns: u64) -> Option<usize> {
+        match self.shapes.get(&(key.clone(), columns)) {
+            Some(n) => *n,
+            None => {
+                // One fresh read per (table, shape) until the next DDL clears the cache.
+                self.catalog.invalidate(key);
+                let n = self
+                    .table_info(key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|i| i.columns.len());
+                self.shapes.insert((key.clone(), columns), n);
+                n
+            }
+        }
+    }
+
+    /// Column equality (`catalog::Column` carries no `PartialEq`): every field, so a
+    /// same-name-same-place column with another type or nullability is not "the same".
+    pub(super) fn same_column(x: &crate::catalog::Column, y: &crate::catalog::Column) -> bool {
+        x.name == y.name
+            && x.kind == y.kind
+            && x.param == y.param
+            && x.hex == y.hex
+            && x.exact == y.exact
+            && x.invisible == y.invisible
+            && x.data_type == y.data_type
+            && x.column_type == y.column_type
+            && x.charset == y.charset
+            && x.collation == y.collation
+            && x.octet_len == y.octet_len
+            && x.nullable == y.nullable
+            && match (&x.generated, &y.generated) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.expr == b.expr && a.stored == b.stored && a.deps == b.deps,
+                _ => false,
+            }
+    }
+
+    pub(super) async fn replan_slot(&mut self, i: usize, freeze: bool) {
+        let (def, targets, id) = {
+            let s = &self.slots[i];
+            (s.definition.clone(), s.targets.clone(), s.def_id)
+        };
+        // Planning it timed out: not again until the definition changes.
+        if self.slots[i].plan_timed_out.as_ref() == Some(&self.slots[i].hash) {
+            debug!(view = %self.slots[i].name, "not re-planned: planning timed out before");
+            return;
+        }
+        if !freeze {
+            // Upstream data replaced / retry of a failed build: if a build is already running,
+            // let it finish and re-plan once more afterwards instead of restarting it.
+            let since = self.slots[i].stale_since.clone();
+            if let Some(n) = self.slots[i].next.as_mut() {
+                n.dirty.rebuild = true;
+                if let Some(p) = since {
+                    n.since.get_or_insert(p);
+                }
+                self.slots[i].replan_after = true;
+                return;
+            }
+        } else if let Some(l) = self.slots[i].live.as_mut() {
+            l.frozen = true;
+        }
+        self.slots[i].replan_after = false;
+        self.rebuild_routes();
+        match self
+            .parse_and_plan(&def, &targets, Some(id), &HashMap::new())
+            .await
+        {
+            Ok(plan) => {
+                let plan = Arc::new(plan);
+                self.slots[i].last_plan = Some(plan.clone());
+                self.slots[i].last_plan_head = self.catalog_head().await;
+                self.slots[i].waiting = None;
+                let name = plan.name.clone();
+                if freeze {
+                    info!(view = %name, "source schema changed; rebuilding online");
+                }
+                self.start_next(i, plan, name, targets, BuildKind::Replace)
+                    .await;
+            }
+            Err(e)
+                if e.downcast_ref::<WaitingFor>().is_some()
+                    || e.downcast_ref::<PlanTimedOut>().is_some() =>
+            {
+                self.plan_failed(i, &e).await
+            }
+            Err(e) => {
+                self.slot_error(i, &e).await;
+                // Transient causes (connection loss, table briefly missing) heal on retry.
+                self.schedule_replan(id, freeze, true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::connect::role_dsn_tests::*;
+    use crate::engine::connect::*;
+    use crate::engine::fence::lock_task_tests::*;
+    use crate::engine::fence::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::routes::tests::*;
+    use crate::engine::routes::*;
+    use crate::engine::slots::tests::*;
+    use crate::engine::slots::*;
+    use crate::engine::startup::managed_service_tests::*;
+    use crate::engine::startup::*;
+    use crate::engine::state::tests::*;
+    use crate::engine::state::*;
+    use crate::engine::stream::clock_tests::*;
+    use crate::engine::stream::tests::*;
+    use crate::engine::stream::*;
+    use crate::engine::*;
+
+    /// A full-refresh view's table route (`RouteKind::All`) skips an UPDATE only when no column
+    /// the view reads changed. With no map (every MySQL-family table, every MariaDB release
+    /// not measured to compact, and a full-width image on one that is) the image is read by position, as on main; under a
+    /// compacted layout (C-01, #7) at the slots its map names, where a read column the layout
+    /// leaves out counts as changed. The unmapped arm once compared nothing, so every UPDATE of
+    /// a full-refresh view's table was skipped and the view stayed stale.
+    #[test]
+    pub(crate) fn columns_changed_reads_a_positional_and_a_mapped_image() {
+        use crate::dedup::testkit::row;
+
+        // Catalog (id, a, g, b), the view reads `a` and `b`; `g` is generated.
+        let reads = [false, true, false, true];
+        let full = |a, g, b| row(&[Some(1), Some(a), Some(g), Some(b)]);
+        let unmapped = |b: &BinlogRow, a: &BinlogRow| columns_changed(b, a, &reads, None);
+        // Positional: a read column that changed is a change, an unread one is not.
+        assert!(unmapped(&full(1, 5, 2), &full(7, 5, 2)));
+        assert!(unmapped(&full(1, 5, 2), &full(1, 5, 9)));
+        assert!(!unmapped(&full(1, 5, 2), &full(1, 6, 2)));
+        assert!(!unmapped(&full(1, 5, 2), &full(1, 5, 2)));
+        // A row narrower than the catalog is a short image: changed, whatever it carries.
+        let short = row(&[Some(1), Some(1), Some(5)]);
+        assert!(unmapped(&short, &short));
+
+        // Base-only layout (id, a, b): the slots shift past the generated column.
+        let base_only = ImageMap::new(vec![0, 1, 3]);
+        let base = |a, b| row(&[Some(1), Some(a), Some(b)]);
+        let mapped = |b: &BinlogRow, a: &BinlogRow, reads: &[bool]| {
+            columns_changed(b, a, reads, Some(&base_only))
+        };
+        assert!(mapped(&base(1, 2), &base(1, 9), &reads));
+        assert!(!mapped(&base(1, 2), &base(1, 2), &reads));
+        // A catalog-wide row under the compacted layout is not as wide as it: changed.
+        assert!(mapped(&full(1, 5, 2), &full(1, 5, 2), &reads));
+        // A read column the layout has no slot for could have changed unseen.
+        assert!(mapped(
+            &base(1, 2),
+            &base(1, 2),
+            &[false, false, true, false]
+        ));
+    }
+}

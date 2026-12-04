@@ -1,0 +1,1499 @@
+//! Orchestration: startup, background builds, the binlog loop, flushes and online swaps.
+//!
+//! Each view definition (`_lazyview` row) is a [`Slot`] with up to two versions:
+//! * `live` — the table readers see, maintained incrementally from the binlog;
+//! * `next` — a new version (new definition, targets, or a rebuild after DDL) being built in
+//!   the background into shadow tables. Changes arriving meanwhile are buffered for it, applied
+//!   once the build finishes, and then the shadow is swapped in atomically (`RENAME TABLE`).
+
+#![allow(unused_imports)]
+
+use crate::accumulate::{
+    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
+    KeySet, UnitChunk, UnitSet, ViewDirty,
+};
+use crate::analyze::{self, Mode, ViewPlan};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::cascade;
+use crate::catalog::{Catalog, TableInfo, TableRef};
+use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::coord;
+use crate::datum::{Datum, Key};
+use crate::engine::indexes::decl_fingerprint;
+use crate::lookback::Lookback;
+use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::metrics::Metrics;
+use crate::mv::{self, BuildTarget, Layout};
+use crate::otel;
+use crate::plan_swap;
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::supervisor::{self, Supervisor};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::binlog::events::{Event, EventData};
+use mysql_async::binlog::row::BinlogRow;
+use mysql_async::prelude::*;
+use mysql_async::{Conn, Opts, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn, Level};
+
+mod build;
+mod connect;
+mod fence;
+mod flush;
+mod indexes;
+mod lag;
+mod plan;
+mod read;
+mod refresh;
+mod routes;
+mod slots;
+mod startup;
+mod state;
+mod stream;
+
+pub(crate) use self::connect::is_tls_error;
+pub(crate) use self::connect::server_identity;
+pub use self::connect::BINLOG_CONNECT_TIMEOUT;
+pub(crate) use self::fence::leader_holds;
+pub(crate) use self::fence::LEADER_HOLD_WORDS;
+pub(crate) use self::indexes::without_collate;
+pub use self::startup::run;
+
+struct Target {
+    /// The target family, from the DSN's scheme.
+    kind: target::Kind,
+    /// What this target's server **is**, as one answer (#332): the DSN's claim until the connection
+    /// asks the server, the server's answer from then on. `Engine::target_conn` and
+    /// [`Engine::decl_conn`] set it while connecting, and it is the only thing the declared-index
+    /// gate and the online clauses read — this replaces the two per-statement version sniffs the
+    /// target layer used to keep (`target::decls::product`, `mysql::for_server`'s `mariadb` test).
+    /// Cloned out to each pass, because the answer belongs to the connection whose statements those
+    /// are.
+    srv: target::ServerInfo,
+    opts: target::Opts,
+    schema: String,
+    conn: Option<target::Conn>,
+    /// #278 (MDL): the declared-index reconcile's OWN connection, never [`Target::conn`]. Online
+    /// DDL is the one statement of this feature that waits for someone else to finish, and the
+    /// wait forms a queue: while an `ALTER … ADD INDEX` waits for the table's exclusive metadata
+    /// lock, every later DML on that table queues behind it — on the flush thread's connection that
+    /// meant one declared index could stall every view's writes on the target
+    /// (`idx_mdl_wait_does_not_stall_writes`, 63 s of writes not reaching the view). It is also the
+    /// one statement that lowers the session's `lock_wait_timeout`
+    /// (`target::decls::mysql_apply`), which must not become the write session's.
+    ddl_conn: Option<target::Conn>,
+    /// Statement limits and upsert syntax of this server (read with the connection).
+    write: Option<mv::WriteOpts>,
+    /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
+    sql_mode: Option<String>,
+    /// Unreachable: connection attempts fail fast until then (backoff), so a dead target never
+    /// stalls the binlog loop for more than one connect timeout per period.
+    retry_at: Option<Instant>,
+    failures: u32,
+    /// [`Target::ddl_conn`]'s two, so a dead target costs the reconcile one connect timeout per
+    /// period without touching the write connection's fail-fast state.
+    ddl_retry_at: Option<Instant>,
+    ddl_failures: u32,
+}
+
+struct Version {
+    plan: Arc<ViewPlan>,
+    layout: Layout,
+    name: String,
+    /// Targets whose table is in place and maintained.
+    targets: Vec<String>,
+    dirty: ViewDirty,
+    /// Source schema changed under it: kept readable but no longer maintained.
+    frozen: bool,
+    /// Replay position of the oldest change not yet in this table (buffered in `dirty`, or a
+    /// rebuild pending or in flight). The saved and the reported position never pass it.
+    since: Option<Position>,
+    /// Targets whose writes failed: units still to apply there, retried with backoff while the
+    /// other targets are maintained as usual.
+    lag: BTreeMap<String, Lag>,
+    /// Targets answered but took every write of the last flush slower than the budget of the
+    /// changes kept for targets that are behind (`mark_behind_targets`, #215): excluded from the
+    /// refresh like a lagging one, and their units handed to a `lag` entry at the next refresh
+    /// (`note_refresh`) or when the retry time in the value arrives (`retry_lag`).
+    behind: BTreeMap<String, Instant>,
+    /// Remembered images of lookup tables without lineage (see [`Lookback`]).
+    recent: Lookback,
+    /// Server binlog position right after the catalog read its plan was made from (see
+    /// [`Engine::swap_in_place`]); `None` when unknown.
+    catalog_head: Option<Position>,
+    /// Tables whose definition the plan took from a later catalog read, at a source DDL that
+    /// put it in place without a rebuild: (position right after that read, the DDL's position).
+    table_heads: HashMap<TableRef, (Position, Position)>,
+}
+
+struct Lag {
+    units: UnitSet,
+    /// Partial unit keys still to apply (per set of the plan's partial units).
+    partial: Vec<UnitSet>,
+    /// Global views: the single row must be recomputed on this target.
+    all: bool,
+    since: Position,
+    failures: u32,
+    retry_at: Instant,
+    /// When this target started being behind: the keys kept for it are held no longer than
+    /// `held_since.elapsed()` over [`Config::lag_hold_max`] (`exec::Dedup::lag_overflow`, the
+    /// bound that acts on them; review R-01). A `Lag` entry outlives its retries, so this is the
+    /// one place that says how long the engine has been waiting for this target.
+    held_since: Instant,
+    /// Reported down (`Down`): excluded from the refresh's targets and retried here, with its
+    /// keys kept. Its kept keys live only in memory, so the saved position waits for its
+    /// `since` (`pending_floor`) and a restart replays the outage rather than losing them.
+    down: bool,
+    /// The bound released this entry ([`Engine::lag_release`], stage 2 of
+    /// `exec::Dedup::lag_overflow`): it was owed the whole view and its catch-up build never landed,
+    /// so its debt is dropped and it is reported instead of held. There is nothing left to apply, so
+    /// no retry calls it caught up, the floor ([`floor_pins_of`]) no longer waits for its `since` and
+    /// the due filter ([`Engine::lag_due`]) no longer claims it, and its state row names what was
+    /// dropped and what the operator must do (rebuild that target). Nothing here rebuilds it: a
+    /// released target is never answered with a build of the live view (owner rule), not even by
+    /// `retry_down`, which leaves every target that still has a `lag` entry alone. Stage 1
+    /// ([`Engine::lag_shed_to_build`]) does NOT set this: a target whose key sets were shed stays a
+    /// target, owed the whole view instead.
+    shed: bool,
+    /// Stage 1 of the bound already ran on this entry: its key sets were dropped and it was
+    /// handed the whole-view debt instead ([`Engine::lag_shed_to_build`]). The key stage is a
+    /// one-shot per hold — without this the flushes refill the key sets from `note_refresh`, the
+    /// byte share is passed again on the next retry, and the shed would log and count once per
+    /// flush for the whole hold.
+    keys_shed: bool,
+    /// Units `note_refresh` re-fed to this group **since the last claim** (#214). A claimed
+    /// group's detached retry reads the sources at or after its claim, so an unit re-fed after
+    /// the claim may be missing from what that retry writes even when it was in the claim
+    /// snapshot: `lag_subtract` posts it back, and it stays owed until a later retry — whose
+    /// claim cleared this and whose read follows the change — writes it. Without this the
+    /// subtraction removed it (it was in the claim) and a change that arrived after the read
+    /// was lost: the target kept a row the source no longer had.
+    /// Cost (guard R3): one set feed per lagging target per refresh — the same shape as the
+    /// feed above it in `note_refresh`, cleared per claim — never per binlog event.
+    posted: UnitSet,
+    posted_partial: Vec<UnitSet>,
+    posted_all: bool,
+}
+
+/// What a round of the engine owed to a target it did not write to, handed over by
+/// [`owe_excluded_target`]. The two shapes are the two reasons a round skips a target: it is
+/// re-deriving the view (so nothing is knowable per key), or it applied the units it carried while
+/// this target stood aside.
+enum RoundDebt<'a> {
+    /// A whole-view round: a rebuild, or a change no key list can name. `posted` marks the debt as
+    /// #214-posted as well, the way `note_refresh` does when the round's changes postdate a
+    /// claimed retry's read; the rebuild that excludes a maintained target is not that case, and
+    /// says so with `false`.
+    WholeView { posted: bool },
+    /// The units the round carried for the targets it wrote, owed to the one it did not; `all` is a
+    /// whole-view debt the engine cannot list per key either (a cascade gap window, an XA COMMIT the
+    /// reader never saw, a change no trace could follow).
+    Units {
+        units: &'a UnitSet,
+        partial: &'a [UnitSet],
+        all: bool,
+    },
+}
+
+/// Where a behind target's held bytes are, as reported by [`lag_holders_of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LagHeldAt {
+    /// The entry in its version's lag map.
+    Map,
+    /// The claim a detached catch-up took out of the map: its task is running, and while it does the
+    /// group is not in any map, so a per-entry line that stops at the map silently under-reports.
+    Claim,
+    /// A finished claim whose result waits for the flush that folds it.
+    Folded,
+}
+
+/// One holder of behind-target memory: the (view, target) that holds it, how many bytes, which of the
+/// three places they are in, and what the bound already said about it.
+#[derive(Debug, PartialEq, Eq)]
+struct LagHeld<'a> {
+    view: &'a str,
+    /// Borrowed from the lag map's key for a map holder; owned for a claim's row, whose target name
+    /// comes from the retry table next to the slot index.
+    target: std::borrow::Cow<'a, str>,
+    bytes: usize,
+    at: LagHeldAt,
+    /// How long this target has been owed them, when the holder knows (a claim's group is out of the
+    /// map, where `held_since` lives).
+    behind_for: Option<Duration>,
+    shed: bool,
+    owed_whole_view: bool,
+}
+
+/// One thing that holds the reported and saved position back, and the position it holds it at
+/// (see [`floor_pins_of`]).
+///
+/// The floor is a minimum, and a minimum names nothing: `/stats`, `/livez` and a harness's
+/// liveliness failure all print the position, never the reason. This is the reason, so
+/// [`Engine::report_floor_stall`] can say which view, which target and which kind of wait the
+/// position is stuck behind — on 2026-11-27 three CI reds of the "a target never catches up"
+/// family were argued from an applied position and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloorPin<'a> {
+    /// A view whose live table misses changes no buffer covers ([`Slot::stale_since`]): a
+    /// definition or source change not reconciled yet, a change the live version could not
+    /// trace and handed to a rebuild, or a build that held the floor at its read and failed for a
+    /// transient cause, whose retry the view still waits for (#362; it may have no table at all
+    /// yet). Held until a build started after it is swapped in.
+    Stale { def_id: u64 },
+    /// What the live version still owes its table: the replay position of its oldest buffered
+    /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]).
+    LiveSince { def_id: u64 },
+    /// The dedup core's oldest buffered id of the definition.
+    Dedup { def_id: u64 },
+    /// Images remembered for a lookup still to run (the save's hold, not the report's).
+    Lookback { def_id: u64 },
+    /// A target that is behind: what it owes, and since when. `all` is the whole view, which the
+    /// streamed build alone pays ([`Engine::lag_build`]), so waiting for this pin is waiting for
+    /// that build to be claimed, to read and to swap.
+    Lag {
+        def_id: u64,
+        target: &'a str,
+        all: bool,
+    },
+    /// A build in flight that is not the routine rebuild of the live version: the position stops
+    /// at its read. `catch_up` says it is a lagging target's whole-view catch-up, whose buffer is
+    /// bounded on its own account ([`Engine::build_budget_action`]).
+    Building { def_id: u64, catch_up: bool },
+}
+
+/// A target the view could not be built on (unreachable, refused): retried by a partial build,
+/// unless its changes are kept in `Lag` (see `retry_lag`).
+struct Down {
+    failures: u32,
+    retry_at: Instant,
+}
+
+struct Next {
+    plan: Arc<ViewPlan>,
+    name: String,
+    targets: Vec<String>,
+    dirty: ViewDirty,
+    generation: u64,
+    task: JoinHandle<()>,
+    done: Option<Result<Built>>,
+    /// Only adds these targets to the unchanged live version.
+    partial: bool,
+    /// A lagging target's whole-view catch-up ([`BuildKind::LagCatchUp`]): the slot's optional work
+    /// for ONE target, which is why its buffer is bounded on its own account — past its budget the
+    /// attempt is dropped rather than pausing the binlog reader that every other view reads
+    /// through ([`Engine::build_budget_action`], lv-super ruling 2026-11-27).
+    catch_up: bool,
+    hash: String,
+    /// The declarations the build was started with ([`Slot::decl_hash`]): a build that was under
+    /// way while the user appended a declaration created its shadow table without it, so the swap
+    /// owes an online ALTER rather than a `ready` row (#278, E4).
+    decl_hash: String,
+    /// The declarations the build's targets refused (#278, [`Built::refused`]): recorded once the
+    /// table they belong to is swapped in, not before (a build that is never swapped in recorded
+    /// nothing, and the next one tries again).
+    refused: Vec<(String, target::decls::Refusal)>,
+    /// Targets already swapped (a swap interrupted on one target is resumed on the rest).
+    swapped: HashSet<String>,
+    /// Targets whose swap gave up on its own bounded lock wait (`swap_lock_wait_s`, a reader
+    /// held the table's metadata lock): the binlog loop never waits for or retries them —
+    /// they are reported and left to the next rebuild (N-02).
+    lock_wait: HashSet<String>,
+    /// Position the build started at: it reflects every change up to here.
+    started: Position,
+    /// Replay position of the oldest change buffered in `dirty`.
+    since: Option<Position>,
+    /// Images resolved against the shadow table (handed to the live version at the swap).
+    recent: Lookback,
+    /// Rebuild of the unchanged live version (see `start_next`): state rows stay `ready`.
+    routine: bool,
+    /// The swap runs in the background (`task`); the live version pauses until it is done.
+    swapping: bool,
+    /// When a round first saw this version's task over without its report (see
+    /// [`Engine::lost_build_report`]). `None` while the report is still owed in good faith.
+    lost: Option<Instant>,
+    /// As [`Version::catalog_head`], for its plan.
+    catalog_head: Option<Position>,
+}
+
+struct Slot {
+    def_id: u64,
+    name: String,
+    definition: String,
+    hash: String,
+    targets: Vec<String>,
+    live: Option<Version>,
+    next: Option<Next>,
+    error: Option<String>,
+    /// (name, target) tables to drop once `next` is swapped in.
+    retired: Vec<(String, String)>,
+    /// When the last full rebuild of this view started (LAZYVIEW_FULL_REFRESH_MS cadence).
+    last_full: Option<Instant>,
+    /// Tables the definition reads (to retry a failed definition when they change/appear).
+    wanted: Vec<TableRef>,
+    /// Readers see a table that misses changes no dirty set covers (source DDL, upstream view
+    /// swapped, or a change the live version could not trace and handed to a rebuild:
+    /// [`hand_rebuild_to_build`], [`stale_from`]) since this position, until a build started after
+    /// it is swapped in. A build that held the floor at its read and failed for a transient cause
+    /// leaves its read here for the retry ([`Engine::next_failed`], #362): a first build has no
+    /// table for readers at all until then.
+    stale_since: Option<Position>,
+    /// Chained view waiting for its upstream lazyview table to be built first.
+    waiting: Option<String>,
+    /// The upstream it waits for is in error (or blocked itself): the message its state shows.
+    blocked: Option<String>,
+    /// Failed refreshes: the next attempt waits until then (exponential backoff).
+    retry_at: Option<Instant>,
+    /// Targets the view could not be built on.
+    down: BTreeMap<String, Down>,
+    /// Latest plan of the current definition (its mode stays visible in state `error`).
+    last_plan: Option<Arc<ViewPlan>>,
+    /// As [`Version::catalog_head`], for `last_plan`.
+    last_plan_head: Option<Position>,
+    /// Consecutive failed refreshes of the live version. Published every flush as
+    /// `lazyview_view_refresh_failures` (see [`Self::publish_stats`] and src/stats.rs): a view
+    /// whose refresh fails on every attempt stays `ready`, so this is its alert signal (O-02).
+    refresh_failures: u32,
+    /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
+    replan_after: bool,
+    /// A rebuild was asked for when the binlog was here: cleared once a build started at or
+    /// after this position is live.
+    rebuild_asked: Option<Position>,
+    /// The `_lazyview.rebuild` value this view's live tables were built from: any other value in
+    /// the definitions table asks for one rebuild (`src/meta.rs: serve_rebuild`). Read at startup
+    /// by `served_sofar` over the state rows of the view's current name and current targets (the
+    /// same rows `serve_rebuild` acknowledges), and written back there when a requested build is
+    /// live.
+    rebuild_served: u64,
+    /// The counter value of the rebuild in flight, acknowledged in `_lazyview_state` when the
+    /// build is live. `None`: no request being served.
+    rebuild_ack: Option<u64>,
+    /// Hash of the definition whose planning timed out: not planned again until it changes.
+    plan_timed_out: Option<String>,
+    /// Refresh results and builds since the last hand-over to `/stats` (see `publish_stats`).
+    stats: crate::stats::Flush,
+    /// The source clock (`BinlogReader::event_ts`) of the newest change this view has applied:
+    /// stamped once per flush that left the view with nothing buffered, never per event. `0`:
+    /// the view has applied nothing since this process started (see [`SourceClock::lag`]).
+    applied_ts: u64,
+    /// #278 (D1): the follow-up index statements of the definition — either spelling, `CREATE
+    /// [UNIQUE|FULLTEXT] INDEX` or `ALTER TABLE … ADD [UNIQUE|FULLTEXT] INDEX|KEY` — as the parse
+    /// of `definition` kept them: the desired index set of the view's tables.
+    decls: Vec<analyze::IndexDecl>,
+    /// The hash the declarations were read at ([`analyze::decls_hash`]): a definition whose
+    /// body did not change but whose declarations did is reconciled, never rebuilt (D6).
+    decl_hash: String,
+    /// When the next index-reconcile pass of this view runs ([`Engine::reconcile_declarations`]):
+    /// armed when the declarations change, when the view becomes live, and on the periodic
+    /// re-check that catches an operator's hand edits and an interrupted pass (E5, E6). `None`:
+    /// the view declares nothing, so there is nothing to converge.
+    decl_due: Option<Instant>,
+    /// Consecutive failed reconcile passes: the bounded backoff of the next attempt (E12 (c):
+    /// a refused declaration retries on a schedule, it does not put the view in a rebuild loop).
+    decl_fails: u32,
+    /// The view's tables are known NOT to carry its declared indexes yet: set when a declaration
+    /// changes on a live view and when a build whose declarations have since moved is swapped in,
+    /// cleared by the pass that finds the set current. It is what makes the pass write the row back
+    /// to `ready` after a declaration-driven `error` (E12 (c)), and it arms the record below; it is
+    /// NOT what the row says — an index pass never moves a view out of `ready` (see
+    /// [`Slot::decl_owed`]).
+    decl_pending: bool,
+    /// #278 (owner 2026-12-01): the follow-up statements the parse refused (grammar, or a
+    /// cross-check against the view). They are not declarations of the view; each is recorded as
+    /// failed on every target like an index the target refused ([`Engine::record_idx_failures`]).
+    decl_refused: Vec<analyze::RefusedDecl>,
+    /// #278 (owner 2026-12-03: "allow syntax … warnings"): the clauses of the definition this
+    /// build reads and ignores — `ADD PRIMARY KEY`, `ADD COLUMN`, a table option, an index option
+    /// it does not implement. Not declarations, not refusals: one WARN each, logged when the set
+    /// the view reads changes ([`Engine::note_ignored`]), so a definition that says the same thing
+    /// on every reload says it once.
+    decl_ignored: Vec<analyze::IgnoredClause>,
+    /// #278 (owner 2026-12-02: "recording error and let view operate with degradation"): the
+    /// declared indexes this view operates without, on every target, keyed by target and
+    /// [`decl_fingerprint`]. Read back from `_lazyview_state.failed_indexes` at startup, so a
+    /// restart tries none of them again; a declaration whose fingerprint is gone (it changed) is
+    /// pruned and gets one new attempt. Shared with `/stats` by reference count, never copied.
+    idx_failed: Arc<Vec<crate::stats::FailedIndex>>,
+    /// Targets whose persisted record is behind [`Self::idx_failed`] (a write that has not landed
+    /// yet, or a prune noticed on the reload path, which must not write state rows itself).
+    idx_unsaved: BTreeSet<String>,
+    /// `(target, physical index)` pairs a declared UNIQUE refused a write on, since the last write
+    /// to that target that landed: the first refusal is let through to the retry that runs after
+    /// the whole flush (a unique value can move between rows of two chunks), the second one at
+    /// that point is the data refusing the declaration ([`Engine::declared_collision`]).
+    idx_collided: BTreeSet<(String, String)>,
+    /// The declared indexes the online pass owes this view's tables, as the operator sees them
+    /// (`/stats` `pending_indexes`, the per-view gauge, and the persisted
+    /// `_lazyview_state.pending_indexes`): asked of the table BEFORE the `ALTER` goes to the server,
+    /// where a read could no longer answer (it queues behind the statement's pending exclusive
+    /// metadata lock), and cleared by the pass that finds the set converged.
+    ///
+    /// This is how a view says "I run without one of its declared indexes" (#278, lv-super ruling
+    /// 2026-12-02, owner 2026-12-02 "recording error and let view operate with degradation"): a
+    /// record beside the `failed` list of #278 PR-1, never the view's `state`, because an index is
+    /// an optimisation — the rows are right and served either way.
+    ///
+    /// Shared with the flush's fold, so a pass that changes nothing rewrites nothing.
+    decl_owed: Arc<Vec<crate::stats::PendingIndex>>,
+    /// Targets of this view whose persisted `pending_indexes` record is behind [`Slot::decl_owed`]:
+    /// a write that did not land (or was held by the leadership gate) is owed to the next pass.
+    decl_owed_unsaved: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RouteT {
+    slot: usize,
+    next: bool,
+    kind: RouteKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RouteKind {
+    /// Rows of this plan alias.
+    Alias(usize),
+    /// Full-refresh view reading the plan table `tables[i]`: a row marks it stale unless it is
+    /// an UPDATE that leaves every column the view reads (`table_columns[i]`) unchanged.
+    All(usize),
+    /// Any row marks the version stale without decoding (columns read unknown).
+    Any,
+    /// Parent of a cascading FK into a table the view reads (plan cascade index).
+    Cascade(usize),
+    /// Child of a cascade whose rows the cascade map keeps (plan cascade index).
+    MapChild(usize),
+}
+
+/// A table's short-image guard (review C-02), built with its `RouteT`s and aligned with them.
+/// Every read of a row image is positional: the values carry no column ids, only the event's
+/// present-column bitmap says which ones are there, so a column left out below a column a feed
+/// reads shifts every value after it and the feed silently reads one column as another. The
+/// guard is therefore the prefix the feeds read — the highest column any of them may read, and
+/// with it every column under it. Columns above it are don't-care, which is what keeps an image
+/// that leaves a trailing VIRTUAL generated column out legal (issue #7; the same proof
+/// `cascade::provable_omission` gives the cascade path in #321).
+struct TableNeed {
+    /// The highest column a row event of this table must carry, `None` where no feed of the
+    /// table reads a column by position (every route of it is a whole-view one): no image of
+    /// this table can be short.
+    reads: Option<usize>,
+    /// Per `RouteT` of this table in `Engine::routes` (the same order): the unit columns whose
+    /// presence lets an `Alias` feed's unit keys be read from the image (both images of an
+    /// UPDATE) — `None` where a short image can only be answered with the whole-view refresh.
+    units: Box<[Option<Box<[u16]>>]>,
+    /// C-01 (#7): per catalog column, whether a layout this server logs leaves it out (its
+    /// generated columns, `source::image_layouts`); `None` where no layout leaves anything out.
+    /// An image side whose absent columns are all such is a layout compaction, which the
+    /// reader's image map reconciles and the feeds read through: not a short image.
+    omittable: Option<Box<[bool]>>,
+    /// C-01 (#7): per catalog column, whether the layout this release is not measured to write
+    /// (`source::refused_layout`) leaves it out; `None` where there is no such layout, where it
+    /// leaves no STORED column of the table out (it is then the non-virtual image main's guards
+    /// answer, #321's provable omission), or where two plans disagree on the table's shape. A
+    /// side whose absent columns are exactly these is that layout ([`Engine::event_refused`]).
+    refused: Option<Box<[bool]>>,
+}
+
+/// `rebuild_routes`' accumulator per table; its `units` is pushed exactly where the table's
+/// `routes` entry is, keeping the two aligned.
+#[derive(Default)]
+struct NeedAcc {
+    reads: Option<usize>,
+    units: Vec<Option<Box<[u16]>>>,
+    /// See [`TableNeed::omittable`]; `Some(None)` once two plans disagreed on the table's shape
+    /// (an ALTER between their catalog reads): then no column counts as omittable.
+    omittable: Option<Option<Box<[bool]>>>,
+    /// See [`TableNeed::refused`]: the refused layout's mask and whether it leaves a STORED
+    /// column out, folded the same way.
+    refused: Option<Option<(Box<[bool]>, bool)>>,
+}
+
+/// C-01 (#7): the row kind travels with the staged row: at XA COMMIT the image
+/// layout is resolved per (table, kind), the same resolution the live rows event
+/// got (an INSERT's full image and an UPDATE's base-only image differ).
+type XaRow = (
+    TableRef,
+    binlog::RowsKind,
+    Option<BinlogRow>,
+    Option<BinlogRow>,
+);
+
+/// An XA transaction read from the binlog; its rows are applied at XA COMMIT.
+struct XaTxn {
+    /// The cursor before it (replaying from there re-reads its rows); `Cursor::is_some`
+    /// is whether the transaction has a start at all.
+    start: Cursor,
+    rows: Vec<XaRow>,
+    /// Estimated memory of `rows` (`KEY_BYTES` per row, see `buffer_bytes`). The rows of
+    /// tables no view read are kept only while this stays under `Config::mem.xa_hold_bytes`.
+    bytes: usize,
+    /// Tables with rows that were not kept (no view read them at the time).
+    other_tables: HashSet<TableRef>,
+    prepared_at: Instant,
+    /// Unresolved for longer than [`XA_PIN_MAX`]: no longer holds back the saved position.
+    unpinned: bool,
+    /// The GTID its stream event carried, held here (not in the engine's consumed set) until
+    /// the XA COMMIT proves the whole transaction read: only then does it join the set a GTID
+    /// dump anchors on (the end-of-transaction step moves it in, `Item::XaEnd` merges or
+    /// drops it).
+    gtid: Option<String>,
+}
+
+/// One table's refused-row-image decision (C-01 #7, guard R1): the engine's side of the
+/// reader's `TableMaps` memo (src/binlog/stream.rs), which it mirrors on purpose.
+struct ImageRefusal {
+    /// The shape the reader had reconciled this table's layouts from when the decision was
+    /// made — `(TABLE_MAP width, catalog fingerprint)`,
+    /// [`crate::binlog::BinlogReader::image_map_shape`] — or `None` once the re-read that
+    /// decision owed has been taken ([`ImageRefusals::release`]): the same table refusing
+    /// again is then a new decision. Under one shape the memo answers every width it has no
+    /// layout for the same way (refuse the rows, re-read the source), which is why the width
+    /// of the image is not part of this key: the question is the shape, not the width.
+    shape: Option<(u64, u64)>,
+    /// The clock behind this table's one-a-minute WARN (`accumulate::warn_throttled`). It
+    /// survives a release on purpose: a table that keeps being refused keeps one line a
+    /// minute, not one line per re-read.
+    warned: AtomicU64,
+}
+
+/// The refused-row-image latch of [`Engine::drop_unreadable`]: one entry per table whose
+/// images the reader answers with no layout. Bounded by the tables of the run that sit
+/// outside every candidate layout — in practice none, and one entry is two `String`s and a
+/// few bytes — because the decision it carries must outlive the event that asked for it:
+/// rows events keep arriving for a table the catalog has not caught up with, and each of
+/// them would otherwise pay the WARN and the marking again (the owner's rule: nothing added
+/// per binlog event, and an incremental view never falls back to a rebuild per event).
+#[derive(Default)]
+struct ImageRefusals {
+    decided: HashMap<TableRef, ImageRefusal>,
+}
+
+/// The most distinct catalog-error kinds named for one table before the latch stops naming new
+/// ones (#498). One catalog outage is a handful of messages per table — a connection reset, a
+/// permission denial, a timeout — so the cap is never reached in practice; it only bounds the
+/// latch against a source that would otherwise mint a fresh message at every TABLE_MAP. Past it
+/// the rows are still refused (the caller poisons regardless), only new messages are not named —
+/// the line that matters is already on the log.
+const MAX_CATALOG_WARN_KINDS: usize = 16;
+
+/// #498: the catalog-lookup-failure WARN latch — the mirror of [`ImageRefusals`] one step
+/// earlier. When the catalog itself fails to answer a table at the TABLE_MAP boundary (a
+/// connection reset, a permission denial, a timeout), the table is poisoned and its rows refused,
+/// which is right but silent: the operator sees refused rows with no reason. The reason is
+/// logged at WARN here, once per (table, error kind). A poisoned table re-asks the catalog at
+/// every TABLE_MAP of the table (the poison shape keeps it out of `image_maps_reconciled`, so the
+/// rows keep arriving and re-enter the boundary), so without this latch each re-ask would log the
+/// same line again — the latch is what keeps the WARN off the per-event path. Bounded to
+/// [`MAX_CATALOG_WARN_KINDS`] kinds per table, and cleared for a table when the catalog answers it
+/// again, so a later outage of the same kind earns a fresh line rather than silence.
+#[derive(Default)]
+struct CatalogFailures {
+    /// table → the error kinds already named for it.
+    warned: HashMap<TableRef, HashSet<String>>,
+}
+
+impl CatalogFailures {
+    /// Names the failure of `key` whose kind is `kind` at WARN, the first time this
+    /// (table, kind) is seen, and answers whether a line was written. A kind already named for
+    /// the table answers `false` and logs nothing (the rows are refused regardless, by the
+    /// caller); a different `kind` is a new question and logs. Past the per-table cap new kinds
+    /// are likewise silent. The line names both the table and the error, so refused rows can be
+    /// read off the log.
+    fn report(&mut self, key: &TableRef, kind: &str) -> bool {
+        let kinds = self.warned.entry(key.clone()).or_default();
+        if kinds.contains(kind) || kinds.len() >= MAX_CATALOG_WARN_KINDS {
+            return false;
+        }
+        kinds.insert(kind.to_string());
+        warn!(
+            "catalog lookup for `{}`.`{}` failed: {kind} (issue #498): its rows events are \
+             refused until the catalog answers",
+            key.0, key.1
+        );
+        true
+    }
+
+    /// The catalog answered `key` (its definition, or a clean absence), so the table is reachable
+    /// again: drop its latch, so a later failure of the same kind is named again rather than
+    /// silenced by the last outage. Free while no table is latched.
+    fn answered(&mut self, key: &TableRef) {
+        if !self.warned.is_empty() {
+            self.warned.remove(key);
+        }
+    }
+}
+
+/// A chained view reads a lazyview table that another definition will create but that is not
+/// built yet: the view is planned once that upstream table is swapped in.
+#[derive(Debug)]
+struct WaitingFor(String);
+
+impl std::fmt::Display for WaitingFor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "waiting for upstream view `{}` to be built", self.0)
+    }
+}
+
+impl std::error::Error for WaitingFor {}
+
+/// The view name differs only in letter case from another row's: `_lazyview.name` ignores
+/// case, so the row cannot record it. The view keeps its own name (its state row is keyed
+/// case-sensitively), not a `#<id>` placeholder.
+#[derive(Debug)]
+struct CaseClash {
+    name: String,
+    id: u64,
+    other: String,
+    other_id: u64,
+}
+
+impl std::fmt::Display for CaseClash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "name `{}` is already used by row #{} as `{}`: view names that differ only in letter case \
+             are the same name to lazyview; rename this view, or remove this row with \
+             DELETE FROM _lazyview WHERE id = {}",
+            self.name, self.other_id, self.other, self.id
+        )
+    }
+}
+
+impl std::error::Error for CaseClash {}
+
+/// Planning a definition took longer than `LAZYVIEW_PLAN_TIMEOUT_MS`: the definition is not
+/// planned again until it changes (the abandoned planner may still be running).
+#[derive(Debug)]
+struct PlanTimedOut(Duration);
+
+impl std::fmt::Display for PlanTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = self.0.as_millis();
+        let took = if ms.is_multiple_of(1000) {
+            format!("{} s", ms / 1000)
+        } else {
+            format!("{ms} ms")
+        };
+        write!(
+            f,
+            "planning took longer than {took}; simplify the definition or raise LAZYVIEW_PLAN_TIMEOUT_MS"
+        )
+    }
+}
+
+impl std::error::Error for PlanTimedOut {}
+
+/// A state row as last written (see [`Engine::restore_state_rows`]).
+#[derive(Debug, Clone)]
+struct ShownState {
+    definition_id: u64,
+    hash: String,
+    mode: String,
+    detail: Option<String>,
+    /// The route and access plan written with the state (NULL when no plan).
+    route: Option<String>,
+    access: Option<String>,
+    state: String,
+    error: Option<String>,
+}
+
+/// A finished build: its layout, the targets it could not be built on, those it already
+/// swapped in itself (routine rebuilds of full-mode views), those whose swap gave up on its
+/// bounded lock wait (they are left to the next rebuild; N-01, N-02) and the cascade cache it
+/// seeded.
+struct Built {
+    layout: Layout,
+    failed: Vec<(String, anyhow::Error)>,
+    swapped: Vec<String>,
+    lock_wait: Vec<String>,
+    cache: cascade::Cache,
+    /// `(target, declaration)` the shadow tables refused (#278): the build goes on without them.
+    refused: Vec<(String, target::decls::Refusal)>,
+}
+
+/// Why a build runs: what it does to the unchanged live version, and how it is counted. The reason
+/// strings it produces are the engine's vocabulary of a whole-view rebuild —
+/// `tests/common/soakcheck.rs` (`UNOWNED_REASONS`) and `tests/soak_widen.rs` read them, so the two
+/// existing ones are contract.
+enum BuildKind {
+    /// Replaces the live version: a new definition, target list or source schema, a rebuild
+    /// request, a Full-mode cadence refresh, or an unknown-units heal of an incremental view.
+    Replace,
+    /// Builds `targets` onto the unchanged live version: targets the view was never built on
+    /// (startup resume, a target that was down and answered again — `Engine::retry_down`). Counted
+    /// as a whole rebuild, which is what the soak suite's budget expects for "a target that came
+    /// back is rebuilt as a whole" (`docs/operations.md:248`).
+    Rejoin,
+    /// Builds one target onto the unchanged live version because that lagging target owes the WHOLE
+    /// view (`Engine::lag_build`, #265 guard R1): its table was never filled — rows did not change.
+    /// Counted as a build and not a whole refresh (`stats::built`), so an incremental view's
+    /// `whole_view_refreshes` stays 0 through a lag catch-up, which is what `assert_no_rebuilds`
+    /// (tests/chaos.rs) reads.
+    LagCatchUp,
+}
+
+struct BuildDone {
+    def_id: u64,
+    generation: u64,
+    result: Result<Built>,
+}
+
+/// Why one round of the binlog loop ended and the reader is about to reconnect (review A-02).
+/// The reason decides the pause and the counter, so `/metrics` can tell the stall states apart:
+/// a source that keeps cutting the stream is not a reader stuck on one event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// An event the decoder cannot map. Reading again from the saved boundary fails on the same
+    /// bytes, so the flat 200 ms a network fault gets was an endless hot loop that left `/livez`
+    /// green (A-02); this reason backs off like a failed connect instead.
+    Undecodable,
+    /// A source-class stream error: the connection or the dump thread went away, or an error the
+    /// reader cannot prove is the decoder's.
+    Transient,
+    /// The server closed the dump (`Ok(None)`).
+    Closed,
+    /// Neither an event nor a heartbeat for `silence`: a half-open connection.
+    Silence,
+}
+
+/// Keeps the `streaming` gauge honest for the life of one dump round (#437, see
+/// [`Metrics::set_and_report`]): the gauge says this instance is reading a binlog dump, and it may
+/// only say so while one is really open.
+///
+/// Created where a round publishes `streaming = 1`, so whatever ends that round — the round-end
+/// block, a `?` that leaves the reconnect loop (an unusable binlog via [`Engine::on_missing_binlog`],
+/// a failing `housekeeping` round, a cursor save that cannot be made), a panic, or the task being
+/// cancelled — clears it on the way out. The round-end block clears it too, for the gap *between*
+/// rounds where the guard of the finished round is gone and the next connect has not landed; this
+/// is the catch-all for the exits that skip that block, which left `streaming = 1` published while
+/// no reader existed and the stream task was already over.
+///
+/// Holds an `Arc`, never a borrow of the engine: the reader needs `&mut self` for every await
+/// between here and the drop.
+struct StreamingGauge(Arc<Metrics>);
+
+/// The read endpoint in effect (read-endpoint plan PR G, owner 2026-11-17): the query role on
+/// another server, fenced by the stream position it needs. `None` = today: the query role is
+/// `LAZYVIEW_DSN`, the writer's own timing fallbacks stand, and no barrier is ever asked
+/// (`read_barrier` answers without touching the server).
+struct ReadRole {
+    /// `host:port` of the endpoint, as every read error and the startup refusal name it.
+    endpoint: String,
+    /// The operator's bound for one batch wait, ms (`LAZYVIEW_READ_MAX_LAG_MS`).
+    bound_ms: u64,
+    /// The writer-side connection: the probe view (DDL) and the writer checks that a read-only
+    /// replica refuses stay here (PR G §2: the read connection carries read-only statements
+    /// only; a replica without GTIDs never got this far — §6 refused it at connect).
+    ctrl: Conn,
+    /// The writer's endpoint: a build task connects its own writer session from it.
+    ctrl_opts: Opts,
+}
+
+/// What a build must do on the read endpoint (PR G §3.3; Q-O2: the build's one big SELECT
+/// rides the reader too): open its read connection with the flavor's guard, wait once for the
+/// position the engine had consumed at spawn, then run the seed and the fill on it. The probe
+/// DDL runs on the writer (`ctrl_opts`): a read-only replica refuses it (R-03), and PR G adds
+/// no writes to the source.
+struct ReadBarrier {
+    target: Option<String>,
+    ceil_s: u64,
+    bound_ms: u64,
+    endpoint: String,
+    ctrl_opts: Opts,
+    flavor: Flavor,
+}
+
+struct Engine {
+    cfg: Config,
+    metrics: Arc<Metrics>,
+    /// The source-read role: `Engine::src`, the supervised source reads, the per-build reads.
+    /// With `LAZYVIEW_READ_DSN` set this is the **read endpoint** (PR G); otherwise the writer.
+    query_opts: Opts,
+    /// The read endpoint in effect; `None` = today (see [`ReadRole`]).
+    read_role: Option<ReadRole>,
+    /// The metadata role: the catalog writes, the fencing epoch, the leadership lock.
+    meta_opts: Opts,
+    /// The binlog dump role: the one connection that reads the stream.
+    binlog_opts: Opts,
+    schema: String,
+    /// The schema that holds `_lazyview` (the definitions): `LAZYVIEW_DEFINITIONS_DATABASE`, or
+    /// `schema` when unset (the simple setup). In the advanced setup the service account has SELECT
+    /// there and nothing else, so nothing may write `_lazyview` from here; everything that reads or
+    /// watches the definitions table follows this field.
+    defs_schema: String,
+    /// (`defs_schema`, `meta::DEFS`): the one table pair the definitions table is addressed by,
+    /// precomputed for the item path — every event that tests it already tested one pair, so the
+    /// definitions schema costs the comparisons it replaced, none it adds (R3, guard #320).
+    own_defs: TableRef,
+    flavor: Flavor,
+    /// Source capabilities, detected from the flavor once at connect.
+    caps: SourceCaps,
+    /// The server's `VERSION()` (the source's planning rules read it, see `refuse_for_source`).
+    server_version: String,
+    /// C-01 (#7): the layouts this server logs a row image in (`source::image_layouts` of
+    /// `flavor` and `server_version`, fixed for the run like them), read where the TABLE_MAP
+    /// handler decides whether a table owes the reader a reconciliation at all.
+    image_layouts: &'static [source::Skip],
+    /// C-01 (#7): the layout this release is not measured to write but its family can
+    /// (`source::refused_layout`): an image side in it is refused at the event
+    /// ([`Engine::event_refused`]), never read by position.
+    refused_layout: Option<source::Skip>,
+    /// Source reads: lookups, refresh SELECTs, catalog.
+    src: Conn,
+    /// Metadata writes on the source.
+    meta: Conn,
+    targets: BTreeMap<String, Target>,
+    catalog: Catalog,
+    slots: Vec<Slot>,
+    /// View name → id of every enabled definition (chained views wait for these).
+    def_names: HashMap<String, u64>,
+    /// See [`Engine::index_definitions`]: folded name → (owner id, the name as written).
+    def_owners: HashMap<String, (u64, String)>,
+    /// The name each definition had in `_lazyview_state` at startup, by definition id. The name of
+    /// a definition the parser rejects comes from nowhere else (the service never writes
+    /// `_lazyview.name`), and without it its state row and its last good table would be treated as
+    /// leftovers of a rename. Same read as [`served_sofar`] at startup, so it costs no query.
+    prior_names: HashMap<u64, String>,
+    /// Tables we have created and own: (name, target) → definition hash.
+    owned: HashMap<(String, String), String>,
+    routes: HashMap<TableRef, Arc<Vec<RouteT>>>,
+    /// Per routed table: what a row image must carry for its feeds to read the right columns
+    /// (review C-02), precomputed with `routes` and aligned with its `RouteT`s.
+    route_need: HashMap<TableRef, Arc<TableNeed>>,
+    /// Live/next versions running on the dedup core (no `RouteT`s) that read each table: a
+    /// short row image answers them with a whole-view refresh (the consumer of the core is
+    /// copy-set code and cannot tell the compacted image from a full one).
+    core_reads: HashMap<TableRef, Vec<(usize, bool)>>,
+    /// TABLE_MAP ids of the current transaction (re-sent for every transaction; cleared at
+    /// each boundary so table id churn cannot grow it).
+    table_ids: HashMap<
+        u64,
+        (
+            TableRef,
+            Option<Arc<Vec<RouteT>>>,
+            Option<crate::dedup::Source>,
+            Option<Arc<TableNeed>>,
+        ),
+    >,
+    /// (table, binlog column count) → column count of the table's current definition.
+    shapes: HashMap<(TableRef, u64), Option<usize>>,
+    /// Tables an in-place plan swap read the definition of from a catalog ahead of the DDL's
+    /// binlog position (#359), mapped to whether a TABLE_MAP of the table was read since: the
+    /// rows between that DDL and the next one were decoded with a layout that may be a later
+    /// one's. Empty (and free per event) outside such a window; see [`Engine::swap_in_place`].
+    readahead: HashMap<TableRef, bool>,
+    /// C-01 (#7), R1: the refused-row-image decisions made so far, one entry per table whose
+    /// images sit outside every layout this server logs — the engine's mirror of the reader's
+    /// `TableMaps` memo, so a stream of such images costs one decision instead of one per rows
+    /// event (see [`Engine::drop_unreadable`]). Empty, and one `HashMap` check per refusal, on
+    /// the path that reads an image it *can* read.
+    image_refusals: ImageRefusals,
+    /// #498: the catalog-lookup failures already named per table, so a table the catalog keeps
+    /// refusing is one WARN per (table, error kind) across the TABLE_MAP re-asks its poison leaves
+    /// open, not one per event (see [`CatalogFailures`] and the TABLE_MAP arm of
+    /// [`Engine::on_item`]). Empty, and one `HashMap` check per refused lookup, outside a catalog
+    /// outage.
+    catalog_failures: CatalogFailures,
+    /// XA transaction being read: (xid, position before it, rows of routed tables).
+    xa_current: Option<(String, XaTxn)>,
+    /// Prepared XA transactions awaiting XA COMMIT / ROLLBACK.
+    xa_pending: HashMap<String, XaTxn>,
+    defs_dirty: bool,
+    /// A `_lazyview_state` row was deleted: write back those of current views.
+    state_check: bool,
+    /// Last state written per (name, target), to write a row deleted by hand back.
+    shown: HashMap<(String, String), ShownState>,
+    /// Definitions to re-plan and rebuild: def_id → (due, freeze the live version).
+    replan: HashMap<u64, (Instant, bool)>,
+    /// Consecutive failures per definition (exponential retry backoff).
+    failures: HashMap<u64, u32>,
+    /// Re-read `_lazyview` once more after this (no exact visibility fence available).
+    defs_recheck: Option<Instant>,
+    last_src_ping: Instant,
+    /// Freshness: what the reader knows of the source's clock (review O-01, see [`SourceClock`]).
+    clock: SourceClock,
+    /// Last `SELECT UNIX_TIMESTAMP()` of the source (the offset refresh), and the last time the
+    /// per-view statistics were handed to the aggregator outside a flush.
+    last_clock: Instant,
+    last_publish: Instant,
+    boundary: Cursor,
+    persisted: Cursor,
+    /// The position the status row holds: seeded at the start from the row's own columns
+    /// ([`meta::load_position_row`], which is what makes a row whose cursor column is empty or
+    /// unreadable a starting point rather than a bootstrap) and updated by every save that went.
+    /// `persisted` is the same row's cursor column; the two name different positions when an older
+    /// build wrote them apart.
+    persisted_at: Position,
+    last_persist: Instant,
+    /// When the last **cursor** write — the one that also writes `binlog_cursor`, and so the one
+    /// [`meta::save_position`] reads back byte for byte — finished, how long it took on the meta
+    /// link, and how many bytes it put on it: one of the two samples the price reads (see
+    /// [`Self::set_write_cost`]).
+    last_set_write: Option<(Instant, Duration, usize)>,
+    /// The same three for the fixed-size `binlog_file`/`binlog_pos` save
+    /// ([`meta::save_position_pair`]), the half that goes whenever the position moves and the run's
+    /// only sample of what a statement costs on this link *now* — a cursor write is rare next to it,
+    /// and it is what notices the link slowing down between two cursor writes.
+    last_cheap_write: Option<(Instant, Duration, usize)>,
+    /// The cursor this run would write is not the one the row holds: nothing has moved the position
+    /// to make the next save notice, so this is what tells the flush loop a save is still owed.
+    set_pending: bool,
+    /// The held-back rewrite has been reported once: the next refusal of the same hold costs no
+    /// second line, and a write that goes clears it (see [`Self::persist_position`]).
+    set_held_logged: bool,
+    /// When the loop first owed a set the price would not let it send, or `None` while the row is
+    /// current. The clock behind the bound in [`set_write_due`].
+    set_held_since: Option<Instant>,
+    /// Consecutive refused rewrites since the row last moved — kept for the log line, so a leg read
+    /// off its own log can say how many intervals the price held and which decision broke the hold.
+    set_refusals: u32,
+    in_txn: bool,
+    /// The current transaction touched something besides our own metadata tables.
+    txn_foreign: bool,
+    persist_needed: bool,
+    first_dirty: Option<Instant>,
+    /// A version was marked `Dedup::mark_shape_stale` while draining: executor (b) takes its
+    /// rows over, which `rebuild_routes` wires up; the flush below runs it once.
+    core_shape_routes: bool,
+    last_gtid: Option<String>,
+    /// The GTID of the transaction being read, whose commit has not arrived yet: merged into
+    /// the consumed set by `end_txn` (the commit proves the whole transaction was read — an
+    /// undecodable event or a lost connection stops the stream before it, and the dump must
+    /// come back to that transaction, never resume past it). An XA transaction moves it to
+    /// [`XaTxn::gtid`] at `Item::XaStart` and gets it merged only at its XA COMMIT.
+    pending_gtid: Option<String>,
+    /// An XA COMMIT was read for a transaction this run never saw prepared: its rows are a
+    /// gap the consumed set cannot name, so the stream anchors on file and position (the GTID
+    /// dump of a set that under-claims would replay it on every connect).
+    xa_gap_no_gtid_dump: bool,
+    /// Reading an XA transaction (between `XA START` and its prepare): its GTID belongs to
+    /// [`XaTxn::gtid`], not to the ordinary end-of-transaction merge.
+    in_xa_txn: bool,
+    /// The transactions this reader has **consumed** from the stream, as sorted disjoint
+    /// intervals per source id (the plan's §2.2 shape): merged once per committed transaction
+    /// on `Item::Gtid` (in place — the only per-transaction cost), never re-rendered there.
+    /// Rendered only where a cursor is persisted or a fence waits (ruling 6).
+    executed: source::mysql::GtidSet,
+    /// Render cache for `executed`: dirtied by a merge, rebuilt on the first reader that needs
+    /// the text in a flush (the position save, the fence), never on the event path.
+    executed_text: Option<String>,
+    executed_dirty: bool,
+    /// High-water mark of the seeding read (see the seeding block of `run`): the stream must
+    /// consume through this position before the set may be persisted or anchor a dump. A set
+    /// seeded from the server's executed state also claims transactions committed after the
+    /// start position was read but not yet delivered by the stream; claiming those in a save
+    /// or a dump early would let a resume skip transactions it never applied. Cleared once
+    /// the saved position reaches it; `None` when the set came from the saved cursor (then it
+    /// is complete up to the saved position by construction) or there is no set.
+    gtid_seed_hiw: Option<Position>,
+    /// The seed's over-claim can never be proven for this run (see the seeding block of `run`):
+    /// the start position is ahead of what the server had logged when its state was read, so no
+    /// stream from it delivers the transactions the seed claims. The set then rides no save and
+    /// anchors no dump for the whole run — [`Self::executed_gtid_text`] answers `None` and the
+    /// file/pos rules answer alone, which is how a position this server never wrote is caught by
+    /// the server's own dump error instead of being resumed over.
+    gtid_seed_unproven: bool,
+    /// The replay window of a run that resumed from a saved position (#393): the source's binlog
+    /// end, read once at the start. The run before this one saved its position only after a
+    /// flush had written every target, so it may have left the targets of one view at different
+    /// points of the changes this run replays — a crash or a takeover between two targets'
+    /// writes, or a target behind whose outage the saved position waited for. Until the saved
+    /// position passes this mark, a read of the materialized rows ([`Self::read_materialized`])
+    /// asks every target of the view, not the first one that answers: a target ahead no longer
+    /// holds the rows through which the replay must find what a target behind still owes.
+    /// Cleared by the save that passes it ([`Self::persist_position`]); `None` on a fresh start
+    /// and a rebuild, where no table is resumed.
+    replay_until: Option<Position>,
+    /// `(view table, target)`: targets whose materialized rows did not answer a read inside the
+    /// replay window. Only that target's own rows could name what the replay owes it, so it is
+    /// not written by that refresh and is owed the whole view ([`Self::note_refresh`]).
+    replay_unread: Vec<(String, String)>,
+    /// The read node role probe (`mysql::read_node`) of the node behind `src`: `Some(true)`
+    /// makes the commit-order fence row — a writer-side mechanism — skip; visibility is then
+    /// the GTID wait or the snapshot position. `None` until probed on this connection.
+    read_node: Option<bool>,
+    /// Whether the current stream round opened by GTID dump (`connect_gtid` with a set): an
+    /// XA COMMIT that arrives without its prepared transaction over such a dump is the
+    /// server's own redelivery artifact (it does not resend the body of a transaction it
+    /// logged prepared before this connect), not a failover to answer with rebuilds.
+    stream_by_gtid: bool,
+    /// An orphan XA COMMIT was seen over a GTID dump and the stream must re-read by position
+    /// (set by `XaEnd`, consumed by the stream loop as a reconnect).
+    xa_orphan_reconnect: bool,
+    /// The orphan rollback is owed once per run: a second orphan says the position re-read
+    /// cannot attribute the transaction either, and the rebuild rule of `XaEnd` answers.
+    xa_orphan_rollback: bool,
+    /// The server reports the binlog position of a consistent snapshot (see `fence`); `None`
+    /// until tried.
+    snapshot_fence: Option<bool>,
+    /// Whether this flavor's consistent-snapshot position is a committed-transaction watermark
+    /// (`Flavor::snapshot_position_is_watermark`): answered once here, so the fence asks a cached
+    /// value and the hot path stays as it was.
+    snapshot_watermark: bool,
+    /// Oracle MySQL without GTIDs: the server commits in binlog order, so a commit of our own
+    /// proves visibility (see `fence::probe`). `None` until probed on this connection.
+    commit_fence: Option<bool>,
+    /// The boundary the last successful commit fence covered: no new event since, no new write.
+    commit_fenced: Option<Position>,
+    /// The commit fence's WARN (order not enforced, or the write failed) was logged.
+    fence_warned: bool,
+    generation: u64,
+    build_tx: mpsc::UnboundedSender<BuildDone>,
+    build_rx: Option<mpsc::UnboundedReceiver<BuildDone>>,
+    build_slots: Arc<tokio::sync::Semaphore>,
+    leader: coord::Leadership,
+    /// What the leadership lock's own task publishes (review A-06): `Fenced` means another
+    /// instance has the lock and this one is the replaced one. Checking it costs a `watch` borrow —
+    /// an atomic read, no round-trip, no allocation, and nothing on the binlog event path.
+    leader_state: watch::Receiver<LeaderState>,
+    /// Armed while that state is not `Active` (lv-super ruling 1): the flush holds until then, and
+    /// [`Self::flush_deadline`] will not let the loop wake before it, so a closed gate costs one
+    /// wake per beat instead of a spin.
+    leader_hold: Option<Instant>,
+    /// The engine's end of the lock's beat task: dropped with the engine, which stops the task and
+    /// closes the lock session, so a dropped engine releases the lock instead of making the next
+    /// instance wait for the lease.
+    lock_task: LockTask,
+    ready_logged: bool,
+    /// The warn for the changes kept for targets that are behind passing their budget was
+    /// emitted: one warn and one count per crossing of the lag budget
+    /// (`Config::mem.lag_hold_bytes`), not per housekeeping
+    /// tick (re-armed when the estimate falls back within the budget).
+    lag_budget_warned: bool,
+    /// The reported position at the last stall check and when it first stopped moving
+    /// ([`Engine::report_floor_stall`]); `None` while the engine publishes everything it reads.
+    floor_held: Option<(Position, Instant)>,
+    /// The last time the stall check looked (once a second, never per event).
+    floor_checked: Instant,
+    /// When the stall was last reported, so a long one keeps a record without a flood.
+    floor_warned_at: Option<Instant>,
+    /// (slot, targets written) of every live refresh of the flush in progress (`note_refresh`
+    /// fills it, `flush_draining` reads it once when the flush is through, #215).
+    flush_wrote: Vec<(usize, Vec<String>)>,
+    /// The source transactions whose spans this batch's events were read under, per view slot:
+    /// the span LINKS of the flush (agreement §3 — N events merge into one delivery, so they are
+    /// links and never parenting). A capped sidecar here rather than a field of the dedup core's
+    /// pending-key entry, which is what leaves lwf's ~19 B/key budget untouched; with telemetry off
+    /// nothing is ever written to it (`otel::enabled()` gates every insert) and the map stays empty.
+    otel_links: HashMap<usize, Vec<otel::TraceParent>>,
+    /// The read batch's span, as the parent of this batch's flush span
+    /// ([`BinlogReader::read_batch_parent`], refreshed as the batch is read).
+    otel_batch: Option<otel::TraceParent>,
+    /// Live views refreshed since `refreshed_at` was last bumped.
+    refreshed: HashSet<String>,
+    last_touch: Instant,
+    last_stats: (Instant, crate::metrics::Snapshot),
+    /// Hands each flush's per-view counters to the statistics aggregator task (src/stats.rs);
+    /// the task ends when this, its only sender, is dropped with the engine.
+    stats_tx: crate::stats::FoldSender,
+    /// Concurrent refreshes on connection pools; `None` with `LAZYVIEW_SUPERVISOR=off` (one
+    /// sequential refresh on the connections above). Shared as an `Arc`: a detached lag
+    /// retry drives its writes from a spawned task while the flush tick moves on (#214).
+    sup: Option<Arc<Supervisor>>,
+    /// Lag retries the detached tasks are running (#214): at most one per (slot, target), and
+    /// the entry is the claim, not just the handle — `(handle, claim id, claimed bytes)`. The id is
+    /// what makes the invariant hold: a result folds (and frees its target) only when the entry
+    /// still carries the id the retry was started with, so a late result can never free a *newer*
+    /// claim, and a claim is never freed while its result is still in `lag_rx` (see
+    /// [`Engine::lag_service`]). A task that died without its message (a panic) frees its target
+    /// on the next tick; results are folded in by `lag_end` on a later tick.
+    ///
+    /// The third element is what the claim took out of the slot's `lag` map, in bytes
+    /// ([`units_bytes`] of `claimed_units`/`claimed_partial`), recorded here because the claim REMOVES
+    /// the entry: those are changes this engine still holds, that still pin the saved position
+    /// ([`floor_pins_of`]), and that [`Engine::lag_over_budget`] would otherwise stop counting for
+    /// exactly as long as every retry runs.
+    /// The last block of `lag hold:` lines this process printed: how many holders it named and how many
+    /// bytes it summed to, with the time it was printed. The rows are the gauge's own rows and the tick
+    /// that publishes them runs at flush cadence on a busy instance, so without this gate one dead
+    /// replica produced 17 607 identical lines in five seconds (measured 2026-11-29, the first run of the
+    /// attributed holder lines). A block is reprinted when what it names measurably changes (a holder
+    /// appeared, vanished, or its bytes moved) or after a second, so `behind_for` keeps aging on screen.
+    lag_holders_logged: (usize, usize, Instant),
+    lag_retries: HashMap<(usize, String), (tokio::task::JoinHandle<()>, u64, usize)>,
+    /// The next claim id for [`Self::lag_retries`]: every claim of a (view, target) is unique,
+    /// which is what lets a fold tell its own retry from a newer one (#391).
+    lag_claim_seq: u64,
+    lag_tx: mpsc::UnboundedSender<(usize, LagRetry, Result<Refreshed>)>,
+    lag_rx: mpsc::UnboundedReceiver<(usize, LagRetry, Result<Refreshed>)>,
+    /// Results drained from `lag_rx` whose slot is mid-swap (see `refresh_all_live`): they
+    /// wait here, in arrival order, until the swap is in.
+    lag_held: VecDeque<(usize, LagRetry, Result<Refreshed>)>,
+    /// Executor (a): the dedup core and its targets, one per live version on the Dedup route
+    /// (src/exec.rs).
+    dedup: crate::exec::Dedup,
+    /// Rate limiting of the statement-format DML warning ([`Engine::note_statement_dml`]):
+    /// per (schema, table) the time of the last line — `None` while no line has been logged yet,
+    /// which is how the first event logs at once without any arithmetic on the clock — and the
+    /// events folded into the next line. Bounded by the number of tables whose sessions twist
+    /// `binlog_format`.
+    stmt_dml_last: HashMap<(String, String), (Option<Instant>, u64)>,
+}
+
+/// A binlog read result as the loop handles it (`Ok(None)`: the server closed the stream).
+type Read = Result<Option<Item>>;
+
+/// What the binlog reader knows about the **source's** clock: the two timestamps the freshness
+/// figure is computed from, plus how the engine came to know the source's clock (review O-01,
+/// ruling 1: "N seconds behind the source" has to hold during a backlog, not only while the
+/// source is idle). Both are the source's own clock — a common-header timestamp and the
+/// source's `UNIX_TIMESTAMP()` — so no host clock and no clock skew enters the number, and an
+/// idle source gives exactly 0.
+///
+/// Cost (owner rule): three integer stores, and only on the rows events of tables a view reads
+/// in [`Engine::on_item`] (the header ts is a field the reader has already parsed), no
+/// allocation, and nothing on every other event; `offset` costs one statement per (re)connect
+/// and per housekeeping tick, never per event.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SourceClock {
+    /// Header ts of the newest change to a table a view reads that this connection has seen
+    /// (`BinlogReader::event_ts` at the routed [`Item::Rows`] in [`Engine::on_item`]); 0:
+    /// nothing read yet. The engine's own pen (its meta and materialized tables) and the
+    /// shape-only events are not a view's business and do not move it. A view that has applied
+    /// this much is caught up with the source.
+    fed_ts: u64,
+    /// Header ts of the *first* change to a table a view reads that this connection has read:
+    /// the oldest change the views may still be missing. A view that has applied nothing since
+    /// the process started (`Slot::applied_ts` 0) is measured against it, so an engine restarted
+    /// over a gap reports the length of the gap rather than the age of the epoch. 0: this
+    /// connection has read nothing.
+    gap_ts: u64,
+    /// The last stamp was a heartbeat (the head-moving stamps are the rows of tables a view
+    /// reads in [`Engine::on_item`]). Only a heartbeat whose payload position is the position
+    /// the views have applied to calls the stream at the head: the server drains its socket to
+    /// the client at once and then heartbeats — a backlog can still sit in the read buffer —
+    /// so the position, not the event type, is what proves the stream caught up with the
+    /// source's binlog.
+    at_head: bool,
+    /// When the server last said its dump was empty (a heartbeat arrived), on the source's
+    /// clock — whether or not that heartbeat proved the stream at the head. A view that has
+    /// applied nothing this connection (and so has no `gap_ts` to age against yet) is measured
+    /// from here, so a stream proven behind before its first routed change reads a number
+    /// growing from the last heartbeat, not the age of the epoch.
+    head_ts: u64,
+    /// The reader is connected and able to deliver: false while reconnecting, and while binlog
+    /// reading is held by a build's byte budget (`hold_for_builds`) — a source that keeps
+    /// writing while nothing is read is a growing lag, not a growing head.
+    reading: bool,
+    /// The queue a flush left draining still holds events the views have not been handed
+    /// (`Drained`): read, so the source is ahead of the views, and not yet counted as fed.
+    pending_read: bool,
+    /// `source UNIX_TIMESTAMP() − local UNIX now`, asked at connect and at the housekeeping
+    /// tick: [`Self::now`] is the source's clock between two of those questions.
+    offset: i64,
+}
+
+/// Binlog reads queued while a flush ran (see `Engine::flush_draining`), each with its
+/// approximate memory, and their running total.
+struct Drained {
+    queue: VecDeque<(Read, usize)>,
+    bytes: usize,
+    /// Binlog file the oldest queued events were read from (None while the queue is empty).
+    file: Option<String>,
+    /// The queue's byte budget (`Config::mem.drain_max_bytes`), carried so the two bounds are
+    /// read from the queue itself on the hot path.
+    max_bytes: usize,
+}
+
+// ------------------------------------------------------------------------------------ leadership
+//
+// The lock that says which instance of this schema is the active one lives on a connection of its
+// own and is beaten by the task below — not by the binlog loop, which a swap waiting its
+// `lock_wait_timeout` or a catch-up batch can occupy for longer than the lease (review A-06,
+// condition 2), and not per binlog event: the cost is one tiny statement per instance per
+// `LAZYVIEW_LOCK_HEARTBEAT_MS` (~0.2 QPS at the default), whatever the event rate.
+
+/// What this instance's own lock task knows about its leadership. Read through a
+/// [`watch`]: a gate pays an atomic read, a clock read and no round-trip, so checking it can never
+/// become work on the event path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaderState {
+    /// The lock session answered its last beat and holds the named lock: this instance is the
+    /// active one — until `until`, two periods after that answer ([`proof_window`]). Past it the
+    /// gates read this as `Uncertain` on their own clock, before the lock task has said anything:
+    /// a process that was frozen (`SIGSTOP`, a paused VM, a host whose plug was pulled) wakes with
+    /// every task runnable at once, and a flush that runs before the lock task would otherwise
+    /// start on a proof older than the lease another instance has taken the lock on (#472).
+    Active { until: tokio::time::Instant },
+    /// No beat has been answered for `2 x LAZYVIEW_LOCK_HEARTBEAT_MS`, so the lease this instance's
+    /// lock lives on may be running out and another instance may take the lock at any moment
+    /// (lv-super ruling 1, 2026-11-16). It closes the same gates as `Fenced` — no *new* write
+    /// starts here — but it is not a verdict: the beat that answers, or the rejoin that confirms
+    /// the same epoch, brings this back to `Active`, and the writes already dispatched are ended
+    /// through the zombie fence at once rather than left to run to `LAZYVIEW_TARGET_TIMEOUT_MS`.
+    Uncertain,
+    /// Another session holds the lock, or the fencing epoch moved while our session was away:
+    /// this instance is the replaced one. `why` names the epochs for the log and the fatal error.
+    Fenced(String),
+}
+
+/// What one beat of the lock session said.
+enum Beat {
+    /// The session answered and still holds the lock.
+    Held,
+    /// The session answered: some other session holds the lock now. `why` says what the backend
+    /// knows (the two epochs), for the WARN and the engine's fatal error.
+    Taken(String),
+}
+
+/// [`coord::LockSession`] seen as the two calls the beat task makes, for any lock backend: the
+/// MySQL named lock today, the control store's PostgreSQL advisory lock (`open_control_store`)
+/// once it is wired in. Generic so that every backend's session is beaten by [`run_lock_beat`],
+/// the one driver, and keeps its rules — the lock goes at the engine's `stop`, never at the
+/// shutdown signal, and a panic in the beat closes the gates and ends the writes before the
+/// session goes (#438, #444). A second driver for a second backend is where those would be lost.
+struct LockSessionBeat<B: coord::LockBackend = coord::MysqlLock> {
+    session: coord::LockSession<B>,
+    instance_id: String,
+    /// For the fenced message: what this instance believed when it took the lock.
+    epoch: u64,
+    lock_name: String,
+}
+
+/// The writes this instance can have in flight, as the lock task sees them: the refresh supervisor's,
+/// when it runs one. `LAZYVIEW_SUPERVISOR=off` issues no write ops, so there is nothing to end.
+/// An enum over a `dyn WriteFence` because the trait's method returns a future, and a task that
+/// beats on a bounded statement of its own has no business paying a vtable for it.
+enum Writes {
+    Supervised(Arc<Supervisor>),
+    None,
+}
+
+/// The same leadership state, seen by the refresh supervisor's write ops
+/// ([`supervisor::LeaderGate`]): one `watch` borrow and one clock read per write op, so the gate
+/// that keeps a replaced — or no-longer-provable — instance off the targets costs nothing else.
+struct LeaderWriteGate {
+    state: watch::Receiver<LeaderState>,
+}
+
+/// The engine's end of the lock task: dropping it — which happens with the engine — stops the
+/// task, and the task taking its session with it closes that connection, so the named lock is
+/// released at once instead of after the lease.
+struct LockTask {
+    stop: Option<watch::Sender<bool>>,
+}
+
+/// Result of [`Engine::refresh`].
+#[derive(Default)]
+struct Refreshed {
+    /// Units refreshed (for targets that missed them).
+    units: UnitSet,
+    /// Partial unit keys refreshed, per set (likewise).
+    partial: Vec<UnitSet>,
+    /// Global view recomputed.
+    all: bool,
+    /// Targets whose writes failed.
+    failed: Vec<(String, anyhow::Error)>,
+    /// Queries and rows written, for the view's statistics.
+    work: crate::stats::Work,
+}
+
+/// A live refresh between [`Engine::live_begin`] and [`Engine::live_end`].
+struct LiveRefresh {
+    plan: Arc<ViewPlan>,
+    layout: Layout,
+    name: String,
+    /// The changes taken from the live version (merged back if the refresh fails).
+    dirty: ViewDirty,
+    targets: Vec<String>,
+    lagging: Vec<String>,
+    recent: Lookback,
+    since: Option<Position>,
+    def_id: u64,
+    replan_pending: bool,
+    full_due: bool,
+}
+
+/// One lagging target's catch-up between [`Engine::lag_due`] and [`Engine::lag_end`] (the retry
+/// of [`Engine::retry_lag`], and of the supervised flush, which prepares it with the healthy
+/// refreshes of the same round). `kept` is the group as the lag map held it, when the retry took
+/// it out; `dirty` is what its retry writes (its kept keys, plus the units this flush gives the
+/// targets that are not behind); `p` is the prepared run, `None` until the flush prepares it.
+struct LagRetry {
+    /// The view's slot.
+    i: usize,
+    /// The claim this retry is: unique per claim ([`Engine::lag_claim_seq`]), so the fold of its
+    /// result frees only the handle this retry was started under, never a newer claim of the same
+    /// (view, target) (#391).
+    id: u64,
+    /// The target owes the WHOLE view: its catch-up is the slot's streamed build
+    /// ([`Engine::lag_build`]), so no refresh is prepared, no task is spawned and no handle is
+    /// kept for it (#265's guard R1: a single lagging target never reads the view into memory,
+    /// in either maintenance mode).
+    build: bool,
+    /// The target's name, and the view's name its state rows are kept under.
+    t: String,
+    name: String,
+    plan: Arc<ViewPlan>,
+    layout: Layout,
+    dirty: ViewDirty,
+    /// The units the group owed when the retry claimed it (a snapshot of its `dirty`): the
+    /// retry writes exactly these, and a success clears only these from the group — a flush
+    /// may have added more to it while a detached retry ran (`note_refresh`, #214).
+    claimed_units: UnitSet,
+    claimed_partial: Vec<UnitSet>,
+    claimed_all: bool,
+    look: Lookback,
+    kept: Option<Lag>,
+    p: Option<Result<PendingRefresh>>,
+}
+
+/// A supervised refresh with its lookups done (see [`Engine::prepare_refresh`]).
+#[derive(Default)]
+struct PendingRefresh {
+    /// Chunk reads and writes for the supervisor; None when no target can be written.
+    job: Option<supervisor::Job>,
+    /// The units (None: the whole view, a global aggregate).
+    units: Option<UnitSet>,
+    /// Partial unit keys, per set of the plan's partial units.
+    partial: Vec<UnitSet>,
+    global: bool,
+    /// A unit-based view refreshed as a whole (gap window, `accumulate::mark_all`): the job
+    /// reads and applies the whole view; the run clears the buffer (see `finish_refresh`).
+    whole: bool,
+    /// A global view without changes: nothing to do.
+    idle: bool,
+    rebuild: bool,
+    /// Targets that failed before the run.
+    failed: Vec<(String, anyhow::Error)>,
+    /// Lookups done so far (the run adds its reads and writes).
+    work: crate::stats::Work,
+}
+
+impl Slot {
+    /// Whether the declaration `stmt` is recorded as failed on `target`.
+    fn idx_failed_on(&self, target: &str, stmt: &str) -> bool {
+        if self.idx_failed.is_empty() {
+            return false;
+        }
+        let fp = decl_fingerprint(&self.hash, stmt);
+        self.idx_failed
+            .iter()
+            .any(|f| f.target == target && f.fingerprint == fp)
+    }
+
+    /// The declarations the view still wants on `target`: every declared index but the ones
+    /// recorded as failed there (#278, owner 2026-12-01: "forget about it").
+    fn decls_for(&self, target: &str) -> Vec<analyze::IndexDecl> {
+        self.decls
+            .iter()
+            .filter(|d| !self.idx_failed_on(target, &d.stmt))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `index` — the name a target knows the index under, the spelling the pending record
+    /// uses ([`crate::stats::PendingIndex`]) — is recorded failed on `target` (#278, the merge of
+    /// #469 and #484: a declaration is failed **or** owed, never both, so the pass that asks what a
+    /// table lacks and the pass that records a refusal meet here). The two records spell a
+    /// PostgreSQL index differently by design: the failed one names the declaration as the user
+    /// wrote it, the pending one the physical `{view}_{name}` the pass creates it under
+    /// ([`target::decls::Naming`]), so the view's prefix is allowed on either side.
+    fn idx_failed_named(&self, target: &str, index: &str) -> bool {
+        if self.idx_failed.is_empty() {
+            return false;
+        }
+        let prefix = format!("{}_", self.name);
+        self.idx_failed.iter().any(|f| {
+            f.target == target
+                && (f.index.eq_ignore_ascii_case(index)
+                    || f.index
+                        .eq_ignore_ascii_case(index.strip_prefix(prefix.as_str()).unwrap_or(index))
+                    || f.index
+                        .strip_prefix(prefix.as_str())
+                        .unwrap_or(&f.index)
+                        .eq_ignore_ascii_case(index))
+        })
+    }
+
+    /// Brings the live layout's [`mv::Layout::declared_unique`] in line with the view's
+    /// declarations: any declared UNIQUE, built, not yet built (rows with a new key must stop being
+    /// upserted before the index exists, not after) or recorded as failed. A failed one stays on
+    /// the table until the pass drops it, and a new key upserted in between overwrites the row
+    /// that holds its value (#463; measured at r2 `abad32e`: the lag retry ran between the record
+    /// and the pass). Once it is gone, a plain INSERT of a new key can only meet the row's own
+    /// key, which goes back to the upsert (`mv::insert_new_rows`).
+    fn sync_declared_unique(&mut self) {
+        let unique = self.decls.iter().any(|d| d.unique);
+        if let Some(l) = self.live.as_mut() {
+            l.layout.declared_unique = unique;
+        }
+    }
+
+    /// Forgets the record of every declaration that is gone — changed, removed, or under a view
+    /// statement that changed — so the one that replaces it gets its attempt. The targets whose
+    /// record changed are left for [`Engine::save_idx_records`].
+    fn prune_idx_failed(&mut self) {
+        if self.idx_failed.is_empty() {
+            return;
+        }
+        let current: HashSet<String> = self
+            .decls
+            .iter()
+            .map(|d| d.stmt.as_str())
+            .chain(self.decl_refused.iter().map(|r| r.stmt.as_str()))
+            .map(|stmt| decl_fingerprint(&self.hash, stmt))
+            .collect();
+        let kept = |f: &crate::stats::FailedIndex| {
+            current.contains(&f.fingerprint) && self.targets.contains(&f.target)
+        };
+        if self.idx_failed.iter().all(kept) {
+            return;
+        }
+        let mut keep = Vec::with_capacity(self.idx_failed.len());
+        for f in self.idx_failed.iter() {
+            if kept(f) {
+                keep.push(f.clone());
+            } else if self.targets.contains(&f.target) {
+                info!(view = %self.name, target = %f.target, index = %f.index,
+                      "the declaration of a failed index changed: it gets one new attempt");
+                self.idx_unsaved.insert(f.target.clone());
+            }
+        }
+        self.idx_failed = Arc::new(keep);
+    }
+
+    /// The statements the parse refused, as refusals of every target.
+    fn parse_refusals(&self) -> Vec<target::decls::Refusal> {
+        self.decl_refused
+            .iter()
+            .map(|r| target::decls::Refusal {
+                name: r.name.clone(),
+                stmts: vec![r.stmt.clone()],
+                reason: r.reason.clone(),
+            })
+            .collect()
+    }
+}
+
+/// One target of a build, with the ownership checks it needs there.
+struct BuildSpec {
+    target: String,
+    opts: target::Opts,
+    kind: target::Kind,
+    /// The target's product answer as its DSN claims it (#332): the pre-flight validation of the
+    /// declarations below runs before any connect, so the claim is the answer it has, and
+    /// [`prepare_target`] then asks the server on the connection its shadow DDL rides. Both read one
+    /// type, so the check and the statements it guards cannot disagree about what the target is.
+    srv: target::ServerInfo,
+    schema: String,
+    /// Ownership marker (table comment) of this view's tables: a table carrying it is ours
+    /// even without a state row (a crash between the swap and the state update).
+    marker: String,
+    /// Refuse if `<name>__lv_new` / `__lv_old` exist (not created by lazyview for this view).
+    check_side: bool,
+    /// Refuse if a table `<name>` exists (one lazyview did not create).
+    check_table: bool,
+    /// The view's declared secondary indexes (#278, D1): created on the shadow table before it
+    /// is filled — the one place a FULLTEXT index may be built (never a live `ALTER`), and where
+    /// an over-budget or unsupported declaration fails the build before any target DDL.
+    decls: Vec<analyze::IndexDecl>,
+    /// How those declarations are NAMED on this target (#278, E7 (c) PG): the shared names of the
+    /// views that share this target's schema, computed while the engine could still see them all.
+    naming: target::decls::Naming,
+}

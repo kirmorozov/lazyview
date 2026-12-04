@@ -1,0 +1,479 @@
+//! slots: the definition rows the engine keeps, and what arrives, retires or is dropped from them.
+use crate::accumulate::{
+    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
+    KeySet, UnitChunk, UnitSet, ViewDirty,
+};
+use crate::analyze::{self, Mode, ViewPlan};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::engine::fence::leader_holds;
+use crate::engine::indexes::index_decls;
+use crate::engine::*;
+use crate::engine::{BuildKind, Next, Slot, Version};
+use crate::lookback::Lookback;
+use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::metrics::Metrics;
+use crate::mv::{self, BuildTarget, Layout};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn, Level};
+
+impl Engine {
+    /// Earliest time a routine full rebuild of this slot may start (rebuilds of full-mode views,
+    /// or of incremental views whose affected rows are unknown, run at most once per interval).
+    /// `None`: right away (no rebuild in this run yet, e.g. a resumed view).
+    pub(super) fn full_due(&self, s: &Slot) -> Option<Instant> {
+        s.last_full.map(|t| t + self.cfg.full_refresh_interval)
+    }
+
+    /// Re-reads `_lazyview` and reconciles slots: new, changed, renamed, retargeted, removed.
+    pub(super) async fn reload_definitions(&mut self) -> Result<()> {
+        Metrics::add(&self.metrics.definition_reloads, 1);
+        let defs = meta::load_definitions(&mut self.meta, &self.defs_schema).await?;
+        let enabled: HashMap<u64, meta::DefRow> = defs
+            .into_iter()
+            .filter(|d| d.enabled)
+            .map(|d| (d.id, d))
+            .collect();
+
+        // Removed or disabled.
+        let mut i = 0;
+        while i < self.slots.len() {
+            if enabled.contains_key(&self.slots[i].def_id) {
+                i += 1;
+                continue;
+            }
+            let s = self.slots.remove(i);
+            info!(view = %s.name, "definition removed");
+            self.retire_slot(s).await;
+            self.table_ids.clear();
+        }
+
+        let defs: Vec<meta::DefRow> = enabled.values().cloned().collect();
+        self.index_definitions(&defs);
+        // Views waiting for an upstream whose definition is gone now fail (table missing).
+        let orphaned: Vec<u64> = self
+            .slots
+            .iter()
+            .filter(|s| {
+                s.waiting
+                    .as_ref()
+                    .is_some_and(|w| !self.def_names.contains_key(w))
+            })
+            .map(|s| s.def_id)
+            .collect();
+        for id in orphaned {
+            self.schedule_replan(id, false, false);
+        }
+        let mut ids: Vec<u64> = enabled.keys().copied().collect();
+        ids.sort();
+        for id in ids {
+            let d = &enabled[&id];
+            let def = d.effective_definition();
+            // The slot's hash is the hash of the view's OWN statement: a definition whose
+            // follow-up declarations changed and nothing else keeps its table, its rows and its
+            // `ready` state, and is reconciled by the index pass below instead of being rebuilt
+            // (H5 (c): the same table, no full_rebuilds movement).
+            let hash = analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def));
+            let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
+            let idx = match self.slots.iter().position(|s| s.def_id == id) {
+                Some(idx) => {
+                    // `plan`/`targets` are deliberately not taken here: the only consumer they had
+                    // was the `building` write of an owed declaration pass, and #278 PR-4 removed it
+                    // — an index pass writes no view state at all, so the reload needs nothing from
+                    // the plan (see `reconcile_declarations`).
+                    // #471: "the same view" is the same own statement (`analyze::same_body`),
+                    // not the same hash: a one-statement definition hashes whole, its `;`
+                    // included, and the statement alone once a declaration follows it.
+                    let (same, declared, name) = {
+                        let s = &self.slots[idx];
+                        (
+                            s.targets == d.targets
+                                && (s.hash == hash || analyze::same_body(&s.definition, &def)),
+                            s.decl_hash != decl_hash,
+                            s.name.clone(),
+                        )
+                    };
+                    if same {
+                        // The hash this definition has now is the view's (#471): the fingerprints
+                        // of its declarations are taken under it below, and the pass writes it on
+                        // the state rows with the declarations it converges. A row it has not
+                        // rewritten yet is still the view's at a restart (`try_resume`).
+                        if self.slots[idx].hash != hash {
+                            let s = &mut self.slots[idx];
+                            s.hash = hash.clone();
+                            s.definition = def.clone();
+                        }
+                        // #278 (D6): the declarations changed while the view's own statement did
+                        // not — a reconcile, never a rebuild.
+                        if declared {
+                            info!(view = %name, "declared index statements changed; reconciling the view's indexes online (no rebuild)");
+                            let (decls, refused, ignored) = index_decls(&def);
+                            {
+                                let s = &mut self.slots[idx];
+                                s.definition = def.clone();
+                                s.decls = decls;
+                                s.decl_refused = refused;
+                                // A changed declaration gets one new attempt (owner 2026-12-02);
+                                // the record is saved by the pass, not from here (see below).
+                                s.prune_idx_failed();
+                                s.sync_declared_unique();
+                                s.decl_hash = decl_hash.clone();
+                                s.decl_due = Some(Instant::now());
+                                s.decl_fails = 0;
+                                // H5, E5: the table is now knowingly behind its definition. The
+                                // flag says so to the pass; the row does not. What the table lacks
+                                // is the pending record, which the pass writes from the table itself
+                                // (#278 PR-4 — see the note in `reconcile_declarations`).
+                                s.decl_pending = true;
+                            }
+                            // The record the pass left behind describes the declaration set this
+                            // definition no longer has, and a definition that declares nothing now
+                            // has no pass to rewrite it: forget it here, and the next flush puts the
+                            // truth on the row. The write is deliberately not issued from the reload
+                            // — a `_lazyview_state` write from there has been measured never to
+                            // return (`lvt_idx_h5_eeynrh/engine-0.log`: `diag: reload ->
+                            // set_state(building)` is the last line the engine ever wrote).
+                            Self::forget_decl_owed(&mut self.slots[idx]);
+                            // Owner 2026-12-03: what this definition says that lazyview does not
+                            // do yet is logged once, here, and changes nothing else.
+                            self.note_ignored(idx, ignored);
+                        }
+                        if d.rebuild != self.slots[idx].rebuild_served
+                            && self.slots[idx].rebuild_asked.is_none()
+                        {
+                            info!(view = %name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
+                            self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
+                            self.slots[idx].rebuild_ack = Some(d.rebuild);
+                            // Also plans a definition again whose planning timed out.
+                            self.slots[idx].plan_timed_out = None;
+                            self.schedule_replan(id, false, false);
+                        }
+                        continue;
+                    }
+                    idx
+                }
+                None => self.new_slot(d),
+            };
+            let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
+            let (decls, refused, ignored) = index_decls(&def);
+            let s = &mut self.slots[idx];
+            if d.rebuild != s.rebuild_served && s.rebuild_asked.is_none() {
+                s.rebuild_asked = Some(self.boundary.to_position());
+                s.rebuild_ack = Some(d.rebuild);
+            }
+            s.definition = d.effective_definition();
+            // Same reason as above: a record of the declarations this definition no longer has says
+            // nothing about this one, and the pass may not run again (an emptied set has none).
+            if s.decl_hash != decl_hash {
+                Self::forget_decl_owed(s);
+            }
+            s.decls = decls;
+            s.decl_refused = refused;
+            s.decl_hash = decl_hash;
+            s.decl_due = Some(Instant::now());
+            s.decl_fails = 0;
+            s.hash = hash;
+            s.targets = d.targets.clone();
+            // A changed view statement is a new fingerprint for every declaration (its columns may
+            // have changed): each gets one new attempt with the build this change starts.
+            s.prune_idx_failed();
+            s.last_plan = None;
+            s.last_plan_head = None;
+            s.down.clear();
+            if let Ok(p) = analyze::parse_definition(&d.effective_definition()) {
+                s.wanted = analyze::referenced_tables(&p.query, &self.schema);
+                if s.live.is_none() {
+                    s.name = p.name;
+                }
+            }
+            // Owner 2026-12-03: the clauses this definition carries that lazyview reads and
+            // ignores — their one WARN each, on the read that says something the slot has not
+            // said yet.
+            self.note_ignored(idx, ignored);
+            let Some(plan) = self.plan_slot(idx, d).await else {
+                continue;
+            };
+            let name = plan.name.clone();
+            // Everything currently live (or already retiring) that the new version does not
+            // replace in place is dropped once the new version is live.
+            let mut retired = std::mem::take(&mut self.slots[idx].retired);
+            if let Some(l) = &self.slots[idx].live {
+                retired.extend(l.targets.iter().map(|t| (l.name.clone(), t.clone())));
+            }
+            retired.retain(|(n, t)| !(n == &name && d.targets.contains(t)));
+            retired.sort();
+            retired.dedup();
+            self.slots[idx].retired = retired;
+            self.slots[idx].name = name.clone();
+            if is_new {
+                info!(view = %name, "new definition");
+            } else {
+                info!(view = %name, "definition changed; building the new version online (current version stays live)");
+            }
+            self.start_next(idx, plan, name, d.targets.clone(), BuildKind::Replace)
+                .await;
+        }
+        self.rebuild_routes();
+        Ok(())
+    }
+
+    pub(super) async fn retire_slot(&mut self, s: Slot) {
+        if let Some(n) = s.next {
+            n.task.abort();
+            for t in &n.targets {
+                self.drop_shadow(t, &n.name).await;
+            }
+        }
+        let mut tables: Vec<(String, String)> = s
+            .targets
+            .iter()
+            .map(|t| (s.name.clone(), t.clone()))
+            .collect();
+        tables.extend(s.retired);
+        if let Some(l) = &s.live {
+            tables.extend(l.targets.iter().map(|t| (l.name.clone(), t.clone())));
+        }
+        tables.sort();
+        tables.dedup();
+        for (name, t) in tables {
+            if self.slots.iter().any(|o| Self::slot_uses(o, &name)) {
+                continue;
+            }
+            self.drop_owned(&name, &t).await;
+        }
+    }
+
+    pub(super) async fn drop_owned(&mut self, name: &str, target: &str) {
+        // Target DDL plus a meta write (the state row): behind the one leadership gate (lv-super
+        // ruling 1, A-06) — a replaced or not-yet-provable instance drops nothing, on a target or
+        // in the metadata; the ownership entry stays so the next Active pass still owns it.
+        if leader_holds(&self.leader_state) {
+            return;
+        }
+        let key = (name.to_string(), target.to_string());
+        if self.owned.remove(&key).is_none() {
+            if let Err(e) = meta::delete_state(&mut self.meta, name, target).await {
+                warn!("deleting state row {name}@{target}: {e:#}");
+            }
+            return;
+        }
+        if self.cfg.drop_removed {
+            if let Some(t) = self.targets.get(target) {
+                let ts = t.schema.clone();
+                match self.target_conn(target).await {
+                    Ok(c) => {
+                        if let Err(e) = c.drop_table(&ts, name, &Metrics::default()).await {
+                            warn!("dropping {name}@{target}: {e:#}");
+                        }
+                    }
+                    Err(e) => warn!("dropping {name}@{target}: {e:#}"),
+                }
+            }
+        }
+        if let Err(e) = meta::delete_state(&mut self.meta, name, target).await {
+            warn!("deleting state row {name}@{target}: {e:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::engine::build::tests::*;
+    use crate::engine::build::*;
+    use crate::engine::connect::role_dsn_tests::*;
+    use crate::engine::connect::*;
+    use crate::engine::fence::lock_task_tests::*;
+    use crate::engine::fence::*;
+    use crate::engine::flush::tests::*;
+    use crate::engine::flush::*;
+    use crate::engine::indexes::tests::*;
+    use crate::engine::indexes::*;
+    use crate::engine::lag::tests::*;
+    use crate::engine::lag::*;
+    use crate::engine::plan::tests::*;
+    use crate::engine::plan::*;
+    use crate::engine::read::tests::*;
+    use crate::engine::read::*;
+    use crate::engine::refresh::*;
+    use crate::engine::routes::tests::*;
+    use crate::engine::routes::*;
+    use crate::engine::startup::managed_service_tests::*;
+    use crate::engine::startup::*;
+    use crate::engine::state::tests::*;
+    use crate::engine::state::*;
+    use crate::engine::stream::clock_tests::*;
+    use crate::engine::stream::tests::*;
+    use crate::engine::stream::*;
+    use crate::engine::*;
+
+    /// A planned view over the star schema, for the floors a slot holds.
+    pub(crate) fn plan(sql: &str) -> ViewPlan {
+        use crate::analyze::{parse_definition, plan_block};
+        use crate::catalog::test_catalog::linked_catalog;
+
+        plan_block(&parse_definition(sql).unwrap(), "db", &linked_catalog()).unwrap()
+    }
+
+    pub(crate) fn pos(file: &str, at: u64) -> Position {
+        Position {
+            file: file.to_string(),
+            pos: at,
+        }
+    }
+
+    /// A layout that never saw a target (nothing here reads it: the floor is positions only).
+    pub(crate) fn layout() -> Layout {
+        Layout {
+            cols: Vec::new(),
+            n_visible: 0,
+            hidden: Vec::new(),
+            unit_pos: Vec::new(),
+            primary: false,
+            lineage: Vec::new(),
+            epoch: Vec::new(),
+            identity: Vec::new(),
+            partial: Vec::new(),
+            key_budget: 3072,
+            declared_unique: false,
+        }
+    }
+
+    /// The live version of a view: `frozen` is the source schema change's freeze (`replan_slot`),
+    /// `since` the oldest change its table still owes.
+    pub(crate) fn live(plan: &Arc<ViewPlan>, frozen: bool, since: Option<Position>) -> Version {
+        Version {
+            plan: plan.clone(),
+            layout: layout(),
+            name: plan.name.clone(),
+            targets: vec!["t1".to_string()],
+            dirty: ViewDirty::for_aliases(plan.aliases.len()),
+            frozen,
+            since,
+            lag: BTreeMap::new(),
+            behind: BTreeMap::new(),
+            recent: Lookback::default(),
+            catalog_head: None,
+            table_heads: HashMap::new(),
+        }
+    }
+
+    /// A version being built: `started` is the position its read ran at ([`Next::started`]),
+    /// `since` the oldest change buffered for it.
+    pub(crate) fn next(plan: &Arc<ViewPlan>, started: Position, since: Option<Position>) -> Next {
+        Next {
+            plan: plan.clone(),
+            name: plan.name.clone(),
+            targets: vec!["t1".to_string()],
+            dirty: ViewDirty::for_aliases(plan.aliases.len()),
+            generation: 1,
+            task: idle_task(),
+            done: None,
+            partial: false,
+            catch_up: false,
+            hash: "h".to_string(),
+            // #278: the declarations this build started with. It equals the slot's own
+            // `decl_hash` here, so these floor tests describe a view whose index set is
+            // already current — which is what they assert about positions, not about indexes.
+            decl_hash: "h".to_string(),
+            refused: Vec::new(),
+            swapped: HashSet::new(),
+            lock_wait: HashSet::new(),
+            started,
+            since,
+            recent: Lookback::default(),
+            routine: false,
+            swapping: false,
+            lost: None,
+            catalog_head: None,
+        }
+    }
+
+    /// A task handle for a build the test never runs: the floor reads only the positions of a
+    /// `Next`, never its task.
+    pub(crate) fn idle_task() -> JoinHandle<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime to hand a Next its task")
+            .spawn(async {})
+    }
+
+    /// A slot with these two versions and nothing else holding it back.
+    pub(crate) fn slot(live: Option<Version>, next: Option<Next>) -> Slot {
+        Slot {
+            def_id: 7,
+            name: "db.v".to_string(),
+            definition: String::new(),
+            hash: "h".to_string(),
+            targets: vec!["t1".to_string()],
+            live,
+            next,
+            error: None,
+            retired: Vec::new(),
+            last_full: None,
+            wanted: Vec::new(),
+            stale_since: None,
+            waiting: None,
+            blocked: None,
+            retry_at: None,
+            down: BTreeMap::new(),
+            last_plan: None,
+            last_plan_head: None,
+            refresh_failures: 0,
+            replan_after: false,
+            rebuild_asked: None,
+            rebuild_served: 0,
+            rebuild_ack: None,
+            plan_timed_out: None,
+            stats: crate::stats::Flush::default(),
+            applied_ts: 0,
+            // #278: this view declares nothing, so the reconcile pass has nothing to converge
+            // and `ready` never waits on an index. The floor tests below assert positions.
+            decls: Vec::new(),
+            decl_hash: "h".to_string(),
+            decl_due: None,
+            decl_fails: 0,
+            decl_pending: false,
+            decl_refused: Vec::new(),
+            decl_ignored: Vec::new(),
+            idx_failed: Arc::default(),
+            idx_unsaved: BTreeSet::new(),
+            idx_collided: BTreeSet::new(),
+            // Nothing is declared, so nothing is owed to record either (#278 PR-4).
+            decl_owed: Arc::default(),
+            decl_owed_unsaved: HashSet::default(),
+        }
+    }
+
+    pub(crate) fn server(code: u16) -> anyhow::Error {
+        anyhow::Error::new(mysql_async::Error::Server(mysql_async::ServerError {
+            code,
+            message: "test".into(),
+            state: "HY000".into(),
+        }))
+        .context("saving the binlog position")
+    }
+
+    /// A clean server restart answers 1053 to statements in its shutdown window: reconnect, do
+    /// not exit. Other server errors (lost leadership, SQL errors) stay fatal.
+    #[test]
+    pub(crate) fn server_going_away_is_a_connection_error() {
+        // The one classifier (binlog::is_transient): the going-away codes and the lock-wait /
+        // deadlock codes are transient; privilege, SQL and unknown-table errors stay fatal.
+        for code in [1053, 1927, 3169, 4031, 2006, 2013, 1205, 1213] {
+            assert!(binlog::is_transient(&server(code)), "{code}");
+        }
+        for code in [1045, 1062, 1146, 1236] {
+            assert!(!binlog::is_transient(&server(code)), "{code}");
+        }
+        let closed = anyhow::Error::new(mysql_async::Error::Driver(
+            mysql_async::DriverError::ConnectionClosed,
+        ));
+        assert!(binlog::is_transient(&closed));
+    }
+}

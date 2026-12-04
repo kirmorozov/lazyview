@@ -1,0 +1,1408 @@
+//! refreshes: one view's rows read from the source and written into the live table, whole or in part.
+use crate::accumulate::{
+    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
+    KeySet, UnitChunk, UnitSet, ViewDirty,
+};
+use crate::analyze::{self, Mode, ViewPlan};
+use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::engine::connect::{connect_retry_delay, note_target_write_err};
+use crate::engine::fence::is_leader_hold;
+use crate::engine::lag::{
+    hand_kept_keys, hand_rebuild_to_build, holds_at_read, kept_after_no_target_round,
+    owe_excluded_target, since_after_round, stale_from,
+};
+use crate::engine::startup::run;
+use crate::engine::stream::MAX_FILTER_PARAMS;
+use crate::engine::*;
+use crate::engine::{
+    BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, Refreshed, RoundDebt,
+};
+use crate::lookback::Lookback;
+use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::metrics::Metrics;
+use crate::mv::{self, BuildTarget, Layout};
+use crate::otel;
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::supervisor::{self, Supervisor};
+use crate::target;
+use anyhow::{anyhow, bail, Context, Result};
+use mysql_async::prelude::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn, Level};
+
+/// Consecutive failed refreshes of a live view after which its state rows show the error (it is
+/// retried with backoff all the same, never re-planned or rebuilt).
+pub(super) const REFRESH_ERROR_SHOWN_AFTER: u32 = 3;
+
+impl Engine {
+    /// Shows (`Some`) or clears (`None`) the error of a live view whose refreshes keep failing, in
+    /// `last_error` of its `ready` state rows (state and `refreshed_at` stay as they are).
+    pub(super) async fn show_refresh_error(&mut self, i: usize, err: Option<&str>) {
+        let Some(l) = self.slots[i].live.as_ref() else {
+            return;
+        };
+        let (name, targets) = (l.name.clone(), l.targets.clone());
+        for t in &targets {
+            if let Err(e) = meta::set_last_error(&mut self.meta, &name, t, err).await {
+                warn!("writing _lazyview_state.last_error of {name}@{t}: {e:#}");
+            }
+            if let Some(st) = self.shown.get_mut(&(name.clone(), t.clone())) {
+                if st.state == "ready" {
+                    st.error = err.map(str::to_string);
+                }
+            }
+        }
+    }
+
+    /// The view could not be built or kept on target `t`: state `error` there, retried with
+    /// backoff by a partial build while the other targets stay maintained.
+    pub(super) async fn target_down(
+        &mut self,
+        i: usize,
+        name: &str,
+        t: &str,
+        plan: Option<&ViewPlan>,
+        e: &anyhow::Error,
+    ) {
+        let s = &mut self.slots[i];
+        let d = s.down.entry(t.to_string()).or_insert(Down {
+            failures: 0,
+            retry_at: Instant::now(),
+        });
+        d.failures += 1;
+        let delay = connect_retry_delay(d.failures);
+        d.retry_at = Instant::now() + delay;
+        let msg = format!("{e:#}");
+        warn!(view = %name, target = %t, "{msg}; retrying in {delay:?}");
+        let (id, hash) = (s.def_id, s.hash.clone());
+        // A swap that only spent its own bounded wait on the table's metadata lock is transient
+        // contention, not a build failure (guard R1 on #254, lv-super's note): the row keeps the
+        // state a view has while it is being built and names the reason in `last_error`, until
+        // it swaps or gives up for good. `error` tells an operator to act (and the stall alerts
+        // key on it), so it stays for the failures that are real. The retry below is what gets
+        // this view swapped: the next build, or the re-arm in `finish_next`.
+        let state = if target::is_lock_wait_timeout(e) {
+            "building"
+        } else {
+            "error"
+        };
+        self.set_state(name, t, id, &hash, plan, state, Some(&msg))
+            .await;
+    }
+
+    /// Retries the targets a view could not be built on at all (their table is built there by a
+    /// partial build). A target that was maintained and went down keeps its keys in `Lag` and is
+    /// caught up by `retry_lag` instead.
+    pub(super) async fn retry_down(&mut self) {
+        let now = Instant::now();
+        for i in 0..self.slots.len() {
+            let s = &self.slots[i];
+            if s.next.is_some() || s.waiting.is_some() || self.replan.contains_key(&s.def_id) {
+                continue;
+            }
+            let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
+                continue;
+            };
+            let due: Vec<String> = s
+                .down
+                .iter()
+                .filter(|(t, d)| {
+                    d.retry_at <= now && s.targets.contains(t) && !l.lag.contains_key(t.as_str())
+                })
+                .map(|(t, _)| t.clone())
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            let (plan, name) = (l.plan.clone(), l.name.clone());
+            self.start_next(i, plan, name, due, BuildKind::Rejoin).await;
+        }
+    }
+
+    /// A build or swap of `next` failed: keep the live version serving and maintained, and
+    /// retry the build with backoff (so a short target/DB outage never freezes a view forever).
+    /// The retry is the re-plan: nothing else may start a rebuild of this view before it.
+    pub(super) async fn next_failed(&mut self, i: usize, n: Next, e: anyhow::Error) {
+        for t in &n.targets {
+            if !n.swapped.contains(t) {
+                self.drop_shadow(t, &n.name).await;
+            }
+        }
+        let def_id = self.slots[i].def_id;
+        // Whether this build held the floor at its read (`building_floor`), judged before the live
+        // version takes anything back.
+        let held = holds_at_read(self.slots[i].live.as_ref(), &n);
+        if let Some(l) = self.slots[i].live.as_mut() {
+            // Changes buffered for the failed version also concern the live one.
+            if Arc::ptr_eq(&l.plan, &n.plan) || matches!(l.plan.mode, Mode::Full(_)) {
+                let mut incoming = n.dirty;
+                if matches!(l.plan.mode, Mode::Full(_)) {
+                    incoming.all = true;
+                }
+                l.take_back(incoming, n.since);
+            }
+        }
+        if n.partial {
+            // Only some targets of an otherwise live view: those are retried on their own.
+            let plan = n.plan.clone();
+            for t in &n.targets {
+                if !self.lag_after_build_fail(i, t, &plan) {
+                    self.target_down(i, &n.name, t, Some(&plan), &e).await;
+                }
+            }
+            self.rebuild_routes();
+            return;
+        }
+        let frozen = self.slots[i]
+            .live
+            .as_ref()
+            .map(|l| l.frozen)
+            .unwrap_or(false);
+        self.rebuild_routes();
+        // A swap that only spent its bounded wait on a table's metadata lock is transient (guard
+        // R1 on #254): the row says `building` with the reason, not `error`. So is a build this
+        // instance was not allowed to run: the leadership gate held it, which says nothing about the
+        // view and nothing about the peer, and the row must not read `error` while another instance
+        // is maintaining the very same view happily.
+        if target::is_lock_wait_timeout(&e) || is_leader_hold(&e) {
+            // The retry is what this view is still waiting for, so the floor the failed build held
+            // at its read stays where it was until a build started at or after it swaps in
+            // (`finish_next` releases `stale_since`). Without the pin a failed first build left the
+            // slot with neither a live version nor a build in flight, so nothing held `applied()`
+            // or the saved position for it: both ran to the head while the view had no table
+            // (#362). One position compare per failed build, never per binlog event.
+            if held {
+                stale_from(&mut self.slots[i].stale_since, Some(n.started.clone()));
+            }
+            self.slot_building(i, &e).await;
+        } else {
+            self.slot_error(i, &e).await;
+        }
+        self.schedule_replan(def_id, frozen, true);
+    }
+
+    pub(super) async fn refresh_live(&mut self, i: usize) {
+        // The sequential path (`LAZYVIEW_SUPERVISOR=off`): nothing else of this slot is running,
+        // so its lagging targets are retried here, ahead of the healthy writes. The supervised
+        // flush runs the same retries beside those writes instead (`refresh_all_live`). A swap
+        // in progress keeps its changes (see `live_begin`), and with them its retries.
+        if !self.slots[i].next.as_ref().is_some_and(|n| n.swapping) {
+            self.retry_lag(i).await;
+        }
+        let Some(mut st) = self.live_begin(i).await else {
+            return;
+        };
+        let mut otel_refresh = self.otel_refresh_span(i, &st);
+        let r = self
+            .refresh(
+                &st.plan,
+                &st.layout,
+                &mut st.dirty,
+                &st.targets,
+                &st.name,
+                &mut st.recent,
+                st.since.as_ref(),
+            )
+            .await;
+        if let Some(s) = otel_refresh.as_mut() {
+            match &r {
+                Ok(x) if x.failed.is_empty() => s.ok(),
+                Ok(_) => s.fail("target"),
+                Err(_) => s.fail("refresh"),
+            }
+        }
+        self.live_end(i, st, r).await;
+    }
+
+    /// What [`Self::refresh_live`] does before the refresh: full-mode views (rebuilt instead) and
+    /// the changes to apply, on the targets that are not behind (a lagging target, including one
+    /// whose retry this flush is running, is not written here — see `lag_due`). The lagging
+    /// targets themselves are the caller's step (`retry_lag`, `refresh_all_live`).
+    /// None: nothing to refresh now.
+    pub(super) async fn live_begin(&mut self, i: usize) -> Option<LiveRefresh> {
+        // A routine rebuild is being swapped in: changes wait for it (see `finish_next`).
+        if self.slots[i].next.as_ref().is_some_and(|n| n.swapping) {
+            return None;
+        }
+        let def_id = self.slots[i].def_id;
+        let replan_pending = self.replan.contains_key(&def_id);
+        let backing_off = self.slots[i].retry_at.is_some_and(|t| t > Instant::now());
+        let now = Instant::now();
+        let full_due = self.full_due(&self.slots[i]).is_none_or(|t| t <= now);
+        let s = &mut self.slots[i];
+        let l = s.live.as_mut()?;
+        if l.frozen || l.dirty.is_empty() || backing_off {
+            return None;
+        }
+        let dirty = l.dirty.take();
+        let (plan, layout, name) = (l.plan.clone(), l.layout.clone(), l.name.clone());
+        // C-01 (#7), R1: this round IS the re-read a refused row image was answered with, so
+        // the latch of every table it reads opens again: rows refused from here on are changes
+        // this read did not see and earn their own decision (see [`ImageRefusals::release`]).
+        // Free while nothing is refused — the map is empty; never per binlog event.
+        self.image_refusals.release(&plan);
+        // Two kinds of excluded target, and they are not alike. `lag` holds the ones whose WRITES
+        // failed: the round must not hand them another connection. `behind` holds the ones that
+        // answered every write they were given and are only slow against the byte budget; they are
+        // excluded so the lag path can pull them along with the changes they missed. That exclusion
+        // is right only while another route exists. When it would leave the round with nobody to
+        // write to, they ARE the round's targets (main's behaviour, which converged): this path is
+        // their only delivery route, and with one dead peer and a tight budget they would otherwise
+        // sit out every round of the run — measured on `chaos_tgt_blackhole_during_flush` (percona84):
+        // the Full-mode view `w_union_kinds` had no eligible target on any round after the fault, so
+        // it was never rebuilt again and its healthy targets froze 129 rows behind the oracle.
+        let hard: Vec<String> = l.lag.keys().cloned().collect();
+        let behind: Vec<String> = l.behind.keys().cloned().collect();
+        let mut excluded: Vec<String> = hard.clone();
+        excluded.extend(behind.iter().cloned());
+        let mut lagging = excluded.clone();
+        let mut targets: Vec<String> = l
+            .targets
+            .iter()
+            .filter(|t| !lagging.contains(t))
+            .cloned()
+            .collect();
+        if targets.is_empty() && !behind.is_empty() {
+            lagging = hard;
+            targets = l
+                .targets
+                .iter()
+                .filter(|t| !lagging.contains(t))
+                .cloned()
+                .collect();
+        }
+        // #214 (target isolation): with no eligible target there is nothing to write AND no target
+        // holding current rows to read the materialized table from — [`Self::read_materialized`]
+        // reads the write set (`source` first, they hold the same rows), so an empty set only bought
+        // a failing round: "reading the materialized table: no target answered", retried under
+        // [`crate::supervisor::Policy::STATEMENTS`], with the buffer above gone along with the error.
+        // Nor may the changes stay in the buffer: only a successful flush clears it, so with every
+        // target's writes failing (the case left here, the fallback above having kept the healthy
+        // ones in) the buffer grew forever while its rows reached the survivors only as re-fed
+        // claims. What a flush would have owed them, it owes them HERE: the taken buffer becomes
+        // their owed set, the entries are what `lag_end` writes and `floor_pins_of` pins into the saved
+        // position, and the buffer is cleared as a flush clears it. Cost (guard R3): one set feed
+        // per excluded target per round that carries something — never per binlog event.
+        if targets.is_empty() {
+            let carries = dirty.rebuild
+                || !dirty.units.is_empty()
+                || !dirty.partial.iter().all(UnitSet::is_empty)
+                || dirty.all;
+            if carries {
+                let floor = l
+                    .since
+                    .clone()
+                    .unwrap_or_else(|| self.boundary.to_position());
+                // What this round owed the targets it did not write to. The whole-view case is the
+                // one `all` is kept for: what a re-derive changes is not knowable per key, so the
+                // owed set cannot be listed (lv-super ruling 2026-11-22 keeps `all` for the
+                // genuinely unknowable debt only, documented at each site: here, in the Full branch
+                // below, and in [`Self::lag_after_build_fail`]). `posted: true` because this round's
+                // changes are the #214 case: a claimed retry's read can predate them. A target the
+                // bound released is passed over by [`owe_excluded_target`] — see [`hand_kept_keys`]
+                // for why.
+                let debt = if dirty.rebuild {
+                    RoundDebt::WholeView { posted: true }
+                } else {
+                    // `dirty.all` here is a whole-view debt the engine cannot list per key either
+                    // (a cascade gap window, an XA COMMIT the reader never saw, a change no trace
+                    // could follow): owed as `all`, caught up the same streamed way.
+                    RoundDebt::Units {
+                        units: &dirty.units,
+                        partial: &dirty.partial,
+                        all: dirty.all,
+                    }
+                };
+                for t in &lagging {
+                    l.behind.remove(t.as_str());
+                    owe_excluded_target(l, t, &debt, &floor, now);
+                }
+                // #214 (regression this PR must not ship with, found on
+                // `chaos_tgt_bandwidth_starvation`, percona84, seed 475028141089): only the half the
+                // owed sets can NAME goes into them. `images`, `marks` and `holds` are BASE-ROW keys,
+                // not units — their units exist only after a lookup against the materialized table
+                // (`prepare_refresh`'s `lookups` / `presence_lookups`), and a round with no eligible
+                // target has nobody to read that from. Dropping them loses the DELETE half of the
+                // change on EVERY target at once: the oracle reported `w_item_entity_grp` 267 / 272
+                // with `0 row(s) missing, 5 unexpected`, the same five rows (all `total_qty='0.103'`)
+                // wrong on `source` and on `t1` — a write set that missed them would be wrong on one
+                // target only, so the loss is upstream of the write set, in the taken buffer. Main
+                // converges on that seed: there the empty write set made the MV read fail and
+                // `live_end`'s error arm merged the whole buffer back. So the keys no owed set can
+                // carry stay buffered until a round has a target to read them from; the units above
+                // are owed either way, and delivering a unit twice is idempotent (a unit write
+                // deletes then inserts). Cost: these three fields live in the buffer instead of being
+                // dropped, which is main's lifetime for them.
+                // What the round leaves in the slot is [`kept_after_no_target_round`]: a rebuild
+                // round keeps its whole buffer (its view's maintenance lives there) and a units round
+                // keeps only the base-row keys no owed set can name, and in both cases the whole-view
+                // flag goes with a Full-mode plan only — guard R1, the owner's memory rule of
+                // 2026-11-26, so an Incremental view's owed rebuild is paid by the slot's streamed
+                // build and never by `refresh`'s in-memory `dirty.all` arm. `ViewDirty::merge` folds
+                // `rebuild` and `all` in, so the flags need no second setting here.
+                l.dirty.merge(kept_after_no_target_round(
+                    dirty,
+                    matches!(plan.mode, Mode::Full(_)),
+                ));
+            } else {
+                // Nothing owed (the usual round of a quiescing schema): keep it for the round
+                // that has a target to write to.
+                l.dirty = dirty;
+            }
+            // The same rule as at the end of a round ([`since_after_round`]), because this arm
+            // emptied the buffer too: its units went into the owed sets above, which carry their
+            // own `since` (the `floor` fed to `Lag`), and what stays in the buffer is only the
+            // base-row keys no owed set can name. With nothing left buffered, the version has no
+            // replay position: it is the owed sets that hold the floor now (`FloorPin::Lag`). A
+            // `Some` left here is a duplicate pin of a debt the entries already hold — and once the
+            // target catches up and its entry goes, it is a pin of NOTHING: `live_begin` starts no
+            // round of an empty buffer, so nothing clears it, and the reported position stands
+            // still for the rest of the run. That is the freeze of
+            // `chaos_tgt_bandwidth_starvation` (witness: `owed=[] behind=[] buffered(all zero)
+            // since=binlog.000003:3820537`, the reader 130 KB ahead).
+            l.since = since_after_round(&l.dirty, l.since.take());
+            return None;
+        }
+        if let Mode::Full(_) = plan.mode {
+            // Rebuild into a shadow; at most one rebuild runs and at most one is pending. Changes
+            // during a running build mark it for one more rebuild; a pending re-plan (a retry
+            // with backoff) rebuilds instead.
+            //
+            // The floor needs no pin here (#507): every arm returns before `live_end`, so the
+            // version keeps its `since` while its table misses the changes the rebuild answers.
+            // Only the swap of a whole build replaces that version, and the build's read shows
+            // those changes; what came after the read travels in `n.dirty` with `n.since` and
+            // becomes the new version's buffer and position. A partial build's swap keeps this
+            // version and hands it the `all` flag back with `n.since` (`finish_next`), as a failed
+            // or dropped build does (`take_back`).
+            let live_since = l.since.clone();
+            if let Some(n) = s.next.as_mut() {
+                n.dirty.all = true;
+                if let Some(p) = live_since {
+                    n.since.get_or_insert(p);
+                }
+            } else if full_due && !replan_pending {
+                // #214: as on the unit path above, targets that are behind are not written
+                // here. Rebuilding onto a black-holed target would hold the next rebuild for
+                // its connect timeout and answer its lag with repeated full rebuilds
+                // (`retry_down`); a down target only lags — its own whole-view refresh in
+                // `lag_due`/`lag_end` catches it up when it answers. If every target is
+                // behind, those refreshes alone carry the view and nothing rebuilds.
+                let all: Vec<String> = l
+                    .targets
+                    .iter()
+                    .filter(|t| !lagging.contains(t))
+                    .cloned()
+                    .collect();
+                if all.is_empty() {
+                    l.dirty.all = true;
+                    return None;
+                }
+                // #214 (target isolation): the targets this rebuild excludes are not written by
+                // it, and what a whole-view rebuild changes is not knowable per key — the rows
+                // are whatever the re-derive produces, so no key list is cheaper than the view.
+                // Their owed set is the view itself: `all: true`, the one case the ruling of
+                // 2026-11-22 leaves it (the same reasoning as `lag_after_build_fail`). Its
+                // catch-up is [`Self::lag_build`] — the slot's streamed build (`start_next` →
+                // `mv::fill`, a batch at a time into `<name>__lv_new`, then the swap) — never the
+                // in-memory `dirty.all` arm of a refresh (guard R1, owner rule 2026-11-26).
+                // Without this record the buffer went to the version being built while the
+                // excluded target kept rows the engine's own diff believed current: after the
+                // black-holed `t1` failed one build, `w_union_kinds` on the HEALTHY targets of
+                // `chaos_tgt_blackhole_during_flush` (mysql80) stopped gaining rows for the rest
+                // of the run. Cost (guard R3): one entry per excluded target per rebuild.
+                // `posted: false`, because no claim of theirs is reading the sources while this
+                // rebuild runs: they are simply not in it. A target the bound released is passed
+                // over by [`owe_excluded_target`] — see [`hand_kept_keys`] for why.
+                let debt = RoundDebt::WholeView { posted: false };
+                let since = live_since
+                    .clone()
+                    .unwrap_or_else(|| self.boundary.to_position());
+                for t in &lagging {
+                    l.behind.remove(t.as_str());
+                    owe_excluded_target(l, t, &debt, &since, now);
+                }
+                self.start_next(i, plan, name, all, BuildKind::Replace)
+                    .await;
+            } else {
+                // Not due yet: stay stale until the next refresh slot (see flush_deadline).
+                l.dirty.all = true;
+            }
+            return None;
+        }
+        let recent = std::mem::take(&mut l.recent);
+        let since = l.since.clone();
+        Some(LiveRefresh {
+            plan,
+            layout,
+            name,
+            dirty,
+            targets,
+            lagging,
+            recent,
+            since,
+            def_id,
+            replan_pending,
+            full_due,
+        })
+    }
+
+    /// After a successful refresh of slot `i`'s live version (from `live_end`; executor (a) too): targets whose
+    /// writes failed start lagging at `floor` and get the refreshed units later, lagging targets get them too,
+    /// and the view's statistics count the refresh. A target flagged behind (see
+    /// [`Self::mark_behind_targets`]) gets its lag entry here, as one of the `lagging`. The
+    /// targets this refresh wrote are recorded in [`Engine::flush_wrote`] for the behind check.
+    /// Hands the units a refresh carried to the targets of that view that were not written: the
+    /// ones this refresh failed on and the ones `lagging` names, so a refresh after the target came
+    /// back finds the whole set it is owed. A target the bound reported `shed` is passed over — see
+    /// [`hand_kept_keys`], which is where that rule lives and where its test is.
+    pub(super) fn note_refresh(
+        &mut self,
+        i: usize,
+        name: &str,
+        r: Refreshed,
+        lagging: &[String],
+        floor: Position,
+        targets: &[String],
+    ) {
+        // #278 (owner 2026-12-01: "a later violation drops the index"): a write a declared UNIQUE
+        // refused is noted, not judged — a unique value can move between rows of two chunks of
+        // this flush, and the target's retry after the flush is where a collision is real
+        // (`lag_end`). A target written cleanly starts its count again. Asked per failed write.
+        let collided: Vec<(String, String)> = r
+            .failed
+            .iter()
+            .filter_map(|(t, e)| {
+                self.declared_collision(i, t, e)
+                    .map(|(p, _)| (t.clone(), p))
+            })
+            .collect();
+        let unread = self.take_replay_unread(name);
+        let s = &mut self.slots[i];
+        if !s.idx_collided.is_empty() {
+            s.idx_collided
+                .retain(|(t, _)| !targets.contains(t) || r.failed.iter().any(|(f, _)| f == t));
+        }
+        s.idx_collided.extend(collided);
+        let Some(l) = s.live.as_mut() else {
+            return;
+        };
+        self.flush_wrote.push((i, targets.to_vec()));
+        // Targets that missed this refresh (or earlier ones) get the units later.
+        for (t, e) in &r.failed {
+            note_target_write_err(&self.targets, &self.metrics, t, e);
+            warn!(view = %name, target = %t, "write failed: {e:#}; retrying");
+            l.behind.remove(t.as_str());
+            l.lag.entry(t.clone()).or_insert(Lag {
+                units: UnitSet::default(),
+                partial: Vec::new(),
+                all: false,
+                since: floor.clone(),
+                failures: 1,
+                retry_at: Instant::now() + connect_retry_delay(1),
+                down: false,
+                held_since: Instant::now(),
+                shed: false,
+                keys_shed: false,
+                posted: UnitSet::default(),
+                posted_partial: Vec::new(),
+                posted_all: false,
+            });
+        }
+        // Owed-set accounting (#214, lv-super ruling 2026-11-22): every target this refresh
+        // excluded — flagged behind by `mark_behind_targets` or already lagging — is owed
+        // exactly what this refresh carried for the targets it did write, and the record of that
+        // debt is its lag entry: the pass below feeds every excluded target the units of this
+        // refresh, and an excluded target the refresh could have written something for always
+        // ends this call holding a lag entry. The old rule created the entry only on a surviving
+        // flag (a `behind` -> `lag` transition whose flag was still there): when `lag_due` took
+        // the flag between this refresh's `live_begin` (which still excluded the target) and
+        // this fold, no entry was made and the units this refresh applied to the other targets
+        // were lost for it — the target kept rows the engine's own diff then believed current,
+        // and `lag_end` reported "caught up (group empty)" without writing anything
+        // (`chaos_tgt_blackhole_during_flush` on percona84). A target excluded by `live_begin`
+        // owes what the refresh carried, whether or not the flag still stands. From here the
+        // accounting is the one a down target gets: kept keys over the budget reported, the
+        // saved position waiting at its `since` (`floor_pins_of`), `retry_lag` catching it up and
+        // counting the catch-up.
+        //
+        // An entry is opened only for a debt that exists: a refresh that carried nothing for the
+        // view (the usual case — the stream of a quiescing schema is mostly rows no view of this
+        // one reads) leaves the behind flag where it is, for `lag_due` to resolve with the
+        // buffer beside it. Turning every such refresh into a lag entry sent a HEALTHY target out
+        // of the flush path and into a claim-read-write-fold round trip per view per target per
+        // flush, which is how the direct target of `chaos_tgt_blackhole_during_flush` spent the
+        // 90 s its oracle allows on mysql80. Cost (guard R3): one entry feed per excluded target
+        // per refresh that carried units — never per binlog event.
+        let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty) || r.all;
+        for t in lagging {
+            if !carried || l.lag.contains_key(t.as_str()) {
+                continue; // nothing to owe, or the owed group the feed below extends is there
+            }
+            l.behind.remove(t.as_str());
+            l.lag.insert(
+                t.clone(),
+                Lag {
+                    units: UnitSet::default(),
+                    partial: Vec::new(),
+                    all: false,
+                    since: floor.clone(),
+                    failures: 0,
+                    // No backoff: this target answered every write it was given, it was only
+                    // excluded from this round. The connect delay belongs to the failed path
+                    // above (a target that did not answer must not be hammered); a healthy
+                    // target made to wait it would let an unresponsive peer hold its rows
+                    // hostage (#214, the independence the black-hole tests measure).
+                    retry_at: Instant::now(),
+                    down: false,
+                    held_since: Instant::now(),
+                    shed: false,
+                    keys_shed: false,
+                    posted: UnitSet::default(),
+                    posted_partial: Vec::new(),
+                    posted_all: false,
+                },
+            );
+        }
+        // #393: a target whose rows did not answer inside the replay window owes what no key list
+        // can name — the run before may have left it behind the others, and only its own rows
+        // could say which units the replay still owes it. It is owed the whole view, the debt the
+        // bound's first stage hands a target ([`Self::lag_shed_to_build`]), paid by the same
+        // streamed catch-up build; it holds no key sets from here on.
+        let now = Instant::now();
+        for t in &unread {
+            if !owe_excluded_target(l, t, &RoundDebt::WholeView { posted: false }, &floor, now) {
+                continue;
+            }
+            if let Some(g) = l.lag.get_mut(t.as_str()) {
+                g.units = UnitSet::default();
+                g.partial.clear();
+                g.posted = UnitSet::default();
+                g.posted_partial = Vec::new();
+            }
+            warn!(view = %name, target = %t,
+                "this target's rows did not answer while the run replays changes the run before \
+                 it may have applied to the other targets only: which of its rows they touch only \
+                 its own rows can say, so it is owed the whole view, which the streamed catch-up \
+                 build fills");
+        }
+        // The kept keys change hands here, by the rule of [`hand_kept_keys`]: a target the bound
+        // reported shed is handed nothing, and every other owed entry gets this refresh's sets both
+        // as its debt and as #214's re-fed marks.
+        hand_kept_keys(l, &r, lagging);
+        s.stats.refreshed(r.units, r.partial, r.all, &r.work);
+    }
+
+    /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.
+    pub(super) async fn live_end(&mut self, i: usize, st: LiveRefresh, r: Result<Refreshed>) {
+        let LiveRefresh {
+            plan,
+            layout: _,
+            name,
+            dirty,
+            targets,
+            lagging,
+            recent,
+            since: _,
+            def_id,
+            replan_pending,
+            full_due,
+        } = st;
+        if let Some(l) = self.slots[i].live.as_mut() {
+            l.recent = recent;
+        }
+        match r {
+            Err(e) => {
+                if binlog::is_transient(&e) {
+                    self.heal_src().await;
+                }
+                // Keep the changes for the next attempt, after a backoff, however often it fails: a
+                // failed refresh never re-plans or rebuilds the view (owner rule). From the third
+                // failure in a row the state rows show the error (`show_refresh_error`).
+                let s = &mut self.slots[i];
+                if let Some(l) = s.live.as_mut() {
+                    l.dirty.merge(dirty);
+                }
+                s.refresh_failures += 1;
+                let n = s.refresh_failures;
+                // The shared backoff, READS shape with a 30 s cap and jitter (the multi-instance
+                // case: instances must not retry in lockstep).
+                let delay = supervisor::backoff(
+                    n,
+                    supervisor::Policy::READS.base,
+                    Duration::from_secs(30),
+                    true,
+                );
+                s.retry_at = Some(Instant::now() + delay);
+                Metrics::add(&self.metrics.refresh_errors, 1);
+                warn!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                if n == REFRESH_ERROR_SHOWN_AFTER {
+                    let msg = format!(
+                        "refresh failed {n} times in a row, retrying with backoff (the table is stale \
+                         meanwhile; rebuild = 1 in _lazyview re-plans the view): {e:#}"
+                    );
+                    self.show_refresh_error(i, Some(&msg)).await;
+                }
+            }
+            Ok(r) => {
+                let s = &mut self.slots[i];
+                s.retry_at = None;
+                let shown = std::mem::take(&mut s.refresh_failures) >= REFRESH_ERROR_SHOWN_AFTER;
+                if s.next.is_none() && !replan_pending {
+                    self.failures.remove(&def_id);
+                }
+                if shown {
+                    self.show_refresh_error(i, None).await;
+                }
+                self.refreshed.insert(name.clone());
+                let s = &mut self.slots[i];
+                let Some(l) = s.live.as_mut() else {
+                    return;
+                };
+                let floor = l
+                    .since
+                    .clone()
+                    .unwrap_or_else(|| self.boundary.to_position());
+                self.note_refresh(i, &name, r, &lagging, floor, &targets);
+                let s = &mut self.slots[i];
+                let Some(l) = s.live.as_mut() else {
+                    return;
+                };
+                if dirty.rebuild {
+                    let live_since = l.since.clone();
+                    if s.next.is_some() {
+                        hand_rebuild_to_build(s, live_since);
+                    } else if full_due && !replan_pending {
+                        debug!(view = %name, "affected rows unknown (cascading FK / overflow); rebuilding online");
+                        // #214 (target isolation): the targets this round excludes are not
+                        // written by the rebuild either — handed the whole list, every attempt
+                        // paid the black-holed target's connect timeout until the build failed
+                        // outright and was retried on the connect backoff, and the healthy
+                        // targets stayed two rows stale past the oracle's 90 s
+                        // (`wc_child_only` on mysql80). What the targets left out are owed for it
+                        // is recorded below, before the build starts (#391).
+                        let all: Vec<String> = l
+                            .targets
+                            .iter()
+                            .filter(|t| !lagging.contains(t))
+                            .cloned()
+                            .collect();
+                        if all.is_empty() {
+                            // Nothing to write to and no one to read the current rows from: the
+                            // flag stays, and the slot waits for the lagging targets' retry time
+                            // rather than rebuilding once per round of the loop.
+                            l.dirty.rebuild = true;
+                            self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
+                        } else {
+                            // #391: what this rebuild re-derives is not knowable per key, so a
+                            // target it leaves out owes the WHOLE view, not the units the flushes
+                            // named. The record is its lag entry's `all`, as `live_begin` makes it
+                            // for the targets its Full-mode rebuild and its no-target round leave
+                            // out, and the catch-up is the streamed build ([`Self::lag_build`]),
+                            // never a refresh that reads the view into memory (guard R1). Without
+                            // it the units retry of the target left out wrote what was named,
+                            // `lag_end` reported it caught up and readmitted it, and it kept every
+                            // row this rebuild removed from the other targets, for good (the cascade
+                            // that emptied a group in `reg_rebuild_while_a_target_lags_owes_it_the_view`).
+                            // The debt also keeps it out of the flush path until that build swaps in:
+                            // a units claim cannot fold an `all` it did not carry ([`Self::lag_subtract`]),
+                            // so the target cannot rejoin this version while its rebuild runs and then
+                            // be missing from the targets of the version the rebuild swaps in.
+                            // `posted: false`: no catch-up build of this slot reads now (its `next` is
+                            // empty, this arm's condition). A target the bound released is passed over
+                            // by [`owe_excluded_target`]. Cost (guard R3): one entry feed per target
+                            // left out, per rebuild round; nothing per binlog event.
+                            let since = live_since
+                                .clone()
+                                .unwrap_or_else(|| self.boundary.to_position());
+                            let now = Instant::now();
+                            for t in &lagging {
+                                l.behind.remove(t.as_str());
+                                owe_excluded_target(
+                                    l,
+                                    t,
+                                    &RoundDebt::WholeView { posted: false },
+                                    &since,
+                                    now,
+                                );
+                            }
+                            // The routine build holds nothing ([`building_floor`]) and `since`
+                            // is cleared below, so the slot is pinned here until that build swaps
+                            // in (it starts at the boundary, past the change, so its swap releases
+                            // the pin): the in-flight arm's rule ([`hand_rebuild_to_build`], #507).
+                            stale_from(&mut self.slots[i].stale_since, live_since);
+                            self.start_next(i, plan, name, all, BuildKind::Replace)
+                                .await;
+                        }
+                    } else {
+                        l.dirty.rebuild = true;
+                    }
+                }
+                // `Version::since` is the replay position of the **oldest change the live version
+                // still holds**: an empty buffer holds none, so it has no position. The round
+                // above applied everything its buffer carried, and each arm of the rebuild case
+                // leaves the version owing exactly one of two things — the rebuild flag on its own
+                // buffer (`l.dirty.rebuild = true`, which `is_empty` counts, so the position stays,
+                // as it must: that rebuild is still owed from that position) or a build (the one in
+                // flight, or the routine one just started), with the slot pinned at this position
+                // by `stale_since` until a build started after it swaps in (`hand_rebuild_to_build`,
+                // `stale_from`). Neither the build nor `n.since` holds that position: a routine or
+                // partial build pins nothing (`building_floor`), and `floor_pins_of` never reads
+                // `n.since` (#507). What no arm may leave is a `Some` with an empty buffer behind
+                // it, and this is the only place that can say whether the buffer was applied:
+                // `live_begin` takes the buffer when a round starts and keeps `since` set while it
+                // runs — the in-flight case, where the position MUST hold the floor back, since
+                // those changes are in neither the table nor the slot — and returns `None` for an
+                // empty one, so a `Some` left here is never cleared again: no further round of
+                // this slot ever begins, and the reported position stands still for the rest of
+                // the run while the reader reads on. That is the freeze
+                // `chaos_tgt_bandwidth_starvation` and `chaos_tgt_pg_bandwidth_starvation` print
+                // in CI as a position and nothing else (`binlog_backpressure: 0` in both dumps
+                // rules out the reader pausing), and
+                // `#265`'s R1 made it common: a lagging target's catch-up is now a build, so a
+                // round that asks for a rebuild lands while `s.next` is occupied far more often,
+                // which is the arm that hands the rebuild away and drained the buffer.
+                if let Some(l) = self.slots[i].live.as_mut() {
+                    l.since = since_after_round(&l.dirty, l.since.take());
+                }
+            }
+        }
+    }
+
+    /// One INFO line per whole-view refresh (C2, #345 #319): the view, why the whole view is
+    /// being re-read, the position the read is taken at, and whether an XA transaction is
+    /// unresolved at that moment. A source `SELECT` cannot see the rows a prepared XA transaction
+    /// still holds, so a whole-view read taken inside one comes back without them and the view is
+    /// left without them: until this line the only trace of such a refresh was the
+    /// `whole_view_refreshes` counter (`src/stats.rs`), and a counter cannot be tied to a binlog
+    /// position, which is what makes a red's log able to answer the question.
+    ///
+    /// Cost: one line per refresh, from the refresh path, never per event — the read it reports is
+    /// a full `SELECT` over the view's source, so the line is nothing next to the work it
+    /// describes. Nothing is queried for it: it reads the boundary and the XA maps the caller
+    /// already holds, and formats the one or two position texts it prints.
+    pub(super) fn log_whole_refresh(
+        &self,
+        plan: &ViewPlan,
+        table: &str,
+        dirty: &ViewDirty,
+        global: bool,
+    ) {
+        let reason = if global {
+            "a global aggregate view recomputes its one row"
+        } else if matches!(plan.mode, Mode::Full(_)) {
+            "a full-mode view re-reads its source"
+        } else if dirty.tally.xa_unknown_commits > 0 {
+            "an XA COMMIT prepared before this run: the reader never saw its rows"
+        } else if dirty.tally.cascade_gaps > 0 {
+            "a cascade gap window: the children a parent change took are not in the cache"
+        } else {
+            "changes no trace could follow (a whole-view route or a short row image)"
+        };
+        // The oldest unresolved XA transaction of the run: its start is the position a lost row's
+        // binlog position has to be compared against. `unpinned` ones are listed too — an XA that
+        // stopped holding the saved position is exactly the one that can strand a row.
+        let mut oldest: Option<&Cursor> = None;
+        if let Some((_, xa)) = &self.xa_current {
+            if xa.start.is_some() {
+                oldest = Some(&xa.start);
+            }
+        }
+        for xa in self.xa_pending.values() {
+            if xa.start.is_some() && oldest.is_none_or(|o| xa.start < *o) {
+                oldest = Some(&xa.start);
+            }
+        }
+        let read_at = self.boundary.to_position();
+        match oldest {
+            Some(c) => info!(
+                view = %plan.name, table, reason, read_at = %read_at,
+                xa_open = true, xa_start = %c,
+                "whole-view refresh: reading the source again",
+            ),
+            None => info!(
+                view = %plan.name, table, reason, read_at = %read_at, xa_open = false,
+                "whole-view refresh: reading the source again",
+            ),
+        }
+    }
+
+    /// Refreshes the units in `dirty` on table `table` of every target in `targets`. Sources are
+    /// read once per chunk and each target is written independently: one that fails is skipped
+    /// from then on and reported. `dirty` is cleared (except a pending rebuild) unless reading
+    /// the sources failed.
+    pub(super) async fn refresh(
+        &mut self,
+        plan: &Arc<ViewPlan>,
+        layout: &Layout,
+        dirty: &mut ViewDirty,
+        targets: &[String],
+        table: &str,
+        recent: &mut Lookback,
+        since: Option<&Position>,
+    ) -> Result<Refreshed> {
+        // The feed (accumulate) decided a gap window's vanished children could not be named and
+        // reported the whole-view fallback on the buffer; count it here, where the Metrics live, not
+        // in accumulate (lv-super ruling), and before the supervised dispatch so both refresh paths
+        // charge it. Taken from the buffer so a retried refresh of the same changes does not count
+        // the one decision twice.
+        Metrics::add(
+            &self.metrics.cascade_gap_mark_all,
+            std::mem::take(&mut dirty.gap_mark_all),
+        );
+        if self.sup.is_some() {
+            let mut p = self
+                .prepare_refresh(plan, layout, dirty, targets, table, recent, since, true)
+                .await?;
+            let out = run_pending(self.sup.as_ref().expect("supervised"), &mut p).await;
+            self.metrics.beat();
+            return finish_refresh(dirty, p, out);
+        }
+        let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
+        let mut work = crate::stats::Work::default();
+        // The unsupervised form of the whole-view read: `dirty.all` is exactly the two branches
+        // below (a global view without it returns without reading), so this is the once-per-
+        // refresh site for the line the supervised path logs in `prepare_refresh`.
+        if dirty.all {
+            self.log_whole_refresh(plan, table, dirty, matches!(plan.mode, Mode::Global));
+        }
+        if matches!(plan.mode, Mode::Global) {
+            if !dirty.all {
+                return Ok(Refreshed::default());
+            }
+            let fresh = self.caps.fresh_snapshot;
+            // One wait per whole-view read (PR G §3.2): the read endpoint must have applied
+            // the set the engine consumed, at the bound, before any row is read.
+            self.read_barrier().await?;
+            let rows =
+                mv::read_source(&mut self.src, plan, layout, None, &self.metrics, fresh).await?;
+            work.source_queries += 1;
+            // Converted once for the chunk and shared by every target of it (`Prepared` is
+            // immutable, `diff` only reads it), as the supervisor's chunk op does.
+            let new = mv::prepare(layout, rows);
+            Metrics::add(&self.metrics.units_refreshed, 1);
+            for t in targets {
+                match self.apply_target(t, table, layout, None, &new).await {
+                    Ok(a) => work.rows.applied(&a),
+                    Err(e) => failed.push((t.clone(), e)),
+                }
+            }
+            dirty.all = false;
+            return Ok(Refreshed {
+                units: UnitSet::default(),
+                partial: Vec::new(),
+                all: true,
+                failed,
+                work,
+            });
+        }
+        if dirty.all {
+            // A unit-based view the gap window left untraceable (`accumulate::mark_all`, #167):
+            // the children a parent delete took with it are gone from the source and the cache,
+            // so no lookup can name the units they left. The generic remedy, as the Global
+            // branch above: read the whole view once and apply it in place, which deletes the
+            // vanished rows. One read per window, at most once per view per window; a refresh,
+            // not a rebuild, and the other buffered units are subsumed by it, so the buffer
+            // clears with it.
+            //
+            // What is NOT here is a lagging target's catch-up (guard R1, owner rule 2026-11-26):
+            // these callers refresh the WHOLE live version, all of its targets at once, which is
+            // what makes reading the source once the right price. A single target behind on the
+            // same debt is caught up by the streamed build (`Self::lag_build`), and `retry_lag`
+            // and `lag_service` assert it — a `Lag` entry that still says `all` never reaches this
+            // branch, in either maintenance mode.
+            let fresh = self.caps.fresh_snapshot;
+            // One wait per whole-view read (PR G §3.2): the read endpoint must have applied
+            // the set the engine consumed, at the bound, before any row is read.
+            self.read_barrier().await?;
+            let rows =
+                mv::read_source(&mut self.src, plan, layout, None, &self.metrics, fresh).await?;
+            work.source_queries += 1;
+            // Converted once for the chunk and shared by every target of it (`Prepared` is
+            // immutable, `diff` only reads it), as the supervisor's chunk op does.
+            let new = mv::prepare(layout, rows);
+            Metrics::add(&self.metrics.units_refreshed, 1);
+            for t in targets {
+                match self.apply_target(t, table, layout, None, &new).await {
+                    Ok(a) => work.rows.applied(&a),
+                    Err(e) => failed.push((t.clone(), e)),
+                }
+            }
+            let n = dirty.images.len();
+            let rebuild = dirty.rebuild;
+            *dirty = ViewDirty {
+                images: vec![KeySet::default(); n],
+                rebuild,
+                ..Default::default()
+            };
+            return Ok(Refreshed {
+                units: UnitSet::default(),
+                partial: Vec::new(),
+                all: true,
+                failed,
+                work,
+            });
+        }
+        // `dirty` is only cleared once everything succeeded, so a failure can be retried.
+        let resolve = (
+            dirty.units.len(),
+            Metrics::get(&self.metrics.lookup_queries),
+        );
+        self.derive_pending(plan, dirty).await?;
+        let mut units = dirty.units.clone();
+        let rebuild = dirty.rebuild;
+        // The targets the lookups read (#393): `targets`, or every target of the view inside the
+        // replay window of a resumed run. Which of them did not answer is this attempt's alone.
+        self.forget_replay_unread(table);
+        let wider = self.replay_consult(table, targets);
+        let consult = wider.as_deref().unwrap_or(targets);
+        self.lookups(
+            plan,
+            layout,
+            &dirty.images,
+            (consult, table),
+            (recent, since),
+            &mut units,
+        )
+        .await?;
+        self.presence_lookups(
+            plan,
+            layout,
+            (&dirty.marks, &dirty.holds),
+            (consult, table),
+            &mut units,
+        )
+        .await?;
+        self.name_lookups(
+            plan,
+            layout,
+            &dirty.name_pending,
+            (consult, table),
+            &mut units,
+        )
+        .await?;
+        failed.extend(self.replay_unread_failed(table, targets));
+        work.ids_resolved = (units.len() - resolve.0) as u64;
+        work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
+        let partial = dirty.partial.clone();
+        Metrics::add(
+            &self.metrics.units_refreshed,
+            (units.len() + partial.iter().map(UnitSet::len).sum::<usize>()) as u64,
+        );
+        // Unit filters bind one placeholder per unit column.
+        let per = |n: usize| {
+            self.cfg
+                .query_chunk
+                .min(MAX_FILTER_PARAMS / n.max(1))
+                .max(1)
+        };
+        let mut chunks = units.chunks(per(plan.unit_exprs.len()));
+        // Partial units: each chunk recomputes every unit matching its keys.
+        for (at, keys) in plan.partial.sets.iter().zip(&partial) {
+            chunks.extend(
+                keys.chunks(per(at.len()))
+                    .into_iter()
+                    .map(|c| UnitChunk::Partial(at.clone(), Box::new(c))),
+            );
+        }
+        for chunk in chunks {
+            self.metrics.beat();
+            // One wait per chunk (PR G §3.2): the chunking is `cfg.query_chunk`, the wait is
+            // the chunk's one statement on the read connection.
+            self.read_barrier().await?;
+            let rows = mv::read_source(
+                &mut self.src,
+                plan,
+                layout,
+                Some(&chunk),
+                &self.metrics,
+                self.caps.fresh_snapshot,
+            )
+            .await?;
+            work.source_queries += 1;
+            // One conversion per chunk, shared by the chunk's targets (see `mv::apply_prepared`).
+            let new = mv::prepare(layout, rows);
+            for t in targets {
+                if failed.iter().any(|(f, _)| f == t) {
+                    continue;
+                }
+                match self
+                    .apply_target(t, table, layout, Some(&chunk), &new)
+                    .await
+                {
+                    Ok(a) => work.rows.applied(&a),
+                    Err(e) => failed.push((t.clone(), e)),
+                }
+            }
+        }
+        let n = dirty.images.len();
+        *dirty = ViewDirty {
+            images: vec![KeySet::default(); n],
+            rebuild,
+            ..Default::default()
+        };
+        Ok(Refreshed {
+            units,
+            partial,
+            all: false,
+            failed,
+            work,
+        })
+    }
+
+    /// The part of a supervised [`Self::refresh`] that needs the engine: the lookups (on the
+    /// engine's own connections) and the job for the supervisor's pools (see
+    /// `src/supervisor.rs`), run by [`run_pending`] and completed by [`finish_refresh`]. A
+    /// target without a working control connection (write limits, sql_mode) fails right away.
+    /// `connect`: the supervised healthy path makes sure of the target's control connection
+    /// first. A detached lag retry passes `false` (#214): its one target was written before,
+    /// so those settings are already in hand, and a black-holed target must not cost this tick
+    /// a connect — the supervisor's endpoint dials the write itself, on the task.
+    pub(super) async fn prepare_refresh(
+        &mut self,
+        plan: &Arc<ViewPlan>,
+        layout: &Layout,
+        dirty: &mut ViewDirty,
+        targets: &[String],
+        table: &str,
+        recent: &mut Lookback,
+        since: Option<&Position>,
+        connect: bool,
+    ) -> Result<PendingRefresh> {
+        let mut p = PendingRefresh {
+            global: matches!(plan.mode, Mode::Global),
+            rebuild: dirty.rebuild,
+            ..Default::default()
+        };
+        if p.global {
+            if !dirty.all {
+                p.idle = true;
+                return Ok(p);
+            }
+            Metrics::add(&self.metrics.units_refreshed, 1);
+        } else if dirty.all {
+            // The supervised form of the whole-view refresh of a unit-based view (see
+            // `refresh`): the read of the whole view and the in-place apply subsume every
+            // buffered unit, so no lookups run and the job has no unit filter (`units`
+            // stays None: all rows).
+            p.whole = true;
+            Metrics::add(&self.metrics.units_refreshed, 1);
+        } else {
+            // `dirty` is only cleared once everything succeeded, so a failure can be retried.
+            let resolve = (
+                dirty.units.len(),
+                Metrics::get(&self.metrics.lookup_queries),
+            );
+            self.derive_pending(plan, dirty).await?;
+            p.rebuild |= dirty.rebuild;
+            let mut units = dirty.units.clone();
+            // The targets the lookups read (#393): see the same lines in `refresh`.
+            self.forget_replay_unread(table);
+            let wider = self.replay_consult(table, targets);
+            let consult = wider.as_deref().unwrap_or(targets);
+            self.lookups(
+                plan,
+                layout,
+                &dirty.images,
+                (consult, table),
+                (recent, since),
+                &mut units,
+            )
+            .await?;
+            self.presence_lookups(
+                plan,
+                layout,
+                (&dirty.marks, &dirty.holds),
+                (consult, table),
+                &mut units,
+            )
+            .await?;
+            self.name_lookups(
+                plan,
+                layout,
+                &dirty.name_pending,
+                (consult, table),
+                &mut units,
+            )
+            .await?;
+            p.failed.extend(self.replay_unread_failed(table, targets));
+            p.work.ids_resolved = (units.len() - resolve.0) as u64;
+            p.work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
+            p.partial = dirty.partial.clone();
+            Metrics::add(
+                &self.metrics.units_refreshed,
+                (units.len() + p.partial.iter().map(UnitSet::len).sum::<usize>()) as u64,
+            );
+            p.units = Some(units);
+        }
+        let mut jobs = Vec::new();
+        for t in targets {
+            // Failed before the run: a target the replay window could not read (#393).
+            if p.failed.iter().any(|(f, _)| f == t) {
+                continue;
+            }
+            if connect {
+                if let Err(e) = self.target_conn(t).await {
+                    p.failed.push((t.clone(), e.context(format!("target {t}"))));
+                    continue;
+                }
+            }
+            let target = &self.targets[t.as_str()];
+            let (Some(write), Some(mode)) = (target.write, target.sql_mode.clone()) else {
+                p.failed.push((
+                    t.clone(),
+                    anyhow!("internal: target {t} has no write settings"),
+                ));
+                continue;
+            };
+            let (opts, schema) = (target.opts.clone(), target.schema.clone());
+            let endpoint = self
+                .sup
+                .as_ref()
+                .expect("supervised refresh")
+                .write_endpoint(t, target.kind, &opts, &mode, self.cfg.lock_wait_s);
+            jobs.push(supervisor::TargetJob {
+                name: t.clone(),
+                kind: target.kind,
+                schema,
+                write,
+                endpoint,
+            });
+        }
+        if !jobs.is_empty() {
+            p.job = Some(supervisor::Job {
+                plan: plan.clone(),
+                layout: Arc::new(layout.clone()),
+                table: table.to_string(),
+                targets: jobs,
+                // Unit filters bind one placeholder per unit column.
+                max_chunk: self
+                    .cfg
+                    .query_chunk
+                    .min(MAX_FILTER_PARAMS / plan.unit_exprs.len().max(1))
+                    .max(1),
+                timeout: self.cfg.target_timeout,
+                fresh: self.caps.fresh_snapshot,
+            });
+        }
+        // The supervised form of the whole-view read (see `log_whole_refresh`): logged here
+        // because `refresh_all_live` prepares every view's refresh before running any of them,
+        // so the line belongs with the job that is about to read. `p.whole` and `p.global` are
+        // both set only under `dirty.all`, and a refresh with no writable target reads nothing.
+        if p.job.is_some() && (p.whole || p.global) {
+            self.log_whole_refresh(plan, table, dirty, p.global);
+        }
+        self.metrics.beat();
+        Ok(p)
+    }
+
+    /// The live refreshes of every slot at once (supervised): each view's lookups in turn, then
+    /// every view's chunk reads and writes together on the shared pools, then each result. A
+    /// lagging target's retry belongs to the same round and to nothing else (#214): it is
+    /// prepared and run once every healthy target of this flush has been written, so an
+    /// unresponsive target is never ahead of, and never in the way of, the writes the others get
+    /// (it used to be retried at the head of `live_begin`, where one 10 s connect held up every
+    /// view behind it). The retries run beside each other, and its `retry_at` backoff alone
+    /// decides when it is tried again.
+    pub(super) async fn refresh_all_live(&mut self) {
+        let mut started = Vec::new();
+        // The per-view spans, in `started`'s order: opened as each view's work is prepared and
+        // ended with its result below. Supervised refreshes run concurrently, so a view's span
+        // is a child of the flush span, not of another view's.
+        let mut spans: Vec<Option<otel::Span>> = Vec::new();
+        for i in 0..self.slots.len() {
+            let Some(mut st) = self.live_begin(i).await else {
+                continue;
+            };
+            let p = self
+                .prepare_refresh(
+                    &st.plan,
+                    &st.layout,
+                    &mut st.dirty,
+                    &st.targets,
+                    &st.name,
+                    &mut st.recent,
+                    st.since.as_ref(),
+                    true,
+                )
+                .await;
+            let span = self.otel_refresh_span(i, &st);
+            started.push((i, st, p));
+            spans.push(span);
+        }
+        if !started.is_empty() {
+            let sup = self.sup.as_ref().expect("supervised refresh");
+            let outs =
+                futures_util::future::join_all(started.iter_mut().map(|(_, _, p)| async move {
+                    match p {
+                        Ok(p) => Some(run_pending(sup, p).await),
+                        Err(_) => None,
+                    }
+                }))
+                .await;
+            self.metrics.beat();
+            for (n, ((i, mut st, p), out)) in started.into_iter().zip(outs).enumerate() {
+                let r = match (p, out) {
+                    (Ok(p), Some(out)) => finish_refresh(&mut st.dirty, p, out),
+                    (Err(e), _) => Err(e),
+                    (Ok(_), None) => unreachable!("every prepared refresh ran"),
+                };
+                if let Some(Some(s)) = spans.get_mut(n) {
+                    match &r {
+                        Ok(x) if x.failed.is_empty() => s.ok(),
+                        Ok(_) => s.fail("target"),
+                        Err(_) => s.fail("refresh"),
+                    }
+                }
+                self.live_end(i, st, r).await;
+            }
+        }
+        self.lag_service().await;
+    }
+
+    /// Writes the new rows of a chunk (all rows: `None`) to `table` on target `t`. `new` is the
+    /// chunk's rows converted once by [`mv::prepare`], shared by every target of the chunk.
+    pub(super) async fn apply_target(
+        &mut self,
+        t: &str,
+        table: &str,
+        layout: &Layout,
+        chunk: Option<&UnitChunk>,
+        new: &mv::Prepared,
+    ) -> Result<mv::Applied> {
+        let ts = self.targets[t].schema.clone();
+        let metrics = self.metrics.clone();
+        let timeout = self.cfg.target_timeout;
+        // One span per batch of statements written to one target, a child of this batch's flush
+        // span. Not of a view's refresh span: under the supervisor the refreshes of several views
+        // (and several targets) run together, so a write belongs to the flush. Off: nothing built.
+        let mut otel_write = if otel::enabled() {
+            let parent = self.otel_batch;
+            let name = t.to_owned();
+            let rows = new.rows as u64;
+            Some(otel::span(otel::span::TARGET_WRITE_BATCH, |a| {
+                a.str(otel::attr::TARGET_NAME, name);
+                a.u64(otel::attr::ROWS, rows);
+                if let Some(p) = parent {
+                    a.parent_from(&p);
+                }
+            }))
+        } else {
+            None
+        };
+        if let Err(e) = self.target_conn(t).await.map(|_| ()) {
+            if let Some(s) = otel_write.as_mut() {
+                s.fail("connect");
+            }
+            return Err(e).with_context(|| format!("target {t}"));
+        }
+        let target = self.targets.get_mut(t).unwrap();
+        let (Some(c), Some(w)) = (target.conn.as_mut(), target.write) else {
+            if let Some(s) = otel_write.as_mut() {
+                s.fail("target");
+            }
+            bail!("internal: target {t} has no connection");
+        };
+        let r = match tokio::time::timeout(
+            timeout,
+            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                if let Some(s) = otel_write.as_mut() {
+                    s.fail("timeout");
+                }
+                Err(anyhow!("timed out after {timeout:?}"))
+            }
+        };
+        let r = r.map_err(|e| {
+            // Drop the connection so the next attempt reconnects.
+            self.targets.get_mut(t).unwrap().conn = None;
+            e.context(format!("target {t}"))
+        });
+        if let Some(s) = otel_write.as_mut() {
+            match &r {
+                Ok(a) => {
+                    s.set_u64(otel::attr::ROWS, a.inserted);
+                    s.set_u64(otel::attr::KEYS, a.units_changed);
+                    s.ok();
+                }
+                Err(_) => s.fail("target"),
+            }
+        }
+        r
+    }
+}
+
+/// Runs the chunk ops of a prepared refresh on the supervisor's pools.
+pub(super) async fn run_pending(
+    sup: &Supervisor,
+    p: &mut PendingRefresh,
+) -> Result<supervisor::Outcome> {
+    match p.job.take() {
+        Some(job) if !p.idle => sup.run(job, p.units.as_ref(), &p.partial).await,
+        _ => Ok(supervisor::Outcome::default()),
+    }
+}
+
+/// The result of a supervised refresh, clearing `dirty` (except a pending rebuild) once it
+/// succeeded (see [`Engine::refresh`]).
+pub(super) fn finish_refresh(
+    dirty: &mut ViewDirty,
+    p: PendingRefresh,
+    out: Result<supervisor::Outcome>,
+) -> Result<Refreshed> {
+    if p.idle {
+        return Ok(Refreshed::default());
+    }
+    let mut failed = p.failed;
+    let out = out?;
+    failed.extend(out.failed);
+    let mut work = p.work;
+    work.source_queries += out.chunks as u64;
+    work.rows = out.rows;
+    if p.global {
+        dirty.all = false;
+        return Ok(Refreshed {
+            units: UnitSet::default(),
+            partial: Vec::new(),
+            all: true,
+            failed,
+            work,
+        });
+    }
+    if p.whole {
+        // The whole-view read and apply of the run covered every buffered unit, so the
+        // buffer clears with it (a failed target is retried as a whole refresh by
+        // `retry_lag`); a pending rebuild survives, as on the unit path.
+        let n = dirty.images.len();
+        *dirty = ViewDirty {
+            images: vec![KeySet::default(); n],
+            rebuild: p.rebuild,
+            ..Default::default()
+        };
+        return Ok(Refreshed {
+            units: UnitSet::default(),
+            partial: Vec::new(),
+            all: true,
+            failed,
+            work,
+        });
+    }
+    let n = dirty.images.len();
+    *dirty = ViewDirty {
+        images: vec![KeySet::default(); n],
+        rebuild: p.rebuild,
+        ..Default::default()
+    };
+    Ok(Refreshed {
+        units: p.units.unwrap_or_default(),
+        partial: p.partial,
+        all: false,
+        failed,
+        work,
+    })
+}
