@@ -265,13 +265,13 @@ impl Engine {
         if self.cfg.drop_removed {
             if let Some(t) = self.targets.get(target) {
                 let ts = t.schema.clone();
-                match self.target_conn(target).await {
-                    Ok(c) => {
-                        if let Err(e) = c.drop_table(&ts, name, &Metrics::default()).await {
-                            warn!("dropping {name}@{target}: {e:#}");
-                        }
-                    }
-                    Err(e) => warn!("dropping {name}@{target}: {e:#}"),
+                let dropped = self
+                    .on_target(target, async |c, _| {
+                        c.drop_table(&ts, name, &Metrics::default()).await
+                    })
+                    .await;
+                if let Err(e) = dropped {
+                    warn!("dropping {name}@{target}: {e:#}");
                 }
             }
         }

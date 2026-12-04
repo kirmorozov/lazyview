@@ -135,15 +135,12 @@ impl Engine {
             (rr.endpoint.clone(), rr.ceil_s(), rr.bound_ms)
         };
         self.metrics.beat();
-        wait_for_read_position(
-            &mut self.src,
-            self.flavor,
-            target,
-            ceil_s,
-            &endpoint,
-            bound_ms,
-        )
-        .await
+        let flavor = self.flavor;
+        self.src
+            .run(async |c| {
+                wait_for_read_position(c, flavor, target, ceil_s, &endpoint, bound_ms).await
+            })
+            .await
     }
 
     /// Resolves the buffered row images to units.
@@ -200,7 +197,10 @@ impl Engine {
         }
         if plain.iter().any(|&a| fresh(a)) {
             // Every change visible to the lookups above is in the binlog before this position.
-            let until = binlog::current_position(&mut self.src).await?;
+            let until = self
+                .src
+                .run(async |c| binlog::current_position(c).await)
+                .await?;
             let from = since
                 .cloned()
                 .unwrap_or_else(|| self.boundary.to_position());
@@ -254,17 +254,20 @@ impl Engine {
                 let chunk = &rows[from..];
                 let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
                 let fresh = self.caps.fresh_snapshot;
-                let out: Vec<mysql_async::Row> =
-                    match mv::exec_source(&mut self.src, sql, params, fresh).await {
-                        Ok(out) => out,
-                        Err(e) => {
-                            dirty.derive[site].extend(rows);
-                            return Err(e.context(format!(
-                                "computing the generated values of `{}` for view `{}`",
-                                t.name, plan.name
-                            )));
-                        }
-                    };
+                let out: Vec<mysql_async::Row> = match self
+                    .src
+                    .run(async |c| mv::exec_source(c, sql, params, fresh).await)
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(e) => {
+                        dirty.derive[site].extend(rows);
+                        return Err(e.context(format!(
+                            "computing the generated values of `{}` for view `{}`",
+                            t.name, plan.name
+                        )));
+                    }
+                };
                 Metrics::add(&self.metrics.lookup_queries, 1);
                 for r in out {
                     let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
@@ -316,8 +319,10 @@ impl Engine {
         for (k, v) in holds {
             let fresh = self.caps.fresh_snapshot;
             let sql = plan.key_lookup_sql(&plan.presence[*k].holds(v));
-            let rows: Vec<mysql_async::Row> =
-                mv::exec_source(&mut self.src, sql, Vec::new(), fresh).await?;
+            let rows: Vec<mysql_async::Row> = self
+                .src
+                .run(async |c| mv::exec_source(c, sql, Vec::new(), fresh).await)
+                .await?;
             Metrics::add(&self.metrics.lookup_queries, 1);
             for r in rows {
                 units.insert(r.unwrap().into_iter().map(Datum::from_value).collect());
@@ -422,8 +427,10 @@ impl Engine {
             // New rows: the current rows that contain them.
             let (f, p) = chunk.filter(&k.exprs);
             let fresh = self.caps.fresh_snapshot;
-            let rows: Vec<mysql_async::Row> =
-                mv::exec_source(&mut self.src, plan.key_lookup_sql(&f), p, fresh).await?;
+            let rows: Vec<mysql_async::Row> = self
+                .src
+                .run(async |c| mv::exec_source(c, plan.key_lookup_sql(&f), p, fresh).await)
+                .await?;
             Metrics::add(&self.metrics.lookup_queries, 1);
             for r in rows {
                 units.insert(r.unwrap().into_iter().map(Datum::from_value).collect());
@@ -679,8 +686,10 @@ impl Engine {
                 })
                 .collect();
             let fresh = self.caps.fresh_snapshot;
-            let rows: Vec<mysql_async::Row> =
-                mv::exec_source(&mut self.src, sql, params, fresh).await?;
+            let rows: Vec<mysql_async::Row> = self
+                .src
+                .run(async |c| mv::exec_source(c, sql, params, fresh).await)
+                .await?;
             Metrics::add(&self.metrics.lookup_queries, 1);
             for r in rows {
                 let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();

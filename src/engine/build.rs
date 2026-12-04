@@ -46,12 +46,12 @@ impl Engine {
         if leader_holds(&self.leader_state) {
             return;
         }
-        let ts = self.targets[t].schema.clone();
-        if let Ok(c) = self.target_conn(t).await {
-            let _ = c
-                .drop_table(&ts, &target::shadow_name(name), &Metrics::default())
-                .await;
-        }
+        let (ts, shadow) = (self.targets[t].schema.clone(), target::shadow_name(name));
+        let _ = self
+            .on_target(t, async |c, _| {
+                c.drop_table(&ts, &shadow, &Metrics::default()).await
+            })
+            .await;
     }
 
     /// Starts building a new version in the background on `targets` (`partial`: adds them to
@@ -919,10 +919,12 @@ impl Engine {
                     .unwrap_or(false);
                 if !live_has && !self.owned.contains_key(&(n.name.clone(), t.clone())) {
                     let marker = target::marker(&n.name, self.slots[i].def_id);
-                    let exists = match self.target_conn(&t).await {
-                        Ok(c) => foreign_table(c, &ts, &n.name, &marker).await,
-                        Err(_) => false,
-                    };
+                    let exists = self
+                        .on_target(&t, async |c, _| {
+                            Ok(foreign_table(c, &ts, &n.name, &marker).await)
+                        })
+                        .await
+                        .unwrap_or(false);
                     if exists {
                         let e = anyhow!(
                             "refusing to replace `{ts}`.`{}` on target {t}: the table appeared during the build and is not managed by lazyview",

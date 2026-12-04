@@ -615,7 +615,7 @@ impl Engine {
                 };
             }
             if gtid.is_some() && !self.xa_gap_no_gtid_dump && self.flavor.is_mysql_family() {
-                let read = binlog::gtid_state(&mut self.src).await;
+                let read = self.src.run(async |c| binlog::gtid_state(c).await).await;
                 let purged_ok = match &read {
                     Ok(st) => {
                         let purged =
@@ -648,7 +648,7 @@ impl Engine {
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only.)
             if gtid.is_some() && self.flavor == Flavor::MariaDb {
-                let unnamed = match binlog::gtid_state(&mut self.src).await {
+                let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
                     Ok(st) => source::maria::dump_state_unnamed(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
@@ -1118,7 +1118,12 @@ impl Engine {
         else {
             return false;
         };
-        matches!(source::can_resume(&mut self.src, &saved).await, Ok(false))
+        matches!(
+            self.src
+                .run(async |c| source::can_resume(c, &saved).await)
+                .await,
+            Ok(false)
+        )
     }
 
     /// The resume point the stream asked for is no longer served: a lost slot. On a source
@@ -1152,7 +1157,10 @@ impl Engine {
                 );
                 self.boundary = Cursor::from_position(
                     self.flavor,
-                    &binlog::current_position(&mut self.src).await?,
+                    &self
+                        .src
+                        .run(async |c| binlog::current_position(c).await)
+                        .await?,
                 );
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
@@ -1170,10 +1178,13 @@ impl Engine {
                 // boundary and judged again by the same rule.
                 self.gtid_seed_unproven = false;
                 self.xa_gap_no_gtid_dump = false;
-                let st = binlog::gtid_state(&mut self.src).await?;
+                let st = self.src.run(async |c| binlog::gtid_state(c).await).await?;
                 if let Some(g) = st.executed.as_deref().filter(|g| !g.is_empty()) {
                     let seed = source::parse_set(self.flavor, g);
-                    let hiw = binlog::current_position(&mut self.src).await?;
+                    let hiw = self
+                        .src
+                        .run(async |c| binlog::current_position(c).await)
+                        .await?;
                     self.executed = seed;
                     self.executed_text = None;
                     self.executed_dirty = true;
@@ -2030,7 +2041,7 @@ impl Engine {
     pub(super) async fn refresh_source_clock(&mut self) {
         match self
             .src
-            .query_first::<i64, _>("SELECT UNIX_TIMESTAMP()")
+            .run(async |c| Ok(c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").await?))
             .await
         {
             Ok(Some(src_now)) if src_now > 0 => {
@@ -2063,11 +2074,11 @@ impl Engine {
             }
             self.last_stats = (Instant::now(), now);
         }
-        if self.last_src_ping.elapsed() >= Duration::from_secs(30) {
-            self.last_src_ping = Instant::now();
-            if self.src.query_drop("DO 1").await.is_err() {
-                self.heal_src().await;
-            }
+        // The query connection's ping, and its reconnect: due every `SRC_PING`, and at once when a
+        // round trip gave the connection up after a silence (#542), so the loop replaces it on its
+        // next turn. The same one clock read per turn as before.
+        if self.src.ping_due() && self.src.ping().await.is_err() {
+            self.heal_src().await;
         }
         // Freshness (review O-01): re-measure the source's clock on this cadence (one statement
         // per tick, next to the ping above, never per event), and hand the per-view counters to
