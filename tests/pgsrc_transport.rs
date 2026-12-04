@@ -124,10 +124,10 @@ async fn pgsrc_transport_streams_a_commit_and_acks_it_to_the_server() {
     let mut stream = ReplicationStream::open(&dsn, &slot, &publication, &opts)
         .await
         .expect("a walsender session: startup with replication=database, then IDENTIFY_SYSTEM");
-    let consistent = stream
-        .create_slot()
-        .await
-        .expect("CREATE_REPLICATION_SLOT ... LOGICAL pgoutput NOEXPORT_SNAPSHOT on that session");
+    let consistent = stream.create_slot().await.expect(
+        "CREATE_REPLICATION_SLOT … LOGICAL pgoutput (SNAPSHOT 'nothing', FAILOVER true) \
+                 on that session",
+    );
     assert!(
         consistent > 0,
         "the slot reports the position it starts from"
