@@ -2838,6 +2838,202 @@ fn chaos_tgt_blackhole_mid_swap_incremental() {
     });
 }
 
+/// #530: a target that stops answering while the declared-index pass has a statement in flight on
+/// it must cost that target's turn of the pass alone. The pass runs inside the binlog loop's flush
+/// (`Engine::reconcile_declarations`), on its own connection to each target, so a statement there
+/// that never returns holds every view and every target, not only the silent one.
+///
+/// The gate is the statement's own wait. An open transaction on `t1`, opened directly and not
+/// through the proxy, reads the view's live table and so holds its metadata lock. A declaration is
+/// appended to the view's definition, and the pass's online `CREATE INDEX` on `t1` parks on that
+/// lock, which `information_schema.PROCESSLIST` shows. While it waits there, `t1` is black-holed in
+/// both directions and the arm is read back. The test then checks again that the statement is
+/// still parked, and only then releases the gate. Whatever the server answers now (the pass's own
+/// short `lock_wait_timeout`, or the index once the gate is gone) goes into the black hole. So the
+/// statement provably went out on a link that died under it. No timing decides that.
+///
+/// Main waited for that answer forever, inside the flush, so no later binlog event reached any
+/// target. The view's new rows must reach `t2` while `t1` is still black-holed, and `t1`'s pending
+/// record must still name the index the pass owes it (#484). Once `t1` answers again, it must catch
+/// up, carry the index, and its record must clear.
+async fn tgt_blackhole_mid_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const TAG: &str = "chaos_bhix";
+    const VIEW: &str = "w_items_bh";
+    const INDEX: &str = "i_bh530";
+    let db = ctx.new_db(TAG).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t2 = ctx.new_db(&format!("{TAG}_t2")).await?;
+    let t1 = ctx.new_db(&format!("{TAG}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(TAG), Sizes::tiny()).await?;
+    // `w_items_direct`'s own SELECT, without its column list: the index is declared over a column
+    // the view projects under the name the SELECT gives it.
+    let specs = vec![ViewSpec::new(
+        VIEW,
+        Kind::Incremental,
+        "SELECT id, entity_id, grp, qty, price FROM items WHERE qty > 0",
+    )
+    .with_targets("source,t1,t2")];
+    let p1 = toxi
+        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov =
+        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "2000".to_string()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [
+        ("t1".to_string(), t1.clone()),
+        ("t2".to_string(), t2.clone()),
+    ]
+    .into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build on all three targets",
+    )
+    .await?;
+    let mut gate = t1.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    scalar_i64(&mut gate, &format!("SELECT COUNT(*) FROM {}", ident(VIEW))).await?;
+    // The user's own edit: a follow-up statement appended to the definition, which the engine
+    // reconciles online (no rebuild), on every target of the view.
+    let mut c = db.conn().await?;
+    let id = definition_id(&mut c, VIEW).await?;
+    exec(
+        &mut c,
+        &format!(
+            "UPDATE `_lazyview` SET `definition` = CONCAT(`definition`, '; ', {}) WHERE `id` = {id}",
+            q(&format!("CREATE INDEX {INDEX} ON {VIEW} (grp)")),
+        ),
+    )
+    .await?;
+    let parked_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'CREATE %INDEX%' \
+           AND p.`INFO` LIKE {} AND p.`STATE` LIKE '%metadata lock%'",
+        q(&format!("%{INDEX}%{}%{VIEW}%", t1.name)),
+    );
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let parked = || {
+        let (poll, sql) = (&poll, &parked_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    wait_until(
+        "the index pass's CREATE INDEX on t1 to park on the test's metadata lock",
+        FAULT_BUDGET,
+        parked,
+    )
+    .await?;
+    for (name, dir) in [("bh_up", Dir::Upstream), ("bh_down", Dir::Downstream)] {
+        toxi.arm(&p1, &Toxic::timeout(0).on(dir).named(name))
+            .await?;
+    }
+    ensure!(
+        parked().await?,
+        "{TAG}: the CREATE INDEX on t1 left the gate before the black hole was read back, so this \
+         run proves nothing (the arm outlasted the pass's own lock_wait_timeout)"
+    );
+    exec(&mut gate, "COMMIT").await?;
+    gate.disconnect().await.ok();
+    // New rows, written after the pass's link died: the healthy targets owe them.
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    wait_target_exact(
+        &db,
+        "t2",
+        &t2,
+        &specs,
+        "the view's healthy targets to take the new rows while t1 is black-holed (the index pass \
+         on t1 never returned)",
+        FAULT_BUDGET,
+    )
+    .await?;
+    // The pass asked t1 what it lacks before it sent the statement, and a target that went silent
+    // is no verdict: the record still says what the view runs without there.
+    let pending_sql = format!(
+        "SELECT COALESCE(CAST(`pending_indexes` AS CHAR), '') FROM `_lazyview_state` \
+         WHERE `name` = {} AND `target` = 't1'",
+        q(VIEW),
+    );
+    let pending = || {
+        let (poll, sql) = (&poll, &pending_sql);
+        async move {
+            let r = rows(&mut *poll.lock().await, sql).await?;
+            Ok::<_, anyhow::Error>(r.into_iter().flatten().flatten().any(|v| v.contains(INDEX)))
+        }
+    };
+    ensure!(
+        pending().await?,
+        "{TAG}: t1's pending record does not name {INDEX} while t1 is black-holed: the index the \
+         pass owes a silent target must stay recorded (#484)"
+    );
+    for name in ["bh_up", "bh_down"] {
+        toxi.remove_toxic(&p1, name).await?;
+    }
+    wait_target_exact(
+        &db,
+        "t1",
+        &t1,
+        &specs,
+        "t1 to catch up once it answers again",
+        FAULT_BUDGET,
+    )
+    .await?;
+    let carried = |schema: &str| {
+        let (poll, schema) = (&poll, schema.to_string());
+        async move {
+            let sql = format!(
+                "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} \
+                 AND TABLE_NAME = {} AND INDEX_NAME = {}",
+                q(&schema),
+                q(VIEW),
+                q(INDEX),
+            );
+            Ok::<_, anyhow::Error>(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+        }
+    };
+    wait_until(
+        "t1 to carry the declared index and its pending record to clear",
+        FAULT_BUDGET,
+        || async { Ok(carried(&t1.name).await? && !pending().await?) },
+    )
+    .await?;
+    for (t, schema) in [("source", &db.name), ("t2", &t2.name)] {
+        ensure!(
+            carried(schema).await?,
+            "{TAG}: {t} never got the declared {INDEX}"
+        );
+    }
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, t1 answering again",
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_tgt_blackhole_mid_index_pass() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhix", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_blackhole_mid_index_pass(&ctx, &toxi).await
+    });
+}
+
 /// [`check_views_targets`] as a poll that keeps the reason it last disagreed. The plain
 /// `wait_until` shape used by `tgt_blackhole` reports "independence broken" and nothing else;
 /// #214 is a lost-rows bug, so the test names the view and the rows that are missing (or extra)

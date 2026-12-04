@@ -1567,20 +1567,12 @@ impl Engine {
         // — a resumed view says `ready`, which is what its rows are worth, and a declaration the pass
         // owes is the pending record, `/stats` and the gauge (lv-super ruling 2026-12-02, owner
         // "recording error and let view operate with degradation").
-        let metrics = self.metrics.clone();
         let mut refused: Vec<(String, Vec<target::decls::Refusal>)> = Vec::new();
         let mut retry = false;
         for t in &resumed {
-            let Some(td) = self.targets.get(t) else {
+            if !self.targets.contains_key(t) {
                 continue;
-            };
-            let ts = td.schema.clone();
-            let naming = self.decl_naming(t, &name);
-            // What this target still wants: a declaration recorded failed here is forgotten, and an
-            // index of it that is still on the table is dropped like any undeclared one. It is the
-            // list both seams below use, so a refused declaration is never asked about and never
-            // recorded pending.
-            let slot_decls = self.slots[idx].decls_for(t);
+            }
             // What the run that died left owed, re-seated so `/stats` and the row speak from the
             // first flush. Written by this engine's own earlier run, so it needs no write back.
             if let Some(r) = state.get(&(name.clone(), t.clone())) {
@@ -1590,45 +1582,10 @@ impl Engine {
                     list.extend(r.pending_indexes.iter().cloned());
                 }
             }
-            let owed = match self.decl_conn_srv(t).await {
-                Ok((conn, srv)) => target::decls::owed_online(
-                    conn,
-                    &srv,
-                    &ts,
-                    &name,
-                    &name,
-                    &layout,
-                    &slot_decls,
-                    &naming,
-                )
-                .await
-                .ok(),
-                // The connection itself is the failure the arms below report; asking nothing.
-                Err(_) => None,
-            };
-            // Recorded whether or not the set is empty: an empty answer is the table saying it
-            // carries everything, which is also what clears a record the previous run left behind
-            // (a hand-made `CREATE INDEX` while the engine was down, #278 E4).
-            if let Some(o) = owed {
-                self.set_decl_owed(idx, t, &o.names).await;
-            }
-            let r = match self.decl_conn_srv(t).await {
-                Ok((conn, srv)) => {
-                    target::decls::converge(
-                        conn,
-                        &srv,
-                        &ts,
-                        &name,
-                        &name,
-                        &layout,
-                        &slot_decls,
-                        &metrics,
-                        &naming,
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            // The same turn the live pass takes, on the pass's own connection
+            // (`Engine::reconcile_target`): a target that goes silent here ends its own turn, never
+            // the resume (#530).
+            let r = self.reconcile_target(idx, t, &name, &layout).await;
             let r = r.map(|(outcome, no)| {
                 if !no.is_empty() {
                     refused.push((t.clone(), no));
