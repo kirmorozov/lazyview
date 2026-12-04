@@ -26,12 +26,14 @@
 # index_kind_supported_per_flavor and idx_on_declared_virtual_column)", lv-super msg_bf0f022918d7)
 # rather than #278 were `idx_on_declared_virtual_column` and `index_kind_supported_per_flavor`; both
 # left this file in #480, so it has no entries left. `index_kind_supported_per_flavor` was green at
-# this head and its case was deleted here with its entry. `idx_on_declared_virtual_column` went with
-# the owner's ruling of 2026-12-03 ("add column put in Phase 4", #470): the D4 generated column was
-# never rendered on a view table (that is what kept the case red), the `ADD COLUMN` clause of a
-# definition is read and IGNORED with one WARN until phase 4 builds it, so there is no declared
-# generated column to index and the case went with the implementation it tested. It is not green: the
-# behavior it described (a generated column on the view table) does not exist, and #470 owns it now.
+# this head, so its entry went; its case did NOT go with it — the test is still here in
+# `tests/indexes.rs` and runs green, and it is the per-flavor gate's own case. Only
+# `idx_on_declared_virtual_column` lost its case, with the owner's ruling of 2026-12-03 ("add column
+# put in Phase 4", #470): the D4 generated column was never rendered on a view table (that is what
+# kept the case red), the `ADD COLUMN` clause of a definition is read and IGNORED with one WARN until
+# phase 4 builds it, so there is no declared generated column to index and the case went with the
+# implementation it tested. It is not green: the behavior it described (a generated column on the
+# view table) does not exist, and #470 owns it now.
 # lv-super's honesty record of 2026-12-03 covers the removal and what it means for #332.
 # `index_kind_supported_per_flavor` left this file in the per-product PR (the `Product`/`ServerInfo`
 # seam of `src/target/mod.rs`, lv-super msg_1d16d86172e5): its two assertions are green at that

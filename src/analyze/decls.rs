@@ -1,27 +1,54 @@
-//! #278 — the follow-up statements of a view definition (owner rulings D1, D4).
+//! #278 — the follow-up statements of a view definition (owner rulings D1, D8, and the owner's
+//! rulings of 2026-12-03).
 //!
 //! A definition is one `CREATE VIEW` plus its **free-standing follow-up statements**, written as
 //! someone would type them by hand (D1: "follow up statements, as if someone would write them
-//! manually"), split at top-level `;`. The grammar is ADD-ONLY:
+//! manually"), split at top-level `;`. What the grammar **applies** is one thing — an index, in
+//! either of the two spellings a dump or a hand-written script uses:
 //!
 //! ```sql
 //! CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <view> (col, ...)
-//! ALTER TABLE <view> ADD COLUMN <name> <type> AS (expr) VIRTUAL|STORED   -- D4, parsed here
+//! ALTER TABLE <view> ADD [UNIQUE|FULLTEXT] {INDEX|KEY} <name> (col, ...)
 //! ```
 //!
-//! There is no removal statement and no update statement (D1): the engine converges the view
-//! table's index set to the declared set itself (D7/D9). Anything else — `DROP INDEX`, a prefix
-//! length, an expression (functional) part, a `USING` method, `WITH` options, `SPATIAL`, a
-//! partial-index `WHERE`, or tokens after the closing `)` — is refused here, at PARSE, on every
-//! flavor (E8: "MySQL 8.0 *would* accept the functional index while MariaDB would not", so one
-//! definition must mean one thing everywhere). The refusal names the statement, the offending
-//! construct and the supported subset.
+//! Both spellings of one index are read into **the same [`IndexDecl`]** (owner 2026-12-03, lv-super
+//! ruling: READING is an accepted input spelling — what lazyview RUNS on the target is unchanged),
+//! so editing a definition from one spelling to the other never re-creates the index. The name is
+//! required in both spellings, because DROP and CREATE reconcile an index by its name; an unnamed
+//! `ADD INDEX` is refused with a message that says so. One `ALTER TABLE` may carry several
+//! comma-separated ADD-index clauses (dumps do exactly that), and each of them is read with the
+//! same column-list grammar, the same options and the same validation: no more.
+//!
+//! Everything else the parser can **read** in a follow-up statement it accepts and **ignores with
+//! one WARN** (owner 2026-12-03: "lets allow syntax to work so m2-cdc will be able to finish the
+//! job earlier, just log warnings as 'not implemented yet'"):
+//!
+//! * the other clauses of `ALTER TABLE` — `ADD PRIMARY KEY`, `ADD [COLUMN]` (phase 4, #470),
+//!   `ADD CONSTRAINT … FOREIGN KEY` / `CHECK`, `DROP`/`MODIFY`/`CHANGE`/`RENAME`/`ALTER COLUMN`,
+//!   and table options — one [`IgnoredClause`] each. An ignored clause is not a declaration: it
+//!   re-creates nothing, records no failed index, and says nothing on the view's state row. The
+//!   index clauses of the same statement ARE applied (no whole-statement refusal).
+//! * the index options lazyview does not implement — `USING BTREE|HASH`, `COMMENT '…'`,
+//!   `ALGORITHM=`/`LOCK=`, `VISIBLE`/`INVISIBLE`, `WITH (…)`, `KEY_BLOCK_SIZE`, per-column
+//!   `ASC`/`DESC`, a column prefix length `col(N)` — one [`IgnoredClause`] each. The index IS
+//!   built from its name, its kind and its columns; a prefix-less column that then exceeds the key
+//!   budget fails the build the usual way (#469's failed-declaration record).
+//!
+//! Three constructs change *which* index a statement declares, so that one index is skipped
+//! instead of built under a different meaning — an expression (functional) part, a partial-index
+//! `WHERE`, `SPATIAL` — with one WARN and no failed record. Same meaning on every flavor.
+//!
+//! Only text the parser cannot read at all stays a parse failure: that statement's own
+//! [`RefusedDecl`] (#469, owner 2026-12-01: "if we cant get index in first time, log error, forget
+//! about it"), which the engine records once and never retries while the statement stands.
 
 use super::*;
 
-/// `CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <table> (cols)` — the AST part (c) of every
-/// expectations.md case asserts: name, kind, and the columns **in the declared order**.
-#[derive(Debug, Clone, PartialEq)]
+/// One index of a view definition: name, kind, and the columns **in the declared order** — the
+/// AST every expectations.md case asserts, from either spelling:
+/// `CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <view> (cols)` or `ALTER TABLE <view> ADD
+/// [UNIQUE|FULLTEXT] {INDEX|KEY} <name> (cols)`.
+#[derive(Debug, Clone)]
 pub struct IndexDecl {
     pub name: String,
     /// The table (view) the statement names; checked against the view's own name.
@@ -33,42 +60,100 @@ pub struct IndexDecl {
     pub stmt: String,
 }
 
-/// D4's generated-column declaration, parsed on this seam and rendered by the separate PR line
-/// (`breakdown.md` P9). Parsing it here is what lets `CREATE INDEX … (sig)` over a declared
-/// generated column pass the column check while E3's undeclared one is refused.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ColumnDecl {
-    pub table: String,
-    pub name: String,
-    /// The type as written (`VARCHAR(32)`), verbatim.
-    pub col_type: String,
-    /// The generation expression as written, without the surrounding parentheses.
-    pub expr: String,
-    pub stored: bool,
-    pub stmt: String,
+/// Two spellings of one index are one declaration (owner 2026-12-03): `name`, `table`, `cols`,
+/// `unique` and `fulltext` are the declaration; `stmt` is only the text it was written in.
+/// Comparing that too would make a definition that switches spelling a change of the index set —
+/// which is exactly what the owner's ruling rules out.
+impl PartialEq for IndexDecl {
+    fn eq(&self, other: &IndexDecl) -> bool {
+        self.name == other.name
+            && self.table == other.table
+            && self.cols == other.cols
+            && self.unique == other.unique
+            && self.fulltext == other.fulltext
+    }
 }
 
-/// One follow-up statement of the script.
+impl Eq for IndexDecl {}
+
+/// Something a follow-up statement says that this build reads and does not act on (owner
+/// 2026-12-03: "just log warnings as 'not implemented yet'"). It is not a declaration of the view,
+/// so it re-creates nothing, records nothing in `_lazyview_state.failed_indexes`, and leaves
+/// `/readyz` and the view's state row exactly as they were. The engine logs [`Self::warning`] once
+/// when it reads the definition.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Decl {
-    Index(IndexDecl),
-    Column(ColumnDecl),
+pub struct IgnoredClause {
+    /// The view the statement names: the WARN of a clause-level entry begins with it.
+    pub view: String,
+    /// What was ignored, named for the log line: `USING HASH`, `ADD PRIMARY KEY`, `ADD COLUMN`,
+    /// `a SPATIAL index`, `a prefix length total(4)`.
+    pub kind: String,
+    /// The clause's own text, as written, collapsed to one short line: `ADD COLUMN sig INT`.
+    /// Empty for an index option, which the log line names by its own `kind`.
+    pub text: String,
+    /// Set when the ignored thing belongs to one index — an option of it, or the reason the whole
+    /// index is skipped. The index's name, which the log line names.
+    pub index: Option<String>,
+    /// The index named by [`Self::index`] is not built at all (an expression (functional) part, a
+    /// partial-index `WHERE`, `SPATIAL`): its WARN says the index is skipped rather than that one
+    /// option of it is ignored.
+    pub skip: bool,
 }
 
-impl Decl {
-    /// The statement as written.
-    pub fn stmt(&self) -> &str {
-        match self {
-            Decl::Index(d) => &d.stmt,
-            Decl::Column(d) => &d.stmt,
+impl IgnoredClause {
+    /// One clause of the statement (an `ALTER TABLE` clause lazyview does not implement yet).
+    fn clause(view: &str, kind: &str, text: String) -> IgnoredClause {
+        IgnoredClause {
+            view: view.to_string(),
+            kind: kind.to_string(),
+            text,
+            index: None,
+            skip: false,
         }
     }
 
-    /// The table (view) the statement names.
-    pub fn table(&self) -> &str {
-        match self {
-            Decl::Index(d) => &d.table,
-            Decl::Column(d) => &d.table,
+    /// One option of the index `index`, which lazyview builds without it.
+    fn option(index: &str, kind: String) -> IgnoredClause {
+        IgnoredClause {
+            view: String::new(),
+            kind,
+            text: String::new(),
+            index: Some(index.to_string()),
+            skip: false,
+        }
+    }
+
+    /// The reason the whole index `index` is skipped: it would be a different index than the one
+    /// lazyview knows how to build, so nothing is built for it (owner 2026-12-03: "skip that one
+    /// index with one WARN (no failed record)").
+    fn skipped(index: &str, kind: String) -> IgnoredClause {
+        IgnoredClause {
+            view: String::new(),
+            kind,
+            text: String::new(),
+            index: Some(index.to_string()),
+            skip: true,
+        }
+    }
+
+    /// The WARN the engine logs when it reads the definition. One per ignored thing, in the three
+    /// shapes the owner ruled (2026-12-03): `<view>: not implemented yet: <clause kind> (<short
+    /// clause text>) is ignored` for a clause of an `ALTER TABLE`, `not implemented yet: <option>
+    /// on index <name> is ignored` for an index option, and the same line for an index that is
+    /// skipped whole, saying that it is skipped instead of that it is ignored.
+    pub fn warning(&self) -> String {
+        match &self.index {
+            Some(i) if self.skip => {
+                format!(
+                    "not implemented yet: {} on index {i}: the index is skipped",
+                    self.kind
+                )
+            }
+            Some(i) => format!("not implemented yet: {} on index {i} is ignored", self.kind),
+            None => format!(
+                "{}: not implemented yet: {} ({}) is ignored",
+                self.view, self.kind, self.text
+            ),
         }
     }
 }
@@ -89,17 +174,12 @@ pub struct RefusedDecl {
 
 impl RefusedDecl {
     fn new(stmt: &str, reason: String) -> RefusedDecl {
-        // `CREATE [UNIQUE|FULLTEXT|…] INDEX <name>` / `ALTER TABLE t ADD [COLUMN] <name>`: the word
-        // after the keyword; a statement too broken to have one is recorded under its own text.
+        // `CREATE [UNIQUE|FULLTEXT|…] INDEX <name>`: the word after the keyword; a statement too
+        // broken to have one is recorded under its own text.
         let words: Vec<&str> = stmt.split_whitespace().collect();
         let after = |k: &str| {
             let i = words.iter().position(|w| w.eq_ignore_ascii_case(k))?;
             let next = words.get(i + 1)?;
-            let next = if k == "ADD" && next.eq_ignore_ascii_case("COLUMN") {
-                words.get(i + 2)?
-            } else {
-                next
-            };
             Some(
                 next.trim_matches(|c| c == '`' || c == '"' || c == '(')
                     .to_string(),
@@ -107,22 +187,47 @@ impl RefusedDecl {
         };
         RefusedDecl {
             name: after("INDEX")
-                .or_else(|| after("ADD"))
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| stmt.to_string()),
             stmt: stmt.to_string(),
             reason,
         }
     }
+
+    /// One clause of a multi-clause `ALTER TABLE` the parser read and refused (an unnamed
+    /// `ADD INDEX`): the clause is that clause's failure, never the statement's — the other
+    /// clauses of the same statement still declare their indexes.
+    fn clause(text: &str, reason: String) -> RefusedDecl {
+        RefusedDecl {
+            name: text.to_string(),
+            stmt: text.to_string(),
+            reason,
+        }
+    }
 }
 
-/// The subset the user grammar accepts, quoted in every refusal. The plain `CREATE INDEX` spelling
-/// comes first and verbatim: E8 (c) asks that a refusal name the statement type it refuses
-/// (`last_error must name "CREATE INDEX"`), and a refusal that only ever spells the bracketed form
-/// names a string the user never wrote.
+/// What one follow-up statement gives up: the indexes it declares, in the order written, the
+/// clauses this build reads and ignores, and the clauses it refuses.
+#[derive(Debug, Default)]
+pub(crate) struct ParsedStmt {
+    decls: Vec<IndexDecl>,
+    ignored: Vec<IgnoredClause>,
+    refused: Vec<RefusedDecl>,
+}
+
+/// The subset the user grammar applies, quoted in every refusal. The plain `CREATE INDEX` and
+/// `ADD INDEX` spellings come first and verbatim: E8 (c) asks that a refusal name the statement
+/// type it refuses (`last_error must name "CREATE INDEX"`), and a refusal that only ever spells
+/// the bracketed form names a string the user never wrote. The rest of the sentence says what
+/// lazyview does with everything else the script carries (owner 2026-12-03): reads it, ignores it,
+/// and logs one `not implemented yet` warning.
 const SUPPORTED: &str = "the supported subset is CREATE INDEX name ON <view> (col, ...) — with \
-                        UNIQUE or FULLTEXT after CREATE — and ALTER TABLE <view> ADD COLUMN name \
-                        <type> AS (expr) VIRTUAL|STORED";
+                        UNIQUE or FULLTEXT after CREATE — and ALTER TABLE <view> ADD INDEX name \
+                        (col, ...) — with UNIQUE or FULLTEXT after ADD, and KEY for INDEX; every \
+                        other clause lazyview can read it accepts and ignores with a `not \
+                        implemented yet` warning, and it builds no index for an index it cannot \
+                        mean (a SPATIAL index, an expression (functional) part, a partial-index \
+                        WHERE)";
 
 /// The refusal of a follow-up statement: the statement, the offending construct, the subset.
 fn refusal(stmt: &str, what: &str) -> anyhow::Error {
@@ -220,19 +325,21 @@ pub(crate) fn is_empty_statement(s: &str) -> bool {
 /// of what a slot must have on its targets (#278). Statements the grammar refuses never reach a
 /// slot (the definition parser refuses it first), so a statement that fails to parse here
 /// carries no declaration and is skipped.
-pub fn parsed_decls(def: &str) -> Vec<Decl> {
+pub fn parsed_decls(def: &str) -> Vec<IndexDecl> {
     split_statements(def)
         .unwrap_or_default()
         .into_iter()
         .skip(1)
         .filter(|s| !is_empty_statement(s))
         .filter_map(|s| parse_decl(&s).ok())
+        .flat_map(|p| p.decls)
         .collect()
 }
 
-/// One follow-up statement (without its trailing `;`) as an AST, or the refusal that names the
-/// construct it will not accept.
-pub(crate) fn parse_decl(stmt: &str) -> Result<Decl> {
+/// One follow-up statement (without its trailing `;`) as the indexes it declares plus what it
+/// ignores and refuses, or the refusal of the statement itself: the text this parser cannot read
+/// at all.
+pub(crate) fn parse_decl(stmt: &str) -> Result<ParsedStmt> {
     let tokens = crate::analyze::parse::tokenize(stmt)?;
     let mut c = Cur { t: &tokens, i: 0 };
     c.ws();
@@ -241,20 +348,23 @@ pub(crate) fn parse_decl(stmt: &str) -> Result<Decl> {
         parse_index(&mut c, stmt)
     } else if c.kw("ALTER") {
         c.i += 1;
-        parse_column(&mut c, stmt)
+        parse_alter(&mut c, stmt)
     } else {
         let w = c.peek_word().unwrap_or_default();
         Err(refusal(
             stmt,
-            &format!("a follow-up statement must declare an index or a generated column, not start with `{w}`"),
+            &format!("a follow-up statement must declare an index, not start with `{w}`"),
         ))
     }
 }
 
-/// `CREATE [UNIQUE|FULLTEXT] INDEX [IF NOT EXISTS] <name> ON <table> (cols)`.
-fn parse_index(c: &mut Cur, stmt: &str) -> Result<Decl> {
+/// `CREATE [UNIQUE|FULLTEXT] INDEX [IF NOT EXISTS] <name> ON <table> [USING …] (cols) [options]`.
+fn parse_index(c: &mut Cur, stmt: &str) -> Result<ParsedStmt> {
     let mut unique = false;
     let mut fulltext = false;
+    // `SPATIAL` changes WHICH index this is, so the index is skipped (one WARN, no failed
+    // record); the statement is still read to its end.
+    let mut skip = None;
     loop {
         c.ws();
         if c.kw("UNIQUE") {
@@ -262,10 +372,7 @@ fn parse_index(c: &mut Cur, stmt: &str) -> Result<Decl> {
         } else if c.kw("FULLTEXT") {
             fulltext = true;
         } else if c.kw("SPATIAL") {
-            return Err(refusal(
-                stmt,
-                "SPATIAL indexes are not supported (only a secondary or a FULLTEXT index)",
-            ));
+            skip = Some("a SPATIAL index".to_string());
         } else {
             break;
         }
@@ -295,6 +402,252 @@ fn parse_index(c: &mut Cur, stmt: &str) -> Result<Decl> {
     }
     c.i += 1;
     let table = c.qualified(stmt)?;
+    let mut out = ParsedStmt::default();
+    let cols = index_body(c, stmt, &name, &mut skip, &mut out)?;
+    // Nothing may follow the statement: the same rule `parse_sql` enforces for a SELECT
+    // (src/analyze.rs:52-58 — a statement that does not end at EOF is an error, not a shrug).
+    c.finish(stmt)?;
+    if let Some(why) = skip {
+        return Ok(out.skipped(&name, why));
+    }
+    out.decls.push(IndexDecl {
+        name,
+        table,
+        cols,
+        unique,
+        fulltext,
+        stmt: stmt.to_string(),
+    });
+    Ok(out)
+}
+
+/// `ALTER TABLE <view> <clause> [, <clause>] …` (#278, owner 2026-12-03). Every clause lazyview
+/// can read is either an index — the only thing it applies — or one clause it accepts and ignores
+/// with a single WARN. The index clauses of a statement that also carries an ignored clause ARE
+/// applied: an ignored clause never takes the statement down.
+fn parse_alter(c: &mut Cur, stmt: &str) -> Result<ParsedStmt> {
+    c.ws();
+    if !c.kw("TABLE") {
+        return Err(refusal(stmt, "expected TABLE after ALTER"));
+    }
+    c.i += 1;
+    let table = c.qualified(stmt)?;
+    let mut out = ParsedStmt::default();
+    loop {
+        parse_alter_clause(c, stmt, &table, &mut out)?;
+        c.ws();
+        if !c.eat(Token::Comma) {
+            break;
+        }
+    }
+    c.finish(stmt)?;
+    Ok(out)
+}
+
+/// One comma-separated clause of an `ALTER TABLE` on the view.
+fn parse_alter_clause(c: &mut Cur, stmt: &str, table: &str, out: &mut ParsedStmt) -> Result<()> {
+    let start = c.mark();
+    let mut constraint: Option<String> = None;
+    if c.kw("ADD") {
+        c.i += 1;
+        c.ws();
+        if c.kw("CONSTRAINT") {
+            c.i += 1;
+            c.ws();
+            // `ADD CONSTRAINT [name] <kind> …`: the name is there unless a clause-kind word
+            // follows the keyword.
+            if !c.clause_kind_word() {
+                constraint = Some(c.ident(stmt, "a constraint name")?);
+                c.ws();
+            }
+        }
+        c.ws();
+        // The ADD clauses that are not an index: each is read, and ignored with one WARN.
+        if c.kw("PRIMARY") {
+            return {
+                c.ignore(stmt, table, "ADD PRIMARY KEY", start, out);
+                Ok(())
+            };
+        }
+        if c.kw("FOREIGN") {
+            return {
+                c.ignore(stmt, table, "ADD FOREIGN KEY", start, out);
+                Ok(())
+            };
+        }
+        if c.kw("CHECK") {
+            return {
+                c.ignore(stmt, table, "ADD CHECK", start, out);
+                Ok(())
+            };
+        }
+        if c.kw("COLUMN") {
+            return {
+                c.ignore(stmt, table, "ADD COLUMN", start, out);
+                Ok(())
+            };
+        }
+        let (mut unique, mut fulltext) = (false, false);
+        let mut skip: Option<String> = None;
+        loop {
+            c.ws();
+            if c.kw("UNIQUE") {
+                unique = true;
+            } else if c.kw("FULLTEXT") {
+                fulltext = true;
+            } else if c.kw("SPATIAL") {
+                skip = Some("a SPATIAL index".to_string());
+            } else {
+                break;
+            }
+            c.i += 1;
+        }
+        c.ws();
+        if !(unique || fulltext || skip.is_some() || c.kw("INDEX") || c.kw("KEY")) {
+            // `ADD [COLUMN] col type …` / `ADD (col type, …)`: phase 4 (#470).
+            return {
+                c.ignore(stmt, table, "ADD COLUMN", start, out);
+                Ok(())
+            };
+        }
+        if c.kw("INDEX") || c.kw("KEY") {
+            c.i += 1;
+        }
+        c.ws();
+        // The name is REQUIRED: DROP and CREATE reconcile an index by its name, and an unnamed
+        // one cannot be reconciled at all. `ADD CONSTRAINT <name> [UNIQUE] [INDEX] (…)` names it
+        // with the constraint symbol; otherwise the word after INDEX/KEY is it, and its absence is
+        // refused as its own clause, so the other clauses of the same statement still declare their
+        // indexes.
+        let lparen = matches!(c.t.get(c.i).map(|t| &t.token), Some(Token::LParen));
+        let unnamed = constraint.is_none() && lparen;
+        let name = if unnamed {
+            "(unnamed)".to_string()
+        } else if lparen {
+            constraint.expect("a clause with no name after INDEX has a CONSTRAINT name")
+        } else {
+            c.ident(stmt, "an index name")?
+        };
+        let cols = index_body(c, stmt, &name, &mut skip, out)?;
+        let text = clause_text(stmt, c.t, start, c.i);
+        if unnamed {
+            out.ignored
+                .retain(|i| i.index.as_deref() != Some("(unnamed)"));
+            out.refused.push(RefusedDecl::clause(
+                &text,
+                format!(
+                    "an index must be named: `{text}` declares no index name (lazyview reconciles \
+                     an index by its name, so an unnamed one can never be dropped or re-created)"
+                ),
+            ));
+            return Ok(());
+        }
+        if let Some(why) = skip {
+            out.skip_index(&name, why);
+            return Ok(());
+        }
+        out.decls.push(IndexDecl {
+            name,
+            table: table.to_string(),
+            cols,
+            unique,
+            fulltext,
+            stmt: text,
+        });
+        return Ok(());
+    }
+    if c.kw("DROP") {
+        c.i += 1;
+        c.ws();
+        let kind = if c.kw("PRIMARY") {
+            "DROP PRIMARY KEY"
+        } else if c.kw("FOREIGN") {
+            "DROP FOREIGN KEY"
+        } else if c.kw("INDEX") || c.kw("KEY") {
+            "DROP INDEX"
+        } else if c.kw("CHECK") {
+            "DROP CHECK"
+        } else if c.kw("CONSTRAINT") {
+            "DROP CONSTRAINT"
+        } else {
+            // `DROP col_name`: MySQL's bare form.
+            "DROP COLUMN"
+        };
+        return {
+            c.ignore(stmt, table, kind, start, out);
+            Ok(())
+        };
+    }
+    if c.kw("MODIFY") {
+        return {
+            c.ignore(stmt, table, "MODIFY COLUMN", start, out);
+            Ok(())
+        };
+    }
+    if c.kw("CHANGE") {
+        return {
+            c.ignore(stmt, table, "CHANGE COLUMN", start, out);
+            Ok(())
+        };
+    }
+    if c.kw("RENAME") {
+        c.i += 1;
+        c.ws();
+        let kind = if c.kw("COLUMN") {
+            "RENAME COLUMN"
+        } else {
+            "RENAME TABLE"
+        };
+        return {
+            c.ignore(stmt, table, kind, start, out);
+            Ok(())
+        };
+    }
+    if c.kw("ALTER") {
+        return {
+            c.ignore(stmt, table, "ALTER COLUMN", start, out);
+            Ok(())
+        };
+    }
+    // A table option: `ENGINE=…`, `COMMENT='…'`, `DEFAULT CHARSET=…`, `ROW_FORMAT=…`, the
+    // `STATS_…` family, and `ALGORITHM=` / `LOCK=` — assertions about one DDL, which lazyview's
+    // own DDL states for itself (online-ddl-research.md). Read, and ignored.
+    if let Some(kind) = c.table_option() {
+        return {
+            c.ignore(stmt, table, &kind, start, out);
+            Ok(())
+        };
+    }
+    let w = c.peek_word().unwrap_or_default();
+    Err(refusal(
+        stmt,
+        &format!("the clause `{w}` of ALTER TABLE is text this parser cannot read at all"),
+    ))
+}
+
+/// The `[USING …] (cols)` list of one index clause plus the options that follow it — the same
+/// grammar for both spellings, and on every flavor.
+///
+/// * `skip` carries the reason this index cannot be built as written (a functional part, a
+///   partial-index `WHERE`): set it and the caller builds no index for the clause, with one WARN.
+///   The statement is still read to its end.
+/// * every option lazyview does not implement is collected in `out` as one ignored option: the
+///   index is still built from its name, its kind and its columns.
+fn index_body(
+    c: &mut Cur,
+    stmt: &str,
+    name: &str,
+    skip: &mut Option<String>,
+    out: &mut ParsedStmt,
+) -> Result<Vec<String>> {
+    // MySQL writes the index method either before the column list or after it.
+    c.mark();
+    if c.kw("USING") {
+        c.i += 1;
+        let m = c.ident(stmt, "BTREE or HASH after USING")?;
+        out.ignored
+            .push(IgnoredClause::option(name, format!("USING {m}")));
+    }
     c.ws();
     if !c.eat(Token::LParen) {
         return Err(refusal(
@@ -324,243 +677,147 @@ fn parse_index(c: &mut Cur, stmt: &str) -> Result<Decl> {
                 "the column list has an empty entry (a stray `,` before the `)`)",
             ));
         }
-        if c.eat(Token::LParen) {
-            return Err(refusal(
-                stmt,
-                "an expression (functional) index part is not supported: only plain column names",
-            ));
+        if matches!(c.t.get(c.i).map(|t| &t.token), Some(Token::LParen)) {
+            // An expression (functional) part: not a column of the view, so the index it declares
+            // is not the index lazyview can build. The group is read over and the index skipped.
+            take(skip, "an expression (functional) index part");
+            c.i = c.close(stmt, c.i)?;
+        } else {
+            let from = c.mark();
+            let col = c.ident(stmt, "a column name")?;
+            c.ws();
+            if matches!(c.t.get(c.i).map(|t| &t.token), Some(Token::LParen)) {
+                // A prefix length `col(N)`: the whole column is indexed, which is what the
+                // option's absence means here; the target's key-budget check is the one that
+                // answers for the wider key (#469's failed-declaration record).
+                let end = c.close(stmt, c.i)?;
+                let written = clause_text(stmt, c.t, from, end);
+                out.ignored.push(IgnoredClause::option(
+                    name,
+                    format!("a prefix length {written}"),
+                ));
+                c.i = end;
+            }
+            cols.push(col);
         }
-        let col = c.ident(stmt, "a column name")?;
         c.ws();
-        if c.eat(Token::LParen) {
-            return Err(refusal(
-                stmt,
-                "a prefix length (a column written `col(n)`) is not supported: the key is indexed whole",
-            ));
-        }
         if c.kw("ASC") || c.kw("DESC") {
-            return Err(refusal(
-                stmt,
-                "per-column sort order (ASC/DESC) is not supported",
-            ));
+            let w = c.peek_word().unwrap_or_default();
+            out.ignored
+                .push(IgnoredClause::option(name, format!("a {w} sort order")));
+            c.i += 1;
         }
-        cols.push(col);
     }
-    if cols.is_empty() {
+    if cols.is_empty() && skip.is_none() {
         return Err(refusal(stmt, "the column list of the index is empty"));
     }
-    // Nothing may follow the statement: the same rule `parse_sql` enforces for a SELECT
-    // (src/analyze.rs:52-58 — a statement that does not end at EOF is an error, not a shrug).
-    while c.i < c.t.len() {
-        let t = &c.t[c.i].token;
-        if matches!(t, Token::Whitespace(_)) || matches!(t, Token::SemiColon) {
-            c.i += 1;
-            continue;
-        }
-        let what = match t {
-            Token::Word(w) if w.value.eq_ignore_ascii_case("USING") => {
-                "a USING index method clause is not supported (the engine chooses the method)"
-            }
-            Token::Word(w) if w.value.eq_ignore_ascii_case("WITH") => {
-                "WITH storage options are not supported"
-            }
-            Token::Word(w) if w.value.eq_ignore_ascii_case("WHERE") => {
-                "a partial-index WHERE clause is not supported"
-            }
-            Token::Word(w) if w.value.eq_ignore_ascii_case("COMMENT") => {
-                "an index COMMENT is not supported"
-            }
-            other => &format!("trailing garbage after the closing `)`: `{other}`"),
-        };
-        return Err(refusal(stmt, what));
-    }
-    Ok(Decl::Index(IndexDecl {
-        name,
-        table,
-        cols,
-        unique,
-        fulltext,
-        stmt: stmt.to_string(),
-    }))
+    index_options(c, stmt, name, skip, out)?;
+    Ok(cols)
 }
 
-/// `ALTER TABLE <view> ADD [COLUMN] <name> <type> AS (expr) VIRTUAL|STORED` (D4).
-fn parse_column(c: &mut Cur, stmt: &str) -> Result<Decl> {
-    c.ws();
-    if !c.kw("TABLE") {
-        return Err(refusal(
-            stmt,
-            "only ALTER TABLE … ADD COLUMN (a generated column) is supported",
-        ));
-    }
-    c.i += 1;
-    let table = c.qualified(stmt)?;
-    c.ws();
-    if !c.kw("ADD") {
-        return Err(refusal(
-            stmt,
-            "only ADD is supported on ALTER TABLE (there is no removal statement in the grammar)",
-        ));
-    }
-    c.i += 1;
-    c.ws();
-    if c.kw("COLUMN") {
-        c.i += 1;
-    } else if !c.peek_wordish() {
-        return Err(refusal(stmt, "expected COLUMN and a column name after ADD"));
-    }
-    let name = c.ident(stmt, "a column name")?;
-    // The type: everything up to `AS`, which cannot contain top-level parentheses of its own
-    // (`DECIMAL(10,2)` may); the expression is the balanced parenthesized part that follows.
-    let mut col_type = String::new();
+/// The options MySQL writes after an index's column list. Every one of them is something lazyview
+/// does not implement (owner 2026-12-03: "allow syntax … warnings"), so each is read, collected as
+/// one ignored option, and the index is built from its name, kind and columns without it. Text
+/// that is none of these options is not something the parser can read: the statement is refused
+/// (#469's record).
+fn index_options(
+    c: &mut Cur,
+    stmt: &str,
+    name: &str,
+    skip: &mut Option<String>,
+    out: &mut ParsedStmt,
+) -> Result<()> {
     loop {
         c.ws();
-        match c.t.get(c.i) {
-            None => {
-                return Err(refusal(
-                    stmt,
-                    "expected AS (expression) after the type of the generated column",
-                ))
-            }
-            Some(_) if c.kw("AS") => break,
-            Some(t) if matches!(t.token, Token::Comma) => {
-                return Err(refusal(
-                    stmt,
-                    "a generated column is declared by one statement of its own",
-                ))
-            }
-            Some(t) => {
-                if !col_type.is_empty() && needs_space(&col_type, &t.token.to_string()) {
-                    col_type.push(' ');
-                }
-                col_type.push_str(&t.token.to_string());
-                c.i += 1;
-            }
+        let Some(i) = c.t.get(c.i) else { break };
+        if matches!(i.token, Token::SemiColon | Token::Comma) {
+            break;
         }
-    }
-    c.i += 1; // AS
-    c.ws();
-    let generated = if c.kw("GENERATED") {
-        c.i += 1;
-        c.ws();
-        if c.kw("ALWAYS") {
+        if c.kw("USING") {
+            c.i += 1;
+            let m = c.ident(stmt, "BTREE or HASH after USING")?;
+            out.ignored
+                .push(IgnoredClause::option(name, format!("USING {m}")));
+        } else if c.kw("COMMENT") {
+            c.i += 1;
+            let _ = c.ident(stmt, "the text of the index COMMENT")?;
+            out.ignored
+                .push(IgnoredClause::option(name, "an index COMMENT".to_string()));
+        } else if c.kw("KEY_BLOCK_SIZE") {
+            c.i += 1;
+            c.eat_eq();
+            let _ = c.eat_value();
+            out.ignored
+                .push(IgnoredClause::option(name, "KEY_BLOCK_SIZE".to_string()));
+        } else if c.kw("VISIBLE") || c.kw("INVISIBLE") {
+            let w = c.peek_word().unwrap_or_default();
+            out.ignored.push(IgnoredClause::option(name, w.clone()));
+            c.i += 1;
+        } else if c.kw("ALGORITHM") || c.kw("LOCK") {
+            let w = c.peek_word().unwrap_or_default();
+            c.i += 1;
+            c.eat_eq();
+            let v = c.peek_word().unwrap_or_default();
+            let _ = c.eat_value();
+            out.ignored
+                .push(IgnoredClause::option(name, format!("{w}={v}")));
+        } else if c.kw("WITH") {
+            // `WITH (…)` storage options, and MySQL's `WITH PARSER <name>`.
             c.i += 1;
             c.ws();
-        }
-        if !c.kw("AS") {
+            if matches!(c.t.get(c.i).map(|t| &t.token), Some(Token::LParen)) {
+                c.i = c.close(stmt, c.i)?;
+            } else {
+                let _ = c.eat_value();
+            }
+            out.ignored.push(IgnoredClause::option(
+                name,
+                "WITH storage options".to_string(),
+            ));
+        } else if c.kw("WHERE") {
+            // A partial index is a different index, not the same one with an option left out.
+            take(skip, "a partial-index WHERE clause");
+            c.i = c.end_of_clause();
+        } else {
             return Err(refusal(
                 stmt,
-                "expected ALWAYS AS in the generated column definition",
+                &format!(
+                    "trailing garbage after the closing `)`: `{}`",
+                    c.t[c.i].token
+                ),
             ));
         }
-        c.i += 1;
-        c.ws();
-        true
-    } else {
-        false
-    };
-    if !generated && col_type.trim().is_empty() {
-        return Err(refusal(stmt, "the generated column has no type"));
     }
-    if !c.eat(Token::LParen) {
-        return Err(refusal(
-            stmt,
-            "expected the parenthesized generation expression of the column",
-        ));
-    }
-    let open = c.i - 1;
-    let mut depth = 1usize;
-    let close = loop {
-        match c.t.get(c.i) {
-            None => {
-                return Err(refusal(
-                    stmt,
-                    "the generation expression of the column is not closed",
-                ))
-            }
-            Some(t) if matches!(t.token, Token::LParen) => depth += 1,
-            Some(t) if matches!(t.token, Token::RParen) => {
-                depth -= 1;
-                if depth == 0 {
-                    break c.i;
-                }
-            }
-            _ => {}
-        }
-        c.i += 1;
-    };
-    let text = crate::analyzer::Text::new(stmt, c.t.to_vec());
-    let a = &c.t[open + 1];
-    let b = &c.t[close.saturating_sub(1).max(open + 1)];
-    let expr = text
-        .text(a, b)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| refusal(stmt, "the generation expression of the column is empty"))?
-        .to_string();
-    c.i = close + 1;
-    // VIRTUAL | STORED (PERSISTENT is MariaDB's spelling of STORED); the default is VIRTUAL.
-    let mut stored = false;
-    let mut kind_seen = false;
-    while c.i < c.t.len() {
-        if matches!(c.t[c.i].token, Token::Whitespace(_)) {
-            c.i += 1;
-            continue;
-        }
-        if c.kw("VIRTUAL") {
-            kind_seen = true;
-            c.i += 1;
-            continue;
-        }
-        if c.kw("STORED") || c.kw("PERSISTENT") {
-            stored = true;
-            kind_seen = true;
-            c.i += 1;
-            continue;
-        }
-        if c.kw("NOT") {
-            c.i += 1;
-            c.ws();
-            if c.kw("NULL") {
-                c.i += 1;
-                continue;
-            }
-            c.i -= 1;
-        }
-        break;
-    }
-    while c.i < c.t.len() {
-        if matches!(c.t[c.i].token, Token::Whitespace(_))
-            || matches!(c.t[c.i].token, Token::SemiColon)
-        {
-            c.i += 1;
-            continue;
-        }
-        return Err(refusal(
-            stmt,
-            &format!(
-                "trailing garbage after the generated column: `{}`",
-                c.t[c.i].token
-            ),
-        ));
-    }
-    let _ = kind_seen;
-    Ok(Decl::Column(ColumnDecl {
-        table,
-        name,
-        col_type: col_type.trim().to_string(),
-        expr,
-        stored,
-        stmt: stmt.to_string(),
-    }))
+    Ok(())
 }
 
-/// Whether a space is needed between two rendered tokens of a column type.
-fn needs_space(before: &str, after: &str) -> bool {
-    !matches!(
-        (before.chars().last(), after.chars().next()),
-        (Some('('), _) | (_, Some('(')) | (_, Some(')')) | (_, Some(',')) | (_, Some('.'))
-    )
+/// Records the first reason an index cannot be built as written; a second one adds no second WARN
+/// for the same index (owner 2026-12-03: one WARN for the index that is skipped).
+fn take(skip: &mut Option<String>, why: &str) {
+    if skip.is_none() {
+        *skip = Some(why.to_string());
+    }
+}
+
+impl ParsedStmt {
+    /// The statement declared no index at all, and its one WARN says why: the options of an index
+    /// that is not built are noise beside the reason it is not.
+    fn skipped(mut self, name: &str, why: String) -> ParsedStmt {
+        self.decls.clear();
+        self.ignored.retain(|i| i.index.as_deref() != Some(name));
+        self.ignored.push(IgnoredClause::skipped(name, why));
+        self
+    }
+
+    /// The one index clause of an `ALTER TABLE` that turns out to declare an index lazyview cannot
+    /// mean: the same rule as a skipped `CREATE INDEX`, for that clause's index only.
+    fn skip_index(&mut self, name: &str, why: String) {
+        if let Some(i) = self.decls.iter().position(|d| d.name == name) {
+            self.decls.remove(i);
+        }
+        self.ignored.retain(|i| i.index.as_deref() != Some(name));
+        self.ignored.push(IgnoredClause::skipped(name, why));
+    }
 }
 
 /// The cross-checks one declaration must pass before it reaches the planner: it names its own
@@ -569,43 +826,42 @@ fn needs_space(before: &str, after: &str) -> bool {
 /// (`SELECT *`, an expression without an alias): the check then cannot be honest and is skipped —
 /// the engine re-checks it against the layout of the real build. A failure refuses this
 /// declaration alone ([`RefusedDecl`]), never the view.
-fn check(view: &str, cols: &[String], d: &Decl) -> Result<()> {
-    if !d.table().eq_ignore_ascii_case(view) {
+fn check(view: &str, cols: &[String], d: &IndexDecl) -> Result<()> {
+    if !d.table.eq_ignore_ascii_case(view) {
         bail!(
             "{} names table `{}`, but the definition creates view `{view}`: a follow-up \
              statement must name the view itself",
-            d.stmt(),
-            d.table(),
+            d.stmt,
+            d.table,
         );
     }
-    let Decl::Index(i) = d else { return Ok(()) };
-    if i.name.starts_with("_lv_") {
+    if d.name.starts_with("_lv_") {
         return Err(refusal(
-            &i.stmt,
+            &d.stmt,
             &format!(
-                "the index name `{}` is in the engine's reserved `_lv_*` namespace (its keys \
-                 are the engine's own)",
-                i.name
+                "the index name `{}` is in the engine's reserved `_lv_*` namespace (its keys are \
+                 the engine's own)",
+                d.name
             ),
         ));
     }
-    for col in &i.cols {
+    for col in &d.cols {
         if col.starts_with("_lv_") {
             return Err(refusal(
-                &i.stmt,
+                &d.stmt,
                 &format!(
-                    "the column `{col}` is in the engine's reserved `_lv_*` namespace \
-                     (its columns are invisible and not the user's to index)"
+                    "the column `{col}` is in the engine's reserved `_lv_*` namespace (its \
+                     columns are invisible and not the user's to index)"
                 ),
             ));
         }
         if !cols.is_empty() && !cols.iter().any(|v| v.eq_ignore_ascii_case(col)) {
             return Err(refusal(
-                &i.stmt,
+                &d.stmt,
                 &format!(
-                    "the view `{view}` does not define column `{col}`; its columns are ({}) \
-                     (a generated column must be declared with its own ALTER TABLE … ADD \
-                     COLUMN statement first)",
+                    "the view `{view}` does not define column `{col}`; its columns are ({}) (a \
+                     generated column is not one of them: lazyview reads ALTER TABLE … ADD COLUMN \
+                     and builds nothing from it yet — phase 4, #470)",
                     cols.join(", "),
                 ),
             ));
@@ -614,44 +870,51 @@ fn check(view: &str, cols: &[String], d: &Decl) -> Result<()> {
     Ok(())
 }
 
-/// The follow-up statements of a script split into the declarations the view takes and the ones
-/// it refuses (#278, owner 2026-12-01): `parsed` holds each statement's parse, the view's columns
-/// come from `query` and the accepted column declarations, and every failure — the grammar's or a
-/// cross-check's — refuses its own statement only.
+/// The follow-up statements of a script split into the declarations the view takes, the ones it
+/// refuses, and the clauses it reads and ignores (#278, owner 2026-12-01 and 2026-12-03):
+/// `parsed` holds each statement's parse, the view's columns come from `query`, and every failure
+/// — the grammar's or a cross-check's — refuses its own statement (or, for an unnamed `ADD INDEX`,
+/// its own clause) only. An ignored clause belongs to none of the view's three other lists: it is
+/// a WARN and nothing else.
 pub(crate) fn accept(
     view: &str,
     query: &Query,
-    parsed: Vec<(String, Result<Decl>)>,
-) -> (Vec<Decl>, Vec<RefusedDecl>) {
+    parsed: Vec<(String, Result<ParsedStmt>)>,
+) -> (Vec<IndexDecl>, Vec<RefusedDecl>, Vec<IgnoredClause>) {
     let mut refused = Vec::new();
+    let mut ignored = Vec::new();
     let mut decls = Vec::with_capacity(parsed.len());
     for (s, r) in parsed {
         match r {
-            Ok(d) => decls.push(d),
+            Ok(p) => {
+                decls.extend(p.decls);
+                ignored.extend(p.ignored);
+                refused.extend(p.refused);
+            }
             Err(e) => refused.push(RefusedDecl::new(
                 &s,
                 format!("{:#}", e.context(format!("the follow-up statement `{s}`"))),
             )),
         }
     }
-    let cols = view_columns(query, &decls);
+    let cols = view_columns(query);
     let (mut kept, mut checked) = (Vec::with_capacity(decls.len()), Vec::new());
     for d in decls {
         match check(view, &cols, &d) {
             Ok(()) => kept.push(d),
-            Err(e) => checked.push(RefusedDecl::new(d.stmt(), format!("{e:#}"))),
+            Err(e) => checked.push(RefusedDecl::new(&d.stmt, format!("{e:#}"))),
         }
     }
     refused.append(&mut checked);
-    (kept, refused)
+    (kept, refused, ignored)
 }
 
 /// The columns the view defines, as far as they can be named statically: an alias, or a bare
 /// column name. Empty says "cannot be named statically" (`SELECT *`, an unaliased expression), in
 /// which case [`check`] cannot be honest and the engine's layout check is the one that answers.
-/// The columns D4 declares count as defined ones (an index may be declared over a generated
-/// column in the same script).
-pub(crate) fn view_columns(query: &Query, decls: &[Decl]) -> Vec<String> {
+/// A generated column is NOT one of them: lazyview reads `ALTER TABLE … ADD COLUMN` and ignores it
+/// (phase 4, #470), so the view has no such column until that lands.
+pub(crate) fn view_columns(query: &Query) -> Vec<String> {
     let mut out = Vec::new();
     let SetExpr::Select(sel) = query.body.as_ref() else {
         return Vec::new();
@@ -664,11 +927,6 @@ pub(crate) fn view_columns(query: &Query, decls: &[Decl]) -> Vec<String> {
                 out.push(ident_name(parts.last().expect("non-empty")));
             }
             _ => return Vec::new(),
-        }
-    }
-    for d in decls {
-        if let Decl::Column(c) = d {
-            out.push(c.name.clone());
         }
     }
     out
@@ -711,14 +969,183 @@ impl Cur<'_> {
         })
     }
 
-    /// Whether the next token could be an identifier or a keyword of a type (not punctuation).
-    fn peek_wordish(&self) -> bool {
-        self.t.get(self.i).is_some_and(|t| {
-            matches!(
-                t.token,
-                Token::Word(_) | Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)
-            )
-        })
+    /// The index of the next token that is not whitespace: where a clause begins, and what the
+    /// loop of [`Cur::mark`] leaves the cursor at.
+    fn mark(&mut self) -> usize {
+        self.ws();
+        self.i
+    }
+
+    /// Whether the next token begins a clause of `ALTER TABLE … ADD [CONSTRAINT [name]] …` — the
+    /// test for the constraint's name being absent.
+    fn clause_kind_word(&self) -> bool {
+        [
+            "INDEX", "KEY", "UNIQUE", "FULLTEXT", "SPATIAL", "PRIMARY", "FOREIGN", "CHECK",
+        ]
+        .iter()
+        .any(|w| self.kw(w))
+    }
+
+    /// `=` between an option and its value.
+    fn eat_eq(&mut self) {
+        self.ws();
+        if self
+            .t
+            .get(self.i)
+            .is_some_and(|t| t.token.to_string() == "=")
+        {
+            self.i += 1;
+        }
+    }
+
+    /// Consumes one value token of an option (`ALGORITHM=INPLACE`, `KEY_BLOCK_SIZE=16`, the parser
+    /// name of `WITH PARSER`): anything that is not whitespace or punctuation.
+    fn eat_value(&mut self) -> bool {
+        self.ws();
+        match self.t.get(self.i) {
+            Some(t)
+                if !matches!(
+                    t.token,
+                    Token::Whitespace(_)
+                        | Token::Comma
+                        | Token::SemiColon
+                        | Token::LParen
+                        | Token::RParen
+                ) =>
+            {
+                self.i += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The index just past the `)` that closes the group whose `(` sits at `open`.
+    fn close(&self, stmt: &str, open: usize) -> Result<usize> {
+        let mut depth = 1usize;
+        let mut i = open + 1;
+        while i < self.t.len() {
+            match self.t[i].token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Err(refusal(
+            stmt,
+            "the parenthesized part of the index clause is not closed",
+        ))
+    }
+
+    /// The index just past the end of the clause the cursor is inside: the top-level `,` that
+    /// separates two `ALTER TABLE` clauses, or the end of the statement.
+    fn end_of_clause(&self) -> usize {
+        let mut depth = 0i32;
+        let mut i = self.i;
+        while i < self.t.len() {
+            match self.t[i].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Comma if depth <= 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// Reads over the rest of an `ALTER TABLE` clause lazyview does not implement yet and records
+    /// its one WARN (owner 2026-12-03). Nothing of it becomes a declaration, a failed record or a
+    /// state-row write; the clause's own text is what the WARN quotes.
+    fn ignore(&mut self, stmt: &str, view: &str, kind: &str, start: usize, out: &mut ParsedStmt) {
+        self.i = self.end_of_clause();
+        let text = clause_text(stmt, self.t, start, self.i);
+        out.ignored.push(IgnoredClause::clause(view, kind, text));
+    }
+
+    /// The table option the clause begins with, named for its WARN (`table option ENGINE`), or
+    /// `None` when it begins with anything else.
+    fn table_option(&self) -> Option<String> {
+        /// The next token that is a word (whitespace skipped), from `from`.
+        fn word_at(t: &[TokenWithSpan], from: usize) -> Option<String> {
+            (from..t.len())
+                .find(|&j| !matches!(t[j].token, Token::Whitespace(_)))
+                .and_then(|j| match &t[j].token {
+                    Token::Word(w) if w.quote_style.is_none() => Some(w.value.clone()),
+                    _ => None,
+                })
+        }
+        const OPTIONS: &[&str] = &[
+            "ALGORITHM",
+            "AUTO_INCREMENT",
+            "AVG_ROW_LENGTH",
+            "CHARSET",
+            "CHECKSUM",
+            "COLLATE",
+            "COMPRESSION",
+            "CONNECTION",
+            "DELAY_KEY_WRITE",
+            "ENCRYPTION",
+            "ENGINE",
+            "FORCE",
+            "INSERT_METHOD",
+            "KEY_BLOCK_SIZE",
+            "LOCK",
+            "MAX_ROWS",
+            "MIN_ROWS",
+            "PACK_KEYS",
+            "PASSWORD",
+            "ROW_FORMAT",
+            "STATS_AUTO_RECALC",
+            "STATS_PERSISTENT",
+            "STATS_SAMPLE_PAGES",
+            "TABLESPACE",
+            "UNION",
+        ];
+        let w = word_at(self.t, self.i)?;
+        if OPTIONS.iter().any(|o| o.eq_ignore_ascii_case(&w)) {
+            return Some(format!("table option {w}"));
+        }
+        // `COMMENT '…'` (with or without the `=`) stands alone: what follows it is a string, not a
+        // word, so it has to be answered before the two-word spellings look for a second word.
+        if w.eq_ignore_ascii_case("COMMENT") {
+            return Some("table option COMMENT".to_string());
+        }
+        // The two-word spellings a dump writes: `DEFAULT CHARSET=…`, `CHARACTER SET …`,
+        // `ENABLE KEYS`, `DISABLE KEYS`.
+        let s = word_at(self.t, self.i + 1)?;
+        let two = |a: &str, b: &str| -> Option<String> {
+            (a.eq_ignore_ascii_case(&w) && b.eq_ignore_ascii_case(&s))
+                .then(|| format!("table option {w} {s}"))
+        };
+        two("DEFAULT", "CHARSET")
+            .or_else(|| two("DEFAULT", "COLLATE"))
+            .or_else(|| two("CHARACTER", "SET"))
+            .or_else(|| two("ENABLE", "KEYS"))
+            .or_else(|| two("DISABLE", "KEYS"))
+    }
+
+    /// Requires the statement to end here: only whitespace and the `;` may follow, the way
+    /// `parse_sql` requires a SELECT to end at EOF (src/analyze.rs:52-58).
+    fn finish(&mut self, stmt: &str) -> Result<()> {
+        while self.i < self.t.len() {
+            let t = &self.t[self.i].token;
+            if matches!(t, Token::Whitespace(_) | Token::SemiColon) {
+                self.i += 1;
+                continue;
+            }
+            return Err(refusal(
+                stmt,
+                &format!("trailing garbage after the statement: `{t}`"),
+            ));
+        }
+        Ok(())
     }
 
     /// One (possibly quoted) identifier.
@@ -758,6 +1185,30 @@ impl Cur<'_> {
         }
         Ok(name)
     }
+}
+
+/// The text of one clause of a statement: `tokens[from..to]` as written, on one line, and short
+/// enough for one log line.
+fn clause_text(stmt: &str, tokens: &[TokenWithSpan], from: usize, to: usize) -> String {
+    const MAX: usize = 80;
+    let (Some(a), Some(b)) = (
+        tokens.get(from),
+        to.checked_sub(1).and_then(|j| tokens.get(j)),
+    ) else {
+        return String::new();
+    };
+    let text = crate::analyzer::Text::new(stmt, tokens.to_vec());
+    let one = text
+        .text(a, b)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if one.chars().count() <= MAX {
+        return one;
+    }
+    let cut: String = one.chars().take(MAX).collect();
+    format!("{cut}…")
 }
 
 /// A token's text as an identifier: backticks and quotes dropped.
