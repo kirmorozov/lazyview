@@ -40,13 +40,21 @@
 #     target::postgres::connect::tests::verify_full_connects_to_a_tls_server \
 #     target::postgres::connect::tests::verify_full_refuses_a_wrong_host_name
 #
-# The same recipe for the SOURCE-side leg (`pg17-tls`, port 35443, job `integration-pgsrc`; the
-# sanctioned runner does not start it either, so bring it up under a per-run project WITH a
-# network_mode: bridge override — the owner rule of 2026-11-17 forbids a per-run compose network —
-# and take it down with `down -v` as soon as the proof is done):
+# The SOURCE-side leg (`pg17-tls`, port 35443, CI job `integration-pgsrc`) does NOT need any of that
+# by hand: `tmp/lvs-suite.sh` has a `pg17-tls` FLAVOR — it issues this material inside the TLS lock,
+# boots the service under the suite's bridge rules (owner rule of 2026-11-17: no per-run compose
+# network) and takes it down with `down -v` when the run ends, all by itself:
+#   tmp/lvs-suite.sh <target>/debug/deps/pgsrc_transport-<hash> <out-dir> pg17-tls \
+#     pgsrc_transport_streams_over_tls_verified
+# The flavor's env is the CI step's own (LAZYVIEW_TEST_PG_TLS_DSN / _CA, LAZYVIEW_TEST_REQUIRE_PG_TLS=1
+# plus the pgsrc switches REQUIRE_PG=1 and STRICT=pgsrc_), so a SKIP of the named test is red there,
+# never green. Until the S2a-tls PR lands its service is not in docker-compose.test.yml and the
+# flavor says so plainly ("pg17-tls is not a service of ...: nothing to start"); reproducing it by
+# hand before then means a per-run project WITH the bridge rule (tmp/lvs-compose-bridge-tls.yml) and
+# a `down -v` as soon as the proof is done:
 #   scripts/pg-tls-cert.sh
 #   docker compose -f docker-compose.test.yml -f docker-compose.local.yml \
-#     -f tmp/lvs-compose-pg17-tls.yml -p pgsrc-tls up -d --wait pg17-tls
+#     -f tmp/lvs-compose-bridge-tls.yml -p pgsrc-tls up -d --wait pg17-tls
 #   LAZYVIEW_TEST_REQUIRE_PG_TLS=1 \
 #   LAZYVIEW_TEST_PG_TLS_DSN=postgres://lv:lv@localhost:35443/lvtest \
 #   LAZYVIEW_TEST_PG_TLS_CA=$PWD/tmp/ci-pg-tls/ca.crt \
