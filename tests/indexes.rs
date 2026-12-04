@@ -5504,7 +5504,10 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
             // reconcile pass has certainly run inside it, and the claim is checked continuously, so a
             // rebuild that did happen fails here at once instead of at the end of a pause.
             let again = eng.snapshot();
-            touch_definition(&mut sc, "v_pair").await?;
+            // The rebuild itself wrote this view's row, so `updated_at` already holds "now" and a
+            // plain `SET updated_at = CURRENT_TIMESTAMP` would change nothing — no row event, no
+            // reload, and a wait for a pass that never comes. See [`touch_definition_again`].
+            touch_definition_again(&mut sc, "v_pair", 1).await?;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
                 eng.check_alive()?;
