@@ -129,11 +129,6 @@ const SEL_LINKS: &str = "SELECT e.id AS id, e.name AS name, i.amount AS amount F
 /// key over (the shape of `SEL_STATUS`).
 const SEL_WIDE: &str = "SELECT id, big, small, wide FROM items";
 
-/// The virtual generated column of H8/E3 (D4: declared as an explicit follow-up statement; the
-/// verb's exact spelling is Q1b/OPEN, this is D4's own wording).
-const H8_COLUMN: &str = "ALTER TABLE entity_status ADD COLUMN sig VARCHAR(32) \
-                         AS (CONCAT(status, '-', grp)) VIRTUAL";
-
 // ---------------------------------------------------------------------------------------------
 // The (c) notation of expectations.md: IDX(t) = E(t) ∪ declared, read off the target
 // ---------------------------------------------------------------------------------------------
@@ -1052,7 +1047,7 @@ async fn case_both(ctx: &Arc<Ctx>, case: &'static Case) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PART 1 — HAPPY PATH (H1-H8): expectations.md rows, verbatim (a)/(b)/(c)
+// PART 1 — HAPPY PATH (H1-H7): expectations.md rows, verbatim (a)/(b)/(c)
 // ---------------------------------------------------------------------------------------------
 
 /// A locally built `Case` cannot borrow its fixture arrays: the fields are `&'static` (the shape of
@@ -1808,79 +1803,6 @@ const H7_DECLARED: &[Decl] = &[
     decl("i_id_name", &["id", "name"]),
 ];
 
-/// H8 — a virtual generated column declared the same way, then indexed (D4).
-/// `happy · MYF (mysql ≥ 5.7, percona, mariadb ≥ 10.6) · PG: STORED only on ≤ 17`
-/// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` + `ALTER TABLE
-/// entity_status ADD COLUMN sig VARCHAR(32) AS (CONCAT(status, '-', grp)) VIRTUAL;` + `CREATE INDEX
-/// i_sig ON entity_status (sig);` (b) corpus `A`, then `UPDATE entities SET status = 'sent' WHERE
-/// id = 13` through the binlog; (c) the view table has `sig` rendered as
-/// `… GENERATED ALWAYS AS (concat(…)) VIRTUAL` (nothing of the kind is rendered today) and
-/// `IDX = E ∪ { i_sig (sig) }`; `sig` is not a projection column, so `SELECT *` from the view keeps
-/// returning only `id, grp, status`.
-///
-/// INTENTIONALLY RED (owner ruling D8; closes with #332, the P9/D4 generated-column ladder): the
-/// generated-column statement parses, but no target renders it on the view table yet, so the
-/// declared-index check (`target::decls::desired`) finds no `sig` in the table's layout and refuses
-/// `i_sig` ("… is over `sig`, which the view does not project …"). Declared in
-/// `tests/indexes-known-red.txt`; never weaken or skip this case: #332 turns it green.
-#[test]
-fn idx_on_declared_virtual_column() {
-    scenario("idx_on_declared_virtual_column", |ctx| async move {
-        let (v, mut eng, mut sc) = open(&ctx, "idx_h8", A, &spec_of(&CASE_H8, None), &[]).await?;
-        // (b) a binlog change while the view is live.
-        exec(&mut sc, "UPDATE entities SET status = 'sent' WHERE id = 13").await?;
-        settle(
-            &mut eng,
-            &mut sc,
-            "H8",
-            "entity_status",
-            "source",
-            "ready",
-            t_ready(),
-        )
-        .await?;
-        check_myf(&mut eng, &mut sc, &CASE_H8, "source").await?;
-        // (c) the column is engine-appended and rendered as a generated one…
-        let ddl = myf_show_create(&mut sc, "entity_status").await?;
-        ensure!(
-            ddl.contains("GENERATED ALWAYS AS") && ddl.to_ascii_lowercase().contains("virtual"),
-            "H8 (c): `sig` must be rendered as `… GENERATED ALWAYS AS (concat(…)) VIRTUAL` \
-             (src/target/mysql.rs:100-111 renders nothing of the kind today); SHOW CREATE TABLE:\n{ddl}",
-        );
-        // (c) …and is NOT a projection column: the view still returns id, grp, status only.
-        let cols = rows(
-            &mut sc,
-            "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'entity_status' \
-             AND EXTRA NOT LIKE '%INVISIBLE%' ORDER BY ORDINAL_POSITION",
-        )
-        .await?;
-        let cols: Vec<String> = cols
-            .into_iter()
-            .filter_map(|r| r.first().cloned().flatten())
-            .collect();
-        ensure!(
-            eq_strs(&cols, &["id", "grp", "status"]),
-            "H8 (c): SELECT * of the view must still return only id, grp, status; the visible \
-             columns are {cols:?}",
-        );
-        drop(v);
-        eng.stop().await
-    });
-}
-
-const CASE_H8: Case = Case {
-    id: "H8",
-    tag: "idx_h8",
-    ddl: A,
-    view: "entity_status",
-    select: SEL_STATUS,
-    decls: &[H8_COLUMN, "CREATE INDEX i_sig ON entity_status (sig)"],
-    declared: &[decl("i_sig", &["sig"])],
-    err: &[],
-    pg: false,
-};
-
 // ---------------------------------------------------------------------------------------------
 // PART 2 — WEIRD EDGE CASES (E1-E12)
 // ---------------------------------------------------------------------------------------------
@@ -2081,12 +2003,13 @@ const CASE_E3: Case = Case {
     pg: true,
 };
 
-/// E3 — an index over a virtual generated column that was **not** declared. `edge · MYF · PG`
-/// (a) H8's script with the `ADD COLUMN sig …` statement removed, leaving `CREATE INDEX i_sig ON
+/// E3 — an index over a column the view does not project. `edge · MYF · PG`
+/// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` + `CREATE INDEX i_sig ON
 /// entity_status (sig);`; (b) corpus `A`; (c) no index appears, the refusal is recorded with a named
 /// error naming the column and the missing declaration, and the view is `ready` and keeps serving
-/// rows (owner 2026-12-01). D4 requires the explicit column statement, so the engine must not invent the
-/// column.
+/// rows (owner 2026-12-01). D4 requires the explicit column statement, so the engine must not invent
+/// the column: the generated column of the old H8 case is phase 4 (#470, owner's ruling of
+/// 2026-12-03), so an index over a column only such a clause spoke of stays refused by name.
 #[test]
 fn idx_over_undeclared_column_errors() {
     scenario("idx_over_undeclared_column_errors", |ctx| async move {
@@ -2631,7 +2554,8 @@ const CASE_E9_PG: Case = Case {
 /// src/target/postgres.rs:754-762). Whether a capability gate is consulted per target product/version
 /// is Q5/OPEN (facts.md: `Kind` has no MariaDB/Percona distinction); the per-flavor capability split
 /// itself is the `index_kind_supported_per_flavor` case in this file (#332), the case lv-super filed
-/// to close it together with `idx_on_declared_virtual_column`.
+/// for it. (The generated-column half of #332 is phase 4, #470: an `ADD COLUMN` clause of a
+/// definition belongs there, owner's ruling of 2026-12-03.)
 #[test]
 fn idx_fulltext_refused_on_pg() {
     scenario("idx_fulltext_refused_on_pg", |ctx| async move {

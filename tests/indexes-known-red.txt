@@ -22,10 +22,17 @@
 # green AND the issue it cites is actually closed. None of them may be weakened, skipped, renamed or
 # deleted to make CI pass: this file is the specification, never a place to park a regression.
 #
-# The one entry that cites #332 ("indexes: per-flavor Kind split (closes
+# The two entries that cited #332 ("indexes: per-flavor Kind split (closes
 # index_kind_supported_per_flavor and idx_on_declared_virtual_column)", lv-super msg_bf0f022918d7)
-# rather than #278 is `idx_on_declared_virtual_column`: #332 stays OPEN for it, and lv-super's ruling
-# of 2026-12-02 (§5 ruling 3) keeps it red until the STORED/virtual-column answer lands.
+# rather than #278 were `idx_on_declared_virtual_column` and `index_kind_supported_per_flavor`; both
+# left this file in #480, so it has no entries left. `index_kind_supported_per_flavor` was green at
+# this head and its case was deleted here with its entry. `idx_on_declared_virtual_column` went with
+# the owner's ruling of 2026-12-03 ("add column put in Phase 4", #470): the D4 generated column was
+# never rendered on a view table (that is what kept the case red), the `ADD COLUMN` clause of a
+# definition is read and IGNORED with one WARN until phase 4 builds it, so there is no declared
+# generated column to index and the case went with the implementation it tested. It is not green: the
+# behavior it described (a generated column on the view table) does not exist, and #470 owns it now.
+# lv-super's honesty record of 2026-12-03 covers the removal and what it means for #332.
 # `index_kind_supported_per_flavor` left this file in the per-product PR (the `Product`/`ServerInfo`
 # seam of `src/target/mod.rs`, lv-super msg_1d16d86172e5): its two assertions are green at that
 # head, and the issue it cites is #332's *other* half, so this line went while the entry above and
@@ -86,4 +93,3 @@
 #     retries AFTER the first try). Each case's own bound was also wrong — E12 waited on a row that
 #     had not had its next bounded attempt yet, MDL waited for a `COUNT(*)` a `GROUP BY` view can
 #     never return — and both now assert what the case says it asserts.
-idx_on_declared_virtual_column by-design #332
