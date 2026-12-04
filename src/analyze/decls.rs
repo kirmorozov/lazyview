@@ -100,9 +100,7 @@ pub struct PkDecl {
 /// reformats it, still declares the same key).
 impl PartialEq for PkDecl {
     fn eq(&self, other: &PkDecl) -> bool {
-        self.table == other.table
-            && self.cols == other.cols
-            && self.name.eq(&other.name)
+        self.table == other.table && self.cols == other.cols && self.name.eq(&other.name)
     }
 }
 
@@ -747,7 +745,8 @@ fn parse_add_primary_key(
         // The clause asks for something that is not the key lazyview builds: one WARN, and the view
         // keeps the key the engine derived. The options of a key that is not declared are noise
         // beside the reason it is not (the same rule as a skipped index).
-        out.ignored.retain(|i| i.index.as_deref() != Some(PRIMARY_KEY));
+        out.ignored
+            .retain(|i| i.index.as_deref() != Some(PRIMARY_KEY));
         out.ignored.push(IgnoredClause::pk_skipped(why));
         return Ok(());
     }
@@ -755,7 +754,8 @@ fn parse_add_primary_key(
         out.refused.push(RefusedDecl::clause(
             &text,
             "a view declares one PRIMARY KEY: this statement declares a second one (the key that \
-             stands is the first one written)".to_string(),
+             stands is the first one written)"
+                .to_string(),
         ));
         return Ok(());
     }
@@ -786,7 +786,8 @@ fn pk_body(c: &mut Cur, stmt: &str, out: &mut ParsedStmt) -> Result<(Vec<String>
     if c.kw("USING") {
         c.i += 1;
         let m = c.ident(stmt, "BTREE or HASH after USING")?;
-        out.ignored.push(IgnoredClause::pk_option(format!("USING {m}")));
+        out.ignored
+            .push(IgnoredClause::pk_option(format!("USING {m}")));
     }
     c.ws();
     if !c.eat(Token::LParen) {
@@ -817,10 +818,7 @@ fn pk_body(c: &mut Cur, stmt: &str, out: &mut ParsedStmt) -> Result<(Vec<String>
             ));
         }
         if matches!(c.t.get(c.i).map(|t| &t.token), Some(Token::LParen)) {
-            take(
-                &mut skip,
-                "an expression (functional) PRIMARY KEY part",
-            );
+            take(&mut skip, "an expression (functional) PRIMARY KEY part");
             c.i = c.close(stmt, c.i)?;
         } else {
             let from = c.mark();
@@ -972,8 +970,7 @@ fn index_options(
         } else if c.kw("COMMENT") {
             c.i += 1;
             let _ = c.ident(stmt, "the text of the index COMMENT")?;
-            out.ignored
-                .push(ignored("an index COMMENT".to_string()));
+            out.ignored.push(ignored("an index COMMENT".to_string()));
         } else if c.kw("KEY_BLOCK_SIZE") {
             c.i += 1;
             c.eat_eq();
@@ -999,7 +996,8 @@ fn index_options(
             } else {
                 let _ = c.eat_value();
             }
-            out.ignored.push(ignored("WITH storage options".to_string()));
+            out.ignored
+                .push(ignored("WITH storage options".to_string()));
         } else if c.kw("WHERE") {
             // A partial index is a different index, not the same one with an option left out; a
             // partial key is not a table's key at all.
@@ -1128,15 +1126,21 @@ pub(crate) fn accept(
                 match (pk.take(), p.pk) {
                     (None, p) => pk = p,
                     (kept @ Some(_), None) => pk = kept,
-                    (Some(kept), Some(later)) => refused.push(RefusedDecl::clause(
-                        &later.stmt,
-                        format!(
-                            "a view declares one PRIMARY KEY: {} already declares it as ({}); \
-                             this statement declares another",
-                            kept.stmt,
-                            kept.cols.join(", ")
-                        ),
-                    )),
+                    (kept @ Some(_), Some(later)) => {
+                        let kept_pk = kept.as_ref().expect("bound by the pattern above");
+                        refused.push(RefusedDecl::clause(
+                            &later.stmt,
+                            format!(
+                                "a view declares one PRIMARY KEY: {} already declares it as ({}); \
+                                 this statement declares another",
+                                kept_pk.stmt,
+                                kept_pk.cols.join(", ")
+                            ),
+                        ));
+                        // The key that stands is the one written first: the later statement's own
+                        // failure costs it its own clause, nothing else.
+                        pk = kept;
+                    }
                 }
             }
             Err(e) => refused.push(RefusedDecl::new(

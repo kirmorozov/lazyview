@@ -1288,7 +1288,8 @@ pub(crate) fn partial_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String, S
         .filter(|(_, at)| {
             !(unit_index
                 && at.len() <= key.len()
-                && at.iter()
+                && at
+                    .iter()
                     .map(|&u| layout.unit_pos[u])
                     .eq(key[..at.len()].iter().copied()))
         })

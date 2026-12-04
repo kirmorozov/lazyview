@@ -1826,12 +1826,12 @@ fn ignores_the_options_of_a_declared_key() {
         );
         let w = warnings(&def);
         assert!(
-            w.iter().any(|x| mentions(x, needle) && mentions(x, "not implemented yet")),
+            w.iter()
+                .any(|x| mentions(x, needle) && mentions(x, "not implemented yet")),
             "{what}: `{decl}` must say `not implemented yet` about {needle}: {w:?}"
         );
         assert!(
-            w.iter()
-                .all(|x| !mentions(x, "no key is declared")),
+            w.iter().all(|x| !mentions(x, "no key is declared")),
             "{what}: an option of a key that IS declared must not say the key was skipped: {w:?}"
         );
     }

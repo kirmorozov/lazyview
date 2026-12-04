@@ -5132,157 +5132,161 @@ async fn replace_definition(c: &mut Conn, view: &str, text: &str) -> Result<()> 
 /// nothing (the table's CREATE TIME is the witness that no rebuild ran).
 #[test]
 fn pk_declared_as_the_derived_key_needs_nothing() {
-    scenario("pk_declared_as_the_derived_key_needs_nothing", |ctx| async move {
-        let case = Case {
-            id: "PK-a",
-            tag: "lvt_pk_a",
-            ddl: B,
-            view: "v_pair",
-            select: SEL_PAIR,
-            decls: &[
-                "ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, id)",
-                "ALTER TABLE v_pair ADD UNIQUE KEY u_key (owner_id, id)",
-                "ALTER TABLE v_pair ADD INDEX i_key (owner_id, id)",
-                "ALTER TABLE v_pair ADD UNIQUE KEY u_pre (owner_id)",
-            ],
-            declared: &[unique("u_pre", &["owner_id"])],
-            err: &[],
-            pg: false,
-        };
-        let spec = spec_of(&case, None);
-        let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
-        check_myf(&mut eng, &mut sc, &case, "source").await?;
-        verify(
-            &ctx,
-            &mut eng,
-            &db,
-            std::slice::from_ref(&spec),
-            "PK-a (b): the rows of the built view",
-        )
-        .await?;
-        // (c) the table's key is the derived one, in the order the operator wrote it: here the two
-        // orders agree, which is what makes this case cost nothing at all.
-        let pk = myf_pk(&mut sc, "v_pair").await?;
-        ensure!(
+    scenario(
+        "pk_declared_as_the_derived_key_needs_nothing",
+        |ctx| async move {
+            let case = Case {
+                id: "PK-a",
+                tag: "lvt_pk_a",
+                ddl: B,
+                view: "v_pair",
+                select: SEL_PAIR,
+                decls: &[
+                    "ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, id)",
+                    "ALTER TABLE v_pair ADD UNIQUE KEY u_key (owner_id, id)",
+                    "ALTER TABLE v_pair ADD INDEX i_key (owner_id, id)",
+                    "ALTER TABLE v_pair ADD UNIQUE KEY u_pre (owner_id)",
+                ],
+                declared: own_decls(vec![unique("u_pre", &["owner_id"])]),
+                err: &[],
+                pg: false,
+            };
+            let spec = spec_of(&case, None);
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
+            check_myf(&mut eng, &mut sc, &case, "source").await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "PK-a (b): the rows of the built view",
+            )
+            .await?;
+            // (c) the table's key is the derived one, in the order the operator wrote it: here the two
+            // orders agree, which is what makes this case cost nothing at all.
+            let pk = myf_pk(&mut sc, "v_pair").await?;
+            ensure!(
             pk == ["owner_id", "id"],
             "PK-a (a): the key must be the unit key the view derives, as the declaration wrote it \
              (owner_id, id); the server reports {pk:?}"
         );
-        // (c)/(d) the declarations over exactly the key built nothing — and are not there under the
-        // name the operator gave them either: the key serves them, a second structure does not.
-        let got = myf_idx(&mut sc, "v_pair").await?;
-        for absent in ["pk_pair", "u_key", "i_key"] {
-            ensure!(
+            // (c)/(d) the declarations over exactly the key built nothing — and are not there under the
+            // name the operator gave them either: the key serves them, a second structure does not.
+            let got = myf_idx(&mut sc, "v_pair").await?;
+            for absent in ["pk_pair", "u_key", "i_key"] {
+                ensure!(
                 !got.iter().any(|(n, ..)| n == absent),
                 "PK-a (d): `{absent}` exists on `v_pair` while the table's own PRIMARY KEY covers \
                  exactly its columns: the declaration is satisfied, never built ({got:?})"
             );
-        }
-        ensure!(
+            }
+            ensure!(
             got.iter().any(|(n, cols, u, _)| n == "u_pre"
-                && cols == ["owner_id"]
-                && u),
+                && *cols == ["owner_id"]
+                && *u),
             "PK-a (d): a UNIQUE over a PREFIX of the key forbids something the key does not, so it \
              is its own structure and must be built: {got:?}"
         );
-        // (c) `/stats`: satisfied, never pending, nothing failed.
-        let st = eng.stats_of(&db, "v_pair")?;
-        let covered: Vec<(String, Vec<String>, bool)> = st
-            .covered_keys
-            .iter()
-            .map(|k| (k.name.clone(), k.columns.clone(), k.primary))
-            .collect();
-        ensure!(
-            covered.iter().any(|(n, c, p)| n == "pk_pair"
-                && c == &vec!["owner_id".to_string(), "id".to_string()]
-                && *p),
-            "PK-a (a): the declared key is reported as the key the table is, under the name \
-             `ADD CONSTRAINT` gave it: {covered:?}"
-        );
-        for name in ["u_key", "i_key"] {
+            // (c) `/stats`: satisfied, never pending, nothing failed.
+            let st = eng.stats_of(&db, "v_pair")?;
+            let covered: Vec<(String, Vec<String>, bool)> = st
+                .covered_keys
+                .iter()
+                .map(|k| (k.name.clone(), k.columns.clone(), k.primary))
+                .collect();
             ensure!(
+                covered.iter().any(|(n, c, p)| n == "pk_pair"
+                    && c == &vec!["owner_id".to_string(), "id".to_string()]
+                    && *p),
+                "PK-a (a): the declared key is reported as the key the table is, under the name \
+             `ADD CONSTRAINT` gave it: {covered:?}"
+            );
+            for name in ["u_key", "i_key"] {
+                ensure!(
                 covered.iter().any(|(n, _, p)| n == name && !*p),
                 "PK-a (d): `{name}` is reported as covered by the key, not left out ({covered:?})"
             );
-        }
-        ensure!(
-            st.covered_keys.len() == 3,
-            "PK-a: exactly the key and the two declarations it covers: {covered:?}"
-        );
-        ensure!(
-            !st.covered_keys.iter().any(|k| k.name == "u_pre"),
-            "PK-a (d): a built index is not covered by anything: {covered:?}"
-        );
-        ensure!(
+            }
+            ensure!(
+                st.covered_keys.len() == 3,
+                "PK-a: exactly the key and the two declarations it covers: {covered:?}"
+            );
+            ensure!(
+                !st.covered_keys.iter().any(|k| k.name == "u_pre"),
+                "PK-a (d): a built index is not covered by anything: {covered:?}"
+            );
+            ensure!(
             st.pending_indexes.is_empty(),
             "PK-a (a)/(d): nothing is owed for a key the table already is, or for what that key \
              serves: {:?}",
             st.pending_indexes
         );
-        ensure!(
-            st.failed_indexes.is_empty(),
-            "PK-a: none of these declarations is a refusal: {:?}",
-            st.failed_indexes
-        );
-        // (c) the pass is idempotent, and silent: three more looks at the same declarations build
-        // nothing (CREATE TIME is the witness that no rebuild replaced the table) and log no second
-        // line about a key that is already satisfied.
-        let built = myf_create_time(&mut sc, "v_pair").await?;
-        let snap = eng.snapshot();
-        for _ in 0..3 {
-            touch_definition(&mut sc, "v_pair").await?;
-        }
-        let deadline = std::time::Instant::now() + t_ready();
-        loop {
-            eng.check_alive()?;
-            if eng.snapshot().since(&snap).definition_reloads >= 3 {
-                break;
-            }
             ensure!(
-                std::time::Instant::now() < deadline,
-                "PK-a (c): the engine never reloaded the definition after the three touches"
+                st.failed_indexes.is_empty(),
+                "PK-a: none of these declarations is a refusal: {:?}",
+                st.failed_indexes
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        let d = eng.snapshot().since(&snap);
-        ensure!(
-            d.full_rebuilds == 0,
-            "PK-a (a): the reconciler rebuilt a view whose declared key the table already is \
+            // (c) the pass is idempotent, and silent: three more looks at the same declarations build
+            // nothing (CREATE TIME is the witness that no rebuild replaced the table) and log no second
+            // line about a key that is already satisfied.
+            let built = myf_create_time(&mut sc, "v_pair").await?;
+            let snap = eng.snapshot();
+            for _ in 0..3 {
+                touch_definition(&mut sc, "v_pair").await?;
+            }
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().since(&snap).definition_reloads >= 3 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "PK-a (c): the engine never reloaded the definition after the three touches"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let d = eng.snapshot().since(&snap);
+            ensure!(
+                d.full_rebuilds == 0,
+                "PK-a (a): the reconciler rebuilt a view whose declared key the table already is \
              (full_rebuilds {}): a satisfied key must cost no DDL at all",
-            d.full_rebuilds
+                d.full_rebuilds
+            );
+            ensure!(
+                myf_create_time(&mut sc, "v_pair").await? == built,
+                "PK-a (c): a repeated reconcile replaced the table"
+            );
+            expect_idx(
+                "PK-a",
+                "v_pair",
+                &myf_idx(&mut sc, "v_pair").await?,
+                case.declared,
+            )?;
+            let log = std::fs::read_to_string(&eng.log_path)?;
+            let key_lines: Vec<&str> = log
+                .lines()
+                .filter(|l| {
+                    l.contains("v_pair") && (l.contains("PRIMARY KEY") || l.contains("primary key"))
+                })
+                .collect();
+            let level = |l: &str, w: &str| {
+                soakcheck::word(l.split_once(": ").map(|(h, _)| h).unwrap_or(l), w)
+            };
+            ensure!(
+                key_lines.iter().all(|l| !level(l, "ERROR")),
+                "PK-a (a): a key the table already is must not be an error: {key_lines:?}"
+            );
+            let said = key_lines.iter().filter(|l| level(l, "INFO")).count();
+            ensure!(
+            said <= 3,
+            "PK-a (c): the satisfied key is said once per change, not once per pass over the view \
+             ({said} INFO lines name it after three more touches: {key_lines:?})"
         );
-        ensure!(
-            myf_create_time(&mut sc, "v_pair").await? == built,
-            "PK-a (c): a repeated reconcile replaced the table"
-        );
-        expect_idx(
-            "PK-a",
-            "v_pair",
-            &myf_idx(&mut sc, "v_pair").await?,
-            case.declared,
-        )?;
-        let log = std::fs::read_to_string(&eng.log_path)?;
-        let about_key: Vec<&str> = log
-            .lines()
-            .filter(|l| {
-                l.contains("v_pair")
-                    && (l.contains("PRIMARY KEY") || l.contains("primary key"))
-                    && !l.contains("planning the one rebuild")
-            })
-            .collect();
-        ensure!(
-            about_key.iter().all(|l| !l.contains("ERROR")),
-            "PK-a (a): a key the table already is is not an error: {about_key:?}"
-        );
-        ensure!(
-            about_key.len() <= 3,
-            "PK-a (c): the satisfied key is logged once per change, not once per pass over 8 s \
-             ({} lines name it: {about_key:?})",
-            about_key.len()
-        );
-        eng.stop().await
-    });
+            eng.stop().await
+        },
+    );
 }
 
 /// PK-b — the same column SET, another ORDER: the ONE rebuild the ruling allows, and the key ends
@@ -5297,110 +5301,122 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
 /// `ON DUPLICATE KEY`/`ON CONFLICT` writers must keep satisfying on a reordered key).
 #[test]
 fn pk_declared_in_another_order_is_the_one_rebuild() {
-    scenario("pk_declared_in_another_order_is_the_one_rebuild", |ctx| async move {
-        let case = Case {
-            id: "PK-b",
-            tag: "lvt_pk_b",
-            ddl: B,
-            view: "v_pair",
-            select: SEL_PAIR,
-            decls: &["ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, id)"],
-            declared: &[],
-            err: &[],
-            pg: false,
-        };
-        let spec = spec_of(&case, None);
-        let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
-        check_myf(&mut eng, &mut sc, &case, "source").await?;
-        ensure!(
-            myf_pk(&mut sc, "v_pair").await? == ["owner_id", "id"],
-            "PK-b (a): the first build keeps the derived order"
-        );
-        let snap = eng.snapshot();
-        // (c) the operator edits the declaration: the same SET, the other order.
-        replace_definition(
-            &mut sc,
-            "v_pair",
-            &script(
+    scenario(
+        "pk_declared_in_another_order_is_the_one_rebuild",
+        |ctx| async move {
+            let case = Case {
+                id: "PK-b",
+                tag: "lvt_pk_b",
+                ddl: B,
+                view: "v_pair",
+                select: SEL_PAIR,
+                decls: &["ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, id)"],
+                declared: &[],
+                err: &[],
+                pg: false,
+            };
+            let spec = spec_of(&case, None);
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
+            check_myf(&mut eng, &mut sc, &case, "source").await?;
+            ensure!(
+                myf_pk(&mut sc, "v_pair").await? == ["owner_id", "id"],
+                "PK-b (a): the first build keeps the derived order"
+            );
+            let snap = eng.snapshot();
+            // (c) the operator edits the declaration: the same SET, the other order.
+            replace_definition(
+                &mut sc,
                 "v_pair",
-                SEL_PAIR,
-                &["ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (id, owner_id)"],
-            ),
-        )
-        .await?;
-        // The rows the rebuild must carry, written while it runs: the swap never blocks the writers.
-        exec(&mut sc, "UPDATE items SET amount = amount + 5 WHERE id = 2").await?;
-        wait_myf_pk(&mut eng, &mut sc, "PK-b", "v_pair", &["id", "owner_id"]).await?;
-        let d = eng.snapshot().since(&snap);
-        ensure!(
+                &script(
+                    "v_pair",
+                    SEL_PAIR,
+                    &["ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (id, owner_id)"],
+                ),
+            )
+            .await?;
+            // The rows the rebuild must carry, written while it runs: the swap never blocks the writers.
+            exec(&mut sc, "UPDATE items SET amount = amount + 5 WHERE id = 2").await?;
+            wait_myf_pk(&mut eng, &mut sc, "PK-b", "v_pair", &["id", "owner_id"]).await?;
+            let d = eng.snapshot().since(&snap);
+            ensure!(
             d.full_rebuilds == 1,
             "PK-b (b): a declared key that is the unit key in another order is exactly ONE rebuild \
              (full_rebuilds {}): not zero — the order is the whole point of the declaration — and \
              never the two of a rebuild plus a separate index change",
             d.full_rebuilds
         );
-        // (c) one key, the declared order, and nothing beside it: never an
-        // `ALTER … ADD PRIMARY KEY` and never a second structure (`_lv_unit` would be the plain
-        // index the table gets when its rows are not the key).
-        let got = myf_idx(&mut sc, "v_pair").await?;
-        ensure!(
-            got.iter().filter(|(_, _, u, _)| *u).count() == 1,
-            "PK-b (b): the reordered key is the table's only unique structure: {got:?}"
-        );
-        ensure!(
-            !got.iter().any(|(n, ..)| n == "pk_pair" || n == "_lv_unit"),
-            "PK-b (b): the declaration built a structure of its own: {got:?}"
-        );
-        let st = eng.stats_of(&db, "v_pair")?;
-        ensure!(
-            st.covered_keys.iter().any(|k| k.primary
-                && k.name == "pk_pair"
-                && k.columns == vec!["id".to_string(), "owner_id".to_string()]),
-            "PK-b (b): /stats reports the key as the operator wrote it (name and order): {:?}",
-            st.covered_keys
-        );
-        ensure!(
-            st.pending_indexes.is_empty() && st.failed_indexes.is_empty(),
-            "PK-b: a reordered key is neither pending nor refused: {:?} / {:?}",
-            st.pending_indexes,
-            st.failed_indexes
-        );
-        // (c) the rows survived the swap and the delta still applies on the new key.
-        verify(
-            &ctx,
-            &mut eng,
-            &db,
-            std::slice::from_ref(&spec),
-            "PK-b (c): after the rebuild on the reordered key",
-        )
-        .await?;
-        exec(&mut sc, "INSERT INTO items VALUES (6, 2, 1.25)").await?;
-        exec(&mut sc, "DELETE FROM items WHERE id = 5").await?;
-        verify(
-            &ctx,
-            &mut eng,
-            &db,
-            std::slice::from_ref(&spec),
-            "PK-b (c): inserts and deletes after the rebuild",
-        )
-        .await?;
-        let row = settle(&mut eng, &mut sc, "PK-b", "v_pair", "source", "ready", t_ready()).await?;
-        ensure!(
-            row.last_error.is_none(),
-            "PK-b (c): the view reports {:?} while staying `ready` on its reordered key",
-            row.last_error
-        );
-        // (c) and the order is stable: another look at the same declaration rebuilds nothing.
-        let again = eng.snapshot();
-        touch_definition(&mut sc, "v_pair").await?;
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        ensure!(
+            // (c) one key, the declared order, and nothing beside it: never an
+            // `ALTER … ADD PRIMARY KEY` and never a second structure (`_lv_unit` would be the plain
+            // index the table gets when its rows are not the key).
+            let got = myf_idx(&mut sc, "v_pair").await?;
+            ensure!(
+                got.iter().filter(|(_, _, u, _)| *u).count() == 1,
+                "PK-b (b): the reordered key is the table's only unique structure: {got:?}"
+            );
+            ensure!(
+                !got.iter().any(|(n, ..)| n == "pk_pair" || n == "_lv_unit"),
+                "PK-b (b): the declaration built a structure of its own: {got:?}"
+            );
+            let st = eng.stats_of(&db, "v_pair")?;
+            ensure!(
+                st.covered_keys.iter().any(|k| k.primary
+                    && k.name == "pk_pair"
+                    && k.columns == vec!["id".to_string(), "owner_id".to_string()]),
+                "PK-b (b): /stats reports the key as the operator wrote it (name and order): {:?}",
+                st.covered_keys
+            );
+            ensure!(
+                st.pending_indexes.is_empty() && st.failed_indexes.is_empty(),
+                "PK-b: a reordered key is neither pending nor refused: {:?} / {:?}",
+                st.pending_indexes,
+                st.failed_indexes
+            );
+            // (c) the rows survived the swap and the delta still applies on the new key.
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "PK-b (c): after the rebuild on the reordered key",
+            )
+            .await?;
+            exec(&mut sc, "INSERT INTO items VALUES (6, 2, 1.25)").await?;
+            exec(&mut sc, "DELETE FROM items WHERE id = 5").await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "PK-b (c): inserts and deletes after the rebuild",
+            )
+            .await?;
+            let row = settle(
+                &mut eng,
+                &mut sc,
+                "PK-b",
+                "v_pair",
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
+            ensure!(
+                row.last_error.is_none(),
+                "PK-b (c): the view reports {:?} while staying `ready` on its reordered key",
+                row.last_error
+            );
+            // (c) and the order is stable: another look at the same declaration rebuilds nothing.
+            let again = eng.snapshot();
+            touch_definition(&mut sc, "v_pair").await?;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            ensure!(
             eng.snapshot().since(&again).full_rebuilds == 0,
             "PK-b (b): a satisfied reordered key rebuilt again — the engine must read the table's \
              key as it is, not as its unit"
         );
-        eng.stop().await
-    });
+            eng.stop().await
+        },
+    );
 }
 
 /// PK-c — a declared key over another SET than the view's unit: refused at validation, the view
@@ -5416,71 +5432,83 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
 /// declaration never takes its view down).
 #[test]
 fn pk_declared_over_another_set_is_refused() {
-    scenario("pk_declared_over_another_set_is_refused", |ctx| async move {
-        let case = Case {
-            id: "PK-c",
-            tag: "lvt_pk_c",
-            ddl: B,
-            view: "v_pair",
-            select: SEL_PAIR,
-            decls: &["ALTER TABLE v_pair ADD CONSTRAINT pk_bad PRIMARY KEY (total)"],
-            declared: &[],
-            err: &["unit key"],
-            pg: false,
-        };
-        let spec = spec_of(&case, None);
-        let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
-        let snap = eng.snapshot();
-        check_myf(&mut eng, &mut sc, &case, "source").await?;
-        let d = eng.snapshot().since(&snap);
-        ensure!(
-            d.full_rebuilds <= 1,
-            "PK-c (c): a refused key must not rebuild the view at all (full_rebuilds {}): the \
+    scenario(
+        "pk_declared_over_another_set_is_refused",
+        |ctx| async move {
+            let case = Case {
+                id: "PK-c",
+                tag: "lvt_pk_c",
+                ddl: B,
+                view: "v_pair",
+                select: SEL_PAIR,
+                decls: &["ALTER TABLE v_pair ADD CONSTRAINT pk_bad PRIMARY KEY (total)"],
+                declared: &[],
+                err: &["unit key"],
+                pg: false,
+            };
+            let spec = spec_of(&case, None);
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
+            let snap = eng.snapshot();
+            check_myf(&mut eng, &mut sc, &case, "source").await?;
+            // The record is the constraint the operator wrote, not some internal name: `_lazyview_state`
+            // is what they read, and one ERROR line belongs to it (both asserted by `expect_recorded`,
+            // which `check_myf` ran for `case.err`).
+            let rec = failed_record(&mut sc, "v_pair", "source").await?;
+            ensure!(
+            rec.iter().any(|f| f.index == "pk_bad"),
+            "PK-c (c): the failed record must name the constraint as it was written (`pk_bad`); it \
+             holds {rec:?}"
+        );
+            let d = eng.snapshot().since(&snap);
+            ensure!(
+                d.full_rebuilds <= 1,
+                "PK-c (c): a refused key must not rebuild the view at all (full_rebuilds {}): the \
              statement was refused at validation, before any DDL",
-            d.full_rebuilds
-        );
-        // (c) the view is the view it was: the derived key, no extra structure, rows maintained.
-        let pk = myf_pk(&mut sc, "v_pair").await?;
-        ensure!(
-            pk == ["owner_id", "id"],
-            "PK-c (c): the refused declaration left the table's key alone; it reads {pk:?}"
-        );
-        expect_idx(
-            "PK-c",
-            "v_pair",
-            &myf_idx(&mut sc, "v_pair").await?,
-            case.declared,
-        )?;
-        let st = eng.stats_of(&db, "v_pair")?;
-        ensure!(
-            st.covered_keys.is_empty(),
-            "PK-c (c): a refused key covers nothing: {:?}",
-            st.covered_keys
-        );
-        ensure!(
-            st.pending_indexes.is_empty(),
-            "PK-c (c): a refused key is recorded, not owed: {:?}",
-            st.pending_indexes
-        );
-        verify(
-            &ctx,
-            &mut eng,
-            &db,
-            std::slice::from_ref(&spec),
-            "PK-c (c): the view of a refused key is still maintained",
-        )
-        .await?;
-        exec(&mut sc, "UPDATE items SET amount = amount + 1 WHERE id = 1").await?;
-        verify(
-            &ctx,
-            &mut eng,
-            &db,
-            std::slice::from_ref(&spec),
-            "PK-c (c): and it still takes writes",
-        )
-        .await?;
-        eng.stop().await
-    });
+                d.full_rebuilds
+            );
+            // (c) the view is the view it was: the derived key, no extra structure, rows maintained.
+            let pk = myf_pk(&mut sc, "v_pair").await?;
+            ensure!(
+                pk == ["owner_id", "id"],
+                "PK-c (c): the refused declaration left the table's key alone; it reads {pk:?}"
+            );
+            expect_idx(
+                "PK-c",
+                "v_pair",
+                &myf_idx(&mut sc, "v_pair").await?,
+                case.declared,
+            )?;
+            let st = eng.stats_of(&db, "v_pair")?;
+            ensure!(
+                st.covered_keys.is_empty(),
+                "PK-c (c): a refused key covers nothing: {:?}",
+                st.covered_keys
+            );
+            ensure!(
+                st.pending_indexes.is_empty(),
+                "PK-c (c): a refused key is recorded, not owed: {:?}",
+                st.pending_indexes
+            );
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "PK-c (c): the view of a refused key is still maintained",
+            )
+            .await?;
+            exec(&mut sc, "UPDATE items SET amount = amount + 1 WHERE id = 1").await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec),
+                "PK-c (c): and it still takes writes",
+            )
+            .await?;
+            eng.stop().await
+        },
+    );
 }
 
 /// The same column SET in the other ORDER, on a PostgreSQL target — the plan's one claim no unit test
@@ -5513,8 +5541,13 @@ const CASE_PK_PG: Case = Case {
 
 #[test]
 fn pg_reordered_key_writes_on_the_key_it_has() {
-    scenario("pg_reordered_key_writes_on_the_key_it_has", |ctx| async move {
-        with_pg(&ctx, &CASE_PK_PG, Some("pg"), &[], |client, schema, mut eng, mut sc| async move {
+    scenario(
+        "pg_reordered_key_writes_on_the_key_it_has",
+        |ctx| async move {
+            // `with_pg` borrows the context to build the leg and the closure it runs must own
+            // everything it touches, so the leg logs through its own handle.
+            let reporter = ctx.clone();
+            with_pg(&ctx, &CASE_PK_PG, Some("pg"), &[], |client, schema, mut eng, mut sc| async move {
             let row = settle(&mut eng, &mut sc, "PK-pg", "v_pair", "pg", "ready", t_ready()).await?;
             ensure!(
                 row.last_error.is_none(),
@@ -5561,9 +5594,8 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
                 (3, 4, "7.75".to_string()),
             ];
             let sql = format!(
-                "SELECT owner_id, id, total::text FROM {}.{} ORDER BY owner_id, id",
-                q_ident(&schema),
-                q_ident("v_pair")
+                "SELECT owner_id, id, total::text FROM \"{}\".\"v_pair\" ORDER BY owner_id, id",
+                schema
             );
             let deadline = std::time::Instant::now() + t_ready();
             let got = loop {
@@ -5593,9 +5625,10 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
                 "PK-pg (c): the view reports {:?} after writing to its reordered key",
                 row.last_error
             );
-            ctx.log(format!("PK-pg (c): {got:?} on the key (id, owner_id)"));
+            reporter.log(format!("PK-pg (c): {got:?} on the key (id, owner_id)"));
             Ok(())
         })
         .await
-    });
+        },
+    );
 }

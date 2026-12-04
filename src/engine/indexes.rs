@@ -806,16 +806,14 @@ impl Engine {
                 primary: true,
             });
         }
-        covered.extend(
-            target::decls::covered_by_pk(decls, layout)
-                .into_iter()
-                .map(|(name, columns)| crate::stats::CoveredKey {
-                    target: target_name.to_string(),
-                    name,
-                    columns,
-                    primary: false,
-                }),
-        );
+        covered.extend(target::decls::covered_by_pk(decls, layout).into_iter().map(
+            |(name, columns)| crate::stats::CoveredKey {
+                target: target_name.to_string(),
+                name,
+                columns,
+                primary: false,
+            },
+        ));
         if self.slots[idx].set_covered(target_name, covered.clone()) && !covered.is_empty() {
             let keys = covered
                 .iter()

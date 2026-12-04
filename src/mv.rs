@@ -174,7 +174,7 @@ impl Layout {
     pub fn row_key_for(&self, dialect: Kind) -> Option<&[usize]> {
         match crate::target::row_index(self, &crate::target::KeyPlan::for_layout(self, dialect))? {
             crate::target::RowIndex::Primary => Some(self.key_cols()),
-            crate::target::RowIndex::Unique(_) => self.identity.as_slice(),
+            crate::target::RowIndex::Unique(_) => Some(self.identity.as_slice()),
         }
     }
 

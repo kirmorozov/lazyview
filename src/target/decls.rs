@@ -392,10 +392,7 @@ pub(crate) fn plan_pk(
         (
             None,
             Some(Refusal {
-                name: pk
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| PRIMARY_NAME.to_string()),
+                name: pk.name.clone().unwrap_or_else(|| PRIMARY_NAME.to_string()),
                 stmts: vec![pk.stmt.clone()],
                 reason,
             }),
@@ -492,15 +489,11 @@ fn pk_not_primary(view: &str, layout: &Layout, plan: &KeyPlan) -> String {
         );
     }
     if layout.unit_pos.iter().any(|&p| p >= layout.n_visible) {
-        return format!(
-            "one of its columns is a hidden unit column of the engine's (`_lv_*`), which is not \
-             part of the view an operator declared a key on"
-        );
+        return "one of its columns is a hidden unit column of the engine's (`_lv_*`), which is not \
+             part of the view an operator declared a key on".to_string();
     }
-    let parts: Vec<(&crate::mv::MvCol, super::KeyPart)> = unit
-        .iter()
-        .map(|c| (*c, plan.part(c)))
-        .collect();
+    let parts: Vec<(&crate::mv::MvCol, super::KeyPart)> =
+        unit.iter().map(|c| (*c, plan.part(c))).collect();
     let bytes: Option<u64> = parts.iter().map(|(_, k)| k.full_bytes()).sum();
     format!(
         "the key does not fit the index budget of the view's targets: {} parts of {bytes:?} bytes \
@@ -2125,7 +2118,10 @@ mod tests {
         let l = key_layout(&trio(), &[0, 1], true);
         // (a) the same columns, the same order: accepted, and recorded as the key the table has.
         let (decl, refused) = plan_pk("orders", Some(&pk(Some("pk_orders"), &["id", "shop"])), &l);
-        assert!(refused.is_none(), "the derived key in its own order: {refused:?}");
+        assert!(
+            refused.is_none(),
+            "the derived key in its own order: {refused:?}"
+        );
         assert_eq!(decl.as_ref().expect("declared").pos, vec![0, 1]);
         assert_eq!(
             decl.as_ref().expect("declared").name.as_deref(),
@@ -2151,10 +2147,13 @@ mod tests {
             let r = refused.expect("a different SET is not the view's key");
             assert!(decl.is_none(), "a refused key is never declared: {decl:?}");
             assert_eq!(r.name, "pk_x", "the record names the constraint as written");
-            assert_eq!(r.stmts, vec![format!(
-                "ALTER TABLE orders ADD CONSTRAINT pk_x PRIMARY KEY ({})",
-                cols.join(", ")
-            )]);
+            assert_eq!(
+                r.stmts,
+                vec![format!(
+                    "ALTER TABLE orders ADD CONSTRAINT pk_x PRIMARY KEY ({})",
+                    cols.join(", ")
+                )]
+            );
             assert!(
                 r.reason.contains("unit key") && r.reason.contains("id, shop"),
                 "the refusal quotes the key the view really has, so the operator reads the \
@@ -2171,7 +2170,10 @@ mod tests {
     fn a_key_is_refused_with_the_condition_the_view_lacks() {
         let cols = trio();
         // The rows are not unique per unit: the table carries a plain index where the key would be.
-        let mut l = key_layout(&cols, &[0, 1], true);
+        // (`primary: false` because that is what the engine's own derivation does with such a view:
+        // `identity` narrower than `unit_pos` is exactly the case where `layout_from` gives the table
+        // a plain `_lv_unit` instead of a key.)
+        let mut l = key_layout(&cols, &[0, 1], false);
         l.identity = vec![0];
         let r = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &l).1;
         let why = r.expect("not unique per unit").reason;
@@ -2182,7 +2184,12 @@ mod tests {
         // A nullable unit column: a PRIMARY KEY cannot hold one.
         let mut cols = trio();
         cols[1].nullable = true;
-        let r = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &key_layout(&cols, &[0, 1], false)).1;
+        let r = plan_pk(
+            "orders",
+            Some(&pk(None, &["id", "shop"])),
+            &key_layout(&cols, &[0, 1], false),
+        )
+        .1;
         let why = r.expect("a nullable column cannot be a key").reason;
         assert!(
             why.contains("shop") && why.contains("nullable"),
@@ -2191,7 +2198,12 @@ mod tests {
         // A TEXT unit column, which this server will not put in a key at all.
         let mut cols = trio();
         cols[0] = col("id", "text");
-        let r = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &key_layout(&cols, &[0, 1], false)).1;
+        let r = plan_pk(
+            "orders",
+            Some(&pk(None, &["id", "shop"])),
+            &key_layout(&cols, &[0, 1], false),
+        )
+        .1;
         let why = r.expect("TEXT is not a key column").reason;
         assert!(
             why.contains("id") && why.contains("text"),
@@ -2206,13 +2218,21 @@ mod tests {
         l.n_visible = 3;
         let r = plan_pk("orders", Some(&pk(None, &["id", "shop", "_lv_epoch"])), &l).1;
         let why = r.expect("a hidden column is not the user's to key").reason;
-        assert!(why.contains("_lv_"), "the refusal says it is the engine's column: {why}");
+        assert!(
+            why.contains("_lv_"),
+            "the refusal says it is the engine's column: {why}"
+        );
         // A key over more parts than a key may hold: refused, and no prefix is ever invented.
         let wide: Vec<MvCol> = (0..17).map(|i| col(&format!("c{i}"), "int(11)")).collect();
         let unit: Vec<usize> = (0..17).collect();
         let wide_names: Vec<String> = (0..17).map(|i| format!("c{i}")).collect();
         let wide_refs: Vec<&str> = wide_names.iter().map(|s| s.as_str()).collect();
-        let r = plan_pk("orders", Some(&pk(None, &wide_refs)), &key_layout(&wide, &unit, true)).1;
+        let r = plan_pk(
+            "orders",
+            Some(&pk(None, &wide_refs)),
+            &key_layout(&wide, &unit, true),
+        )
+        .1;
         let why = r.expect("the budget refuses it").reason;
         assert!(
             why.contains("budget") && why.contains("prefix"),
@@ -2223,14 +2243,16 @@ mod tests {
     #[test]
     fn the_table_says_whether_it_already_is_the_declared_key() {
         let l = key_layout(&trio(), &[0, 1], true);
-        let have = |cols: &[&str], primary: bool| vec![Actual {
-            name: "PRIMARY".to_string(),
-            cols: cols.iter().map(|c| c.to_string()).collect(),
-            unique: primary,
-            fulltext: false,
-            invalid: false,
-            primary,
-        }];
+        let have = |cols: &[&str], primary: bool| {
+            vec![Actual {
+                name: "PRIMARY".to_string(),
+                cols: cols.iter().map(|c| c.to_string()).collect(),
+                unique: primary,
+                fulltext: false,
+                invalid: false,
+                primary,
+            }]
+        };
         let declared = |cols: &[&str]| {
             let (d, _) = plan_pk("orders", Some(&pk(Some("pk_orders"), cols)), &l);
             Layout {
@@ -2278,12 +2300,21 @@ mod tests {
         assert_eq!(pk_state(&l, &have(&["id", "shop"], true)), PkState::None);
     }
 
+    /// The three key columns plus a bounded `VARCHAR`: the only kind of column this family lets a
+    /// FULLTEXT index that also fits the key budget, so a FULLTEXT can be asked of `desired` without
+    /// its kind rule (a different rule, with its own tests) answering before the key's.
+    fn quartet() -> Vec<MvCol> {
+        let mut cols = trio();
+        cols.push(col("note", "varchar(200)"));
+        cols
+    }
+
     #[test]
     fn the_key_of_the_table_covers_a_declaration_over_exactly_it() {
         // (d) The table's own PRIMARY KEY is every declared index over exactly its columns, in the
-        // same order: never created, reported satisfied. A prefix of it, and a FULLTEXT over the
-        // same columns, are still built: they forbid or search something the key does not.
-        let l = key_layout(&trio(), &[0, 1], true);
+        // same order: never created, reported satisfied. A prefix of it, and a FULLTEXT, are still
+        // built: they forbid or search something the key does not.
+        let l = key_layout(&quartet(), &[0, 1], true);
         let (d, _) = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &l);
         let l = Layout {
             decl_pk: d,
@@ -2300,18 +2331,29 @@ mod tests {
         assert_eq!(
             covered,
             vec![
-                ("u_key".to_string(), vec!["id".to_string(), "shop".to_string()]),
-                ("i_key".to_string(), vec!["id".to_string(), "shop".to_string()]),
+                (
+                    "u_key".to_string(),
+                    vec!["id".to_string(), "shop".to_string()]
+                ),
+                (
+                    "i_key".to_string(),
+                    vec!["id".to_string(), "shop".to_string()]
+                ),
             ],
             "a UNIQUE and a plain index over exactly the key are the key; a prefix and a FULLTEXT \
              are their own structures"
         );
         // `desired` agrees with `covered_by_pk` (the two read one layout, so they cannot disagree):
         // the covered declarations are not wanted at all, so no statement is ever sent for them and
-        // the pending record never holds them.
+        // the pending record never holds them. A bounded `VARCHAR` is in the set for one FULLTEXT to
+        // be indexable and fit the key budget at all: which types and widths a kind accepts is
+        // `desired`'s own rule (and its own tests), not the key's, and the coverage rule above is the
+        // one asked about here.
+        let mut ft_text = decl("ft_note", &["note"]);
+        ft_text.fulltext = true;
         let (want, refused) = desired(
             "orders",
-            &[u.clone(), u_pre.clone(), ft.clone(), plain.clone()],
+            &[u.clone(), u_pre.clone(), ft_text.clone(), plain.clone()],
             &l,
             &srv(MYSQL),
             &naming(),
@@ -2320,15 +2362,15 @@ mod tests {
         let names: Vec<&str> = want.iter().map(|w| w.declared.as_str()).collect();
         assert_eq!(
             names,
-            vec!["u_pre", "ft_key"],
+            vec!["u_pre", "ft_note"],
             "the key covers the rest; a prefix UNIQUE is still built"
         );
         // Without a declared key the same declarations are all wanted: the coverage is the KEY's,
         // not a rule about column lists (a `_lv_unit` over two columns is not a primary key).
-        let l = key_layout(&trio(), &[0, 1], false);
+        let l = key_layout(&quartet(), &[0, 1], false);
         let (want, _) = desired(
             "orders",
-            &[u, u_pre, ft, plain],
+            &[u, u_pre, ft_text, plain],
             &l,
             &srv(MYSQL),
             &naming(),

@@ -328,9 +328,11 @@ fn is_row_key(want: &[String], parts: &[(String, i64, Option<i64>)]) -> bool {
         && parts
             .iter()
             .all(|(name, _, _)| want.iter().any(|w| name.eq_ignore_ascii_case(w)))
-        && want
-            .iter()
-            .all(|w| parts.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(w)))
+        && want.iter().all(|w| {
+            parts
+                .iter()
+                .any(|(name, _, _)| name.eq_ignore_ascii_case(w))
+        })
 }
 
 /// `BASE TABLE` / `VIEW` / None.
@@ -821,7 +823,10 @@ mod tests {
             is_row_key(&want(), &[part("grp"), part("id")]),
             "the declared order is not a difference"
         );
-        assert!(is_row_key(&want(), &[part("ID"), part("Grp")]), "names, not case");
+        assert!(
+            is_row_key(&want(), &[part("ID"), part("Grp")]),
+            "names, not case"
+        );
         assert!(
             !is_row_key(&want(), &[part("id"), ("grp".into(), 0, Some(4))]),
             "a prefix part is not the whole column"
@@ -830,7 +835,10 @@ mod tests {
             !is_row_key(&want(), &[part("id"), ("grp".into(), 1, None)]),
             "a non-unique index is not the row key"
         );
-        assert!(!is_row_key(&want(), &[part("id")]), "a column of the key is missing");
+        assert!(
+            !is_row_key(&want(), &[part("id")]),
+            "a column of the key is missing"
+        );
         assert!(
             !is_row_key(&want(), &[part("id"), part("grp"), part("total")]),
             "the index holds a column the key does not"
@@ -873,7 +881,10 @@ mod tests {
             assert!(sql.contains(c), "{c} of {sql}");
         }
         // And the key is still ONE key: no `_lv_unit`, no `_lv_row` beside it.
-        assert!(!sql.contains("_lv_unit") && !sql.contains("_lv_row"), "{sql}");
+        assert!(
+            !sql.contains("_lv_unit") && !sql.contains("_lv_row"),
+            "{sql}"
+        );
     }
 
     /// The ownership marker text and the quoting of the table comment (moved here with the items
