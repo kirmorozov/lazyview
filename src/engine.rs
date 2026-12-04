@@ -12811,12 +12811,8 @@ impl Engine {
                         // paid the black-holed target's connect timeout until the build failed
                         // outright and was retried on the connect backoff, and the healthy
                         // targets stayed two rows stale past the oracle's 90 s
-                        // (`wc_child_only` on mysql80). The rebuild flag survives instead: the
-                        // untraceable cascade is re-derived on the next round, when a target
-                        // that was behind is maintained again, and the keys this refresh did
-                        // carry stay owed in the entries the feed above made. An incremental
-                        // target is never answered with a whole-view refresh
-                        // (`lag_after_build_fail`), so there is nothing to record beyond that.
+                        // (`wc_child_only` on mysql80). What the targets left out are owed for it
+                        // is recorded below, before the build starts (#391).
                         let all: Vec<String> = l
                             .targets
                             .iter()
@@ -12830,6 +12826,38 @@ impl Engine {
                             l.dirty.rebuild = true;
                             self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
                         } else {
+                            // #391: what this rebuild re-derives is not knowable per key, so a
+                            // target it leaves out owes the WHOLE view, not the units the flushes
+                            // named. The record is its lag entry's `all`, as `live_begin` makes it
+                            // for the targets its Full-mode rebuild and its no-target round leave
+                            // out, and the catch-up is the streamed build ([`Self::lag_build`]),
+                            // never a refresh that reads the view into memory (guard R1). Without
+                            // it the units retry of the target left out wrote what was named,
+                            // `lag_end` reported it caught up and readmitted it, and it kept every
+                            // row this rebuild removed from the other targets, for good (the cascade
+                            // that emptied a group in `reg_rebuild_while_a_target_lags_owes_it_the_view`).
+                            // The debt also keeps it out of the flush path until that build swaps in:
+                            // a units claim cannot fold an `all` it did not carry ([`Self::lag_subtract`]),
+                            // so the target cannot rejoin this version while its rebuild runs and then
+                            // be missing from the targets of the version the rebuild swaps in.
+                            // `posted: false`: no catch-up build of this slot reads now (its `next` is
+                            // empty, this arm's condition). A target the bound released is passed over
+                            // by [`owe_excluded_target`]. Cost (guard R3): one entry feed per target
+                            // left out, per rebuild round; nothing per binlog event.
+                            let since = live_since
+                                .clone()
+                                .unwrap_or_else(|| self.boundary.to_position());
+                            let now = Instant::now();
+                            for t in &lagging {
+                                l.behind.remove(t.as_str());
+                                owe_excluded_target(
+                                    l,
+                                    t,
+                                    &RoundDebt::WholeView { posted: false },
+                                    &since,
+                                    now,
+                                );
+                            }
                             // The routine build holds nothing ([`building_floor`]) and `since`
                             // is cleared below, so the slot is pinned here until that build swaps
                             // in (it starts at the boundary, past the change, so its swap releases
@@ -13189,9 +13217,10 @@ impl Engine {
     /// build as before.
     ///
     /// Where the whole-view debt comes from, and how it is paid (guard R1, owner rule 2026-11-26):
-    /// a `Lag` entry holds `all` from four sites only — this one, the two `live_begin` feeds (a
-    /// rebuild with no target left to write to, and the targets a Full-mode rebuild excludes), and
-    /// main's behind-flag seed in [`Self::lag_due`], which copies the buffer's own verdict. None of
+    /// a `Lag` entry holds `all` from five sites only — this one, the two `live_begin` feeds (a
+    /// rebuild with no target left to write to, and the targets a Full-mode rebuild excludes), the
+    /// targets an Incremental view's rebuild leaves out (`live_end`, #391), and main's behind-flag
+    /// seed in [`Self::lag_due`], which copies the buffer's own verdict. None of
     /// them ever reaches `refresh`: what the whole view is owed to ONE target, the streamed build
     /// delivers ([`Self::lag_build`]), because `refresh`'s `dirty.all` arm collects the view in
     /// memory (`mv::read_source(…, chunk: None …)` + one `mv::prepare`) and is priced for
@@ -13239,7 +13268,8 @@ impl Engine {
     /// The whole-view catch-up of one lagging target: the slot's own streamed build (`start_next`
     /// → `build_task` → `mv::fill`, one batch into `<name>__lv_new` at a time, then the swap),
     /// which is how a target is ever given the whole view. It is what the `all` debt of
-    /// [`Self::lag_after_build_fail`] and of the two `live_begin` feeds owes, in either
+    /// [`Self::lag_after_build_fail`], of the two `live_begin` feeds and of `live_end`'s rebuild
+    /// that leaves a lagging target out (#391) owes, in either
     /// maintenance mode, and it exists so that catching up ONE target never runs `refresh`'s
     /// `dirty.all` arm: that reads the whole view into memory (`mv::read_source(…, chunk: None …)`
     /// with one `mv::prepare` after it), which the owner's memory rule of 2026-11-26 leaves to
