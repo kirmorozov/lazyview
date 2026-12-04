@@ -322,7 +322,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         let d = super::decls::parse_decl(&s);
         parsed.push((s, d));
     }
-    let (decls, refused, ignored) = super::decls::accept(&name, &query, parsed);
+    let (decls, refused, ignored) = super::decls::accept(&name, &columns, &query, parsed);
     Ok(ParsedDef {
         schema: parts.pop(),
         name,

@@ -294,6 +294,8 @@ pub struct ViewPlan {
     pub cascades: Vec<CascadeRoute>,
     /// Column names from `CREATE VIEW v (a, b, ...)`, applied positionally to the materialized
     /// table (the SELECT itself keeps its own aliases so GROUP BY / HAVING resolve as written).
+    /// The list half of `analyze::decls::view_column_names` (#543): the parse check and
+    /// the target's declaration check both answer from the names this renames the layout with.
     pub output_names: Option<Vec<String>>,
     /// Top-N views (single-unit, recomputed with one bounded query per batch): the
     /// `ORDER BY … LIMIT n` that ends their SELECT.
