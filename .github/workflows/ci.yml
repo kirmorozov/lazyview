@@ -2718,30 +2718,14 @@ jobs:
         run: scripts/ci-compose-pull.sh $SERVICES
       - name: generate the pg16-tls certificate (verify-full leg, #521)
         # The TLS target needs its certificate before it boots (ssl=on reads them at start), so this
-        # runs before the servers come up. A self-signed CA signs a server certificate naming only
-        # `localhost`: the target connects as `localhost` (chain + host name verified) and is refused
-        # as `127.0.0.1` (no IP SAN) -- exactly what the TLS leg asserts. The container's postgres
-        # (uid 999) must own and be the only reader of the leaf key (mode 0600), so it is chowned;
-        # the client trusts the CA (LAZYVIEW_TEST_PG_TLS_CA points at ca.crt). Full tier only, the
-        # same gate that puts pg16-tls in SERVICES.
+        # runs before the servers come up. scripts/pg-tls-cert.sh is the single place that makes this
+        # material -- the same script a local full-tier run uses (see its header), so a developer
+        # reproducing the leg gets exactly what CI runs. It writes tmp/ci-pg-tls (mounted at /certs):
+        # a self-signed CA and a server certificate naming only `localhost`, the leaf key chowned to
+        # the container's postgres (uid 999) so it can read it. Full tier only, the same gate that
+        # puts pg16-tls in SERVICES.
         if: needs.scope.outputs.pg == 'full'
-        run: |
-          set -eu
-          dir=tmp/ci-pg-tls
-          rm -rf "$dir"; mkdir -p "$dir"
-          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$dir/ca.key" -out "$dir/ca.crt" \
-            -days 3650 -subj "/CN=lazyview test CA" \
-            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
-          openssl req -newkey rsa:2048 -nodes -keyout "$dir/server.key" -out "$dir/server.csr" \
-            -subj "/CN=localhost"
-          printf 'subjectAltName=DNS:localhost\n' > "$dir/server.ext"
-          openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
-            -CAcreateserial -out "$dir/server.crt" -days 3650 -extfile "$dir/server.ext"
-          chmod 644 "$dir/ca.crt" "$dir/server.crt"
-          chmod 600 "$dir/server.key" "$dir/ca.key"
-          # the server (postgres uid 999 in the container) must own the leaf key it reads
-          sudo chown 999:999 "$dir/server.key" "$dir/ca.key"
-          echo "pg16-tls certificate: $(openssl x509 -in "$dir/server.crt" -noout -subject -ext subjectAltName | tr '\n' ' ')"
+        run: scripts/pg-tls-cert.sh
       - name: start the servers (in the background)
         run: |
           read -ra services <<<"$SERVICES"
@@ -2830,17 +2814,31 @@ jobs:
           # The certificate names only `localhost`; the good leg uses it, the bad leg swaps to 127.0.0.1.
           LAZYVIEW_TEST_PG_TLS_DSN: postgres://lv:lv@localhost:35442/lvtest
           LAZYVIEW_TEST_PG_TLS_CA: ${{ github.workspace }}/tmp/ci-pg-tls/ca.crt
+          # Strict: this step has the server, so a missing LAZYVIEW_TEST_PG_TLS_DSN / _CA is a panic,
+          # never a printed SKIP that the gate would otherwise read as green (the same opt-in the PG
+          # target legs use through LAZYVIEW_TEST_REQUIRE_PG, tests/common/pg.rs).
+          LAZYVIEW_TEST_REQUIRE_PG_TLS: "1"
           LAZYVIEW_HEALTH_ADDR: "off"
         run: |
           set +o pipefail
           mkdir -p "$LV_TEST_LOGS"
+          # --nocapture: the two legs are silent when they run for real, but a printed SKIP must land in
+          # this step's log so the gate below can refuse it (the strict switch should have panicked first;
+          # this is the belt that catches a lost switch). Other lib cells run the same binary WITHOUT
+          # --nocapture, where these legs skip quietly on the missing TLS env and the job skip guard stays
+          # clean -- that invisibility is deliberate, so it is not changed here.
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
-            --color never --test-threads=1 --exact \
+            --color never --test-threads=1 --exact --nocapture \
             target::postgres::connect::tests::verify_full_connects_to_a_tls_server \
             target::postgres::connect::tests::verify_full_refuses_a_wrong_host_name 2>&1 \
             | tee "$LV_TEST_LOGS/pg-target-tls.log"
           log="$LV_TEST_LOGS/pg-target-tls.log"
           for t in verify_full_connects_to_a_tls_server verify_full_refuses_a_wrong_host_name; do
+            # Required by name: a SKIP here is never green -- the strict switch must have turned a missing
+            # env into a failure, so a printed SKIP means the leg did not run for real (matches both the
+            # plain and the --nocapture-interleaved shape).
+            grep -qF "SKIP $t:" "$log" \
+              && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG_TLS=1 must fail, not skip (see $log)"; exit 1; }
             grep -q "^test target::postgres::connect::tests::$t \.\.\. ok$" "$log" \
               || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
           done

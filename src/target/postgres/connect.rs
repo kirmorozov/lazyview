@@ -347,20 +347,37 @@ mod tests {
     //   LAZYVIEW_TEST_PG_TLS_DSN  postgres://lv:lv@localhost:<port>/lvtest  (the cert names localhost)
     //   LAZYVIEW_TEST_PG_TLS_CA   the server's self-signed certificate (it is its own CA)
     // Unset (a local `cargo test --lib`, the fmt/clippy/lib gate) the two legs print SKIP and pass:
-    // the DSN split every `sslmode` value above is the part that needs no server.
+    // the DSN split every `sslmode` value above is the part that needs no server. The CI TLS step
+    // sets `LAZYVIEW_TEST_REQUIRE_PG_TLS=1`, where the same missing env is a failure, not a skip —
+    // the strict switch the PostgreSQL target legs use through `LAZYVIEW_TEST_REQUIRE_PG`
+    // (tests/common/pg.rs): a step that dropped its env block must read red, never green as a skip.
     // -------------------------------------------------------------------------------------------
 
-    /// The TLS server's base DSN (host `localhost`) and CA path, or `None` when not configured.
-    fn tls_server() -> Option<(String, String)> {
+    /// The TLS server's base DSN (host `localhost`) and CA path, or `None` after printing a SKIP
+    /// line when not configured — unless `LAZYVIEW_TEST_REQUIRE_PG_TLS=1`, where a missing env
+    /// panics instead (the strict switch `tests/common/pg.rs` uses for `LAZYVIEW_TEST_REQUIRE_PG`).
+    fn tls_server(test: &str) -> Option<(String, String)> {
         let base = std::env::var("LAZYVIEW_TEST_PG_TLS_DSN")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty());
         let ca = std::env::var("LAZYVIEW_TEST_PG_TLS_CA")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
-        Some((base, ca))
+            .filter(|s| !s.is_empty());
+        match (base, ca) {
+            (Some(base), Some(ca)) => Some((base, ca)),
+            _ if std::env::var("LAZYVIEW_TEST_REQUIRE_PG_TLS").is_ok_and(|v| v.trim() == "1") => {
+                panic!(
+                    "{test}: LAZYVIEW_TEST_REQUIRE_PG_TLS=1 but LAZYVIEW_TEST_PG_TLS_DSN / \
+                     LAZYVIEW_TEST_PG_TLS_CA is unset (the TLS leg must run for real here)"
+                );
+            }
+            _ => {
+                eprintln!("SKIP {test}: LAZYVIEW_TEST_PG_TLS_DSN / LAZYVIEW_TEST_PG_TLS_CA unset");
+                None
+            }
+        }
     }
 
     /// Replaces the host of a `postgres://[user[:pw]@]HOST[:port]/db` DSN, leaving the credentials,
@@ -395,11 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_full_connects_to_a_tls_server() {
-        let Some((base, ca)) = tls_server() else {
-            eprintln!(
-                "SKIP verify_full_connects_to_a_tls_server: LAZYVIEW_TEST_PG_TLS_DSN / \
-                 LAZYVIEW_TEST_PG_TLS_CA unset"
-            );
+        let Some((base, ca)) = tls_server("verify_full_connects_to_a_tls_server") else {
             return;
         };
         let dsn = format!(
@@ -417,11 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_full_refuses_a_wrong_host_name() {
-        let Some((base, ca)) = tls_server() else {
-            eprintln!(
-                "SKIP verify_full_refuses_a_wrong_host_name: LAZYVIEW_TEST_PG_TLS_DSN / \
-                 LAZYVIEW_TEST_PG_TLS_CA unset"
-            );
+        let Some((base, ca)) = tls_server("verify_full_refuses_a_wrong_host_name") else {
             return;
         };
         // The certificate names only `localhost`; reaching the same server as `127.0.0.1` (an IP with
