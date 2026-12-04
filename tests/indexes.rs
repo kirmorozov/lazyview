@@ -4035,6 +4035,23 @@ struct RprSample {
     read_err: Option<String>,
 }
 
+/// The predicate that says "one of the engine's own declared-index statements for this table is on
+/// the server right now", as one answer to one question, used by both polls below
+/// ([`rpr_poll_sql`], [`lpr_read`]). `ALTER TABLE` alone was the whole answer before #480, when the
+/// pass spoke `ALTER TABLE … ADD INDEX`; the owner ruling of #480 (msg_0603b675b361) put the
+/// MySQL-family declared-index DDL on the standard statements, so the pass now adds with
+/// `CREATE [UNIQUE|FULLTEXT] INDEX … ON t (…)` and drops with `DROP INDEX … ON t`
+/// ([`crate::target::decls::add_sql`], [`crate::target::decls::drop_sql`]). The `ALTER TABLE%`
+/// arm stays for the one index statement the pass still spells that way: MariaDB's drop WITH an
+/// online clause, which that product's grammar only allows as the `ALTER TABLE … DROP INDEX n,
+/// ALGORITHM=…, LOCK=…` list (`drop_sql`'s `Product::MariaDb` branch; the shadow path passes no
+/// clauses, so its drops are the standard form). All three spellings are one event — the pass's
+/// own DDL for this table on the server — and both callers keep binding the row to the view's
+/// table (`INFO LIKE '%<view>%'`) and to this schema (`DB = DATABASE()`), so the premise stays as
+/// strong as it was and cannot match an unrelated statement.
+const DECL_DDL_LIKE: &str = "(p.`INFO` LIKE 'ALTER TABLE%' OR p.`INFO` LIKE 'CREATE %INDEX%' \
+                             OR p.`INFO` LIKE 'DROP INDEX%')";
+
 /// The one statement behind [`RprSample`]. `information_schema.PROCESSLIST` is how a test sees what
 /// the server is executing: the engine cannot ask it (its own read of the table's metadata queues
 /// behind the `ALTER`'s pending exclusive lock, which is why the record has to be written first).
@@ -4042,7 +4059,7 @@ fn rpr_poll_sql(view: &str, target: &str) -> String {
     format!(
         "SELECT s.`state`, CAST(s.`pending_indexes` AS CHAR), \
                 (SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
-                  WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'ALTER TABLE%' \
+                  WHERE p.`COMMAND` = 'Query' AND {DECL_DDL_LIKE} \
                     AND p.`INFO` LIKE {} AND p.`DB` = DATABASE()) \
            FROM `_lazyview_state` s WHERE s.`name` = {} AND s.`target` = {}",
         q(&format!("%`{view}`%")),
@@ -4259,7 +4276,9 @@ fn idx_resume_pending_record_keeps_ready() {
         let premise = got.iter().any(|s| s.alter_in_flight);
         ensure!(
             premise,
-            "RPR (d): the resume pass's `ALTER TABLE item_totals` was never seen in flight on the \
+            "RPR (d): the resume pass's own DDL for `item_totals` (`CREATE INDEX`, as #480 \
+              renders the add, or `DROP INDEX` / MariaDB's `ALTER TABLE … DROP INDEX`) was never \
+              seen in flight on the \
              server in {} samples, so this case proved nothing about the window it exists for \
              (the blocker did not hold the lock, or the pass never ran); {} read error(s), last: \
              {:?}; log tail:\n{}",
@@ -4409,7 +4428,9 @@ struct LprRead {
     /// The persisted `_lazyview_state.pending_indexes` (the same `Option<Option<String>>` shape as
     /// the RPR case's `pending_record`: outer `None` = no column, inner `None` = SQL NULL = empty).
     rec: Option<Option<String>>,
-    /// `information_schema.PROCESSLIST`: the pass's `ALTER TABLE <view>` is on the server right now.
+    /// `information_schema.PROCESSLIST`: the pass's own DDL for the view's table is on the server
+    /// right now, as [`DECL_DDL_LIKE`] spells it (the pass adds with `CREATE INDEX`, so not an
+    /// `ALTER` unless MariaDB's clause-bearing drop is the one in flight).
     alter_in_flight: bool,
     /// Some state row for the view says `ready`.
     ready: bool,
@@ -4518,7 +4539,7 @@ async fn lpr_read(
         &mut s,
         &format!(
             "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
-                 WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'ALTER TABLE%' \
+                 WHERE p.`COMMAND` = 'Query' AND {DECL_DDL_LIKE} \
                    AND p.`INFO` LIKE {} AND p.`DB` = DATABASE()",
             q(&format!("%{view}%")),
         ),
