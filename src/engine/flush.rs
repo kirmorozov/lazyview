@@ -603,7 +603,11 @@ impl Engine {
         }
         if !self.refreshed.is_empty() && self.last_touch.elapsed() >= Duration::from_secs(10) {
             let names: Vec<String> = self.refreshed.drain().collect();
-            if let Err(e) = meta::touch_refreshed(&mut self.meta, &names).await {
+            let touched = self
+                .meta
+                .run(async |c| meta::touch_refreshed(c, &names).await)
+                .await;
+            if let Err(e) = touched {
                 warn!("recording refresh times: {e:#}");
             }
             self.last_touch = Instant::now();
@@ -717,14 +721,10 @@ impl Engine {
         let (mut dirty, links) = crate::exec::Dedup::to_dirty(&eplan, chunk);
         let (mut answers, mut queries, mut resolved) = (Vec::new(), 0u64, 0u64);
         if !links.is_empty() {
+            let (chunk, maria) = (self.cfg.query_chunk, self.flavor == Flavor::MariaDb);
             match self
-                .dedup
-                .hop_answers(
-                    &mut self.src,
-                    &links,
-                    self.cfg.query_chunk,
-                    self.flavor == Flavor::MariaDb,
-                )
+                .src
+                .run(async |c| self.dedup.hop_answers(c, &links, chunk, maria).await)
                 .await
             {
                 Ok((a, q)) => {

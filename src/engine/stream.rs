@@ -8,7 +8,7 @@ use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Posit
 use crate::cascade;
 use crate::catalog::{Catalog, TableInfo, TableRef};
 use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
-use crate::datum::{Datum, Key};
+use crate::datum::{Datum, Key, RowImage};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::lag_retry_due;
@@ -615,7 +615,7 @@ impl Engine {
                 };
             }
             if gtid.is_some() && !self.xa_gap_no_gtid_dump && self.flavor.is_mysql_family() {
-                let read = binlog::gtid_state(&mut self.src).await;
+                let read = self.src.run(async |c| binlog::gtid_state(c).await).await;
                 let purged_ok = match &read {
                     Ok(st) => {
                         let purged =
@@ -648,7 +648,7 @@ impl Engine {
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only.)
             if gtid.is_some() && self.flavor == Flavor::MariaDb {
-                let unnamed = match binlog::gtid_state(&mut self.src).await {
+                let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
                     Ok(st) => source::maria::dump_state_unnamed(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
@@ -1113,12 +1113,20 @@ impl Engine {
     /// Whether the saved cursor (where the next start resumes) is verifiably no longer served
     /// by the source: a lost slot. A failed question counts as not lost.
     pub(super) async fn saved_cursor_gone(&mut self) -> bool {
-        let Ok(Some(saved)) =
-            meta::load_position(&mut self.meta, &self.cfg.instance_id, self.flavor).await
+        let (instance, flavor) = (&self.cfg.instance_id, self.flavor);
+        let Ok(Some(saved)) = self
+            .meta
+            .run(async |c| meta::load_position(c, instance, flavor).await)
+            .await
         else {
             return false;
         };
-        matches!(source::can_resume(&mut self.src, &saved).await, Ok(false))
+        matches!(
+            self.src
+                .run(async |c| source::can_resume(c, &saved).await)
+                .await,
+            Ok(false)
+        )
     }
 
     /// The resume point the stream asked for is no longer served: a lost slot. On a source
@@ -1152,7 +1160,10 @@ impl Engine {
                 );
                 self.boundary = Cursor::from_position(
                     self.flavor,
-                    &binlog::current_position(&mut self.src).await?,
+                    &self
+                        .src
+                        .run(async |c| binlog::current_position(c).await)
+                        .await?,
                 );
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
@@ -1170,10 +1181,13 @@ impl Engine {
                 // boundary and judged again by the same rule.
                 self.gtid_seed_unproven = false;
                 self.xa_gap_no_gtid_dump = false;
-                let st = binlog::gtid_state(&mut self.src).await?;
+                let st = self.src.run(async |c| binlog::gtid_state(c).await).await?;
                 if let Some(g) = st.executed.as_deref().filter(|g| !g.is_empty()) {
                     let seed = source::parse_set(self.flavor, g);
-                    let hiw = binlog::current_position(&mut self.src).await?;
+                    let hiw = self
+                        .src
+                        .run(async |c| binlog::current_position(c).await)
+                        .await?;
                     self.executed = seed;
                     self.executed_text = None;
                     self.executed_dirty = true;
@@ -2030,7 +2044,7 @@ impl Engine {
     pub(super) async fn refresh_source_clock(&mut self) {
         match self
             .src
-            .query_first::<i64, _>("SELECT UNIX_TIMESTAMP()")
+            .run(async |c| Ok(c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").await?))
             .await
         {
             Ok(Some(src_now)) if src_now > 0 => {
@@ -2063,11 +2077,11 @@ impl Engine {
             }
             self.last_stats = (Instant::now(), now);
         }
-        if self.last_src_ping.elapsed() >= Duration::from_secs(30) {
-            self.last_src_ping = Instant::now();
-            if self.src.query_drop("DO 1").await.is_err() {
-                self.heal_src().await;
-            }
+        // The query connection's ping, and its reconnect: due every `SRC_PING`, and at once when a
+        // round trip gave the connection up after a silence (#542), so the loop replaces it on its
+        // next turn. The same one clock read per turn as before.
+        if self.src.ping_due() && self.src.ping().await.is_err() {
+            self.heal_src().await;
         }
         // Freshness (review O-01): re-measure the source's clock on this cadence (one statement
         // per tick, next to the ping above, never per event), and hand the per-view counters to
@@ -2578,8 +2592,17 @@ impl Engine {
     ) {
         for (b, a) in rows {
             match origin {
-                Some(o) => self.dedup.core.row_at(o, s, b.as_ref(), a.as_ref()),
-                None => self.dedup.core.row(s, b.as_ref(), a.as_ref()),
+                Some(o) => self.dedup.core.row_at(
+                    o,
+                    s,
+                    b.as_ref().map(RowImage::Binlog),
+                    a.as_ref().map(RowImage::Binlog),
+                ),
+                None => self.dedup.core.row(
+                    s,
+                    b.as_ref().map(RowImage::Binlog),
+                    a.as_ref().map(RowImage::Binlog),
+                ),
             }
         }
         if count {

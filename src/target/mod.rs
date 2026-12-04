@@ -353,7 +353,12 @@ pub fn server_of_dsn(dsn: &str) -> Result<ServerInfo> {
 /// `LAZYVIEW_TARGET_TIMEOUT_MS`), a connect of its own must get through the handshake and the
 /// session setup within the engine's connect bound ([`CONNECT_TIMEOUT`]), and is closed again. A
 /// slow target is waited for. Only a silent one is given up on, and the caller drops the
-/// connection the statement was on.
+/// connection the statement was on. A build's round trips to its source run under the same rule,
+/// with the source's DSN as a MySQL `opts` (#531, `crate::mv::fill` and the build task).
+///
+/// The probe's connect is boxed: it is built only when a statement outlasts `every`, and inline it
+/// would make every bounded statement's future as large as a connect's (the binlog loop runs dozens
+/// of them in line, #542, and its thread's stack overflowed in a debug build).
 pub(crate) async fn while_answering<T>(
     opts: &Opts,
     kind: Kind,
@@ -361,12 +366,15 @@ pub(crate) async fn while_answering<T>(
     metrics: &Metrics,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    let probe = move || async move {
-        let c = kind
-            .connect(opts, crate::config::DEFAULT_LOCK_WAIT_S, metrics)
-            .await?;
-        let _ = c.disconnect().await;
-        Ok(())
+    type Probe<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+    let probe = move || -> Probe<'_> {
+        Box::pin(async move {
+            let c = kind
+                .connect(opts, crate::config::DEFAULT_LOCK_WAIT_S, metrics)
+                .await?;
+            let _ = c.disconnect().await;
+            Ok(())
+        })
     };
     crate::supervisor::while_answering(every, CONNECT_TIMEOUT, probe, fut).await
 }
@@ -477,8 +485,8 @@ pub enum Opts {
     Postgres(String),
 }
 
-/// Parses a target DSN once: its family and options (`src/engine.rs`, at startup). The
-/// MySQL-family parser stays in [`crate::binlog`]: a target DSN is not a replica DSN.
+/// Parses a target DSN once: its family and options (`src/engine/startup.rs:581`, at startup).
+/// The MySQL-family parser stays in [`crate::binlog`]: a target DSN is not a replica DSN.
 pub fn opts(dsn: &str) -> Result<(Kind, Opts)> {
     match Kind::from_dsn(dsn)? {
         Kind::Mysql => Ok((Kind::Mysql, Opts::Mysql(crate::binlog::replica_opts(dsn)?))),

@@ -45,3 +45,14 @@ planned names.
   runs and grant the service account `SELECT` in that schema and nothing else; the DDL rights there
   belong to the setup account
   ([definitions in a schema of their own](server-setup.md#definitions-in-a-schema-of-their-own)).
+* Engine log events now carry the target of their own module — `lazyview::engine::build`,
+  `::stream`, `::startup`, `::state`, `::lag`, `::fence`, `::flush`, `::refresh`, `::slots`,
+  `::plan`, `::read`, `::routes`, `::connect`, `::indexes` — because tracing's target defaults to
+  `module_path!()` and the engine became `src/engine/`, one file per concern. The two lines that
+  live in `src/engine/mod.rs` itself keep plain `lazyview::engine`. Nothing to do for a level
+  filter: `RUST_LOG=lazyview::engine=debug`, `RUST_LOG=lazyview=debug,warn` and the default `info`
+  match every engine event by prefix, exactly as they did before. What changes is a query on the
+  exact text `lazyview::engine:` — a Loki or CloudWatch line filter, a `target ==
+  "lazyview::engine"` predicate on `LAZYVIEW_LOG_FORMAT=json` output — which now finds only those
+  two lines: match the prefix instead (`|~ "lazyview::engine:"`, `"target" startswith
+  "lazyview::engine"`).

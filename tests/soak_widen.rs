@@ -17,7 +17,8 @@
 //! * [`the_rebuild_rules_set_covers_what_the_engine_treats_as_affected`] pins the rule's side,
 //!   which was not: the set a `SourceDdl` event may approve came from the `occ` lines of the access
 //!   record alone, while the engine's affected set is the plan's tables **plus the parents of
-//!   cascading foreign keys into them** (`src/engine.rs:3800-3807`). A view like `wc_refs_by_city`
+//!   cascading foreign keys into them** (`src/engine/routes.rs:480-482`). A view like
+//!   `wc_refs_by_city`
 //!   — its plan reads `entity_refs` only, whose FK cascades from `entities` — is therefore affected
 //!   by the event's DDL and could never be approved by it: one legitimate whole refresh of it was
 //!   an unavoidable FAIL. The rule now reads the access record's `cascade` lines too
@@ -396,8 +397,9 @@ async fn rule_set(db: &Db, specs: &[ViewSpec], seeds: &[&str]) -> Result<HashSet
 }
 
 /// The `view@target` keys the engine itself treats as affected by a DDL of `seeds`
-/// (`src/engine.rs:3800-3807`): the same closure over the plan's `occ` tables plus the parents of
-/// the cascading FKs into them — but those parents come from the **server's FK metadata**, not from
+/// (`src/engine/routes.rs:480-482`): the same closure over the plan's `occ` tables plus the parents
+/// of the cascading FKs into them — but those parents come from the **server's FK metadata**, not
+/// from
 /// the access record, so the two sides of the comparison are independent: a rule that stops reading
 /// the `cascade` lines loses `wc_refs_by_city` while this side keeps it.
 async fn engine_affected(db: &Db, specs: &[ViewSpec], seeds: &[&str]) -> Result<HashSet<String>> {
@@ -505,7 +507,7 @@ fn idle_widening_refreshes_only_the_kind_readers() {
 /// The rule's side, the regression test of the f1 finding: everything the engine may legitimately
 /// rebuild for this event must be inside what a `SourceDdl` event can approve. It was not — the
 /// set came from the `occ` lines alone, so the parent of a cascading FK into a table the view reads
-/// never entered it while `on_tables_changed` counts it (`src/engine.rs:3800-3807`, "parents of
+/// never entered it while `on_tables_changed` counts it (`src/engine/routes.rs:480-482`, "parents of
 /// cascading FKs into them"). `wc_refs_by_city` is exactly that view: its access record is
 /// `occ entity_refs <schema>.entity_refs read (2) …` plus
 /// `cascade <schema>.entities -> <schema>.entity_refs (0) on delete CASCADE …`, so when the engine
@@ -522,7 +524,7 @@ fn the_rebuild_rules_set_covers_what_the_engine_treats_as_affected() {
             missing.is_empty(),
             "the engine treats {} view(s) as affected by a DDL of {SEEDS:?} that no SourceDdl event \
              can approve: {} — their plan's `occ` lines name no seed table, only a `cascade` line \
-             names the seed as a cascading FK's parent (src/engine.rs:3800-3807 vs \
+             names the seed as a cascading FK's parent (src/engine/routes.rs:480-482 vs \
              tests/common/soakchaos.rs `plan_tables`): one legitimate whole refresh of them is an \
              unavoidable soak FAIL",
             missing.len(),
@@ -578,7 +580,7 @@ fn the_rebuild_rules_set_covers_what_the_engine_treats_as_affected() {
             ensure!(
                 approvable.contains(view),
                 "{view} is not approvable for a DDL of {SEEDS:?}: {why} — the engine counts the \
-                 cascade parent as affected (`on_tables_changed`, src/engine.rs), so one \
+                 cascade parent as affected (`on_tables_changed`, src/engine/routes.rs:425), so one \
                  legitimate whole refresh of it would be an unavoidable soak FAIL"
             );
             ensure!(

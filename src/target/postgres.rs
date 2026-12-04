@@ -374,9 +374,10 @@ fn unit_cols<'a>(layout: &'a Layout, pos: &[usize]) -> (Vec<String>, Vec<&'a MvC
 /// The swap as one statement block (T4.6): the mirror of `src/mv.rs:1071-1098`, and one
 /// `simple_query` is one round trip and one transaction (PostgreSQL's DDL is transactional, so a
 /// swap that runs into `lock_timeout` aborts whole and the caller retries on its `not_before`
-/// timer, as MySQL's deferred swap does — `src/engine.rs:4351`, `:5686`). `live` is the second of
-/// the two MySQL edge cases: a table that does not exist yet is a plain rename; the first (a
-/// shadow already gone) is answered by [`PgConn::swap`] before any statement.
+/// timer, as MySQL's deferred swap does — its two off-loop swaps, `src/engine/build.rs:1638`
+/// (`swap_task`) and `:1888` (`build_task`)). `live` is the second of the two MySQL edge cases: a
+/// table that does not exist yet is a plain rename; the first (a shadow already gone) is answered
+/// by [`PgConn::swap`] before any statement.
 fn swap_block(
     schema: &str,
     name: &str,

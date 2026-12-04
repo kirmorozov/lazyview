@@ -18,7 +18,7 @@
 //! * nothing persists a declaration (src/meta.rs:20-30, 319-328);
 //! * the engine has no target-side online-DDL mechanism at all (no `ALGORITHM=`/`LOCK=NONE`/
 //!   `CONCURRENTLY` in `src/`, facts.md "Online DDL today"), and `try_resume` checks only the
-//!   column list and `has_row_index` (src/engine.rs:2666-2675).
+//!   column list and `has_row_index` (src/engine/startup.rs:1467-1469).
 //!
 //! A cifix session must **not** weaken, skip or delete any test here: the implementation PRs turn
 //! them green. Every assertion message carries the expectations.md case id and its (a)/(b)/(c)
@@ -2112,6 +2112,121 @@ fn idx_over_undeclared_column_errors() {
     });
 }
 
+/// #543 — a view written with a column list: `CREATE VIEW v (a, b, c) AS SELECT …`. The
+/// materialized table carries the LIST's names (`ViewPlan::output_names` renames the probed
+/// columns positionally, src/mv.rs), so a declaration names those: the parse check used to answer
+/// from the SELECT's output names only and refused every declaration of such a view, while the
+/// target check read the layout — the two checks disagreed and a column-list view could never get
+/// a declared index. Both halves of the shared source of truth
+/// (`analyze::decls::view_column_names`) are proven against the real target here.
+const CL_VIEW: &str = "entity_named";
+/// (a) the script: the list view declares one index over a LIST name (must be built) and one over
+/// the SELECT's own name (must be refused once, recorded failed — the #469 rule).
+fn cl_definition() -> String {
+    format!(
+        "CREATE VIEW {CL_VIEW} (ident, group_id, state) AS {SEL_STATUS}; \
+         CREATE INDEX i_state ON {CL_VIEW} (state); \
+         CREATE INDEX i_status ON {CL_VIEW} (status);"
+    )
+}
+
+/// (c) on one MySQL-family target: `IDX = E ∪ { i_state (state) }` with the list name as the key
+/// column, and `i_status` refused once — one ERROR line, the record in
+/// `_lazyview_state.failed_indexes`, `/stats` listing it, the view `ready` without it and the
+/// refused statement never reaching the table.
+async fn cl_check_myf(eng: &mut Engine, c: &mut Conn, target: &str) -> Result<()> {
+    settle(eng, c, "543", CL_VIEW, target, "ready", t_ready()).await?;
+    let declared = [decl("i_state", &["state"])];
+    let (got, ddl) = wait_myf_idx(eng, c, "543", CL_VIEW, target, &declared, t_ready()).await?;
+    expect_idx("543", CL_VIEW, &got, &declared)?;
+    let shape = key_shape(&declared[0]);
+    ensure!(
+        ddl.contains(&shape),
+        "543 (c): SHOW CREATE TABLE must render {shape} (`state`, the list's name for `status`) — \
+         it renders:\n{ddl}",
+    );
+    // The SELECT-only name is not a column of the view: refused once and recorded (owner
+    // 2026-12-01/2026-12-02, #469), the view maintained without it.
+    expect_recorded(
+        eng,
+        c,
+        "543",
+        CL_VIEW,
+        target,
+        &["i_status"],
+        &["status", "does not define"],
+    )
+    .await?;
+    let got = myf_idx(c, CL_VIEW).await?;
+    ensure!(
+        !got.iter().any(|(n, ..)| n == "i_status"),
+        "543 (c): the refused declaration must never reach the target — `i_status` exists on \
+         `{CL_VIEW}` while the statement was refused ({got:?})",
+    );
+    Ok(())
+}
+
+/// (c) on the PostgreSQL target leg of the same script.
+async fn cl_check_pg(eng: &mut Engine, c: &mut Conn, client: &Client, schema: &str) -> Result<()> {
+    settle(eng, c, "543", CL_VIEW, "pg", "ready", t_ready()).await?;
+    let declared = [decl("i_state", &["state"])];
+    let got = pg_wait_idx(eng, client, "543", schema, CL_VIEW, &["i_state"], t_ready()).await?;
+    expect_idx("543", CL_VIEW, &got, &declared)?;
+    expect_recorded(
+        eng,
+        c,
+        "543",
+        CL_VIEW,
+        "pg",
+        &["i_status"],
+        &["status", "does not define"],
+    )
+    .await?;
+    let got = pg_idx(client, schema, CL_VIEW).await?;
+    ensure!(
+        got.iter().all(|(n, ..)| !n.ends_with("i_status")),
+        "543 (c) PG: the refused declaration reached the target: {got:?}",
+    );
+    Ok(())
+}
+
+/// #543 — the column-list view builds its list-named index and refuses the SELECT-only one once.
+/// `happy+edge · MYF · PG` (a) the script above; (b) corpus `A`; (c) both targets converge to
+/// `E ∪ { i_state (state) }` and carry the failure record of `i_status` — logged once, `/stats`
+/// listed, the view `ready`. The PostgreSQL leg is the one PG target flavor of this ladder (it
+/// runs wherever `LAZYVIEW_TEST_PG_DSNS` is published, as CI's `indexes (postgres target)` does).
+#[test]
+fn idx_column_list_view_names() {
+    scenario("idx_column_list_view_names", |ctx| async move {
+        let mut spec = ViewSpec::new(CL_VIEW, Kind::Incremental, SEL_STATUS);
+        spec.definition = cl_definition();
+        // — the MySQL-family leg.
+        let (_db, mut eng, mut sc) = open(&ctx, "idx_543", A, &spec, &[]).await?;
+        let r = cl_check_myf(&mut eng, &mut sc, "source").await;
+        eng.stop().await?;
+        r?;
+        // — one PostgreSQL target leg: the same (a) script, `targets = 'pg'`.
+        let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+            ctx.log(
+                "543: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                 integration-pg job, step `indexes (postgres target)`)",
+            );
+            return Ok(());
+        };
+        let pgdb = pg::new_pg_db(&server, "idx_543").await?;
+        pg_leg_ran(&ctx.test, "543", &server);
+        let spec2 = spec.with_targets("pg");
+        let env = target_env(&[("pg", &pgdb.dsn)]);
+        let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+        let (_db, mut eng, mut sc) = open(&ctx, "idx_543", A, &spec2, &ov).await?;
+        let client = pg::connect(&pgdb.dsn).await?;
+        let r = cl_check_pg(&mut eng, &mut sc, &client, &pgdb.schema).await;
+        // Cleanup whatever the assertions said.
+        let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+        r
+    });
+}
+
 /// E4 — a declaration arrives while a shadow rebuild / backfill is in flight. `edge · MYF · PG`
 /// (a) H1's script; while the build runs (`LAZYVIEW_TEST_BUILD_DELAY`, cf.
 /// tests/regressions/availability.rs:24, builds.rs:17-19) the user appends `CREATE INDEX i_total ON
@@ -2217,8 +2332,8 @@ fn idx_declared_during_inflight_build() {
 /// ALTER started and before the index exists; (b) corpus `B`; (c) on restart the engine resumes from
 /// the binlog position (not a rebuild) **and** re-converges to `IDX = E ∪ { i_total (total) }`, and
 /// the rows are the oracle's. Today `try_resume` checks only the column list and `has_row_index`
-/// (src/engine.rs:2666-2675) and is blind to every secondary index — this expectation is what forces
-/// the resume check to grow.
+/// (`src/engine/startup.rs:1467-1469`) and is blind to every secondary index — this expectation is
+/// what forces the resume check to grow.
 #[test]
 fn idx_resume_after_interrupted_reconcile() {
     scenario("idx_resume_after_interrupted_reconcile", |ctx| async move {
@@ -4914,8 +5029,9 @@ fn idx_live_pending_record_in_state_stats_and_gauge() {
             .await?;
             // ...then change the declaration so i_amt is no longer declared, by rewriting the row back to
             // the bare `CREATE VIEW` (the view's own statement, so a reconcile, never a rebuild). With the
-            // set now empty, `reconcile_declarations` early-continues (src/engine.rs: `if s.decls.is_empty()
-            // || … { continue }`) and never re-derives the record, so only `forget_decl_owed` (reload) and
+            // set now empty, `reconcile_declarations` early-continues (src/engine/indexes.rs:587:
+            // `if s.decls.is_empty() || … { continue }`) and never re-derives the record, so only
+            // `forget_decl_owed` (reload) and
             // the flush's `save_owed_records` can clear it — and the idle reader is still parked, so a
             // stale i_amt could not have converged away either. The clear is the forget path and nothing else.
             let id = def_id(&mut sc, VIEW).await?;

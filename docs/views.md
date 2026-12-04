@@ -35,9 +35,9 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
   writes the column (the only statement it runs against the table is the read, `load_definitions`,
   `src/meta.rs:648`), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
   and the other goes into error (the owner of a name is its smallest `id` — `index_definitions`,
-  `src/engine.rs:4624`):
+  `src/engine/indexes.rs:161`):
   ``name `x` already used by row #7: rename this view, or remove the other definition with DELETE
-  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine.rs:4247-4252`; the qualified table name is
+  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine/indexes.rs:145-150`; the qualified table name is
   `defs_table`, `src/meta.rs:165`, so it names the definitions schema).
 * `name` ignores letter case. A view whose name differs from another row's only in case
   (`lz_case` next to `Lz_Case`) goes into error, keeping its own name:
@@ -99,11 +99,11 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * lazyview notices the new value on the binlog, rebuilds that one view — its other views are
   untouched — and swaps the table in, online, like any changed definition
   ([changes while running](#changes-while-running)): a pending request is a build, not a resume
-  (`src/engine.rs:4740-4745`), so the new table is filled from the source and the changes that arrive
+  (`src/engine/startup.rs:1195-1200`), so the new table is filled from the source and the changes that arrive
   while it fills are applied before the swap. The swap rebuilds the chained views that read it.
 * It is a counter, so a request is served exactly once: lazyview records the value it built from
   in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:619-642`), and a request
-  is pending while `rebuild <> rebuild_served` (`src/engine.rs:4740`, `:5554`, `:5572`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine.rs:450-465`) — a difference, not
+  is pending while `rebuild <> rebuild_served` (`src/engine/startup.rs:1195`, `src/engine/slots.rs:146`, `:165`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine/startup.rs:288-303`) — a difference, not
   a greater-than, so the counter never has to come back down. Lazyview never writes `rebuild`
   itself, so a request cannot be answered away or reset under you. A request made while lazyview is
   stopped is served by the next start.
@@ -316,7 +316,7 @@ cascade of any kind — a traced one, which the core cannot follow its parent's 
 any cascade at all while the core lacks #167's replay-window fixes — and a plan whose occurrence
 resolves its units through a hop, whose answers the core keeps in a cache a same-window partner
 change cannot invalidate. Each refused definition is reported once while it stays refused, at
-INFO, naming the view and the core's reason (`rebuild_routes`, `src/engine.rs`). `route` and
+INFO, naming the view and the core's reason (`rebuild_routes`, `src/engine/routes.rs:120`). `route` and
 `access` are also columns of [`_lazyview_overview`](#metadata-tables); the plan comparison of the
 setup run is in [configuration](configuration.md#behaviour).
 
@@ -505,6 +505,37 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   same debt any behind target has: a maintained `full`-mode target catches up the whole view on
   its own streamed build, and any other is reported down and rebuilt once it answers again
   ([metrics](operations.md#metrics)). Each failure is that target's alone.
+* The online pass that converges a view's declared indexes follows the same rule. Each of its
+  statements on a target — the read of the table's index set, and each online `CREATE INDEX` or
+  `DROP INDEX` — runs for as long as the target answers a connection of its own, opened every
+  `LAZYVIEW_TARGET_TIMEOUT_MS`, so an index built on a large table is waited for. A target that
+  answers nothing ends only its own turn of the pass: the engine logs `declared index reconcile got
+  no answer, retrying in …` at WARN, naming the view and the target, the target's `pending_indexes`
+  record keeps naming what it owes, and the pass is tried again on its backoff. Every other target
+  and every other view keeps being maintained meanwhile ([declared indexes](#declared-indexes)).
+* A build's reads of its source follow the same rule. While one of the build's source round trips
+  waits — the `SELECT` that fills the new table and each of its chunks, the probe, the cascade seed,
+  the read-endpoint position wait — the engine opens a connection of its own to the source every
+  `LAZYVIEW_TARGET_TIMEOUT_MS`; one that gets through the 10 s connect bound means the source is only
+  busy and the read runs on. A source that answers nothing fails the whole build, since every target
+  needs its rows: the engine logs `build failed: the source read stopped after N row(s): the peer
+  stopped answering …` at WARN, the view's row reads `error` with that reason, and the build is
+  retried with backoff once the source answers again.
+* The engine's own work on the source follows the same rule. While one of the binlog loop's round
+  trips to the source waits — a flush's reads and its visibility fence, the catalog and position
+  reads of a re-plan, the loop's 30 s `DO 1` ping, the start checks, the resume seed — the engine
+  opens a connection of its own to the source every `LAZYVIEW_TARGET_TIMEOUT_MS`; one that gets
+  through the 10 s connect bound means the source is only busy and the statement runs on. A source
+  that answers nothing fails that statement: the view's refresh is logged `refresh failed: … the
+  peer stopped answering while a long statement ran …` at WARN and retried with backoff, and the
+  loop replaces its source connection on its next turn (`reconnected to source database` at INFO,
+  or `source database still unreachable` at WARN, then again every 30 s while the silence lasts).
+  What the view owes stays buffered meanwhile and the loop keeps running — it still answers
+  [`/livez`](operations.md#health-endpoints), stops when asked, and picks up where it was once the
+  source answers again, with no restart.
+* A target that answers nothing while a start checks whether its table can be resumed is not
+  resumed: it is built once it answers (`the resume check got no answer from the target` at WARN),
+  the path an unreachable target already takes.
 * Changing `targets` builds the view on the new targets, then drops it from the removed ones.
 
 ## Changes while running
@@ -694,7 +725,10 @@ the record goes to the row in an `UPDATE` that names only `pending_indexes` — 
 it lacks BEFORE its statement goes to the server: once the statement is on the server, the
 engine's own read of the table queues behind its pending exclusive metadata lock, so afterwards the
 question has no answer. The record then stands until the pass that finds the set converged clears
-it. It names every declaration the table does not carry, the `FULLTEXT` awaiting its rebuild
+it. A target that stops answering while the pass has a statement on it is no verdict either: that
+target's record stands, the pass is retried on its backoff, and the other targets go on
+([targets](#targets-one-source-many-servers), the `LAZYVIEW_TARGET_TIMEOUT_MS` rule a build follows).
+It names every declaration the table does not carry, the `FULLTEXT` awaiting its rebuild
 included; an index the view no longer declares is not owed (the pass drops an extra key in silence,
 and a removed declaration clears its record); and a record survives the restart, so a run that died
 with one of its statements in flight still names what it owes after the start. Three readouts say
@@ -708,7 +742,7 @@ the same thing:
 
 A record whose write did not land (the target was not writable, the instance lost the lock) stays
 owed in memory and is written again by the next pass. **A declaration is never in both records at
-once: failed wins** (#469's `idx_failed_named`, `src/engine.rs:16121`). A declaration the target
+once: failed wins** (#469's `idx_failed_named`, `src/engine/mod.rs:1397`). A declaration the target
 refused is not something the pass still owes, so it never joins the pending list — neither when it
 is written (the names already recorded failed are filtered out) nor afterwards (the pass that
 records a new failure takes that index out of the target's pending record on the spot).

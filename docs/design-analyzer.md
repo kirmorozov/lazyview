@@ -306,7 +306,7 @@ should take. Risk: **W** = wrong results possible, **M** = missed incremental op
 | columns: type, charset/collation, octet length, INVISIBLE | `catalog.rs` (`information_schema.COLUMNS`) → exact kinds, type families, typed placeholders | — | keep |
 | PRIMARY KEY | `KEY_COLUMN_USAGE` `PRIMARY` → `TableInfo.pk` (lineage, semi→join, pull-up, unit reduction) | — | keep |
 | cascading FKs, SQL-view sources | `REFERENTIAL_CONSTRAINTS`; `VIEWS.VIEW_DEFINITION` (SQL-view sources stay Full) | — | keep; inline SQL views later (phase D) |
-| stored / loadable functions | `engine.rs` reads `ROUTINES`, `mysql.func` and rejects the view | — | keep (their reads are invisible) |
+| stored / loadable functions | `src/engine/plan.rs:180-185` reads `ROUTINES`, `mysql.func` and rejects the view | — | keep (their reads are invisible) |
 | output names and types | `mv::probe` creates a temporary VIEW of the planned SELECT and reads its `COLUMNS` | M | probe names come from the *rewritten* SELECT (our `names.rs` prediction); see canonical form |
 | UNIQUE keys other than the PK | **loaded** (`TableInfo.unique_keys`: `STATISTICS NON_UNIQUE = 0`, whole columns only, every column NOT NULL; `TableInfo::keys()` / `row_key()`) and used as row keys: unit of a PK-less anchor, lineage of a PK-less lookup alias, FD closure in `reduce_unit` (DISTINCT / GROUP BY reduction), the parent key a cascading FK may reference | — | done: the block planner, and in `normalize.rs` semi→join, pull-up, scalar subquery→LEFT JOIN and the NULL-side merge guard take any whole key (the PK or a UNIQUE NOT NULL key) |
 | NOT NULL | **loaded** (`Column.nullable`), used for the UNIQUE-key rule above | — | done: `x NOT IN (SELECT k …)` with x a NOT NULL column of a table not on the NULL side of a LEFT JOIN and k a NOT NULL column of the subquery is `NOT EXISTS (… AND k = x)` (no all-units trace for NULL keys, direct units where k = x is the unit) |
@@ -323,7 +323,7 @@ should take. Risk: **W** = wrong results possible, **M** = missed incremental op
 One public per-source-table projection of a `ViewPlan` — `src/access.rs`, plain data, the copy
 set, depends only on `analyze`, `catalog` and `datum`: `AccessPlan::of(&ViewPlan)`, computed on
 demand at build time and logged once per plan build with its route and fingerprint (`access plan
-…`, `src/engine.rs`). The route decides who maintains a live version: `dedup` is fed by the
+…`, `src/engine/build.rs:186`). The route decides who maintains a live version: `dedup` is fed by the
 de-duplication core (`src/dedup`), every other route and every plan the core declines is fed by
 the viewplan executor ([views.md](views.md#access-plan)). The `building` line keeps its format
 (the rename-invariance harness compares it).

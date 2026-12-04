@@ -46,12 +46,12 @@ impl Engine {
         if leader_holds(&self.leader_state) {
             return;
         }
-        let ts = self.targets[t].schema.clone();
-        if let Ok(c) = self.target_conn(t).await {
-            let _ = c
-                .drop_table(&ts, &target::shadow_name(name), &Metrics::default())
-                .await;
-        }
+        let (ts, shadow) = (self.targets[t].schema.clone(), target::shadow_name(name));
+        let _ = self
+            .on_target(t, async |c, _| {
+                c.drop_table(&ts, &shadow, &Metrics::default()).await
+            })
+            .await;
     }
 
     /// Starts building a new version in the background on `targets` (`partial`: adds them to
@@ -92,7 +92,10 @@ impl Engine {
         let state = if routine {
             HashMap::new()
         } else {
-            meta::load_state(&mut self.meta).await.unwrap_or_default()
+            self.meta
+                .run(async |c| meta::load_state(c).await)
+                .await
+                .unwrap_or_default()
         };
         let specs: Vec<BuildSpec> = targets
             .iter()
@@ -924,10 +927,12 @@ impl Engine {
                     .unwrap_or(false);
                 if !live_has && !self.owned.contains_key(&(n.name.clone(), t.clone())) {
                     let marker = target::marker(&n.name, self.slots[i].def_id);
-                    let exists = match self.target_conn(&t).await {
-                        Ok(c) => foreign_table(c, &ts, &n.name, &marker).await,
-                        Err(_) => false,
-                    };
+                    let exists = self
+                        .on_target(&t, async |c, _| {
+                            Ok(foreign_table(c, &ts, &n.name, &marker).await)
+                        })
+                        .await
+                        .unwrap_or(false);
                     if exists {
                         let e = anyhow!(
                             "refusing to replace `{ts}`.`{}` on target {t}: the table appeared during the build and is not managed by lazyview",
@@ -1199,9 +1204,11 @@ impl Engine {
                 let served = s.rebuild_ack.take();
                 s.rebuild_asked = None;
                 if let Some(v) = served {
-                    if let Err(e) =
-                        meta::serve_rebuild(&mut self.meta, def_id, &n.name, &n.targets, v).await
-                    {
+                    let acked = self
+                        .meta
+                        .run(async |c| meta::serve_rebuild(c, def_id, &n.name, &n.targets, v).await)
+                        .await;
+                    if let Err(e) = acked {
                         warn!(view = %n.name, "acknowledging _lazyview.rebuild: {e:#}");
                     } else {
                         // One INFO line per served request, so a management user who keeps typing
@@ -1862,6 +1869,22 @@ pub(super) async fn seed_cache(conn: &mut Conn, plan: &ViewPlan) -> Result<casca
     Ok(cache)
 }
 
+/// One round trip of a build to a source endpoint, `peer` (#531). A source is a MySQL-family server
+/// that [`connect_source`] dials the way [`target::Kind::connect`] dials a MySQL target: the same
+/// handshake bound and the same session setup. So the round trip runs under the rule a build
+/// statement on a target runs under ([`target::while_answering`], #379): for as long as `peer`
+/// answers a connect of its own, asked every `every`. A slow source is waited for, because a failed
+/// build starts again from the first row. A silent one fails the build: the task drops its
+/// connections and reports, and the retry with backoff takes over (`Engine::next_failed`).
+pub(super) async fn on_source<T>(
+    peer: &target::Opts,
+    every: Duration,
+    metrics: &Metrics,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    target::while_answering(peer, target::Kind::Mysql, every, metrics, fut).await
+}
+
 /// No statement on a target can hold the task forever (#379). The task's report is what ends the
 /// version, and nothing else does. So every statement after a target's connect runs for as long as
 /// the target answers: every `target_timeout`, a connect of its own must get through within the
@@ -1869,6 +1892,11 @@ pub(super) async fn seed_cache(conn: &mut Conn, plan: &ViewPlan) -> Result<casca
 /// failing its build only starts it again from the first row. A silent target is this build's
 /// failure alone, like a target whose INSERT failed (#439), and the report goes out for the rest.
 /// Its connection is dropped, never used again.
+///
+/// No round trip to the source can either (#531): the connects, the probe, the read position wait,
+/// the cascade seed and the fill's read each run under the same rule ([`on_source`]). A silent
+/// source fails the whole build, since every target needs its rows, and the closing `disconnect`s
+/// are capped at `target_timeout` like the targets' ones.
 pub(super) async fn build_task(
     src_opts: Opts,
     src_schema: String,
@@ -1893,19 +1921,32 @@ pub(super) async fn build_task(
         if let Some(d) = test_delay {
             tokio::time::sleep(d).await;
         }
-        let mut src = connect_source(&src_opts, lock_wait_s, &metrics).await?;
+        // #531: every round trip to a source endpoint runs while that endpoint answers
+        // ([`on_source`]): the read connection is probed on its own DSN, and the writer session of
+        // the read split on its own.
+        let (every, m) = (target_timeout, &*metrics);
+        let src_peer = target::Opts::Mysql(src_opts.clone());
         // The read split (PR G §2, §3.3): the probe DDL runs on a writer session, the seed and
         // the one big SELECT run on the read connection with the flavor's guard set, after the
         // build's single wait for the position the engine had consumed at spawn. Without the
         // split: one connection, today's shape, no wait, no extra connect.
-        let mut ctrl: Option<Conn> = None;
+        let mut src = on_source(&src_peer, every, m, async {
+            let mut c = connect_source(&src_opts, lock_wait_s, m).await?;
+            if let Some(rb) = &read_barrier {
+                source::init_read_session(&mut c, rb.flavor, rb.ceil_s).await?;
+            }
+            Ok(c)
+        })
+        .await?;
+        let mut ctrl: Option<(Conn, target::Opts)> = None;
         if let Some(rb) = &read_barrier {
-            source::init_read_session(&mut src, rb.flavor, rb.ceil_s).await?;
-            ctrl = Some(connect_source(&rb.ctrl_opts, lock_wait_s, &metrics).await?);
+            let peer = target::Opts::Mysql(rb.ctrl_opts.clone());
+            let c = connect_source(&rb.ctrl_opts, lock_wait_s, m);
+            ctrl = Some((on_source(&peer, every, m, c).await?, peer));
         }
         let mut layout = match &mut ctrl {
-            Some(c) => mv::probe(c, &src_schema, &plan).await?,
-            None => mv::probe(&mut src, &src_schema, &plan).await?,
+            Some((c, peer)) => on_source(peer, every, m, mv::probe(c, &src_schema, &plan)).await?,
+            None => on_source(&src_peer, every, m, mv::probe(&mut src, &src_schema, &plan)).await?,
         };
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
@@ -1945,12 +1986,15 @@ pub(super) async fn build_task(
         // (the supervisor retries it) — never stale rows, never a silent source fallback.
         if let Some(rb) = &read_barrier {
             if let Some(t) = rb.target.as_deref() {
-                wait_for_read_position(&mut src, rb.flavor, t, rb.ceil_s, &rb.endpoint, rb.bound_ms)
+                let (flavor, ceil_s, bound_ms) = (rb.flavor, rb.ceil_s, rb.bound_ms);
+                let wait =
+                    wait_for_read_position(&mut src, flavor, t, ceil_s, &rb.endpoint, bound_ms);
+                on_source(&src_peer, every, m, wait)
                     .await
                     .with_context(|| format!("the build of `{name}` cannot read its source"))?;
             }
         }
-        let cache = seed_cache(&mut src, &plan).await?;
+        let cache = on_source(&src_peer, every, m, seed_cache(&mut src, &plan)).await?;
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -1996,6 +2040,7 @@ pub(super) async fn build_task(
             }
             let filled = mv::fill(
                 &mut src,
+                &src_peer,
                 &plan,
                 &layout,
                 &mut bt,
@@ -2130,10 +2175,10 @@ pub(super) async fn build_task(
                 let _ = supervisor::within(target_timeout, c.disconnect()).await;
             }
         }
-        if let Some(c) = ctrl {
-            let _ = c.disconnect().await;
+        if let Some((c, _)) = ctrl {
+            let _ = supervisor::within(target_timeout, async { Ok(c.disconnect().await?) }).await;
         }
-        let _ = src.disconnect().await;
+        let _ = supervisor::within(target_timeout, async { Ok(src.disconnect().await?) }).await;
         Ok::<_, anyhow::Error>(Built {
             layout,
             failed,

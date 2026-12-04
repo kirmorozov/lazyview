@@ -64,7 +64,14 @@ impl Engine {
     // ---------------------------------------------------------------- definitions & planning
 
     pub(super) async fn table_info(&mut self, t: &TableRef) -> Result<Option<Arc<TableInfo>>> {
-        self.catalog.get(&mut self.src, &t.0, &t.1, self.caps).await
+        // A cached table is no round trip; only a miss asks the source (#542).
+        if let Some(info) = self.catalog.cached(&t.0, &t.1) {
+            return Ok(Some(info));
+        }
+        let caps = self.caps;
+        self.src
+            .run(async |c| self.catalog.get(c, &t.0, &t.1, caps).await)
+            .await
     }
 
     /// Parses and plans a definition against the current catalog, except for the tables in
@@ -102,12 +109,20 @@ impl Engine {
                     .owned
                     .contains_key(&(parsed.name.clone(), SOURCE_TARGET.to_string()))
                     || (marker.is_some()
-                        && target::mysql::table_marker(&mut self.src, &self.schema, &parsed.name)
+                        && self
+                            .src
+                            .run(async |c| {
+                                target::mysql::table_marker(c, &self.schema, &parsed.name).await
+                            })
                             .await?
                             == marker);
                 if !ours {
-                    if let Some(kind) =
-                        target::mysql::table_kind(&mut self.src, &self.schema, &parsed.name).await?
+                    if let Some(kind) = self
+                        .src
+                        .run(async |c| {
+                            target::mysql::table_kind(c, &self.schema, &parsed.name).await
+                        })
+                        .await?
                     {
                         if targets.iter().any(|t| t == SOURCE_TARGET) {
                             bail!(
@@ -177,12 +192,12 @@ impl Engine {
         if !calls.is_empty() {
             let routines: Vec<(String, String)> = self
                 .src
-                .query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'")
+                .run(async |c| Ok(c.query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'").await?))
                 .await
                 .unwrap_or_default();
             let udfs: Vec<String> = self
                 .src
-                .query("SELECT CAST(name AS CHAR) FROM mysql.func")
+                .run(async |c| Ok(c.query("SELECT CAST(name AS CHAR) FROM mysql.func").await?))
                 .await
                 .unwrap_or_default();
             for (sch, f) in &calls {
@@ -411,7 +426,10 @@ impl Engine {
     /// The source's binlog position now (right after a catalog read: every DDL that read saw is
     /// before it); `None` if it cannot be read.
     pub(super) async fn catalog_head(&mut self) -> Option<Position> {
-        binlog::current_position(&mut self.src).await.ok()
+        self.src
+            .run(async |c| binlog::current_position(c).await)
+            .await
+            .ok()
     }
 
     /// [`Version::catalog_head`] of `plan` in slot `idx`: that of the slot's latest plan or of

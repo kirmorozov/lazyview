@@ -810,9 +810,9 @@ fn chaos_src_binlog_reset_mid_txn() {
 }
 
 // The engine's own connect bounds, mirrored here because the product keeps them `pub(crate)`:
-// `BINLOG_CONNECT_TIMEOUT` (src/engine.rs) and `Policy::CONNECT` (src/supervisor.rs). Every
-// wait below is sized from these numbers, never from a guess.
-const BH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20); // engine.rs: BINLOG_CONNECT_TIMEOUT
+// `BINLOG_CONNECT_TIMEOUT` (src/engine/connect.rs:224) and `Policy::CONNECT` (src/supervisor.rs).
+// Every wait below is sized from these numbers, never from a guess.
+const BH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20); // connect.rs: BINLOG_CONNECT_TIMEOUT
 const BH_CONNECT_ATTEMPTS: u32 = 5; // supervisor.rs: Policy::CONNECT.attempts
 const BH_CONNECT_BASE: Duration = Duration::from_secs(1); // supervisor.rs: Policy::CONNECT.base
 const BH_CONNECT_CAP: Duration = Duration::from_secs(30); // supervisor.rs: Policy::CONNECT.cap
@@ -827,9 +827,10 @@ fn bh_backoff_max(n: u32) -> Duration {
 
 /// What a failed recovery proof of the black-hole scenario reports (#264): how many times the
 /// stream actually came back (each successful reconnect logs one `streaming binlog` line,
-/// src/engine.rs; the attempts themselves log at debug only), the `supervisor_retries` delta
-/// since the proved tick, and where `applied` ended — so a real never-comes-back (the
-/// production path of G3/G5) is attributable in one run instead of needing a rerun.
+/// src/engine/stream.rs:742; the attempts themselves log at debug only), the
+/// `supervisor_retries` delta since the proved tick, and where `applied` ended — so a real
+/// never-comes-back (the production path of G3/G5) is attributable in one run instead of
+/// needing a rerun.
 fn bh_recovery_evidence(f: &Fix, retries_at_proof: u64) -> String {
     let reconnects = std::fs::read_to_string(&f.eng.log_path)
         .map(|t| t.lines().filter(|l| l.contains("streaming binlog")).count())
@@ -964,9 +965,9 @@ fn chaos_src_binlog_blackhole() {
         f.disarm("binlog", "black-hole").await?;
         // The engine may be anywhere in a CONNECT run when the toxic goes away: inside one
         // attempt (≤ the connect timeout) or inside the one-cap wait that follows a whole
-        // failed run (src/engine.rs), so the recovery waits cover the rest of a run — every
-        // attempt plus every backoff between attempts — plus one cap, before the run that
-        // connects succeeds. All three proofs below share this one budget (#264).
+        // failed run (src/engine/stream.rs:716), so the recovery waits cover the rest of a
+        // run — every attempt plus every backoff between attempts — plus one cap, before the
+        // run that connects succeeds. All three proofs below share this one budget (#264).
         let connect_run =
             Duration::from_secs(u64::from(BH_CONNECT_ATTEMPTS) * BH_CONNECT_TIMEOUT.as_secs())
                 + (1..BH_CONNECT_ATTEMPTS)
@@ -979,19 +980,18 @@ fn chaos_src_binlog_blackhole() {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1))
         };
-        // The proof is delivery, not registration (#264). The `streaming` gauge is set the
-        // moment `BinlogReader::connect` returns — registered as a replica, zero events read
-        // (src/engine.rs) — and the engine's saved position lags `applied` by the save
+        // The proof is delivery, not registration (#264). The `streaming` gauge is set the moment
+        // `BinlogReader::connect` returns — registered as a replica, zero events read
+        // (src/engine/stream.rs:738) — and the engine's saved position lags `applied` by the save
         // cadence (soakchaos::saved_position), so the old `f.streaming()` + one-shot
-        // `wait_applied(&saved)` + `ensure!(d.events > 0)` could sample the real window
-        // between registration and the first counted event (src/engine.rs counts at delivery)
-        // and cry "never came back" on a stream that recovers a moment later. What proves
-        // recovery instead: the `events` counter (incremented at delivery) moving past its
-        // value at disarm, and `applied` reaching the source's binlog end captured *after*
-        // disarm — the writers wrote behind the removed toxic the whole time (direct links,
-        // §3), so only a stream that came back and delivered can apply it. The streaming
-        // gauge stays as the first gate: a stream that never re-registers fails there, and
-        // delivery cannot start without it.
+        // `wait_applied(&saved)` + `ensure!(d.events > 0)` could sample the real window between
+        // registration and the first counted event (src/engine/stream.rs:835 counts at delivery)
+        // and cry "never came back" on a stream that recovers a moment later. What proves recovery
+        // instead: the `events` counter (incremented at delivery) moving past its value at disarm,
+        // and `applied` reaching the source's binlog end captured *after* disarm — the writers
+        // wrote behind the removed toxic the whole time (direct links, §3), so only a stream that
+        // came back and delivered can apply it. The streaming gauge stays as the first gate: a
+        // stream that never re-registers fails there, and delivery cannot start without it.
         let at_disarm = f.eng.snapshot().events;
         let mut c = f.db.conn().await?;
         let head = server_position(&mut c).await?;
@@ -1416,13 +1416,609 @@ fn chaos_src_refresh_result_cut() {
     });
 }
 
+/// #531: a build reads its source for as long as the source answers, and no longer. The build
+/// task streams the view out of the source on a connection of its own (the query role). Before
+/// #531 nothing bounded that read on the client side. A source that went silent under it held the
+/// task, and with it the version, for as long as the silence lasted.
+///
+/// The read is put in flight deterministically, with two gates the server keeps:
+///
+/// 1. `t1` holds what a build that died after creating its shadow table leaves behind: a
+///    `<view>__lv_new` made `LIKE` the view's table, marker included, which the next build drops.
+///    A transaction of the test reads it, so the rebuild's `DROP TABLE` parks on its metadata
+///    lock. By then the rebuild has read the view's layout from the source, and has not started
+///    its read. (A lock on `items` alone would park that layout probe first: it opens the table.)
+/// 2. With the `DROP` parked, the test locks `items` (`LOCK TABLES items WRITE`), and only then
+///    ends the transaction. The rebuild creates its shadow table, and its `SELECT` parks on the
+///    lock of `items`, which the test waits for in `information_schema.PROCESSLIST`.
+/// 3. The query role's link goes silent in both directions, and the arm is read back.
+/// 4. The test checks again that the `SELECT` is still parked, and only then releases the lock.
+///    The server runs the read, and its answer never reaches lazyview.
+///
+/// The silence is a `latency` toxic that outlasts every wait the test takes while it is armed. It
+/// is not toxiproxy's `timeout` toxic, because that one throws the bytes away, which no network
+/// does to a TCP stream: the engine's own session on the same role (its 30 s ping) would lose, for
+/// good, a request it had already sent. A partition holds the bytes and delivers them when it
+/// heals, and so does this toxic.
+///
+/// The build must give up on its silent source and say so. Its `build failed` line is written by
+/// the build task itself, so whatever the binlog loop is waiting on cannot hide it. Once the source
+/// answers again, the normal retry must serve the request, and the view must take new rows.
+async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_items_direct";
+    let tag = "chaos_bhbr";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs("t1")
+        .into_iter()
+        .filter(|s| s.name == VIEW)
+        .collect();
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    let p = toxi
+        .proxy(&db.name, "query", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_QUERY_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    // The liveness probe's period (#379): a silent source is found within one period plus the
+    // engine's connect bound.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build",
+    )
+    .await?;
+    let failed_before = log_lines_about(&eng.log_path, VIEW, "build failed");
+    let shadow = lazyview::target::shadow_name(VIEW);
+    let mut left = t1.conn().await?;
+    exec(
+        &mut left,
+        &format!("CREATE TABLE {} LIKE {}", ident(&shadow), ident(VIEW)),
+    )
+    .await?;
+    exec(&mut left, "START TRANSACTION").await?;
+    scalar_i64(
+        &mut left,
+        &format!("SELECT COUNT(*) FROM {}", ident(&shadow)),
+    )
+    .await?;
+    let mut c = db.conn().await?;
+    request_rebuild(&mut c, VIEW).await?;
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let drop_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`ID` <> CONNECTION_ID() AND p.`INFO` LIKE 'DROP TABLE%' AND p.`INFO` LIKE {} \
+           AND p.`STATE` LIKE '%metadata lock%'",
+        q(&format!("%{}%", t1.name)),
+    );
+    let read_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`ID` <> CONNECTION_ID() AND p.`DB` = {} AND p.`INFO` LIKE 'SELECT%' \
+           AND p.`STATE` LIKE '%metadata lock%'",
+        q(&db.name),
+    );
+    let drop_parked = || {
+        let (poll, sql) = (&poll, &drop_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let read_parked = || {
+        let (poll, sql) = (&poll, &read_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let sessions = || {
+        let poll = &poll;
+        let sql = "SELECT `DB`, `COMMAND`, `STATE`, LEFT(`INFO`, 80) \
+                   FROM information_schema.`PROCESSLIST` WHERE `ID` <> CONNECTION_ID() \
+                   AND `COMMAND` <> 'Sleep'";
+        async move { rows(&mut *poll.lock().await, sql).await }
+    };
+    if let Err(e) = wait_until(
+        "the rebuild's DROP of the leftover shadow table to park on the test's read of it",
+        FAULT_BUDGET,
+        drop_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "LOCK TABLES items WRITE").await?;
+    exec(&mut left, "COMMIT").await?;
+    left.disconnect().await.ok();
+    if let Err(e) = wait_until(
+        "the rebuild's read of the source to park on the test's lock of items",
+        FAULT_BUDGET,
+        read_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    // Longer than every wait the test takes while it is armed, so the silence never ends on its
+    // own: the test ends it.
+    let hole = 2 * FAULT_BUDGET.as_millis() as u64;
+    for (name, dir) in [("hole_up", Dir::Upstream), ("hole_down", Dir::Downstream)] {
+        toxi.arm(&p, &Toxic::latency(hole, 0, dir).named(name))
+            .await?;
+    }
+    ensure!(
+        read_parked().await?,
+        "{tag}: the build's read left the lock of items before the silence was read back, so this \
+         run proves nothing"
+    );
+    exec(&mut gate, "UNLOCK TABLES").await?;
+    gate.disconnect().await.ok();
+    let log = eng.log_path.clone();
+    wait_until(
+        "the build to give up on its silent source (a `build failed` line for the view)",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(log_lines_about(log, VIEW, "build failed") > failed_before) }
+        },
+    )
+    .await?;
+    let line = std::fs::read_to_string(&log)?
+        .lines()
+        .rfind(|l| l.contains(VIEW) && l.contains("build failed"))
+        .unwrap_or_default()
+        .to_string();
+    ensure!(
+        line.contains("stopped answering"),
+        "{tag}: the build failed, but not on its silent source: {line}"
+    );
+    ctx.log(format!("the build gave up on its silent source: {line}"));
+    for name in ["hole_up", "hole_down"] {
+        toxi.remove_toxic(&p, name).await?;
+    }
+    let id = definition_id(&mut c, VIEW).await?;
+    let asked = scalar_i64(
+        &mut c,
+        &format!("SELECT `rebuild` FROM `_lazyview` WHERE `id` = {id}"),
+    )
+    .await?;
+    let served_sql =
+        format!("SELECT MIN(`rebuild_served`) FROM `_lazyview_state` WHERE `definition_id` = {id}");
+    wait_until(
+        "the retried build to serve the request once the source answers again",
+        FAULT_BUDGET,
+        || {
+            let (poll, sql) = (&poll, &served_sql);
+            async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? >= asked) }
+        },
+    )
+    .await?;
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, the source answering again",
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_src_blackhole_mid_build_read() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhbr", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        src_blackhole_mid_build_read(&ctx, &toxi).await
+    });
+}
+
+/// #542: the binlog loop's own round trips on its query role run while the source answers, and no
+/// longer. The loop keeps one connection of that role for itself: the lookups and hop queries of a
+/// flush, its fences, the catalog and position reads of a replan, the housekeeping ping. Before
+/// #542 nothing bounded them on the client side, so a source that went silent under one held the
+/// loop, and with it every view, every target and the stop itself, for as long as the silence
+/// lasted. (A refresh's chunk reads are not among them: they run on the supervisor's read pool,
+/// whose reads are bounded already.)
+///
+/// The statement is `w_item_entity_grp`'s lookup: a change to `entities` is mapped to the view's
+/// units (`items.id`) by a `SELECT DISTINCT … FROM items …` the loop sends on its own connection
+/// (the view keeps the viewplan executor: the dedup core refuses a plan whose alias resolves its
+/// units through a hop). It is put in flight deterministically, with one gate the server keeps:
+///
+/// 1. The test locks `items` (`LOCK TABLES items WRITE`) and changes, on another session, a column
+///    the view reads of one entity that items refer to. The change reaches the binlog, and the
+///    loop's lookup parks on the lock, which the test waits for in
+///    `information_schema.PROCESSLIST`.
+/// 2. The query role's link goes silent in both directions, and the arm is read back.
+/// 3. The test checks again that the lookup is still parked, and only then releases the lock.
+///    The server answers, and the answer never reaches lazyview.
+///
+/// The silence is a `latency` toxic that outlasts every wait the test takes while it is armed (the
+/// reason it is not the `timeout` toxic: see [`src_blackhole_mid_build_read`]).
+///
+/// The loop must give up on the query and say so: a line for the view naming the silence. Once the
+/// source answers again, the loop must reconnect by itself, and the view must take the change and
+/// new rows (oracle check at convergence).
+async fn src_blackhole_mid_loop_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_item_entity_grp";
+    let tag = "chaos_bhlr";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs("t1")
+        .into_iter()
+        .filter(|s| s.name == VIEW)
+        .collect();
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    let p = toxi
+        .proxy(&db.name, "query", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_QUERY_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    // The liveness probe's period (#379): a silent source is found within one period plus the
+    // engine's connect bound.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build",
+    )
+    .await?;
+    let silent_before = log_lines_about(&eng.log_path, VIEW, "stopped answering");
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let read_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`ID` <> CONNECTION_ID() AND p.`DB` = {} AND p.`INFO` LIKE 'SELECT DISTINCT%' \
+           AND p.`INFO` LIKE '%items%' AND p.`STATE` LIKE '%metadata lock%'",
+        q(&db.name),
+    );
+    let read_parked = || {
+        let (poll, sql) = (&poll, &read_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let sessions = || {
+        let poll = &poll;
+        let sql = "SELECT `DB`, `COMMAND`, `STATE`, LEFT(`INFO`, 80) \
+                   FROM information_schema.`PROCESSLIST` WHERE `ID` <> CONNECTION_ID() \
+                   AND `COMMAND` <> 'Sleep'";
+        async move { rows(&mut *poll.lock().await, sql).await }
+    };
+    let mut c = db.conn().await?;
+    let entity = scalar_i64(
+        &mut c,
+        "SELECT entity_id FROM items WHERE qty > 0 AND entity_id IS NOT NULL ORDER BY id LIMIT 1",
+    )
+    .await?;
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "LOCK TABLES items WRITE").await?;
+    exec(
+        &mut c,
+        &format!(
+            "UPDATE entities SET kind = IF(kind <=> 'bh542', 'bh542b', 'bh542') WHERE id = {entity}"
+        ),
+    )
+    .await?;
+    if let Err(e) = wait_until(
+        "the binlog loop's lookup over items to park on the test's lock of items",
+        FAULT_BUDGET,
+        read_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    // Longer than every wait the test takes while it is armed, so the silence never ends on its
+    // own: the test ends it.
+    let hole = 2 * FAULT_BUDGET.as_millis() as u64;
+    for (name, dir) in [("hole_up", Dir::Upstream), ("hole_down", Dir::Downstream)] {
+        toxi.arm(&p, &Toxic::latency(hole, 0, dir).named(name))
+            .await?;
+    }
+    ensure!(
+        read_parked().await?,
+        "{tag}: the loop's lookup left the lock of items before the silence was read back, so \
+         this run proves nothing"
+    );
+    exec(&mut gate, "UNLOCK TABLES").await?;
+    gate.disconnect().await.ok();
+    let log = eng.log_path.clone();
+    if let Err(e) = wait_until(
+        "the binlog loop to give up on its silent query role (a line for the view naming the \
+         silence)",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(log_lines_about(log, VIEW, "stopped answering") > silent_before) }
+        },
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    let line = std::fs::read_to_string(&log)?
+        .lines()
+        .rfind(|l| l.contains(VIEW) && l.contains("stopped answering"))
+        .unwrap_or_default()
+        .to_string();
+    ctx.log(format!("the loop gave up on its silent query role: {line}"));
+    for name in ["hole_up", "hole_down"] {
+        toxi.remove_toxic(&p, name).await?;
+    }
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, the source answering again",
+    )
+    .await?;
+    ensure!(
+        log_lines_about(&log, "", "reconnected to source database") > 0,
+        "{tag}: the view converged, but the loop never reconnected its query role"
+    );
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_src_blackhole_mid_loop_read() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhlr", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        src_blackhole_mid_loop_read(&ctx, &toxi).await
+    });
+}
+
+/// #549: the binlog loop's round trips on its metadata role (`Engine::meta`: the position saves,
+/// the state rows, the definitions reads) run while the metadata endpoint answers, and no longer.
+/// Before #549 nothing bounded them on the client side after the connect, so a metadata endpoint
+/// that went silent under one held the loop, and with it every view, every target and the stop,
+/// for as long as the silence lasted.
+///
+/// The statement is the flush's position save (`UPDATE _lazyview_status …`). It is put in flight
+/// deterministically, with one gate the server keeps:
+///
+/// 1. The test locks the status row (`SELECT … FOR UPDATE` in an open transaction) and writes rows
+///    the view reads. The flush applies them and saves the position: the save parks on the row
+///    lock, which the test waits for in `information_schema.PROCESSLIST`.
+/// 2. The metadata role's link goes silent in both directions, and the arm is read back.
+/// 3. The test checks again that the save is still parked, and only then ends its transaction.
+///    The server answers, and the answer never reaches lazyview.
+///
+/// Only the metadata role goes through the proxy. The leadership lock stays direct: it follows the
+/// metadata endpoint unless a test names another one, and a silent lock closes the write gates on
+/// its own (the lock task's lease, which this test leaves alone). The silence is a `latency` toxic
+/// that outlasts every wait the test takes while it is armed (see [`src_blackhole_mid_build_read`]).
+///
+/// The loop must give up on the save and say so, naming the silence. Its reconnect fails while the
+/// endpoint is silent, and the next round trip meets the given-up connection (`not sent`) without
+/// ending the run. Once the endpoint answers again, the loop must reconnect the role by itself, the
+/// view must take new rows (oracle check at convergence), and the saved position must reach the
+/// position the engine applied.
+async fn meta_blackhole_mid_position_save(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_items_direct";
+    const SAVE: &str = "saving the binlog position";
+    const UNREACHABLE: &str = "metadata connection still unreachable";
+    let tag = "chaos_bhms";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs("t1")
+        .into_iter()
+        .filter(|s| s.name == VIEW)
+        .collect();
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    let p = toxi
+        .proxy(&db.name, "meta", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_META_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    ov.push(("LAZYVIEW_TEST_LOCK_DSN".into(), engine_dsn(&db)));
+    // The liveness probe's period (#379): a silent endpoint is found within one period plus the
+    // engine's connect bound.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    // A save follows every flush that moved the position within half a second.
+    ov.push(("LAZYVIEW_POSITION_PERSIST_MS".into(), "500".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build",
+    )
+    .await?;
+    let log = eng.log_path.clone();
+    let silent_before = log_lines_about(&log, SAVE, "stopped answering");
+    let unreachable_before = log_lines_about(&log, "", UNREACHABLE);
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let save_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`ID` <> CONNECTION_ID() AND p.`DB` = {} \
+           AND p.`INFO` LIKE 'UPDATE `_lazyview_status`%'",
+        q(&db.name),
+    );
+    let save_parked = || {
+        let (poll, sql) = (&poll, &save_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let sessions = || {
+        let poll = &poll;
+        let sql = "SELECT `DB`, `COMMAND`, `STATE`, LEFT(`INFO`, 80) \
+                   FROM information_schema.`PROCESSLIST` WHERE `ID` <> CONNECTION_ID() \
+                   AND `COMMAND` <> 'Sleep'";
+        async move { rows(&mut *poll.lock().await, sql).await }
+    };
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    exec(
+        &mut gate,
+        "SELECT `instance_id` FROM `_lazyview_status` FOR UPDATE",
+    )
+    .await?;
+    let mut c = db.conn().await?;
+    let (stmts, _) = items_txn(&ids, 5);
+    exec_all(&mut c, &stmts).await?;
+    if let Err(e) = wait_until(
+        "the binlog loop's position save to park on the test's lock of the status row",
+        FAULT_BUDGET,
+        save_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    // Longer than every wait the test takes while it is armed, so the silence never ends on its
+    // own: the test ends it.
+    let hole = 2 * FAULT_BUDGET.as_millis() as u64;
+    for (name, dir) in [("hole_up", Dir::Upstream), ("hole_down", Dir::Downstream)] {
+        toxi.arm(&p, &Toxic::latency(hole, 0, dir).named(name))
+            .await?;
+    }
+    ensure!(
+        save_parked().await?,
+        "{tag}: the position save left the lock of the status row before the silence was read \
+         back, so this run proves nothing"
+    );
+    exec(&mut gate, "ROLLBACK").await?;
+    gate.disconnect().await.ok();
+    if let Err(e) = wait_until(
+        "the binlog loop to give up on its silent metadata role (a line of the position save \
+         naming the silence)",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(log_lines_about(log, SAVE, "stopped answering") > silent_before) }
+        },
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    let line = std::fs::read_to_string(&log)?
+        .lines()
+        .rfind(|l| l.contains(SAVE) && l.contains("stopped answering"))
+        .unwrap_or_default()
+        .to_string();
+    ctx.log(format!(
+        "the loop gave up on its silent metadata role: {line}"
+    ));
+    // The hole stays until the loop's own reconnect has failed on it: from then on the role holds a
+    // given-up connection, and the next save must fail at once without a byte sent (`not sent`),
+    // take the reconnect path again and never end the run.
+    wait_until(
+        "the loop's reconnect of its metadata role to fail on the silent endpoint",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(log_lines_about(log, "", UNREACHABLE) > unreachable_before) }
+        },
+    )
+    .await?;
+    for name in ["hole_up", "hole_down"] {
+        toxi.remove_toxic(&p, name).await?;
+    }
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, the metadata endpoint answering again",
+    )
+    .await?;
+    ensure!(
+        log_lines_about(&log, "", "metadata connection re-established") > 0,
+        "{tag}: the view converged, but the loop never reconnected its metadata role"
+    );
+    ensure!(
+        log_lines_about(&log, "", "not sent: ") > 0,
+        "{tag}: the loop reconnected, but no round trip met the given-up connection (`not sent`) \
+         after the failed reconnect, so this run did not prove that path"
+    );
+    let applied = eng
+        .applied()
+        .context("the engine has not applied a binlog position")?;
+    wait_until(
+        "the saved position to reach the position the engine applied (the saves go on, on the \
+         new metadata connection)",
+        FAULT_BUDGET,
+        || {
+            let (db, applied) = (&db, &applied);
+            async move { Ok(saved_row(db).await?.0 >= *applied) }
+        },
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_meta_blackhole_mid_position_save() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhms", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        meta_blackhole_mid_position_save(&ctx, &toxi).await
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The alert-state scenario of PR O-2 (review A-03 "Remains", work list #1 / O-01+O-02): the
 // state in which the process keeps running while a view stops advancing — a refresh that fails
 // on every attempt — must be visible on the scrape. `lazyview_view_refresh_failures` climbs to
 // the shipped rule's threshold while `ready`, `/readyz` and `lazyview_views_error` say nothing;
 // `lazyview_refresh_errors_total` (the backstop rule's series) keeps climbing; the next
-// success clears the streak (src/stats.rs, src/engine.rs `publish_stats`).
+// success clears the streak (src/stats.rs, src/engine/state.rs:483 `publish_stats`).
 // ---------------------------------------------------------------------------------------------
 
 /// The `max` of the `name{view="…"}` series of a `/metrics` body (`None` when the scrape has
@@ -1539,26 +2135,26 @@ async fn refresh_failing_while_ready(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     // The fault: the refresh's read of the source dies mid-result-set, on every attempt and on
     // every retry. `limit_data` passes `bytes` of the downstream and then ends the stream, and its
     // budget belongs to the connection, so a reconnect does not escape it; a failed refresh keeps
-    // its changes for the next attempt (src/engine.rs `live_end`), so the retry reads the same rows
-    // and dies in the same place — the streak of `REFRESH_ERROR_SHOWN_AFTER` forms on the backoff
-    // ladder. Two faults were tried here first and are the wrong fault on this link, both for the
-    // same reason: they kill the flush's *fence* read as well, and a flush that cannot take its
-    // fence never attempts a refresh at all, so `refresh_failures` would never move — the link
-    // outage (`toxi.disable`, every connect refused) and the black hole (`timeout{timeout:0}`,
-    // §2.6, and these reads carry no timeout of their own).
-    // The fan-out is what makes the read big enough to die, and the budget is what makes it die
-    // EVERY time: the refresh's source reads are chunked through the supervisor's pools
-    // (`chunk_size` ≤ `LAZYVIEW_QUERY_CHUNK` = 1000 rows, ≥ `supervisor::MIN_CHUNK`,
-    // src/supervisor.rs), so the budget must sit under the bytes of the SMALLEST chunked read,
-    // not under the bytes of the whole result. S-5's quarter-of-the-result budget (tried here
-    // first) fits every single chunk — a chunk read lands on a pool connection of its own with
-    // a fresh budget — so the chunked retries complete between the cuts and the streak never
-    // forms: on mariadb123 in CI run 44474008134 that was 71 failed refreshes, no view past
-    // attempt 2. A quarter of ONE fan row's bytes times `MIN_CHUNK` (derived from the same
-    // statements again, never a magic guess), floored at what the flush's fence reads still
-    // need to pass through (a few hundred bytes of `SHOW MASTER STATUS` /
-    // `SELECT @@gtid_binlog_pos`): every chunked read of the held fan rows (≥ 100 rows, ≈ 1.5 KB
-    // on the wire) crosses the budget in its first result packet and the attempt dies.
+    // its changes for the next attempt (src/engine/refresh.rs:598 `live_end`), so the retry reads
+    // the same rows and dies in the same place — the streak of `REFRESH_ERROR_SHOWN_AFTER` forms
+    // on the backoff ladder. Two faults were tried here first and are the wrong fault on this
+    // link, both for the same reason: they kill the flush's *fence* read as well, and a flush that
+    // cannot take its fence never attempts a refresh at all, so `refresh_failures` would never
+    // move — the link outage (`toxi.disable`, every connect refused) and the black hole
+    // (`timeout{timeout:0}`, §2.6, and these reads carry no timeout of their own). The fan-out is
+    // what makes the read big enough to die, and the budget is what makes it die EVERY time: the
+    // refresh's source reads are chunked through the supervisor's pools (`chunk_size` ≤
+    // `LAZYVIEW_QUERY_CHUNK` = 1000 rows, ≥ `supervisor::MIN_CHUNK`, src/supervisor.rs), so the
+    // budget must sit under the bytes of the SMALLEST chunked read, not under the bytes of the
+    // whole result. S-5's quarter-of-the-result budget (tried here first) fits every single chunk
+    // — a chunk read lands on a pool connection of its own with a fresh budget — so the chunked
+    // retries complete between the cuts and the streak never forms: on mariadb123 in CI run
+    // 44474008134 that was 71 failed refreshes, no view past attempt 2. A quarter of ONE fan row's
+    // bytes times `MIN_CHUNK` (derived from the same statements again, never a magic guess),
+    // floored at what the flush's fence reads still need to pass through (a few hundred bytes of
+    // `SHOW MASTER STATUS` / `SELECT @@gtid_binlog_pos`): every chunked read of the held fan rows
+    // (≥ 100 rows, ≈ 1.5 KB on the wire) crosses the budget in its first result packet and the
+    // attempt dies.
     const FANOUT: usize = 8_000;
     let entities = ids.seed_entities.max(2) as usize;
     let fan_rows = |n: usize, from: i64| {
@@ -1895,7 +2491,7 @@ fn slow_target_reported(log_path: &std::path::Path, target: &str, from_offset: u
 }
 
 /// The engine's own reports, inside the window that starts at byte `from_offset` of `log_path`,
-/// that writes to `target` fell behind: `mark_behind_targets` (`src/engine.rs:5890`) logs
+/// that writes to `target` fell behind: `mark_behind_targets` (`src/engine/flush.rs:250`) logs
 /// `writes to this target are behind` with `target = <name>` when a flush leaves a live target's
 /// entry over its byte budget, naming the bytes the stream moved past the position that flush
 /// applied and the budget they crossed — the numbers `fmt_snapshot` does not print and
@@ -2393,23 +2989,23 @@ async fn tgt_blackhole(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     assert_no_rebuilds(&eng, &db, &specs, &before, sname)?;
     // Guard R1 (owner rule 2026-11-26), on the one site where a lagging target provably owed the
     // whole view. What the engine's log can prove is the ROUTING, and the line that carries it is
-    // the claim's own: `lag refresh claimed view=<v> target=<t> all=<bool>` (`src/engine.rs:10075`)
-    // is printed only by `lag_service`'s and `retry_lag`'s claim, and the claim is the hand-off to
-    // `refresh`/`prepare_refresh`, whose `dirty.all` arm is the in-memory read (`mv::read_source`
-    // with `chunk: None`). So an `all=true` claim is exactly the violation the guard is about, in
-    // either maintenance mode, and both claim paths `debug_assert!` the same rule (the sequential
-    // `retry_lag` claim logs nothing, so for that path the assert, live in these debug binaries,
-    // is the guard). What the log CANNOT prove is the absence of a whole-source read in general:
-    // `whole-view refresh: reading the source again` is main's own line for the whole version
-    // (reason "a global aggregate view recomputes its one row", `log_whole_refresh`), which every
-    // one-row aggregate of this spec hits on the cadence while all its targets are served, and the
-    // same line for a lagging target would look identical. Grepping it here asserted a rule main
-    // never had and failed runs whose catch-up was correctly built (the 2026-11-27 bar probe:
-    // `target caught up` had been logged, the debt paid, and the witness still fired on the
-    // aggregate's cadence read).
-    // One read of the log for the whole witness: the owner's rule on test waiting (poll through
-    // `wait_until`, never a sleep loop) covers reading a growing log file inside a loop as well,
-    // and N views of one run is one pass over the file (`soakchaos::log_lines`).
+    // the claim's own: `lag refresh claimed view=<v> target=<t> all=<bool>`
+    // (`src/engine/lag.rs:1891`) is printed only by `lag_service`'s and `retry_lag`'s claim, and
+    // the claim is the hand-off to `refresh`/`prepare_refresh`, whose `dirty.all` arm is the
+    // in-memory read (`mv::read_source` with `chunk: None`). So an `all=true` claim is exactly the
+    // violation the guard is about, in either maintenance mode, and both claim paths
+    // `debug_assert!` the same rule (the sequential `retry_lag` claim logs nothing, so for that
+    // path the assert, live in these debug binaries, is the guard). What the log CANNOT prove is
+    // the absence of a whole-source read in general: `whole-view refresh: reading the source
+    // again` is main's own line for the whole version (reason "a global aggregate view recomputes
+    // its one row", `log_whole_refresh`), which every one-row aggregate of this spec hits on the
+    // cadence while all its targets are served, and the same line for a lagging target would look
+    // identical. Grepping it here asserted a rule main never had and failed runs whose catch-up
+    // was correctly built (the 2026-11-27 bar probe: `target caught up` had been logged, the debt
+    // paid, and the witness still fired on the aggregate's cadence read). One read of the log for
+    // the whole witness: the owner's rule on test waiting (poll through `wait_until`, never a
+    // sleep loop) covers reading a growing log file inside a loop as well, and N views of one run
+    // is one pass over the file (`soakchaos::log_lines`).
     let log = soakchaos::log_lines(&eng.log_path)?;
     for s in &specs {
         let view = format!("view={} ", s.name);
@@ -2623,6 +3219,411 @@ fn chaos_tgt_blackhole_mid_swap_incremental() {
             return Ok(());
         };
         tgt_blackhole_mid_swap(&ctx, &toxi, "chaos_bhsw_i", "w_items_direct", None).await
+    });
+}
+
+/// #530: a target that stops answering while the declared-index pass has a statement in flight on
+/// it must cost that target's turn of the pass alone. The pass runs inside the binlog loop's flush
+/// (`Engine::reconcile_declarations`), on its own connection to each target, so a statement there
+/// that never returns holds every view and every target, not only the silent one.
+///
+/// The gate is the statement's own wait. An open transaction on `t1`, opened directly and not
+/// through the proxy, reads the view's live table and so holds its metadata lock. A declaration is
+/// appended to the view's definition, and the pass's online `CREATE INDEX` on `t1` parks on that
+/// lock, which `information_schema.PROCESSLIST` shows. While it waits there, `t1` is black-holed in
+/// both directions and the arm is read back. The test then checks again that the statement is
+/// still parked, and only then releases the gate. Whatever the server answers now (the pass's own
+/// short `lock_wait_timeout`, or the index once the gate is gone) goes into the black hole. So the
+/// statement provably went out on a link that died under it. No timing decides that.
+///
+/// Main waited for that answer forever, inside the flush, so no later binlog event reached any
+/// target. The view's new rows must reach `t2` while `t1` is still black-holed, and `t1`'s pending
+/// record must still name the index the pass owes it (#484). Once `t1` answers again, it must catch
+/// up, carry the index, and its record must clear.
+async fn tgt_blackhole_mid_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const TAG: &str = "chaos_bhix";
+    const VIEW: &str = "w_items_bh";
+    const INDEX: &str = "i_bh530";
+    let db = ctx.new_db(TAG).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t2 = ctx.new_db(&format!("{TAG}_t2")).await?;
+    let t1 = ctx.new_db(&format!("{TAG}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(TAG), Sizes::tiny()).await?;
+    // `w_items_direct`'s own SELECT, without its column list: the index is declared over a column
+    // the view projects under the name the SELECT gives it.
+    let specs = vec![ViewSpec::new(
+        VIEW,
+        Kind::Incremental,
+        "SELECT id, entity_id, grp, qty, price FROM items WHERE qty > 0",
+    )
+    .with_targets("source,t1,t2")];
+    let p1 = toxi
+        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov =
+        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "2000".to_string()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [
+        ("t1".to_string(), t1.clone()),
+        ("t2".to_string(), t2.clone()),
+    ]
+    .into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build on all three targets",
+    )
+    .await?;
+    let mut gate = t1.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    scalar_i64(&mut gate, &format!("SELECT COUNT(*) FROM {}", ident(VIEW))).await?;
+    // The user's own edit: a follow-up statement appended to the definition, which the engine
+    // reconciles online (no rebuild), on every target of the view.
+    let mut c = db.conn().await?;
+    let id = definition_id(&mut c, VIEW).await?;
+    exec(
+        &mut c,
+        &format!(
+            "UPDATE `_lazyview` SET `definition` = CONCAT(`definition`, '; ', {}) WHERE `id` = {id}",
+            q(&format!("CREATE INDEX {INDEX} ON {VIEW} (grp)")),
+        ),
+    )
+    .await?;
+    let parked_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'CREATE %INDEX%' \
+           AND p.`INFO` LIKE {} AND p.`STATE` LIKE '%metadata lock%'",
+        q(&format!("%{INDEX}%{}%{VIEW}%", t1.name)),
+    );
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let parked = || {
+        let (poll, sql) = (&poll, &parked_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    wait_until(
+        "the index pass's CREATE INDEX on t1 to park on the test's metadata lock",
+        FAULT_BUDGET,
+        parked,
+    )
+    .await?;
+    for (name, dir) in [("bh_up", Dir::Upstream), ("bh_down", Dir::Downstream)] {
+        toxi.arm(&p1, &Toxic::timeout(0).on(dir).named(name))
+            .await?;
+    }
+    ensure!(
+        parked().await?,
+        "{TAG}: the CREATE INDEX on t1 left the gate before the black hole was read back, so this \
+         run proves nothing (the arm outlasted the pass's own lock_wait_timeout)"
+    );
+    exec(&mut gate, "COMMIT").await?;
+    gate.disconnect().await.ok();
+    // New rows, written after the pass's link died: the healthy targets owe them.
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    wait_target_exact(
+        &db,
+        "t2",
+        &t2,
+        &specs,
+        "the view's healthy targets to take the new rows while t1 is black-holed (the index pass \
+         on t1 never returned)",
+        FAULT_BUDGET,
+    )
+    .await?;
+    // The pass asked t1 what it lacks before it sent the statement, and a target that went silent
+    // is no verdict: the record still says what the view runs without there.
+    let pending_sql = format!(
+        "SELECT COALESCE(CAST(`pending_indexes` AS CHAR), '') FROM `_lazyview_state` \
+         WHERE `name` = {} AND `target` = 't1'",
+        q(VIEW),
+    );
+    let pending = || {
+        let (poll, sql) = (&poll, &pending_sql);
+        async move {
+            let r = rows(&mut *poll.lock().await, sql).await?;
+            Ok::<_, anyhow::Error>(r.into_iter().flatten().flatten().any(|v| v.contains(INDEX)))
+        }
+    };
+    ensure!(
+        pending().await?,
+        "{TAG}: t1's pending record does not name {INDEX} while t1 is black-holed: the index the \
+         pass owes a silent target must stay recorded (#484)"
+    );
+    for name in ["bh_up", "bh_down"] {
+        toxi.remove_toxic(&p1, name).await?;
+    }
+    wait_target_exact(
+        &db,
+        "t1",
+        &t1,
+        &specs,
+        "t1 to catch up once it answers again",
+        FAULT_BUDGET,
+    )
+    .await?;
+    let carried = |schema: &str| {
+        let (poll, schema) = (&poll, schema.to_string());
+        async move {
+            let sql = format!(
+                "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} \
+                 AND TABLE_NAME = {} AND INDEX_NAME = {}",
+                q(&schema),
+                q(VIEW),
+                q(INDEX),
+            );
+            Ok::<_, anyhow::Error>(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+        }
+    };
+    wait_until(
+        "t1 to carry the declared index and its pending record to clear",
+        FAULT_BUDGET,
+        || async { Ok(carried(&t1.name).await? && !pending().await?) },
+    )
+    .await?;
+    for (t, schema) in [("source", &db.name), ("t2", &t2.name)] {
+        ensure!(
+            carried(schema).await?,
+            "{TAG}: {t} never got the declared {INDEX}"
+        );
+    }
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, t1 answering again",
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_tgt_blackhole_mid_index_pass() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhix", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_blackhole_mid_index_pass(&ctx, &toxi).await
+    });
+}
+
+/// #530 on the resume side (#542): the declared-index pass a START takes on the tables it resumes
+/// runs while its target answers, as the live pass does. Both passes are one function,
+/// `Engine::reconcile_target`, and #544 proved the live one; this proves the resume one, which a
+/// start reaches before the view is installed and before the loop runs.
+///
+/// The engine is stopped, a declaration is appended to the definition (a resume, not a rebuild,
+/// #471), and an open transaction on `t1`, opened directly and not through the proxy, reads the
+/// view's table there and holds its metadata lock. The next start resumes the view and sends its
+/// `CREATE INDEX` to every target; on `t1` it parks on the lock. Then, as in
+/// [`tgt_blackhole_mid_index_pass`]: `t1` goes silent in both directions, the arm is read back, the
+/// statement is checked again to be still parked, and only then is the gate released.
+///
+/// The start must go on without `t1`: the resume pass logs that `t1` gave no answer (the resume
+/// pass's own line, so the live pass cannot stand in for it), the view's new rows reach `t2` while
+/// `t1` is black-holed, and `t1`'s pending record names the index. Once `t1` answers again, it must
+/// catch up, carry the index, and its record must clear.
+async fn tgt_blackhole_mid_resume_index_pass(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const TAG: &str = "chaos_bhrx";
+    const VIEW: &str = "w_items_bhr";
+    const INDEX: &str = "i_bh542";
+    let db = ctx.new_db(TAG).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t2 = ctx.new_db(&format!("{TAG}_t2")).await?;
+    let t1 = ctx.new_db(&format!("{TAG}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(TAG), Sizes::tiny()).await?;
+    let specs = vec![ViewSpec::new(
+        VIEW,
+        Kind::Incremental,
+        "SELECT id, entity_id, grp, qty, price FROM items WHERE qty > 0",
+    )
+    .with_targets("source,t1,t2")];
+    let p1 = toxi
+        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov =
+        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "2000".to_string()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [
+        ("t1".to_string(), t1.clone()),
+        ("t2".to_string(), t2.clone()),
+    ]
+    .into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build on all three targets",
+    )
+    .await?;
+    eng.stop().await?;
+    // The user's own edit, made while the engine is stopped: the next start resumes the view and
+    // owes the index on every target.
+    let mut c = db.conn().await?;
+    let id = definition_id(&mut c, VIEW).await?;
+    exec(
+        &mut c,
+        &format!(
+            "UPDATE `_lazyview` SET `definition` = CONCAT(`definition`, '; ', {}) WHERE `id` = {id}",
+            q(&format!("CREATE INDEX {INDEX} ON {VIEW} (grp)")),
+        ),
+    )
+    .await?;
+    let mut gate = t1.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    scalar_i64(&mut gate, &format!("SELECT COUNT(*) FROM {}", ident(VIEW))).await?;
+    let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
+    let parked_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'CREATE %INDEX%' \
+           AND p.`INFO` LIKE {} AND p.`STATE` LIKE '%metadata lock%'",
+        q(&format!("%{INDEX}%{}%{VIEW}%", t1.name)),
+    );
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let parked = || {
+        let (poll, sql) = (&poll, &parked_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    wait_until(
+        "the resume pass's CREATE INDEX on t1 to park on the test's metadata lock",
+        FAULT_BUDGET,
+        parked,
+    )
+    .await?;
+    for (name, dir) in [("bh_up", Dir::Upstream), ("bh_down", Dir::Downstream)] {
+        toxi.arm(&p1, &Toxic::timeout(0).on(dir).named(name))
+            .await?;
+    }
+    ensure!(
+        parked().await?,
+        "{TAG}: the CREATE INDEX on t1 left the gate before the black hole was read back, so this \
+         run proves nothing (the arm outlasted the pass's own lock_wait_timeout)"
+    );
+    exec(&mut gate, "COMMIT").await?;
+    gate.disconnect().await.ok();
+    let log = eng.log_path.clone();
+    wait_until(
+        "the resume pass to give up on the silent t1 (its own `got no answer` line)",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move {
+                Ok(log_lines_about(
+                    log,
+                    "target=t1",
+                    "declared index reconcile at resume got no answer",
+                ) > 0)
+            }
+        },
+    )
+    .await
+    .with_context(|| format!("{TAG}: the start never got past t1's resume pass"))?;
+    // New rows, written after the pass's link died: the healthy targets owe them.
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    wait_target_exact(
+        &db,
+        "t2",
+        &t2,
+        &specs,
+        "the view's healthy targets to take the new rows while t1 is black-holed (the resume pass \
+         on t1 never returned)",
+        FAULT_BUDGET,
+    )
+    .await?;
+    let pending_sql = format!(
+        "SELECT COALESCE(CAST(`pending_indexes` AS CHAR), '') FROM `_lazyview_state` \
+         WHERE `name` = {} AND `target` = 't1'",
+        q(VIEW),
+    );
+    let pending = || {
+        let (poll, sql) = (&poll, &pending_sql);
+        async move {
+            let r = rows(&mut *poll.lock().await, sql).await?;
+            Ok::<_, anyhow::Error>(r.into_iter().flatten().flatten().any(|v| v.contains(INDEX)))
+        }
+    };
+    ensure!(
+        pending().await?,
+        "{TAG}: t1's pending record does not name {INDEX} while t1 is black-holed: the index the \
+         resume pass owes a silent target must stay recorded (#484)"
+    );
+    for name in ["bh_up", "bh_down"] {
+        toxi.remove_toxic(&p1, name).await?;
+    }
+    wait_target_exact(
+        &db,
+        "t1",
+        &t1,
+        &specs,
+        "t1 to catch up once it answers again",
+        FAULT_BUDGET,
+    )
+    .await?;
+    let carried = |schema: &str| {
+        let (poll, schema) = (&poll, schema.to_string());
+        async move {
+            let sql = format!(
+                "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} \
+                 AND TABLE_NAME = {} AND INDEX_NAME = {}",
+                q(&schema),
+                q(VIEW),
+                q(INDEX),
+            );
+            Ok::<_, anyhow::Error>(scalar_i64(&mut *poll.lock().await, &sql).await? > 0)
+        }
+    };
+    wait_until(
+        "t1 to carry the declared index and its pending record to clear",
+        FAULT_BUDGET,
+        || async { Ok(carried(&t1.name).await? && !pending().await?) },
+    )
+    .await?;
+    for (t, schema) in [("source", &db.name), ("t2", &t2.name)] {
+        ensure!(
+            carried(schema).await?,
+            "{TAG}: {t} never got the declared {INDEX}"
+        );
+    }
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, t1 answering again",
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_tgt_blackhole_mid_resume_index_pass() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhrx", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_blackhole_mid_resume_index_pass(&ctx, &toxi).await
     });
 }
 
@@ -3162,7 +4163,7 @@ const LAG_AGGREGATE_ABOVE_ALL: u64 = 1 << 30;
 const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 
 /// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
-/// housekeeping tick (see `lag_holder_rows` in `src/engine.rs`), deduplicated per
+/// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), deduplicated per
 /// (view, target, where) and printed with the total against the gauge. Read back from the log and not
 /// from the maps on purpose: the question a red asks is "who holds these bytes according to the
 /// engine", and run 3 of issue #335 is the case this pins — the gauge said 10 432 B, the named holders
@@ -3228,7 +4229,8 @@ fn lag_holders(eng: &Engine) -> String {
 
 /// The bound's own decisions for this engine, in the order it made them, one `view/target action`
 /// per line with the bytes and the time behind the decision was taken on (the engine's `lag bound:
-/// decided` lines, src/engine.rs). Together with [`lag_holders`] this is the whole accounting of a
+/// decided` lines, src/engine/lag.rs:1704). Together with [`lag_holders`] this is the whole
+/// accounting of a
 /// run on stdout: which entries were asked, what they were holding, what came back, and whether any
 /// entry was asked twice. `failures=` shows the `retry_at` throttle working (a target decided once
 /// per backoff step, never per tick).
@@ -3963,7 +4965,8 @@ fn chaos_both_sides_fragmented() {
 //     session, so the replacement streams within the bound — release, not only detection (cond. 1);
 //  2. an instance whose write path is behind for longer than the lease is NOT replaced: the beats
 //     are answered by their own task, so a busy engine never loses its lock (condition 2 — the
-//     regression test for the days the lock rode the binlog loop, `src/coord.rs`, `src/engine.rs`);
+//     regression test for the days the lock rode the binlog loop, `src/coord.rs`,
+//     `src/engine/fence.rs:306`);
 //  3. an instance that has lost its lock writes nothing: neither the one whose beats stop being
 //     answered (`Uncertain`, every write gate closed, lv-super ruling 1 of 2026-11-16) nor the
 //     frozen one of the owner's "pull the plug / power out case" (SIGSTOP, 2026-11-17) writes a
@@ -4239,14 +5242,15 @@ fn chaos_lock_blackhole_takeover() {
         );
         // What it *reports* as its applied position is not a write, and the gates do not close the
         // reader — they must not: reading the binlog writes nothing, and an instance that stopped
-        // reading could never learn it had been replaced. `after_boundary` moves that position on the
-        // read path itself (`Item::Commit` / `Item::Heartbeat`, src/engine.rs), so a replaced instance
-        // whose stream is still delivering moves it while not one row reaches a target (#393: it was
-        // this line, not a write, that the nightly caught). "Wrote nothing since the gate closed" is
-        // what the counters above and the saved row below decide — lv-super's ruling D on #356. What
-        // has to hold is the two claims being consistent, so that is what is asserted here: a position
-        // that moved *with* a statement is the fencing bug; a position that moved while every write
-        // counter stood where the closed gate left it is the reader doing its job.
+        // reading could never learn it had been replaced. `after_boundary` (src/engine/lag.rs:863)
+        // moves that position on the read path itself (the `Item::Commit` / `Item::Heartbeat`
+        // arms, src/engine/stream.rs:1785, `:1839`), so a replaced instance whose stream is still
+        // delivering moves it while not one row reaches a target (#393: it was this line, not a
+        // write, that the nightly caught). "Wrote nothing since the gate closed" is what the
+        // counters above and the saved row below decide — lv-super's ruling D on #356. What has to
+        // hold is the two claims being consistent, so that is what is asserted here: a position
+        // that moved *with* a statement is the fencing bug; a position that moved while every
+        // write counter stood where the closed gate left it is the reader doing its job.
         let since_gate = f.eng.snapshot().since(&held);
         let applied_now = f.eng.applied();
         ensure!(
@@ -4325,7 +5329,8 @@ fn chaos_lock_blackhole_takeover() {
 
 /// A replaced instance must not build either, and must not blame the target for declining. This is
 /// the scenario that CI's seed 318559673185 caught and no test had: the whole-view catch-up
-/// `lag_build` gives a lagging target (`mv::fill` into `<name>__lv_new`, src/engine.rs) ran on the
+/// `lag_build` gives a lagging target (`mv::fill` into `<name>__lv_new`,
+/// src/engine/build.rs:2007) ran on the
 /// instance whose lock link had just gone silent. Its kept engine log reads four lag refreshes
 /// refused by the gate (`the leadership lock has not answered a beat`) and then
 /// `building view=w_total_amount targets=source` with `mv_rows_inserted: 1` — rows put into the very
@@ -4724,11 +5729,12 @@ impl Woken {
 /// bar: it counts statements against the target, and its sites include three reads *of* the target —
 /// `mv::read_old` (`src/mv.rs:1570`), the first statement of every write op (`src/supervisor.rs:1164`);
 /// `mv::target_units` (`src/mv.rs:1249`, no caller today); and the client's materialized read
-/// (`src/engine.rs:9312`, the query path, which no scenario here takes). A replaced instance whose
-/// write op was admitted before its own beat found the takeover therefore issues that read on its way
-/// out and writes nothing: mysql97 seed 608035583973 (run 46069607081, job 140755328056, #420) stood
-/// at rows 261 and rebuilds 7 while statements went 7 to 9, with the fence refusing all four write ops
-/// the log names (`write failed: target source: fenced: ...`). The property is *writes nothing*; the
+/// (`src/engine/read.rs:450`, the query path, which no scenario here takes). A replaced instance
+/// whose write op was admitted before its own beat found the takeover therefore issues that read
+/// on its way out and writes nothing: mysql97 seed 608035583973 (run 46069607081, job
+/// 140755328056, #420) stood at rows 261 and rebuilds 7 while statements went 7 to 9, with the
+/// fence refusing all four write ops the log names (`write failed: target source: fenced: ...`).
+/// The property is *writes nothing*; the
 /// statement count is evidence, never the bar (lv-super's ruling 2026-11-27).
 #[derive(Clone, Copy, Debug)]
 struct AtRest {

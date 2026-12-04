@@ -187,7 +187,7 @@ export const CLUSTER_FORBIDDEN_PARAMETERS: Readonly<Record<MatrixClusterEngine, 
   [MatrixClusterEngine.AuroraMySQL]: [
     // GTIDs: AWS lists `gtid-mode` as only *sometimes* modifiable on Aurora — it moves through
     // OFF_PERMISSIVE and ON_PERMISSIVE and needs a reboot, so a group cannot ask for ON at create
-    // time. The engine's own tip says the same thing from the other side: `src/engine.rs:117-119`
+    // time. The engine's own tip says the same thing from the other side: `src/engine/startup.rs:117-119`
     // withholds the GTID advice on Aurora, "where the parameter does not exist as such". An Aurora
     // row therefore runs without GTIDs and is exact through the enhanced binlog instead, which is
     // the same no-GTID case the managed MariaDB rows run.

@@ -11,7 +11,7 @@ use crate::binlog::ImageMap;
 use crate::cascade;
 pub use crate::cascade::{kept_image, KeptRow};
 use crate::catalog::FkAction;
-use crate::datum::{Datum, Key};
+use crate::datum::{Datum, Key, RowImage};
 use crate::dedup::consumer::changed;
 use crate::intset::{self, IntSet};
 use crate::metrics::unix_now;
@@ -633,7 +633,7 @@ pub(crate) fn changed_mapped(
     table: Option<&crate::catalog::TableInfo>,
 ) -> bool {
     let Some(m) = image else {
-        return changed(before, after, mask);
+        return changed(RowImage::Binlog(before), RowImage::Binlog(after), mask);
     };
     let differs = |s: usize| {
         before.as_ref(s) != after.as_ref(s)
@@ -669,7 +669,7 @@ fn const_passes(
     image: Option<&ImageMap>,
 ) -> bool {
     let Some(m) = image else {
-        return ConstFilter::passes(filters, row, table);
+        return ConstFilter::passes(filters, RowImage::Binlog(row), table);
     };
     filters.is_empty()
         || row.len() != m.len()
@@ -706,7 +706,7 @@ fn kept_mapped(
     image: Option<&ImageMap>,
 ) -> Option<(Key, KeptRow)> {
     let Some(im) = image else {
-        return cascade::kept(c, r);
+        return cascade::kept(c, RowImage::Binlog(r));
     };
     let m = c.map.as_ref()?;
     let t = &c.child_table;
@@ -777,7 +777,7 @@ fn readable(
     need: impl Iterator<Item = usize>,
 ) -> Readable {
     let Some(im) = image else {
-        return if cascade::carries(t, r, need) {
+        return if cascade::carries(t, RowImage::Binlog(r), need) {
             Readable::Yes
         } else {
             Readable::Short
@@ -3739,9 +3739,21 @@ mod tests {
                 cols.clone(),
             )
         };
-        assert!(changed(&row(1, 2), &row(4, 2), &[true, false]));
-        assert!(!changed(&row(1, 2), &row(1, 9), &[true, false]));
-        assert!(!changed(&row(1, 2), &row(1, 2), &[true, true]));
+        assert!(changed(
+            RowImage::Binlog(&row(1, 2)),
+            RowImage::Binlog(&row(4, 2)),
+            &[true, false]
+        ));
+        assert!(!changed(
+            RowImage::Binlog(&row(1, 2)),
+            RowImage::Binlog(&row(1, 9)),
+            &[true, false]
+        ));
+        assert!(!changed(
+            RowImage::Binlog(&row(1, 2)),
+            RowImage::Binlog(&row(1, 2)),
+            &[true, true]
+        ));
     }
 
     /// drain re-applies the child events the next cache logged while seeding: they are not

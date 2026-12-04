@@ -150,6 +150,11 @@ line naming what was ignored (`src/config.rs`).
   `LAZYVIEW_TEST_SCALE` (default 1) scales the size, and `LAZYVIEW_TEST_TIMEOUT_S` sets the per-run
   timeout (default 900 × scale). `LAZYVIEW_TEST_LOG` sets the engine log filter (falls back to
   `RUST_LOG`, default `lazyview=debug,warn`).
+* An engine-log assertion matches the **event text**, never the target: the target is the
+  `module_path!()` of the file the call lives in (`lazyview::engine::build`, …, `src/engine/`), so
+  it changes whenever code moves between files — the harness counts the build line by its text
+  (`" building view="`, `tests/common/renamed.rs`). A synthetic fixture line in a harness self-test
+  may carry any target; there it is only bytes fed to a parser.
 * `LAZYVIEW_TEST_EXCLUSIVE=<flavor>=<container>,...` enables `tests/exclusive.rs`: scenarios that
   restart a server (`docker restart`), purge its binlogs, kill its sessions or need it idle. Only
   name a container no one else uses (for example one from a compose project of your own).
@@ -349,7 +354,7 @@ server plus the daemon. CI runs the suite wherever the map routes the chaos bina
 blocking flavor (unit `chaos`) for `tests/chaos.rs` itself and the version-sensitive replication
 paths (`src/binlog*`, `src/source/*`, `src/fence*`); on the pair `mysql84` and `mariadb1011` (unit
 `chaos2`) for `src/meta.rs` — the saved position, the fourth line of that map block — and for the
-orchestration core (`src/engine.rs`, `src/supervisor.rs`, `src/coord.rs`, `src/mem.rs`); and on
+orchestration core (`src/engine/*`, `src/supervisor.rs`, `src/coord.rs`, `src/mem.rs`); and on
 every flavor, the advisory one included, for the comprehensive set (its PostgreSQL target
 scenarios are a separate leg of `pgall`). `scripts/chaos-gate.sh` fails the step on any failure
 `tests/chaos-known-red.txt` does not list (the plain integration shards are gated the same way, on
@@ -519,7 +524,7 @@ Workflows in `.github/workflows/`:
     job dispatches `ci.yml` when the label is `ci:full` and is skipped for any other, so it runs
     no checks of its own (see the `ci:full` bullet below).
   * a **ready pull request** runs `base` plus the checks its changed paths select:
-    `src/engine.rs` the latest-LTS cells with the slow tier, the supervisor-off cells, a chaos
+    `src/engine/*` the latest-LTS cells with the slow tier, the supervisor-off cells, a chaos
     pair on `mysql84` and `mariadb1011`, the four blocking cluster lanes, the bounded soak and the
     PostgreSQL target; `tests/chaos.rs` the chaos binary on every blocking flavor; `src/dedup/*`
     and `src/intset.rs` the latest-LTS cells of every family with the slow tier, which rule 7 of

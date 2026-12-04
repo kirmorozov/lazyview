@@ -61,6 +61,7 @@ mod stream;
 
 pub(crate) use self::connect::is_tls_error;
 pub(crate) use self::connect::server_identity;
+use self::connect::SourceConn;
 pub use self::connect::BINLOG_CONNECT_TIMEOUT;
 pub(crate) use self::fence::leader_holds;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
@@ -801,7 +802,7 @@ struct ReadRole {
     /// The writer-side connection: the probe view (DDL) and the writer checks that a read-only
     /// replica refuses stay here (PR G §2: the read connection carries read-only statements
     /// only; a replica without GTIDs never got this far — §6 refused it at connect).
-    ctrl: Conn,
+    ctrl: SourceConn,
     /// The writer's endpoint: a build task connects its own writer session from it.
     ctrl_opts: Opts,
 }
@@ -855,10 +856,12 @@ struct Engine {
     /// (`source::refused_layout`): an image side in it is refused at the event
     /// ([`Engine::event_refused`]), never read by position.
     refused_layout: Option<source::Skip>,
-    /// Source reads: lookups, refresh SELECTs, catalog.
-    src: Conn,
-    /// Metadata writes on the source.
-    meta: Conn,
+    /// Source reads: lookups, refresh SELECTs, catalog. Every round trip runs while the source
+    /// answers ([`SourceConn`], #542).
+    src: SourceConn,
+    /// The metadata role: the position saves, the state rows, the definitions reads. Every round
+    /// trip runs while its endpoint answers ([`SourceConn`], #549).
+    meta: SourceConn,
     targets: BTreeMap<String, Target>,
     catalog: Catalog,
     slots: Vec<Slot>,
@@ -926,7 +929,6 @@ struct Engine {
     failures: HashMap<u64, u32>,
     /// Re-read `_lazyview` once more after this (no exact visibility fence available).
     defs_recheck: Option<Instant>,
-    last_src_ping: Instant,
     /// Freshness: what the reader knows of the source's clock (review O-01, see [`SourceClock`]).
     clock: SourceClock,
     /// Last `SELECT UNIX_TIMESTAMP()` of the source (the offset refresh), and the last time the

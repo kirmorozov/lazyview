@@ -413,7 +413,8 @@ impl Engine {
 ///
 /// * one failed `Policy::CONNECT` run of the stream loop ([`engine_bounds::connect_cycle`]):
 ///   `CONNECT_ATTEMPTS` tries of `BINLOG_CONNECT_TIMEOUT` each, the widest backoff between them,
-///   plus the one cap wait a wholly failed run pays before the next run (`engine.rs`, `'reconnect`);
+///   plus the one cap wait a wholly failed run pays before the next run (`src/engine/stream.rs:578`,
+///   `'reconnect`);
 /// * one statement of the flush being caught up ([`engine_bounds::statement_op`]):
 ///   `STATEMENT_ATTEMPTS + 1` tries of the target timeout each, the widest backoff between them
 ///   (`supervisor.rs`, `retrying`).
@@ -702,8 +703,9 @@ pub fn logged_health_addr(log: &str) -> Option<std::net::SocketAddr> {
 }
 
 /// How long a wait for that line gives the endpoint. `engine::run` spawns `health::serve` before it
-/// touches the database (`src/engine.rs`), so the first bind attempt is one scheduling step from the
-/// spawn; a failed attempt is retried every `REBIND_EVERY`, and two intervals cover a bind that raced
+/// touches the database (`src/engine/startup.rs:54`), so the first bind attempt is one scheduling
+/// step from the spawn; a failed attempt is retried every `REBIND_EVERY`, and two intervals cover a
+/// bind that raced
 /// something leaving the port. The `:0` port itself cannot be taken — that is the point of
 /// [`HEALTH_ADDR_ANY`].
 pub fn health_bind_bound() -> Duration {
@@ -1065,7 +1067,8 @@ mod tests {
     /// must still be written down somewhere).
     #[test]
     fn bounds_follow_the_engine_constants() {
-        // src/engine.rs: 5 attempts × 20 s of connect. src/supervisor.rs: CONNECT backs off
+        // src/engine/connect.rs:224 and src/supervisor.rs: 5 attempts × 20 s of connect.
+        // src/supervisor.rs: CONNECT backs off
         // 1 s doubling to 30 s, jittered (× 1.5 at the top) → 1.5 + 3 + 6 + 12 = 22.5 s, and a
         // wholly failed run pays one 30 s cap; STATEMENTS runs 3 retries + the first try at the
         // 60 s target timeout, backing off 50 ms doubling to 500 ms → 0.075 + 0.15 + 0.3 s.

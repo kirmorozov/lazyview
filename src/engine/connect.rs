@@ -13,6 +13,7 @@ use mysql_async::{Conn, Opts, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn, Level};
@@ -137,17 +138,21 @@ pub(super) const SRC_TRIES: usize = 5;
 /// start nothing is fenced yet, so there is no verdict to drop). `f` gets the 1-based try
 /// number, so a read can fail its first tries (a test hook). A read that keeps failing is an
 /// `Err`, never a default: a value a correctness guard depends on must stay an error.
-/// R2 replaces this copy with the shared `retry_source`.
+/// R2 replaces this copy with the shared `retry_source`. `src` is a [`SourceConn`] of the query
+/// role or of the metadata role: a given-up connection is re-opened like a lost one.
 pub(super) async fn retry_src<T, F>(
     metrics: &Metrics,
     what: &str,
-    src: &mut Conn,
+    src: &mut SourceConn,
     opts: &Opts,
     lock_wait_s: u64,
     mut f: F,
 ) -> Result<T>
 where
-    F: for<'a> FnMut(usize, &'a mut Conn) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+    F: for<'a> FnMut(
+        usize,
+        &'a mut SourceConn,
+    ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
 {
     let mut backoff = Duration::from_millis(200);
     let mut try_no = 0;
@@ -165,9 +170,9 @@ where
             err.root_cause()
         );
         metrics.beat();
-        if binlog::is_transient(&err) {
+        if src.gone(&err) {
             match connect_source(opts, lock_wait_s, metrics).await {
-                Ok(c) => *src = c,
+                Ok(c) => src.replace(c),
                 Err(e) => warn!(
                     "{what}: source database still unreachable: {}",
                     e.root_cause()
@@ -253,24 +258,138 @@ pub(super) fn role_opts(role: Option<&str>, dsn: &str) -> Result<Opts> {
 }
 
 /// Opens a *source* connection (always MySQL-family, §0.2) with the service's
-/// session settings of the MySQL target family.
+/// session settings of the MySQL target family. The engine's connect bound
+/// ([`supervisor::CONNECT_TIMEOUT`]) covers the handshake and the session setup together, as it
+/// does for the liveness probe (#542): an endpoint that accepts the handshake and then goes silent
+/// is a failed connect, never a wait.
 pub(super) async fn connect_source(
     opts: &Opts,
     lock_wait_s: u64,
     metrics: &Metrics,
 ) -> Result<Conn> {
-    let mut c =
-        match tokio::time::timeout(supervisor::CONNECT_TIMEOUT, Conn::new(opts.clone())).await {
-            Ok(r) => r?,
-            Err(_) => bail!(
-                "connecting to {}:{}: timed out after {:?}",
-                opts.ip_or_hostname(),
-                opts.tcp_port(),
-                supervisor::CONNECT_TIMEOUT,
-            ),
-        };
-    target::init_session(&mut c, target::Kind::Mysql, lock_wait_s, metrics).await?;
-    Ok(c)
+    let connect = async {
+        let mut c = Conn::new(opts.clone()).await?;
+        target::init_session(&mut c, target::Kind::Mysql, lock_wait_s, metrics).await?;
+        Ok::<_, anyhow::Error>(c)
+    };
+    match tokio::time::timeout(supervisor::CONNECT_TIMEOUT, connect).await {
+        Ok(r) => r,
+        Err(_) => bail!(
+            "connecting to {}:{}: timed out after {:?}",
+            opts.ip_or_hostname(),
+            opts.tcp_port(),
+            supervisor::CONNECT_TIMEOUT,
+        ),
+    }
+}
+
+/// How often the binlog loop asks its query connection whether it is alive (`DO 1`), and how
+/// long after a failed reconnect it tries again.
+pub(super) const SRC_PING: Duration = Duration::from_secs(30);
+
+/// A source connection the engine keeps and talks on in line: the query role
+/// (`Engine::src`, the binlog loop's lookups, refresh reads, fences, catalog and position reads,
+/// the startup checks and the resume seed), the read split's writer session (`ReadRole::ctrl`) and
+/// the metadata role (`Engine::meta`, #549: the position saves, the state rows, the definitions
+/// reads and the start's own checks of lazyview's tables).
+///
+/// [`Self::run`] is the only way to the server, so every round trip on it runs under the one
+/// liveness rule (#542; the rule of #379 and #531, through #531's [`super::build::on_source`]):
+/// for as long as the endpoint answers a connect of its own, asked every
+/// `LAZYVIEW_TARGET_TIMEOUT_MS`, within the engine's connect bound. A slow statement is waited for.
+/// A silent endpoint ends the statement with a timeout, and the connection is given up: the
+/// statement may still be on it, and a late answer would be read as the answer to the next one. So
+/// nothing is sent on it again. Every later round trip fails at once, without a byte sent, until
+/// the role's one reconnect path puts a new connection in its place. For the query role that is
+/// [`Engine::heal_src`], which also drops the verdicts made on the old connection; the loop's
+/// housekeeping runs it on its next turn, because a given-up connection makes the ping due at
+/// once. For the metadata role it is [`Engine::heal_meta`], which [`Engine::meta_failed`] runs
+/// when the next position save, definitions read or state-row restore fails, after the leadership
+/// gate, as it does for a lost connection: the metadata role has no ping.
+pub(super) struct SourceConn {
+    conn: Conn,
+    /// The endpoint the probe dials: this connection's own DSN.
+    peer: target::Opts,
+    /// The probe period, `LAZYVIEW_TARGET_TIMEOUT_MS`.
+    every: Duration,
+    metrics: Arc<Metrics>,
+    /// The connection was given up after a silence (see above).
+    lost: bool,
+    /// When the next ping is due ([`SRC_PING`] apart; at once after a silence).
+    ping_at: Instant,
+}
+
+/// The answer of a [`SourceConn`] that was given up after a silence, before it is replaced.
+#[derive(Debug)]
+pub(super) struct SourceLost;
+
+impl std::fmt::Display for SourceLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "not sent: this source connection was given up when its endpoint stopped answering, \
+             and it is not replaced yet",
+        )
+    }
+}
+
+impl std::error::Error for SourceLost {}
+
+impl SourceConn {
+    pub(super) fn new(conn: Conn, opts: &Opts, every: Duration, metrics: &Arc<Metrics>) -> Self {
+        SourceConn {
+            conn,
+            peer: target::Opts::Mysql(opts.clone()),
+            every,
+            metrics: metrics.clone(),
+            lost: false,
+            ping_at: Instant::now() + SRC_PING,
+        }
+    }
+
+    /// One round trip, `f` on the connection, while the endpoint answers (see [`SourceConn`]).
+    /// Costs one timer, and one probe connect per `LAZYVIEW_TARGET_TIMEOUT_MS` only while the
+    /// round trip lasts longer than that.
+    pub(super) async fn run<T>(
+        &mut self,
+        f: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+    ) -> Result<T> {
+        if self.lost {
+            return Err(anyhow::Error::new(SourceLost));
+        }
+        let r =
+            super::build::on_source(&self.peer, self.every, &self.metrics, f(&mut self.conn)).await;
+        if r.as_ref().is_err_and(supervisor::timed_out) {
+            self.lost = true;
+            self.ping_at = Instant::now();
+        }
+        r
+    }
+
+    /// A new connection in the place of this one (the caller drops whatever it knew about the old
+    /// one: [`Engine::heal_src`]).
+    pub(super) fn replace(&mut self, conn: Conn) {
+        self.conn = conn;
+        self.lost = false;
+    }
+
+    /// Whether `e`, the answer of the last round trip, asks for a new connection before the next
+    /// one: the connection was given up after a silence, or the error is connection-class.
+    pub(super) fn gone(&self, e: &anyhow::Error) -> bool {
+        self.lost || binlog::is_transient(e)
+    }
+
+    /// Whether the housekeeping ping is due: [`SRC_PING`] after the last one, or at once once the
+    /// connection was given up. One clock read, as the `elapsed()` it replaces.
+    pub(super) fn ping_due(&self) -> bool {
+        Instant::now() >= self.ping_at
+    }
+
+    /// The housekeeping ping (`DO 1`). An `Err` (a given-up connection included) asks the caller
+    /// to reconnect.
+    pub(super) async fn ping(&mut self) -> Result<()> {
+        self.ping_at = Instant::now() + SRC_PING;
+        self.run(async |c| Ok(c.query_drop("DO 1").await?)).await
+    }
 }
 
 /// The session sql_mode of a connection set up by [`connect`] (for pooled connections).
@@ -385,6 +504,29 @@ impl Engine {
         self.target_conn(t).await?;
         let srv = self.targets[t].srv.clone();
         Ok((self.target_conn(t).await?, srv))
+    }
+
+    /// One round trip of the loop on target `t`'s write connection, `f` with the connection and the
+    /// server's answer ([`Self::target_conn_srv`]), while the target answers (#542, the rule of
+    /// #379, [`target::while_answering`]): a slow target is waited for, a silent one ends `f` with a
+    /// timeout. Then the connection goes: the statement may still be on it, so it is never reused
+    /// and never closed politely, and the next round trip reconnects. Costs one timer, and one probe
+    /// connect per `LAZYVIEW_TARGET_TIMEOUT_MS` only while `f` lasts longer than that.
+    pub(super) async fn on_target<T>(
+        &mut self,
+        t: &str,
+        f: impl AsyncFnOnce(&mut target::Conn, target::ServerInfo) -> Result<T>,
+    ) -> Result<T> {
+        let (opts, kind) = (self.targets[t].opts.clone(), self.targets[t].kind);
+        let (every, metrics) = (self.cfg.target_timeout, self.metrics.clone());
+        let (c, srv) = self.target_conn_srv(t).await?;
+        let r = target::while_answering(&opts, kind, every, &metrics, f(c, srv)).await;
+        if r.as_ref().is_err_and(supervisor::timed_out) {
+            if let Some(target) = self.targets.get_mut(t) {
+                target.conn = None;
+            }
+        }
+        r
     }
 }
 

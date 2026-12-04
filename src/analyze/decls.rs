@@ -1047,7 +1047,8 @@ impl ParsedStmt {
 
 /// The cross-checks one declaration must pass before it reaches the planner: it names its own
 /// view, stays out of the engine's `_lv_*` namespace, and only indexes columns the view actually
-/// defines (E3, E10). `cols` is empty when the view's columns cannot be named statically
+/// defines (E3, E10). `cols` comes from [`view_column_names`]: the definition's column list when
+/// it has one, else the SELECT's output names; empty when neither can name them statically
 /// (`SELECT *`, an expression without an alias): the check then cannot be honest and is skipped —
 /// the engine re-checks it against the layout of the real build. A failure refuses this
 /// declaration alone ([`RefusedDecl`]), never the view.
@@ -1097,12 +1098,14 @@ fn check(view: &str, cols: &[String], d: &IndexDecl) -> Result<()> {
 
 /// The follow-up statements of a script split into the declarations the view takes, the ones it
 /// refuses, and the clauses it reads and ignores (#278, owner 2026-12-01 and 2026-12-03):
-/// `parsed` holds each statement's parse, the view's columns come from `query`, and every failure
-/// — the grammar's or a cross-check's — refuses its own statement (or, for an unnamed `ADD INDEX`,
-/// its own clause) only. An ignored clause belongs to none of the view's three other lists: it is
-/// a WARN and nothing else.
+/// `parsed` holds each statement's parse, the view's columns come from [`view_column_names`]
+/// (the definition's column list, else `query`), and every failure — the grammar's or a
+/// cross-check's — refuses its own statement (or, for an unnamed `ADD INDEX`, its own clause)
+/// only. An ignored clause belongs to none of the view's three other lists: it is a WARN and
+/// nothing else.
 pub(crate) fn accept(
     view: &str,
+    columns: &[String],
     query: &Query,
     parsed: Vec<(String, Result<ParsedStmt>)>,
 ) -> (
@@ -1149,7 +1152,10 @@ pub(crate) fn accept(
             )),
         }
     }
-    let cols = view_columns(query);
+    // The view's own columns, from the `CREATE VIEW (a, b, …)` list when the script gives one
+    // (#543) — the key's columns are cross-checked against exactly the set the index declarations
+    // are, so a column-list view cannot have its key accepted over a name the view does not define.
+    let cols = view_column_names(columns, query);
     let mut checked = Vec::new();
     if let Some(p) = pk.take() {
         match check_pk(view, &cols, &p) {
@@ -1227,11 +1233,34 @@ fn check_pk(view: &str, cols: &[String], p: &PkDecl) -> Result<()> {
     Ok(())
 }
 
+/// The ONE source of truth for the columns a view defines (#543): the `CREATE VIEW v (a, b)`
+/// column list when the definition has one, else the SELECT's output names as far as they can be
+/// named statically ([`view_columns`]).
+///
+/// Both index checks answer from this one rule. The parse check ([`check`]) reads it directly;
+/// the target check in the target decls module (desired) validates a declaration against the
+/// materialized layout, whose visible column names ARE these: `ViewPlan::output_names` carries
+/// this function's list half (src/analyze/build.rs) and `mv::layout_from` renames the probed
+/// columns positionally with it — so a declaration names what the target table actually has, and
+/// no second list is kept in sync by hand. A width that does not match the SELECT is refused by
+/// the planner itself (`view column list has N names but SELECT returns M columns`,
+/// src/analyze/build.rs and columns.rs), so when the list is here it is the layout's names.
+/// An empty result means "cannot be named statically" (`SELECT *`, an expression without an
+/// alias, a set operation) and only when there is no column list: the check cannot be honest
+/// then, and the engine's layout check is the one that answers.
+pub(crate) fn view_column_names(columns: &[String], query: &Query) -> Vec<String> {
+    if !columns.is_empty() {
+        return columns.to_vec();
+    }
+    view_columns(query)
+}
+
 /// The columns the view defines, as far as they can be named statically: an alias, or a bare
 /// column name. Empty says "cannot be named statically" (`SELECT *`, an unaliased expression), in
 /// which case [`check`] cannot be honest and the engine's layout check is the one that answers.
 /// A generated column is NOT one of them: lazyview reads `ALTER TABLE … ADD COLUMN` and ignores it
-/// (phase 4, #470), so the view has no such column until that lands.
+/// (phase 4, #470), so the view has no such column until that lands. This is the no-column-list
+/// half of [`view_column_names`].
 pub(crate) fn view_columns(query: &Query) -> Vec<String> {
     let mut out = Vec::new();
     let SetExpr::Select(sel) = query.body.as_ref() else {

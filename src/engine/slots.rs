@@ -33,7 +33,10 @@ impl Engine {
     /// Re-reads `_lazyview` and reconciles slots: new, changed, renamed, retargeted, removed.
     pub(super) async fn reload_definitions(&mut self) -> Result<()> {
         Metrics::add(&self.metrics.definition_reloads, 1);
-        let defs = meta::load_definitions(&mut self.meta, &self.defs_schema).await?;
+        let defs = self
+            .meta
+            .run(async |c| meta::load_definitions(c, &self.defs_schema).await)
+            .await?;
         let enabled: HashMap<u64, meta::DefRow> = defs
             .into_iter()
             .filter(|d| d.enabled)
@@ -267,7 +270,7 @@ impl Engine {
         }
         let key = (name.to_string(), target.to_string());
         if self.owned.remove(&key).is_none() {
-            if let Err(e) = meta::delete_state(&mut self.meta, name, target).await {
+            if let Err(e) = self.delete_state(name, target).await {
                 warn!("deleting state row {name}@{target}: {e:#}");
             }
             return;
@@ -275,19 +278,26 @@ impl Engine {
         if self.cfg.drop_removed {
             if let Some(t) = self.targets.get(target) {
                 let ts = t.schema.clone();
-                match self.target_conn(target).await {
-                    Ok(c) => {
-                        if let Err(e) = c.drop_table(&ts, name, &Metrics::default()).await {
-                            warn!("dropping {name}@{target}: {e:#}");
-                        }
-                    }
-                    Err(e) => warn!("dropping {name}@{target}: {e:#}"),
+                let dropped = self
+                    .on_target(target, async |c, _| {
+                        c.drop_table(&ts, name, &Metrics::default()).await
+                    })
+                    .await;
+                if let Err(e) = dropped {
+                    warn!("dropping {name}@{target}: {e:#}");
                 }
             }
         }
-        if let Err(e) = meta::delete_state(&mut self.meta, name, target).await {
+        if let Err(e) = self.delete_state(name, target).await {
             warn!("deleting state row {name}@{target}: {e:#}");
         }
+    }
+
+    /// Deletes the state row of `name` on `target` (on the metadata role, while it answers).
+    async fn delete_state(&mut self, name: &str, target: &str) -> Result<()> {
+        self.meta
+            .run(async |c| meta::delete_state(c, name, target).await)
+            .await
     }
 }
 

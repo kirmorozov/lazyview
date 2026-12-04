@@ -789,8 +789,9 @@ fn join_and_cascade_shapes_are_maintained_on_both_routes() {
         // and accrues on both routes, with the core's own counters merely added on top for a
         // view that has a core target — a number moving says the view was fed, never where.
         // What says where is `Dedup::sync`'s refusal: a plan held back from the core is logged
-        // once, by name, with its reason (`src/engine.rs`, "the dedup core refused the view's
-        // plan, it keeps the viewplan executor"); a plan the core takes is not logged. That the
+        // once, by name, with its reason (`src/engine/routes.rs:143`, "the dedup core refused the
+        // view's plan, it keeps the viewplan executor"); a plan the core takes is not logged. That
+        // the
         // unlogged plans here really are core plans is pinned where the same decision is made,
         // at unit level (`exec::tests::layout_refusal_covers_join_and_cascade_shapes`: the same
         // SQL asserted `Dedup::routed` with a `None` `core_refusal`/`layout_refusal`).

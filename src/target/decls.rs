@@ -1292,6 +1292,18 @@ impl Owed {
     }
 }
 
+/// What one target's turn of the declared-index pass did: the verdict `converge` gave, the
+/// declarations it refused, and whether what the table still owes is its KEY. The last one is the
+/// reason the answer is not the plain tuple: a key is the one declaration this pass answers with a
+/// rebuild instead of a statement (the owner's ruling of 2026-12-03), the read that tells the two
+/// apart is the one before the `ALTER` goes out (#278), and the line the engine logs must say
+/// whether it planned the shadow path for the key or for a `FULLTEXT` the family cannot add online.
+pub(crate) struct Reconciled {
+    pub outcome: Outcome,
+    pub refused: Vec<Refusal>,
+    pub key_owed: bool,
+}
+
 /// Asks what the online pass owes `schema`.`table` (see [`Owed`]) — one read of the table's index
 /// set, no DDL. [`converge`] is the pass itself: this asks, that does.
 pub(crate) async fn owed_online(

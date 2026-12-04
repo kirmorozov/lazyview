@@ -149,10 +149,10 @@ copyset-serde-compat = ["serde_json/preserve_order", "serde_json/arbitrary_preci
 [dev-dependencies]
 rand = "0.10"
 # `lock_task_tests` drives the leadership-lock task on a *paused* tokio clock, so the script and
-# not the runner's scheduler decides how far the beat loop's own clock moves (`engine.rs`'s
-# `drive`, #375). `test-util` is what `Builder::start_paused` and a paused `tokio::time::Instant`
-# need. It is a dev-dependency feature only: edition 2021's resolver v2 keeps it out of the
-# library and the binary, and `cargo build --release` never sees it.
+# not the runner's scheduler decides how far the beat loop's own clock moves (`drive`,
+# `src/engine/fence.rs:965`, #375). `test-util` is what `Builder::start_paused` and a paused
+# `tokio::time::Instant` need. It is a dev-dependency feature only: edition 2021's resolver v2
+# keeps it out of the library and the binary, and `cargo build --release` never sees it.
 tokio = { version = "1", features = ["test-util"] }
 # The SCRAM duplex tests (`src/pgsrc/walsender.rs`) play the SERVER half of SCRAM-SHA-256, which
 # the replication crate does not offer — it ships `ScramClient` only. `ring` gives PBKDF2-HMAC-SHA256

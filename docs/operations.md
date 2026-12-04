@@ -193,17 +193,22 @@ constant's own comment prices as `(STATEMENT_ATTEMPTS + 1) × target_timeout`
 (`src/supervisor.rs:136-141`) — plus the waits between them, `base · 2^(n−1)` capped and jittered
 ±50 % (`backoff`, `src/supervisor.rs:284-297`): about 240.5 s. One failed reconnect round of the
 binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
-`src/engine.rs:2303`), the waits between them (1 s doubling, capped at 30 s;
+`src/engine/connect.rs:224`), the waits between them (1 s doubling, capped at 30 s;
 `src/supervisor.rs:75-81`) and the one cap wait that follows a run which failed entirely
-(`src/engine.rs:6270-6275`): about 152.5 s. That bound counts the policy's attempts as tries; the
-stream loop runs the same policy through `retrying` (`src/engine.rs:6236-6256`), so a run that
+(`src/engine/stream.rs:715-720`): about 152.5 s. That bound counts the policy's attempts as tries; the
+stream loop runs the same policy through `retrying` (`src/engine/stream.rs:682-701`), so a run that
 goes to its widest is one timeout and one wait longer. The two can follow one another — a flush
 whose statement times out, then the stream's own reconnect — so an engine can go a little over
 393 s by these bounds without advancing `applied` and be perfectly healthy: the retry loop beats
-the liveness heartbeat every round, so `/livez` stays up while it retries. The constants are
-public (`supervisor::STATEMENT_*`, `supervisor::CONNECT_*`, `engine::BINLOG_CONNECT_TIMEOUT`,
-`config::DEFAULT_TARGET_TIMEOUT_MS`), so a dashboard can compute the same bound instead of
-hard-coding a number.
+the liveness heartbeat every round, so `/livez` stays up while it retries. A source that goes
+silent under one of the engine's own statements is bounded the same way: the statement is given
+up after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound
+(`supervisor::CONNECT_TIMEOUT`, 10 s, `src/supervisor.rs:110`) — the engine ends it only when a
+connect of its own to the source gets no answer — and the reconnect that follows costs one more
+connect bound every 30 s while the silence lasts (`SRC_PING`, `src/engine/connect.rs:311`). The
+constants are public (`supervisor::STATEMENT_*`, `supervisor::CONNECT_*`,
+`engine::BINLOG_CONNECT_TIMEOUT`, `config::DEFAULT_TARGET_TIMEOUT_MS`), so a dashboard can
+compute the same bound instead of hard-coding a number.
 
 ## Metrics
 
