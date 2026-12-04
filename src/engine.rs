@@ -6296,6 +6296,7 @@ impl Engine {
             (self.cfg.write_batch_rows, self.cfg.write_batch_bytes),
             self.cfg.lock_wait_s,
             self.cfg.swap_lock_wait_s,
+            self.cfg.target_timeout,
             self.metrics.clone(),
             self.build_tx.clone(),
             self.build_slots.clone(),
@@ -12026,6 +12027,7 @@ impl Engine {
                     (self.slots[i].def_id, n.generation),
                     self.cfg.lock_wait_s,
                     self.cfg.swap_lock_wait_s,
+                    self.cfg.target_timeout,
                     self.metrics.clone(),
                     self.leader_state.clone(),
                 ));
@@ -16410,7 +16412,9 @@ fn stmt_dml_gate(slot: &mut (Option<Instant>, u64), now: Instant) -> Option<u64>
 /// Swaps the shadow tables of a routine rebuild or a first build in, off the binlog loop (see
 /// `finish_next`); `Some(marker)`: first check that no table lazyview did not create appeared
 /// under the view's name. A target where that fails is left to the engine, which checks again
-/// and retries it as for any build.
+/// and retries it as for any build. A target that stops answering is not: the swap runs for as long
+/// as the target answers a connect of its own ([`target::while_answering`]), and a
+/// silent target is this report's failure, as in the build task (#379).
 async fn swap_task(
     targets: Vec<(String, target::Opts, String, target::Kind, Option<String>)>,
     name: String,
@@ -16419,11 +16423,15 @@ async fn swap_task(
     (def_id, generation): (u64, u64),
     lock_wait_s: u64,
     swap_lock_wait_s: u64,
+    target_timeout: Duration,
     metrics: Arc<Metrics>,
     leader: watch::Receiver<LeaderState>,
 ) {
     let mut swapped = Vec::new();
     let mut lock_wait = Vec::new();
+    // Targets that did not answer within their bound (#379): this report's failures, as in the
+    // build task, rather than swaps handed to the binlog loop to wait on again.
+    let mut failed = Vec::new();
     for (t, opts, schema, kind, check) in targets {
         let r = async {
             // The swap renames a table on a target, which is a write: it asks the one leadership
@@ -16444,29 +16452,35 @@ async fn swap_task(
                 Ok(r) => r?,
                 Err(_) => bail!("connecting to target {t}: timed out"),
             };
-            if let Some(marker) = &check {
-                if foreign_table(&mut c, &schema, &name, marker).await {
-                    let _ = c.disconnect().await;
-                    bail!("a table `{name}` appeared during the build");
-                }
-            }
             // A reader holding the old table's metadata lock: the swap waits for it only its
             // own operator setting, `swap_lock_wait_s`, a bounded number of tries
             // (Policy::SWAP, N-01); the "already swapped" check makes a repeat a no-op (no
             // second loop here). A lock-wait failure is remembered so the binlog loop never
             // retries this target (N-02): it is left to the next rebuild.
-            let r = target::swap(
-                &mut c,
-                kind,
-                &schema,
-                &name,
-                swap_lock_wait_s,
-                lock_wait_s,
-                false,
-                &metrics,
-            )
+            let r = target::while_answering(&opts, kind, target_timeout, &metrics, async {
+                if let Some(marker) = &check {
+                    if foreign_table(&mut c, &schema, &name, marker).await {
+                        bail!("a table `{name}` appeared during the build");
+                    }
+                }
+                let m = &metrics;
+                target::swap(
+                    &mut c,
+                    kind,
+                    &schema,
+                    &name,
+                    swap_lock_wait_s,
+                    lock_wait_s,
+                    false,
+                    m,
+                )
+                .await
+            })
             .await;
-            let _ = c.disconnect().await;
+            // A statement that got no answer may still be on the connection: dropped, not closed.
+            if !r.as_ref().is_err_and(supervisor::timed_out) {
+                let _ = supervisor::within(target_timeout, c.disconnect()).await;
+            }
             r
         }
         .await;
@@ -16476,15 +16490,24 @@ async fn swap_task(
                 debug!(view = %name, target = %t, "the swap's lock wait timed out; left to the next rebuild");
                 lock_wait.push(t);
             }
+            Err(e) if supervisor::timed_out(&e) => {
+                let e = e.context(format!(
+                    "swapping the shadow table on target {t}: no answer"
+                ));
+                failed.push((t, e));
+            }
             Err(e) => debug!(view = %name, target = %t, "swap left to the engine: {e:#}"),
         }
+    }
+    for (t, e) in &failed {
+        warn!(view = %name, target = %t, "swap failed on this target: {e:#}");
     }
     let _ = tx.send(BuildDone {
         def_id,
         generation,
         result: Ok(Built {
             layout,
-            failed: Vec::new(),
+            failed,
             swapped,
             lock_wait,
             cache: cascade::Cache::default(),
@@ -16500,12 +16523,17 @@ async fn foreign_table(c: &mut target::Conn, schema: &str, name: &str, marker: &
         && c.table_marker(schema, name).await.ok().flatten().as_deref() != Some(marker)
 }
 
-/// Connects to a build target, runs its ownership checks and creates the shadow table.
+/// Connects to a build target, runs its ownership checks and creates the shadow table. The connect
+/// has its own bound. The statements after it run for as long as the target answers a connect of
+/// its own, asked every `bound` (`LAZYVIEW_TARGET_TIMEOUT_MS`, [`target::while_answering`]). Their
+/// DDL may wait for a metadata lock, so a fixed bound would give up on a target that is only busy.
+/// A target that stops answering here fails this build alone (#379).
 async fn prepare_target(
     spec: &BuildSpec,
     name: &str,
     layout: &Layout,
     (batch_rows, batch_bytes): (usize, usize),
+    bound: Duration,
     metrics: &Metrics,
 ) -> Result<(target::Conn, mv::WriteOpts, target::ServerInfo)> {
     let (t, ts) = (&spec.target, &spec.schema);
@@ -16523,49 +16551,57 @@ async fn prepare_target(
         Ok(r) => r.with_context(|| format!("connecting to target {t}"))?,
         Err(_) => bail!("connecting to target {t}: timed out"),
     };
-    // The batch limits come from the family's own connection (engine.rs:2232's pattern): the
-    // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5). The same read of
-    // `@@version` gives this connection its product answer, which is what the shadow table's DDL is
-    // built from (#332: one product answer per connection, asked once).
-    let (w, srv) = match &mut c {
-        target::Conn::Mysql(mc) => {
-            target::write_opts_with(
-                mc,
-                spec.kind,
-                batch_rows,
-                batch_bytes,
-                metrics,
-                spec.srv.claimed(),
-            )
-            .await
+    let prepared = async {
+        // The batch limits come from the family's own connection (engine.rs:2232's pattern): the
+        // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5). The same read
+        // of `@@version` gives this connection its product answer, which is what the shadow table's
+        // DDL is built from (#332: one product answer per connection, asked once).
+        let (w, srv) = match &mut c {
+            target::Conn::Mysql(mc) => {
+                target::write_opts_with(
+                    mc,
+                    spec.kind,
+                    batch_rows,
+                    batch_bytes,
+                    metrics,
+                    spec.srv.claimed(),
+                )
+                .await
+            }
+            target::Conn::Postgres(pc) => pc
+                .write_opts(spec.kind, batch_rows, batch_bytes)
+                .await
+                .map(|w| (w, target::ServerInfo::Postgres)),
         }
-        target::Conn::Postgres(pc) => pc
-            .write_opts(spec.kind, batch_rows, batch_bytes)
-            .await
-            .map(|w| (w, target::ServerInfo::Postgres)),
-    }
-    .with_context(|| format!("target {t}"))?;
-    let ours = |m: Option<String>| m.as_deref() == Some(spec.marker.as_str());
-    if spec.check_side {
-        for side in [target::shadow_name(name), target::old_name(name)] {
-            if c.table_kind(ts, &side).await?.is_some() && !ours(c.table_marker(ts, &side).await?) {
-                bail!("refusing to build `{name}`: table `{ts}`.`{side}` on target {t} exists and was not created by lazyview for this view");
+        .with_context(|| format!("target {t}"))?;
+        let ours = |m: Option<String>| m.as_deref() == Some(spec.marker.as_str());
+        if spec.check_side {
+            for side in [target::shadow_name(name), target::old_name(name)] {
+                if c.table_kind(ts, &side).await?.is_some()
+                    && !ours(c.table_marker(ts, &side).await?)
+                {
+                    bail!("refusing to build `{name}`: table `{ts}`.`{side}` on target {t} exists and was not created by lazyview for this view");
+                }
             }
         }
-    }
-    if spec.check_table {
-        if let Some(k) = c.table_kind(ts, name).await? {
-            if !ours(c.table_marker(ts, name).await?) {
-                bail!(
-                    "refusing to replace existing {} `{ts}`.`{name}` on target {t} that lazyview does not manage",
-                    k.to_lowercase()
-                );
+        if spec.check_table {
+            if let Some(k) = c.table_kind(ts, name).await? {
+                if !ours(c.table_marker(ts, name).await?) {
+                    bail!(
+                        "refusing to replace existing {} `{ts}`.`{name}` on target {t} that lazyview does not manage",
+                        k.to_lowercase()
+                    );
+                }
             }
         }
-    }
-    target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
+        target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
+            .await
+            .with_context(|| format!("creating the shadow table on target {t}"))?;
+        Ok((w, srv))
+    };
+    let (w, srv) = target::while_answering(&spec.opts, spec.kind, bound, metrics, prepared)
         .await
-        .with_context(|| format!("creating the shadow table on target {t}"))?;
+        .with_context(|| format!("preparing the build on target {t}"))?;
     // #278 (D6, owner 2026-12-01): the declared indexes are NOT built here. They arrive on the
     // filled shadow table in `build_task`, where a UNIQUE the rows do not allow is the server's
     // refusal of that one index rather than a fill that dies on its first duplicate row. This
@@ -16596,6 +16632,13 @@ async fn seed_cache(conn: &mut Conn, plan: &ViewPlan) -> Result<cascade::Cache> 
     Ok(cache)
 }
 
+/// No statement on a target can hold the task forever (#379). The task's report is what ends the
+/// version, and nothing else does. So every statement after a target's connect runs for as long as
+/// the target answers: every `target_timeout`, a connect of its own must get through within the
+/// engine's connect bound ([`target::while_answering`]). A slow target is waited for, because
+/// failing its build only starts it again from the first row. A silent target is this build's
+/// failure alone, like a target whose INSERT failed (#439), and the report goes out for the rest.
+/// Its connection is dropped, never used again.
 async fn build_task(
     src_opts: Opts,
     src_schema: String,
@@ -16605,6 +16648,7 @@ async fn build_task(
     batch: (usize, usize),
     lock_wait_s: u64,
     swap_lock_wait_s: u64,
+    target_timeout: Duration,
     metrics: Arc<Metrics>,
     tx: mpsc::UnboundedSender<BuildDone>,
     slots: Arc<tokio::sync::Semaphore>,
@@ -16681,22 +16725,35 @@ async fn build_task(
                 ));
                 continue;
             }
-            match prepare_target(spec, &name, &layout, batch, &metrics).await {
+            match prepare_target(spec, &name, &layout, batch, target_timeout, &metrics).await {
                 Ok((c, w, srv)) => conns.push((c, spec.schema.clone(), w, spec, srv)),
                 Err(e) => failed.push((spec.target.clone(), e)),
             }
         }
         if !conns.is_empty() {
             let mut bt: Vec<BuildTarget> = Vec::new();
-            for (c, s, w, _, _) in conns.iter_mut() {
+            for (c, s, w, spec, _) in conns.iter_mut() {
+                let spec: &BuildSpec = spec;
                 bt.push(BuildTarget {
                     conn: c,
                     schema: s.clone(),
                     write: *w,
+                    opts: &spec.opts,
+                    kind: spec.kind,
                 });
             }
-            let filled =
-                mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
+            let filled = mv::fill(
+                &mut src,
+                &plan,
+                &layout,
+                &mut bt,
+                &name,
+                batch.0,
+                target_timeout,
+                &metrics,
+                &hold,
+            )
+            .await?;
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
             // #278 (D6, owner 2026-12-01): the declared indexes are built on the filled shadow
@@ -16708,23 +16765,26 @@ async fn build_task(
             // duplicate row. Cost: one CREATE INDEX per declared index per build. The gate and the
             // statements read THIS connection's product answer, not the DSN's claim (#332).
             let mut gone = Vec::new();
+            let shadow = target::shadow_name(&name);
             for (k, (c, ts, _, spec, srv)) in conns.iter_mut().enumerate() {
                 if filled.failed.iter().any(|(f, _)| *f == k) {
                     continue;
                 }
-                match target::decls::apply_shadow(
+                // An index statement takes longer the more rows there are: it runs while the target
+                // answers (#379).
+                let (opts, kind, m) = (&spec.opts, spec.kind, &*metrics);
+                let declared = target::decls::apply_shadow(
                     c,
                     srv,
                     ts,
-                    &target::shadow_name(&name),
+                    &shadow,
                     &name,
                     &layout,
                     &spec.decls,
                     &metrics,
                     &spec.naming,
-                )
-                .await
-                {
+                );
+                match target::while_answering(opts, kind, target_timeout, m, declared).await {
                     Ok(r) => refused.extend(r.into_iter().map(|r| (spec.target.clone(), r))),
                     Err(e) => gone.push((
                         k,
@@ -16754,10 +16814,13 @@ async fn build_task(
             }
         }
         // `swap`: swap the shadow tables in right away. A target where that fails is left to
-        // the engine, which swaps (and retries) the rest as for any build.
+        // the engine, which swaps (and retries) the rest as for any build. A target that stops
+        // answering has failed this build: the swap is not handed to the binlog loop, which would
+        // wait on it again (#379).
         let mut swapped = Vec::new();
         let mut lock_wait = Vec::new();
-        for (c, ts, _, spec, _) in conns.iter_mut() {
+        let mut silent = Vec::new();
+        for (k, (c, ts, _, spec, _)) in conns.iter_mut().enumerate() {
             if !swap || leader_holds(&leader) {
                 // The same gate as the swap task and the loop's tail (ruling 2, A-06): the rename a
                 // swap performs is a write to a target, and an instance that cannot prove the lock
@@ -16769,12 +16832,22 @@ async fn build_task(
                 }
                 break;
             }
-            if spec.check_table && foreign_table(c, ts, &name, &spec.marker).await {
-                debug!(view = %name, target = %spec.target, "swap left to the engine: a table appeared during the build");
-                continue;
-            }
-            match target::swap(c, spec.kind, ts, &name, swap_lock_wait_s, lock_wait_s, false, &metrics).await {
-                Ok(()) => swapped.push(spec.target.clone()),
+            let (opts, kind, m) = (&spec.opts, spec.kind, &*metrics);
+            let r = target::while_answering(opts, kind, target_timeout, m, async {
+                if spec.check_table && foreign_table(c, ts, &name, &spec.marker).await {
+                    return Ok(false);
+                }
+                let m = &metrics;
+                target::swap(c, spec.kind, ts, &name, swap_lock_wait_s, lock_wait_s, false, m)
+                    .await
+                    .map(|()| true)
+            })
+            .await;
+            match r {
+                Ok(true) => swapped.push(spec.target.clone()),
+                Ok(false) => {
+                    debug!(view = %name, target = %spec.target, "swap left to the engine: a table appeared during the build")
+                }
                 Err(e) if target::is_lock_wait_timeout(&e) => {
                     // The swap's own lock wait ran out (off the binlog loop, bounded):
                     // remember the target so the loop does not retry it (N-02); the engine
@@ -16782,13 +16855,28 @@ async fn build_task(
                     debug!(view = %name, target = %spec.target, "the swap's lock wait timed out; left to the next rebuild");
                     lock_wait.push(spec.target.clone());
                 }
+                Err(e) if supervisor::timed_out(&e) => {
+                    silent.push(k);
+                    failed.push((
+                        spec.target.clone(),
+                        e.context(format!(
+                            "swapping the shadow table on target {}: no answer",
+                            spec.target
+                        )),
+                    ));
+                }
                 Err(e) => {
                     debug!(view = %name, target = %spec.target, "swap left to the engine: {e:#}")
                 }
             }
         }
-        for (c, _, _, _, _) in conns {
-            let _ = c.disconnect().await;
+        // A connection whose statement got no answer is dropped, never asked to say goodbye: its
+        // QUIT would wait behind that statement. The others close politely, within the target's
+        // bound.
+        for (k, (c, _, _, _, _)) in conns.into_iter().enumerate() {
+            if !silent.contains(&k) {
+                let _ = supervisor::within(target_timeout, c.disconnect()).await;
+            }
         }
         if let Some(c) = ctrl {
             let _ = c.disconnect().await;

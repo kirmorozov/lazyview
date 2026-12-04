@@ -157,6 +157,63 @@ impl std::fmt::Display for Timeout {
 
 impl std::error::Error for Timeout {}
 
+/// `fut`, bounded: past `bound` it is dropped and the answer is a [`Timeout`] (an overload error,
+/// [`is_overload`]). A dropped statement may still be on its connection, so the caller never sends
+/// another one on it.
+pub(crate) async fn within<T>(
+    bound: Duration,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(bound, fut).await {
+        Ok(r) => r,
+        Err(_) => Err(anyhow::Error::new(Timeout(bound))),
+    }
+}
+
+/// `fut` runs while its peer answers (#379). This is for a statement whose length no fixed bound
+/// fits: a fill chunk over a starved link, DDL that waits for a metadata lock, an index built on a
+/// filled shadow table. Giving up on such a statement only because it is slow would fail a whole
+/// build that was making progress. So the peer is asked instead. Every `every`, `probe` makes a
+/// round trip of its own to the same peer. Any answer within `silence` keeps `fut` going, an error
+/// included: a peer that refuses something is still answering. A probe that gets no answer within
+/// `silence` ends `fut` with a [`Timeout`], and the caller drops the connection the statement was
+/// on. While the peer answers, this costs one probe per `every`, and nothing at all for a statement
+/// that finishes within it.
+pub(crate) async fn while_answering<T, P, F>(
+    every: Duration,
+    silence: Duration,
+    mut probe: P,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T>
+where
+    P: FnMut() -> F,
+    F: std::future::Future<Output = Result<()>>,
+{
+    tokio::pin!(fut);
+    loop {
+        let asked = async {
+            tokio::time::sleep(every).await;
+            within(silence, probe()).await
+        };
+        tokio::select! {
+            r = &mut fut => return r,
+            r = asked => {
+                if let Err(e) = r {
+                    if timed_out(&e) {
+                        return Err(e.context("the peer stopped answering while a long statement ran"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether `e` is a [`Timeout`]: the peer did not answer within its bound, which is a different
+/// thing from an answer that was an error.
+pub(crate) fn timed_out(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Timeout>())
+}
+
 /// The PostgreSQL family's connection-lost arms for the network-edge retry (added at the caller
 /// site, never in [`crate::binlog::is_transient`], whose list is MySQL-only and whose module is
 /// verbatim-copyable): a `tokio_postgres` error that says the backend is closed, or that carries
@@ -187,7 +244,7 @@ fn pg_backend_lost(e: &anyhow::Error) -> bool {
 /// retries a lost write of either family the same way (owner: one retry policy); the same lost
 /// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]).
 pub fn is_overload(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<Timeout>()) || crate::binlog::is_transient(e) || pg_backend_lost(e)
+    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e)
 }
 
 /// A connection-class failure: the connection is unusable (and a transaction it began may or
@@ -212,7 +269,7 @@ fn is_conn_lost(e: &anyhow::Error) -> bool {
 /// connection-class here (an op that outlived its statement timeout may be mid-commit), and so
 /// does every [`is_conn_lost`] failure, of either family.
 fn lost_backend(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<Timeout>()) || is_conn_lost(e)
+    timed_out(e) || is_conn_lost(e)
 }
 
 /// The connect of a target write failed, at the edge where the statement retry runs: the marker
@@ -1344,6 +1401,87 @@ async fn diff(run: &Run, old: Vec<Vec<Value>>, new: &Arc<Prepared>) -> Result<Di
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #379, on a paused clock. A statement that never ends, on a peer whose probe never answers,
+    /// ends as a [`Timeout`] after one probe period plus the probe's silence. Before the fix it held
+    /// its build task, and with it the view, forever. A statement on a peer that keeps answering,
+    /// errors included, runs past any number of probe periods and returns its own result. A
+    /// statement that finishes within the period is never probed at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_statement_runs_while_its_peer_answers() {
+        let (bound, silence) = (Duration::from_secs(2), Duration::from_secs(10));
+        let t0 = tokio::time::Instant::now();
+        let silent = || std::future::pending::<Result<()>>();
+        let e = while_answering(bound, silence, silent, std::future::pending::<Result<()>>())
+            .await
+            .expect_err("a peer that answers nothing ends the statement");
+        assert!(timed_out(&e), "{e:#}");
+        let took = t0.elapsed();
+        assert!(
+            took >= bound + silence && took < bound + silence + Duration::from_millis(50),
+            "one period, then one probe's silence: {took:?}"
+        );
+
+        let probes = std::sync::atomic::AtomicU32::new(0);
+        let answering = || {
+            let n = probes.fetch_add(1, Ordering::Relaxed);
+            async move {
+                // Every other answer is an error: refusing is still answering.
+                if n.is_multiple_of(2) {
+                    Ok(())
+                } else {
+                    Err(anyhow!("ERROR 1040: Too many connections"))
+                }
+            }
+        };
+        let long = async {
+            tokio::time::sleep(bound * 10).await;
+            Ok(7)
+        };
+        let r = while_answering(bound, silence, answering, long)
+            .await
+            .unwrap();
+        assert_eq!(r, 7);
+        assert!(
+            probes.load(Ordering::Relaxed) >= 9,
+            "probed once per period"
+        );
+
+        let quick = async { Ok("done") };
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let counted = || {
+            asked.fetch_add(1, Ordering::Relaxed);
+            async { Ok(()) }
+        };
+        assert_eq!(
+            while_answering(bound, silence, counted, quick)
+                .await
+                .unwrap(),
+            "done"
+        );
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            0,
+            "a statement within the period is never probed"
+        );
+    }
+
+    /// [`within`] answers a future that outlives its bound with a [`Timeout`], which
+    /// [`timed_out`] and [`is_overload`] both recognise, and passes a finished one's own result
+    /// through, an error included, unclassified.
+    #[tokio::test(start_paused = true)]
+    async fn within_turns_silence_into_a_timeout_and_nothing_else() {
+        let bound = Duration::from_secs(60);
+        let e = within(bound, std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        assert!(timed_out(&e) && is_overload(&e), "{e:#}");
+        let e = within(bound, async { Err::<(), _>(anyhow!("refused")) })
+            .await
+            .unwrap_err();
+        assert!(!timed_out(&e), "an answer that is an error is not silence");
+        assert_eq!(within(bound, async { Ok(3) }).await.unwrap(), 3);
+    }
 
     #[test]
     fn chunk_sizes() {

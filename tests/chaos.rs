@@ -2450,6 +2450,182 @@ fn chaos_tgt_blackhole_during_flush() {
     });
 }
 
+/// #379: a target that stops answering while a rebuild has a statement in flight on it must cost
+/// that target alone. The task that swaps the rebuild in has to end and report, so the view goes
+/// live on the targets that answer instead of waiting for the silent one.
+///
+/// The gate is the swap's own wait. An open transaction on `t1`, opened directly and not through
+/// the proxy, reads the view's live table and so holds its metadata lock. The rebuild's `RENAME` on
+/// `t1` parks on that lock, which `information_schema.PROCESSLIST` shows. While it waits there,
+/// `t1` is black-holed in both directions and the arm is read back. The test then checks again
+/// that the `RENAME` is still parked, and only then releases the gate. The server completes the
+/// rename, and its answer never reaches lazyview. So the statement provably went out on a link
+/// that died under it. No timing decides that.
+///
+/// Main waited for that answer forever. The task never reported, the version stayed in flight, and
+/// the view's healthy targets (`source`, `t2`) kept the rows of the last swap.
+///
+/// There are two shapes, one per task that swaps, and `change` picks how the rebuild starts.
+/// `w_union_kinds` (Full) gets a source change (`Some`), which starts its routine rebuild, and that
+/// rebuild swaps inside the build task. A requested rebuild of a Full view is a new version, and
+/// the binlog loop's own tail swaps it under the statement bound main already had. That is why the
+/// Full shape does not use one. `w_items_direct` (incremental) gets a requested rebuild (`None`),
+/// which the swap task swaps, with a connection of its own.
+///
+/// The view's new rows must reach `source` and `t2` while `t1` is still black-holed. Once `t1`
+/// answers again, it must catch up too.
+async fn tgt_blackhole_mid_swap(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    tag: &str,
+    view: &str,
+    change: Option<&str>,
+) -> Result<()> {
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs("source,t1,t2")
+        .into_iter()
+        .filter(|s| s.name == view)
+        .collect();
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {view}");
+    let p1 = toxi
+        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov =
+        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    for (k, v) in [
+        ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
+        // The swap's own lock wait on the server. It only has to outlast the arm and its read-back
+        // below, which the re-check after the arm proves for this run. A shorter wait could fail
+        // that check, but it could never let the run pass for the wrong reason.
+        ("LAZYVIEW_SWAP_LOCK_WAIT_S", "10"),
+    ] {
+        ov.push((k.to_string(), v.to_string()));
+    }
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [
+        ("t1".to_string(), t1.clone()),
+        ("t2".to_string(), t2.clone()),
+    ]
+    .into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build on all three targets",
+    )
+    .await?;
+    let mut gate = t1.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    scalar_i64(&mut gate, &format!("SELECT COUNT(*) FROM {}", ident(view))).await?;
+    let mut c = db.conn().await?;
+    match change {
+        Some(sql) => exec(&mut c, sql).await?,
+        None => request_rebuild(&mut c, view).await?,
+    }
+    let parked_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`COMMAND` = 'Query' AND p.`INFO` LIKE 'RENAME TABLE%' \
+           AND p.`INFO` LIKE {} AND p.`STATE` LIKE '%metadata lock%'",
+        q(&format!("%{}%{view}%", t1.name)),
+    );
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let parked = || {
+        let (poll, sql) = (&poll, &parked_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    wait_until(
+        "the rebuild's swap on t1 to park on the test's metadata lock",
+        FAULT_BUDGET,
+        parked,
+    )
+    .await?;
+    for (name, dir) in [("bh_up", Dir::Upstream), ("bh_down", Dir::Downstream)] {
+        toxi.arm(&p1, &Toxic::timeout(0).on(dir).named(name))
+            .await?;
+    }
+    ensure!(
+        parked().await?,
+        "{tag}: the swap on t1 left the gate before the black hole was read back, so this run \
+         proves nothing (the arm outlasted LAZYVIEW_SWAP_LOCK_WAIT_S)"
+    );
+    exec(&mut gate, "COMMIT").await?;
+    gate.disconnect().await.ok();
+    // New rows for both views, written after the swap's link died: the healthy targets owe them.
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    exec(
+        &mut c,
+        "INSERT INTO sets (id, name) VALUES (900379, 'bh379')",
+    )
+    .await?;
+    wait_target_exact(
+        &db,
+        "t2",
+        &t2,
+        &specs,
+        "the view's healthy targets to take the new rows while t1 is black-holed (the rebuild \
+         never reported)",
+        FAULT_BUDGET,
+    )
+    .await?;
+    for name in ["bh_up", "bh_down"] {
+        toxi.remove_toxic(&p1, name).await?;
+    }
+    wait_target_exact(
+        &db,
+        "t1",
+        &t1,
+        &specs,
+        "t1 to catch up once it answers again",
+        FAULT_BUDGET,
+    )
+    .await?;
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, t1 answering again",
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_tgt_blackhole_mid_swap_full() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhsw_f", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        let change = "INSERT INTO sets (id, name) VALUES (900378, 'bh379_gate')";
+        tgt_blackhole_mid_swap(&ctx, &toxi, "chaos_bhsw_f", "w_union_kinds", Some(change)).await
+    });
+}
+
+#[test]
+fn chaos_tgt_blackhole_mid_swap_incremental() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhsw_i", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_blackhole_mid_swap(&ctx, &toxi, "chaos_bhsw_i", "w_items_direct", None).await
+    });
+}
+
 /// [`check_views_targets`] as a poll that keeps the reason it last disagreed. The plain
 /// `wait_until` shape used by `tgt_blackhole` reports "independence broken" and nothing else;
 /// #214 is a lost-rows bug, so the test names the view and the rows that are missing (or extra)

@@ -348,6 +348,29 @@ pub fn server_of_dsn(dsn: &str) -> Result<ServerInfo> {
     Ok(ServerInfo::declared(kind, declared))
 }
 
+/// `fut`, a build or swap statement on a target, runs for as long as the target answers (#379,
+/// [`crate::supervisor::while_answering`]). Every `every` (the target's statement bound,
+/// `LAZYVIEW_TARGET_TIMEOUT_MS`), a connect of its own must get through the handshake and the
+/// session setup within the engine's connect bound ([`CONNECT_TIMEOUT`]), and is closed again. A
+/// slow target is waited for. Only a silent one is given up on, and the caller drops the
+/// connection the statement was on.
+pub(crate) async fn while_answering<T>(
+    opts: &Opts,
+    kind: Kind,
+    every: std::time::Duration,
+    metrics: &Metrics,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let probe = move || async move {
+        let c = kind
+            .connect(opts, crate::config::DEFAULT_LOCK_WAIT_S, metrics)
+            .await?;
+        let _ = c.disconnect().await;
+        Ok(())
+    };
+    crate::supervisor::while_answering(every, CONNECT_TIMEOUT, probe, fut).await
+}
+
 /// A target connection. One variant per family: no trait object, no allocation, and the
 /// family is chosen here, once, not per statement below this point.
 pub enum Conn {
