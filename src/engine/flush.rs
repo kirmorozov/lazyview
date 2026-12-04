@@ -347,6 +347,14 @@ impl Engine {
         due.extend(self.replan.values().map(|(t, _)| *t));
         due.extend(self.defs_recheck);
         for s in &self.slots {
+            // A whole-view sweep in flight wakes the loop (R-02): its chunks are applied one round
+            // per flush, and while the cursors run nothing else about the slot may be due — the
+            // view's buffer holds only `all`, which no other deadline reads. The round is bounded
+            // (chunks, wall clock, and a bounded wait for the cursor's next chunk), so this is a
+            // wake-up and not a spin: a sweep that gets nothing done returns instead of holding.
+            if s.sweep.is_some() {
+                due.push(now);
+            }
             if let Some(n) = &s.next {
                 if n.done.is_some() {
                     due.push(now);
@@ -778,6 +786,7 @@ impl Engine {
         };
         let r = self
             .refresh(
+                i,
                 &plan,
                 &layout,
                 &mut dirty,

@@ -13,6 +13,7 @@ use crate::engine::lag::{
 };
 use crate::engine::startup::run;
 use crate::engine::stream::MAX_FILTER_PARAMS;
+use crate::engine::sweep::SweepRound;
 use crate::engine::*;
 use crate::engine::{
     BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, Refreshed, RoundDebt,
@@ -200,6 +201,7 @@ impl Engine {
         let mut otel_refresh = self.otel_refresh_span(i, &st);
         let r = self
             .refresh(
+                i,
                 &st.plan,
                 &st.layout,
                 &mut st.dirty,
@@ -835,9 +837,12 @@ impl Engine {
     /// Refreshes the units in `dirty` on table `table` of every target in `targets`. Sources are
     /// read once per chunk and each target is written independently: one that fails is skipped
     /// from then on and reported. `dirty` is cleared (except a pending rebuild) unless reading
-    /// the sources failed.
+    /// the sources failed. `i` is the view's slot: a whole-view refresh of a unit-based view is a
+    /// sweep that lives across rounds, and its cursors are held on the slot.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn refresh(
         &mut self,
+        i: usize,
         plan: &Arc<ViewPlan>,
         layout: &Layout,
         dirty: &mut ViewDirty,
@@ -869,7 +874,11 @@ impl Engine {
         // below (a global view without it returns without reading), so this is the once-per-
         // refresh site for the line the supervised path logs in `prepare_refresh`.
         if dirty.all {
-            self.log_whole_refresh(plan, table, dirty, matches!(plan.mode, Mode::Global));
+            // The unit-based view's whole re-read is the sweep below, which logs its own line when
+            // it starts; a global aggregate is one row and keeps the single read (and its line).
+            if matches!(plan.mode, Mode::Global) {
+                self.log_whole_refresh(plan, table, dirty, true);
+            }
         }
         if matches!(plan.mode, Mode::Global) {
             if !dirty.all {
@@ -903,6 +912,9 @@ impl Engine {
                 work,
             });
         }
+        // Whether this round's whole-view debt was paid by a completed sweep (see the sweep below):
+        // then this is the round's one whole-view refresh, reported with the unit path's writes.
+        let mut swept = false;
         if dirty.all {
             // A unit-based view the gap window left untraceable (`accumulate::mark_all`, #167):
             // the children a parent delete took with it are gone from the source and the cache,
@@ -918,39 +930,105 @@ impl Engine {
             // same debt is caught up by the streamed build (`Self::lag_build`), and `retry_lag`
             // and `lag_service` assert it — a `Lag` entry that still says `all` never reaches this
             // branch, in either maintenance mode.
-            let fresh = self.caps.fresh_snapshot;
-            // One wait per whole-view read (PR G §3.2): the read endpoint must have applied
-            // the set the engine consumed, at the bound, before any row is read.
-            self.read_barrier().await?;
-            let rows = self
-                .src
-                .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
-                .await?;
-            work.source_queries += 1;
-            // Converted once for the chunk and shared by every target of it (`Prepared` is
-            // immutable, `diff` only reads it), as the supervisor's chunk op does.
-            let new = mv::prepare(layout, rows);
-            Metrics::add(&self.metrics.units_refreshed, 1);
-            for t in targets {
-                match self.apply_target(t, table, layout, None, &new).await {
-                    Ok(a) => work.rows.applied(&a),
-                    Err(e) => failed.push((t.clone(), e)),
+            //
+            // The read is a sweep (R-02): [`crate::engine::sweep`] walks the view's units from two
+            // server cursors, a chunk per statement, across rounds of the flush loop, so no path
+            // here holds the view and no round starves the binlog reader. Only a view no cursor can
+            // walk takes the single read below, unchanged: one with no unit list to stream, or one
+            // with a PostgreSQL target, whose unit cursor is the sweep's deferred PostgreSQL leg
+            // (lv-super's ruling 7) — half-sweeping it would leave the units that vanished from the
+            // source sitting in the table. `swept` says the sweep answered the debt in this round:
+            // then the single read is skipped and the unit path below finishes the round's work.
+            match self
+                .sweep_round(
+                    i,
+                    plan,
+                    layout,
+                    dirty,
+                    targets,
+                    table,
+                    &mut work,
+                    &mut failed,
+                )
+                .await?
+            {
+                SweepRound::Whole => {}
+                SweepRound::Running => {
+                    // The sweep stands on the slot, and so does `dirty.all`: the view owes the
+                    // chunks that are still to come. Everything the round's buffers held goes back
+                    // to the version, as a failed refresh puts them back: a change that arrived
+                    // after its unit's own chunk had been read is then refreshed by the ordinary
+                    // unit path once the sweep ends, so a completion never drops it as "subsumed"
+                    // (the chunks read the source at *their* time, not at this round's).
+                    if let Some(l) = self.slots[i].live.as_mut() {
+                        let rest = std::mem::replace(
+                            dirty,
+                            ViewDirty {
+                                rebuild: dirty.rebuild,
+                                ..Default::default()
+                            },
+                        );
+                        l.dirty.merge(rest);
+                    }
+                    return Ok(Refreshed {
+                        units: UnitSet::default(),
+                        partial: Vec::new(),
+                        all: false,
+                        failed: Vec::new(),
+                        work,
+                    });
+                }
+                SweepRound::Done => {
+                    // The one whole-view refresh the sweep is, counted once, with the targets a
+                    // write failed on (so each is owed the whole view, the streamed catch-up,
+                    // exactly as when a single whole read fails on it, and never an empty debt a
+                    // `retry_lag` could discharge). The rest of the buffer stands, for the same
+                    // reason as on the running round, and the unit path below refreshes it in this
+                    // round: the sweep's chunks read the source at *their* time, so what the buffer
+                    // holds is later work, not work the sweep covered.
+                    dirty.all = false;
+                    swept = true;
                 }
             }
-            let n = dirty.images.len();
-            let rebuild = dirty.rebuild;
-            *dirty = ViewDirty {
-                images: vec![KeySet::default(); n],
-                rebuild,
-                ..Default::default()
-            };
-            return Ok(Refreshed {
-                units: UnitSet::default(),
-                partial: Vec::new(),
-                all: true,
-                failed,
-                work,
-            });
+            if !swept {
+                let fresh = self.caps.fresh_snapshot;
+                // One wait per whole-view read (PR G §3.2): the read endpoint must have applied
+                // the set the engine consumed, at the bound, before any row is read.
+                self.read_barrier().await?;
+                // One round trip on the source, while its endpoint answers (#541, main's form):
+                // the whole read is the sweep's fallback, so it pays the same liveness price.
+                let rows = self
+                    .src
+                    .run(async |c| {
+                        mv::read_source(c, plan, layout, None, &self.metrics, fresh).await
+                    })
+                    .await?;
+                work.source_queries += 1;
+                // Converted once for the chunk and shared by every target of it (`Prepared` is
+                // immutable, `diff` only reads it), as the supervisor's chunk op does.
+                let new = mv::prepare(layout, rows);
+                Metrics::add(&self.metrics.units_refreshed, 1);
+                for t in targets {
+                    match self.apply_target(t, table, layout, None, &new).await {
+                        Ok(a) => work.rows.applied(&a),
+                        Err(e) => failed.push((t.clone(), e)),
+                    }
+                }
+                let n = dirty.images.len();
+                let rebuild = dirty.rebuild;
+                *dirty = ViewDirty {
+                    images: vec![KeySet::default(); n],
+                    rebuild,
+                    ..Default::default()
+                };
+                return Ok(Refreshed {
+                    units: UnitSet::default(),
+                    partial: Vec::new(),
+                    all: true,
+                    failed,
+                    work,
+                });
+            }
         }
         // `dirty` is only cleared once everything succeeded, so a failure can be retried.
         let resolve = (
@@ -1051,7 +1129,10 @@ impl Engine {
         Ok(Refreshed {
             units,
             partial,
-            all: false,
+            // A completed sweep's refresh is a whole-view one, and this round's writes are part of
+            // it: the units the buffer kept (the changes that arrived while the cursors ran) are
+            // refreshed here, in the same round, so nothing of the view waits for a later wake-up.
+            all: swept,
             failed,
             work,
         })

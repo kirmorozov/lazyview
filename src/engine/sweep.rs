@@ -1,0 +1,454 @@
+//! The interleaved whole-view sweep (R-02, review item `brutal_production_readiness_f2_refined.md`
+//! §3.3): the whole-view refresh of a unit-based view reads its source in unit chunks instead of
+//! collecting the view.
+//!
+//! A whole refresh used to be one statement that returned every row of the view (`mv::read_source`
+//! with no chunk) plus one `mv::prepare` of all of it: at the owner's scale (10M to 100M rows) that
+//! is the OOM, and it was one long await that stopped the binlog loop for its whole duration. This
+//! is the other shape, the one [`crate::mv::UnitStream`] was built for: two cursors — the source's
+//! units ([`crate::mv::source_units`], which covers every unit the view must hold) and the target's
+//! ([`crate::mv::target_units`], which covers the units the view *does* hold, so the ones that
+//! vanished from the source during a gap window get deleted: #167) — each handed out as
+//! `cfg.query_chunk`-sized chunks of unit *keys* and applied by the ordinary chunk path
+//! (`read_source` + `mv::prepare` + [`Engine::apply_target`], and for the vanished units that same
+//! write against an empty [`crate::mv::Prepared`]). Peak memory is one chunk's, whatever the view
+//! holds, and nothing is added per binlog event: the cursors start once per whole refresh.
+//!
+//! The two cursors live in a task of their own rather than in the flush, for the reason
+//! [`crate::mv::UnitStream`] states: an open result set holds its connection, and the flush needs
+//! the engine's source and target connections for the chunk reads and writes. The task therefore
+//! owns its own connections, streams keys only (never a view row), and queues at most [`QUEUE`]
+//! chunks ahead of the flush; the flush applies a bounded number of chunks per round and returns to
+//! the binlog loop, which is what makes it an *interleaved* sweep rather than a blocking read — the
+//! reader, the other views' refreshes and the lag retries all keep running between chunks. The
+//! cursor state is engine memory only: a restart (or an aborted round) re-runs the sweep from the
+//! start, which is idempotent, and `dirty.all` stays set until the last chunk lands, so a sweep is
+//! never lost (lv-super's rulings 3, 4, 6 of 2026-11-16).
+//!
+//! Cost note (owner 2026-11-15, for the two things this adds):
+//! * connections: one source connection for pass S, and one target connection at a time for pass T,
+//!   per in-flight whole refresh of one view — started once per refresh, never per event;
+//! * the vanished-unit pass asks the source once per chunk of the target's units (ruling 2), the
+//!   price of not merging two ordered streams across servers.
+//!
+//! What still reads the whole view at once, and why: a global aggregate is one row, and a view whose
+//! rows are not a set of units (a window function, a top-N, a non-incremental plan, a plan with no
+//! unit) has no unit list to walk — [`crate::mv`] keeps those reads behind its own `streamable`
+//! guard, and [`sweepable`] here is the engine's mirror of it, so such a view keeps the read it has
+//! today. A PostgreSQL target is the same case: its unit cursor comes with the sweep's PostgreSQL
+//! leg (lv-super's ruling 7), so a view with one is refreshed as it is today rather than half
+//! swept, which would leave the units that vanished from the source in the table.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::accumulate::{UnitChunk, ViewDirty};
+use crate::analyze::ViewPlan;
+use crate::datum::Key;
+use crate::engine::connect::{connect_source, connect_target};
+use crate::engine::Engine;
+use crate::metrics::Metrics;
+use crate::mv::{self, Layout};
+use crate::stats::Work;
+use crate::target::{self, Kind, Opts};
+
+/// How many chunks one round of a sweep applies before it hands the loop back to the binlog reader
+/// and the other views. The bound is what makes the sweep interleaved; its size is a round's worth
+/// of work on a connection the flush already uses.
+const CHUNKS_PER_ROUND: usize = 32;
+/// The wall clock one round may spend on those chunks: a chunk is a statement on the source plus a
+/// write per target, so the count alone could still make a round slow.
+const ROUND_BUDGET: Duration = Duration::from_millis(250);
+/// How long a round waits for the cursor task's next chunk before it ends the round and lets the
+/// next one ask again. The cursor is a server scan: waiting out a stalled one inside the flush
+/// would be the blocking read this PR replaces, and the round's chunks are what beat the liveness
+/// clock, so a round that gets nothing simply returns.
+const CHUNK_WAIT: Duration = Duration::from_secs(1);
+/// Chunks the queue holds beyond the one the round is applying: enough that a round never waits on
+/// a cursor that has the answer, small enough that the sweep's key memory is a couple of chunks.
+const QUEUE: usize = 2;
+
+/// One chunk of unit keys, as the cursor task hands it to the flush.
+enum Chunk {
+    /// A chunk of the source's units: read it from the source and bring every target in line.
+    Source(UnitChunk),
+    /// A chunk of the units `target` holds: ask the source once which of them it no longer has.
+    Target { target: String, keys: Vec<Key> },
+}
+
+/// What the cursor task puts on the queue: a chunk, or the failure that ended the cursors (which
+/// aborts the sweep: `dirty.all` stays set and the next round starts it again from the start).
+type Event = Result<Chunk>;
+
+/// One target's pass-T leg: what the cursor task dials and streams units from.
+struct Pass {
+    name: String,
+    opts: Opts,
+    kind: Kind,
+    schema: String,
+}
+
+/// The in-flight whole-view sweep of one view's live table, held on its slot ([`crate::engine::Slot`]).
+pub(super) struct Sweep {
+    /// The plan and the table this sweep rewrites: a re-plan (a new `Arc`) or a different table (a
+    /// build's shadow table) is a different job, so a sweep that does not match is dropped.
+    plan: Arc<ViewPlan>,
+    table: String,
+    /// The cursor task's chunks.
+    rx: mpsc::Receiver<Event>,
+    /// The task that owns the two cursors, `None` once it has reported. Dropped with the sweep,
+    /// which closes the connections it holds (see [`Sweep::drop`]).
+    driver: Option<tokio::task::JoinHandle<()>>,
+    /// Targets a write failed on: skipped for the rest of the sweep's chunks and reported with the
+    /// one `Refreshed { all: true }` at the end, so the target is owed the whole view exactly as it
+    /// is when a single whole read fails on it (and never an empty debt a `retry_lag` could discharge).
+    failed: Vec<(String, anyhow::Error)>,
+    /// What the sweep has applied, for the line that closes it.
+    chunks: u64,
+    source_units: usize,
+    target_units: usize,
+}
+
+impl Sweep {
+    /// Starts the cursors of one whole refresh: pass S over the source's units, then pass T over
+    /// each target's. `chunk` is `cfg.query_chunk`, which [`crate::mv`] clamps to what a chunk
+    /// filter binds.
+    fn start(
+        plan: Arc<ViewPlan>,
+        layout: Arc<Layout>,
+        table: String,
+        src_opts: mysql_async::Opts,
+        passes: Vec<Pass>,
+        chunk: usize,
+        metrics: Arc<Metrics>,
+        lock_wait_s: u64,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(QUEUE);
+        // The task owns everything it reads: the cursors outlive this call, so nothing of it may
+        // be borrowed. The sweep keeps its own handles for the guard that says a sweep belongs to
+        // the plan and table it was started for.
+        let (j_plan, j_layout, j_table, j_metrics, name) = (
+            plan.clone(),
+            layout.clone(),
+            table.clone(),
+            metrics.clone(),
+            plan.name.clone(),
+        );
+        let driver = tokio::spawn(async move {
+            let (plan, layout, table, metrics) = (j_plan, j_layout, j_table, j_metrics);
+            let r: Result<()> = async {
+                // Pass S: the units the source has now. Its own connection, because the cursor IS
+                // an open result set and the flush reads the chunk rows on the engine's.
+                let mut sc = connect_source(&src_opts, lock_wait_s, &metrics).await?;
+                let mut cur = mv::source_units(&mut sc, &plan, &layout, chunk, &metrics).await?;
+                while let Some(keys) = cur.next_keys().await? {
+                    if tx
+                        .send(Ok(Chunk::Source(mv::keys_chunk(&keys))))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(()); // the sweep ended with its receiver
+                    }
+                }
+                cur.finish().await?; // (consumes the cursor: the connection is free again)
+                drop(sc);
+                // Pass T: the units each target holds, one target at a time, so one cursor
+                // connection serves the whole pass.
+                for p in passes {
+                    let mut c = connect_target(&p.opts, p.kind, lock_wait_s, &metrics).await?;
+                    let target::Conn::Mysql(mc) = &mut c else {
+                        continue; // (a PostgreSQL target never gets here: see [`sweepable`])
+                    };
+                    let mut cur =
+                        mv::target_units(mc, &p.schema, &table, &plan, &layout, chunk, &metrics)
+                            .await?;
+                    while let Some(keys) = cur.next_keys().await? {
+                        if tx
+                            .send(Ok(Chunk::Target {
+                                target: p.name.clone(),
+                                keys,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    cur.finish().await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = r {
+                let e = e.context(format!("the whole-view sweep of `{name}`"));
+                // A sweep whose cursors died is retried from the start, never answered by the
+                // single whole read the sweep replaced: say what failed on the way.
+                warn!("{e:#}");
+                let _ = tx.send(Err(e)).await;
+            }
+        });
+        Sweep {
+            plan,
+            table,
+            rx,
+            driver: Some(driver),
+            failed: Vec::new(),
+            chunks: 0,
+            source_units: 0,
+            target_units: 0,
+        }
+    }
+}
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        // The task holds the cursors' connections: an aborted sweep must not leave them dialled.
+        if let Some(h) = self.driver.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Whether this view's whole refresh is a sweep: the same guard [`crate::mv`]'s cursors check
+/// (`streamable`, private there) plus the one thing the engine knows and `mv` does not — every
+/// target is of the family the cursor reads. Mirrored rather than exported so the engine can decide
+/// before it spends a connection on a cursor that would refuse the plan; keep the two in step.
+fn sweepable(plan: &ViewPlan, layout: &Layout) -> bool {
+    plan.is_incremental()
+        && !plan.unit_exprs.is_empty()
+        && plan.window_sql.is_none()
+        && plan.order_limit_sql.is_none()
+        && layout.unit_pos.len() == plan.unit_exprs.len()
+}
+
+/// What one round of [`Engine::sweep_round`] did, and what the caller owes the view for it. The
+/// round's queries and rows go into the caller's [`Work`], and the targets a write failed on into
+/// its `failed` list, so a completed sweep and the unit path that follows it report as one refresh.
+pub(super) enum SweepRound {
+    /// No sweep for this view (see [`sweepable`]): the caller keeps the single read of the whole
+    /// view it has today.
+    Whole,
+    /// Chunks were applied and the cursors have more: the sweep stands on the slot, and the round
+    /// reports no refresh (`Refreshed::all` stays false, so the sweep counts once, at the end).
+    Running,
+    /// The last chunk landed: this is the one whole-view refresh the sweep is.
+    Done,
+}
+
+impl Engine {
+    /// Advances this slot's whole-view sweep by one round's chunks (`i` is the slot that holds it).
+    ///
+    /// A sweep that has not started is started here, on this flush; one that is running is
+    /// continued, so the flush loop returns to the reader between rounds and the binlog items,
+    /// `next_failed` and `retry_lag` keep being processed between chunks. `dirty` is left as it is:
+    /// `dirty.all` is what says the view still owes the sweep, and the units buffered while it runs
+    /// are refreshed by the ordinary unit path afterwards — both paths read the current source, so
+    /// a change that arrived after its unit's chunk was read is refreshed, never dropped
+    /// (lv-super's ruling 5). A source read that fails ends the round with `Err`, which drops the
+    /// cursors and leaves `dirty.all` set: the next attempt sweeps from the start.
+    ///
+    /// `work` and `failed` are the caller's round totals: a completed sweep reports its queries and
+    /// rows, and the targets a write failed on, as part of the one refresh it is.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn sweep_round(
+        &mut self,
+        i: usize,
+        plan: &Arc<ViewPlan>,
+        layout: &Layout,
+        dirty: &ViewDirty,
+        targets: &[String],
+        table: &str,
+        work: &mut Work,
+        failed: &mut Vec<(String, anyhow::Error)>,
+    ) -> Result<SweepRound> {
+        if !sweepable(plan, layout)
+            || targets
+                .iter()
+                .any(|t| self.targets[t.as_str()].kind != Kind::Mysql)
+        {
+            return Ok(SweepRound::Whole);
+        }
+        let chunk = self.cfg.query_chunk;
+        let mut sweep = match self.slots[i].sweep.take() {
+            Some(s) if Arc::ptr_eq(&s.plan, plan) && s.table == table => s,
+            stale => {
+                drop(stale); // a re-plan, another table, or a sweep from a previous window
+                             // The one INFO line per whole-view refresh (C2, #345 #319), printed where the
+                             // refresh begins: the rounds that only continue a sweep print nothing, because the
+                             // sweep is one refresh of the view, not one per chunk.
+                self.log_whole_refresh(plan, table, dirty, false);
+                let passes: Vec<Pass> = targets
+                    .iter()
+                    .map(|t| {
+                        let tgt = &self.targets[t.as_str()];
+                        Pass {
+                            name: t.clone(),
+                            opts: tgt.opts.clone(),
+                            kind: tgt.kind,
+                            schema: tgt.schema.clone(),
+                        }
+                    })
+                    .collect();
+                Box::new(Sweep::start(
+                    plan.clone(),
+                    Arc::new(layout.clone()),
+                    table.to_string(),
+                    self.query_opts.clone(),
+                    passes,
+                    chunk,
+                    self.metrics.clone(),
+                    self.cfg.lock_wait_s,
+                ))
+            }
+        };
+        // The chunk of a vanished-unit delete: the same `Prepared` for every one of them, empty on
+        // purpose (`diff` of the old rows against nothing is the delete).
+        let empty = mv::Prepared::default();
+        let deadline = Instant::now() + ROUND_BUDGET;
+        let mut applied = 0usize;
+        let done = loop {
+            if applied >= CHUNKS_PER_ROUND || (applied > 0 && Instant::now() >= deadline) {
+                break false;
+            }
+            let ev = match tokio::time::timeout(CHUNK_WAIT, sweep.rx.recv()).await {
+                Err(_) => break false, // the cursor is slow: end the round, the next one asks again
+                Ok(None) => break true, // the cursors are spent
+                Ok(Some(ev)) => ev,
+            };
+            let chunk = match ev {
+                Ok(c) => c,
+                Err(e) => {
+                    // The cursors died: drop the sweep (which ends the task) and let the caller
+                    // retry the whole thing; `dirty.all` was never cleared.
+                    drop(sweep);
+                    return Err(e);
+                }
+            };
+            // Every chunk the round took from the queue counts, including one that turns out to
+            // have nothing to delete: the bounds above are what keeps a round short, so a chunk
+            // that does no write must never buy the round extra time.
+            applied += 1;
+            // The liveness clock, once per chunk (`beat` is what `/livez` reads): a sweep of a big
+            // view runs across many rounds and must never look like a stalled engine.
+            self.metrics.beat();
+            // One wait per chunk, as the incremental chunk loop does (PR G §3.2): the read
+            // endpoint must have applied what this engine consumed before the chunk reads it.
+            self.read_barrier().await?;
+            match chunk {
+                Chunk::Source(chunk) => {
+                    sweep.source_units += chunk.len();
+                    let fresh = self.caps.fresh_snapshot;
+                    let rows = self
+                        .src
+                        .run(async |c| {
+                            mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh)
+                                .await
+                        })
+                        .await?;
+                    work.source_queries += 1;
+                    // Converted once for the chunk and shared by every target of it (PR A).
+                    let new = mv::prepare(layout, rows);
+                    for t in targets {
+                        if sweep.failed.iter().any(|(f, _)| f == t) {
+                            continue;
+                        }
+                        match self
+                            .apply_target(t, table, layout, Some(&chunk), &new)
+                            .await
+                        {
+                            Ok(a) => work.rows.applied(&a),
+                            Err(e) => sweep.failed.push((t.clone(), e)),
+                        }
+                    }
+                }
+                Chunk::Target { target, keys } => {
+                    if !targets.iter().any(|t| t == &target)
+                        || sweep.failed.iter().any(|(f, _)| f == &target)
+                    {
+                        continue; // a target the round is not writing (excluded, or failed earlier)
+                    }
+                    sweep.target_units += keys.len();
+                    let chunk = mv::keys_chunk(&keys);
+                    // ONE read of the source for the chunk, the keys only: the units it answers for
+                    // keep their rows (their own source chunk refreshed them), the units it is
+                    // silent about lose them.
+                    let fresh = self.caps.fresh_snapshot;
+                    let gone = match self
+                        .src
+                        .run(async |c| {
+                            mv::vanished(c, plan, layout, &chunk, &self.metrics, fresh).await
+                        })
+                        .await?
+                    {
+                        mv::Vanished::Keys(k) => k,
+                        // The source answered with a key that is none of the chunk's (a case
+                        // variant under a CI collation): only the server can settle that one, so
+                        // refresh the chunk from the source, which reaches the same end state.
+                        mv::Vanished::Ambiguous => {
+                            work.source_queries += 1;
+                            let rows = self
+                                .src
+                                .run(async |c| {
+                                    mv::read_source(
+                                        c,
+                                        plan,
+                                        layout,
+                                        Some(&chunk),
+                                        &self.metrics,
+                                        fresh,
+                                    )
+                                    .await
+                                })
+                                .await?;
+                            let new = mv::prepare(layout, rows);
+                            match self
+                                .apply_target(&target, table, layout, Some(&chunk), &new)
+                                .await
+                            {
+                                Ok(a) => work.rows.applied(&a),
+                                Err(e) => sweep.failed.push((target.clone(), e)),
+                            }
+                            continue;
+                        }
+                    };
+                    work.source_queries += 1;
+                    if !gone.is_empty() {
+                        let del = mv::keys_chunk(&gone);
+                        match self
+                            .apply_target(&target, table, layout, Some(&del), &empty)
+                            .await
+                        {
+                            Ok(a) => work.rows.applied(&a),
+                            Err(e) => sweep.failed.push((target.clone(), e)),
+                        }
+                    }
+                }
+            }
+        };
+        sweep.chunks += applied as u64;
+        if !done {
+            self.slots[i].sweep = Some(sweep);
+            return Ok(SweepRound::Running);
+        }
+        // The cursors reported: their task is over (it owns the sender, so its queue closing is its
+        // completion), and a task that died rather than finished is this round's failure.
+        let h = sweep.driver.take().expect("a running sweep has its task");
+        h.await.context("the whole-view sweep's cursor task")?;
+        info!(
+            view = %plan.name,
+            table,
+            chunks = sweep.chunks,
+            source_units = sweep.source_units,
+            target_units = sweep.target_units,
+            "whole-view refresh: swept the view in chunks, nothing held",
+        );
+        failed.extend(std::mem::take(&mut sweep.failed));
+        drop(sweep);
+        Metrics::add(&self.metrics.units_refreshed, 1);
+        Ok(SweepRound::Done)
+    }
+}

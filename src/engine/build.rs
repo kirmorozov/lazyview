@@ -67,6 +67,11 @@ impl Engine {
         kind: BuildKind,
     ) {
         let partial = !matches!(kind, BuildKind::Replace);
+        // A build rewrites this view's table from a fresh read of the source, so a whole-view
+        // sweep in flight over the old one is nothing's future any more: end it and its cursors.
+        // (What the build's own apply owes the view is `n.dirty`, and `Engine::refresh` starts a
+        // sweep of the shadow table for it if that buffer says `all`.)
+        self.slots[idx].sweep = None;
         if let Some(n) = self.slots[idx].next.take() {
             n.task.abort();
             if n.name != name || n.targets != targets {
@@ -798,6 +803,7 @@ impl Engine {
             let pending: Vec<String> = n.targets.clone();
             match self
                 .refresh(
+                    i,
                     &n.plan,
                     &layout,
                     &mut dirty,

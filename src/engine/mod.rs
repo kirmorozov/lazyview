@@ -58,6 +58,7 @@ mod slots;
 mod startup;
 mod state;
 mod stream;
+mod sweep;
 
 pub(crate) use self::connect::is_tls_error;
 pub(crate) use self::connect::server_identity;
@@ -332,6 +333,10 @@ struct Slot {
     targets: Vec<String>,
     live: Option<Version>,
     next: Option<Next>,
+    /// The whole-view refresh of the live version, in flight (R-02): the sweep's two unit cursors,
+    /// its failed targets and what it has applied, advanced one round per flush. `None`: nothing
+    /// owes this view a whole read. It is engine memory only — a restart sweeps from the start.
+    sweep: Option<Box<sweep::Sweep>>,
     error: Option<String>,
     /// (name, target) tables to drop once `next` is swapped in.
     retired: Vec<(String, String)>,

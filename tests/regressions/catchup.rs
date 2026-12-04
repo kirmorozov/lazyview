@@ -1212,4 +1212,129 @@ fn reg_rebuild_while_a_target_lags_owes_it_the_view() {
     });
 }
 
+/// R-02: the whole-view refresh a restart gap leaves behind (the #167 shape, at a scale where the
+/// single read the branch used to make would have held the whole view in memory) is a sweep. The
+/// view's units come from two server cursors — the source's units, then each target's — `2` units
+/// at a time, applied across rounds of the flush loop, so no path holds the view, the binlog
+/// reader keeps running between chunks, and no full rebuild is paid for it. What the round's
+/// buffer kept is still applied after the last chunk: the change inserted here while the cursors
+/// run names a unit neither pass can reach any more (the source cursor's result set was opened
+/// before it existed, the target does not have it yet), so only the buffer can bring it.
+#[test]
+fn reg_whole_view_refresh_sweeps_the_view_in_chunks() {
+    scenario("reg_sweep_chunks", |ctx| async move {
+        // 120 units, two to a chunk: the sweep is far more than the chunks one round applies, so
+        // it has to cross rounds, and far more than the one statement the whole read was.
+        const UNITS: u32 = 120;
+        let rows = |f: &dyn Fn(u32) -> String| -> String {
+            (1..=UNITS).map(f).collect::<Vec<_>>().join(", ")
+        };
+        let mut ddl: Vec<String> = vec![
+            "CREATE TABLE grp (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+            "CREATE TABLE ent (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+            "CREATE TABLE ent_link (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+             pos INT NOT NULL, PRIMARY KEY (gid, eid), \
+             FOREIGN KEY (eid) REFERENCES ent (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+             FOREIGN KEY (gid) REFERENCES grp (gid) ON DELETE CASCADE ON UPDATE CASCADE)"
+                .into(),
+            "CREATE TABLE ent_val (vid BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, \
+             eid INT UNSIGNED NOT NULL, aid SMALLINT UNSIGNED NOT NULL, val INT NULL, \
+             UNIQUE KEY ent_val_aid (eid, aid), \
+             FOREIGN KEY (eid) REFERENCES ent (eid) ON DELETE CASCADE ON UPDATE CASCADE)"
+                .into(),
+        ];
+        ddl.push(format!(
+            "INSERT INTO grp VALUES {}",
+            rows(&|g| format!("({g}, 'g{g}')"))
+        ));
+        ddl.push(format!(
+            "INSERT INTO ent VALUES {}",
+            rows(&|g| format!("({g}, 'e{g}')"))
+        ));
+        ddl.push(format!(
+            "INSERT INTO ent_link VALUES {}",
+            rows(&|g| format!("({g}, {g}, {g})"))
+        ));
+        ddl.push(format!(
+            "INSERT INTO ent_val (eid, aid, val) VALUES {}",
+            rows(&|g| format!("({g}, 11, {g})"))
+        ));
+        let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
+        let specs = vec![ViewSpec::new(
+            "r_sweep_g",
+            Kind::Incremental,
+            "SELECT l.gid, COUNT(*) AS n, SUM(v.val) AS s FROM ent_link l \
+             JOIN ent_val v ON v.eid = l.eid AND v.aid = 11 GROUP BY l.gid",
+        )];
+        // The sweep is the unsupervised whole-view refresh (the supervisor's variant is its own
+        // step), and the chunk size is what makes it one.
+        let ov = [
+            ("LAZYVIEW_QUERY_CHUNK", "2"),
+            ("LAZYVIEW_SUPERVISOR", "off"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_sweep_chunks", &ddl, &specs, &ov).await?;
+        let mut sc = db.conn().await?;
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the build").await?;
+        // The gap window, as the #167 tests make it: parents deleted while the engine is down,
+        // each in its own transaction, replayed from before the startup seed against a target the
+        // deletes left holding their groups. Their children are gone from the source and from the
+        // cache, so the units they left can only be found by sweeping the target against the
+        // source.
+        let del: Vec<String> = (1..=5u32)
+            .map(|e| format!("DELETE FROM ent WHERE eid = {e}"))
+            .collect();
+        let del: Vec<&str> = del.iter().map(String::as_str).collect();
+        let mut eng = replay_after_restart(&ctx, &db, eng, &del, &ov).await?;
+        wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
+        // A new engine counts from zero, so its baseline is its start (#426).
+        let f0 = lazyview::Snapshot::default();
+        // The sweep is under way: its one INFO line is printed where the refresh begins.
+        eng.wait_log_line("whole-view refresh: reading the source again", t_catchup())
+            .await?;
+        exec_all(
+            &mut sc,
+            &[
+                "INSERT INTO grp VALUES (999, 'late')",
+                "INSERT INTO ent VALUES (999, 'late')",
+                "INSERT INTO ent_link VALUES (999, 999, 1)",
+                "INSERT INTO ent_val (eid, aid, val) VALUES (999, 11, 7)",
+            ],
+        )
+        .await?;
+        // Its end, waited for as the event it is (the engine's own bounded log wait, no window).
+        let line = eng
+            .wait_log_line("swept the view in chunks", t_catchup())
+            .await?;
+        ctx.log(line);
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "the groups the deletes took, and the one that arrived mid-sweep",
+        )
+        .await?;
+        let d = eng.snapshot().since(&f0);
+        let s = eng.stats_of(&db, "r_sweep_g")?;
+        // Chunked, not one read: the single whole read the branch was is one source query, this is
+        // one per chunk of the source's units plus one per chunk of the target's. Interleaved, not
+        // one long await: more chunks than a round applies went through more than one flush. Paid
+        // by a refresh, never a rebuild or a re-plan (`full_rebuilds`, `builds`), with the gap that
+        // owed it actually there (`cascade_gaps`: without it the view would never have owed a whole
+        // read, and the waits above would have been waits for nothing).
+        ensure!(
+            d.source_queries >= 20
+                && d.flushes >= 2
+                && d.full_rebuilds == 0
+                && s.cascade_gaps >= 1
+                && s.builds == 0,
+            "the whole view was not swept in chunks across rounds: {} {s:?}",
+            fmt_snapshot(&d)
+        );
+        eng.stop().await
+    });
+}
+
 // Helpers of the mv-level JSON unit tests (they drive `mv::apply` directly).
