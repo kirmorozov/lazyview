@@ -721,8 +721,9 @@ pub async fn run_event(
             c.disconnect().await.ok();
         }
         // The container-level outage: the engine must reconnect and stay alive (the 1053-not-fatal
-        // rule of `exclusive.rs:88`, the `CONN_GONE_CODES` of `src/engine.rs:176`), and the
-        // writers retry through it (`workload.rs:1556 run_txn`). Long mode only: the smoke has no
+        // rule of `exclusive.rs:88`, the `TRANSIENT_CODES` of `is_transient` at
+        // `src/source/mod.rs:661`), and the writers retry through it (`workload.rs:1556 run_txn`).
+        // Long mode only: the smoke has no
         // containers of its own (D6), so it reports the event as skipped.
         Chaos::SourcePause => match soak_containers() {
             None => {
@@ -1156,7 +1157,7 @@ pub fn occ_tables(access: &str) -> HashSet<String> {
 /// inside the storage engine, with no binlog rows on the child, so the engine counts a DDL of the
 /// parent as affecting this view too: "Tables the view reads, and parents of cascading FKs into
 /// them (their column positions are part of the plan too)", `p.tables.iter().any(hit) ||
-/// p.cascades.iter().any(hit(parent))` (`src/engine.rs:3800-3807`). The `occ` lines never name
+/// p.cascades.iter().any(hit(parent))` (`src/engine/routes.rs:479-482`). The `occ` lines never name
 /// such a parent, so a rule that reads only them cannot approve the rebuild the engine owes a
 /// view like `wc_refs_by_city` (its plan reads `entity_refs` alone, whose FK cascades from
 /// `entities`): one legitimate whole refresh of it would be an unavoidable FAIL (the f1 finding).
@@ -1170,8 +1171,8 @@ pub fn cascade_parents(access: &str) -> HashSet<String> {
 }
 
 /// The tables of one `access` text the engine counts as the plan's own: the `occ` tables plus the
-/// parents of the cascading FKs into them (`src/engine.rs:3800-3807`). What [`stale_closure`] —
-/// and so [`plan_stale_of`] — matches a DDL's tables against.
+/// parents of the cascading FKs into them (`src/engine/routes.rs:480-482`). What [`stale_closure`]
+/// — and so [`plan_stale_of`] — matches a DDL's tables against.
 pub fn plan_tables(access: &str) -> HashSet<String> {
     let mut tables = occ_tables(access);
     tables.extend(cascade_parents(access));
@@ -1213,13 +1214,13 @@ pub fn stale_closure(
 
 /// The `view@target` keys of the views the DDL of the `SourceDdl` event may rebuild (Q3). The
 /// engine decides this at table granularity, not column: `on_tables_changed`
-/// (`src/engine.rs:3774`) replans every slot whose plan is affected by a changed table — its
+/// (`src/engine/routes.rs:425`) replans every slot whose plan is affected by a changed table — its
 /// `occ` tables **or the parents of the cascading FKs into them** ([`plan_tables`],
-/// `src/engine.rs:3800-3807`) — whatever the read lists, and rebuilds without freezing when a
+/// `src/engine/routes.rs:480-482`) — whatever the read lists, and rebuilds without freezing when a
 /// chained view's parent table was swapped. So the expected set is the fixpoint: the views whose
 /// plan references one of `seeds`, plus the views whose plan references an affected view's own
-/// table (chains), closed under that rule. A whole-view refresh of an incremental view outside
-/// it is a named failure; inside it the event approves the refresh into the ledger.
+/// table (chains), closed under that rule. A whole-view refresh of an incremental view outside it
+/// is a named failure; inside it the event approves the refresh into the ledger.
 async fn plan_stale_of(run: &ChaosRun<'_>, seeds: &[&str]) -> Result<HashSet<String>> {
     let state = state_rows(run).await?;
     let refs: Vec<(String, String, HashSet<String>)> = state

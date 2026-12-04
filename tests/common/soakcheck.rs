@@ -435,8 +435,8 @@ pub fn set_writers(writers: &[watch::Sender<bool>], stop: bool) {
 }
 
 /// The whole-view refresh reasons of `/stats` (`last_whole_view_refresh.reason`, the four
-/// strings of `src/engine.rs:2512-2520`) that the docs explain for an **incremental** view and no
-/// chaos event of the soak can own, so the F5 rule of [`check_once`] tolerates them beyond the
+/// strings of `src/engine/build.rs:194-208`) that the docs explain for an **incremental** view and
+/// no chaos event of the soak can own, so the F5 rule of [`check_once`] tolerates them beyond the
 /// ledger:
 ///
 /// * `affected ids unknown (cascading foreign key, lookup overflow or untraced change)` — a change
@@ -464,7 +464,7 @@ pub const UNOWNED_REASONS: [&str; 2] = [
     "build on a target that was down",
 ];
 
-/// The one reason of `src/engine.rs:2510-2516` that explains a whole-view refresh the run's own
+/// The one reason of `src/engine/build.rs:194-208` that explains a whole-view refresh the run's own
 /// `SourceDdl` event causes, so [`Ledger::in_wave`] accepts it — for a view that event *owns*
 /// (its plan, or a cascading-FK parent of one, is in the DDL's affected set) and only while that
 /// event's rebuild wave is open:
@@ -485,7 +485,8 @@ pub const WAVE_REASONS: [&str; 1] =
     ["new version: definition, targets or source schema changed, or rebuild requested"];
 
 /// `20261116`-style seconds since the epoch, the clock `last_whole_view_refresh.at` is written in
-/// (`src/stats.rs:337`, `src/engine.rs:2536`), so a wave window and a refresh time are comparable.
+/// (`src/stats.rs:337`, `src/engine/build.rs:214`), so a wave window and a refresh time are
+/// comparable.
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -502,8 +503,9 @@ pub fn unix_now() -> u64 {
 #[derive(Debug, Clone)]
 pub struct DdlWave {
     /// The `view@target` keys of the views the event's DDL may rebuild: `soakchaos::plan_stale_of`
-    /// (the `occ` tables **and the cascading-FK parents** of each plan, `src/engine.rs:3800-3807`,
-    /// plus chains). A view outside this set is not the event's, whatever its reason says.
+    /// (the `occ` tables **and the cascading-FK parents** of each plan,
+    /// `src/engine/routes.rs:480-482`, plus chains). A view outside this set is not the event's,
+    /// whatever its reason says.
     pub owned: HashSet<String>,
     /// The unix seconds the burst fired at.
     pub since: u64,
@@ -1270,12 +1272,13 @@ pub const CASCADE_GAP_WARN: &str = "the cascade cache missed binlog events";
 /// contains one of them is expected; every other bucket fails the check.
 pub const EXPECTED_WARNS: &[&str] = &[
     // A target is down or behind: every failed refresh / write is reported and retried with
-    // backoff (`src/engine.rs:4291`, `:4840`).
+    // backoff (`src/engine/refresh.rs:77` for a down target, `src/engine/refresh.rs:639` and
+    // `src/engine/flush.rs:828` for a failed refresh).
     "; retrying in ",
     // The binlog stream dropped and reconnected — the source-pause event's own line
-    // (`src/engine.rs:2796`, `:2815`, `:2824`).
+    // (`src/engine/stream.rs:822`, `:867`, `:888`).
     "reconnecting",
-    // The kept-changes budget was crossed while a target was behind (`src/engine.rs:3782`, the
+    // The kept-changes budget was crossed while a target was behind (`src/engine/lag.rs:998`, the
     // `reg_down_target_keeps_its_keys` warning of F4).
     "exceed their",
     // Chaos-expected: an engine restart replays a window the in-memory cascade cache cannot see

@@ -17,11 +17,12 @@
 - op: replace
   path: /spec/groups/0/rules/8/expr # alert: LazyviewViewBehindSource
   # "This view is N seconds behind the source" (the gauge is the source's own clock on both sides,
-  # src/engine.rs `SourceClock::lag`). 300 s is the shipped default and a deployment setting: a
-  # deployment whose refresh cadence is normally slower raises this, a staging namespace that
-  # wants to see a stall early lowers it. Tune it together with the engine's own cadence knobs —
-  # LAZYVIEW_BATCH_WINDOW_MS (how often the queued changes are applied) and LAZYVIEW_HEARTBEAT_MS
-  # (how often the stream proves it is at its head, which is what lets the gauge read 0 while idle).
+  # src/engine/stream.rs:312 `SourceClock::lag`). 300 s is the shipped default and a deployment
+  # setting: a deployment whose refresh cadence is normally slower raises this, a staging namespace
+  # that wants to see a stall early lowers it. Tune it together with the engine's own cadence knobs
+  # — LAZYVIEW_BATCH_WINDOW_MS (how often the queued changes are applied) and LAZYVIEW_HEARTBEAT_MS
+  # (how often the stream proves it is at its head, which is what lets the gauge read 0 while
+  # idle).
   value: max by (namespace, job, view) (lazyview_view_source_lag_seconds) > 60 and on (namespace, job) (max by (namespace, job) (lazyview_streaming) == 1)
 # A view that stays behind only for a shorter burst of flushes is noise here; the reverse (a slow
 # ETL that is legitimately minutes behind) is what the override above is for.

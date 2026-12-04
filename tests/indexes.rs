@@ -18,7 +18,7 @@
 //! * nothing persists a declaration (src/meta.rs:20-30, 319-328);
 //! * the engine has no target-side online-DDL mechanism at all (no `ALGORITHM=`/`LOCK=NONE`/
 //!   `CONCURRENTLY` in `src/`, facts.md "Online DDL today"), and `try_resume` checks only the
-//!   column list and `has_row_index` (src/engine.rs:2666-2675).
+//!   column list and `has_row_index` (src/engine/startup.rs:1467-1469).
 //!
 //! A cifix session must **not** weaken, skip or delete any test here: the implementation PRs turn
 //! them green. Every assertion message carries the expectations.md case id and its (a)/(b)/(c)
@@ -2217,8 +2217,8 @@ fn idx_declared_during_inflight_build() {
 /// ALTER started and before the index exists; (b) corpus `B`; (c) on restart the engine resumes from
 /// the binlog position (not a rebuild) **and** re-converges to `IDX = E ∪ { i_total (total) }`, and
 /// the rows are the oracle's. Today `try_resume` checks only the column list and `has_row_index`
-/// (src/engine.rs:2666-2675) and is blind to every secondary index — this expectation is what forces
-/// the resume check to grow.
+/// (`src/engine/startup.rs:1467-1469`) and is blind to every secondary index — this expectation is
+/// what forces the resume check to grow.
 #[test]
 fn idx_resume_after_interrupted_reconcile() {
     scenario("idx_resume_after_interrupted_reconcile", |ctx| async move {
@@ -4914,8 +4914,9 @@ fn idx_live_pending_record_in_state_stats_and_gauge() {
             .await?;
             // ...then change the declaration so i_amt is no longer declared, by rewriting the row back to
             // the bare `CREATE VIEW` (the view's own statement, so a reconcile, never a rebuild). With the
-            // set now empty, `reconcile_declarations` early-continues (src/engine.rs: `if s.decls.is_empty()
-            // || … { continue }`) and never re-derives the record, so only `forget_decl_owed` (reload) and
+            // set now empty, `reconcile_declarations` early-continues (src/engine/indexes.rs:587:
+            // `if s.decls.is_empty() || … { continue }`) and never re-derives the record, so only
+            // `forget_decl_owed` (reload) and
             // the flush's `save_owed_records` can clear it — and the idle reader is still parked, so a
             // stale i_amt could not have converged away either. The clear is the forget path and nothing else.
             let id = def_id(&mut sc, VIEW).await?;

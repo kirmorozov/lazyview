@@ -281,7 +281,8 @@ fn migration_definition_changes_online() {
 }
 
 /// #231, reproduced on purpose with the engine's own knob for a long build:
-/// `LAZYVIEW_TEST_BUILD_DELAY=<marker>:<ms>` (see `src/engine.rs`, `build_task`) makes the build
+/// `LAZYVIEW_TEST_BUILD_DELAY=<marker>:<ms>` (see `src/engine/build.rs:1888`, `build_task`) makes
+/// the build
 /// of a definition whose text carries `<marker>` sleep before it reads. The flake's recorded
 /// shape (issue #231, local migration-suite run on mariadb1011 under shared-server load): a
 /// definition change whose rebuild was still running when the harness's fixed 180 s ready wall

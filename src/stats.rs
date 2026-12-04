@@ -63,8 +63,8 @@ pub struct Tally {
     /// Parent changes replayed from before the startup seed (a cache gap).
     pub cascade_gaps: u64,
     /// Unknown `XA COMMIT`s (prepared before this run) that made this view read and apply
-    /// its whole source again (the `XaEnd` arm, `src/engine.rs`). Counted once per commit,
-    /// never per binlog event.
+    /// its whole source again (the `XaEnd` arm, `src/engine/stream.rs:1699`). Counted once
+    /// per commit, never per binlog event.
     pub xa_unknown_commits: u64,
     /// Flushes in which a row the cascade cache keeps, or a cascade parent's row, arrived in an
     /// image the view cannot read (a short image, a partial JSON update): counted once per view

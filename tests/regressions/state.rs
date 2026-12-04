@@ -288,7 +288,8 @@ fn reg_dependent_of_view_in_error_shows_its_error() {
         );
         // Fixing the upstream builds the whole chain. All three rows still show the *previous*
         // definitions' error when the wait starts — the engine leaves a row alone until it gets
-        // as far as writing `building` (src/engine.rs `start_next`) — so a plain `wait_ready`
+        // as far as writing `building` (src/engine/build.rs:61 `start_next`) — so a plain
+        // `wait_ready`
         // here measures its 5 s error grace against rows that say nothing about the fix, which is
         // the fixed window that turned #449's shard B red at UPDATE + 5.0 s. The wait is the
         // recovery itself, with the engine's own progress rule as its patience, and the row is

@@ -184,16 +184,15 @@ fn health_probe_transitions() {
             r.body
         );
         // The connect loop beats (backoff 1, 2, 4, 8 s, doubling toward the 30 s cap -
-        // `connect_wait` in src/engine.rs): the heartbeat age keeps resetting. What this
-        // pins is the cadence - a beat at least once per backoff step while the engine
-        // waits for the database - so the bound is derived from that schedule in elapsed
-        // time, not from a count against a fixed wall clock a slow runner can miss: the
-        // first sample only seeds the comparison and the watch may open just after a beat,
-        // so counted beat n arrives with the (n+2)th real beat at the latest, which the
-        // schedule places (2^(n+1) - 1) s from the watch opening. A saturated runner
-        // stretches every sleep and GET, so the schedule time is scaled by SLACK and the
-        // window is widened by the measured poll round trips (a GET slower than the beat
-        // interval is what hides a reset from the age samples). The live liveness pin is
+        // `connect_wait` in src/engine/connect.rs:56): the heartbeat age keeps resetting. What this
+        // pins is the cadence - a beat at least once per backoff step while the engine waits for
+        // the database - so the bound is derived from that schedule in elapsed time, not from a
+        // count against a fixed wall clock a slow runner can miss: the first sample only seeds the
+        // comparison and the watch may open just after a beat, so counted beat n arrives with the
+        // (n+2)th real beat at the latest, which the schedule places (2^(n+1) - 1) s from the watch
+        // opening. A saturated runner stretches every sleep and GET, so the schedule time is scaled
+        // by SLACK and the window is widened by the measured poll round trips (a GET slower than
+        // the beat interval is what hides a reset from the age samples). The live liveness pin is
         // unchanged: every sample must still find the age under the stall limit.
         const BEATS: u32 = 3;
         const SLACK: u32 = 4;
