@@ -1088,4 +1088,128 @@ fn reg_one_lag_retry_per_target_at_a_time() {
     });
 }
 
+/// #391: a target that lags while the view is rebuilt is owed the whole view. A parent delete
+/// that cascades into the keyless `lr_child` is a change the live version cannot trace, so its
+/// round re-derives the view with a rebuild ("affected rows unknown ... rebuilding online"), and a
+/// target whose writes are failing at that moment is left out of it (#214: one unresponsive
+/// target never holds the other targets' rebuild). What a rebuild re-derives is not knowable per
+/// key, so the target it left out owes the WHOLE view, which its streamed catch-up build pays.
+/// It was owed only the units the flushes had named: once it answered, its retry wrote those, it
+/// was reported caught up and readmitted, and it kept the group the cascade had emptied everywhere
+/// else, a row the source deleted, on that target alone, after convergence.
+///
+/// Placed, not raced: a `BEFORE INSERT` trigger on `t1`'s table refuses every write while its gate
+/// row says 0, so `t1` lags from its first refused write until the test opens the gate, and the
+/// rebuild starts and swaps in on `source` inside that window. A server that logs the cascaded
+/// rows (`cascades_logged`) names the emptied group as a unit itself and asks for the rebuild all
+/// the same, so the check holds there too; where InnoDB cascades unlogged, the rebuild is the only
+/// thing that knows the group is gone. Compared at convergence.
+#[test]
+fn reg_rebuild_while_a_target_lags_owes_it_the_view() {
+    scenario("reg_lag_rebuild", |ctx| async move {
+        use std::collections::HashMap;
+        let db = ctx.new_db("reg_lag_rebuild").await?;
+        let t1 = ctx.new_db("reg_lag_rebuild_t1").await?;
+        let mut c = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE lr_parent (id INT PRIMARY KEY, label VARCHAR(10) NOT NULL)",
+                // No key, so no cascade map can keep these rows: a parent delete is untraceable.
+                "CREATE TABLE lr_child (pid INT NOT NULL, grp INT NOT NULL, v INT NOT NULL, \
+                 FOREIGN KEY (pid) REFERENCES lr_parent (id) ON DELETE CASCADE)",
+                "INSERT INTO lr_parent VALUES (1, 'a'), (2, 'b')",
+                // Group 3 is parent 1's alone: the cascade empties it.
+                "INSERT INTO lr_child VALUES (1, 3, 30), (2, 1, 5), (2, 2, 7)",
+            ],
+        )
+        .await?;
+        ensure_lazyview_table(&mut c).await?;
+        let specs = vec![ViewSpec::new(
+            "r_lag_rebuild",
+            Kind::Incremental,
+            "SELECT c.grp, COUNT(*) AS n, SUM(c.v) AS s FROM lr_child c GROUP BY c.grp",
+        )
+        .with_targets("source,t1")];
+        add_views(&mut c, &specs).await?;
+        let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+        // The rebuild starts in the round that asks for it, whatever cadence a CI leg sets.
+        ov.push(("LAZYVIEW_FULL_REFRESH_MS".into(), "0".into()));
+        let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "initial",
+        )
+        .await?;
+
+        // `t1`'s gate, closed: every row the engine inserts there is refused.
+        let mut g1 = t1.conn().await?;
+        exec_all(
+            &mut g1,
+            &[
+                "CREATE TABLE lv_gate_r_lag_rebuild (id INT PRIMARY KEY, v TINYINT NOT NULL)",
+                "INSERT INTO lv_gate_r_lag_rebuild VALUES (1, 0)",
+            ],
+        )
+        .await?;
+        exec(
+            &mut g1,
+            "CREATE TRIGGER lv_gate_r_lag_rebuild BEFORE INSERT ON r_lag_rebuild FOR EACH ROW BEGIN \
+             DECLARE gv TINYINT; \
+             SELECT v INTO gv FROM lv_gate_r_lag_rebuild WHERE id = 1; \
+             IF gv = 0 THEN \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lazyview test: the gate is closed'; \
+             END IF; \
+             END",
+        )
+        .await?;
+
+        // 1. A traced change `t1` refuses: it lags, owed group 1.
+        exec(&mut c, "INSERT INTO lr_child VALUES (2, 1, 1)").await?;
+        eng.wait_log_line("write failed", t_ready()).await?;
+        // 2. While `t1` lags, the untraceable change: its round rebuilds the view on `source`.
+        exec(&mut c, "DELETE FROM lr_parent WHERE id = 1").await?;
+        eng.wait_log_line("affected rows unknown", t_catchup())
+            .await?;
+        let dbr = &db;
+        wait_until(
+            "the rebuild without t1 swapped in on source",
+            t_catchup(),
+            || async move {
+                let mut p = dbr.conn().await?;
+                let n =
+                    scalar_i64(&mut p, "SELECT COUNT(*) FROM r_lag_rebuild WHERE grp = 3").await?;
+                p.disconnect().await.ok();
+                Ok(n == 0)
+            },
+        )
+        .await?;
+        // 3. The gate opens: `t1` catches up, and is compared at convergence.
+        exec(
+            &mut g1,
+            "UPDATE lv_gate_r_lag_rebuild SET v = 1 WHERE id = 1",
+        )
+        .await?;
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "after t1 caught up from a rebuild it was left out of",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
 // Helpers of the mv-level JSON unit tests (they drive `mv::apply` directly).
