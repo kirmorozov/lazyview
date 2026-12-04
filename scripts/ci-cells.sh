@@ -200,12 +200,18 @@ src/lib.rs                               base lts
 # integration-pgsrc's step "transport stream + ack", on each pin of the floor (pg17..pg19) with the
 # same require-by-name grep gate as the smoke. The binary has no other test, so its default
 # `* cells` leg takes nothing from shard d beyond the filtered one.
+# The #521 TLS legs of `lib` are that shape on the target side: the two verify_full_* tests of
+# src/target/postgres/connect.rs open a real TLS connection to the pg16-tls target, and only the
+# comprehensive set starts that service, so in a group cell they would only print a SKIP. As a leg
+# of `pgall` (the unit of the pg=full tier, the one that puts pg16-tls in SERVICES) they run for real
+# in integration-pg's step "PostgreSQL target TLS leg", which greps each name and refuses a SKIP.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
 lib                 pgsrc::tests::                                  base pgsrc
 lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
 lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
+lib                 target::postgres::connect::tests::verify_full_  pgall
 lazyview            *                                               base
 regressions         reg_multi_target_with_one_down                  cells multi
 targets             targets_                                        cells multi

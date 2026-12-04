@@ -999,8 +999,10 @@ fn finish_dsn(
 }
 
 /// Maps `<PREFIX>_TLS` onto `sslmode` for a `postgres://` target DSN (D11) and appends
-/// `<PREFIX>_TLS_CA` as `sslrootcert` (`PgConn::connect` reads and strips it: tokio-postgres
-/// has no libpq).
+/// `<PREFIX>_TLS_CA` as `sslrootcert`. Neither name is one `tokio-postgres` acts on: `PgConn::connect`
+/// reads and strips `sslrootcert` (no libpq) and reads `sslmode` there too — `verify-full` is a
+/// value `tokio-postgres` 0.7 rejects, so it maps the policy onto the rustls connector itself
+/// (chain + host name; `verify-ca` refused, no unverified mode), see `src/target/postgres/connect.rs`.
 fn finish_pg_dsn(dsn: &str, tls: Option<&str>, prefix: &str, ca: Option<&str>) -> Result<String> {
     let mut d = dsn.to_string();
     let sslmode = match tls.map(|t| t.trim().to_ascii_lowercase()) {
