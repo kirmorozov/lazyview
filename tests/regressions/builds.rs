@@ -846,3 +846,110 @@ fn reg_no_stall_warn_while_a_build_holds_the_floor() {
         eng.stop().await
     });
 }
+
+/// How many builds of `view` the engine has started: its `building` line, one per first build or
+/// retry of a version that is not live yet (`Engine::start_next`), counted by reading the log
+/// forward line by line ([`engineproc::first_line_with`], never the whole file at once).
+fn builds_started(eng: &Engine, view: &str) -> usize {
+    let needle = format!("engine: building view={view} ");
+    let mut from = 0u64;
+    let mut n = 0;
+    while engineproc::first_line_with(&eng.log_path, &needle, &mut from).is_some() {
+        n += 1;
+    }
+    n
+}
+
+/// #362: a first build that fails for a transient cause (its metadata-lock wait ran out, or the
+/// leadership gate held it) is retried with backoff, and its state stays `building`. The view has
+/// no table until a retry swaps in, but nothing held the reported position for it any more: the
+/// failed build had held `applied()` at its own read, and with the build gone neither a live
+/// version nor a build in flight was left to hold it. `applied()` and the saved position then ran
+/// to the source's head while the view's table did not exist, which is the frozen-instance chaos
+/// red of the issue (`MV table w_hop_partners does not exist` after a catch-up that had
+/// "succeeded"; the replacement's first builds were going on at the takeover).
+///
+/// The gate is the one table the new view reads, write-locked by a session of the test: the build
+/// cannot read it, its lock wait (`LAZYVIEW_TEST_LOCK_WAIT_S`, 1 s) runs out, and every retry meets
+/// the same lock until the gate ends. Each round waits for one more retry, then [`tick_twice`]
+/// drives a whole flush past it; `applied()` must still be short of the position read after the
+/// first failure. Once the gate ends, the view is built, and `applied()` passes that position with
+/// the table in place and equal to its oracle.
+#[test]
+fn reg_failed_first_build_holds_applied() {
+    scenario("reg_first_build_fail", |ctx| async move {
+        let mut specs = vec![floor_tick_view()];
+        let ddl: Vec<&str> = FLOOR_DDL
+            .iter()
+            .copied()
+            .chain([
+                "CREATE TABLE fb_gate (id INT PRIMARY KEY, v INT NOT NULL)",
+                "INSERT INTO fb_gate VALUES (1, 10), (2, 20)",
+            ])
+            .collect();
+        let ov = [("LAZYVIEW_TEST_LOCK_WAIT_S", "1"), FLOOR_NO_CADENCE];
+        let (db, mut eng) = setup(&ctx, "reg_first_build_fail", &ddl, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        let mut gate = db.conn().await?;
+        exec(&mut gate, "LOCK TABLES fb_gate WRITE").await?;
+        let first = ViewSpec::new(
+            "r_first_gated",
+            Kind::Incremental,
+            "SELECT id, v FROM fb_gate",
+        );
+        add_definition(&mut c, &first.definition, None).await?;
+        let mut failed_at = None;
+        for round in 1..=3usize {
+            // A retry has started: the build before it failed on the gate, and its report was
+            // handled (the retry is the re-plan that report scheduled).
+            wait_until(
+                "the first build to fail and be retried",
+                t_catchup(),
+                || {
+                    let n = builds_started(&eng, "r_first_gated");
+                    async move { Ok(n > round) }
+                },
+            )
+            .await?;
+            let states = view_state(&mut c, "r_first_gated").await?;
+            ensure!(
+                !states.is_empty() && states.iter().all(|s| s.state == "building"),
+                "a build that waited out a lock is transient and its view stays `building`: {states:?}"
+            );
+            let failed = match failed_at.clone() {
+                Some(p) => p,
+                None => {
+                    let p = server_position(&mut c).await?;
+                    failed_at = Some(p.clone());
+                    p
+                }
+            };
+            tick_twice(&db, &mut c).await?;
+            let applied = eng.applied();
+            ensure!(
+                !table_exists(&mut c, "r_first_gated").await?,
+                "the gate must keep the view from being built (round {round})"
+            );
+            ensure!(
+                applied.as_ref().is_some_and(|a| *a < failed),
+                "round {round}: applied() reached {failed}, read after the first build of \
+                 `r_first_gated` failed on a lock, while the view has no table yet (its retry is \
+                 still to swap in): applied {applied:?}"
+            );
+        }
+        exec(&mut gate, "UNLOCK TABLES").await?;
+        gate.disconnect().await.ok();
+        specs.push(first);
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let head = server_position(&mut c).await?;
+        eng.wait_applied(&head, t_catchup()).await?;
+        ensure!(
+            table_exists(&mut c, "r_first_gated").await?,
+            "applied() reached the head with the view's table absent"
+        );
+        check_views(&db, &specs)
+            .await
+            .context("the view built once the gate ended")?;
+        eng.stop().await
+    });
+}
