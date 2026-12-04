@@ -220,24 +220,38 @@ impl ReplicationStream {
         })
     }
 
-    /// Creates the slot on this session: `CREATE_REPLICATION_SLOT <slot> LOGICAL pgoutput
-    /// NOEXPORT_SNAPSHOT`.
+    /// Creates the slot on this session, failover-ready:
+    /// `CREATE_REPLICATION_SLOT <slot> LOGICAL pgoutput (SNAPSHOT 'nothing', FAILOVER true)`.
     ///
-    /// `NOEXPORT_SNAPSHOT` is not a detail: the bare form exports a snapshot on this server too
-    /// (measured on pg16.15, `tmp/out/lv-worker-pgsrc-client/probe3.log`), and a snapshot nobody
-    /// consumes pins the slot's `catalog_xmin` — the tables the publication covers stop being
-    /// vacuumed below it, which keeps the catalog and the WAL reservation growing. Reading the
-    /// initial table data through a snapshot is a later PR of the S-series; this transport streams
-    /// the changes, from the consistent point it returns.
+    /// `SNAPSHOT 'nothing'` (the option spelling of the legacy `NOEXPORT_SNAPSHOT`, which the
+    /// protocol keeps "for compatibility with older releases") is not a detail: the bare form
+    /// exports a snapshot on this server too (measured on pg16.15,
+    /// `tmp/out/lv-worker-pgsrc-client/probe3.log`), and a snapshot nobody consumes pins the slot's
+    /// `catalog_xmin` — the tables the publication covers stop being vacuumed below it, which keeps
+    /// the catalog and the WAL reservation growing. Reading the initial table data through a
+    /// snapshot is a later PR of the S-series (S3b, which changes this to `SNAPSHOT 'export'`);
+    /// this transport streams the changes, from the consistent point it returns.
+    ///
+    /// `FAILOVER true` is the owner's floor doing real work (2026-12-03: "let it be 17+"): 17 is
+    /// the first major whose logical slots sync to the standbys and survive `pg_upgrade`
+    /// (`#RELEASE-17-LOGICAL`), so every slot lazyview creates from now on is failover-ready from
+    /// the moment it exists and H2's "slot without failover" case never applies to it. With the
+    /// floor there is no branch: the option syntax itself (parenthesised options, `FAILOVER`) is
+    /// 17+, and a server below the floor is refused before this statement is ever built
+    /// ([`check_server_version`] in [`ReplicationStream::open`]). When the operator has not
+    /// configured `synchronized_standby_slots`, `FAILOVER true` changes nothing about streaming —
+    /// only slots named there make walsenders wait.
+    ///
+    /// An *operator-created* slot that lacks it is not fixed here (no writes to server state lazyview
+    /// does not own): the message to print is [`super::slot::failover_fix`], whose
+    /// `ALTER_REPLICATION_SLOT <slot> (FAILOVER true)` is the only valid statement for an existing
+    /// slot — `UPDATE pg_replication_slots` is not, because that is a view.
     ///
     /// Not idempotent: a second call for a name that exists fails with `replication slot "…"
     /// already exists`, which the caller reads as "reuse it" or as an error — its choice, not this
-    /// function's.
+    /// function's. The ordinary-session half of the lifecycle is [`super::slot::Slot`].
     pub async fn create_slot(&mut self) -> Result<u64> {
-        let sql = format!(
-            "CREATE_REPLICATION_SLOT {} LOGICAL pgoutput NOEXPORT_SNAPSHOT",
-            self.slot
-        );
+        let sql = create_slot_sql(&self.slot);
         let rows = self
             .ws
             .simple_query(&sql)
@@ -633,14 +647,18 @@ fn take_param(p: &str) -> Param {
     }
 }
 
-/// A slot name reaches the server unquoted — the client interpolates it into `START_REPLICATION
+/// A slot name reaches the server unquoted — the loop interpolates it into `START_REPLICATION
 /// SLOT <name>` (`walsender::Worker::start_replication`) and so does
 /// [`ReplicationStream::create_slot`] — so it has to be an identifier PostgreSQL itself would
 /// accept unquoted: ASCII letters, digits and `_`, at most 63 bytes (NAMEDATALEN-1, longer names are
 /// silently truncated and then two slots share one), and not starting with a digit (an unquoted name
 /// has to be an identifier, not a number). Publication names need no such check: they are quoted and
 /// escaped on the way to the statement (`walsender::publication_option_value`).
-fn check_slot_name(slot: &str) -> Result<()> {
+///
+/// `pub(crate)` because [`super::slot::slot_name`] promises the name it builds satisfies exactly
+/// this rule: one place states what a usable slot name is, the lifecycle module reuses it instead
+/// of agreeing with it by accident.
+pub(crate) fn check_slot_name(slot: &str) -> Result<()> {
     if slot.is_empty()
         || slot.len() > 63
         || !slot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -652,6 +670,19 @@ fn check_slot_name(slot: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The statement [`ReplicationStream::create_slot`] sends, as a function of the name so that the
+/// shape of its options is a testable fact rather than an accident of a format string: the option
+/// list is the protocol grammar of the floor's majors (`protocol-replication.html`:
+/// `CREATE_REPLICATION_SLOT slot_name LOGICAL plugin [ ( option [, ...] ) ]`, with `FAILOVER` and
+/// `SNAPSHOT` among the options, both 17+). `FAILOVER true` is the owner's HA fold of 2026-12-03
+/// — every slot lazyview creates is failover-ready from the moment it exists — and
+/// `SNAPSHOT 'nothing'` is what keeps a snapshot nobody reads from pinning the slot's
+/// `catalog_xmin` (S3b is the PR that asks for one). The name is unquoted, which is what
+/// [`check_slot_name`] at [`ReplicationStream::open`] is there to make safe.
+fn create_slot_sql(slot: &str) -> String {
+    format!("CREATE_REPLICATION_SLOT {slot} LOGICAL pgoutput (SNAPSHOT 'nothing', FAILOVER true)")
 }
 
 /// The `consistent_point` of the `CREATE_REPLICATION_SLOT` answer: the WAL position the slot
@@ -791,6 +822,34 @@ mod tests {
             let e = check_slot_name(name).unwrap_err().to_string();
             assert!(e.contains("is not usable"), "`{name}` was accepted: {e}");
         }
+    }
+
+    /// The slot this transport creates is failover-ready from the moment it exists (owner's HA
+    /// fold, 2026-12-03) and exports no snapshot. Both are statements about the one string the
+    /// server is sent, so both are checked as strings: `FAILOVER true` is 17+ and 17 is the source's
+    /// floor (`MIN_SOURCE_MAJOR`), so every slot gets it with no branch on the major, and
+    /// `SNAPSHOT 'nothing'` is the option spelling of the `NOEXPORT_SNAPSHOT` this module used
+    /// before the option syntax was available — the bare form exports a snapshot (measured, see
+    /// [`ReplicationStream::create_slot`]), and an unconsumed one pins `catalog_xmin`.
+    #[test]
+    fn the_slot_is_created_failover_ready_and_exports_no_snapshot() {
+        assert_eq!(
+            create_slot_sql("lv_orders_eu_1"),
+            "CREATE_REPLICATION_SLOT lv_orders_eu_1 LOGICAL pgoutput \
+             (SNAPSHOT 'nothing', FAILOVER true)"
+        );
+        let sql = create_slot_sql("lv_s");
+        assert!(sql.contains("FAILOVER true"), "{sql}");
+        assert!(sql.contains("SNAPSHOT 'nothing'"), "{sql}");
+        assert!(!sql.contains("NOEXPORT_SNAPSHOT"), "{sql}");
+        // The name goes in unquoted, which is exactly why `open` refuses a name that is not an
+        // identifier — otherwise this string is an injection point, not a statement.
+        assert!(
+            sql.contains("CREATE_REPLICATION_SLOT lv_s LOGICAL"),
+            "{sql}"
+        );
+        assert!(check_slot_name("lv_s").is_ok());
+        assert!(check_slot_name("lv_s; DROP TABLE x").is_err());
     }
 
     #[test]

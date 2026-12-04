@@ -971,12 +971,10 @@ impl Worker {
             // Acquire pairs with `next`'s Release refund: seeing a lower `queued` means seeing the
             // refund that lowered it, which is what makes the pre-park `enable()` above enough to
             // close the wake-up race.
-            match self.queued.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .queued
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return true,
                 Err(now) => cur = now,
             }

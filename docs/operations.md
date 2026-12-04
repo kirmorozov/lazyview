@@ -324,7 +324,12 @@ in a row, the next success resets it — the alert signal for a view that keeps 
 while staying `ready`), `lazyview_view_failed_indexes` (the declared indexes the view operates
 without: refused or broken, recorded once, never retried until the declaration changes — alert on
 `> 0`, see [declared indexes](views.md#declared-indexes); `/readyz` is not affected: the view
-serves correct rows, only slower) and `lazyview_view_source_lag_seconds` (seconds this view is
+serves correct rows, only slower), `lazyview_view_pending_indexes` (the declared indexes the view's
+table does not carry yet because the online pass still owes them — asked of the table before its
+statement went out, and back to 0 when the pass converges the set. Above 0 is normal while an index
+is being added, so alert on one that *stays* above 0, see
+[declared indexes](views.md#declared-indexes); not the same series as `lazyview_view_ids_pending`,
+which counts buffered row ids) and `lazyview_view_source_lag_seconds` (seconds this view is
 behind the source's clock, 0 once it has applied everything the reader has seen; both sides of the
 number are the source's own clock, so it reads 0 for a caught-up view while the source is idle —
 unlike
@@ -398,6 +403,8 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `refresh_failures` | consecutive failed refreshes at the last flush (the next success resets it to 0). A view whose refresh fails on every attempt keeps its live version and stays `ready` — a failed refresh is retried with backoff, never re-planned or rebuilt — so this gauge, not `lazyview_views_error`, is its alert signal; from the third failure the streak also fills `_lazyview_state.last_error` |
 | `failed_indexes` | the declared indexes the view operates without: `[{target, index, reason, since_unix}]` ([declared indexes](views.md#declared-indexes)). The view is served correctly, only without that index |
 | `failed_index_count` | how many; the `lazyview_view_failed_indexes` gauge above, whose alert signal is `> 0` |
+| `pending_indexes` | the declared indexes the view's table does not carry yet: `[{target, index, since_unix}]`, `index` being the name the target knows the index under (on PostgreSQL the physical `<view>_<name>`). The online pass asked the table what it lacks before sending its statement and owes these until a pass converges the set — a record beside the failed list, so the view keeps serving its rows and stays `ready` ([declared indexes](views.md#declared-indexes)) |
+| `pending_index_count` | how many; the `lazyview_view_pending_indexes` gauge above. Above 0 is the normal state while an index is being added; one that stays above 0 says a declaration is waiting (a `FULLTEXT` on its rebuild, a metadata lock held by a reader), never that the rows are wrong |
 | `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change the reader has seen (an idle caught-up source is exactly 0, however long it has been idle), the age of the newest applied change during a backlog. Both sides are the source's own clock, so no host clock skew enters it |
 | `balanced` | `ids_marked == ids_absorbed + entities_updated + ids_pending` |
 

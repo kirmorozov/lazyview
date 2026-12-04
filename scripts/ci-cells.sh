@@ -120,6 +120,15 @@ tests/pgsrc_replication.rs               base lts pgsrc
 # rule 7 pins it. `lts` is the default `* cells` leg of the binary; the one test of this suite
 # never runs in a cell (a cell has no PostgreSQL source, so it would only print a SKIP, see LEGS).
 tests/pgsrc_transport.rs                 base lts pgsrc
+# the S2c slot lifecycle (#57): its two tests create, read and drop a real replication slot on a
+# PostgreSQL SOURCE, so they are `pgsrc` legs of the step "slot lifecycle" of integration-pgsrc over
+# the three pins the floor keeps (pg17..pg19), with the same require-by-name gate as the smoke and
+# the transport leg. A group cell has no PostgreSQL source, so there the two tests would only print a
+# SKIP for the guard of #285 to turn red: as legs of `pgsrc` they land in the --skip list of the
+# cells instead. Rule 2 fails when the legs run where this rule does not route, and rule 7 pins both
+# sides from the map. (No apostrophe anywhere in these blocks: they sit inside a single-quoted
+# assignment, so one would end the string and break the script.)
+tests/pgsrc_slot.rs                      base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 tests/*                                  base lts slow
@@ -215,6 +224,17 @@ src/lib.rs                               base lts
 # comprehensive set starts that service, so in a group cell they would only print a SKIP. As a leg
 # of `pgall` (the unit of the pg=full tier, the one that puts pg16-tls in SERVICES) they run for real
 # in integration-pg's step "PostgreSQL target TLS leg", which greps each name and refuses a SKIP.
+#
+# S2c (#57) is the same shape again: both tests of tests/pgsrc_slot.rs need a PostgreSQL SOURCE (a
+# real replication slot in pg_replication_slots), so the cells skip them and the step "slot lifecycle
+# (pg17 + pg18 + pg19, blocking)" of integration-pgsrc runs each by name with the same gate. The
+# binary has no other test, so its default `* cells` leg takes nothing from shard d beyond these two.
+# The two lib legs are the S2c rules that need no server — the slot name from LAZYVIEW_INSTANCE_ID,
+# the LSN text a Cursor holds, the flush point a keepalive may carry, the ALTER_REPLICATION_SLOT text
+# for an operator-configured slot, the statements this module may write, and the option list of
+# CREATE_REPLICATION_SLOT in the transport. `base` is the unit job that runs every lib test; `pgsrc`
+# is the step "postgres source code", which names each of them again — rule 5 fails if the step stops
+# naming one, the same gate #482 built for the transport's two tests.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -239,7 +259,10 @@ soak                soak_long                                       none the loc
 pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
 pgsrc_transport     pgsrc_transport_streams_a_commit_and_acks_it_to_the_server  pgsrc
 pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
-
+pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
+pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
+lib                 pgsrc::slot::tests::                              base pgsrc
+lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster
 otel_off_free       *                                               base cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
@@ -738,6 +761,11 @@ self_test() {
   #    module that stopped
   #    selecting `pgsrc` would silently un-run it -- rule 2 catches that from the legs, this pin
   #    catches it from the path map, which is the half a reviewer edits.
+  #    The next two pins are the S2c slot lifecycle (#57): tests/pgsrc_slot.rs is the only place the
+  #    lifecycle meets a real server -- create, pg_replication_slots, drop, and the failover flag the
+  #    HA rule of 2026-12-03 depends on -- and src/pgsrc/slot.rs is the code that suite proves, so
+  #    both must keep selecting the job that has a PostgreSQL source: narrowed to `base` alone, a
+  #    broken slot lifecycle would ship while integration-pgsrc stayed green.
   #    The next two pins are #491's compose gates (Fixes #489): scripts/ci-compose-pull.sh and
   #    scripts/ci-compose-require-up.sh stand in front of the first test step of the jobs that boot
   #    servers -- in this workflow 14 jobs pull their images through the first and 11 gate their
@@ -762,6 +790,8 @@ src/intset.rs            lts/groups/full   slow/groups/full
 src/dialect/postgres.rs  pg/pgall/full
 tests/pgsrc_transport.rs pgsrc/full
 src/pgsrc/transport.rs   pgsrc/full
+tests/pgsrc_slot.rs      pgsrc/full
+src/pgsrc/slot.rs        pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
 PINS

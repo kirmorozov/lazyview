@@ -1639,8 +1639,9 @@ struct Slot {
     /// stamped once per flush that left the view with nothing buffered, never per event. `0`:
     /// the view has applied nothing since this process started (see [`SourceClock::lag`]).
     applied_ts: u64,
-    /// #278 (D1): the follow-up `CREATE [UNIQUE|FULLTEXT] INDEX` statements of the definition,
-    /// as the parse of `definition` kept them — the desired index set of the view's tables.
+    /// #278 (D1): the follow-up index statements of the definition — either spelling, `CREATE
+    /// [UNIQUE|FULLTEXT] INDEX` or `ALTER TABLE … ADD [UNIQUE|FULLTEXT] INDEX|KEY` — as the parse
+    /// of `definition` kept them: the desired index set of the view's tables.
     decls: Vec<analyze::IndexDecl>,
     /// The hash the declarations were read at ([`analyze::decls_hash`]): a definition whose
     /// body did not change but whose declarations did is reconciled, never rebuilt (D6).
@@ -1664,6 +1665,12 @@ struct Slot {
     /// cross-check against the view). They are not declarations of the view; each is recorded as
     /// failed on every target like an index the target refused ([`Engine::record_idx_failures`]).
     decl_refused: Vec<analyze::RefusedDecl>,
+    /// #278 (owner 2026-12-03: "allow syntax … warnings"): the clauses of the definition this
+    /// build reads and ignores — `ADD PRIMARY KEY`, `ADD COLUMN`, a table option, an index option
+    /// it does not implement. Not declarations, not refusals: one WARN each, logged when the set
+    /// the view reads changes ([`Engine::note_ignored`]), so a definition that says the same thing
+    /// on every reload says it once.
+    decl_ignored: Vec<analyze::IgnoredClause>,
     /// #278 (owner 2026-12-02: "recording error and let view operate with degradation"): the
     /// declared indexes this view operates without, on every target, keyed by target and
     /// [`decl_fingerprint`]. Read back from `_lazyview_state.failed_indexes` at startup, so a
@@ -2648,6 +2655,21 @@ struct Engine {
     /// file/pos rules answer alone, which is how a position this server never wrote is caught by
     /// the server's own dump error instead of being resumed over.
     gtid_seed_unproven: bool,
+    /// The replay window of a run that resumed from a saved position (#393): the source's binlog
+    /// end, read once at the start. The run before this one saved its position only after a
+    /// flush had written every target, so it may have left the targets of one view at different
+    /// points of the changes this run replays — a crash or a takeover between two targets'
+    /// writes, or a target behind whose outage the saved position waited for. Until the saved
+    /// position passes this mark, a read of the materialized rows ([`Self::read_materialized`])
+    /// asks every target of the view, not the first one that answers: a target ahead no longer
+    /// holds the rows through which the replay must find what a target behind still owes.
+    /// Cleared by the save that passes it ([`Self::persist_position`]); `None` on a fresh start
+    /// and a rebuild, where no table is resumed.
+    replay_until: Option<Position>,
+    /// `(view table, target)`: targets whose materialized rows did not answer a read inside the
+    /// replay window. Only that target's own rows could name what the replay owes it, so it is
+    /// not written by that refresh and is owed the whole view ([`Self::note_refresh`]).
+    replay_unread: Vec<(String, String)>,
     /// The read node role probe (`mysql::read_node`) of the node behind `src`: `Some(true)`
     /// makes the commit-order fence row — a writer-side mechanism — skip; visibility is then
     /// the GTID wait or the snapshot position. `None` until probed on this connection.
@@ -4144,6 +4166,8 @@ impl Engine {
             executed_dirty: false,
             gtid_seed_hiw: None,
             gtid_seed_unproven: false,
+            replay_until: None,
+            replay_unread: Vec::new(),
             read_node: None,
             stream_by_gtid: false,
             xa_orphan_reconnect: false,
@@ -4343,6 +4367,14 @@ impl Engine {
                     );
                 }
             }
+        }
+        // #393: what the run before this one applied lies between the saved position and the
+        // binlog end read here — it held the lock this run has now taken, and a replaced instance
+        // starts no write once its lock is unproven — so until the saved position passes it, the
+        // targets of one view may stand at different points of the replay (`replay_until`). One
+        // read per start; a rebuild resumes no table and has nothing to reconcile.
+        if !rebuild_all {
+            e.replay_until = Some(binlog::current_position(&mut e.src).await?);
         }
         if !identity.is_empty() {
             meta::save_identity(&mut e.meta, &e.cfg.instance_id, &identity).await?;
@@ -5586,13 +5618,15 @@ impl Engine {
         // #278 (D1/D6): the declared index set rides with the slot, and the pass that converges
         // the view's tables to it is due at once — every live view is re-checked after a restart
         // (E5 (c), E6 (c)), and a view that declares nothing waits on nothing.
-        let decls: Vec<analyze::IndexDecl> = parsed
-            .as_ref()
-            .map(|p| p.decls.iter().filter_map(index_of).collect())
-            .unwrap_or_default();
+        let decls: Vec<analyze::IndexDecl> =
+            parsed.as_ref().map(|p| p.decls.clone()).unwrap_or_default();
         let decl_refused = parsed
             .as_ref()
             .map(|p| p.refused.clone())
+            .unwrap_or_default();
+        let decl_ignored = parsed
+            .as_ref()
+            .map(|p| p.ignored.clone())
             .unwrap_or_default();
         let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
         // A definition that does not parse (any more) keeps the name it had — in its own row, or
@@ -5627,6 +5661,9 @@ impl Engine {
             // table that is swapped in already carries them: nothing is owed yet.
             decl_pending: false,
             decl_refused,
+            // Their WARN is owed by [`Engine::note_ignored`] just below, once the slot (and its
+            // name) exists: a definition read for the first time says each of them once.
+            decl_ignored: Vec::new(),
             // Read back by `load_idx_records` at startup, before the first resume or build.
             idx_failed: Arc::default(),
             idx_unsaved: BTreeSet::new(),
@@ -5660,7 +5697,9 @@ impl Engine {
             stats: Default::default(),
             applied_ts: 0,
         });
-        self.slots.len() - 1
+        let idx = self.slots.len() - 1;
+        self.note_ignored(idx, decl_ignored);
+        idx
     }
 
     /// Whether another definition uses `name` (current, live, building or still retiring).
@@ -6257,6 +6296,7 @@ impl Engine {
             (self.cfg.write_batch_rows, self.cfg.write_batch_bytes),
             self.cfg.lock_wait_s,
             self.cfg.swap_lock_wait_s,
+            self.cfg.target_timeout,
             self.metrics.clone(),
             self.build_tx.clone(),
             self.build_slots.clone(),
@@ -6424,10 +6464,12 @@ impl Engine {
                         // not — a reconcile, never a rebuild.
                         if declared {
                             info!(view = %name, "declared index statements changed; reconciling the view's indexes online (no rebuild)");
+                            let (decls, refused, ignored) = index_decls(&def);
                             {
                                 let s = &mut self.slots[idx];
                                 s.definition = def.clone();
-                                (s.decls, s.decl_refused) = index_decls(&def);
+                                s.decls = decls;
+                                s.decl_refused = refused;
                                 // A changed declaration gets one new attempt (owner 2026-12-02);
                                 // the record is saved by the pass, not from here (see below).
                                 s.prune_idx_failed();
@@ -6449,6 +6491,9 @@ impl Engine {
                             // return (`lvt_idx_h5_eeynrh/engine-0.log`: `diag: reload ->
                             // set_state(building)` is the last line the engine ever wrote).
                             Self::forget_decl_owed(&mut self.slots[idx]);
+                            // Owner 2026-12-03: what this definition says that lazyview does not
+                            // do yet is logged once, here, and changes nothing else.
+                            self.note_ignored(idx, ignored);
                         }
                         if d.rebuild != self.slots[idx].rebuild_served
                             && self.slots[idx].rebuild_asked.is_none()
@@ -6467,6 +6512,7 @@ impl Engine {
                 None => self.new_slot(d),
             };
             let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
+            let (decls, refused, ignored) = index_decls(&def);
             let s = &mut self.slots[idx];
             if d.rebuild != s.rebuild_served && s.rebuild_asked.is_none() {
                 s.rebuild_asked = Some(self.boundary.to_position());
@@ -6478,7 +6524,8 @@ impl Engine {
             if s.decl_hash != decl_hash {
                 Self::forget_decl_owed(s);
             }
-            (s.decls, s.decl_refused) = index_decls(&def);
+            s.decls = decls;
+            s.decl_refused = refused;
             s.decl_hash = decl_hash;
             s.decl_due = Some(Instant::now());
             s.decl_fails = 0;
@@ -6496,6 +6543,10 @@ impl Engine {
                     s.name = p.name;
                 }
             }
+            // Owner 2026-12-03: the clauses this definition carries that lazyview reads and
+            // ignores — their one WARN each, on the read that says something the slot has not
+            // said yet.
+            self.note_ignored(idx, ignored);
             let Some(plan) = self.plan_slot(idx, d).await else {
                 continue;
             };
@@ -10587,6 +10638,24 @@ impl Engine {
         s.prune_idx_failed();
     }
 
+    /// #278 (owner 2026-12-03: "lets allow syntax to work so m2-cdc will be able to finish the job
+    /// earlier, just log warnings as 'not implemented yet'"): the clauses of a definition this
+    /// build reads and does not act on — `ADD PRIMARY KEY`, `ADD [COLUMN]`, a foreign key or check,
+    /// a dropped or modified column, a table option, an index option lazyview does not implement —
+    /// say so once each, on the read of the definition that says it. A reload that re-reads the same
+    /// text repeats nothing; a definition that gained or lost such a clause says the new thing.
+    /// Nothing else happens for them: no declaration, no failed record, no state-row write.
+    fn note_ignored(&mut self, idx: usize, ignored: Vec<analyze::IgnoredClause>) {
+        let s = &mut self.slots[idx];
+        if s.decl_ignored == ignored {
+            return;
+        }
+        for c in ignored.iter().filter(|c| !s.decl_ignored.contains(c)) {
+            warn!("{}", c.warning());
+        }
+        s.decl_ignored = ignored;
+    }
+
     /// #278 (owner 2026-12-01: "if we cant get index in first time, log error, forget about it";
     /// 2026-12-02: "recording error and let view operate with degradation"): the declarations
     /// `target` refused are recorded as failed there — one ERROR line each, the persisted record in
@@ -11958,6 +12027,7 @@ impl Engine {
                     (self.slots[i].def_id, n.generation),
                     self.cfg.lock_wait_s,
                     self.cfg.swap_lock_wait_s,
+                    self.cfg.target_timeout,
                     self.metrics.clone(),
                     self.leader_state.clone(),
                 ));
@@ -12707,6 +12777,7 @@ impl Engine {
                     .map(|(p, _)| (t.clone(), p))
             })
             .collect();
+        let unread = self.take_replay_unread(name);
         let s = &mut self.slots[i];
         if !s.idx_collided.is_empty() {
             s.idx_collided
@@ -12792,6 +12863,28 @@ impl Engine {
                     posted_all: false,
                 },
             );
+        }
+        // #393: a target whose rows did not answer inside the replay window owes what no key list
+        // can name — the run before may have left it behind the others, and only its own rows
+        // could say which units the replay still owes it. It is owed the whole view, the debt the
+        // bound's first stage hands a target ([`Self::lag_shed_to_build`]), paid by the same
+        // streamed catch-up build; it holds no key sets from here on.
+        let now = Instant::now();
+        for t in &unread {
+            if !owe_excluded_target(l, t, &RoundDebt::WholeView { posted: false }, &floor, now) {
+                continue;
+            }
+            if let Some(g) = l.lag.get_mut(t.as_str()) {
+                g.units = UnitSet::default();
+                g.partial.clear();
+                g.posted = UnitSet::default();
+                g.posted_partial = Vec::new();
+            }
+            warn!(view = %name, target = %t,
+                "this target's rows did not answer while the run replays changes the run before \
+                 it may have applied to the other targets only: which of its rows they touch only \
+                 its own rows can say, so it is owed the whole view, which the streamed catch-up \
+                 build fills");
         }
         // The kept keys change hands here, by the rule of [`hand_kept_keys`]: a target the bound
         // reported shed is handed nothing, and every other owed entry gets this refresh's sets both
@@ -13995,11 +14088,16 @@ impl Engine {
         self.derive_pending(plan, dirty).await?;
         let mut units = dirty.units.clone();
         let rebuild = dirty.rebuild;
+        // The targets the lookups read (#393): `targets`, or every target of the view inside the
+        // replay window of a resumed run. Which of them did not answer is this attempt's alone.
+        self.forget_replay_unread(table);
+        let wider = self.replay_consult(table, targets);
+        let consult = wider.as_deref().unwrap_or(targets);
         self.lookups(
             plan,
             layout,
             &dirty.images,
-            (targets, table),
+            (consult, table),
             (recent, since),
             &mut units,
         )
@@ -14008,7 +14106,7 @@ impl Engine {
             plan,
             layout,
             (&dirty.marks, &dirty.holds),
-            (targets, table),
+            (consult, table),
             &mut units,
         )
         .await?;
@@ -14016,10 +14114,11 @@ impl Engine {
             plan,
             layout,
             &dirty.name_pending,
-            (targets, table),
+            (consult, table),
             &mut units,
         )
         .await?;
+        failed.extend(self.replay_unread_failed(table, targets));
         work.ids_resolved = (units.len() - resolve.0) as u64;
         work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
         let partial = dirty.partial.clone();
@@ -14134,11 +14233,15 @@ impl Engine {
             self.derive_pending(plan, dirty).await?;
             p.rebuild |= dirty.rebuild;
             let mut units = dirty.units.clone();
+            // The targets the lookups read (#393): see the same lines in `refresh`.
+            self.forget_replay_unread(table);
+            let wider = self.replay_consult(table, targets);
+            let consult = wider.as_deref().unwrap_or(targets);
             self.lookups(
                 plan,
                 layout,
                 &dirty.images,
-                (targets, table),
+                (consult, table),
                 (recent, since),
                 &mut units,
             )
@@ -14147,7 +14250,7 @@ impl Engine {
                 plan,
                 layout,
                 (&dirty.marks, &dirty.holds),
-                (targets, table),
+                (consult, table),
                 &mut units,
             )
             .await?;
@@ -14155,10 +14258,11 @@ impl Engine {
                 plan,
                 layout,
                 &dirty.name_pending,
-                (targets, table),
+                (consult, table),
                 &mut units,
             )
             .await?;
+            p.failed.extend(self.replay_unread_failed(table, targets));
             p.work.ids_resolved = (units.len() - resolve.0) as u64;
             p.work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
             p.partial = dirty.partial.clone();
@@ -14170,6 +14274,10 @@ impl Engine {
         }
         let mut jobs = Vec::new();
         for t in targets {
+            // Failed before the run: a target the replay window could not read (#393).
+            if p.failed.iter().any(|(f, _)| f == t) {
+                continue;
+            }
             if connect {
                 if let Err(e) = self.target_conn(t).await {
                     p.failed.push((t.clone(), e.context(format!("target {t}"))));
@@ -15056,6 +15164,17 @@ impl Engine {
     /// first target of `targets` that answers, `source` first (they hold the same rows). Each
     /// family renders the statement for its own target: the same read, no MySQL-only path
     /// (M-02). One statement per chunk of the lookup, never per row.
+    ///
+    /// Inside the replay window of a resumed run (`replay_until`, #393) the targets may NOT hold
+    /// the same rows: a flush that wrote `source` and then lost the process before `t1` was
+    /// written is replayed with `source` already past the change, so `source` alone no longer
+    /// names the units `t1` still owes (a deleted row reached through a lineage alias: no source
+    /// row holds it, and only `t1`'s materialized rows still do). There every target in
+    /// `targets` is read and the rows are put together — the units are a set, so a row two
+    /// targets hold counts once. A target that does not answer is remembered in
+    /// `replay_unread` (its refresh owes it the whole view); one that answers with a server error
+    /// fails the read as before. The extra reads are the window's alone: one per target per
+    /// chunk of a lookup, after a restart, never per binlog event.
     async fn read_materialized(
         &mut self,
         targets: &[String],
@@ -15063,8 +15182,12 @@ impl Engine {
         layout: &Layout,
         filter: target::MvFilter<'_>,
     ) -> Result<Vec<Vec<Value>>> {
+        // A live version's table only: a new version's shadow table was built by this run on
+        // every target, so its targets cannot have been left apart.
+        let every = self.replay_live(table).is_some();
         let mut order: Vec<&String> = targets.iter().filter(|t| *t == SOURCE_TARGET).collect();
         order.extend(targets.iter().filter(|t| *t != SOURCE_TARGET));
+        let mut got: Option<Vec<Vec<Value>>> = None;
         let mut last = None;
         for t in order {
             let ts = self.targets[t.as_str()].schema.clone();
@@ -15085,20 +15208,106 @@ impl Engine {
             };
             Metrics::add(&self.metrics.mv_queries, 1);
             match r {
-                Ok(rows) => return Ok(rows),
+                Ok(rows) if !every => return Ok(rows),
+                Ok(rows) => match got.as_mut() {
+                    Some(all) => all.extend(rows),
+                    None => got = Some(rows),
+                },
                 Err(e) if server_code(&e).is_some() && !binlog::is_transient(&e) => {
                     return Err(e.context(format!("reading the materialized table on target {t}")))
                 }
                 Err(e) => {
-                    // Unreachable or timed out: the next target holds the same rows.
+                    // Unreachable or timed out: the next target holds the same rows — except
+                    // inside the replay window, where this target's rows are its own to answer.
                     self.targets.get_mut(t.as_str()).unwrap().conn = None;
+                    if every && !self.replay_unread.iter().any(|(v, x)| v == table && x == t) {
+                        self.replay_unread.push((table.to_string(), t.clone()));
+                    }
                     last = Some(e);
                 }
             }
         }
-        Err(last
-            .unwrap_or_else(|| anyhow!("no target"))
-            .context("reading the materialized table: no target answered"))
+        got.ok_or_else(|| {
+            last.unwrap_or_else(|| anyhow!("no target"))
+                .context("reading the materialized table: no target answered")
+        })
+    }
+
+    /// The targets a refresh of `table` reads the materialized rows of (#393): the ones it writes,
+    /// and — inside the replay window only — every other target of the live version that is
+    /// behind and still owed keys. A target behind resolves nothing of its own while the window
+    /// is closed: the targets that are written hold the rows it is owed through (it was handed
+    /// every unit of every refresh it missed, `hand_kept_keys`). In the window it may hold rows
+    /// no target written now holds, so it is asked too. One owed the whole view, or released,
+    /// has nothing to answer for. `None` (the usual case): read `targets`, no allocation.
+    fn replay_consult(&self, table: &str, targets: &[String]) -> Option<Vec<String>> {
+        let l = self.replay_live(table)?;
+        let extra = l.targets.iter().filter(|t| {
+            !targets.contains(t) && !l.lag.get(t.as_str()).is_some_and(|g| g.all || g.shed)
+        });
+        let mut all = targets.to_vec();
+        all.extend(extra.cloned());
+        Some(all)
+    }
+
+    /// The live version whose table is `table`, while the replay window of a resumed run is open
+    /// (#393); `None` outside it at the cost of one branch. In the window: one scan of the slots
+    /// per read of the materialized rows.
+    fn replay_live(&self, table: &str) -> Option<&Version> {
+        self.replay_until.as_ref()?;
+        self.slots
+            .iter()
+            .filter_map(|s| s.live.as_ref())
+            .find(|l| l.name == table)
+    }
+
+    /// The targets of this refresh of `table` that did not answer a materialized read inside the
+    /// replay window (#393), as targets the refresh failed on before writing: it writes them
+    /// nothing, and [`Self::note_refresh`] owes them the whole view. Empty outside the window.
+    fn replay_unread_failed(
+        &self,
+        table: &str,
+        targets: &[String],
+    ) -> Vec<(String, anyhow::Error)> {
+        self.replay_unread
+            .iter()
+            .filter(|(v, t)| v == table && targets.contains(t))
+            .map(|(_, t)| {
+                let e = anyhow!(
+                    "target {t}: its rows of `{table}` did not answer while this run replays \
+                     changes the run before it may have applied to other targets only; it is \
+                     written nothing now and is owed the whole view"
+                );
+                (t.clone(), e)
+            })
+            .collect()
+    }
+
+    /// Forgets which targets of `table` did not answer an earlier attempt of its refresh: an
+    /// attempt that failed before [`Self::note_refresh`] leaves them, and only the attempt about to
+    /// read decides what a target owes (#393). Nothing to do outside the replay window.
+    fn forget_replay_unread(&mut self, table: &str) {
+        if !self.replay_unread.is_empty() {
+            self.replay_unread.retain(|(v, _)| v != table);
+        }
+    }
+
+    /// Takes the targets of `table` that did not answer a materialized read inside the replay
+    /// window (`replay_unread`, #393).
+    fn take_replay_unread(&mut self, table: &str) -> Vec<String> {
+        if self.replay_unread.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.replay_unread.retain(|(v, t)| {
+            if v == table {
+                out.push(t.clone());
+                false
+            } else {
+                true
+            }
+        });
+        out
     }
 
     /// Looks up the units of the rows obtained by replacing every alias in `parts` by its images
@@ -15438,6 +15647,15 @@ impl Engine {
             |id| self.dedup.pinned(id),
             unresolved.as_ref(),
         );
+        // #393: the replay window closes once nothing before its mark is pending anywhere — every
+        // change the run before may have left on one target and not another is applied to all of
+        // them, or held for a target behind as keys resolved on every target. From here the
+        // targets a refresh writes hold the same rows again, and one of them answers for all.
+        if self.replay_until.as_ref().is_some_and(|u| pos >= *u) {
+            self.replay_until = None;
+            self.replay_unread.clear();
+            debug!(position = %pos, "replay window closed: the targets of every view hold the same rows again");
+        }
         // Nothing has anything to store: the position the row holds did not move since the last time
         // the reader was allowed to claim it (`persist_needed`, so a run that read nothing of its own
         // writes nothing), the cursor column already carries the set this run has (`set_pending`,
@@ -15847,21 +16065,19 @@ async fn run_pending(sup: &Supervisor, p: &mut PendingRefresh) -> Result<supervi
 /// The index declarations of a definition script, in the order written (#278, D1): what the
 /// reconcile pass converges the view's tables to, and what a build creates on its shadow table —
 /// beside the follow-up statements the view refuses (owner 2026-12-01: each is recorded as failed
-/// and forgotten, the view is maintained without it). A script whose view statement does not
-/// parse declares nothing: the view itself is in error.
-fn index_decls(def: &str) -> (Vec<analyze::IndexDecl>, Vec<analyze::RefusedDecl>) {
+/// and forgotten, the view is maintained without it) and the clauses it reads and ignores (owner
+/// 2026-12-03: each is one `not implemented yet` WARN, nothing more). A script whose view statement
+/// does not parse declares nothing: the view itself is in error.
+fn index_decls(
+    def: &str,
+) -> (
+    Vec<analyze::IndexDecl>,
+    Vec<analyze::RefusedDecl>,
+    Vec<analyze::IgnoredClause>,
+) {
     match analyze::parse_definition(def) {
-        Ok(p) => (p.decls.iter().filter_map(index_of).collect(), p.refused),
-        Err(_) => (Vec::new(), Vec::new()),
-    }
-}
-
-/// The index of one follow-up statement; a declared generated column is not one (its rendering
-/// is #332's).
-fn index_of(d: &analyze::Decl) -> Option<analyze::IndexDecl> {
-    match d {
-        analyze::Decl::Index(i) => Some(i.clone()),
-        analyze::Decl::Column(_) => None,
+        Ok(p) => (p.decls, p.refused, p.ignored),
+        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
     }
 }
 
@@ -16196,7 +16412,9 @@ fn stmt_dml_gate(slot: &mut (Option<Instant>, u64), now: Instant) -> Option<u64>
 /// Swaps the shadow tables of a routine rebuild or a first build in, off the binlog loop (see
 /// `finish_next`); `Some(marker)`: first check that no table lazyview did not create appeared
 /// under the view's name. A target where that fails is left to the engine, which checks again
-/// and retries it as for any build.
+/// and retries it as for any build. A target that stops answering is not: the swap runs for as long
+/// as the target answers a connect of its own ([`target::while_answering`]), and a
+/// silent target is this report's failure, as in the build task (#379).
 async fn swap_task(
     targets: Vec<(String, target::Opts, String, target::Kind, Option<String>)>,
     name: String,
@@ -16205,11 +16423,15 @@ async fn swap_task(
     (def_id, generation): (u64, u64),
     lock_wait_s: u64,
     swap_lock_wait_s: u64,
+    target_timeout: Duration,
     metrics: Arc<Metrics>,
     leader: watch::Receiver<LeaderState>,
 ) {
     let mut swapped = Vec::new();
     let mut lock_wait = Vec::new();
+    // Targets that did not answer within their bound (#379): this report's failures, as in the
+    // build task, rather than swaps handed to the binlog loop to wait on again.
+    let mut failed = Vec::new();
     for (t, opts, schema, kind, check) in targets {
         let r = async {
             // The swap renames a table on a target, which is a write: it asks the one leadership
@@ -16230,29 +16452,35 @@ async fn swap_task(
                 Ok(r) => r?,
                 Err(_) => bail!("connecting to target {t}: timed out"),
             };
-            if let Some(marker) = &check {
-                if foreign_table(&mut c, &schema, &name, marker).await {
-                    let _ = c.disconnect().await;
-                    bail!("a table `{name}` appeared during the build");
-                }
-            }
             // A reader holding the old table's metadata lock: the swap waits for it only its
             // own operator setting, `swap_lock_wait_s`, a bounded number of tries
             // (Policy::SWAP, N-01); the "already swapped" check makes a repeat a no-op (no
             // second loop here). A lock-wait failure is remembered so the binlog loop never
             // retries this target (N-02): it is left to the next rebuild.
-            let r = target::swap(
-                &mut c,
-                kind,
-                &schema,
-                &name,
-                swap_lock_wait_s,
-                lock_wait_s,
-                false,
-                &metrics,
-            )
+            let r = target::while_answering(&opts, kind, target_timeout, &metrics, async {
+                if let Some(marker) = &check {
+                    if foreign_table(&mut c, &schema, &name, marker).await {
+                        bail!("a table `{name}` appeared during the build");
+                    }
+                }
+                let m = &metrics;
+                target::swap(
+                    &mut c,
+                    kind,
+                    &schema,
+                    &name,
+                    swap_lock_wait_s,
+                    lock_wait_s,
+                    false,
+                    m,
+                )
+                .await
+            })
             .await;
-            let _ = c.disconnect().await;
+            // A statement that got no answer may still be on the connection: dropped, not closed.
+            if !r.as_ref().is_err_and(supervisor::timed_out) {
+                let _ = supervisor::within(target_timeout, c.disconnect()).await;
+            }
             r
         }
         .await;
@@ -16262,15 +16490,24 @@ async fn swap_task(
                 debug!(view = %name, target = %t, "the swap's lock wait timed out; left to the next rebuild");
                 lock_wait.push(t);
             }
+            Err(e) if supervisor::timed_out(&e) => {
+                let e = e.context(format!(
+                    "swapping the shadow table on target {t}: no answer"
+                ));
+                failed.push((t, e));
+            }
             Err(e) => debug!(view = %name, target = %t, "swap left to the engine: {e:#}"),
         }
+    }
+    for (t, e) in &failed {
+        warn!(view = %name, target = %t, "swap failed on this target: {e:#}");
     }
     let _ = tx.send(BuildDone {
         def_id,
         generation,
         result: Ok(Built {
             layout,
-            failed: Vec::new(),
+            failed,
             swapped,
             lock_wait,
             cache: cascade::Cache::default(),
@@ -16286,12 +16523,17 @@ async fn foreign_table(c: &mut target::Conn, schema: &str, name: &str, marker: &
         && c.table_marker(schema, name).await.ok().flatten().as_deref() != Some(marker)
 }
 
-/// Connects to a build target, runs its ownership checks and creates the shadow table.
+/// Connects to a build target, runs its ownership checks and creates the shadow table. The connect
+/// has its own bound. The statements after it run for as long as the target answers a connect of
+/// its own, asked every `bound` (`LAZYVIEW_TARGET_TIMEOUT_MS`, [`target::while_answering`]). Their
+/// DDL may wait for a metadata lock, so a fixed bound would give up on a target that is only busy.
+/// A target that stops answering here fails this build alone (#379).
 async fn prepare_target(
     spec: &BuildSpec,
     name: &str,
     layout: &Layout,
     (batch_rows, batch_bytes): (usize, usize),
+    bound: Duration,
     metrics: &Metrics,
 ) -> Result<(target::Conn, mv::WriteOpts, target::ServerInfo)> {
     let (t, ts) = (&spec.target, &spec.schema);
@@ -16309,49 +16551,57 @@ async fn prepare_target(
         Ok(r) => r.with_context(|| format!("connecting to target {t}"))?,
         Err(_) => bail!("connecting to target {t}: timed out"),
     };
-    // The batch limits come from the family's own connection (engine.rs:2232's pattern): the
-    // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5). The same read of
-    // `@@version` gives this connection its product answer, which is what the shadow table's DDL is
-    // built from (#332: one product answer per connection, asked once).
-    let (w, srv) = match &mut c {
-        target::Conn::Mysql(mc) => {
-            target::write_opts_with(
-                mc,
-                spec.kind,
-                batch_rows,
-                batch_bytes,
-                metrics,
-                spec.srv.claimed(),
-            )
-            .await
+    let prepared = async {
+        // The batch limits come from the family's own connection (engine.rs:2232's pattern): the
+        // MySQL `max_packet/2` cap or PostgreSQL's rows-and-bytes-only batching (T1.5). The same read
+        // of `@@version` gives this connection its product answer, which is what the shadow table's
+        // DDL is built from (#332: one product answer per connection, asked once).
+        let (w, srv) = match &mut c {
+            target::Conn::Mysql(mc) => {
+                target::write_opts_with(
+                    mc,
+                    spec.kind,
+                    batch_rows,
+                    batch_bytes,
+                    metrics,
+                    spec.srv.claimed(),
+                )
+                .await
+            }
+            target::Conn::Postgres(pc) => pc
+                .write_opts(spec.kind, batch_rows, batch_bytes)
+                .await
+                .map(|w| (w, target::ServerInfo::Postgres)),
         }
-        target::Conn::Postgres(pc) => pc
-            .write_opts(spec.kind, batch_rows, batch_bytes)
-            .await
-            .map(|w| (w, target::ServerInfo::Postgres)),
-    }
-    .with_context(|| format!("target {t}"))?;
-    let ours = |m: Option<String>| m.as_deref() == Some(spec.marker.as_str());
-    if spec.check_side {
-        for side in [target::shadow_name(name), target::old_name(name)] {
-            if c.table_kind(ts, &side).await?.is_some() && !ours(c.table_marker(ts, &side).await?) {
-                bail!("refusing to build `{name}`: table `{ts}`.`{side}` on target {t} exists and was not created by lazyview for this view");
+        .with_context(|| format!("target {t}"))?;
+        let ours = |m: Option<String>| m.as_deref() == Some(spec.marker.as_str());
+        if spec.check_side {
+            for side in [target::shadow_name(name), target::old_name(name)] {
+                if c.table_kind(ts, &side).await?.is_some()
+                    && !ours(c.table_marker(ts, &side).await?)
+                {
+                    bail!("refusing to build `{name}`: table `{ts}`.`{side}` on target {t} exists and was not created by lazyview for this view");
+                }
             }
         }
-    }
-    if spec.check_table {
-        if let Some(k) = c.table_kind(ts, name).await? {
-            if !ours(c.table_marker(ts, name).await?) {
-                bail!(
-                    "refusing to replace existing {} `{ts}`.`{name}` on target {t} that lazyview does not manage",
-                    k.to_lowercase()
-                );
+        if spec.check_table {
+            if let Some(k) = c.table_kind(ts, name).await? {
+                if !ours(c.table_marker(ts, name).await?) {
+                    bail!(
+                        "refusing to replace existing {} `{ts}`.`{name}` on target {t} that lazyview does not manage",
+                        k.to_lowercase()
+                    );
+                }
             }
         }
-    }
-    target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
+        target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
+            .await
+            .with_context(|| format!("creating the shadow table on target {t}"))?;
+        Ok((w, srv))
+    };
+    let (w, srv) = target::while_answering(&spec.opts, spec.kind, bound, metrics, prepared)
         .await
-        .with_context(|| format!("creating the shadow table on target {t}"))?;
+        .with_context(|| format!("preparing the build on target {t}"))?;
     // #278 (D6, owner 2026-12-01): the declared indexes are NOT built here. They arrive on the
     // filled shadow table in `build_task`, where a UNIQUE the rows do not allow is the server's
     // refusal of that one index rather than a fill that dies on its first duplicate row. This
@@ -16382,6 +16632,13 @@ async fn seed_cache(conn: &mut Conn, plan: &ViewPlan) -> Result<cascade::Cache> 
     Ok(cache)
 }
 
+/// No statement on a target can hold the task forever (#379). The task's report is what ends the
+/// version, and nothing else does. So every statement after a target's connect runs for as long as
+/// the target answers: every `target_timeout`, a connect of its own must get through within the
+/// engine's connect bound ([`target::while_answering`]). A slow target is waited for, because
+/// failing its build only starts it again from the first row. A silent target is this build's
+/// failure alone, like a target whose INSERT failed (#439), and the report goes out for the rest.
+/// Its connection is dropped, never used again.
 async fn build_task(
     src_opts: Opts,
     src_schema: String,
@@ -16391,6 +16648,7 @@ async fn build_task(
     batch: (usize, usize),
     lock_wait_s: u64,
     swap_lock_wait_s: u64,
+    target_timeout: Duration,
     metrics: Arc<Metrics>,
     tx: mpsc::UnboundedSender<BuildDone>,
     slots: Arc<tokio::sync::Semaphore>,
@@ -16467,22 +16725,35 @@ async fn build_task(
                 ));
                 continue;
             }
-            match prepare_target(spec, &name, &layout, batch, &metrics).await {
+            match prepare_target(spec, &name, &layout, batch, target_timeout, &metrics).await {
                 Ok((c, w, srv)) => conns.push((c, spec.schema.clone(), w, spec, srv)),
                 Err(e) => failed.push((spec.target.clone(), e)),
             }
         }
         if !conns.is_empty() {
             let mut bt: Vec<BuildTarget> = Vec::new();
-            for (c, s, w, _, _) in conns.iter_mut() {
+            for (c, s, w, spec, _) in conns.iter_mut() {
+                let spec: &BuildSpec = spec;
                 bt.push(BuildTarget {
                     conn: c,
                     schema: s.clone(),
                     write: *w,
+                    opts: &spec.opts,
+                    kind: spec.kind,
                 });
             }
-            let filled =
-                mv::fill(&mut src, &plan, &layout, &mut bt, &name, batch.0, &metrics, &hold).await?;
+            let filled = mv::fill(
+                &mut src,
+                &plan,
+                &layout,
+                &mut bt,
+                &name,
+                batch.0,
+                target_timeout,
+                &metrics,
+                &hold,
+            )
+            .await?;
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
             // #278 (D6, owner 2026-12-01): the declared indexes are built on the filled shadow
@@ -16494,23 +16765,26 @@ async fn build_task(
             // duplicate row. Cost: one CREATE INDEX per declared index per build. The gate and the
             // statements read THIS connection's product answer, not the DSN's claim (#332).
             let mut gone = Vec::new();
+            let shadow = target::shadow_name(&name);
             for (k, (c, ts, _, spec, srv)) in conns.iter_mut().enumerate() {
                 if filled.failed.iter().any(|(f, _)| *f == k) {
                     continue;
                 }
-                match target::decls::apply_shadow(
+                // An index statement takes longer the more rows there are: it runs while the target
+                // answers (#379).
+                let (opts, kind, m) = (&spec.opts, spec.kind, &*metrics);
+                let declared = target::decls::apply_shadow(
                     c,
                     srv,
                     ts,
-                    &target::shadow_name(&name),
+                    &shadow,
                     &name,
                     &layout,
                     &spec.decls,
                     &metrics,
                     &spec.naming,
-                )
-                .await
-                {
+                );
+                match target::while_answering(opts, kind, target_timeout, m, declared).await {
                     Ok(r) => refused.extend(r.into_iter().map(|r| (spec.target.clone(), r))),
                     Err(e) => gone.push((
                         k,
@@ -16540,10 +16814,13 @@ async fn build_task(
             }
         }
         // `swap`: swap the shadow tables in right away. A target where that fails is left to
-        // the engine, which swaps (and retries) the rest as for any build.
+        // the engine, which swaps (and retries) the rest as for any build. A target that stops
+        // answering has failed this build: the swap is not handed to the binlog loop, which would
+        // wait on it again (#379).
         let mut swapped = Vec::new();
         let mut lock_wait = Vec::new();
-        for (c, ts, _, spec, _) in conns.iter_mut() {
+        let mut silent = Vec::new();
+        for (k, (c, ts, _, spec, _)) in conns.iter_mut().enumerate() {
             if !swap || leader_holds(&leader) {
                 // The same gate as the swap task and the loop's tail (ruling 2, A-06): the rename a
                 // swap performs is a write to a target, and an instance that cannot prove the lock
@@ -16555,12 +16832,22 @@ async fn build_task(
                 }
                 break;
             }
-            if spec.check_table && foreign_table(c, ts, &name, &spec.marker).await {
-                debug!(view = %name, target = %spec.target, "swap left to the engine: a table appeared during the build");
-                continue;
-            }
-            match target::swap(c, spec.kind, ts, &name, swap_lock_wait_s, lock_wait_s, false, &metrics).await {
-                Ok(()) => swapped.push(spec.target.clone()),
+            let (opts, kind, m) = (&spec.opts, spec.kind, &*metrics);
+            let r = target::while_answering(opts, kind, target_timeout, m, async {
+                if spec.check_table && foreign_table(c, ts, &name, &spec.marker).await {
+                    return Ok(false);
+                }
+                let m = &metrics;
+                target::swap(c, spec.kind, ts, &name, swap_lock_wait_s, lock_wait_s, false, m)
+                    .await
+                    .map(|()| true)
+            })
+            .await;
+            match r {
+                Ok(true) => swapped.push(spec.target.clone()),
+                Ok(false) => {
+                    debug!(view = %name, target = %spec.target, "swap left to the engine: a table appeared during the build")
+                }
                 Err(e) if target::is_lock_wait_timeout(&e) => {
                     // The swap's own lock wait ran out (off the binlog loop, bounded):
                     // remember the target so the loop does not retry it (N-02); the engine
@@ -16568,13 +16855,28 @@ async fn build_task(
                     debug!(view = %name, target = %spec.target, "the swap's lock wait timed out; left to the next rebuild");
                     lock_wait.push(spec.target.clone());
                 }
+                Err(e) if supervisor::timed_out(&e) => {
+                    silent.push(k);
+                    failed.push((
+                        spec.target.clone(),
+                        e.context(format!(
+                            "swapping the shadow table on target {}: no answer",
+                            spec.target
+                        )),
+                    ));
+                }
                 Err(e) => {
                     debug!(view = %name, target = %spec.target, "swap left to the engine: {e:#}")
                 }
             }
         }
-        for (c, _, _, _, _) in conns {
-            let _ = c.disconnect().await;
+        // A connection whose statement got no answer is dropped, never asked to say goodbye: its
+        // QUIT would wait behind that statement. The others close politely, within the target's
+        // bound.
+        for (k, (c, _, _, _, _)) in conns.into_iter().enumerate() {
+            if !silent.contains(&k) {
+                let _ = supervisor::within(target_timeout, c.disconnect()).await;
+            }
         }
         if let Some(c) = ctrl {
             let _ = c.disconnect().await;
@@ -19362,6 +19664,7 @@ mod tests {
             decl_fails: 0,
             decl_pending: false,
             decl_refused: Vec::new(),
+            decl_ignored: Vec::new(),
             idx_failed: Arc::default(),
             idx_unsaved: BTreeSet::new(),
             idx_collided: BTreeSet::new(),

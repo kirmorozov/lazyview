@@ -467,6 +467,41 @@ fn refusal(def: &str) -> String {
     }
 }
 
+/// (c) probe for the clauses lazyview reads and ignores (owner 2026-12-03): the WARN each of them
+/// earns, one line each, in the order the script writes them. A clause that is not in
+/// `ParsedDef::ignored` — because it is a declaration, or because the parser refused it — is not
+/// here, which is what makes "ignored, with one warning" distinguishable from "applied" and from
+/// "refused".
+fn warnings(def: &str) -> Vec<String> {
+    match crate::analyze::parse_definition(def) {
+        Ok(p) => p.ignored.iter().map(|i| i.warning()).collect(),
+        Err(e) => panic!("the definition must parse: {def}\n  {e:#}"),
+    }
+}
+
+/// (c) probe: the declared index set the parse kept, rendered `name|cols|unique|fulltext` so a
+/// test can compare two spellings of the same index and say plainly that they are the same. The
+/// ACCEPTED set — `ParsedDef::decls`, what the engine converges the table to — not the raw grammar
+/// output: a declaration the cross-checks refuse (E3, E10) declares nothing.
+fn declared(def: &str) -> Vec<String> {
+    match crate::analyze::parse_definition(def) {
+        Ok(p) => p
+            .decls
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}|{}|{}|{}",
+                    d.name,
+                    d.cols.join(","),
+                    d.unique,
+                    d.fulltext
+                )
+            })
+            .collect(),
+        Err(e) => panic!("the definition must parse: {def}\n  {e:#}"),
+    }
+}
+
 /// `hay` mentions `needle` (case-insensitively).
 fn mentions(hay: &str, needle: &str) -> bool {
     hay.to_ascii_lowercase()
@@ -705,60 +740,586 @@ fn a_declaration_after_a_semicolon_keeps_the_view() {
     );
 }
 
-/// E8 (a)→(c): the unsupported index forms are refused at PARSE, each error naming the statement
-/// and the offending construct, and nothing of them reaching the target. The rule is the same on
-/// every flavor ("MySQL 8.0 *would* accept the functional index while MariaDB would not"): reject
-/// all of these at parse everywhere, so one definition means one thing.
+/// E8 (a)→(c) as the owner re-ruled it on 2026-12-03 ("allow syntax … warnings"; "then we should
+/// support reading alter table statement"): an index OPTION lazyview does not implement is read
+/// and ignored, and the index IS built from its name, its kind and its columns — one WARN per
+/// option, no failed record. The old behavior (refuse the whole statement at parse) made a dump
+/// that MySQL wrote lose its index for nothing.
 ///
-/// The seam that answers it now: `parse_decl` (src/analyze/decls.rs) is the only place these
-/// statements are read, and it names the construct it refused.
+/// What is left of E8's (c) for these forms: the statement still has to *mean* one index, so the
+/// three constructs that change which index it is are handled by
+/// [`skips_an_index_lazyview_cannot_mean`] and the text the parser cannot read at all by
+/// [`rejects_unterminated_or_trailing_garbage_index`].
+///
+/// The seam that answers it now: `index_body`/`index_options` (src/analyze/decls.rs) collect each
+/// of these as one [`crate::analyze::IgnoredClause`] and keep the declaration.
 #[test]
-fn rejects_expression_prefix_and_method_index() {
-    for (what, decl) in [
-        (
-            "expression (functional) index",
-            "CREATE INDEX i_up ON item_totals ((UPPER(total)))",
-        ),
+fn ignores_unimplemented_index_options() {
+    for (what, decl, needle) in [
         (
             "prefix length",
             "CREATE INDEX i_pre ON item_totals (total(4))",
+            "a prefix length total(4)",
         ),
         (
             "USING method clause",
             "CREATE INDEX i_h ON item_totals (total) USING HASH",
+            "USING HASH",
         ),
         (
             "WITH storage options",
             "CREATE INDEX i_o ON item_totals (total) WITH (fillfactor=70)",
+            "WITH storage options",
         ),
         (
-            "SPATIAL index",
-            "CREATE SPATIAL INDEX i_sp ON item_totals (total)",
+            "index COMMENT",
+            "CREATE INDEX i_c ON item_totals (total) COMMENT 'by hand'",
+            "an index COMMENT",
+        ),
+        (
+            "ALGORITHM clause",
+            "CREATE INDEX i_a ON item_totals (total) ALGORITHM=INPLACE",
+            "ALGORITHM=INPLACE",
+        ),
+        (
+            "LOCK clause",
+            "CREATE INDEX i_l ON item_totals (total) LOCK=NONE",
+            "LOCK=NONE",
+        ),
+        (
+            "INVISIBLE index",
+            "CREATE INDEX i_i ON item_totals (total) INVISIBLE",
+            "INVISIBLE",
+        ),
+        (
+            "KEY_BLOCK_SIZE",
+            "CREATE INDEX i_k ON item_totals (total) KEY_BLOCK_SIZE=16",
+            "KEY_BLOCK_SIZE",
+        ),
+        (
+            "per-column sort order",
+            "CREATE INDEX i_d ON item_totals (total DESC, owner_id)",
+            "a DESC sort order",
+        ),
+        // The same option on the `ALTER TABLE … ADD INDEX` spelling, which reads one grammar.
+        (
+            "USING on the ALTER spelling",
+            "ALTER TABLE item_totals ADD INDEX i_h (total) USING BTREE",
+            "USING BTREE",
+        ),
+    ] {
+        let def = script("item_totals", SEL_TOTALS, &[decl]);
+        assert!(
+            refusal(&def).is_empty(),
+            "E8 (c) as re-ruled: `{decl}` must be accepted and ignored, it was refused: {}",
+            refusal(&def)
+        );
+        // The index itself survives, name, kind and columns intact: `i_d` still indexes both
+        // columns, `i_pre` still indexes `total` (whole, which is what the budget check of the
+        // target then answers for — #469's record).
+        // The index's own name: the word after the INDEX/KEY keyword of the clause.
+        let name = decl
+            .split_whitespace()
+            .skip_while(|w| !(w.eq_ignore_ascii_case("INDEX") || w.eq_ignore_ascii_case("KEY")))
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            mentions(&declared(&def).join(" "), name),
+            "E8 (c): the option of `{decl}` must not cost the index itself: {:?}",
+            declared(&def)
+        );
+        let w = warnings(&def);
+        assert!(
+            w.iter().any(|x| mentions(x, needle)),
+            "E8 (c): `{decl}` must warn about {what} (`{needle}`); it says {w:?}"
+        );
+        assert!(
+            w.iter()
+                .all(|x| mentions(x, "not implemented yet") && mentions(x, "is ignored")),
+            "E8 (c): every ignored option is a `not implemented yet … is ignored` WARN: {w:?}"
+        );
+        assert!(
+            w.iter().any(|x| mentions(x, name)),
+            "E8 (c): the option's WARN must name the index it was ignored on (`{name}`): {w:?}"
+        );
+    }
+    // One WARN per option, not one per statement: this statement carries five of them.
+    let five = script(
+        "item_totals",
+        SEL_TOTALS,
+        &["CREATE INDEX i_all ON item_totals (total(4) DESC) USING HASH COMMENT 'x' INVISIBLE"],
+    );
+    assert_eq!(
+        warnings(&five).len(),
+        5,
+        "one WARN per ignored option of `{five}`"
+    );
+    assert_eq!(
+        declared(&five),
+        vec!["i_all|total|false|false"],
+        "the options change nothing of the index lazyview builds"
+    );
+}
+
+/// E8 (c) with the owner's ruling of 2026-12-03 applied: an index lazyview *cannot mean* — a
+/// functional index, a partial index, a SPATIAL one — is not built under a different meaning. The
+/// one index is skipped with one WARN, and a skip is not a failure: no refused declaration, so no
+/// failed record and no ERROR (owner 2026-12-03: "skip that one index with one WARN (no failed
+/// record)"). The rest of the script is untouched.
+#[test]
+fn skips_an_index_lazyview_cannot_mean() {
+    for (what, decl, needle) in [
+        (
+            "expression (functional) index",
+            "CREATE INDEX i_up ON item_totals ((UPPER(total)))",
+            "functional",
         ),
         (
             "partial-index WHERE clause",
             "CREATE INDEX i_e ON item_totals (total) WHERE total > 0",
+            "WHERE",
         ),
+        (
+            "SPATIAL index",
+            "CREATE SPATIAL INDEX i_sp ON item_totals (total)",
+            "SPATIAL",
+        ),
+        (
+            "functional part on the ALTER spelling",
+            "ALTER TABLE item_totals ADD INDEX i_up ((UPPER(total)))",
+            "functional",
+        ),
+    ] {
+        let def = script("item_totals", SEL_TOTALS, &[decl]);
+        assert!(
+            refusal(&def).is_empty(),
+            "E8 (c): `{decl}` names an index lazyview cannot mean: it is skipped with a WARN, not \
+             refused ({})",
+            refusal(&def)
+        );
+        assert!(
+            declared(&def).is_empty(),
+            "E8 (c): `{decl}` must build no index: {:?}",
+            declared(&def)
+        );
+        let w = warnings(&def);
+        assert_eq!(
+            w.len(),
+            1,
+            "E8 (c): the skipped index of `{decl}` says exactly one WARN"
+        );
+        assert!(
+            mentions(&w[0], "not implemented yet") && mentions(&w[0], needle),
+            "E8 (c): the WARN of {what} must say `not implemented yet` and name it ({needle}): {}",
+            w[0]
+        );
+    }
+    // Only THAT index is skipped: the plain one of the same statement is declared as always, and
+    // the skipped one says one WARN.
+    let def = script(
+        "item_totals",
+        SEL_TOTALS,
+        &["ALTER TABLE item_totals ADD INDEX i_up ((UPPER(total))), ADD INDEX i_total (total)"],
+    );
+    assert_eq!(
+        declared(&def),
+        vec!["i_total|total|false|false"],
+        "a skipped index never takes the clause beside it down"
+    );
+    assert_eq!(
+        warnings(&def).len(),
+        1,
+        "one WARN for the one skipped index"
+    );
+}
+
+/// The owner's ruling of 2026-12-03 ("then we should support reading alter table statement", with
+/// lv-super's binding: READING is an accepted input spelling, what lazyview RUNS on the target is
+/// unchanged): `ALTER TABLE <view> ADD [UNIQUE|FULLTEXT] {INDEX|KEY} <name> (cols)` declares the
+/// same index as the `CREATE … INDEX` spelling — same name, same kind, same columns in order.
+///
+/// The seam that answers it now: `parse_alter_clause` (src/analyze/decls.rs) reads every MySQL
+/// spelling of the ADD-index clause through the same `index_body` as `parse_index`, into the same
+/// [`crate::analyze::IndexDecl`].
+#[test]
+fn parses_alter_table_add_index_declarations() {
+    for (what, view, select, decl, name, cols, unique, fulltext) in [
+        (
+            "ADD INDEX",
+            "item_totals",
+            SEL_TOTALS,
+            "ALTER TABLE item_totals ADD INDEX i_total (total)",
+            "i_total",
+            vec!["total"],
+            false,
+            false,
+        ),
+        (
+            "ADD KEY (the synonym a dump uses)",
+            "item_totals",
+            SEL_TOTALS,
+            "ALTER TABLE item_totals ADD KEY i_tot_ent (total, owner_id)",
+            "i_tot_ent",
+            vec!["total", "owner_id"],
+            false,
+            false,
+        ),
+        (
+            "ADD INDEX with no name keyword before the columns",
+            "item_totals",
+            SEL_TOTALS,
+            "ALTER TABLE item_totals ADD INDEX i_owner (owner_id)",
+            "i_owner",
+            vec!["owner_id"],
+            false,
+            false,
+        ),
+        (
+            "ADD UNIQUE INDEX",
+            "entity_status",
+            SEL_STATUS,
+            "ALTER TABLE entity_status ADD UNIQUE INDEX u_status_grp (status, grp)",
+            "u_status_grp",
+            vec!["status", "grp"],
+            true,
+            false,
+        ),
+        (
+            "ADD UNIQUE (no INDEX keyword at all)",
+            "entity_status",
+            SEL_STATUS,
+            "ALTER TABLE entity_status ADD UNIQUE u_status_grp (status, grp)",
+            "u_status_grp",
+            vec!["status", "grp"],
+            true,
+            false,
+        ),
+        (
+            "ADD CONSTRAINT name UNIQUE INDEX",
+            "entity_status",
+            SEL_STATUS,
+            "ALTER TABLE entity_status ADD CONSTRAINT u_status_grp UNIQUE INDEX (status, grp)",
+            "u_status_grp",
+            vec!["status", "grp"],
+            true,
+            false,
+        ),
+        (
+            "ADD FULLTEXT",
+            "entity_names",
+            SEL_NAMES,
+            "ALTER TABLE entity_names ADD FULLTEXT INDEX ft_name (name)",
+            "ft_name",
+            vec!["name"],
+            false,
+            true,
+        ),
+        (
+            "quoted names",
+            "item_totals",
+            SEL_TOTALS,
+            "ALTER TABLE item_totals ADD INDEX `i_total` (`total`)",
+            "i_total",
+            vec!["total"],
+            false,
+            false,
+        ),
+    ] {
+        let def = script(view, select, &[decl]);
+        let want = format!("{name}|{}|{unique}|{fulltext}", cols.join(","));
+        assert!(
+            refusal(&def).is_empty(),
+            "{what}: `{decl}` is a declaration this grammar applies: {}",
+            refusal(&def)
+        );
+        assert_eq!(declared(&def), vec![want], "{what}: `{decl}`");
+    }
+    // One statement, several comma-separated ADD-index clauses — what `mysqldump` writes, and
+    // each of them is a declaration of its own.
+    let def = script(
+        "entity_status",
+        SEL_STATUS,
+        &["ALTER TABLE entity_status ADD INDEX i_grp (grp), ADD UNIQUE i_id_status (id, status), \
+           ADD KEY i_status (status)"],
+    );
+    assert_eq!(
+        declared(&def),
+        vec![
+            "i_grp|grp|false|false",
+            "i_id_status|id,status|true|false",
+            "i_status|status|false|false",
+        ],
+        "the clauses of one ALTER TABLE are declared in the order written"
+    );
+    assert!(
+        warnings(&def).is_empty(),
+        "a script that asks for nothing lazyview lacks says nothing: {:?}",
+        warnings(&def)
+    );
+}
+
+/// The unit test the owner's ruling asks for (2026-12-03, binding 1): the two spellings of the
+/// same index give EQUAL declarations, so switching a definition from one to the other is not a
+/// change of the index set and re-creates nothing.
+#[test]
+fn the_two_spellings_of_one_index_are_one_declaration() {
+    for (view, select, create, alter, want) in [
+        (
+            "item_totals",
+            SEL_TOTALS,
+            "CREATE INDEX i_total ON item_totals (total)",
+            "ALTER TABLE item_totals ADD INDEX i_total (total)",
+            "i_total|total|false|false",
+        ),
+        (
+            "item_totals",
+            SEL_TOTALS,
+            "CREATE INDEX i_tot_ent ON item_totals (total, owner_id)",
+            "ALTER TABLE item_totals ADD KEY i_tot_ent (total, owner_id)",
+            "i_tot_ent|total,owner_id|false|false",
+        ),
+        (
+            "entity_status",
+            SEL_STATUS,
+            "CREATE UNIQUE INDEX u_status_grp ON entity_status (status, grp)",
+            "ALTER TABLE entity_status ADD UNIQUE INDEX u_status_grp (status, grp)",
+            "u_status_grp|status,grp|true|false",
+        ),
+        (
+            "entity_names",
+            SEL_NAMES,
+            "CREATE FULLTEXT INDEX ft_name ON entity_names (name)",
+            "ALTER TABLE entity_names ADD FULLTEXT KEY ft_name (name)",
+            "ft_name|name|false|true",
+        ),
+    ] {
+        let a = crate::analyze::parse_definition(&script(view, select, &[create]))
+            .expect("the CREATE spelling parses")
+            .decls;
+        let b = crate::analyze::parse_definition(&script(view, select, &[alter]))
+            .expect("the ALTER spelling parses")
+            .decls;
+        assert_eq!(a.len(), 1, "{create}");
+        assert_eq!(b.len(), 1, "{alter}");
+        assert_eq!(a, b, "{create} vs {alter} must be ONE declaration");
+        // The rendering the other probes read agrees with the equality.
+        assert_eq!(declared(&script(view, select, &[create])), vec![want]);
+        assert_eq!(declared(&script(view, select, &[alter])), vec![want]);
+    }
+}
+
+/// The name is required in both spellings (the binding of 2026-12-03: "DROP + CREATE
+/// reconciliation keys on it"), so an unnamed `ADD INDEX` is refused — refused with a message
+/// that says why, and as its own clause: the named clauses of the same statement are still
+/// declared.
+#[test]
+fn an_unnamed_add_index_is_refused_by_name() {
+    for decl in [
+        "ALTER TABLE item_totals ADD INDEX (total)",
+        "ALTER TABLE item_totals ADD KEY (total)",
+        "ALTER TABLE item_totals ADD UNIQUE (total)",
     ] {
         let def = script("item_totals", SEL_TOTALS, &[decl]);
         let err = refusal(&def);
         assert!(
-            !err.is_empty(),
-            "E8 (c): `{decl}` must be refused, it was accepted"
+            mentions(&err, "name"),
+            "`{decl}` must be refused for the name it does not carry: {err}"
         );
         assert!(
-            mentions(&err, "CREATE INDEX") || mentions(&err, decl),
-            "E8 (c): the error must name the statement it refuses (`{decl}`); it says: {err}"
+            declared(&def).is_empty(),
+            "`{decl}` builds no index: {:?}",
+            declared(&def)
         );
         assert!(
-            mentions(&err, what.split(' ').next().unwrap()),
-            "E8 (c): the error must name the offending construct ({what}); it says: {err}"
-        );
-        assert!(
-            mentions(&err, "supported") || mentions(&err, "support"),
-            "E8 (c): the error must state the supported subset; it says: {err}"
+            warnings(&def).is_empty(),
+            "an unnamed index is a refusal the user must see, not a WARN that hides it: {:?}",
+            warnings(&def)
         );
     }
+    // Only that clause is refused: the named one beside it is declared as always.
+    let def = script(
+        "item_totals",
+        SEL_TOTALS,
+        &["ALTER TABLE item_totals ADD INDEX (n), ADD INDEX i_total (total)"],
+    );
+    assert_eq!(
+        declared(&def),
+        vec!["i_total|total|false|false"],
+        "an unnamed clause never takes the named clause beside it down"
+    );
+    assert!(
+        mentions(&refusal(&def), "name"),
+        "the unnamed clause is still refused: {}",
+        refusal(&def)
+    );
+}
+
+/// Owner 2026-12-03, binding 2: "every OTHER clause the parser can read in an ALTER TABLE on the
+/// view is ACCEPTED and IGNORED with ONE WARN per clause". Each of these is a clause lazyview has
+/// a plan for elsewhere (`idx-pk-plan.md`, phase 4 / #470, the CHECK and FOREIGN KEY of the
+/// source reader) or does not implement at all: none of them is a declaration, none of them is a
+/// failure, each says one WARN naming the view and quoting itself.
+#[test]
+fn ignores_every_other_alter_clause() {
+    for (what, clause, kind) in [
+        ("ADD PRIMARY KEY", "ADD PRIMARY KEY (id)", "ADD PRIMARY KEY"),
+        (
+            "ADD CONSTRAINT name PRIMARY KEY",
+            "ADD CONSTRAINT pk PRIMARY KEY (id)",
+            "ADD PRIMARY KEY",
+        ),
+        (
+            "ADD COLUMN (phase 4, #470)",
+            "ADD COLUMN sig VARCHAR(32) AS (CONCAT(status, '-', grp)) VIRTUAL",
+            "ADD COLUMN",
+        ),
+        (
+            "ADD a column without the keyword",
+            "ADD sig INT",
+            "ADD COLUMN",
+        ),
+        (
+            "ADD FOREIGN KEY",
+            "ADD CONSTRAINT fk FOREIGN KEY (grp) REFERENCES other (id)",
+            "ADD FOREIGN KEY",
+        ),
+        (
+            "ADD CHECK",
+            "ADD CONSTRAINT chk CHECK (id > 0)",
+            "ADD CHECK",
+        ),
+        ("DROP COLUMN", "DROP COLUMN grp", "DROP COLUMN"),
+        ("DROP INDEX", "DROP INDEX i_grp", "DROP INDEX"),
+        ("DROP PRIMARY KEY", "DROP PRIMARY KEY", "DROP PRIMARY KEY"),
+        (
+            "MODIFY COLUMN",
+            "MODIFY COLUMN grp VARCHAR(8) NOT NULL",
+            "MODIFY COLUMN",
+        ),
+        (
+            "CHANGE COLUMN",
+            "CHANGE COLUMN grp grp2 VARCHAR(8) NULL",
+            "CHANGE COLUMN",
+        ),
+        (
+            "RENAME COLUMN",
+            "RENAME COLUMN grp TO grp2",
+            "RENAME COLUMN",
+        ),
+        (
+            "ALTER COLUMN",
+            "ALTER COLUMN grp SET DEFAULT 'x'",
+            "ALTER COLUMN",
+        ),
+        (
+            "table option ENGINE",
+            "ENGINE=InnoDB",
+            "table option ENGINE",
+        ),
+        (
+            "table option COMMENT",
+            "COMMENT='from a dump'",
+            "table option COMMENT",
+        ),
+        (
+            "table option DEFAULT CHARSET",
+            "DEFAULT CHARSET=utf8mb4",
+            "table option DEFAULT CHARSET",
+        ),
+        (
+            "table option ROW_FORMAT",
+            "ROW_FORMAT=DYNAMIC",
+            "table option ROW_FORMAT",
+        ),
+        (
+            "table option ALGORITHM",
+            "ALGORITHM=INPLACE",
+            "table option ALGORITHM",
+        ),
+        ("table option LOCK", "LOCK=NONE", "table option LOCK"),
+        (
+            "table option STATS_PERSISTENT",
+            "STATS_PERSISTENT=0",
+            "table option STATS_PERSISTENT",
+        ),
+    ] {
+        let decl = format!("ALTER TABLE item_totals {clause}");
+        let def = script("item_totals", SEL_TOTALS, &[&decl]);
+        assert!(
+            refusal(&def).is_empty(),
+            "{what}: `{decl}` is text the parser reads, so it is never a parse failure: {}",
+            refusal(&def)
+        );
+        assert!(
+            declared(&def).is_empty(),
+            "{what}: an ignored clause is not part of the view's index set: {:?}",
+            declared(&def)
+        );
+        let w = warnings(&def);
+        assert_eq!(
+            w.len(),
+            1,
+            "{what}: one WARN for the one clause of `{decl}`"
+        );
+        assert_eq!(
+            w[0],
+            format!(
+                "item_totals: not implemented yet: {kind} ({}) is ignored",
+                clause.split_whitespace().collect::<Vec<_>>().join(" ")
+            ),
+            "{what}: the WARN is the shape the owner ruled"
+        );
+    }
+}
+
+/// Owner 2026-12-03, binding 2 (with lv-super's): "the index clauses in the same statement ARE
+/// applied (no whole-statement refusal). Ignored clauses are NOT part of the index declaration
+/// set (changing them re-creates nothing) and write no failed record". A dump's one statement,
+/// with the index it names and the primary key it names.
+#[test]
+fn a_multi_clause_alter_applies_its_index_clauses() {
+    let def = script(
+        "entity_status",
+        SEL_STATUS,
+        &[
+            "ALTER TABLE entity_status ADD INDEX i_grp (grp), ADD PRIMARY KEY (id), \
+             ADD UNIQUE KEY u_status (status), ADD COLUMN sig INT",
+        ],
+    );
+    assert!(
+        refusal(&def).is_empty(),
+        "nothing of this statement is a failure: {}",
+        refusal(&def)
+    );
+    assert_eq!(
+        declared(&def),
+        vec!["i_grp|grp|false|false", "u_status|status|true|false"],
+        "the two index clauses are declared, in the order written"
+    );
+    let w = warnings(&def);
+    assert_eq!(
+        w,
+        vec![
+            "entity_status: not implemented yet: ADD PRIMARY KEY (ADD PRIMARY KEY (id)) is ignored",
+            "entity_status: not implemented yet: ADD COLUMN (ADD COLUMN sig INT) is ignored",
+        ],
+        "one WARN per ignored clause, and only the two clauses lazyview does not implement"
+    );
+    // A change of the ignored half is not a change of the index set: same declarations, and the
+    // reconciler has nothing to re-create.
+    let other = script(
+        "entity_status",
+        SEL_STATUS,
+        &[
+            "ALTER TABLE entity_status ADD INDEX i_grp (grp), ADD PRIMARY KEY (id, grp), \
+             ADD UNIQUE KEY u_status (status), ADD COLUMN other INT",
+        ],
+    );
+    assert_eq!(
+        declared(&def),
+        declared(&other),
+        "an ignored clause carries no index: changing it re-creates nothing"
+    );
 }
 
 /// E8 (a) tail (c): trailing garbage after the closing `)` is refused the way `parse_sql` refuses
@@ -885,42 +1446,78 @@ fn rejects_index_over_engine_namespace() {
     }
 }
 
-/// H8 (a)→(c), D4: a virtual (and stored) generated column declared the same way as an index —
-/// an explicit follow-up statement, "appended alter statement with create virtual or stored
-/// column" — parses, and VIRTUAL/STORED is recorded (nothing in `src/` renders or parses a
-/// generated column today, src/target/mysql.rs:100-111). The verb's exact spelling is Q1b/OPEN;
-/// the shape below is D4's own wording, and the column is NOT a projection column of the view.
+/// D4's generated column, as the owner ruled it on 2026-12-03 ("add column put in Phase 4",
+/// #470): the statement is READ — it is text a dump writes, and refusing it cost the whole
+/// script its indexes before #469 learned to refuse one statement at a time — and IGNORED, with
+/// one WARN. The parser keeps no `ColumnDecl`: nothing in `src/` renders a generated column on a
+/// view table (`src/target/mysql.rs:100-111`), so a declaration of one would be a promise the
+/// engine cannot keep, and an index over the column it seems to define is refused by name
+/// ([`rejects_index_on_undeclared_column`], E3).
 ///
-/// The seam that answers it now: the statement split recognizes D4's generated-column statement
-/// into `ColumnDecl { name, col_type, expr, stored }`, and `ParsedDef::decls` carries it beside the
-/// index over it.
+/// What the analyzer does with a generated column of the SOURCE (`src/analyze/columns.rs`, the
+/// #7 ladder) is untouched: this is about a column a definition asks lazyview to ADD.
 #[test]
-fn generated_column_declaration_parses() {
+fn a_generated_column_clause_is_read_and_ignored() {
     for (kind, verb) in [("virtual", "VIRTUAL"), ("stored", "STORED")] {
         let decl = format!(
             "ALTER TABLE entity_status ADD COLUMN sig VARCHAR(32) AS (CONCAT(status, '-', grp)) {verb}"
         );
-        let def = script(
-            "entity_status",
-            SEL_STATUS,
-            &[&decl, "CREATE INDEX i_sig ON entity_status (sig)"],
-        );
-        let kept = kept(&def);
+        let def = script("entity_status", SEL_STATUS, &[&decl]);
         assert!(
-            !kept.starts_with("PARSE ERROR"),
-            "H8 (a): the generated-column statement `{decl}` is refused: {kept}"
+            refusal(&def).is_empty(),
+            "the generated-column clause `{decl}` is read, not refused: {}",
+            refusal(&def)
         );
         assert!(
-            mentions(&kept, "sig"),
-            "H8 (c): the declared column `sig` is not kept: {kept}"
+            declared(&def).is_empty(),
+            "H8/D4 (#470): ADD COLUMN declares no index and no column of the view: {:?}",
+            declared(&def)
+        );
+        let w = warnings(&def);
+        assert_eq!(
+            w.len(),
+            1,
+            "one WARN for the one ignored clause of `{decl}`"
         );
         assert!(
-            mentions(&kept, verb),
-            "H8 (c): the generated-column kind {kind} is not recorded: {kept}"
+            mentions(&w[0], "not implemented yet")
+                && mentions(&w[0], "ADD COLUMN")
+                && mentions(&w[0], "entity_status")
+                && mentions(&w[0], "is ignored"),
+            "the WARN says what was ignored, on which view, that it is ignored ({kind}): {}",
+            w[0]
         );
+        // The clause's own text is quoted, so the user can find it in their dump.
         assert!(
-            mentions(&kept, "i_sig"),
-            "H8 (c): the index over the declared column is not kept: {kept}"
+            mentions(&w[0], "sig"),
+            "the WARN of an ignored clause quotes the clause: {}",
+            w[0]
         );
     }
+    // The shape D4's H8 script wrote: the column clause beside an index over the column it does
+    // not define. The clause is ignored, and the index is refused by name — the same answer the
+    // script gives without the clause, which is what "ignored" has to mean.
+    let def = script(
+        "entity_status",
+        SEL_STATUS,
+        &[
+            "ALTER TABLE entity_status ADD COLUMN sig VARCHAR(32) AS (CONCAT(status, '-', grp)) VIRTUAL",
+            "CREATE INDEX i_sig ON entity_status (sig)",
+        ],
+    );
+    let err = refusal(&def);
+    assert!(
+        mentions(&err, "sig") && mentions(&err, "does not define"),
+        "an index over a column only an ignored ADD COLUMN spoke of must be refused by name: {err}"
+    );
+    assert!(
+        declared(&def).is_empty(),
+        "and it builds nothing: {:?}",
+        declared(&def)
+    );
+    assert_eq!(
+        warnings(&def).len(),
+        1,
+        "the ignored clause says its one WARN even beside a refused statement"
+    );
 }

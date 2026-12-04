@@ -756,6 +756,20 @@ fn failed_error_lines(log: &std::path::Path, index: &str) -> Result<usize> {
         .count())
 }
 
+/// The WARN lines of the engine log that mention `needle` — the count of the `not implemented yet`
+/// line an ignored clause or an ignored index option is allowed to leave, counted the way
+/// [`failed_error_lines`] counts the ERROR of a refused declaration (owner 2026-12-03: one WARN
+/// each, said once).
+fn warn_lines(log: &std::path::Path, needle: &str) -> Result<usize> {
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            soakcheck::word(head, "WARN") && l.contains(needle)
+        })
+        .count())
+}
+
 /// The view's `/stats` entry as the in-process engine published it last (`<schema>.<view>`).
 fn stats_in(eng: &Engine, schema: &str, view: &str) -> Option<ViewStats> {
     eng.metrics.view_stats.view(&format!("{schema}.{view}"))
@@ -1047,7 +1061,8 @@ async fn case_both(ctx: &Arc<Ctx>, case: &'static Case) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PART 1 — HAPPY PATH (H1-H7): expectations.md rows, verbatim (a)/(b)/(c)
+// PART 1 — HAPPY PATH (H1-H7, H9): expectations.md rows, verbatim (a)/(b)/(c), plus H9, the
+// second spelling of a declaration (owner 2026-12-03)
 // ---------------------------------------------------------------------------------------------
 
 /// A locally built `Case` cannot borrow its fixture arrays: the fields are `&'static` (the shape of
@@ -1803,6 +1818,85 @@ const H7_DECLARED: &[Decl] = &[
     decl("i_id_name", &["id", "name"]),
 ];
 
+/// H9 — the same declaration the dump way: `ALTER TABLE <view> ADD [UNIQUE|FULLTEXT] {INDEX|KEY}
+/// <name> (cols)`. `happy · MYF · PG` (owner's ruling of 2026-12-03: "we should support reading
+/// alter table statement"; lv-super's binding: READING is an accepted input spelling, what lazyview
+/// RUNS on the target is unchanged — it is still one `CREATE INDEX` per declaration).
+/// (a) H1's view with its index declared as `ALTER TABLE item_totals ADD INDEX i_total (total);`
+/// plus one statement carrying two comma-separated clauses, `ADD UNIQUE KEY u_owner (owner_id),
+/// ADD INDEX i_n (n);` (the shape `mysqldump` writes); (b) corpus `B`, no writes; (c) the view
+/// table carries exactly `E ∪ { i_total (total), u_owner (owner_id) UNIQUE, i_n (n) }` — the same
+/// set the `CREATE INDEX` spelling of those three gives (H1, H2) — and the view is `ready` with no
+/// failed declaration.
+#[test]
+fn idx_declared_with_alter_spelling() {
+    scenario("idx_declared_with_alter_spelling", |ctx| async move {
+        case_both(&ctx, &CASE_H9).await?;
+        // (c) an ignored clause of the same statement says one WARN and costs nothing: the index
+        // clauses of the statement are applied, the primary key is not a declaration, records no
+        // failure and takes no ERROR line (owner 2026-12-03, with lv-super's binding).
+        let case = Box::leak(Box::new(Case {
+            id: "H9",
+            tag: "idx_h9_ign",
+            decls: Box::leak(Box::new([
+                "ALTER TABLE item_totals ADD INDEX i_total (total), ADD PRIMARY KEY (owner_id), \
+                 ADD UNIQUE KEY u_owner (owner_id)",
+            ])),
+            declared: own_decls(vec![
+                decl("i_total", &["total"]),
+                unique("u_owner", &["owner_id"]),
+            ]),
+            err: &[],
+            pg: false,
+            ..CASE_H9
+        }));
+        let (_db, mut eng, mut sc) = open(&ctx, "idx_h9_ign", B, &spec_of(case, None), &[]).await?;
+        check_myf(&mut eng, &mut sc, case, "source").await?;
+        let rec = failed_record(&mut sc, "item_totals", "source").await?;
+        ensure!(
+            rec.is_empty(),
+            "H9 (c): an ignored clause writes no failed record — `_lazyview_state.failed_indexes` \
+             of `item_totals` holds {rec:?}",
+        );
+        let log = std::fs::read_to_string(&eng.log_path)?;
+        let noisy: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("ADD PRIMARY KEY"))
+            .collect();
+        ensure!(
+            noisy.iter().all(|l| !l.contains("ERROR")),
+            "H9 (c): an ignored clause is never an ERROR: {noisy:?}",
+        );
+        let n = warn_lines(&eng.log_path, "not implemented yet: ADD PRIMARY KEY")?;
+        ensure!(
+            n == 1,
+            "H9 (c): the ignored clause of the statement is ONE `not implemented yet` WARN, it is \
+             {n}: {noisy:?}",
+        );
+        drop(_db);
+        eng.stop().await
+    });
+}
+
+const CASE_H9: Case = Case {
+    id: "H9",
+    tag: "idx_h9",
+    ddl: B,
+    view: "item_totals",
+    select: SEL_TOTALS,
+    decls: &[
+        "ALTER TABLE item_totals ADD INDEX i_total (total)",
+        "ALTER TABLE item_totals ADD UNIQUE KEY u_owner (owner_id), ADD INDEX i_n (n)",
+    ],
+    declared: &[
+        decl("i_total", &["total"]),
+        unique("u_owner", &["owner_id"]),
+        decl("i_n", &["n"]),
+    ],
+    err: &[],
+    pg: true,
+};
+
 // ---------------------------------------------------------------------------------------------
 // PART 2 — WEIRD EDGE CASES (E1-E12)
 // ---------------------------------------------------------------------------------------------
@@ -2009,7 +2103,8 @@ const CASE_E3: Case = Case {
 /// error naming the column and the missing declaration, and the view is `ready` and keeps serving
 /// rows (owner 2026-12-01). D4 requires the explicit column statement, so the engine must not invent
 /// the column: the generated column of the old H8 case is phase 4 (#470, owner's ruling of
-/// 2026-12-03), so an index over a column only such a clause spoke of stays refused by name.
+/// 2026-12-03), the clause that would ask for it is read and ignored (owner 2026-12-03), so an index
+/// over a column only such a clause spoke of stays refused by name.
 #[test]
 fn idx_over_undeclared_column_errors() {
     scenario("idx_over_undeclared_column_errors", |ctx| async move {
@@ -2443,27 +2538,25 @@ fn idx_name_collision_two_views() {
 
 const SEL_V_ITEMS: &str = "SELECT owner_id, SUM(amount) AS total FROM items GROUP BY owner_id";
 
-/// E8 — unsupported index forms must fail at PARSE with a clear error. `edge · MYF · PG`
-/// (a) each of `((UPPER(total)))`, `(total(4))`, `USING HASH`, `WITH (fillfactor=70)`,
-/// `CREATE SPATIAL INDEX`, `WHERE total > 0`, appended to H1's view in turn; (b) corpus `B` (no data
-/// is written — they must never reach the target); (c) no `CREATE INDEX` is ever sent to the target
+/// E8 — text the declaration grammar cannot read stays a parse failure, and it is that statement's
+/// failure alone. `edge · MYF · PG`
+/// (a) H1's view with `CREATE INDEX i_total ON item_totals (total) GARBAGE;` and with the
+/// unterminated `CREATE INDEX i_bad ON item_totals (;` appended in turn; (b) corpus `B` (no data
+/// is written — nothing of it may reach the target); (c) no `CREATE INDEX` is ever sent to the target
 /// (the resulting DDL is exactly `E`: no partial index, no `_lv_`-prefixed surprise), and the refusal
 /// names the statement, the offending construct and the supported subset. Owner 2026-12-01: the
-/// refused statement is recorded as failed and forgotten, the view stays `ready` and maintained. The rule is deterministic across flavors (MySQL 8.0 would take the functional
-/// index, MariaDB would not): refuse all of them at parse on every flavor. Trailing garbage after the
-/// statement is refused the way `parse_sql` refuses anything that does not end at EOF
-/// (src/analyze.rs:52-58).
+/// refused statement is recorded as failed and forgotten, the view stays `ready` and maintained.
+/// Trailing garbage after the statement is refused the way `parse_sql` refuses anything that does
+/// not end at EOF (src/analyze.rs:52-58). What the parser *can* read and does not implement is not
+/// part of this case any more — the owner re-ruled that on 2026-12-03 ("allow syntax … just log
+/// warnings as 'not implemented yet'") and it is
+/// [`idx_unimplemented_forms_are_ignored_or_skipped`].
 #[test]
 fn idx_unsupported_forms_fail_at_parse() {
     scenario("idx_unsupported_forms_fail_at_parse", |ctx| async move {
         for decl in [
-            "CREATE INDEX i_up ON item_totals ((UPPER(total)))",
-            "CREATE INDEX i_pre ON item_totals (total(4))",
-            "CREATE INDEX i_h ON item_totals (total) USING HASH",
-            "CREATE INDEX i_o ON item_totals (total) WITH (fillfactor=70)",
-            "CREATE SPATIAL INDEX i_sp ON item_totals (total)",
-            "CREATE INDEX i_e ON item_totals (total) WHERE total > 0",
             "CREATE INDEX i_total ON item_totals (total) GARBAGE",
+            "CREATE INDEX i_bad ON item_totals (",
         ] {
             let name = decl
                 .split_whitespace()
@@ -2516,6 +2609,138 @@ fn idx_unsupported_forms_fail_at_parse() {
     });
 }
 
+/// E8 (c) as the owner re-ruled it on 2026-12-03 ("lets allow syntax to work so m2-cdc will be able
+/// to finish the job earlier, just log warnings as 'not implemented yet'"): an index OPTION
+/// lazyview does not implement is read and ignored and the index is built from its name, its kind
+/// and its columns; an index lazyview cannot *mean* at all — an expression (functional) part, a
+/// partial-index `WHERE`, `SPATIAL` — is skipped whole. Neither is a failure: one WARN each, no
+/// failed record, the view `ready` with no `last_error`, and nothing else about the target.
+/// `edge · MYF · PG`
+/// (a) H1's view with `CREATE INDEX … (total(4))`, `… (total) USING HASH`,
+/// `… (total) WITH (fillfactor=70)` and the same option on the `ALTER TABLE … ADD INDEX` spelling
+/// (options), and with `… ((UPPER(total)))`, `… (total) WHERE total > 0`, `CREATE SPATIAL INDEX`
+/// and the functional part on the ALTER spelling (indexes that are skipped), appended in turn;
+/// (b) corpus `B`; (c) the index of an ignored option sits on the table exactly as the plain
+/// declaration of it would (H1), a skipped index leaves the table at `E` and nothing else,
+/// `_lazyview_state.failed_indexes` stays empty, and the engine log says one
+/// `not implemented yet` WARN and no ERROR for it.
+#[test]
+fn idx_unimplemented_forms_are_ignored_or_skipped() {
+    scenario(
+        "idx_unimplemented_forms_are_ignored_or_skipped",
+        |ctx| async move {
+            for (stmt, name, cols) in [
+                // An ignored option: the index is built, the option is left out.
+                (
+                    "CREATE INDEX i_pre ON item_totals (total(4))",
+                    "i_pre",
+                    &["total"][..],
+                ),
+                (
+                    "CREATE INDEX i_h ON item_totals (total) USING HASH",
+                    "i_h",
+                    &["total"][..],
+                ),
+                (
+                    "CREATE INDEX i_o ON item_totals (total) WITH (fillfactor=70)",
+                    "i_o",
+                    &["total"][..],
+                ),
+                (
+                    "ALTER TABLE item_totals ADD INDEX i_au (total) USING BTREE",
+                    "i_au",
+                    &["total"][..],
+                ),
+                // Skipped whole: this is another index than the one lazyview knows how to build.
+                (
+                    "CREATE INDEX i_up ON item_totals ((UPPER(total)))",
+                    "i_up",
+                    &[][..],
+                ),
+                (
+                    "CREATE INDEX i_e ON item_totals (total) WHERE total > 0",
+                    "i_e",
+                    &[][..],
+                ),
+                (
+                    "CREATE SPATIAL INDEX i_sp ON item_totals (total)",
+                    "i_sp",
+                    &[][..],
+                ),
+                (
+                    "ALTER TABLE item_totals ADD INDEX i_up2 ((UPPER(total)))",
+                    "i_up2",
+                    &[][..],
+                ),
+            ] {
+                let declared: Vec<Decl> = if cols.is_empty() {
+                    vec![]
+                } else {
+                    vec![decl(name, cols)]
+                };
+                let case = Box::leak(Box::new(Case {
+                    id: "E8",
+                    tag: "idx_e8_ign",
+                    ddl: B,
+                    view: "item_totals",
+                    select: SEL_TOTALS,
+                    decls: Box::leak(Box::new([then_strip_semicolon(stmt)])),
+                    declared: own_decls(declared),
+                    // Not a refusal: nothing is recorded, so `case_both` takes the happy path —
+                    // `ready`, and the index set exactly `E ∪ declared`.
+                    err: &[],
+                    pg: true,
+                }));
+                case_both(&ctx, case).await?;
+                // (c) the half `case_both` cannot see: no failed record, no ERROR, one WARN.
+                let (_db, mut eng, mut sc) =
+                    open(&ctx, "idx_e8_ign_check", B, &spec_of(case, None), &[]).await?;
+                let row = settle(
+                    &mut eng,
+                    &mut sc,
+                    "E8",
+                    "item_totals",
+                    "source",
+                    "ready",
+                    t_ready(),
+                )
+                .await?;
+                ensure!(
+                row.last_error.is_none(),
+                "E8 (c): `{stmt}` must not become the view's `last_error` (it is read and ignored, \
+                 not failed); it says {:?}",
+                row.last_error,
+            );
+                let rec = failed_record(&mut sc, "item_totals", "source").await?;
+                ensure!(
+                rec.is_empty(),
+                "E8 (c): `{stmt}` writes no failed record — `_lazyview_state.failed_indexes` of \
+                 `item_totals` holds {rec:?}",
+            );
+                let log = std::fs::read_to_string(&eng.log_path)?;
+                let noisy: Vec<&str> = log.lines().filter(|l| l.contains(name)).collect();
+                ensure!(
+                noisy.iter().all(|l| !l.contains("ERROR")),
+                "E8 (c): a clause lazyview reads and ignores is never an ERROR (`{stmt}`): {noisy:?}",
+            );
+                let n = warn_lines(&eng.log_path, name)?;
+                ensure!(
+                n == 1,
+                "E8 (c): `{stmt}` says exactly ONE `not implemented yet` WARN for `{name}`, it is \
+                 {n}: {noisy:?}",
+            );
+                ensure!(
+                    noisy.iter().any(|l| l.contains("not implemented yet")),
+                    "E8 (c): the WARN of `{stmt}` must say `not implemented yet`: {noisy:?}",
+                );
+                drop(_db);
+                eng.stop().await?;
+            }
+            Ok(())
+        },
+    );
+}
+
 /// `CREATE INDEX …;` without the trailing `;` (the (a) script adds it).
 fn then_strip_semicolon(decl: &str) -> &'static str {
     let d = decl.strip_suffix(';').unwrap_or(decl);
@@ -2555,7 +2780,7 @@ const CASE_E9_PG: Case = Case {
 /// is Q5/OPEN (facts.md: `Kind` has no MariaDB/Percona distinction); the per-flavor capability split
 /// itself is the `index_kind_supported_per_flavor` case in this file (#332), the case lv-super filed
 /// for it. (The generated-column half of #332 is phase 4, #470: an `ADD COLUMN` clause of a
-/// definition belongs there, owner's ruling of 2026-12-03.)
+/// definition belongs there and is read and ignored until then, owner's ruling of 2026-12-03.)
 #[test]
 fn idx_fulltext_refused_on_pg() {
     scenario("idx_fulltext_refused_on_pg", |ctx| async move {
