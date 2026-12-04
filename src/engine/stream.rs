@@ -301,17 +301,18 @@ impl SourceClock {
 
     /// Seconds `applied_ts` is behind the source, saturating:
     ///
-    /// * `0` while the stream is at its head (a heartbeat arrived after the last change a view
-    ///   reads), the reader is reading, and the view has applied every change read — an idle
-    ///   source, however long idle, is 0 seconds behind, which is what the old "position age"
-    ///   gauge could not say;
+    /// * `0` while the stream is at its head (a heartbeat proved it after the last change a view
+    ///   reads, see [`SourceClock::at_head`]), the reader is reading, and the view has applied
+    ///   every change read — an idle source, however long idle, is 0 seconds behind, which is
+    ///   what the old "position age" gauge could not say. Nothing in this branch is a clock
+    ///   reading, so nothing in it can round up (#522);
     /// * otherwise the age of the newest applied change on the source's clock, so a backlog
     ///   after an outage, a reader held by a build's budget, a reconnecting stream and a view
     ///   whose refresh keeps failing all show a number that grows with the time the source has
     ///   been ahead.
     pub(super) fn lag(&self, applied_ts: u64) -> u64 {
         let applied = self.applied(applied_ts);
-        if self.at_head && self.reading && !self.pending_read && applied >= self.fed_ts {
+        if self.at_head && self.reading && applied >= self.fed_ts {
             0
         } else {
             self.now().saturating_sub(applied)
@@ -360,7 +361,6 @@ pub(super) mod clock_tests {
             head_ts: 0,
             at_head: true,
             reading: true,
-            pending_read: false,
             offset: 3600, // the source's clock runs an hour ahead of the host's
         };
         assert_eq!(caught.lag(2000), 0, "caught up, at head: 0");
@@ -383,7 +383,6 @@ pub(super) mod clock_tests {
             head_ts: 0,
             at_head: true,
             reading: true,
-            pending_read: false,
             offset: 0,
         };
         let lag = c.lag(applied);
@@ -407,7 +406,6 @@ pub(super) mod clock_tests {
             head_ts: 0,
             at_head: true,
             reading: true,
-            pending_read: true, // the queue still holds read-not-applied changes
             offset: 0,
         };
         let lag = c.lag(0);
@@ -430,7 +428,6 @@ pub(super) mod clock_tests {
             head_ts: 0,
             at_head: true,
             reading: true,
-            pending_read: false,
             offset: 0,
         };
         assert_eq!(caught.lag(applied), 0, "caught up while reading: 0");
@@ -457,7 +454,6 @@ pub(super) mod clock_tests {
             head_ts: now - 7,
             at_head: false,
             reading: true,
-            pending_read: false,
             offset: 0,
         };
         let lag = c.lag(0);
@@ -498,12 +494,6 @@ impl Drained {
         self.bytes += b;
         self.queue.push_back((r, b));
         b
-    }
-
-    /// Whether the queue holds no event the views are still to be handed (see
-    /// [`SourceClock::pending_read`]).
-    pub(super) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
     }
 
     pub(super) fn pop(&mut self) -> Option<Read> {
@@ -788,10 +778,10 @@ impl Engine {
                     .flatten()
                     .min();
                 let mut idle = false;
+                // Freshness (#522): what the queue still holds is the socket's read-ahead, decided
+                // where it is handed over, in order (`on_item`): a routed change takes the stream
+                // off the head there, and nothing else does (see `SourceClock::at_head`).
                 let mut read = drained.pop();
-                // Freshness: what the queue still holds is read but not yet handed to the views,
-                // so the source is ahead of them until the flush applies it (see `SourceClock`).
-                self.clock.pending_read = !drained.is_empty();
                 if read.is_some() && *shutdown.borrow() {
                     break 'reconnect;
                 }
@@ -1217,28 +1207,9 @@ impl Engine {
         // the engine's own per-flush `persist_position` put the head at "now": a view caught up
         // over a stale backlog read 0 (ruling 1 broken during a backlog), and an idle engine
         // flickered 1 s between its own write and the next heartbeat (acceptance criterion 1
-        // broken). Only a heartbeat calls the stream at the head: the server sends one when its
-        // dump has nothing left to send. Cost (owner rule): two integer stores, and only on
-        // rows events of tables a view reads — strictly fewer than before, no new lookup.
-        if matches!(item, Item::Heartbeat) {
-            // The payload's position is where the server's dump stood; the stream is at its
-            // head only if the views have applied to exactly there, outside a transaction (the
-            // server drains its socket at once, so a backlog may still sit in the read buffer
-            // while it heartbeats). Either way the heartbeat is the last moment the server was
-            // known empty: a view with nothing read yet ages from here, not from the epoch.
-            let head = reader.heartbeat_head();
-            let applied = self.boundary.to_position();
-            // The payload equality proves the head when the server's payload matches what the
-            // views applied; the position equality does the same when the payload cannot be
-            // trusted (some servers/flavors deliver the dump-empty heartbeat without a payload
-            // position we can match): everything this connection has read is committed, the
-            // queue is empty (the zero branch's `pending_read`), so nothing sits unread between
-            // the applied position and the head the heartbeat just proved.
-            self.clock.at_head = !self.in_txn
-                && ((head != 0 && applied.pos == head && applied.file == reader.position().file)
-                    || applied == *reader.position());
-            self.clock.head_ts = self.clock.now();
-        }
+        // broken). Only a heartbeat calls the stream at the head (the `Heartbeat` arm, after it
+        // moved the boundary on). Cost (owner rule): two integer stores, and only on rows events
+        // of tables a view reads — strictly fewer than before, no new lookup.
         match item {
             Item::Gtid { gtid } => {
                 // Once per transaction (the GTID event opens every one). The set is not
@@ -1864,6 +1835,19 @@ impl Engine {
                     self.persist_needed = true;
                     self.after_boundary();
                 }
+                // Freshness (#522): the head is proven by position, after the move above. The
+                // server sent this heartbeat after every event it sent before it, and the engine
+                // handles it only once each of those was handed over (see `SourceClock::at_head`),
+                // so outside a transaction a boundary at the reader's position means the views
+                // were handed everything the source had. Asked before the move, a rotation (or any
+                // other event outside a transaction that leaves the boundary behind the reader)
+                // failed the proof for a heartbeat period, and the figure read the age of this
+                // heartbeat instead of 0: 1 s whenever a second boundary fell in between. Either
+                // way this is the last moment the server was known empty: a view with nothing read
+                // yet ages from here, not from the epoch. Cost: one position compare and one clock
+                // read per heartbeat, as before; nothing per event.
+                self.clock.at_head = !self.in_txn && self.boundary.to_position() == *p;
+                self.clock.head_ts = self.clock.now();
             }
             Item::Incident { pos } => {
                 warn!(at = %pos, "INCIDENT event in the binlog: the source reports possibly lost changes");

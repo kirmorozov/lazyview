@@ -149,12 +149,9 @@ impl Engine {
                             Ok(Some(item)) => Self::owed_item(item, schema.as_str(), &mut own_ids),
                             _ => false,
                         };
-                        // Freshness (review O-01): `read_any` — which marks the stream
-                        // not-at-head and the queue as read-not-applied — counts only a real
-                        // item. A heartbeat carries no change and is dropped from the queue;
-                        // claiming it would knock a caught-up view off the zero branch for a
-                        // heartbeat period. Cost: one discriminant test on the item the push
-                        // below matches on anyway.
+                        // `read_any` (the overlap count) counts only a real item: a heartbeat
+                        // carries no change and is dropped from the queue. Cost: one
+                        // discriminant test on the item the push below matches on anyway.
                         let real = !matches!(read, Ok(Some(Item::Heartbeat)));
                         let b = drained.push(read, &file);
                         if owed {
@@ -177,14 +174,12 @@ impl Engine {
         // one, or a flavor that fences with a write flags its own targets behind). Cost (guard
         // R3): one position compare and one pass over the (view, target) pairs per flush; the
         // event path is untouched (the reader's position is read once, here, not per event).
-        // The flush read past what the views were handed: those queued events are the source
-        // being ahead of the views, so the stream is no longer at its head (the next heartbeat
-        // after the queue drains says it is again) and the queued part counts as read-not-applied
-        // until a flush applies it.
-        if read_any {
-            self.clock.pending_read = true;
-            self.clock.at_head = false;
-        }
+        // Freshness (#522): what this flush read is not a verdict on the views' lag. The queue
+        // is the socket's read-ahead and is handed over in order (`on_item`), where a change to
+        // a table a view reads takes the stream off the head; everything else it may hold (this
+        // flush's own position save and fence row read back while it ran, rows of tables no view
+        // reads) is not a change a view is behind on. Taking the head away here for any item
+        // read put a caught-up view on an idle source 1 s behind at the next publish.
         if r.is_ok() && read_any && owed_changes {
             self.mark_behind_targets(&applied, reader.position(), owed_bytes);
         }

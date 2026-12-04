@@ -701,15 +701,67 @@ async fn lag_wait_zero(addr: &str, key: &str, budget: Duration) -> Result<()> {
     }
 }
 
-/// Acceptance criterion 1 (review O-01): after a write burst settles, an idle source keeps every
-/// view at exactly 0 s behind it while heartbeats flow — the old position-age gauge could not say
-/// this (it grew while idle). The figure is checked on `/stats` and on `/metrics`.
+/// One flush on a source idle for the views: `write` (a row in a table no view reads) makes the
+/// engine save its position, and the wait is by position — the engine applied the source's end
+/// past that row, and a flush ran since before the write (the figure moves only at publishes,
+/// and on an idle source only a flush publishes before the 15 s tick).
+async fn lag_flush_round(eng: &mut Engine, c: &mut mysql_async::Conn, write: &str) -> Result<()> {
+    let before = eng.snapshot().flushes;
+    exec(c, write).await?;
+    let end = server_position(c).await?;
+    eng.wait_applied(&end, Duration::from_secs(30)).await?;
+    wait_until(
+        "a flush past the round's row",
+        Duration::from_secs(30),
+        || {
+            let n = eng.snapshot().flushes;
+            async move { Ok(n > before) }
+        },
+    )
+    .await
+}
+
+/// The engine applied the source's end, and its stream delivered two items past it: on a quiet
+/// server, heartbeats (the proof of the head, see `SourceClock::at_head`).
+async fn lag_wait_delivered(eng: &mut Engine, c: &mut mysql_async::Conn) -> Result<()> {
+    let end = server_position(c).await?;
+    eng.wait_applied(&end, Duration::from_secs(30)).await?;
+    let e0 = eng.snapshot().events;
+    wait_until(
+        "the stream to deliver past the source's end",
+        Duration::from_secs(30),
+        || {
+            let n = eng.snapshot().events;
+            async move { Ok(n >= e0 + 2) }
+        },
+    )
+    .await
+}
+
+/// Acceptance criterion 1 (review O-01), issue #522: an idle source keeps a caught-up view at
+/// exactly 0 s behind it, publish after publish, on `/stats` and on `/metrics`. Idle means the
+/// view's tables: what still moves on such a source is not a change the view is behind on — the
+/// engine's own position saves (read back, often while the flush that wrote them still runs),
+/// rows of a table no view reads, and heartbeats. #522: a flush that read anything while it ran
+/// took the stream off the head until the next heartbeat, and the next publish read the age of the
+/// last heartbeat instead of 0 — 1 s once a second boundary fell in between.
+///
+/// Every round drives the one thing that publishes the figure on an idle source, a flush
+/// ([`lag_flush_round`]: a row in `aside`, which no view reads), waits for it by position and
+/// asserts exactly 0. The first rounds run back to back, so no heartbeat re-proves the head
+/// between a flush that read its own position save and the next publish (the window of #522);
+/// before each of the last rounds the stream delivers past the source's end first (heartbeats),
+/// which must keep the head proven.
 #[test]
 fn lag_idle_source_stays_zero() {
     init_env();
     scenario("lag_idle", |ctx| async move {
+        const BACK_TO_BACK: u32 = 20;
+        const AFTER_HEARTBEATS: u32 = 3;
         let db = ctx.new_db("lag_idle").await?;
         lag_seed(&db, 200).await?;
+        let mut c = db.conn().await?;
+        exec(&mut c, "CREATE TABLE aside (id BIGINT PRIMARY KEY)").await?;
         let (mut eng, _) = start_with_views(
             &ctx,
             &db,
@@ -717,29 +769,34 @@ fn lag_idle_source_stays_zero() {
             &[
                 ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
                 ("LAZYVIEW_HEARTBEAT_MS", "500"),
+                // A row of a table no view reads makes the position due 100 ms after the last
+                // save: one flush per round.
+                ("LAZYVIEW_POSITION_PERSIST_MS", "100"),
             ],
         )
         .await?;
         let addr = eng.wait_health_addr().await?;
         let key = format!("{}.vs_lag", db.name);
         lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
-        // Keep the source idle with heartbeats flowing and assert the number stays 0 throughout.
-        let mut samples = 0;
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(30) {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+        for round in 1..=BACK_TO_BACK + AFTER_HEARTBEATS {
+            if round > BACK_TO_BACK {
+                lag_wait_delivered(&mut eng, &mut c).await?;
+            }
+            let write = format!("INSERT INTO aside VALUES ({round})");
+            lag_flush_round(&mut eng, &mut c, &write).await?;
             let l = lag_of(&addr, &key).await?;
-            ensure!(l == 0, "an idle source put {key} {l} s behind the source");
-            samples += 1;
+            ensure!(
+                l == 0,
+                "round {round}: an idle source put {key} {l} s behind the source"
+            );
         }
-        ensure!(samples >= 5, "only {samples} idle samples taken");
-        let (status, metrics) = http_get(&addr, "/metrics").await?;
-        ensure!(status == 200, "/metrics status {status}");
-        let series = format!("lazyview_view_source_lag_seconds{{view=\"{key}\"}} 0\n");
-        ensure!(metrics.contains(&series), "/metrics lacks {series:?}");
+        let m = lag_metric(&addr, &key).await?;
+        ensure!(m == 0, "/metrics reports {key} at {m} s on an idle source");
         ctx.log(format!(
-            "lag_idle: 0 s behind the source over {samples} idle samples"
+            "lag_idle: 0 s behind the source after each of {BACK_TO_BACK} back-to-back flushes \
+             and {AFTER_HEARTBEATS} more after heartbeats; /metrics agrees"
         ));
+        c.disconnect().await.ok();
         eng.stop().await?;
         Ok(())
     });
