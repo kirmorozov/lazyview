@@ -804,6 +804,11 @@ struct ReadRole {
     endpoint: String,
     /// The operator's bound for one batch wait, ms (`LAZYVIEW_READ_MAX_LAG_MS`).
     bound_ms: u64,
+    /// The `src` connection's server-side id, as the last batch wait saw it (see
+    /// [`Engine::read_wait_on`]): the statement bound of §4 cancels *that* session, so the cancel
+    /// needs the id without asking the blocked connection for it. `None` until a wait has run on
+    /// the current connection (a reconnect clears it).
+    read_id: Option<u32>,
     /// The writer-side connection: the probe view (DDL) and the writer checks that a read-only
     /// replica refuses stay here (PR G §2: the read connection carries read-only statements
     /// only; a replica without GTIDs never got this far — §6 refused it at connect).

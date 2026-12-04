@@ -447,11 +447,14 @@ impl Engine {
                 );
             }
             let ceil_s = cfg.read_max_lag_ms.div_ceil(1000).max(1);
-            src.run(async |c| {
-                source::read_preflight(c, info.flavor, ceil_s).await?;
-                source::init_read_session(c, info.flavor, ceil_s).await
-            })
-            .await?;
+            let read_id = src
+                .run(async |c| {
+                    source::read_preflight(c, info.flavor, ceil_s, super::read::READ_SETTING)
+                        .await?;
+                    source::init_read_session(c, info.flavor, ceil_s).await?;
+                    Ok(c.id())
+                })
+                .await?;
             let endpoint = read_label;
             info!(
                 "reads run on {endpoint} ({} ms bound); the stream, the metadata and every \
@@ -461,6 +464,7 @@ impl Engine {
             read_role = Some(ReadRole {
                 endpoint,
                 bound_ms: cfg.read_max_lag_ms,
+                read_id: Some(read_id),
                 ctrl,
                 ctrl_opts,
             });
@@ -1150,12 +1154,22 @@ impl Engine {
                 // DDL needs it, and a failover may have moved the endpoint under us.
                 if let Some(rr) = self.read_role.as_mut() {
                     let (ceil_s, flavor) = (rr.ceil_s(), self.flavor);
-                    if let Err(e) = self
+                    match self
                         .src
-                        .run(async |c| source::init_read_session(c, flavor, ceil_s).await)
+                        .run(async |c| {
+                            source::init_read_session(c, flavor, ceil_s).await?;
+                            Ok(c.id())
+                        })
                         .await
                     {
-                        warn!("the read endpoint's session guard could not be restored: {e:#}");
+                        Ok(id) => rr.read_id = Some(id),
+                        Err(e) => {
+                            // No id without a live session: a lookup that passes its bound on this
+                            // connection reports the bound and drops the connection rather than
+                            // name a session it never saw.
+                            rr.read_id = None;
+                            warn!("the read endpoint's session guard could not be restored: {e:#}");
+                        }
                     }
                     // A probe of the writer connection (rare path: heals only): a dead one is
                     // replaced, the probe DDL needs it alive.

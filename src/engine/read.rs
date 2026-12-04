@@ -6,7 +6,7 @@ use crate::accumulate::{
 use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::datum::{Datum, Key};
-use crate::engine::connect::server_code;
+use crate::engine::connect::{connect_source, server_code};
 use crate::engine::indexes::without_collate;
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
@@ -29,6 +29,21 @@ impl ReadRole {
         self.bound_ms.div_ceil(1000).max(1)
     }
 }
+
+/// The operator's setting that turns the read endpoint on, as every refusal text names it. The
+/// copied flavor files (`src/source/{mysql,maria}.rs`, lazy-wire-fire's copy set) never name a
+/// setting of their own: the host hands this name to `source::read_preflight` — one setter, so a
+/// copy of those files names its own setting instead of lazyview's.
+pub(super) const READ_SETTING: &str = "LAZYVIEW_READ_DSN";
+
+/// The allowance, in ms, added to the operator's batch bound ([`READ_SETTING`] /
+/// `LAZYVIEW_READ_MAX_LAG_MS`) for one lookup statement on the read endpoint: the statement's own
+/// bound is that sum, and the allowance is what the cancel of a blocked statement costs (a fresh
+/// session to the reader, `KILL QUERY`, and the blocked statement's return). MEASURED, not guessed
+/// — see the run cited in `tests/read_endpoint.rs` (the `read_endpoint_gr_before_guard_*`
+/// scenario prints the three numbers it is derived from: the healthy guarded read's maximum, how
+/// long a BEFORE-blocked statement stays blocked, and the cancel's own latency).
+pub(super) const READ_KILL_ALLOWANCE_MS: u64 = 1000;
 
 /// The wait target of one read batch (PR G §3): the executed GTID set, falling back to the
 /// last transaction read (the single-stream floor). `None` — no wait at all — when there is no
@@ -136,11 +151,120 @@ impl Engine {
         };
         self.metrics.beat();
         let flavor = self.flavor;
-        self.src
+        let id = self
+            .src
             .run(async |c| {
-                wait_for_read_position(c, flavor, target, ceil_s, &endpoint, bound_ms).await
+                wait_for_read_position(c, flavor, target, ceil_s, &endpoint, bound_ms).await?;
+                Ok(c.id())
             })
-            .await
+            .await?;
+        // The statements this connection runs next are bounded by the cancel, and the cancel has to
+        // name this session: its id comes from here, on a round trip the batch takes anyway (never
+        // an extra one per lookup).
+        if let Some(rr) = self.read_role.as_mut() {
+            rr.read_id = Some(id);
+        }
+        Ok(())
+    }
+
+    /// Cancels the read connection's running statement (read-plan ruling 2: a cancel, never a
+    /// poll loop). The `KILL QUERY` runs on a fresh session of the same read server — the blocked
+    /// session cannot speak while it is blocked. A cancel that itself fails is logged, never
+    /// hidden: the read still comes back as the bound's error, so nothing is ever read stale.
+    async fn cancel_read_query(&self, id: Option<u32>) {
+        // The id comes from the batch's GTID wait (see [`Engine::read_wait_on`]). Without one — a
+        // lookup that ran before any wait on this connection — there is nothing to name and no
+        // cancel to send: the bound's error still fails the attempt, and the connection is dropped.
+        let Some(id) = id else {
+            warn!(
+                "a read statement on the read endpoint passed its bound on a session whose id the \
+                 engine had not seen (no batch wait had run on it): the read fails with the bound's \
+                 error and its connection is dropped"
+            );
+            return;
+        };
+        let opts = self.query_opts.clone();
+        match connect_source(&opts, self.cfg.lock_wait_s, &self.metrics).await {
+            Ok(mut c) => {
+                if let Err(e) = c.query_drop(format!("KILL QUERY {id}")).await {
+                    warn!(
+                        "cancelling the read statement {id} on the read endpoint failed: {e:#} \
+                         (the read still fails with the bound's error)"
+                    );
+                }
+            }
+            Err(e) => warn!(
+                "the read endpoint could not be reached to cancel statement {id}: {e:#} \
+                 (the read still fails with the bound's error)"
+            ),
+        }
+    }
+
+    /// One lookup statement of a flush, on the read connection, bounded by a cancel.
+    ///
+    /// The guard the read session carries (`group_replication_consistency = 'BEFORE'`,
+    /// `wsrep_sync_wait = 1`) has **no server-side timeout of its own** (read-plan ruling 2): a
+    /// statement that blocks there — the secondary's applier stalled behind a lock, a row held by
+    /// a DDL — blocks the flush forever. The batch's GTID wait is timed by the server; the
+    /// statements that run *after* it are bounded here: the operator's lag bound plus
+    /// [`READ_KILL_ALLOWANCE_MS`] for the cancel itself, then `KILL QUERY` on the read server and
+    /// the §5 error back (endpoint, the bound, the operator's path). The view keeps serving its
+    /// current state; never a stale answer, never a rebuild.
+    ///
+    /// Without a read endpoint this is exactly `mv::exec_source` as before: the writer's own
+    /// timing fallbacks stand and no timer is built (the owner's rule — no cost where nothing was
+    /// asked for). On the read endpoint the cost is one `tokio::time::timeout` per lookup
+    /// statement, a path that already builds the statement and its parameters; nothing per
+    /// binlog event.
+    pub(super) async fn read_lookup(
+        &mut self,
+        sql: String,
+        params: Vec<Value>,
+    ) -> Result<Vec<mysql_async::Row>> {
+        let fresh = self.caps.fresh_snapshot;
+        let Some(rr) = self.read_role.as_ref() else {
+            // The writer, exactly as before this PR: one round trip, no timer built, nothing
+            // allocated (the owner's rule — no cost where nothing was asked for).
+            return self
+                .src
+                .run(async |c| mv::exec_source(c, sql, params, fresh).await)
+                .await;
+        };
+        let (endpoint, id) = (rr.endpoint.clone(), rr.read_id);
+        let deadline =
+            std::time::Duration::from_millis(rr.bound_ms.saturating_add(READ_KILL_ALLOWANCE_MS));
+        match tokio::time::timeout(
+            deadline,
+            self.src
+                .run(async |c| mv::exec_source(c, sql, params, fresh).await),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                // Two things the blocked statement leaves behind: the statement itself, still
+                // running on the read server (cancelled there, since a blocked session cannot speak
+                // for itself), and the connection it ran on — a query future dropped by a timeout
+                // keeps an unread answer on it (`mysql_async` is not cancellation-safe), so the
+                // engine reconnects rather than reuse it. The attempt still fails with the §5
+                // error: never a stale answer, never a rebuild.
+                self.cancel_read_query(id).await;
+                self.heal_src().await;
+                let killed = match id {
+                    Some(id) => format!("its statement {id} was cancelled with KILL QUERY"),
+                    None => "its read session was dropped and reconnected".to_string(),
+                };
+                Err(anyhow!(
+                    "the read endpoint {endpoint} did not answer a lookup within the {} ms \
+                     statement bound (the {READ_SETTING} batch bound plus the measured \
+                     {READ_KILL_ALLOWANCE_MS} ms cancel allowance); {killed} — the reader's \
+                     applier or a lock on the read tables is holding the read (check it with \
+                     `SHOW PROCESSLIST` and `SHOW REPLICA STATUS` on {endpoint}); the view keeps \
+                     serving its current state; unset {READ_SETTING} to read from the source",
+                    deadline.as_millis(),
+                ))
+            }
+        }
     }
 
     /// Resolves the buffered row images to units.
@@ -253,12 +377,7 @@ impl Engine {
                 let from = rows.len() - rows.len().min(per);
                 let chunk = &rows[from..];
                 let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
-                let fresh = self.caps.fresh_snapshot;
-                let out: Vec<mysql_async::Row> = match self
-                    .src
-                    .run(async |c| mv::exec_source(c, sql, params, fresh).await)
-                    .await
-                {
+                let out: Vec<mysql_async::Row> = match self.read_lookup(sql, params).await {
                     Ok(out) => out,
                     Err(e) => {
                         dirty.derive[site].extend(rows);
@@ -317,12 +436,8 @@ impl Engine {
             }
         }
         for (k, v) in holds {
-            let fresh = self.caps.fresh_snapshot;
             let sql = plan.key_lookup_sql(&plan.presence[*k].holds(v));
-            let rows: Vec<mysql_async::Row> = self
-                .src
-                .run(async |c| mv::exec_source(c, sql, Vec::new(), fresh).await)
-                .await?;
+            let rows: Vec<mysql_async::Row> = self.read_lookup(sql, Vec::new()).await?;
             Metrics::add(&self.metrics.lookup_queries, 1);
             for r in rows {
                 units.insert(r.unwrap().into_iter().map(Datum::from_value).collect());
@@ -426,11 +541,7 @@ impl Engine {
             }
             // New rows: the current rows that contain them.
             let (f, p) = chunk.filter(&k.exprs);
-            let fresh = self.caps.fresh_snapshot;
-            let rows: Vec<mysql_async::Row> = self
-                .src
-                .run(async |c| mv::exec_source(c, plan.key_lookup_sql(&f), p, fresh).await)
-                .await?;
+            let rows: Vec<mysql_async::Row> = self.read_lookup(plan.key_lookup_sql(&f), p).await?;
             Metrics::add(&self.metrics.lookup_queries, 1);
             for r in rows {
                 units.insert(r.unwrap().into_iter().map(Datum::from_value).collect());
@@ -685,11 +796,7 @@ impl Engine {
                         .flat_map(move |key| key.iter().zip(cols).map(|(d, c)| c.bind(d)))
                 })
                 .collect();
-            let fresh = self.caps.fresh_snapshot;
-            let rows: Vec<mysql_async::Row> = self
-                .src
-                .run(async |c| mv::exec_source(c, sql, params, fresh).await)
-                .await?;
+            let rows: Vec<mysql_async::Row> = self.read_lookup(sql, params).await?;
             Metrics::add(&self.metrics.lookup_queries, 1);
             for r in rows {
                 let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();

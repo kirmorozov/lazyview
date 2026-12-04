@@ -626,9 +626,9 @@ pub(crate) async fn gtid_wait(
 }
 
 /// The read-endpoint pre-flight of MariaDB (PR G §6), on the read connection, asked only when
-/// `LAZYVIEW_READ_DSN` is set. Refuses, never warns: an unfenceable reader would serve stale
-/// rows with no signal.
-pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> {
+/// the host's read-endpoint setting is set (`setting` below). Refuses, never warns: an
+/// unfenceable reader would serve stale rows with no signal.
+pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str) -> Result<()> {
     // The wait itself, with timeout 0 (§6.3): function existence, grants and the GTID state all
     // answer through it in the server's own words. `0-0-0` in the node's own domain id is
     // trivially executed, so a healthy node answers 0.
@@ -643,11 +643,11 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> 
         Some(Some(0)) => {}
         Some(Some(n)) => bail!(
             "the read endpoint is refused: MASTER_GTID_WAIT answered {n} for a position it \
-             should already have — unset LAZYVIEW_READ_DSN"
+             should already have — unset {setting}"
         ),
         Some(None) | None => bail!(
             "the read endpoint is refused: MASTER_GTID_WAIT answered NULL (GTID state unreadable) \
-             — a replica without GTIDs cannot be fenced exactly; unset LAZYVIEW_READ_DSN"
+             — a replica without GTIDs cannot be fenced exactly; unset {setting}"
         ),
     }
     // Galera (§6.4): the session-causal guard must exist; `init_read_session` sets it per read

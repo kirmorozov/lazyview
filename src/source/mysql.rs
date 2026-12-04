@@ -125,17 +125,17 @@ pub(crate) async fn var_opt(conn: &mut Conn, sql: &str) -> Result<Option<String>
 const ER_UNKNOWN_SYSTEM_VARIABLE: u16 = 1193;
 
 /// The read-endpoint pre-flight of the MySQL family (PR G §6), on the read connection, asked
-/// only when `LAZYVIEW_READ_DSN` is set. It refuses, never warns: an unfenceable reader would
-/// serve stale rows with no signal. `ceil_s` is unused here (the MySQL wait is always timed);
-/// the Galera flavors take it for their session guard.
-pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> {
+/// only when the host's read-endpoint setting is set (`setting` below). It refuses, never warns:
+/// an unfenceable reader would serve stale rows with no signal. `ceil_s` is unused here (the
+/// MySQL wait is always timed); the Galera flavors take it for their session guard.
+pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str) -> Result<()> {
     // GTIDs on: the fence is the timed GTID wait; without GTIDs a replica cannot be fenced
     // exactly, and the timing fallbacks are writer-node mechanisms (never tried for a reader).
     let mode = var_opt(conn, "SELECT CAST(@@GLOBAL.gtid_mode AS CHAR)").await?;
     if mode.as_deref() != Some("ON") {
         bail!(
             "the read endpoint is refused: gtid_mode is {} (must be ON) — a replica without \
-             GTIDs cannot be fenced exactly; unset LAZYVIEW_READ_DSN or enable GTIDs on the reader",
+             GTIDs cannot be fenced exactly; unset {setting} or enable GTIDs on the reader",
             mode.as_deref().unwrap_or("<absent>")
         );
     }
@@ -152,7 +152,7 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> 
         Some(Some(_)) => {}
         Some(None) | None => bail!(
             "the read endpoint is refused: WAIT_FOR_EXECUTED_GTID_SET answered NULL (GTID state \
-             unreadable) — unset LAZYVIEW_READ_DSN"
+             unreadable) — unset {setting}"
         ),
     }
     // Galera family (PXC runs it too, §3.4): the session-causal guard must exist, and the set
