@@ -254,6 +254,9 @@ pub(crate) struct Walsender {
     queued: Arc<AtomicU64>,
     /// Signalled with every refund above, waking a producer the budget had parked.
     budget_wake: Arc<Notify>,
+    /// See `Worker::parks`; the tests read the same counter the parked loop writes.
+    #[cfg(test)]
+    parks: Arc<AtomicU64>,
     stop_tx: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
     /// Set by [`Walsender::start`]; decides whether teardown is a graceful `CopyDone` or an
@@ -291,6 +294,8 @@ impl Walsender {
         let progress = Arc::new(Progress::new());
         let queued = Arc::new(AtomicU64::new(0));
         let budget_wake = Arc::new(Notify::new());
+        #[cfg(test)]
+        let parks = Arc::new(AtomicU64::new(0));
 
         let worker = Worker {
             stream,
@@ -302,6 +307,8 @@ impl Walsender {
             progress: Arc::clone(&progress),
             queued: Arc::clone(&queued),
             budget_wake: Arc::clone(&budget_wake),
+            #[cfg(test)]
+            parks: Arc::clone(&parks),
             budget,
             last_sent: None,
             last_status_sent: Instant::now(),
@@ -342,6 +349,8 @@ impl Walsender {
             progress,
             queued,
             budget_wake,
+            #[cfg(test)]
+            parks,
             stop_tx,
             task: Some(task),
             started: false,
@@ -549,6 +558,12 @@ struct Worker {
     /// Woken by `Walsender::next` on every refund; the parked producer waits on this instead of
     /// re-checking the counter on a clock (see `send_event`).
     budget_wake: Arc<Notify>,
+    /// Times `send_event` entered the budget wait (one per `select!`, so one per wake as well).
+    /// A `Notify` that were reused after completing would turn that wait into a CPU spin — each
+    /// failed charge taking a Ready arm without ever sleeping — and this counter is how
+    /// `a_second_refund_wakes_the_producer_without_a_spin` catches that deterministically.
+    #[cfg(test)]
+    parks: Arc<AtomicU64>,
     budget: QueueBudget,
     /// The position last reported to the server; `None` until the first status update is written.
     last_sent: Option<Lsn>,
@@ -914,9 +929,14 @@ impl Worker {
         // is ENABLED before the first charge attempt, which registers this task as a waiter, so a
         // refund that lands between a failed charge and parking here cannot be missed — the waiter
         // already exists when `next()` signals it. Nothing re-checks the counter on a clock: the
-        // only wakes are refunds, the stop flag and the status schedule. The handle is a local
-        // clone (the wait must not borrow `self` while a handler body needs `&mut self`), and the
-        // future is pinned on the stack: `Notified` is not `Unpin`.
+        // only wakes are refunds, the stop flag and the status schedule. One subtlety the first
+        // version got wrong (lv-super, msg_77d67871f4d0): a `Notified` is SINGLE-USE — once
+        // completed it polls Ready forever and `enable()` does not re-register it — so a wake arm
+        // that kept the same future would busy-spin while the queue drained one refund at a time.
+        // Each park therefore gets a FRESH waiter, `set` + `enable`d before the loop retries the
+        // charge, so neither a spin nor a lost refund is possible. The handle is a local clone (the
+        // wait must not borrow `self` while a handler body needs `&mut self`), and the future is
+        // pinned on the stack: `Notified` is not `Unpin`.
         let wake_src = Arc::clone(&self.budget_wake);
         let wake = wake_src.notified();
         tokio::pin!(wake);
@@ -926,6 +946,8 @@ impl Worker {
                 permit.send(Ok(event));
                 return Ok(false);
             }
+            #[cfg(test)]
+            self.parks.fetch_add(1, Ordering::Relaxed);
             let feedback_due = self.last_status_sent + self.cfg.status_interval;
             tokio::select! {
                 biased;
@@ -938,8 +960,10 @@ impl Worker {
 
                 _ = wake.as_mut() => {
                     // Room may have appeared; the loop's charge attempt says whether it did. If
-                    // the refund was not enough, the next park re-registers and waits for the
-                    // next one.
+                    // the refund freed too little, this park waits on a NEW waiter for the next
+                    // one (single-use, see above) — registered before the retry, so the next
+                    // refund cannot slip past unobserved.
+                    wake.as_mut().set(wake_src.notified());
                     wake.as_mut().enable();
                 }
 
@@ -2430,14 +2454,31 @@ mod tests {
         });
         started.expect("the server accepted START_REPLICATION");
 
-        // The queue is full to its stated bound and the producer is parked. No short timer exists
-        // (status_interval is a minute), so nothing but a refund can move it.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            ws.queued.load(Ordering::Relaxed),
-            cost * 2,
-            "the queue holds exactly its bound, and the producer sits parked on it"
-        );
+        // The queue is full to its stated bound AND the producer is parked on its waiter. No
+        // short timer exists (status_interval is a minute), so nothing but a refund can move it.
+        // Bounded condition wait, no fixed sleep (owner rule): the wait ends when both hold, and
+        // a bound that never fills — or a park that never registers — fails loudly at 10 s. The
+        // `parks` half matters: `queued == bound` is true the moment the second charge lands,
+        // while the third record's `send_event` has not yet enabled its waiter, and a refund
+        // answered by the second record's still-live (and about to be dropped) waiter would leave
+        // the park here with nothing left to wake it — a hang, not a red.
+        let since = Instant::now();
+        loop {
+            if ws.queued.load(Ordering::Acquire) == cost * 2
+                && ws.parks.load(Ordering::Relaxed) >= 1
+            {
+                break;
+            }
+            if since.elapsed() > Duration::from_secs(10) {
+                panic!(
+                    "10 s and the queue holds {}, parked {} time(s) — the producer never parked \
+                     on its waiter",
+                    ws.queued.load(Ordering::Relaxed),
+                    ws.parks.load(Ordering::Relaxed)
+                );
+            }
+            tokio::task::yield_now().await;
+        }
 
         for i in 0..2u64 {
             assert_eq!(
@@ -2466,6 +2507,147 @@ mod tests {
             asked.elapsed() < Duration::from_millis(5),
             "the parked producer took {:?} — a poll tick, not the refund's wake",
             asked.elapsed()
+        );
+        assert_eq!(
+            ws.queued.load(Ordering::Relaxed),
+            0,
+            "every charge the worker took was refunded by `next`"
+        );
+    }
+
+    /// The case one refund cannot pay for (lv-super, msg_77d67871f4d0): the parked payload needs
+    /// TWO refunds, so the same park must wake, fail, and wake AGAIN. A completed `Notified` polls
+    /// Ready forever and `enable()` does not re-register it — a park that reused its waiter would,
+    /// between the first refund (too little room) and the second, take its wake arm instantly,
+    /// forever: a CPU spin while the queue drains. The wait counter is the deterministic witness:
+    /// a correct park enters the `select!` once per wake, so `parks <= refunds + 1`, while a spin
+    /// pushes it into the millions before the second refund lands. The resumed-after-the-second-
+    /// refund half is the last `next()` returning the record no single refund could admit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_refund_wakes_the_producer_without_a_spin() {
+        let small = insert_record(b"ab"); // 4 bytes
+        let record = insert_record(b"payload"); // 9 bytes
+        let small_cost = small.len() as u64;
+        let cost = record.len() as u64;
+        let budget = QueueBudget {
+            // A (4) + B (9) fill the bound exactly; C (9) needs room TWO refunds wide.
+            max_queued_bytes: small_cost + cost,
+            max_message_bytes: 64 * 1024,
+        };
+        let cfg = config().with_buffer_size(8); // the count bound must not be what parks the loop
+
+        let (client, server) = duplex(64 * 1024);
+        let mut server = Server::new(server);
+        let (session, _params) = tokio::join!(
+            Walsender::attach_with(Box::new(client), cfg.clone(), None, budget),
+            server.trust_handshake()
+        );
+        let mut ws = session.expect("the session authenticated");
+        let (started, ()) = tokio::join!(ws.start(), async {
+            server.start_streaming(&cfg).await;
+            server.xlog(0, 1, &small).await;
+            server.xlog(1, 2, &record).await;
+            server.xlog(2, 3, &record).await;
+        });
+        started.expect("the server accepted START_REPLICATION");
+
+        // Wait for the producer to be genuinely PARKED, not merely full: `queued == cap` is true
+        // the instant B's charge lands, while C's `send_event` has not yet registered its waiter
+        // (enable comes before the charge, but a whole send_event call sits between B's charge and
+        // C's enable). A refund during that window is answered by B's still-live waiter — which the
+        // loop is about to drop without looking at — and C's park would then sleep with nothing
+        // left to wake it. `parks >= 1` is exactly the moment the waiter is registered in the
+        // `select!`. (Production does not have this window: a charge there reads the already
+        // decremented counter, so a wake "lost" to an in-flight waiter costs nothing — here the
+        // settle step below depends on the wake actually arriving.)
+        let since = Instant::now();
+        loop {
+            if ws.queued.load(Ordering::Acquire) == small_cost + cost
+                && ws.parks.load(Ordering::Relaxed) >= 1
+            {
+                break;
+            }
+            if since.elapsed() > Duration::from_secs(10) {
+                panic!(
+                    "10 s and the queue holds {}, parked {} time(s) — the third record never \
+                     parked on its waiter",
+                    ws.queued.load(Ordering::Relaxed),
+                    ws.parks.load(Ordering::Relaxed)
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Refund one: four bytes freed, five short of what C needs. Now the honest question:
+        // does the park SLEEP again, or does it spin? A completed `Notified` polls Ready forever
+        // and `enable()` does not re-register it, so a reused waiter would take its wake arm
+        // without end while the charge keeps failing. The counter is the witness, and the check
+        // is deterministic rather than a time window: the consumer holds refund two until the
+        // counter has SETTLED (two consecutive equal samples at 2 — the park, then the one
+        // re-entry after the too-small wake). A spinning producer never settles, and the bounded
+        // wait below fails loudly; a correct one blocks on its fresh waiter and stops at 2. (The
+        // runtime is multi-thread on purpose: a spinning producer task must not be able to starve
+        // this test task.)
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Data {
+                payload: Bytes::from(small.clone()),
+                start: 0,
+                end: 1,
+            }),
+            "the small record the budget let in first"
+        );
+        let settled = {
+            let mut prev: Option<u64> = None;
+            let since = Instant::now();
+            loop {
+                let p = ws.parks.load(Ordering::Acquire);
+                if p >= 2 && prev == Some(p) {
+                    break p;
+                }
+                if since.elapsed() > Duration::from_secs(10) {
+                    panic!(
+                        "10 s after the first refund the wait counter is {p} and still not \
+                         settled (expected it to stop at 2): the producer is spinning on a \
+                         completed waiter, not sleeping on a fresh one"
+                    );
+                }
+                prev = Some(p);
+                tokio::task::yield_now().await;
+            }
+        };
+        assert_eq!(
+            settled, 2,
+            "the park should enter the wait once, and re-enter exactly once after the \
+             too-small wake"
+        );
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Data {
+                payload: Bytes::from(record.clone()),
+                start: 1,
+                end: 2,
+            }),
+            "the second record"
+        );
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Data {
+                payload: Bytes::from(record.clone()),
+                start: 2,
+                end: 3,
+            }),
+            "the record the SECOND refund admitted"
+        );
+        // Three events drained is three refunds; the parked record entered the wait once per wake
+        // (its park) plus once after the too-small wake failed its charge — a reused waiter would
+        // have no bound at all.
+        let refunds = 3;
+        let parks = ws.parks.load(Ordering::Relaxed);
+        assert!(
+            parks <= refunds + 1,
+            "{parks} budget waits for {refunds} refunds: the park took its wake arm without \
+             sleeping (a completed Notified polls Ready; each park needs a fresh waiter)"
         );
         assert_eq!(
             ws.queued.load(Ordering::Relaxed),

@@ -373,12 +373,19 @@ async fn pgsrc_transport_streams_over_tls_verified() {
         );
 
     // --- the server's own word that this session is encrypted, taken while it is open ---
+    // (The application name is interpolated, not bound: the `tests/rename_invariance.rs` suite
+    // reads every plain SQL literal in this directory and renames the object names it finds, and
+    // registering `version` from `coalesce(s.version, '')` here would make the `SELECT VERSION()`
+    // in `virtual_image_map.rs` read as an unrenamed `VERSION`. A format template is the suite's
+    // own exclusion; `app` is our own constant, so quoting is not an issue.)
     let ssl: Option<(bool, String, String)> = admin
         .query_opt(
-            "select s.ssl, coalesce(s.version, ''), coalesce(s.cipher, '') \
-             from pg_stat_ssl s join pg_stat_activity a on a.pid = s.pid \
-             where a.backend_type = 'walsender' and a.application_name = $1",
-            &[&app],
+            &format!(
+                "select s.ssl, coalesce(s.version, ''), coalesce(s.cipher, '') \
+                 from pg_stat_ssl s join pg_stat_activity a on a.pid = s.pid \
+                 where a.backend_type = 'walsender' and a.application_name = '{app}'"
+            ),
+            &[],
         )
         .await
         .expect("reading pg_stat_ssl for this walsender")
