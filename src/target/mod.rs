@@ -353,7 +353,8 @@ pub fn server_of_dsn(dsn: &str) -> Result<ServerInfo> {
 /// `LAZYVIEW_TARGET_TIMEOUT_MS`), a connect of its own must get through the handshake and the
 /// session setup within the engine's connect bound ([`CONNECT_TIMEOUT`]), and is closed again. A
 /// slow target is waited for. Only a silent one is given up on, and the caller drops the
-/// connection the statement was on.
+/// connection the statement was on. A build's round trips to its source run under the same rule,
+/// with the source's DSN as a MySQL `opts` (#531, `crate::mv::fill` and the build task).
 pub(crate) async fn while_answering<T>(
     opts: &Opts,
     kind: Kind,

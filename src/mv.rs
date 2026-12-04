@@ -923,9 +923,16 @@ pub struct Filled {
 /// waits on it again: its statement may still be on the connection, and the build drops that
 /// connection.
 ///
+/// The read is the source's half of the same rule (#531), and `src_opts` dials the source for its
+/// probe. The `SELECT`, and then each chunk of its rows, runs for as long as the source answers a
+/// connect of its own. A slow source is waited for. A silent one fails the fill, a failure every
+/// target shares, and the build drops the connection the read was on. Cost: one timer per chunk,
+/// as each target's write of it pays, and a probe only for a chunk that takes longer than `bound`.
+///
 /// [`leader_holds`]: crate::engine::leader_holds
 pub async fn fill(
     src: &mut Conn,
+    src_opts: &crate::target::Opts,
     plan: &ViewPlan,
     layout: &Layout,
     targets: &mut [BuildTarget<'_>],
@@ -966,18 +973,31 @@ pub async fn fill(
     if n > 0 && failed.len() == n {
         return Err(failed.remove(0).1);
     }
-    let mut res = src.exec_iter(sql, ()).await?;
+    // The source's half (#531), under the rule of the targets' half below: the statement, then
+    // each chunk of its rows, runs while the source answers a connect of its own.
+    let conn = &mut *src;
+    let started = async move { Ok(conn.exec_iter(sql, ()).await?) };
+    let mut res = crate::target::while_answering(src_opts, Kind::Mysql, bound, metrics, started)
+        .await
+        .context("the source read stopped after 0 row(s)")?;
     Metrics::add(&metrics.source_queries, 1);
     let mut buf: Vec<Vec<Value>> = Vec::with_capacity(per);
     let mut total = 0u64;
     let mut last_log = std::time::Instant::now();
     loop {
-        let row: Option<Row> = res.next().await?;
-        let done = row.is_none();
-        if let Some(r) = row {
-            buf.push(layout.normalize_source(r.unwrap()));
-        }
-        if buf.len() >= per || (done && !buf.is_empty()) {
+        let chunk = async {
+            while buf.len() < per {
+                let Some(r) = res.next().await? else {
+                    return Ok(true);
+                };
+                buf.push(layout.normalize_source(r.unwrap()));
+            }
+            Ok::<_, anyhow::Error>(false)
+        };
+        let done = crate::target::while_answering(src_opts, Kind::Mysql, bound, metrics, chunk)
+            .await
+            .with_context(|| format!("the source read stopped after {total} row(s)"))?;
+        if !buf.is_empty() {
             // Asked again for every chunk, not only once for the build: the gate can close in the
             // middle of a fill (the beat that finds the lock gone arrives on its own task), and a
             // fill that started while the lock was believed must not put one more row into the
