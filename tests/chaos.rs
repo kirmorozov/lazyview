@@ -1804,6 +1804,214 @@ fn chaos_src_blackhole_mid_loop_read() {
     });
 }
 
+/// #549: the binlog loop's round trips on its metadata role (`Engine::meta`: the position saves,
+/// the state rows, the definitions reads) run while the metadata endpoint answers, and no longer.
+/// Before #549 nothing bounded them on the client side after the connect, so a metadata endpoint
+/// that went silent under one held the loop, and with it every view, every target and the stop,
+/// for as long as the silence lasted.
+///
+/// The statement is the flush's position save (`UPDATE _lazyview_status …`). It is put in flight
+/// deterministically, with one gate the server keeps:
+///
+/// 1. The test locks the status row (`SELECT … FOR UPDATE` in an open transaction) and writes rows
+///    the view reads. The flush applies them and saves the position: the save parks on the row
+///    lock, which the test waits for in `information_schema.PROCESSLIST`.
+/// 2. The metadata role's link goes silent in both directions, and the arm is read back.
+/// 3. The test checks again that the save is still parked, and only then ends its transaction.
+///    The server answers, and the answer never reaches lazyview.
+///
+/// Only the metadata role goes through the proxy. The leadership lock stays direct: it follows the
+/// metadata endpoint unless a test names another one, and a silent lock closes the write gates on
+/// its own (the lock task's lease, which this test leaves alone). The silence is a `latency` toxic
+/// that outlasts every wait the test takes while it is armed (see [`src_blackhole_mid_build_read`]).
+///
+/// The loop must give up on the save and say so, naming the silence. Its reconnect fails while the
+/// endpoint is silent, and the next round trip meets the given-up connection (`not sent`) without
+/// ending the run. Once the endpoint answers again, the loop must reconnect the role by itself, the
+/// view must take new rows (oracle check at convergence), and the saved position must reach the
+/// position the engine applied.
+async fn meta_blackhole_mid_position_save(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_items_direct";
+    const SAVE: &str = "saving the binlog position";
+    const UNREACHABLE: &str = "metadata connection still unreachable";
+    let tag = "chaos_bhms";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs("t1")
+        .into_iter()
+        .filter(|s| s.name == VIEW)
+        .collect();
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    let p = toxi
+        .proxy(&db.name, "meta", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_META_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    ov.push(("LAZYVIEW_TEST_LOCK_DSN".into(), engine_dsn(&db)));
+    // The liveness probe's period (#379): a silent endpoint is found within one period plus the
+    // engine's connect bound.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    // A save follows every flush that moved the position within half a second.
+    ov.push(("LAZYVIEW_POSITION_PERSIST_MS".into(), "500".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build",
+    )
+    .await?;
+    let log = eng.log_path.clone();
+    let silent_before = log_lines_about(&log, SAVE, "stopped answering");
+    let unreachable_before = log_lines_about(&log, "", UNREACHABLE);
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let save_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`ID` <> CONNECTION_ID() AND p.`DB` = {} \
+           AND p.`INFO` LIKE 'UPDATE `_lazyview_status`%'",
+        q(&db.name),
+    );
+    let save_parked = || {
+        let (poll, sql) = (&poll, &save_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let sessions = || {
+        let poll = &poll;
+        let sql = "SELECT `DB`, `COMMAND`, `STATE`, LEFT(`INFO`, 80) \
+                   FROM information_schema.`PROCESSLIST` WHERE `ID` <> CONNECTION_ID() \
+                   AND `COMMAND` <> 'Sleep'";
+        async move { rows(&mut *poll.lock().await, sql).await }
+    };
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    exec(
+        &mut gate,
+        "SELECT `instance_id` FROM `_lazyview_status` FOR UPDATE",
+    )
+    .await?;
+    let mut c = db.conn().await?;
+    let (stmts, _) = items_txn(&ids, 5);
+    exec_all(&mut c, &stmts).await?;
+    if let Err(e) = wait_until(
+        "the binlog loop's position save to park on the test's lock of the status row",
+        FAULT_BUDGET,
+        save_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    // Longer than every wait the test takes while it is armed, so the silence never ends on its
+    // own: the test ends it.
+    let hole = 2 * FAULT_BUDGET.as_millis() as u64;
+    for (name, dir) in [("hole_up", Dir::Upstream), ("hole_down", Dir::Downstream)] {
+        toxi.arm(&p, &Toxic::latency(hole, 0, dir).named(name))
+            .await?;
+    }
+    ensure!(
+        save_parked().await?,
+        "{tag}: the position save left the lock of the status row before the silence was read \
+         back, so this run proves nothing"
+    );
+    exec(&mut gate, "ROLLBACK").await?;
+    gate.disconnect().await.ok();
+    if let Err(e) = wait_until(
+        "the binlog loop to give up on its silent metadata role (a line of the position save \
+         naming the silence)",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(log_lines_about(log, SAVE, "stopped answering") > silent_before) }
+        },
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    let line = std::fs::read_to_string(&log)?
+        .lines()
+        .rfind(|l| l.contains(SAVE) && l.contains("stopped answering"))
+        .unwrap_or_default()
+        .to_string();
+    ctx.log(format!(
+        "the loop gave up on its silent metadata role: {line}"
+    ));
+    // The hole stays until the loop's own reconnect has failed on it: from then on the role holds a
+    // given-up connection, and the next save must fail at once without a byte sent (`not sent`),
+    // take the reconnect path again and never end the run.
+    wait_until(
+        "the loop's reconnect of its metadata role to fail on the silent endpoint",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(log_lines_about(log, "", UNREACHABLE) > unreachable_before) }
+        },
+    )
+    .await?;
+    for name in ["hole_up", "hole_down"] {
+        toxi.remove_toxic(&p, name).await?;
+    }
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, the metadata endpoint answering again",
+    )
+    .await?;
+    ensure!(
+        log_lines_about(&log, "", "metadata connection re-established") > 0,
+        "{tag}: the view converged, but the loop never reconnected its metadata role"
+    );
+    ensure!(
+        log_lines_about(&log, "", "not sent: ") > 0,
+        "{tag}: the loop reconnected, but no round trip met the given-up connection (`not sent`) \
+         after the failed reconnect, so this run did not prove that path"
+    );
+    let applied = eng
+        .applied()
+        .context("the engine has not applied a binlog position")?;
+    wait_until(
+        "the saved position to reach the position the engine applied (the saves go on, on the \
+         new metadata connection)",
+        FAULT_BUDGET,
+        || {
+            let (db, applied) = (&db, &applied);
+            async move { Ok(saved_row(db).await?.0 >= *applied) }
+        },
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_meta_blackhole_mid_position_save() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhms", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        meta_blackhole_mid_position_save(&ctx, &toxi).await
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The alert-state scenario of PR O-2 (review A-03 "Remains", work list #1 / O-01+O-02): the
 // state in which the process keeps running while a view stops advancing — a refresh that fails
