@@ -1012,8 +1012,10 @@ fn lag_holders_of<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloorPin<'a> {
     /// A view whose live table misses changes no buffer covers ([`Slot::stale_since`]): a
-    /// definition or source change not reconciled yet, or a change the live version could not
-    /// trace and handed to a rebuild. Held until a build started after it is swapped in.
+    /// definition or source change not reconciled yet, a change the live version could not
+    /// trace and handed to a rebuild, or a build that held the floor at its read and failed for a
+    /// transient cause, whose retry the view still waits for (#362; it may have no table at all
+    /// yet). Held until a build started after it is swapped in.
     Stale { def_id: u64 },
     /// What the live version still owes its table: the replay position of its oldest buffered
     /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]).
@@ -1054,7 +1056,7 @@ impl FloorPin<'_> {
     fn what(&self) -> &'static str {
         match self {
             FloorPin::Stale { .. } => {
-                "a change the live table misses until a rebuild started after it swaps in"
+                "a change the view's table misses until a build started after it swaps in"
             }
             FloorPin::LiveSince { .. } => "changes the live version still owes its table",
             FloorPin::Dedup { .. } => "an id the dedup core holds",
@@ -1261,11 +1263,15 @@ fn pending_floor_of(
 /// re-reads from there and buffers them again instead of leaving the view without them.
 fn building_floor(s: &Slot) -> Option<&Position> {
     let n = s.next.as_ref()?;
-    let routine = s
-        .live
-        .as_ref()
-        .is_some_and(|l| Arc::ptr_eq(&l.plan, &n.plan) && !l.frozen);
-    (!routine).then_some(&n.started)
+    holds_at_read(s.live.as_ref(), n).then_some(&n.started)
+}
+
+/// [`building_floor`]'s rule over a version and the build of the slot: everything but the
+/// routine rebuild of a maintained live version holds the floor at its read. Kept as its own
+/// function so a build that failed ([`Engine::next_failed`]) is judged by the same rule as one in
+/// flight.
+fn holds_at_read(live: Option<&Version>, n: &Next) -> bool {
+    !live.is_some_and(|l| Arc::ptr_eq(&l.plan, &n.plan) && !l.frozen)
 }
 
 /// Whether the view that holds the floor has a build **still coming**: its task has not finished
@@ -1583,7 +1589,9 @@ struct Slot {
     /// Readers see a table that misses changes no dirty set covers (source DDL, upstream view
     /// swapped, or a change the live version could not trace and handed to a rebuild:
     /// [`hand_rebuild_to_build`], [`stale_from`]) since this position, until a build started after
-    /// it is swapped in.
+    /// it is swapped in. A build that held the floor at its read and failed for a transient cause
+    /// leaves its read here for the retry ([`Engine::next_failed`], #362): a first build has no
+    /// table for readers at all until then.
     stale_since: Option<Position>,
     /// Chained view waiting for its upstream lazyview table to be built first.
     waiting: Option<String>,
@@ -11640,6 +11648,9 @@ impl Engine {
             }
         }
         let def_id = self.slots[i].def_id;
+        // Whether this build held the floor at its read (`building_floor`), judged before the live
+        // version takes anything back.
+        let held = holds_at_read(self.slots[i].live.as_ref(), &n);
         if let Some(l) = self.slots[i].live.as_mut() {
             // Changes buffered for the failed version also concern the live one.
             if Arc::ptr_eq(&l.plan, &n.plan) || matches!(l.plan.mode, Mode::Full(_)) {
@@ -11673,6 +11684,15 @@ impl Engine {
         // view and nothing about the peer, and the row must not read `error` while another instance
         // is maintaining the very same view happily.
         if target::is_lock_wait_timeout(&e) || is_leader_hold(&e) {
+            // The retry is what this view is still waiting for, so the floor the failed build held
+            // at its read stays where it was until a build started at or after it swaps in
+            // (`finish_next` releases `stale_since`). Without the pin a failed first build left the
+            // slot with neither a live version nor a build in flight, so nothing held `applied()`
+            // or the saved position for it: both ran to the head while the view had no table
+            // (#362). One position compare per failed build, never per binlog event.
+            if held {
+                stale_from(&mut self.slots[i].stale_since, Some(n.started.clone()));
+            }
             self.slot_building(i, &e).await;
         } else {
             self.slot_error(i, &e).await;
