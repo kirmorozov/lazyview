@@ -19,7 +19,7 @@
   may read — an alias's referenced and membership columns, its literal image, its unit and partial
   keys; a whole-view route's skip mask; and, for a cascade parent or a mapped child, every stored
   column of the shape, since which columns the derivation reads is cascade code's business
-  (`src/engine.rs`, `TableNeed`). Every rows event of that table is compared with the prefix once,
+  (`src/engine/mod.rs:480`, `TableNeed`). Every rows event of that table is compared with the prefix once,
   not per row: the two bitmaps are fields of the event header, so a full image costs a pass over the
   bitmap's own bytes (one word for a table of up to 64 columns) and no row decode beyond what the
   event needed anyway. A short one applies nothing: it is counted (`lazyview_short_row_images_total`),
@@ -107,7 +107,7 @@
 * **Targets.** A view can also be materialized on other servers (`_lazyview.targets`). A refresh
   reads each chunk's sources once and writes the targets independently, so one that fails is
   skipped from then on and reported while the others keep their changes (`refresh`,
-  `src/engine.rs`).
+  `src/engine/refresh.rs:835`).
 * **Crash, restart, resume.** The binlog position is saved in `_lazyview_status`. On a fatal error
   lazyview exits non-zero. After a restart it resumes from the saved position and re-applies the
   changes since then, which is safe to do twice. Each `_lazyview_state` row also carries `route`
