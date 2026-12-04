@@ -875,8 +875,10 @@ impl Engine {
             // One wait per whole-view read (PR G §3.2): the read endpoint must have applied
             // the set the engine consumed, at the bound, before any row is read.
             self.read_barrier().await?;
-            let rows =
-                mv::read_source(&mut self.src, plan, layout, None, &self.metrics, fresh).await?;
+            let rows = self
+                .src
+                .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
+                .await?;
             work.source_queries += 1;
             // Converted once for the chunk and shared by every target of it (`Prepared` is
             // immutable, `diff` only reads it), as the supervisor's chunk op does.
@@ -916,8 +918,10 @@ impl Engine {
             // One wait per whole-view read (PR G §3.2): the read endpoint must have applied
             // the set the engine consumed, at the bound, before any row is read.
             self.read_barrier().await?;
-            let rows =
-                mv::read_source(&mut self.src, plan, layout, None, &self.metrics, fresh).await?;
+            let rows = self
+                .src
+                .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
+                .await?;
             work.source_queries += 1;
             // Converted once for the chunk and shared by every target of it (`Prepared` is
             // immutable, `diff` only reads it), as the supervisor's chunk op does.
@@ -1011,15 +1015,13 @@ impl Engine {
             // One wait per chunk (PR G §3.2): the chunking is `cfg.query_chunk`, the wait is
             // the chunk's one statement on the read connection.
             self.read_barrier().await?;
-            let rows = mv::read_source(
-                &mut self.src,
-                plan,
-                layout,
-                Some(&chunk),
-                &self.metrics,
-                self.caps.fresh_snapshot,
-            )
-            .await?;
+            let fresh = self.caps.fresh_snapshot;
+            let rows = self
+                .src
+                .run(async |c| {
+                    mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh).await
+                })
+                .await?;
             work.source_queries += 1;
             // One conversion per chunk, shared by the chunk's targets (see `mv::apply_prepared`).
             let new = mv::prepare(layout, rows);

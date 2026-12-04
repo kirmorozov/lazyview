@@ -582,7 +582,7 @@ impl Engine {
         if self.flavor.is_mysql_family() {
             let target = self.executed_gtid_text().or_else(|| self.last_gtid.clone());
             if let Some(g) = target {
-                let r = mysql::gtid_wait(&mut self.src, &g).await;
+                let r = self.src.run(async |c| mysql::gtid_wait(c, &g).await).await;
                 self.metrics.beat();
                 match r {
                     // 0: executed; 1: timed out.
@@ -658,7 +658,7 @@ impl Engine {
             && self.boundary.is_some()
         {
             if self.read_node.is_none() {
-                self.read_node = mysql::read_node(&mut self.src).await.ok();
+                self.read_node = self.src.run(async |c| mysql::read_node(c).await).await.ok();
             }
             if self.read_node != Some(true) {
                 let mut state = FenceState {
@@ -668,16 +668,24 @@ impl Engine {
                 };
                 let fallback = self.fallback_wait();
                 let mut report = crate::source::FenceReport::default();
-                match mysql::commit_order(
-                    &mut self.src,
-                    &self.boundary.to_position(),
-                    &self.cfg.instance_id,
-                    &fallback,
-                    &mut state,
-                    &mut report,
-                    &mut || self.metrics.beat(),
-                )
-                .await
+                let at = self.boundary.to_position();
+                let metrics = &self.metrics;
+                let instance_id = &self.cfg.instance_id;
+                match self
+                    .src
+                    .run(async |c| {
+                        mysql::commit_order(
+                            c,
+                            &at,
+                            instance_id,
+                            &fallback,
+                            &mut state,
+                            &mut report,
+                            &mut || metrics.beat(),
+                        )
+                        .await
+                    })
+                    .await
                 {
                     Ok(mysql::CommitStep::Written) => {
                         self.keep_fence_state(state);
@@ -721,7 +729,11 @@ impl Engine {
             &mut self.src,
             &self.query_opts,
             self.cfg.lock_wait_s,
-            |try_no, src| Box::pin(crate::source::maria::snapshot_position(src, fail, try_no)),
+            |try_no, src| {
+                Box::pin(src.run(async move |c| {
+                    crate::source::maria::snapshot_position(c, fail, try_no).await
+                }))
+            },
         )
         .await
     }
