@@ -47,7 +47,8 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
   `CREATE [OR REPLACE] [ALGORITHM=…] [DEFINER=…] [SQL SECURITY …] VIEW name [(columns)] AS SELECT …
   [WITH CHECK OPTION]`.
 * The same `definition` may carry the view's index declarations after its own statement, each
-  after a `;`: `CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <view> (<cols>)`.
+  after a `;`, in either spelling: `CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <view> (<cols>)` or
+  `ALTER TABLE <view> ADD [UNIQUE|FULLTEXT] {INDEX|KEY} <name> (<cols>)`.
   See [declared indexes](#declared-indexes).
 * A column list (`CREATE VIEW v (a, b, c) AS SELECT …`) renames the result columns in order. It
   must have as many names as the SELECT has columns.
@@ -505,7 +506,7 @@ maintained) until an atomic `RENAME TABLE` swap.
 |---|---|
 | new definition | built in the background into `<name>__lv_new`, then renamed into place |
 | `UPDATE _lazyview SET definition = …` | the new version is built next to the live one; changes during the build are buffered and applied; then swapped |
-| appending a `CREATE INDEX …` declaration to the definition, or changing or removing one | the view's indexes are reconciled online, no rebuild; the view's own statement is compared without the `;` that ends it, so appending after `…;` keeps the table too, as does appending while lazyview was stopped. A `FULLTEXT` the family will not add to a live table is the exception: the view is rebuilt online once to take it ([declared indexes](#declared-indexes)) |
+| appending an index declaration (`CREATE INDEX …` or `ALTER TABLE … ADD INDEX …`) to the definition, or changing or removing one | the view's indexes are reconciled online, no rebuild; the view's own statement is compared without the `;` that ends it, so appending after `…;` keeps the table too, as does appending while lazyview was stopped. The same index in the other spelling, and a clause lazyview only reads and ignores, are not a change of the index set: nothing is re-created. A `FULLTEXT` the family will not add to a live table is the exception: the view is rebuilt online once to take it ([declared indexes](#declared-indexes)) |
 | new `name` for the same `_lazyview.id`, or another view name in its `CREATE VIEW` statement | the new table is built; the old one is dropped after the new one is live. `name` follows the statement's view name |
 | `targets` changed | built on the new targets; removed targets are dropped after the swap |
 | `enabled = 0` or row deleted | the table is dropped (with `LAZYVIEW_DROP_REMOVED=true`, the default) |
@@ -527,21 +528,131 @@ again stay wrong. Repair such a view by bumping its rebuild counter
 
 ## Declared indexes
 
-A definition may carry `CREATE [UNIQUE|FULLTEXT] INDEX <name> ON <view> (<cols>)` statements after
-the view's own statement: they declare secondary indexes on the view's table. lazyview converges
-the table to its declarations with the family's online DDL and keeps it converged — the same
-statements the build runs on the shadow table, applied online to the live one.
+A definition may carry index declarations after the view's own statement, each after a `;`, in
+either of the two spellings MySQL accepts. They declare the same index and mean the same thing
+here:
 
-**A declared index that cannot be built is recorded and forgotten.** Whatever the reason — the
-statement is refused at parse (an unsupported form, another table's name, a column the view does
-not define), the target refuses it (an over-budget key, an index kind the target has not got, a
-UNIQUE the rows do not satisfy, with the duplicate key the server names), or a later write breaks
+```sql
+CREATE VIEW item_totals AS SELECT owner_id, SUM(amount) AS total FROM items GROUP BY owner_id;
+CREATE INDEX i_total ON item_totals (total);                       -- the way you would write it
+ALTER TABLE item_totals ADD INDEX i_total (total);                 -- the way a dump writes it
+ALTER TABLE item_totals ADD KEY i_total (total);                   -- KEY is the same thing
+ALTER TABLE item_totals ADD UNIQUE KEY u_owner (owner_id);         -- UNIQUE (or FULLTEXT)
+ALTER TABLE item_totals ADD UNIQUE u_owner (owner_id);             -- the INDEX keyword optional
+ALTER TABLE item_totals ADD CONSTRAINT u_owner UNIQUE (owner_id);  -- …or the name from CONSTRAINT
+-- one statement may carry several comma-separated ADD clauses, as mysqldump writes them:
+ALTER TABLE item_totals ADD INDEX i_total (total), ADD UNIQUE KEY u_owner (owner_id);
+```
+
+lazyview converges the view's table to its declarations with the family's online DDL and keeps it
+converged — the same statements the build runs on the shadow table, applied online to the live one
+— and never invents an index you did not write.
+
+**The two spellings are one index.** What is applied is identical for both: same name, same kind
+(plain, `UNIQUE`, `FULLTEXT`), same columns in the order written. Switching a declaration from one
+spelling to the other is not a change of the index set and re-creates nothing. Column lists are
+checked the same way in both (one grammar, one set of options): a column the view does not define
+is refused, and so is anything in the engine's reserved `_lv_*` namespace, its index name or one of
+its columns. The name is required in both
+spellings — an unnamed `ADD INDEX (…)`, `ADD KEY (…)` or `ADD UNIQUE (…)` is refused with a message
+saying the name is missing, because lazyview drops and re-creates an index by its name. One refused
+clause never takes the clauses beside it down: the named indexes of the same statement are still
+created. And lazyview never replays your `ALTER TABLE`: each accepted declaration becomes its own
+`CREATE [UNIQUE|FULLTEXT] INDEX` on each target, PostgreSQL included, where no
+`ALTER TABLE … ADD INDEX` exists (there the index lands under the physical name
+`<view>_<name>`).
+
+### What lazyview reads and ignores
+
+A definition is not always written by hand, so it may carry more than lazyview implements. Every
+clause and option the parser can read is accepted and costs one `not implemented yet` `WARN` in the
+engine log, said once: a reload of the same text repeats nothing, and a definition that gained or
+lost such a clause says the new thing. What is read and ignored is not part of the view's index set
+— changing it re-creates nothing, records nothing in `_lazyview_state.failed_indexes`, writes
+nothing on the view's state row and never moves `/readyz`.
+
+An option lazyview does not implement is left out and the index is still built from its name, its
+kind and its columns. One `WARN` per option, in the shape
+`not implemented yet: <option> on index <name> is ignored`:
+
+| You write | The `WARN` names |
+|---|---|
+| `(total) USING BTREE` / `USING HASH`, before or after the column list | `USING BTREE`, `USING HASH` |
+| `(total) COMMENT 'by hand'` | `an index COMMENT` |
+| `(total) ALGORITHM=INPLACE`, `LOCK=NONE` | `ALGORITHM=INPLACE`, `LOCK=NONE` |
+| `(total) VISIBLE` / `INVISIBLE` | `VISIBLE`, `INVISIBLE` |
+| `(total) WITH (fillfactor=70)`, `WITH PARSER p` | `WITH storage options` |
+| `(total) KEY_BLOCK_SIZE=16` | `KEY_BLOCK_SIZE` |
+| `(total(4))`, a prefix length | `a prefix length total(4)` |
+| `(total DESC, owner_id)`, `ASC` too | `a DESC sort order`, `a ASC sort order` |
+
+A prefix length is dropped rather than honoured, so the whole column is keyed: if the whole column
+does not fit the target's key budget, that index fails the ordinary way — recorded as failed with
+the target's reason, and the view is maintained without it.
+
+Every other clause of an `ALTER TABLE` on the view is read and ignored the same way, one `WARN`
+each, naming the view and quoting the clause's own text (collapsed to one line, cut short when
+long): `<view>: not implemented yet: <clause kind> (<clause text>) is ignored`.
+
+| You write (one clause of `ALTER TABLE <view> …`) | `clause kind` |
+|---|---|
+| `ADD PRIMARY KEY (id)`, `ADD CONSTRAINT pk PRIMARY KEY (id)` | `ADD PRIMARY KEY` |
+| `ADD [COLUMN] sig INT`, `ADD COLUMN sig VARCHAR(32) AS (…) VIRTUAL`, `ADD (sig INT)` | `ADD COLUMN` |
+| `ADD CONSTRAINT fk FOREIGN KEY (…) REFERENCES …` | `ADD FOREIGN KEY` |
+| `ADD CONSTRAINT chk CHECK (…)` | `ADD CHECK` |
+| `DROP INDEX i` / `DROP KEY i`, `DROP COLUMN c` / `DROP c`, `DROP PRIMARY KEY`, `DROP FOREIGN KEY`, `DROP CHECK …`, `DROP CONSTRAINT …` | `DROP INDEX`, `DROP COLUMN`, `DROP PRIMARY KEY`, `DROP FOREIGN KEY`, `DROP CHECK`, `DROP CONSTRAINT` |
+| `MODIFY COLUMN …`, `CHANGE COLUMN …`, `RENAME COLUMN … TO …`, `RENAME TABLE …`, `ALTER COLUMN … SET DEFAULT …` | `MODIFY COLUMN`, `CHANGE COLUMN`, `RENAME COLUMN`, `RENAME TABLE`, `ALTER COLUMN` |
+| `ENGINE=InnoDB`, `COMMENT='…'`, `ROW_FORMAT=DYNAMIC`, `ALGORITHM=INPLACE`, `LOCK=NONE`, `DEFAULT CHARSET=utf8mb4`, … | `table option ENGINE`, `table option COMMENT`, `table option ROW_FORMAT`, … |
+
+The table options lazyview recognises as its own to ignore are `ALGORITHM`, `AUTO_INCREMENT`,
+`AVG_ROW_LENGTH`, `CHARSET`, `CHECKSUM`, `COLLATE`, `COMPRESSION`, `CONNECTION`,
+`DELAY_KEY_WRITE`, `ENCRYPTION`, `ENGINE`, `FORCE`, `INSERT_METHOD`, `KEY_BLOCK_SIZE`, `LOCK`,
+`MAX_ROWS`, `MIN_ROWS`, `PACK_KEYS`, `PASSWORD`, `ROW_FORMAT`, `STATS_AUTO_RECALC`,
+`STATS_PERSISTENT`, `STATS_SAMPLE_PAGES`, `TABLESPACE`, `UNION`, `COMMENT`, and the two-word
+spellings a dump writes (`DEFAULT CHARSET`, `DEFAULT COLLATE`, `CHARACTER SET`, `ENABLE KEYS`,
+`DISABLE KEYS`).
+
+The index clauses of such a statement *are* applied:
+`ADD INDEX i (a), ADD PRIMARY KEY (id)` creates `i` and warns about the primary key. An ignored
+clause is never a failure and never an `ERROR` line.
+
+**A generated column of the view is not a feature yet.** `ADD [COLUMN]` is on that ignore list
+until [phase 4 (#470)](https://github.com/kirmorozov/lazyview/issues/470) builds it, so a
+definition that adds a generated column and indexes it loses the index: an index over a column the
+view does not define is refused by name, exactly as it is without the `ADD COLUMN` clause beside
+it. (This is unrelated to a generated column of a *source* table, which the analyzer reads as an
+ordinary column of the view.)
+
+**An index lazyview cannot mean is skipped, not built under another meaning.** Three constructs
+change *which* index a statement declares, so lazyview builds nothing rather than a different
+index than the one you asked for: an expression (functional) part `((UPPER(total)))`, a
+partial-index `WHERE total > 0`, or `SPATIAL`. The one index is skipped with one `WARN`
+(`not implemented yet: a partial-index WHERE clause on index i_w: the index is skipped`), the
+statement is still read to its end, and it is not a failure: no failed record, no `ERROR`, and the
+rest of the script is untouched. Same answer on every flavor: the same definition means the same
+thing on MySQL, MariaDB and PostgreSQL, even where one server would accept what another rejects.
+
+**A declared index that cannot be built is recorded and forgotten.** Whatever the reason — text
+this grammar cannot read at all, a declaration the cross-checks refuse (a table other than the
+view, one of the engine's reserved `_lv_*` names, a column the view does not define, an index with
+no name), the target refusing it (an over-budget key, an index kind the target has not got, a
+UNIQUE the rows do not satisfy, with the duplicate key the server names), or a later write breaking
 a UNIQUE that was built (that index is dropped) — lazyview logs ONE `ERROR` line naming the view,
 the target, the index and the reason, records it in `_lazyview_state.failed_indexes`, and keeps
 maintaining the view without it. The view stays `ready`; `last_error` is not used for it; nothing
 is rebuilt; the declaration is never tried again — not by a later pass, not by a restart — until
 it changes. Changing the declaration (its text, or the view's own statement) clears its record and
 gives it one new attempt. Fix the data or the statement, then edit the declaration.
+
+**What counts as text the grammar cannot read.** A follow-up statement that is neither spelling
+(`DROP TABLE items;` after the view), a `CREATE` with no `INDEX`, an `ON` missing before the table,
+a column list that is missing, empty (`()`) or holds a stray comma (`(total,)`), a `(` the
+statement never closes, anything after the `)` that closes the list or after the statement itself,
+and a clause of `ALTER TABLE` that is none of the clauses above (say `DISCARD TABLESPACE`). It is
+that one statement's failure alone — the indexes the rest of the script declares are still built —
+and nothing of the refused statement is ever sent to a target, so no half of it lands there. One
+statement lazyview *can* read but will not build (a `SPATIAL` index, an expression part, a partial
+index) is the other outcome: skipped with one `WARN`, and no record at all.
 
 A failed index never stalls the view: the rows the broken UNIQUE refused are applied once the
 index is dropped. A view table that carries a declared UNIQUE is therefore written with care:
@@ -563,6 +674,37 @@ change of key.
 A `FULLTEXT` the family will not add to a live table (MySQL refuses it under `LOCK=NONE`) is not
 a failure: the view is rebuilt online once, and the shadow table of that rebuild carries the
 index.
+
+**A view running without one of its declared indexes says so — as a record, never as a state.** An
+index is an optimisation: the rows are right and served with or without it. So what the view's
+table does not carry yet is recorded beside the failed record, and an index pass never changes the
+view's state: it writes no view state at all (the `building` write it once made is gone, #484),
+the record goes to the row in an `UPDATE` that names only `pending_indexes` — never `state`,
+`managed` or `refreshed_at` — and `/readyz` never waits for an index. The pass asks the table what
+it lacks BEFORE its statement goes to the server: once the statement is on the server, the
+engine's own read of the table queues behind its pending exclusive metadata lock, so afterwards the
+question has no answer. The record then stands until the pass that finds the set converged clears
+it. It names every declaration the table does not carry, the `FULLTEXT` awaiting its rebuild
+included; an index the view no longer declares is not owed (the pass drops an extra key in silence,
+and a removed declaration clears its record); and a record survives the restart, so a run that died
+with one of its statements in flight still names what it owes after the start. Three readouts say
+the same thing:
+
+| Readout | What it says |
+|---|---|
+| `_lazyview_state.pending_indexes` | a JSON list `[{"index", "since_unix"}]` per view and target, `NULL` when the table carries every declaration. `index` is the name the target knows it under — the declared one, or on PostgreSQL the physical `<view>_<name>`; `since_unix` is when the engine first noticed this one missing, kept while it stays owed, so the row tells how long the view has run without it (a declaration that was converged or removed and comes back starts a new stamp). A value that is not that shape — a hand edit — records nothing: the next pass re-derives it. Unlike `failed_indexes`, it is not a column of `_lazyview_overview`: read the state row or `/stats` |
+| `GET /stats` | `pending_indexes` (the same list, with each entry's `target`) and `pending_index_count` ([/stats](operations.md#per-view-update-statistics)) |
+| `GET /metrics` | `lazyview_view_pending_indexes{view="<schema>.<view>"}`, the count as a series ([metrics](operations.md#metrics)) |
+
+A record whose write did not land (the target was not writable, the instance lost the lock) stays
+owed in memory and is written again by the next pass. **A declaration is never in both records at
+once: failed wins** (#469's `idx_failed_named`, `src/engine.rs:16121`). A declaration the target
+refused is not something the pass still owes, so it never joins the pending list — neither when it
+is written (the names already recorded failed are filtered out) nor afterwards (the pass that
+records a new failure takes that index out of the target's pending record on the spot).
+`pending_index_count` above `0` for a view that keeps it is worth a look: a `FULLTEXT` still
+waiting on its rebuild, or a statement waiting on a reader that never lets go of the table's
+metadata lock.
 
 Appending a declaration to a definition never rebuilds the view: the index set is reconciled
 online. This holds when the definition was written with a trailing `;`, and when the append
@@ -604,6 +746,7 @@ lazyview, so the audit log attributes every definition change to whoever made it
 | `rebuild_served` | the `_lazyview.rebuild` value this view and target were last built from, so a request is pending while `rebuild <> rebuild_served` ([rebuilding a view](#rebuilding-a-view)) |
 | `last_error` | the error message in state `error` |
 | `failed_indexes` | JSON list of the declared indexes this view and target operate without: `[{"index", "fingerprint", "reason", "since_unix"}]`, `NULL` when none. Written once per failure; a restart reads it back, so nothing in it is tried again until its declaration changes. Also shown by `_lazyview_overview` ([declared indexes](#declared-indexes)) |
+| `pending_indexes` | JSON list of the declared indexes the online pass still owes this view and target: `[{"index", "since_unix"}]`, `NULL` when the table carries them all. A record, not a state: the pass writes this column and no other, and the view stays `ready` while one waits ([declared indexes](#declared-indexes)) |
 | `refreshed_at` | last time the table was built or refreshed |
 | `updated_at` | last change of this row |
 
