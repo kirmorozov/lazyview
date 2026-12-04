@@ -858,10 +858,13 @@ async fn delete_rows_exact<C: Queryable>(
 
 /// One target of a build: its connection by family (the `target::Conn` enum, no trait
 /// object; T6), so one build fills MySQL and PostgreSQL shadows side by side from one read.
+/// `opts` and `kind` dial the target again for the liveness probe of [`fill`] (#379).
 pub struct BuildTarget<'a> {
     pub conn: &'a mut crate::target::Conn,
     pub schema: String,
     pub write: WriteOpts,
+    pub opts: &'a crate::target::Opts,
+    pub kind: crate::target::Kind,
 }
 
 /// Why a build's fill stopped on the leadership gate, in the one wording every refusal of this gate
@@ -912,6 +915,14 @@ pub struct Filled {
 /// fill: the caller records it as that target's failure and the lag path keeps the whole view owed, so
 /// the catch-up runs again once the lock answers.
 ///
+/// `bound` is the target's statement bound (`LAZYVIEW_TARGET_TIMEOUT_MS`), used as a liveness
+/// probe period (#379). Each target's write of each chunk runs for as long as the target answers
+/// a connect of its own ([`crate::target::while_answering`]). A slow target, such as a
+/// starved link, is waited for, because failing its build would only start the whole fill again.
+/// A target that answers nothing has failed this fill, like one whose INSERT failed. The fill never
+/// waits on it again: its statement may still be on the connection, and the build drops that
+/// connection.
+///
 /// [`leader_holds`]: crate::engine::leader_holds
 pub async fn fill(
     src: &mut Conn,
@@ -920,6 +931,7 @@ pub async fn fill(
     targets: &mut [BuildTarget<'_>],
     name: &str,
     batch_rows: usize,
+    bound: std::time::Duration,
     metrics: &Metrics,
     hold: &(dyn Fn() -> bool + Sync),
 ) -> Result<Filled> {
@@ -939,9 +951,13 @@ pub async fn fill(
         // needs no UTC block: its connect-time `session_setup` (T1.4) already pins
         // `TimeZone='UTC'`, so the MySQL session dance is skipped for it (T4.7).
         for (k, t) in targets.iter_mut().enumerate() {
+            let (opts, kind) = (t.opts, t.kind);
             if let crate::target::Conn::Mysql(c) = &mut t.conn {
-                if let Err(e) = c.query_drop(format!("SET {UTC_SESSION}")).await {
-                    failed.push((k, e.into()));
+                let set = async { Ok(c.query_drop(format!("SET {UTC_SESSION}")).await?) };
+                if let Err(e) =
+                    crate::target::while_answering(opts, kind, bound, metrics, set).await
+                {
+                    failed.push((k, e));
                 }
             }
         }
@@ -976,18 +992,24 @@ pub async fn fill(
                 }
                 // Plain INSERTs into the shadow, in the target's own dialect (T4.7): MySQL's
                 // `insert_rows` or the same statement bound by `PgConn::insert_rows` (T4.1).
-                let r = match &mut t.conn {
-                    crate::target::Conn::Mysql(c) => {
-                        insert_rows(
-                            c, &t.schema, &shadow, layout, &buf, &t.write, false, metrics,
-                        )
-                        .await
-                    }
-                    crate::target::Conn::Postgres(c) => {
-                        c.insert_rows(&t.schema, &shadow, layout, &buf, &t.write, false, metrics)
+                let (opts, kind) = (t.opts, t.kind);
+                let write = async {
+                    match &mut t.conn {
+                        crate::target::Conn::Mysql(c) => {
+                            insert_rows(
+                                c, &t.schema, &shadow, layout, &buf, &t.write, false, metrics,
+                            )
                             .await
+                        }
+                        crate::target::Conn::Postgres(c) => {
+                            c.insert_rows(
+                                &t.schema, &shadow, layout, &buf, &t.write, false, metrics,
+                            )
+                            .await
+                        }
                     }
                 };
+                let r = crate::target::while_answering(opts, kind, bound, metrics, write).await;
                 if let Err(e) = r {
                     failed.push((
                         k,
