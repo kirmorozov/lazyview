@@ -1262,6 +1262,234 @@ fn chaos_src_slow_recovers() {
     });
 }
 
+/// Issue #380: a definition change that starts reading a column, rebuilt online while the query
+/// role (every source read: the build's fill, the refresh of the changes buffered during the
+/// build, the reads after the swap) crawls through `latency{120,60}` + `bandwidth{64}` both ways.
+/// One row once kept its pre-update value of exactly that column. Every window an update of the
+/// new column can land in is driven on purpose, each by its own observable, never by a timer:
+///
+/// * **during the build**: one update once the state row says `building`;
+/// * **between the fill and the swap**: the swap's `RENAME TABLE` is held by this test's own
+///   metadata lock on the live table (an open transaction that read it), and two updates of the
+///   new column plus one of a column the old definition reads land while the processlist shows the
+///   rename waiting. They are one statement, so one rows event: `rows_seen` moving past it proves
+///   the engine read it before the rename could run;
+/// * **right after the swap**: three updates of the new column, each in a flush of its own
+///   (`flushes` moves between them), from the first flush the new version runs.
+///
+/// The view must then equal its oracle at convergence, and each touched row must carry the
+/// value its last update wrote.
+#[test]
+fn chaos_query_definition_change_keeps_every_update_of_the_new_column() {
+    let _one = toxi::exclusive();
+    scenario("chaos_query_def_change", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        definition_change_on_a_throttled_query_role(&ctx, &toxi).await
+    });
+}
+
+/// `n` distinct ids out of `ids`, drawn from `seed` alone.
+fn draw_ids(ids: &[i64], n: usize, seed: u64) -> Vec<i64> {
+    let mut left = ids.to_vec();
+    (0..n)
+        .map(|k| {
+            let at = derive_seed(seed, &format!("id{k}")) % left.len() as u64;
+            left.swap_remove(at as usize)
+        })
+        .collect()
+}
+
+async fn definition_change_on_a_throttled_query_role(ctx: &Arc<Ctx>, toxi: &Toxi) -> Result<()> {
+    let tag = "chaos_q380";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    // Enough rows that the fill streams more than one chunk through the throttled link.
+    let sizes = Sizes {
+        products: 4000,
+        ..small_sizes()
+    };
+    setup_soak(&db, ctx.sub_seed(tag), sizes).await?;
+    let p = toxi
+        .proxy(&db.name, "query", &toxi::upstream(ctx.flavor()))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let qdsn = dsn_via_proxy(&engine_dsn(&db), p.listen)?;
+    let old = ViewSpec::new(
+        "vm_items",
+        Kind::Incremental,
+        "SELECT id, qty, price FROM items WHERE id > 0",
+    );
+    let new = ViewSpec::new(
+        "vm_items",
+        Kind::Incremental,
+        "SELECT id, qty, price, label FROM items WHERE id > 0",
+    );
+    // The swap's lock wait outlasts the gate below by far: the gate, not the setting, decides
+    // when the rename runs.
+    let (mut eng, idmap) = start_with_views(
+        ctx,
+        &db,
+        &[old],
+        &[
+            ("LAZYVIEW_TEST_QUERY_DSN", qdsn.as_str()),
+            ("LAZYVIEW_SWAP_LOCK_WAIT_S", "120"),
+        ],
+    )
+    .await?;
+    let m = eng.metrics.clone();
+    let mut c = db.conn().await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    let all: Vec<i64> = rows(&mut c, "SELECT id FROM items WHERE id > 0 ORDER BY id")
+        .await?
+        .into_iter()
+        .filter_map(|r| r[0].as_deref().and_then(|s| s.parse().ok()))
+        .collect();
+    ensure!(all.len() >= 100, "the seed left {} items", all.len());
+    let picked = draw_ids(&all, 7, ctx.sub_seed("ids"));
+    let (building, gated, gated_qty, after) =
+        (picked[0], [picked[1], picked[2]], picked[3], &picked[4..]);
+
+    for (name, t) in [
+        ("lat-down", Toxic::latency(120, 60, Dir::Downstream)),
+        ("lat-up", Toxic::latency(120, 60, Dir::Upstream)),
+        ("bw-down", Toxic::bandwidth(64, Dir::Downstream)),
+        ("bw-up", Toxic::bandwidth(64, Dir::Upstream)),
+    ] {
+        toxi.toxic(&p, &t.named(name)).await?;
+    }
+    let armed = toxi.toxics(&p).await?;
+    ensure!(
+        armed.len() == 4,
+        "the throttle is not armed on {}: {:?}",
+        p.name,
+        armed.iter().map(|t| &t.name).collect::<Vec<_>>()
+    );
+
+    // The gate: a reader's open transaction on the live table holds its metadata lock, which
+    // the swap's RENAME needs exclusively.
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    scalar(&mut gate, "SELECT COUNT(*) FROM vm_items").await?;
+
+    let old_hash = current_hash(&mut c, "vm_items").await?;
+    exec(
+        &mut c,
+        &format!(
+            "UPDATE _lazyview SET definition = {} WHERE id = {}",
+            q(&new.definition),
+            idmap["vm_items"]
+        ),
+    )
+    .await?;
+    wait_until(
+        "vm_items to be building its new version",
+        t_ready(),
+        || async {
+            let mut s = db.conn().await?;
+            let st = view_state(&mut s, "vm_items").await?;
+            s.disconnect().await.ok();
+            Ok(st.iter().any(|r| r.state == "building"))
+        },
+    )
+    .await?;
+    exec(
+        &mut c,
+        &format!("UPDATE items SET label = 'build-{building}' WHERE id = {building}"),
+    )
+    .await?;
+
+    let rename_waits = format!(
+        "INFO LIKE 'RENAME TABLE%' AND INFO LIKE {} AND STATE LIKE 'Waiting for table metadata lock%'",
+        q(&format!("%{}%vm_items%", db.name))
+    );
+    let waiting = || async {
+        let mut s = db.conn().await?;
+        let n = session_ids(&mut s, &rename_waits).await?.len();
+        s.disconnect().await.ok();
+        Ok::<bool, anyhow::Error>(n > 0)
+    };
+    wait_until(
+        "the swap's RENAME to wait for the gate's metadata lock",
+        t_ready(),
+        waiting,
+    )
+    .await
+    .context("the build never reached its swap")?;
+    let seen = m.rows_seen.load(Ordering::Relaxed);
+    exec(
+        &mut c,
+        &format!(
+            "UPDATE items SET label = IF(id = {gated_qty}, label, CONCAT('gate-', id)), \
+             qty = IF(id = {gated_qty}, qty + 1, qty) WHERE id IN ({}, {}, {gated_qty})",
+            gated[0], gated[1]
+        ),
+    )
+    .await?;
+    wait_until(
+        "the engine to read the gated update",
+        t_catchup(),
+        || async { Ok(m.rows_seen.load(Ordering::Relaxed) >= seen + 3) },
+    )
+    .await?;
+    ensure!(
+        waiting().await?,
+        "the RENAME stopped waiting before the gate was released: the gated update did not land \
+         between the fill and the swap"
+    );
+    exec(&mut gate, "COMMIT").await?;
+    gate.disconnect().await.ok();
+    wait_rebuilt(&mut c, &mut eng, "vm_items", &old_hash, t_ready()).await?;
+    ctx.log(format!(
+        "swapped: build-window id {building}, gated ids {gated:?} (+ qty of {gated_qty})"
+    ));
+
+    for (k, id) in after.iter().enumerate() {
+        let flushes = m.flushes.load(Ordering::Relaxed);
+        exec(
+            &mut c,
+            &format!("UPDATE items SET label = 'after-{k}-{id}' WHERE id = {id}"),
+        )
+        .await?;
+        wait_until("a flush after the update", t_catchup(), || async {
+            Ok(m.flushes.load(Ordering::Relaxed) > flushes)
+        })
+        .await?;
+    }
+
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    let touched = picked
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let stale = rows(
+        &mut c,
+        &format!(
+            "SELECT i.id, i.label, v.label FROM items i JOIN vm_items v ON v.id = i.id \
+             WHERE i.id IN ({touched}) AND NOT (i.label <=> v.label)"
+        ),
+    )
+    .await?;
+    ensure!(
+        stale.is_empty(),
+        "rows of vm_items kept a label the source had replaced (id, source, view): {stale:?}; \
+         build-window id {building}, gated ids {gated:?}, after-swap ids {after:?}"
+    );
+    verify(
+        ctx,
+        &mut eng,
+        &db,
+        &[new],
+        "after the throttled definition change",
+    )
+    .await?;
+    c.disconnect().await.ok();
+    eng.stop().await?;
+    Ok(())
+}
+
 /// `limit_data{bytes:B}` inside the first big row event of the dump link: the stream dies in the
 /// middle of one binlog event, the engine reconnects and re-reads the event **whole** from the
 /// persisted position. `B` is half the byte length of the block the scenario is about to write,
