@@ -349,7 +349,7 @@ server plus the daemon. CI runs the suite wherever the map routes the chaos bina
 blocking flavor (unit `chaos`) for `tests/chaos.rs` itself and the version-sensitive replication
 paths (`src/binlog*`, `src/source/*`, `src/fence*`); on the pair `mysql84` and `mariadb1011` (unit
 `chaos2`) for `src/meta.rs` — the saved position, the fourth line of that map block — and for the
-orchestration core (`src/engine.rs`, `src/supervisor.rs`, `src/coord.rs`, `src/mem.rs`); and on
+orchestration core (`src/engine/*`, `src/supervisor.rs`, `src/coord.rs`, `src/mem.rs`); and on
 every flavor, the advisory one included, for the comprehensive set (its PostgreSQL target
 scenarios are a separate leg of `pgall`). `scripts/chaos-gate.sh` fails the step on any failure
 `tests/chaos-known-red.txt` does not list (the plain integration shards are gated the same way, on
@@ -519,7 +519,7 @@ Workflows in `.github/workflows/`:
     job dispatches `ci.yml` when the label is `ci:full` and is skipped for any other, so it runs
     no checks of its own (see the `ci:full` bullet below).
   * a **ready pull request** runs `base` plus the checks its changed paths select:
-    `src/engine.rs` the latest-LTS cells with the slow tier, the supervisor-off cells, a chaos
+    `src/engine/*` the latest-LTS cells with the slow tier, the supervisor-off cells, a chaos
     pair on `mysql84` and `mariadb1011`, the four blocking cluster lanes, the bounded soak and the
     PostgreSQL target; `tests/chaos.rs` the chaos binary on every blocking flavor; `src/dedup/*`
     and `src/intset.rs` the latest-LTS cells of every family with the slow tier, which rule 7 of

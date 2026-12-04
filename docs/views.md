@@ -35,9 +35,9 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
   writes the column (the only statement it runs against the table is the read, `load_definitions`,
   `src/meta.rs:648`), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
   and the other goes into error (the owner of a name is its smallest `id` — `index_definitions`,
-  `src/engine.rs:4624`):
+  `src/engine/indexes.rs:161`):
   ``name `x` already used by row #7: rename this view, or remove the other definition with DELETE
-  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine.rs:4247-4252`; the qualified table name is
+  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine/indexes.rs:145-150`; the qualified table name is
   `defs_table`, `src/meta.rs:165`, so it names the definitions schema).
 * `name` ignores letter case. A view whose name differs from another row's only in case
   (`lz_case` next to `Lz_Case`) goes into error, keeping its own name:
@@ -99,11 +99,11 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * lazyview notices the new value on the binlog, rebuilds that one view — its other views are
   untouched — and swaps the table in, online, like any changed definition
   ([changes while running](#changes-while-running)): a pending request is a build, not a resume
-  (`src/engine.rs:4740-4745`), so the new table is filled from the source and the changes that arrive
+  (`src/engine/startup.rs:1195-1200`), so the new table is filled from the source and the changes that arrive
   while it fills are applied before the swap. The swap rebuilds the chained views that read it.
 * It is a counter, so a request is served exactly once: lazyview records the value it built from
   in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:619-642`), and a request
-  is pending while `rebuild <> rebuild_served` (`src/engine.rs:4740`, `:5554`, `:5572`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine.rs:450-465`) — a difference, not
+  is pending while `rebuild <> rebuild_served` (`src/engine/startup.rs:1195`, `src/engine/slots.rs:146`, `:165`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine/startup.rs:288-303`) — a difference, not
   a greater-than, so the counter never has to come back down. Lazyview never writes `rebuild`
   itself, so a request cannot be answered away or reset under you. A request made while lazyview is
   stopped is served by the next start.
@@ -316,7 +316,7 @@ cascade of any kind — a traced one, which the core cannot follow its parent's 
 any cascade at all while the core lacks #167's replay-window fixes — and a plan whose occurrence
 resolves its units through a hop, whose answers the core keeps in a cache a same-window partner
 change cannot invalidate. Each refused definition is reported once while it stays refused, at
-INFO, naming the view and the core's reason (`rebuild_routes`, `src/engine.rs`). `route` and
+INFO, naming the view and the core's reason (`rebuild_routes`, `src/engine/routes.rs:120`). `route` and
 `access` are also columns of [`_lazyview_overview`](#metadata-tables); the plan comparison of the
 setup run is in [configuration](configuration.md#behaviour).
 
@@ -708,7 +708,7 @@ the same thing:
 
 A record whose write did not land (the target was not writable, the instance lost the lock) stays
 owed in memory and is written again by the next pass. **A declaration is never in both records at
-once: failed wins** (#469's `idx_failed_named`, `src/engine.rs:16121`). A declaration the target
+once: failed wins** (#469's `idx_failed_named`, `src/engine/mod.rs:1397`). A declaration the target
 refused is not something the pass still owes, so it never joins the pending list — neither when it
 is written (the names already recorded failed are filtered out) nor afterwards (the pass that
 records a new failure takes that index out of the target's pending record on the spot).

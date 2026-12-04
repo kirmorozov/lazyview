@@ -50,14 +50,14 @@ changing them needs a server restart, then restart lazyview to clear the
 warning.
 
 How the check works, and what it covers: the two checks run once, at startup, from `Engine::start`
-(`src/engine.rs:3274`, `:3307`). The two lists are columns 2 and 3 of that same status statement
+(`src/engine/startup.rs:418`, `:451`). The two lists are columns 2 and 3 of that same status statement
 (`binlog_filters`, `src/binlog/probe.rs:53`, exported at `src/binlog.rs:63`). A schema counts as
 excluded when a non-empty `binlog-do-db` leaves it out, or when `binlog-ignore-db` names it
 (`schema_filtered`, `src/binlog/probe.rs:87`) — comma-separated lists, spaces around the entries
 ignored, names compared exactly and case-sensitively, as the server compares database names on the
 platform; the unit test `schema_filtered_by_binlog_filters` (`src/binlog/tests.rs:686`) pins those
 cases. A server whose status cannot be read is debug-logged rather than warned
-(`src/engine.rs:209-216`): the filters are one possible reason for missing changes, not something a
+(`src/engine/startup.rs:210-217`): the filters are one possible reason for missing changes, not something a
 run needs in order to start.
 
 | excluded schema | what stops arriving | what to do |
@@ -65,14 +65,14 @@ run needs in order to start.
 | lazyview's own (`LAZYVIEW_DATABASE`) | its metadata and visibility-fence writes are not binlogged, so the fence cannot prove visibility | remove the filter or include the schema |
 | a source schema (the source DSN's default, when it differs from it) | changes to tables in that schema never reach lazyview | remove the filter or include the schema |
 
-Both are branches of `binlog_filter_checks` (`src/engine.rs:201`), and only the first of the two
+Both are branches of `binlog_filter_checks` (`src/engine/startup.rs:202`), and only the first of the two
 warnings names the remedy: it ends `remove the filter or include {schema}`
-(`src/engine.rs:219-224`), while the other stops at `changes to tables in {s} never reach
-lazyview` (`src/engine.rs:228-231`). The server asked is the one whose binlog lazyview reads, the
+(`src/engine/startup.rs:220-225`), while the other stops at `changes to tables in {s} never reach
+lazyview` (`src/engine/startup.rs:229-232`). The server asked is the one whose binlog lazyview reads, the
 writer: the control connection when `LAZYVIEW_READ_DSN` moves the `SELECT`s to a replica
-(`src/engine.rs:3274`), the source connection when there is no read split (`:3307`). A replica is
+(`src/engine/startup.rs:418`), the source connection when there is no read split (`:451`). A replica is
 not asked — its own status statement speaks for its own log, and these are writer-side checks,
-"properties of the server the stream comes from" (`src/engine.rs:3250-3252`).
+"properties of the server the stream comes from" (`src/engine/startup.rs:394-396`).
 
 ### sql_mode
 
@@ -502,19 +502,19 @@ LAZYVIEW_DEFINITIONS_DATABASE=shop_views                       # where _lazyview
 
 Both runs read the variable, so give the setup run the same value: pointed at no definitions
 schema, it creates `_lazyview` in the service's own schema (`ensure`, `src/meta.rs:415-418`, the
-fallback `src/engine.rs:3214-3217`) and the operations run then stops with
+fallback `src/engine/startup.rs:358-361`) and the operations run then stops with
 ``lazyview's own tables are not ready (table `lazyview`.`_lazyview` is missing). Fix: run
 `lazyview setup` with the setup account, then start the service again``, exit `2` (`verify`,
 `src/meta.rs:339-341`, `SetupRequired`, `src/meta.rs:259-268`, exit `src/main.rs:159-162`). A service
 that started with the setting logs ``definitions table `shop_views`.`_lazyview` (the service reads
-it only)`` (`src/engine.rs:3218-3222`).
+it only)`` (`src/engine/startup.rs:362-366`).
 
 And the definitions schema has to be binlogged: a definition you change there reaches the service
-as a binlog event on that table, which the service treats as one of its own for this (`own_defs`, `src/engine.rs:7028`, the pair built at `src/engine.rs:3496`), so a `binlog-do-db` / `binlog-ignore-db`
+as a binlog event on that table, which the service treats as one of its own for this (`own_defs`, `src/engine/stream.rs:1266`, the pair built at `src/engine/startup.rs:683`), so a `binlog-do-db` / `binlog-ignore-db`
 that drops it leaves the service seeing the definitions only at its next restart — the startup
 check says exactly that
 (`binlog-do-db / binlog-ignore-db exclude the definitions schema {defs_schema}: … noticed only when
-the service restarts; remove the filter or include {defs_schema}`, `src/engine.rs:236-242`, and see
+the service restarts; remove the filter or include {defs_schema}`, `src/engine/startup.rs:237-243`, and see
 [binlog-do-db / binlog-ignore-db](#binlog-do-db--binlog-ignore-db)).
 
 **GRANT script — setup account, definitions in their own schema.** Run once as an admin. The
@@ -568,7 +568,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON shop_views._lazyview TO 'lazyview_contro
 **The pending-check query.** A request is pending while the counter and the acknowledged value
 differ, and that is exactly what the service checks before it builds: the definition's counter
 against the minimum `rebuild_served` of its own state rows for that view's current name and current
-targets (`served_sofar`, `src/engine.rs:450-465`; the acknowledged `UPDATE` is `serve_rebuild`,
+targets (`served_sofar`, `src/engine/startup.rs:288-303`; the acknowledged `UPDATE` is `serve_rebuild`,
 `src/meta.rs:619-642`). The same rule as a query, over the two schemas of this layout:
 
 ```sql
@@ -594,7 +594,7 @@ every required column present, and `rebuild` a `BIGINT` counter (`verify`, `src/
 the counter check at `src/meta.rs:355-370`). Something missing is a startup error naming the fix
 (`table `x`.`_lazyview` is missing`, `src/meta.rs:339-341`), exit `2` (`src/main.rs:159-162`). It
 runs no DDL on them: which run checks and which run creates is decided at one branch
-(`src/engine.rs:3315-3319`), the setup run is the only caller of `ensure` (`src/meta.rs:415`), and
+(`src/engine/startup.rs:459-463`), the setup run is the only caller of `ensure` (`src/meta.rs:415`), and
 `ensure` is the only place these tables are created or altered, every statement of it through
 `own_ddl` (`src/meta.rs:417`, `:426`, `:443`, `:463`, `:519`). The service's one statement against
 the definitions table is the read (`load_definitions`, `src/meta.rs:648`).
