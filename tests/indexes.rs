@@ -5027,12 +5027,17 @@ fn index_kind_supported_per_flavor() {
 // can see: that a real server ends up with one key in the declared order and keeps taking writes.
 // ---------------------------------------------------------------------------------------------
 
-/// A view whose derived unit is TWO columns: `GROUP BY owner_id, id` is one row per pair, so the
-/// table's key is `PRIMARY KEY (owner_id, id)` and a declaration can state the same SET of columns in
-/// the other ORDER — the only shape the ruling of 2026-12-03 makes the engine rebuild for. Corpus `B`'s
-/// `items` is `(id, owner_id, amount)`, every one an integer `NOT NULL` column: the key a PRIMARY KEY
-/// can hold.
-const SEL_PAIR: &str = "SELECT owner_id, id, SUM(amount) AS total FROM items GROUP BY owner_id, id";
+/// A view whose derived unit is TWO columns: `GROUP BY owner_id, amount` is one row per pair, so the
+/// table's key is `PRIMARY KEY (owner_id, amount)` and a declaration can state the same SET of columns
+/// in the other ORDER — the only shape the ruling of 2026-12-03 makes the engine rebuild for.
+///
+/// Neither column may be a key of its own: the plan minimizes a GROUP BY by the source's functional
+/// dependencies, so `GROUP BY owner_id, id` over corpus `B`'s `items (id, owner_id, amount)` is the
+/// unit `(id)` alone (`id` is that table's PRIMARY KEY and so decides the group), which is one column
+/// and no reorder to test. `owner_id` and `amount` are two ordinary `NOT NULL` columns — integers a
+/// PRIMARY KEY can hold, and no proper subset of them is unique, which is what makes the unit a pair.
+const SEL_PAIR: &str =
+    "SELECT owner_id, amount, COUNT(*) AS total FROM items GROUP BY owner_id, amount";
 
 /// The columns of `t`'s own key, in key order; empty when the table carries no PRIMARY KEY at all.
 /// The PHYSICAL order is what a declared key is about — the same SET in the derived order costs
@@ -5122,11 +5127,11 @@ async fn replace_definition(c: &mut Conn, view: &str, text: &str) -> Result<()> 
 /// PK-a — the declared key IS the key the view derives, and two declared indexes sit over exactly
 /// its columns. `happy · MYF (mysql, percona, mariadb) · PG: the same rule, leg of PK-pg`
 ///
-/// (a) `CREATE VIEW v_pair AS SELECT owner_id, id, SUM(amount) AS total FROM items GROUP BY owner_id,
-/// id` + `ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, id)` + a `UNIQUE` and a
-/// plain index over `(owner_id, id)` + a `UNIQUE` over the prefix `(owner_id)`; (b) the view is built
-/// and fed; (c) the table ends with the ONE key it already had, in the order the operator wrote, plus
-/// `u_pre` and nothing else: rules (a) and (d) together say the key declares no structure and covers
+/// (a) `CREATE VIEW v_pair AS SELECT owner_id, amount, COUNT(*) AS total FROM items GROUP BY owner_id,
+/// amount` + `ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, amount)` + a `UNIQUE` and
+/// a plain index over `(owner_id, amount)` + a `UNIQUE` over the prefix `(owner_id)`; (b) the view is
+/// built and fed; (c) the table ends with the ONE key it already had, in the order the operator wrote,
+/// plus `u_pre` and nothing else: rules (a) and (d) together say the key declares no structure and covers
 /// every declaration over exactly itself. `/stats` reports all three as satisfied (`covered_keys`),
 /// none of them pending or failed; and driving the reconciler over the same declarations again builds
 /// nothing (the table's CREATE TIME is the witness that no rebuild ran).
@@ -5142,9 +5147,9 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
                 view: "v_pair",
                 select: SEL_PAIR,
                 decls: &[
-                    "ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, id)",
-                    "ALTER TABLE v_pair ADD UNIQUE KEY u_key (owner_id, id)",
-                    "ALTER TABLE v_pair ADD INDEX i_key (owner_id, id)",
+                    "ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, amount)",
+                    "ALTER TABLE v_pair ADD UNIQUE KEY u_key (owner_id, amount)",
+                    "ALTER TABLE v_pair ADD INDEX i_key (owner_id, amount)",
                     "ALTER TABLE v_pair ADD UNIQUE KEY u_pre (owner_id)",
                 ],
                 declared: own_decls(vec![unique("u_pre", &["owner_id"])]),
@@ -5166,9 +5171,9 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
             // orders agree, which is what makes this case cost nothing at all.
             let pk = myf_pk(&mut sc, "v_pair").await?;
             ensure!(
-            pk == ["owner_id", "id"],
+            pk == ["owner_id", "amount"],
             "PK-a (a): the key must be the unit key the view derives, as the declaration wrote it \
-             (owner_id, id); the server reports {pk:?}"
+             (owner_id, amount); the server reports {pk:?}"
         );
             // (c)/(d) the declarations over exactly the key built nothing — and are not there under the
             // name the operator gave them either: the key serves them, a second structure does not.
@@ -5196,7 +5201,7 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
                 .collect();
             ensure!(
                 covered.iter().any(|(n, c, p)| n == "pk_pair"
-                    && c == &vec!["owner_id".to_string(), "id".to_string()]
+                    && c == &vec!["owner_id".to_string(), "amount".to_string()]
                     && *p),
                 "PK-a (a): the declared key is reported as the key the table is, under the name \
              `ADD CONSTRAINT` gave it: {covered:?}"
@@ -5293,10 +5298,10 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
 /// written as the operator wrote it. `happy · MYF (mysql, percona, mariadb) · PG: n/a (own case)`
 ///
 /// (a) PK-a's view with the key declared in the derived order, so the first build costs nothing; (b)
-/// the view is fed; (c) the operator edits the declaration in place to `(id, owner_id)`: exactly
+/// the view is fed; (c) the operator edits the declaration in place to `(amount, owner_id)`: exactly
 /// `full_rebuilds == 1` happens — the whole-table replacement through the shadow path, because a key
 /// is the clustering of the table and no online clause changes it — the server's key becomes
-/// `(id, owner_id)`, no second key or `_lv_unit` appears beside it, and the rows the source took
+/// `(amount, owner_id)`, no second key or `_lv_unit` appears beside it, and the rows the source took
 /// during the rebuild are in the view after it (the oracle comparison, which is also what the
 /// `ON DUPLICATE KEY`/`ON CONFLICT` writers must keep satisfying on a reordered key).
 #[test]
@@ -5310,7 +5315,9 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
                 ddl: B,
                 view: "v_pair",
                 select: SEL_PAIR,
-                decls: &["ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, id)"],
+                decls: &[
+                    "ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, amount)",
+                ],
                 declared: &[],
                 err: &[],
                 pg: false,
@@ -5319,7 +5326,7 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
             let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &[]).await?;
             check_myf(&mut eng, &mut sc, &case, "source").await?;
             ensure!(
-                myf_pk(&mut sc, "v_pair").await? == ["owner_id", "id"],
+                myf_pk(&mut sc, "v_pair").await? == ["owner_id", "amount"],
                 "PK-b (a): the first build keeps the derived order"
             );
             let snap = eng.snapshot();
@@ -5330,13 +5337,13 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
                 &script(
                     "v_pair",
                     SEL_PAIR,
-                    &["ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (id, owner_id)"],
+                    &["ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (amount, owner_id)"],
                 ),
             )
             .await?;
             // The rows the rebuild must carry, written while it runs: the swap never blocks the writers.
             exec(&mut sc, "UPDATE items SET amount = amount + 5 WHERE id = 2").await?;
-            wait_myf_pk(&mut eng, &mut sc, "PK-b", "v_pair", &["id", "owner_id"]).await?;
+            wait_myf_pk(&mut eng, &mut sc, "PK-b", "v_pair", &["amount", "owner_id"]).await?;
             let d = eng.snapshot().since(&snap);
             ensure!(
             d.full_rebuilds == 1,
@@ -5361,7 +5368,7 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
             ensure!(
                 st.covered_keys.iter().any(|k| k.primary
                     && k.name == "pk_pair"
-                    && k.columns == vec!["id".to_string(), "owner_id".to_string()]),
+                    && k.columns == vec!["amount".to_string(), "owner_id".to_string()]),
                 "PK-b (b): /stats reports the key as the operator wrote it (name and order): {:?}",
                 st.covered_keys
             );
@@ -5424,7 +5431,7 @@ fn pk_declared_in_another_order_is_the_one_rebuild() {
 ///
 /// (a) PK-a's view with `ALTER TABLE v_pair ADD CONSTRAINT pk_bad PRIMARY KEY (total)` — `total` is a
 /// column of the view, so the grammar accepts it and the ENGINE is the one that must refuse: the
-/// table's rows are unique per `(owner_id, id)`, and lazyview will not invent a key that is not the
+/// table's rows are unique per `(owner_id, amount)`, and lazyview will not invent a key that is not the
 /// one its deletes, upserts and resume check are built on; (c) one ERROR and one failed record naming
 /// the constraint and the key the view really has, no rebuild (`full_rebuilds == 1`: the first build
 /// and nothing more), the key still the derived one, `/stats` reporting neither a covered key nor a
@@ -5469,7 +5476,7 @@ fn pk_declared_over_another_set_is_refused() {
             // (c) the view is the view it was: the derived key, no extra structure, rows maintained.
             let pk = myf_pk(&mut sc, "v_pair").await?;
             ensure!(
-                pk == ["owner_id", "id"],
+                pk == ["owner_id", "amount"],
                 "PK-c (c): the refused declaration left the table's key alone; it reads {pk:?}"
             );
             expect_idx(
@@ -5519,9 +5526,9 @@ fn pk_declared_over_another_set_is_refused() {
 /// `Layout::row_key_for` answers the key's own order for that reason, and this is where the server
 /// says whether that reasoning holds (`insert_sql`, src/target/postgres.rs).
 ///
-/// (a) PK-a's view, key declared `(id, owner_id)` from the start, plus a `UNIQUE` over the prefix
+/// (a) PK-a's view, key declared `(amount, owner_id)` from the start, plus a `UNIQUE` over the prefix
 /// `(owner_id)` and one over exactly the key (rule (d) on this family too); (c) the table's
-/// `indisprimary` reads `(id, owner_id)`; then an UPDATE of an existing group (the upsert path), an
+/// `indisprimary` reads `(amount, owner_id)`; then an UPDATE of an existing group (the upsert path), an
 /// INSERT of a new group and a DELETE, each of which the view must reach with the oracle.
 const CASE_PK_PG: Case = Case {
     id: "PK-pg",
@@ -5530,8 +5537,8 @@ const CASE_PK_PG: Case = Case {
     view: "v_pair",
     select: SEL_PAIR,
     decls: &[
-        "ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (id, owner_id)",
-        "ALTER TABLE v_pair ADD UNIQUE KEY u_key (owner_id, id)",
+        "ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (amount, owner_id)",
+        "ALTER TABLE v_pair ADD UNIQUE KEY u_key (amount, owner_id)",
         "ALTER TABLE v_pair ADD UNIQUE KEY u_pre (owner_id)",
     ],
     declared: &[unique("u_pre", &["owner_id"])],
@@ -5559,8 +5566,8 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
             // the swap by the renamed engine name).
             let pk = pg_pk(&client, &schema, "v_pair").await?;
             ensure!(
-                pk == ["id", "owner_id"],
-                "PK-pg (b): the table's key must be the declared (id, owner_id); pg_index says \
+                pk == ["amount", "owner_id"],
+                "PK-pg (b): the table's key must be the declared (amount, owner_id); pg_index says \
                  {pk:?}"
             );
             let got = pg_idx(&client, &schema, "v_pair").await?;
@@ -5586,15 +5593,16 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
             exec(&mut sc, "UPDATE items SET amount = amount + 5 WHERE id = 2").await?;
             exec(&mut sc, "INSERT INTO items VALUES (6, 2, 1.25)").await?;
             exec(&mut sc, "DELETE FROM items WHERE id = 5").await?;
-            let want: Vec<(i32, i32, String)> = vec![
-                (1, 1, "10.50".to_string()),
-                (1, 2, "25.25".to_string()),
-                (2, 3, "5.00".to_string()),
-                (2, 6, "1.25".to_string()),
-                (3, 4, "7.75".to_string()),
+            let want: Vec<(i32, String, i64)> = vec![
+                (1, "10.50".to_string(), 1),
+                (1, "25.25".to_string(), 1),
+                (2, "1.25".to_string(), 1),
+                (2, "5.00".to_string(), 1),
+                (3, "7.75".to_string(), 1),
             ];
             let sql = format!(
-                "SELECT owner_id, id, total::text FROM \"{}\".\"v_pair\" ORDER BY owner_id, id",
+                "SELECT owner_id, amount::text, total FROM \"{}\".\"v_pair\" \
+                 ORDER BY owner_id, amount",
                 schema
             );
             let deadline = std::time::Instant::now() + t_ready();
@@ -5604,7 +5612,7 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
                     .query(sql.as_str(), &[])
                     .await
                     .with_context(|| format!("reading the view's rows from {schema}.v_pair"))?;
-                let got: Vec<(i32, i32, String)> = rows
+                let got: Vec<(i32, String, i64)> = rows
                     .iter()
                     .map(|r| (r.get(0), r.get(1), r.get(2)))
                     .collect();
@@ -5625,7 +5633,7 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
                 "PK-pg (c): the view reports {:?} after writing to its reordered key",
                 row.last_error
             );
-            reporter.log(format!("PK-pg (c): {got:?} on the key (id, owner_id)"));
+            reporter.log(format!("PK-pg (c): {got:?} on the key (amount, owner_id)"));
             Ok(())
         })
         .await
