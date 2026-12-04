@@ -495,6 +495,16 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
 * An unknown target name puts the view in error: `unknown target`.
 * A target that is down or slow does not hold up the others. A single write round trip is capped
   by `LAZYVIEW_TARGET_TIMEOUT_MS`.
+* A build or swap of one target is never given up on for being slow. Each of its statements runs
+  for as long as the target answers a connection of its own, opened every
+  `LAZYVIEW_TARGET_TIMEOUT_MS`: one that gets through the 10 s connect bound means the target is
+  only busy (a starved link, a metadata-lock wait, an index built on a large shadow table) and the
+  statement runs on. A target that answers nothing fails that build alone: the engine logs
+  `build failed on this target` or `swap failed on this target` at WARN, naming the view and the
+  target, and the view goes live on the targets that answer. What that one target owes is then the
+  same debt any behind target has: a maintained `full`-mode target catches up the whole view on
+  its own streamed build, and any other is reported down and rebuilt once it answers again
+  ([metrics](operations.md#metrics)). Each failure is that target's alone.
 * Changing `targets` builds the view on the new targets, then drops it from the removed ones.
 
 ## Changes while running
