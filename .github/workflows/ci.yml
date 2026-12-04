@@ -3302,6 +3302,12 @@ jobs:
     # confirmed_flush_lsn — the standby status update the SQL smoke never sends. Same per-major grid,
     # same require-by-name gate
     # (LAZYVIEW_TEST_REQUIRE_PG=1 + LAZYVIEW_TEST_STRICT=pgsrc_ + a grep gate: a skip cannot be green).
+    # Part (4) names the lib tests of the walsender loop lazyview owns (S2a-tls: the loop on the
+    # crate's public primitives, so the tree carries one rustls provider — the story is the Cargo.toml
+    # comment), and part (5) runs that session over TLS on `pg17-tls`, the grid's only ssl=on server:
+    # the server's own pg_stat_ssl says the session is encrypted, and the same server is refused when
+    # the DSN names no sslrootcert. Both are grep-gated by name like the rest, so neither passes by
+    # skipping.
     # Part (4), the S2c slot lifecycle (tests/pgsrc_slot.rs), runs on that same grid and gate over the
     # ordinary session the engine uses for a slot: the name LAZYVIEW_INSTANCE_ID sanitizes to is the
     # name the server stores, a slot lazyview creates is failover = true in pg_replication_slots
@@ -3314,7 +3320,7 @@ jobs:
     timeout-minutes: 45
     env:
       COMPOSE_FILE: docker-compose.test.yml
-      SERVICES: pg17 pg18 pg19
+      SERVICES: pg17 pg18 pg19 pg17-tls
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-pg, on the source side: start servers, download the
             # build-tests artifact (this job compiles nothing), wait, print versions
@@ -3385,6 +3391,16 @@ jobs:
         # below is local after it -- compose pulls only what is missing.
         timeout-minutes: 15
         run: scripts/ci-compose-pull.sh $SERVICES
+      - name: generate the pg17-tls certificate (walsender TLS leg, S2a-tls)
+        # The TLS source needs its certificate BEFORE it boots (`ssl = on` reads the pair at start), so
+        # this runs ahead of the servers. scripts/pg-tls-cert.sh is the single place that makes this
+        # material -- the same script the pg16-tls TARGET leg of #521 uses, so a developer reproducing
+        # this leg gets exactly what CI runs. It writes tmp/ci-pg-tls (mounted read-only at /certs): a
+        # throwaway CA plus a leaf naming only `localhost`, the leaf key chowned to the container's
+        # postgres (uid 999) so it can read it. The CA is what the test pins through
+        # LAZYVIEW_TEST_PG_TLS_CA; the leaf's one SAN is why the good DSN says `localhost` and the
+        # refused one says `127.0.0.1`.
+        run: scripts/pg-tls-cert.sh
       - name: start the servers (in the background)
         run: |
           read -ra services <<<"$SERVICES"
@@ -3501,7 +3517,83 @@ jobs:
           transport pg17 35433
           transport pg18 35434
           transport pg19 35437
-      # (4) The S2c slot lifecycle (tests/pgsrc_slot.rs), same three pins and same require-by-name
+      # (4) The walsender loop lazyview owns (S2a-tls, lv-super ruling 2026-12-03: option 4, the
+      # loop on the crate's PUBLIC primitives over ring-only tokio-rustls). These are the lib tests
+      # that pin what the owned loop owes the transport's observable contract, named one by one so
+      # renaming or dropping one is a red step here and not a silent gap: a keepalive that asks for a
+      # reply is answered at once; flush never moves ahead of the caller's fence; a read dropped
+      # mid-message loses nothing (the framing state lives on the reader, not in the future); a
+      # server close is transient; a backlogged consumer still answers keepalives; an oversized
+      # message ends the session without forwarding it (never resynchronise onto garbage); the queue
+      # holds the byte ceiling it states; the drain phase takes only whole messages (a read parked
+      # on a partial one races no clock, which is how an idle session gets reset by
+      # wal_sender_timeout); and the DSN's TLS rules -- verified session or refusal, sslrootcert at
+      # parse time, and a splitter that loses nothing else. They need no server (the server is
+      # scripted in-process over a duplex), but they are this row's proof, so they run in the job
+      # that owns the row's subject, with the same grep gate as the lib step above.
+      - name: walsender loop (keepalives, byte bound, TLS policy; blocking)
+        env:
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --exact \
+            pgsrc::walsender::tests::reply_requested_keepalive_is_answered_at_once \
+            pgsrc::walsender::tests::flush_never_moves_ahead_of_the_callers_fence \
+            pgsrc::walsender::tests::dropping_a_read_mid_message_loses_nothing \
+            pgsrc::walsender::tests::a_server_close_surfaces_as_a_transient_error \
+            pgsrc::walsender::tests::backpressure_keeps_answering_keepalives \
+            pgsrc::walsender::tests::a_refund_wakes_the_parked_producer_at_once \
+            pgsrc::walsender::tests::a_second_refund_wakes_the_producer_without_a_spin \
+            pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
+            pgsrc::walsender::tests::the_session_ceiling_is_the_stated_one \
+            pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
+            pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
+            pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
+            pgsrc::transport::tests::split_tls_params_leaves_everything_else_as_it_was \
+            2>&1 | tee "$LV_TEST_LOGS/pgsrc-walsender-tests.log"
+          for t in pgsrc::walsender::tests::reply_requested_keepalive_is_answered_at_once \
+                   pgsrc::walsender::tests::flush_never_moves_ahead_of_the_callers_fence \
+                   pgsrc::walsender::tests::dropping_a_read_mid_message_loses_nothing \
+                   pgsrc::walsender::tests::a_server_close_surfaces_as_a_transient_error \
+                   pgsrc::walsender::tests::backpressure_keeps_answering_keepalives \
+                   pgsrc::walsender::tests::a_refund_wakes_the_parked_producer_at_once \
+                   pgsrc::walsender::tests::a_second_refund_wakes_the_producer_without_a_spin \
+                   pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
+                   pgsrc::walsender::tests::the_session_ceiling_is_the_stated_one \
+                   pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
+                   pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
+                   pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
+                   pgsrc::transport::tests::split_tls_params_leaves_everything_else_as_it_was; do
+            grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pgsrc-walsender-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
+          done
+      # (5) The TLS half of the row, live: the same walsender session over a TLS session the DSN
+      # asked for, on pg17-tls (the grid's only ssl=on server; see docker-compose.test.yml). The test
+      # asserts twice, on the SERVER and not on the client's own word: pg_stat_ssl joined to
+      # pg_stat_activity on this walsender's application_name says ssl = true with a negotiated
+      # version and cipher (a silent plaintext fallback would stream rows and still be caught), and
+      # the SAME server, same port, is REFUSED when the DSN names no sslrootcert -- so "TLS is on"
+      # and "verification is real" are pinned by one green step, and a refusal that the engine would
+      # redial forever is pinned too (is_transient must say no). The CA comes out of the container
+      # with `docker compose cp`, so the key never leaves it. REQUIRE_PG=1 + STRICT=pgsrc_ + the grep
+      # gate: a SKIP of this test is red here (the skip guard below would also catch it).
+      - name: transport over TLS (pg17-tls, blocking)
+        run: |
+          set -euo pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          # The certificate from the step above names only `localhost` (scripts/pg-tls-cert.sh), which
+          # is what makes the refused half of the test meaningful: the good DSN is `localhost`, and the
+          # test swaps the host to `127.0.0.1` to watch `verify-full` refuse it. The CA is the host-side
+          # file, so no key ever crosses into the test.
+          LAZYVIEW_TEST_PG_TLS_DSN="postgres://lv:lv@localhost:35443/lvtest" \
+          LAZYVIEW_TEST_PG_TLS_CA="$PWD/tmp/ci-pg-tls/ca.crt" \
+          LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_REQUIRE_PG_TLS="1" \
+          LAZYVIEW_TEST_STRICT="pgsrc_" \
+            scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_transport -- --color never --exact \
+              pgsrc_transport_streams_over_tls_verified 2>&1 | tee "$LV_TEST_LOGS/transport-tls-pg17-tls.log"
+          grep -q "^test pgsrc_transport_streams_over_tls_verified \.\.\. ok$" "$LV_TEST_LOGS/transport-tls-pg17-tls.log" \
+            || { echo "::error::pg17-tls: pgsrc_transport_streams_over_tls_verified did not run and pass"; exit 1; }
+      # (6) The S2c slot lifecycle (tests/pgsrc_slot.rs), same three pins and same require-by-name
       # gate. The leg above proves a slot streams and releases WAL; this one proves the slot itself,
       # over the ordinary (non-walsender) session the engine will use for it: the name
       # LAZYVIEW_INSTANCE_ID sanitizes to is stored by the server verbatim (pg_create_logical_

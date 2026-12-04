@@ -1,9 +1,10 @@
 //! The PostgreSQL connection (PR T1): the driver task, the rustls connector and the session.
 //! rustls with the `ring` provider built explicitly — the crate's `with_webpki_roots()` would
-//! use the process-default provider, which belongs to `mysql_async`; building it here keeps
-//! one crypto provider (the one in Cargo.lock) and no OpenSSL (D11).
+//! use the process-default provider, which belongs to `mysql_async`; building it explicitly keeps
+//! one crypto provider (the one in Cargo.lock) and no OpenSSL (D11). The `ClientConfig` itself
+//! comes from `crate::tls`, the builder the walsender source shares, and this file is where a
+//! target DSN's `sslmode` becomes a [`TlsPolicy`] (#521).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -22,7 +23,9 @@ impl PgConn {
         // `<NAME>_TLS_CA` onto it, D11), and `sslmode=verify-full` — what `LAZYVIEW_TLS=verify-full`
         // maps onto — is a value tokio-postgres 0.7 rejects at parse time, before TLS (#521). Both
         // are read here and stripped before the DSN reaches the driver; the TLS policy they name is
-        // applied on the rustls connector instead (see [`parse_target_dsn`]).
+        // applied on the rustls connector instead (see [`parse_target_dsn`]). The config itself is
+        // the one the walsender source builds from too (`crate::tls`, S2a-tls): one definition of
+        // the rules, one provider.
         let (dsn, policy, rootcert) = parse_target_dsn(dsn)?;
         // `Disable` never reaches the connector (tokio-postgres sends no `SSLRequest`), so its
         // (pointless) `sslrootcert` file is not read. Every verified mode builds the verifying
@@ -31,7 +34,7 @@ impl PgConn {
             TlsPolicy::Disable => None,
             _ => rootcert.as_deref(),
         };
-        let tls = MakeRustlsConnect::new(client_config(rootcert)?);
+        let tls = MakeRustlsConnect::new(crate::tls::client_config(rootcert)?);
         let (client, connection) =
             tokio::time::timeout(connect_timeout, tokio_postgres::connect(&dsn, tls))
                 .await
@@ -140,7 +143,7 @@ fn split_tls_params(dsn: &str) -> (String, Option<String>, Option<String>) {
     if let Some(query) = query {
         for p in query.split('&') {
             if let Some(v) = p.strip_prefix("sslrootcert=") {
-                rootcert = Some(percent_decode(v));
+                rootcert = Some(crate::secrets::percent_decode(v));
             } else if let Some(v) = p.strip_prefix("sslmode=") {
                 sslmode = Some(v.to_ascii_lowercase());
             } else {
@@ -156,54 +159,10 @@ fn split_tls_params(dsn: &str) -> (String, Option<String>, Option<String>) {
     (d, rootcert, sslmode)
 }
 
-/// The rustls `ClientConfig` with the `ring` provider named explicitly (one provider, D11):
-/// the webpki roots by default, the DSN's `sslrootcert` file when given. It always verifies the
-/// chain and the host name — lazyview has no unverified PostgreSQL target connection.
-fn client_config(rootcert: Option<&str>) -> Result<rustls::ClientConfig> {
-    use rustls::pki_types::CertificateDer;
-    let mut roots = rustls::RootCertStore::empty();
-    match rootcert {
-        Some(path) => {
-            let pem =
-                std::fs::read(path).with_context(|| format!("reading sslrootcert `{path}`"))?;
-            for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(pem)) {
-                let cert = cert.with_context(|| format!("parsing sslrootcert `{path}`"))?;
-                roots.add(CertificateDer::from(cert.to_vec()))?;
-            }
-            if roots.is_empty() {
-                bail!("sslrootcert `{path}` contains no certificate");
-            }
-        }
-        None => {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
-    }
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth())
-}
-
-/// The `%XX` form `src/config.rs`'s `encode` produces (a file path is otherwise literal).
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+// The rustls `ClientConfig` builder itself lives in `src/tls.rs` (S2a-tls): the walsender source
+// builds its session from the same code, so the target's TLS rules have one definition and one
+// provider. The percent-decoder below is `crate::secrets::percent_decode`, the inverse of
+// `src/config.rs`'s `encode`.
 
 #[cfg(test)]
 mod tests {

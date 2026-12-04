@@ -4,6 +4,14 @@
 # server and refuses a host name the certificate does not name). One script so the CI cert step and
 # any local full-tier run produce the SAME material and cannot drift.
 #
+# SECOND CONSUMER (issue #57, row S2a-tls): the `pg17-tls` service — the SOURCE-side walsender TLS
+# leg (tests/pgsrc_transport.rs::pgsrc_transport_streams_over_tls_verified, CI job
+# `integration-pgsrc`, host port 35443). It needs exactly this material, a CA the client pins with
+# LAZYVIEW_TEST_PG_TLS_CA and a leaf naming `localhost`, on a major the source floor accepts (17+;
+# pg16-tls is below it), so it boots from the same tmp/ci-pg-tls rather than a second script that
+# could drift. Each consumer adds its TLS service to its job's SERVICES and points one step's
+# LAZYVIEW_TEST_PG_TLS_* at this directory.
+#
 # What it writes (into tmp/ci-pg-tls, which docker-compose.test.yml mounts read-only at /certs on
 # pg16-tls): a throwaway CA (ca.crt / ca.key) and a server certificate signed by it that names ONLY
 # `localhost` (server.crt / server.key). The verify-full leg connects as `localhost` (chain and host
@@ -31,6 +39,33 @@
 #   cargo test --lib -- --exact --nocapture \
 #     target::postgres::connect::tests::verify_full_connects_to_a_tls_server \
 #     target::postgres::connect::tests::verify_full_refuses_a_wrong_host_name
+#
+# The SOURCE-side leg (`pg17-tls`, port 35443, CI job `integration-pgsrc`) does NOT need any of that
+# by hand: `tmp/lvs-suite.sh` has a `pg17-tls` FLAVOR — it issues this material inside the TLS lock,
+# boots the service under the suite's bridge rules (owner rule of 2026-11-17: no per-run compose
+# network) and takes it down with `down -v` when the run ends, all by itself:
+#   tmp/lvs-suite.sh <target>/debug/deps/pgsrc_transport-<hash> <out-dir> pg17-tls \
+#     pgsrc_transport_streams_over_tls_verified
+# The flavor's env is the CI step's own (LAZYVIEW_TEST_PG_TLS_DSN / _CA, LAZYVIEW_TEST_REQUIRE_PG_TLS=1
+# plus the pgsrc switches REQUIRE_PG=1 and STRICT=pgsrc_), so a SKIP of the named test is red there,
+# never green. Until the S2a-tls PR lands its service is not in docker-compose.test.yml and the
+# flavor says so plainly ("pg17-tls is not a service of ...: nothing to start"); reproducing it by
+# hand before then means a per-run project WITH the bridge rule (tmp/lvs-compose-bridge-tls.yml) and
+# a `down -v` as soon as the proof is done. Run it from the checkout that OWNS the compose file:
+# docker-compose.test.yml mounts ./tmp/ci-pg-tls, so a run from a worktree must pass the WORKTREE's
+# tmp/ci-pg-tls (the default is the checkout the SCRIPT lives in — passing a different directory than
+# the mount reads serves a leaf signed by one CA against a client pinning the other, and rustls
+# reports exactly that as `invalid peer certificate: BadSignature`):
+#   scripts/pg-tls-cert.sh tmp/ci-pg-tls
+#   docker compose -f docker-compose.test.yml -f docker-compose.local.yml \
+#     -f tmp/lvs-compose-bridge-tls.yml -p pgsrc-tls up -d --wait pg17-tls
+#   LAZYVIEW_TEST_REQUIRE_PG_TLS=1 \
+#   LAZYVIEW_TEST_PG_TLS_DSN=postgres://lv:lv@localhost:35443/lvtest \
+#   LAZYVIEW_TEST_PG_TLS_CA=$PWD/tmp/ci-pg-tls/ca.crt \
+#   cargo test --test pgsrc_transport -- --color never --exact --nocapture \
+#     pgsrc_transport_streams_over_tls_verified
+# (tmp/lvs-compose-bridge-tls.yml is the one-service bridge override that run uses; it retires when
+# the S2a-tls service lands in docker-compose.test.yml and the flavor above takes over completely.)
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -67,4 +102,4 @@ for key in "$dir/server.key" "$dir/ca.key"; do
   fi
 done
 
-echo "pg16-tls certificate: $(openssl x509 -in "$dir/server.crt" -noout -subject -ext subjectAltName | tr '\n' ' ')"
+echo "pg16-tls / pg17-tls certificate: $(openssl x509 -in "$dir/server.crt" -noout -subject -ext subjectAltName | tr '\n' ' ')"

@@ -12,17 +12,48 @@
 //! unreachable from production until the S-series wires an endpoint to it. It is host code and not
 //! part of the copy set (D5), like the rest of [`crate::pgsrc`].
 //!
+//! The client loop it drives is lazyview's own — [`crate::pgsrc::walsender`] says why (the
+//! replication crate cannot speak TLS without pulling a second crypto provider) and pins the four
+//! stream semantics lv-super's ruling asked for with captured-stream tests. This file keeps the
+//! surface the S2a tests were written against: the same two events, the same DSN reading, the same
+//! close rules, the same error classifier.
+//!
 //! # Where the bytes come from (owner: say what a crate allocates per event)
 //!
-//! Per streamed message the crate allocates **once**: its reader fills a reusable `BytesMut`
+//! Per streamed message the client allocates **once**: the reader fills a reusable `BytesMut`
 //! straight off the socket and hands over `payload.split().freeze()`, so the allocation is exactly
-//! the payload's size (pgwire-replication 0.5.0 `protocol/framing.rs:197`, `:246`). This layer adds
-//! no copy and no second buffer: [`Event::Data`] moves that `bytes::Bytes` handle to the caller.
-//! Memory stays bounded on two sides: at most `buffer_events` (the crate's default 8192,
-//! `config.rs:509`) decoded events wait in the channel, so a caller that stops reading stops the
-//! socket read instead of growing a queue, and one message over `max_message_size` (the crate's
-//! default 1 GiB, `protocol/framing.rs:12`) is refused before it is buffered, as
-//! [`PgWireError::MessageTooLarge`].
+//! the payload's size (pgwire-replication 0.5.0 `protocol/framing.rs:197`, `:246`, and the same
+//! reader our own loop drives). This layer adds no copy and no second buffer: [`Event::Data`]
+//! moves that `bytes::Bytes` handle to the caller.
+//!
+//! Memory is bounded in bytes, not in count (S2g's guard note on #482 — the crate's own queue was
+//! bounded by 8192 *events* with no knob, so 8192 × 1 GiB messages was the theoretical ceiling):
+//! one message is at most 64 MiB (refused as [`PgWireError::MessageTooLarge`] before any of it is
+//! buffered), the queue holds at most 64 MiB of payloads, and the socket read buffer is 128 KiB,
+//! so one session holds at most ~128 MiB of WAL and nothing else grows with the caller's slowness.
+//! A caller that stops reading stops the socket read instead of growing a queue; the stream stays
+//! answerable to the server while it waits ([`crate::pgsrc::walsender`],
+//! `backpressure_keeps_answering_keepalives`).
+//!
+//! # TLS (S2a-tls)
+//!
+//! The source honours the same `sslmode`/`sslrootcert` rules the PostgreSQL target honours
+//! ([`crate::target::postgres`]), from the same builder ([`crate::tls`]) — one definition of "a
+//! verified connection", two callers. What that means in the DSN:
+//!
+//! | `sslmode` | session |
+//! |---|---|
+//! | absent, `disable`, `prefer` | plaintext, no `SSLRequest` at all (libpq's `prefer` permits plaintext, so it is the DSN saying "TLS is not required") |
+//! | `require`, `verify-full` | TLS, verified: chain **and** host name, against the DSN's `sslrootcert` file or the webpki roots. libpq's `require` would stop at the chain; the row makes the source verify, so `require` here means what `verify-full` means — there is nothing weaker to ask for |
+//! | `verify-ca` | refused: skipping the host-name check is a downgrade path, and the target refuses it for the same reason ([`crate::config`], `<PREFIX>_TLS verify-ca`) |
+//! | anything else | refused rather than guessed |
+//!
+//! There is no unverified mode to fall back to: the client config always carries roots
+//! ([`crate::tls::client_config`]), a server that answers our `SSLRequest` with `N` ends the
+//! connect ([`crate::pgsrc::walsender`], `upgrade_to_tls`), and a certificate that does not match
+//! the DSN's host fails the handshake. `sslrootcert` without a TLS mode is refused: a CA file
+//! nobody asked to use is a configuration mistake, not an unused option. TLS over a Unix socket is
+//! refused too (loopback needs no TLS and there is no host name to verify).
 //!
 //! # What this layer deliberately does not do
 //!
@@ -33,17 +64,11 @@
 //!   [`crate::supervisor`]'s `Policy::CONNECT` run at the network edge
 //!   by whoever wires the stream loop, the way the target's writes do. A transport with its own
 //!   reconnect loop would be the second retry policy the owner rule forbids.
-//! - **It speaks no TLS yet.** The crate would accept a `TlsConfig`, but its `Prefer`/`Require`
-//!   modes skip certificate verification (`config.rs:22-31` documents them as downgrade- and
-//!   MITM-open), and its `VerifyFull` path builds its own rustls `ClientConfig` from the process
-//!   default crypto provider rather than the explicit `ring` one [`crate::target::postgres`] builds
-//!   to keep one provider (D11). So a DSN that asks for TLS is refused here, loudly, instead of
-//!   silently downgraded; the PR that gives the source TLS builds the verified config itself.
-//! - **It surfaces two events, not six.** `KeepAlive` is the crate's own business (it answers
-//!   `reply_requested` itself, `client/worker.rs:514-536`), and `Begin`, `Message` and `StoppedAt`
-//!   are the stream layer's (S2g) — a transport that dropped them silently into `Data` would lie
-//!   about transaction boundaries, so they are dropped *as events* and documented here, while the
-//!   commit boundary the caller needs to ack from is [`Event::Commit`].
+//! - **It surfaces two events, not six.** `KeepAlive` is the client's own business (it answers
+//!   `reply_requested` itself), and `Begin`, `Message` and `StoppedAt` are the stream layer's (S2g)
+//!   — a transport that dropped them silently into `Data` would lie about transaction boundaries, so
+//!   they are dropped *as events* and documented here, while the commit boundary the caller needs
+//!   to ack from is [`Event::Commit`].
 //! - **It reads no server below PostgreSQL 17.** The owner's floor for a SOURCE (2026-12-03),
 //!   stated once at [`MIN_SOURCE_MAJOR`] and enforced by [`check_server_version`] inside
 //!   [`ReplicationStream::open`]: the session is refused before a slot or a publication exists,
@@ -56,10 +81,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
-use pgwire_replication::{
-    Lsn, PgWireError, QueryRow, ReplicationClient, ReplicationConfig, ReplicationEvent,
-};
-use tokio_postgres::config::{Host, SslMode};
+use pgwire_replication::{Lsn, PgWireError, QueryRow, ReplicationConfig};
+use tokio_postgres::config::Host;
+
+use crate::pgsrc::walsender::{StreamEvent, TlsSetup, Walsender};
 
 /// "terminating connection due to administrator command": the server killed this walsender (a
 /// `pg_terminate_backend`, a reload that dropped it). A fresh connect is the answer, so it is
@@ -73,19 +98,20 @@ const SQLSTATE_CRASH: &str = "SQLSTATE 57P02";
 /// the peer is gone, reported as a server error rather than as an IO one.
 const SQLSTATE_CONN_CLASS: &str = "SQLSTATE 08";
 
-/// How a stream is opened. Both bounds are this layer's, never the DSN's: the crate resolves the
-/// address and owns its own task ([`ReplicationClient::connect_gated`]), so no parameter of the
-/// connection string can bound them.
+/// How a stream is opened. Both bounds are this layer's, never the DSN's: the address is resolved
+/// and the session's task is ours, so no parameter of the connection string can bound them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// How long the transport may wait for the server to accept the session. The crate reports a
-    /// failed connect only on the first round trip, so [`ReplicationStream::open`] makes one
-    /// (`IDENTIFY_SYSTEM`) under this bound instead of returning an unproven client.
+    /// How long the transport may wait for the server to accept the session — the dial, the TLS
+    /// handshake, authentication and the proving `IDENTIFY_SYSTEM` round trip
+    /// ([`ReplicationStream::open`]) together. A connect that does not answer inside this is
+    /// dropped, and the task it had started with it (see `walsender::TaskGuard`).
     pub connect_timeout: Duration,
-    /// The shortest gap between two standby status updates. The crate's default is 10 s
-    /// (`config.rs:507`), right for a stream that acks coarsely; a caller that wants its flush
-    /// point to reach the server sooner (a test, or a source with a tight WAL retention budget)
-    /// lowers it. The server asking for a reply is always answered at once, whatever this says.
+    /// The shortest gap between two standby status updates. The default is 10 s (what the S2a
+    /// client used, right for a stream that acks coarsely); a caller that wants its flush point to
+    /// reach the server sooner (a test, or a source with a tight WAL retention budget) lowers it.
+    /// The server asking for a reply is always answered at once, whatever this says
+    /// (`walsender::Worker::handle_message`).
     pub status_interval: Duration,
 }
 
@@ -102,11 +128,11 @@ impl Default for Options {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// One `XLogData` message: the pgoutput payload, byte for byte as the server wrote it, so
-    /// [`crate::pgoutput`] decodes it. The crate leaves pgoutput's own `Begin`/`Commit`/`Message`
-    /// records out of this payload (it decodes those, `client/worker.rs:955-1046`), while
+    /// [`crate::pgoutput`] decodes it. The client leaves pgoutput's own `Begin`/`Commit`/`Message`
+    /// records out of this payload (it reads those for the boundary events), while
     /// `Relation`/`Insert`/`Update`/`Delete`/`Truncate`/`Type` come through untouched.
     Data {
-        /// The payload, the crate's own handle — no copy (see the module's allocation note).
+        /// The payload, the reader's own handle — no copy (see the module's allocation note).
         payload: Bytes,
         /// The record's WAL position, `pg_lsn`'s numeric form (`0x1C29_8628` is `0/1C298628`).
         /// PostgreSQL reports `0` for a record it emitted outside any transaction's WAL range,
@@ -131,7 +157,7 @@ pub enum Event {
 /// and cannot be dropped, so a caller that is done calls [`ReplicationStream::close`] rather than
 /// dropping the value (the `Drop` is a safety net for the not-yet-started case only, see there).
 pub struct ReplicationStream {
-    client: ReplicationClient,
+    ws: Walsender,
     /// The slot this session was opened for, kept so [`ReplicationStream::create_slot`] builds the
     /// statement for the name the server will be asked to stream.
     slot: String,
@@ -142,9 +168,10 @@ pub struct ReplicationStream {
 
 impl ReplicationStream {
     /// Connects a walsender session for `dsn` (the same connection string form the PostgreSQL
-    /// target uses) and proves it works: startup with `replication=database` (`client/worker.rs:302`),
-    /// authentication, one `IDENTIFY_SYSTEM` round trip inside [`Options::connect_timeout`], and
-    /// the server's own answer to the source floor ([`check_server_version`], which refuses a
+    /// target uses, TLS rules and all — see the module's TLS table) and proves it works: startup
+    /// with `replication=database`, authentication (plaintext, or a verified TLS session when the
+    /// DSN asked for one), one `IDENTIFY_SYSTEM` round trip inside [`Options::connect_timeout`],
+    /// and the server's own answer to the source floor ([`check_server_version`], which refuses a
     /// PostgreSQL below 17 before a slot or a publication is touched).
     ///
     /// The slot is not created and replication has not started, so a caller that already has a slot
@@ -155,30 +182,39 @@ impl ReplicationStream {
     /// session PostgreSQL answers `syntax error at or near "CREATE_REPLICATION_SLOT"` (42601).
     pub async fn open(dsn: &str, slot: &str, publication: &str, options: &Options) -> Result<Self> {
         check_slot_name(slot)?;
-        let cfg = replication_config(dsn, slot, publication, options)?;
+        let (cfg, tls) = replication_config(dsn, slot, publication, options)?;
         let timeout = options.connect_timeout;
-        let client = tokio::time::timeout(timeout, async {
-            let mut client = ReplicationClient::connect_gated(cfg)
+        let ws = tokio::time::timeout(timeout, async move {
+            // Everything the session needs to be usable — dial, TLS handshake, startup,
+            // authentication — happens inside this call, so an unreachable host, a refused
+            // handshake and a bad password all fail here, next to the connect that caused them
+            // (`walsender::Walsender::connect`).
+            let mut ws = Walsender::connect(cfg, tls)
                 .await
                 .context("opening the walsender session")?;
-            // The crate returns from `connect_gated` as soon as its task is spawned, so without
-            // this round trip an unreachable host or a bad password would surface at the caller's
-            // first `next()`, far from the connect that failed.
-            client
-                .identify_system()
+            // One round trip on the session proves it: an unauthenticated or half-open session
+            // would surface at the caller's first `next()`, far from the connect that failed.
+            let rows = ws
+                .simple_query("IDENTIFY_SYSTEM")
                 .await
                 .context("IDENTIFY_SYSTEM on the walsender session")?;
+            if rows.is_empty() {
+                bail!(
+                    "IDENTIFY_SYSTEM: the server answered with no row, which is not a \
+                      replication session"
+                );
+            }
             // The floor is read here, on this session, before anything the server has to keep:
             // a source below it is refused with nothing left behind (no slot, no publication,
             // and an unstarted session is what `Drop` aborts).
-            let version = read_server_version(&mut client).await?;
+            let version = read_server_version(&mut ws).await?;
             check_server_version(version)?;
-            Ok::<_, anyhow::Error>(client)
+            Ok::<_, anyhow::Error>(ws)
         })
         .await
         .map_err(|_| anyhow!("opening the walsender session: timed out after {timeout:?}"))??;
         Ok(Self {
-            client,
+            ws,
             slot: slot.to_string(),
             started: false,
         })
@@ -217,7 +253,7 @@ impl ReplicationStream {
     pub async fn create_slot(&mut self) -> Result<u64> {
         let sql = create_slot_sql(&self.slot);
         let rows = self
-            .client
+            .ws
             .simple_query(&sql)
             .await
             .with_context(|| format!("creating the replication slot `{}`", self.slot))?;
@@ -225,24 +261,20 @@ impl ReplicationStream {
     }
 
     /// Sends `START_REPLICATION SLOT <slot> LOGICAL <pos>` and waits for the server to accept it
-    /// (`CopyBothResponse`). The crate adds the pgoutput options to that statement —
-    /// `proto_version '1'`, `publication_names '<publication>'`, `messages 'true'`
-    /// (`client/worker.rs:332-339`) — and starts from the slot's own restored point, which is why
-    /// no position is passed here; the WAL below the slot's `restart_lsn` is gone anyway.
+    /// (`CopyBothResponse`). The statement carries the pgoutput options — `proto_version '1'`,
+    /// `publication_names '<publication>'`, `messages 'true'` — exactly as the S2a client sent them
+    /// (`walsender::Worker::start_replication`, pinned by
+    /// `start_replication_quotes_and_joins_publications`), and starts from the slot's own restored
+    /// point, which is why no position is passed here; the WAL below the slot's `restart_lsn` is
+    /// gone anyway.
     ///
     /// A slot that has vanished surfaces here, not at `open`: PostgreSQL answers
     /// `replication slot "…" does not exist` (42704), which [`is_transient`] calls permanent.
     pub async fn start(&mut self) -> Result<()> {
-        self.client
+        self.ws
             .start()
             .await
             .with_context(|| format!("START_REPLICATION SLOT {}", self.slot))?;
-        self.client.wait_started().await.with_context(|| {
-            format!(
-                "waiting for the server to accept START_REPLICATION SLOT {}",
-                self.slot
-            )
-        })?;
         self.started = true;
         Ok(())
     }
@@ -250,57 +282,45 @@ impl ReplicationStream {
     /// The next event, waiting for it. `Ok(None)` means the server ended the stream (its side
     /// closed, or [`ReplicationStream::close`] asked it to).
     pub async fn next(&mut self) -> Result<Option<Event>> {
-        loop {
-            let event = self
-                .client
-                .recv()
-                .await
-                .context("reading the replication stream")?;
-            match event {
-                None => return Ok(None),
-                Some(ReplicationEvent::XLogData {
-                    wal_start,
-                    wal_end,
-                    data,
-                    ..
-                }) => {
-                    return Ok(Some(Event::Data {
-                        payload: data,
-                        start: wal_start.as_u64(),
-                        end: wal_end.as_u64(),
-                    }))
-                }
-                Some(ReplicationEvent::Commit { end_lsn, .. }) => {
-                    return Ok(Some(Event::Commit {
-                        end: end_lsn.as_u64(),
-                    }))
-                }
-                // `KeepAlive` needs no answer from us (the crate sends the status update itself,
-                // and only reports it), and `Begin`, `Message` and `StoppedAt` have no reader
-                // before S2g. Skipped here, never invented as `Data`.
-                Some(_) => continue,
-            }
+        match self
+            .ws
+            .next()
+            .await
+            .context("reading the replication stream")?
+        {
+            None => Ok(None),
+            Some(StreamEvent::Data {
+                payload,
+                start,
+                end,
+            }) => Ok(Some(Event::Data {
+                payload,
+                start,
+                end,
+            })),
+            Some(StreamEvent::Commit { end }) => Ok(Some(Event::Commit { end })),
         }
     }
 
-    /// Tells the server how far this stream's data is durable *where the caller keeps it*: the
-    /// crate raises one monotonic atomic and its task writes the standby status update with
+    /// Tells the server how far this stream's data is durable *where the caller keeps it*: one
+    /// monotonic atomic rises and the session's task writes the standby status update with
     /// write=flush=apply at that position within [`Options::status_interval`]
-    /// (`protocol/replication.rs:132-152`, `client/worker.rs:842-855`).
+    /// (`walsender::Worker::send_feedback`).
     ///
     /// Two rules live here:
     /// - Only the caller knows what is durable. The transport never calls this, so a position
     ///   cannot reach the server before the data behind it is stored — that is the difference
-    ///   between a source that recovers after a crash and one that silently loses rows.
-    /// - Positions below the last one are ignored by the crate (the raise is monotonic) and by
+    ///   between a source that recovers after a crash and one that silently loses rows. The client
+    ///   reports no position it saw on the stream (`flush_never_moves_ahead_of_the_callers_fence`).
+    /// - Positions below the last one are ignored by the client (the raise is monotonic) and by
     ///   PostgreSQL (its flush check never moves `confirmed_flush_lsn` backwards), so
     ///   passing an older position is harmless and passing `0` is a no-op — which is what the
     ///   session's first, unasked-for update carries.
     pub fn acknowledge(&self, durable: u64) {
-        self.client.update_applied_lsn(Lsn::from_u64(durable));
+        self.ws.acknowledge(durable);
     }
 
-    /// Ends the session: `CopyDone`, then the crate's worker task finishes and the socket closes.
+    /// Ends the session: `CopyDone`, then the session's task finishes and the socket closes.
     ///
     /// The slot outlives the session (a logical slot is persistent, which is the point of one), so
     /// dropping it is the caller's decision on a normal connection:
@@ -313,12 +333,12 @@ impl ReplicationStream {
     /// timeout). Aborting drops the socket, which is what actually ends a walsender session.
     pub async fn close(mut self) -> Result<()> {
         if self.started {
-            self.client
+            self.ws
                 .shutdown()
                 .await
                 .context("closing the walsender session")?;
         } else {
-            self.client.abort();
+            self.ws.abort();
         }
         Ok(())
     }
@@ -326,13 +346,12 @@ impl ReplicationStream {
 
 impl Drop for ReplicationStream {
     /// The safety net for the path that skips [`ReplicationStream::close`]: an unstarted session
-    /// would otherwise leak its task and its walsender backend (the crate's own `Drop` cannot abort
-    /// a task it must not touch), and an active slot would block every `pg_drop_replication_slot`
-    /// that follows. A started session is left to the crate's `Drop`, which sends the stop and
-    /// waits for the worker in the background.
+    /// would otherwise leak its task and its walsender backend, and an active slot would block
+    /// every `pg_drop_replication_slot` that follows. A started session is left to the client's own
+    /// `Drop`, which sends the stop and lets the task finish `CopyDone` in the background.
     fn drop(&mut self) {
         if !self.started {
-            self.client.abort();
+            self.ws.abort();
         }
     }
 }
@@ -349,7 +368,8 @@ impl Drop for ReplicationStream {
 /// here — the crate's type is the only one that can recognise them, which is why they live in this
 /// module and not in `supervisor`. A slot that no longer exists (`SQLSTATE 42704`) is *not*
 /// transient: the name is gone, so a fresh connect to it fails the same way and the caller has to
-/// make a new slot or stop.
+/// make a new slot or stop. The same holds for a TLS failure (`PgWireError::Tls`): a certificate
+/// the operator has not fixed is not fixed by redialling.
 pub fn is_transient(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         let Some(err) = c.downcast_ref::<PgWireError>() else {
@@ -397,8 +417,8 @@ fn check_server_version(server_version_num: u32) -> Result<()> {
 /// (the crate's own gated-session test runs `SELECT 41 + 1`, `tests/integration_postgres.rs:884`),
 /// so the floor needs no second connection and no second driver. The same statement the target
 /// reads at connect (`src/target/postgres.rs`), because it is the same question.
-async fn read_server_version(client: &mut ReplicationClient) -> Result<u32> {
-    let rows = client
+async fn read_server_version(ws: &mut Walsender) -> Result<u32> {
+    let rows = ws
         .simple_query("SELECT current_setting('server_version_num')::int8")
         .await
         .context("reading server_version_num on the walsender session")?;
@@ -427,15 +447,27 @@ fn server_version_num(rows: &[QueryRow]) -> Result<u32> {
         .with_context(|| format!("server_version_num `{cell}` is not a version number"))
 }
 
-/// The DSN's connection parameters as the crate needs them, taken through `tokio_postgres`'s own
-/// parser so both halves of lazyview read one connection string the same way.
+/// The DSN's connection parameters as the client needs them, taken through `tokio_postgres`'s own
+/// parser so both halves of lazyview read one connection string the same way, plus this module's
+/// own reading of the two parameters that parser cannot give us.
+///
+/// `sslmode` and `sslrootcert` are lifted out of the DSN *before* `tokio_postgres::Config` sees it
+/// (the same split the target makes for `sslrootcert` in `src/target/postgres/connect.rs`, here for
+/// both keys): 0.7's parser knows only `disable|prefer|require`, so handing it `verify-full` — the
+/// value [`crate::config`] writes for `<PREFIX>_TLS=verify-full`, and the source's default level —
+/// would fail the parse. That parser bug is the target's own open issue (#521); the source does not
+/// wait for it. What is left is exactly one decision: plaintext, or a verified TLS session built by
+/// [`crate::tls`] and named in the returned [`TlsSetup`]. The crate's own `TlsConfig` is never set
+/// (`the_dsn_fills_the_crate_config` keeps asserting that), because this transport does not use the
+/// crate's TLS code at all.
 fn replication_config(
     dsn: &str,
     slot: &str,
     publication: &str,
     options: &Options,
-) -> Result<ReplicationConfig> {
-    let target = tokio_postgres::Config::from_str(dsn).context("parsing the source DSN")?;
+) -> Result<(ReplicationConfig, Option<TlsSetup>)> {
+    let (dsn, sslmode, sslrootcert) = split_tls_params(dsn);
+    let target = tokio_postgres::Config::from_str(&dsn).context("parsing the source DSN")?;
     let [host] = target.get_hosts() else {
         bail!("the source DSN must name exactly one host");
     };
@@ -452,29 +484,67 @@ fn replication_config(
         Some(p) => std::str::from_utf8(p)
             .context("the source DSN's password is not UTF-8 (SCRAM needs text)")?
             .to_string(),
-        // No password in the DSN: the crate sends an empty one, which only PostgreSQL's `trust`
-        // takes. Leaving the choice to the server beats failing here for a method we cannot see.
+        // No password in the DSN: an empty one is sent, which only PostgreSQL's `trust` takes.
+        // Leaving the choice to the server beats failing here for a method we cannot see.
         None => String::new(),
     };
-    match target.get_ssl_mode() {
-        // `Prefer` is libpq's default and permits a plaintext session, so it is the DSN saying "no
-        // TLS is required"; the crate then keeps its own `SslMode::Disable` default and never
-        // reaches its unverified TLS path (`config.rs:22-31`: `Prefer`/`Require` skip verification).
-        SslMode::Disable | SslMode::Prefer => {}
-        SslMode::Require => bail!(
-            "the replication transport speaks plaintext only: the source DSN asks for TLS \
-             (sslmode=require). Refusing instead of connecting without it."
+    // The TLS decision, in the same words the target's `<PREFIX>_TLS` mapping uses
+    // (`src/config.rs`, `finish_pg_dsn`): nothing asked or libpq's permissive defaults mean
+    // plaintext, the asking values mean verified TLS, `verify-ca` is refused, an unknown value is
+    // refused. libpq reads `sslmode` case-insensitively, so the comparison does too.
+    let tls = match sslmode.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("disable") | Some("prefer") => {
+            if sslrootcert.is_some() {
+                bail!(
+                    "the source DSN sets sslrootcert but no sslmode that uses TLS: a CA file for a \
+                     plaintext session is a configuration mistake (ask for sslmode=require or \
+                     sslmode=verify-full, or drop sslrootcert)"
+                );
+            }
+            None
+        }
+        Some("require") | Some("verify-full") => {
+            // libpq's `require` verifies nothing; this source verifies chain and host name in both
+            // modes (the row's rule, and the only spelling that is not a downgrade path).
+            if matches!(host, Host::Unix(_)) {
+                bail!(
+                    "the source DSN asks for TLS over a Unix socket: there is no host name to \
+                     verify and a loopback socket needs no TLS (connect over TCP, or drop sslmode)"
+                );
+            }
+            let server_name = match host {
+                Host::Tcp(h) => h.clone(),
+                Host::Unix(_) => unreachable!("refused above"),
+            };
+            let config = crate::tls::client_config(sslrootcert.as_deref()).with_context(|| {
+                format!(
+                    "building the walsender's TLS client config from `sslrootcert` `{}`",
+                    sslrootcert.as_deref().unwrap_or("<webpki roots>")
+                )
+            })?;
+            Some(TlsSetup {
+                config: std::sync::Arc::new(config),
+                server_name,
+            })
+        }
+        // The same refusal the target makes, for the same reason: a chain-only check lets any
+        // certificate with the right CA through from any host name, which is the downgrade the
+        // owner rule will not accept in either direction (`src/config.rs`, and the target's
+        // `verify-ca is not supported for a PostgreSQL target`).
+        Some("verify-ca") | Some("verify-ca-cert") => bail!(
+            "sslmode=verify-ca is not supported for a PostgreSQL source (use verify-full, or \
+             require, which verifies the same way here)"
         ),
-        // `SslMode` is `#[non_exhaustive]` in tokio-postgres, so a future mode has to be read here
-        // before the transport can claim it is safe in plaintext. (`verify-ca` and `verify-full` do
-        // not reach this match at all: tokio-postgres 0.7's parser rejects those values outright,
-        // which is why the target side reads `sslrootcert` and builds the rustls config itself —
-        // see `src/target/postgres/connect.rs`. The source's TLS PR does the same here.)
-        _ => bail!("the source DSN asks for a TLS mode this transport does not know"),
-    }
+        // A mode libpq does not have, or one added after this reading was written: guessing would
+        // be deciding the security level of a replication connection by accident.
+        Some(other) => bail!(
+            "the source DSN asks for a TLS mode this transport does not know: sslmode={other} \
+             (known: disable, prefer, require, verify-full)"
+        ),
+    };
     // Both host forms `tokio_postgres::Config` parses are carried: a TCP address, and libpq's Unix
-    // convention where the path is the socket *directory*, which the crate follows too
-    // (`config.rs:561-570`). `Host` has no other variant, so there is nothing to refuse.
+    // convention where the path is the socket *directory*, which the client follows too
+    // (`config.rs:561-570`). `Host` has no other variant, so there is nothing else to refuse.
     let mut cfg = match host {
         Host::Tcp(h) => {
             ReplicationConfig::new(h.clone(), user, password, database, slot, publication)
@@ -497,15 +567,93 @@ fn replication_config(
     if let Some(opts) = target.get_options() {
         cfg = cfg.with_options(opts);
     }
-    Ok(cfg)
+    Ok((cfg, tls))
 }
 
-/// A slot name reaches the server unquoted — the crate interpolates it into `START_REPLICATION
-/// SLOT <name>` (`client/worker.rs:332-339`) and so does [`ReplicationStream::create_slot`] — so it
-/// has to be an identifier PostgreSQL itself would accept unquoted: ASCII letters, digits and `_`,
-/// at most 63 bytes (NAMEDATALEN-1, longer names are silently truncated and then two slots share
-/// one), and not starting with a digit (an unquoted name has to be an identifier, not a number).
-/// Publication names need no such check: the crate quotes and escapes them (`config.rs:253-259`).
+/// Pulls `sslmode=` and `sslrootcert=` out of a DSN, in either form libpq accepts: the URL form's
+/// query block (`postgres://…/db?sslmode=require&sslrootcert=%2Fca.pem`) and the keyword/block
+/// form (`host=h port=1 sslmode=require`). Both values come back percent-decoded the way
+/// [`crate::config`] encodes them (its `encode` is what puts `%XX` in a `<NAME>_TLS_CA` path); the
+/// DSN that is returned has the two parameters removed and everything else left exactly as it was,
+/// so `tokio_postgres::Config` parses a string it understands.
+///
+/// The keys are matched case-insensitively because libpq's parameter names are, and a repeated key
+/// keeps the last value — PostgreSQL's own rule for a DSN that names a parameter twice.
+fn split_tls_params(dsn: &str) -> (String, Option<String>, Option<String>) {
+    // The URL form: parameters after the first `?` of a `postgres://` / `postgresql://` string.
+    if let Some(scheme_end) = dsn.find("://") {
+        let scheme = &dsn[..scheme_end];
+        let url =
+            scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql");
+        if url {
+            let Some((base, query)) = dsn.split_once('?') else {
+                return (dsn.to_string(), None, None);
+            };
+            let mut kept = Vec::new();
+            let (mut mode, mut root) = (None, None);
+            for p in query.split('&') {
+                match take_param(p) {
+                    Param::Mode(v) => mode = Some(v),
+                    Param::Root(v) => root = Some(v),
+                    Param::Other => kept.push(p),
+                }
+            }
+            if mode.is_none() && root.is_none() {
+                return (dsn.to_string(), None, None);
+            }
+            let rest = if kept.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}?{}", kept.join("&"))
+            };
+            return (rest, mode, root);
+        }
+    }
+    // The keyword/value form: space-separated `key=value` blocks.
+    let mut kept = Vec::new();
+    let (mut mode, mut root) = (None, None);
+    for p in dsn.split_whitespace() {
+        match take_param(p) {
+            Param::Mode(v) => mode = Some(v),
+            Param::Root(v) => root = Some(v),
+            Param::Other => kept.push(p),
+        }
+    }
+    if mode.is_none() && root.is_none() {
+        return (dsn.to_string(), None, None);
+    }
+    (kept.join(" "), mode, root)
+}
+
+/// What one DSN parameter turned out to be.
+enum Param {
+    Mode(String),
+    Root(String),
+    Other,
+}
+
+/// One `key=value` piece of a DSN's parameter block, matched case-insensitively (libpq's own rule
+/// for parameter names) and percent-decoded for the two values the source reads itself.
+fn take_param(p: &str) -> Param {
+    let Some((k, v)) = p.split_once('=') else {
+        return Param::Other;
+    };
+    if k.eq_ignore_ascii_case("sslmode") {
+        Param::Mode(crate::secrets::percent_decode(v))
+    } else if k.eq_ignore_ascii_case("sslrootcert") {
+        Param::Root(crate::secrets::percent_decode(v))
+    } else {
+        Param::Other
+    }
+}
+
+/// A slot name reaches the server unquoted — the loop interpolates it into `START_REPLICATION
+/// SLOT <name>` (`walsender::Worker::start_replication`) and so does
+/// [`ReplicationStream::create_slot`] — so it has to be an identifier PostgreSQL itself would
+/// accept unquoted: ASCII letters, digits and `_`, at most 63 bytes (NAMEDATALEN-1, longer names are
+/// silently truncated and then two slots share one), and not starting with a digit (an unquoted name
+/// has to be an identifier, not a number). Publication names need no such check: they are quoted and
+/// escaped on the way to the statement (`walsender::publication_option_value`).
 ///
 /// `pub(crate)` because [`super::slot::slot_name`] promises the name it builds satisfies exactly
 /// this rule: one place states what a usable slot name is, the lifecycle module reuses it instead
@@ -649,9 +797,10 @@ mod tests {
         assert!(e.contains("no value in the first column"), "{e}");
         let e = server_version_num(&[vec![None]]).unwrap_err().to_string();
         assert!(e.contains("no value in the first column"), "{e}");
-        let e = server_version_num(&[row("PostgreSQL 17.4")])
-            .unwrap_err()
-            .to_string();
+        let e = server_version_num(&[row("PostgreSQL 17.4")]).unwrap_err();
+        // The whole chain: `Display` on an `anyhow::Error` is the outermost context only, and the
+        // reason an operator needs is the one at the bottom of it.
+        let e = format!("{e:#}");
         assert!(e.contains("`PostgreSQL 17.4`"), "{e}");
     }
 
@@ -753,42 +902,266 @@ mod tests {
         assert!(is_transient(&task));
 
         // An oversized message is refused before it is buffered and cannot be resumed past it, so
-        // retrying the same stream would fail the same way; and an error that carries no
-        // `PgWireError` at all is not this transport's to call transient.
+        // retrying the same stream would fail the same way; a TLS failure is a certificate or a
+        // server decision a redial cannot fix (S2a-tls); and an error that carries no `PgWireError`
+        // at all is not this transport's to call transient.
         let big = anyhow::Error::from(PgWireError::MessageTooLarge {
             payload_bytes: 2 << 30,
             limit_bytes: 1 << 30,
         });
         assert!(!is_transient(&big));
+        let tls = anyhow::Error::from(PgWireError::Tls(
+            "certificate not valid for db.internal".into(),
+        ));
+        assert!(
+            !is_transient(&tls),
+            "a bad certificate is not a reason to redial"
+        );
         assert!(!is_transient(&anyhow::anyhow!(
             "the publication is missing"
         )));
     }
 
+    /// The TLS policy of the module header, one case per row of that table. What is asserted is
+    /// what an operator can get wrong: which modes open a verified session, which are refused, and
+    /// that nothing in between (an unverified session, a plaintext session behind a DSN that asked
+    /// for TLS) is reachable.
     #[test]
-    fn a_dsn_that_asks_for_tls_is_refused_not_downgraded() {
+    fn a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal() {
         let base = "postgres://lv:lv@127.0.0.1:35432/lvtest";
         let opts = Options::default();
-        for plain in ["", "?sslmode=disable", "?sslmode=prefer"] {
-            replication_config(&format!("{base}{plain}"), "lv_s", "lv_p", &opts)
+        // Plaintext: the three spellings of "TLS is not required", each of which must build a
+        // config and no TLS session at all.
+        for plain in ["", "?sslmode=disable", "?sslmode=prefer", "?SSLMODE=PREFER"] {
+            let (cfg, tls) = replication_config(&format!("{base}{plain}"), "lv_s", "lv_p", &opts)
                 .unwrap_or_else(|e| panic!("`{plain}` is plaintext-acceptable: {e}"));
+            assert!(tls.is_none(), "`{plain}` asked for a TLS session");
+            assert!(
+                !cfg.tls.mode.requires_tls(),
+                "`{plain}` must not reach the crate's unverified TLS path"
+            );
         }
-        // `require` reaches the transport and is refused by name. `verify-ca`/`verify-full` are
-        // refused one step earlier, by tokio-postgres's own DSN parser, which does not know those
-        // values — either way the session is never opened without the TLS the DSN asked for.
-        let e = replication_config(&format!("{base}?sslmode=require"), "lv_s", "lv_p", &opts)
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("speaks plaintext only"), "{e}");
-        for tls in ["?sslmode=verify-ca", "?sslmode=verify-full"] {
-            let e = replication_config(&format!("{base}{tls}"), "lv_s", "lv_p", &opts);
-            assert!(e.is_err(), "`{tls}` must not open a plaintext session");
+        // The two modes that ask for TLS, both verified (chain + host name), including the value
+        // tokio-postgres's own parser would have refused — the #521 workaround on the source side.
+        for asking in [
+            "?sslmode=require",
+            "?sslmode=verify-full",
+            "?SSLMODE=Verify-Full",
+        ] {
+            let (cfg, tls) = replication_config(&format!("{base}{asking}"), "lv_s", "lv_p", &opts)
+                .unwrap_or_else(|e| panic!("`{asking}` is TLS: {e}"));
+            let tls = tls.unwrap_or_else(|| panic!("`{asking}` must open a TLS session"));
+            assert_eq!(tls.server_name, "127.0.0.1", "`{asking}` verifies against");
+            // An IP is a legal `ServerName` (the certificate's SAN carries `IP:…`), and the
+            // client config carries roots: there is no path to a session without them.
+            assert!(
+                !cfg.tls.mode.requires_tls(),
+                "our TLS must not be the crate's (`{asking}`)"
+            );
         }
+        // `verify-ca` is refused with the reason the target gives, so an operator who copy-pastes
+        // the MySQL-side TLS setting hears "use verify-full", not a silent weakening.
+        let e = replication_config(&format!("{base}?sslmode=verify-ca"), "lv_s", "lv_p", &opts)
+            .unwrap_err();
+        // The whole chain: `Display` on an `anyhow::Error` is the outermost context only, and the
+        // reason an operator needs is the one at the bottom of it.
+        let e = format!("{e:#}");
+        assert!(e.contains("verify-ca is not supported"), "{e}");
+        assert!(e.contains("verify-full"), "{e}");
+        // An unknown mode is refused rather than guessed at, and the refusal names it.
+        let e = replication_config(
+            &format!("{base}?sslmode=verify-life"),
+            "lv_s",
+            "lv_p",
+            &opts,
+        )
+        .unwrap_err();
+        // The whole chain: `Display` on an `anyhow::Error` is the outermost context only, and the
+        // reason an operator needs is the one at the bottom of it.
+        let e = format!("{e:#}");
+        assert!(e.contains("does not know"), "{e}");
+        assert!(e.contains("verify-life"), "{e}");
+        // A CA file with no TLS mode is a mistake, and a refusal is how the operator finds out.
+        let e = replication_config(
+            &format!("{base}?sslrootcert=%2Fca.pem"),
+            "lv_s",
+            "lv_p",
+            &opts,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("sslrootcert but no sslmode"), "{e}");
+        // TLS over a Unix socket: no host name to verify, and loopback needs no TLS.
+        let e = replication_config(
+            "host=/var/run/postgresql port=5432 user=lv dbname=db sslmode=require",
+            "lv_s",
+            "lv_p",
+            &opts,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("TLS over a Unix socket"), "{e}");
+    }
+
+    /// The `sslrootcert` half of the rules the target honours: the DSN's file becomes the roots,
+    /// the path arrives percent-decoded the way [`crate::config`] encoded it, a missing file is a
+    /// DSN-parse error (not a mid-stream surprise), and no `sslrootcert` means the webpki roots.
+    #[test]
+    fn sslrootcert_becomes_the_trust_anchors_at_dsn_parse() {
+        // The `%XX` spelling `src/config.rs`'s `encode` writes for a `<NAME>_TLS_CA` value; the
+        // test owns the encoder so the DSN it builds is the same string the config layer would
+        // produce, and the assertion below is about the decoder reading it back.
+        fn enc(path: &str) -> String {
+            let mut out = String::new();
+            for b in path.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-' => {
+                        out.push(b as char)
+                    }
+                    b => out.push_str(&format!("%{b:02X}")),
+                }
+            }
+            out
+        }
+        let opts = Options::default();
+        let dir = std::env::temp_dir().join("lv-tls-policy-ca");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A PEM that is not a certificate at all: the target's builder refuses it by name, and so
+        // must the source's, at the same moment.
+        let ca = dir.join("not-a-cert.pem");
+        std::fs::write(&ca, "not a certificate\n").unwrap();
+        let e = replication_config(
+            &format!(
+                "postgres://lv:lv@db.internal:5432/lvtest?sslmode=require&sslrootcert={}",
+                enc(&ca.display().to_string())
+            ),
+            "lv_s",
+            "lv_p",
+            &opts,
+        )
+        .unwrap_err();
+        // The whole chain: `Display` on an `anyhow::Error` is the outermost context only, and the
+        // reason an operator needs is the one at the bottom of it.
+        let e = format!("{e:#}");
+        assert!(e.contains("sslrootcert"), "{e}");
+        assert!(e.contains(&ca.display().to_string()), "{e}");
+        // A file that is not there is refused too, with the path in the message.
+        let missing = dir.join("absent.pem");
+        let e = replication_config(
+            &format!(
+                "postgres://lv:lv@db.internal:5432/lvtest?sslmode=verify-full&sslrootcert={}",
+                enc(&missing.display().to_string())
+            ),
+            "lv_s",
+            "lv_p",
+            &opts,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("absent.pem"), "{e}");
+        // And the keyword/value form reaches the same builder: the refusal is the same words.
+        let e = replication_config(
+            &format!(
+                "host=db.internal port=5432 user=lv dbname=db sslmode=require sslrootcert={}",
+                enc(&ca.display().to_string())
+            ),
+            "lv_s",
+            "lv_p",
+            &opts,
+        )
+        .unwrap_err();
+        // The whole chain: `Display` on an `anyhow::Error` is the outermost context only, and the
+        // reason an operator needs is the one at the bottom of it.
+        let e = format!("{e:#}");
+        assert!(e.contains("sslrootcert"), "{e}");
+
+        // A file that does hold a certificate is accepted at parse time, config in hand — that is
+        // the point of building it here instead of mid-stream on the first connect.
+        let good = dir.join("ca.pem");
+        std::fs::write(&good, TEST_CA_PEM).unwrap();
+        let (_, tls) = replication_config(
+            &format!(
+                "postgres://lv:lv@db.internal:5432/lvtest?sslmode=verify-full&sslrootcert={}",
+                enc(&good.display().to_string())
+            ),
+            "lv_s",
+            "lv_p",
+            &opts,
+        )
+        .expect("a PEM the target's builder accepts is accepted here too, at DSN parse");
+        assert!(tls.is_some(), "verify-full means a TLS session");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A self-signed CA, kept inline because the test only needs something `rustls_pemfile` and
+    /// `RootCertStore` accept: it proves the DSN's `sslrootcert` is read and parsed at DSN-parse
+    /// time, which is the behaviour this row owes. (What the anchors then VERIFY is the live TLS
+    /// session's job — `pgsrc_transport_streams_over_tls_verified` in
+    /// `tests/pgsrc_transport.rs`, against a real server with a real certificate.)
+    const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIDGTCCAgGgAwIBAgIUaksXK9gZ3MBbxk7/J+EDNqp61uQwDQYJKoZIhvcNAQEL\n\
+BQAwGzEZMBcGA1UEAwwQbGF6eXZpZXcgdGVzdCBDQTAgFw0yNjEyMDQwNDMzMjBa\n\
+GA8yMTI2MTExMDA0MzMyMFowGzEZMBcGA1UEAwwQbGF6eXZpZXcgdGVzdCBDQTCC\n\
+ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKvpc3DrBIKAbYvNAFYNyA7H\n\
+H1NzwsHJ6qW5/e9GQFAzUOkvr7Ty+6hZiWHPtUSJFS9+R0DxeZNYazWiz6LUWSBB\n\
+b6UmKb84sEwBccFU7G/hKjUy7HLjMggMGzPn3UBOIriBiiSfQnS5wKK7ItF9dxY/\n\
+l54V8z6GvbhUngwCL2kEgEh6o9IF2Ts39hnyaoKjHtyMIRyOC5FOs8KDQBqeTXKU\n\
+M/bLzm7omMcSswgyf7aNS/On1L51bAp5+5+XJKs+pM/Q3q+A6RKEZl5y00pIl7kR\n\
+MX5l0h/t3r2rxXp1y82LaGzVRhbrFNU2lYv4C+p5nNmzJ/rYOkLy7fwPK0okRkcC\n\
+AwEAAaNTMFEwHQYDVR0OBBYEFP6ffJAhGYzgxYWokSMaUhUizF3zMB8GA1UdIwQY\n\
+MBaAFP6ffJAhGYzgxYWokSMaUhUizF3zMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI\n\
+hvcNAQELBQADggEBABad+G3fEEf0082Svjv7Pm3z3D7tnl5DrdqR/z97D62SPhzY\n\
+EsbOEkH47IHIhAGd5nXpQLlJYdEw10orcf7dy2fGA6SEoM8v+ytsOnHP5O3vCMvq\n\
+ui+mmyH09+7lJCe29SY40oeyP9U+9eIJz0dTfWxMmD2m2ed/b2cZZCFV7j/Mfq2R\n\
+TU2rA6u3L8jAq6q/Vp+w0gVduLnZG5Y+Q+mEdj1Uo5s3tTPH+4HuC4yez+3obgRv\n\
+y8HxcWdsNAOhl6CwsN/xr311A6AfNBtPUdVCvC+7ZQ7Rjz59/m4dtHDngQSzSWxU\n\
+HaxHvqzPG8alX2txR4HC0w18Zlsro/oqmY1dpGU=\n\
+-----END CERTIFICATE-----\n";
+
+    /// What the DSN splitter must never do: lose a parameter the parse depends on, or leave a
+    /// `verify-full` behind for tokio-postgres to choke on (#521, the target's open issue). Both
+    /// libpq forms are checked, and a DSN with neither parameter comes back byte-identical.
+    #[test]
+    fn split_tls_params_leaves_everything_else_as_it_was() {
+        let untouched = "postgres://lv:lv@db.internal:6432/lvtest?application_name=lvsrc";
+        let (dsn, mode, root) = split_tls_params(untouched);
+        assert_eq!(
+            dsn, untouched,
+            "a DSN with no TLS parameters is not rewritten"
+        );
+        assert!(mode.is_none() && root.is_none());
+
+        let (dsn, mode, root) = split_tls_params(
+            "postgres://lv:lv@h/db?sslmode=verify-full&application_name=lvsrc&sslrootcert=%2Ftmp%2Fca.pem",
+        );
+        assert_eq!(mode.as_deref(), Some("verify-full"));
+        assert_eq!(root.as_deref(), Some("/tmp/ca.pem"));
+        assert_eq!(dsn, "postgres://lv:lv@h/db?application_name=lvsrc");
+        // tokio-postgres parses what is left (this is the whole point of the split).
+        tokio_postgres::Config::from_str(&dsn).expect("the rest of the DSN still parses");
+
+        // Keyword/value form, both parameters, in the middle of the block.
+        let (dsn, mode, root) = split_tls_params(
+            "host=db.internal port=5432 user=lv dbname=db sslmode=require options=-c%20DateStyle%3DISO",
+        );
+        assert_eq!(mode.as_deref(), Some("require"));
+        assert!(root.is_none());
+        assert_eq!(
+            dsn,
+            "host=db.internal port=5432 user=lv dbname=db options=-c%20DateStyle%3DISO"
+        );
+
+        // A query block that holds nothing else loses its `?` (an empty query is not a parameter).
+        let (dsn, mode, _) =
+            split_tls_params("postgres://lv:lv@h/db?sslmode=require&sslmode=verify-full");
+        assert_eq!(mode.as_deref(), Some("verify-full"), "the last one wins");
+        assert_eq!(dsn, "postgres://lv:lv@h/db");
     }
 
     #[test]
     fn the_dsn_fills_the_crate_config() {
-        let cfg = replication_config(
+        let (cfg, tls) = replication_config(
             "postgres://lv:secret@db.internal:6432/lvtest?application_name=lvsrc\
              &options=-c%20DateStyle%3DISO",
             "lv_s",
@@ -809,8 +1182,10 @@ mod tests {
         assert_eq!(cfg.application_name.as_deref(), Some("lvsrc"));
         assert_eq!(cfg.options.as_deref(), Some("-c DateStyle=ISO"));
         assert_eq!(cfg.status_interval, Duration::from_millis(200));
-        // The crate's own predicate: this transport never sets a TlsConfig, so the session is the
-        // plaintext one the module header promises (and none of its unverified TLS modes).
+        assert!(tls.is_none(), "this DSN does not ask for TLS");
+        // The crate's own predicate, and the invariant that makes it meaningful: this transport
+        // never sets the crate's `TlsConfig`, so nothing can reach its unverified TLS modes — our
+        // TLS lives in `TlsSetup` and is verified by construction.
         assert!(
             !cfg.tls.mode.requires_tls(),
             "the transport configured TLS it cannot verify: {:?}",
@@ -826,7 +1201,7 @@ mod tests {
         assert!(e.to_string().contains("must name a user"), "{e}");
         let e = replication_config("host=h port=1 user=lv", "lv_s", "lv_p", &opts).unwrap_err();
         assert!(e.to_string().contains("must name a database"), "{e}");
-        // Two hosts is one address the crate cannot hold (its config has a single host).
+        // Two hosts is one address the client cannot hold (its config has a single host).
         let e = replication_config("host=h1,h2 port=1 user=lv dbname=db", "lv_s", "lv_p", &opts)
             .unwrap_err();
         assert!(e.to_string().contains("exactly one host"), "{e}");

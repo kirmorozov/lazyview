@@ -401,6 +401,48 @@ services:
       - pg16-tls:/var/lib/postgresql/data
       - ./tmp/ci-pg-tls:/certs:ro
 
+  # pg17-tls: the source's walsender TLS leg (issue #57, PR S2a-tls). NOT a matrix member — the same
+  # pinned pg17 image as above, with `ssl = on`, because no other service here speaks TLS on a major
+  # the source floor accepts, and the row's proof is a real handshake against a real server:
+  # tests/pgsrc_transport.rs::pgsrc_transport_streams_over_tls_verified streams a commit over a
+  # verified TLS session and reads the server's own `pg_stat_ssl` to confirm it, then shows the SAME
+  # server is refused on a host name the certificate does not name, and by a client that trusts the
+  # webpki roots instead of the DSN's `sslrootcert`.
+  # Why not `pg16-tls`, the TLS target above? Because the source refuses pg16 outright (the floor is
+  # 17+): a TLS session on a major the source will not connect to proves nothing.
+  # The certificate is NOT made here. `scripts/pg-tls-cert.sh` writes tmp/ci-pg-tls — mounted
+  # read-only at /certs — BEFORE the container boots (`ssl = on` reads the pair at start), and it is
+  # the single place that produces this material, the same one the pg16-tls target leg uses, so a
+  # local run and CI cannot drift. It is a throwaway CA plus a leaf naming `localhost`, which is why
+  # the test's DSN spells the host `localhost`: `verify-full` matches the SANs against the DSN host,
+  # so `127.0.0.1` is the refused case, and that asymmetry IS the assert. The keys stay on the host
+  # side of a read-only mount (0600, owned by uid 999, the container's postgres); `tmp/` is
+  # git-ignored, so no key material is ever committed.
+  pg17-tls:
+    <<: *pg-common
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    ports: ["127.0.0.1:35443:5432"]
+    # command overrides the template's: the same logical-replication flags plus the TLS settings.
+    # ssl=on, not hostssl, so the test's admin half still connects in plaintext as every other pg leg
+    # does — this service is the TLS proof, not a TLS requirement.
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/certs/server.crt
+      - -c
+      - ssl_key_file=/certs/server.key
+    volumes:
+      - pg17-tls:/var/lib/postgresql/data
+      - ./tmp/ci-pg-tls:/certs:ro
+
   mariadb118:
     <<: *mariadb-common
     image: mariadb:11.8.10
@@ -1177,3 +1219,7 @@ volumes:
   pg17:
   pg18:
   pg19:
+  # the TLS source of the S2a-tls leg (see the pg17-tls service): its data dir only — the certificate
+  # it serves comes from tmp/ci-pg-tls, mounted read-only, so a re-issue is `scripts/pg-tls-cert.sh`
+  # plus a restart and there is no certificate volume to keep in step with anything.
+  pg17-tls:
