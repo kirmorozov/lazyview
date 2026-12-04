@@ -1416,6 +1416,218 @@ fn chaos_src_refresh_result_cut() {
     });
 }
 
+/// #531: a build reads its source for as long as the source answers, and no longer. The build
+/// task streams the view out of the source on a connection of its own (the query role). Before
+/// #531 nothing bounded that read on the client side. A source that went silent under it held the
+/// task, and with it the version, for as long as the silence lasted.
+///
+/// The read is put in flight deterministically, with two gates the server keeps:
+///
+/// 1. `t1` holds what a build that died after creating its shadow table leaves behind: a
+///    `<view>__lv_new` made `LIKE` the view's table, marker included, which the next build drops.
+///    A transaction of the test reads it, so the rebuild's `DROP TABLE` parks on its metadata
+///    lock. By then the rebuild has read the view's layout from the source, and has not started
+///    its read. (A lock on `items` alone would park that layout probe first: it opens the table.)
+/// 2. With the `DROP` parked, the test locks `items` (`LOCK TABLES items WRITE`), and only then
+///    ends the transaction. The rebuild creates its shadow table, and its `SELECT` parks on the
+///    lock of `items`, which the test waits for in `information_schema.PROCESSLIST`.
+/// 3. The query role's link goes silent in both directions, and the arm is read back.
+/// 4. The test checks again that the `SELECT` is still parked, and only then releases the lock.
+///    The server runs the read, and its answer never reaches lazyview.
+///
+/// The silence is a `latency` toxic that outlasts every wait the test takes while it is armed. It
+/// is not toxiproxy's `timeout` toxic, because that one throws the bytes away, which no network
+/// does to a TCP stream: the engine's own session on the same role (its 30 s ping) would lose, for
+/// good, a request it had already sent. A partition holds the bytes and delivers them when it
+/// heals, and so does this toxic.
+///
+/// The build must give up on its silent source and say so. Its `build failed` line is written by
+/// the build task itself, so whatever the binlog loop is waiting on cannot hide it. Once the source
+/// answers again, the normal retry must serve the request, and the view must take new rows.
+async fn src_blackhole_mid_build_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_items_direct";
+    let tag = "chaos_bhbr";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs("t1")
+        .into_iter()
+        .filter(|s| s.name == VIEW)
+        .collect();
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    let p = toxi
+        .proxy(&db.name, "query", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_QUERY_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    // The liveness probe's period (#379): a silent source is found within one period plus the
+    // engine's connect bound.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build",
+    )
+    .await?;
+    let failed_before = log_lines_about(&eng.log_path, VIEW, "build failed");
+    let shadow = lazyview::target::shadow_name(VIEW);
+    let mut left = t1.conn().await?;
+    exec(
+        &mut left,
+        &format!("CREATE TABLE {} LIKE {}", ident(&shadow), ident(VIEW)),
+    )
+    .await?;
+    exec(&mut left, "START TRANSACTION").await?;
+    scalar_i64(
+        &mut left,
+        &format!("SELECT COUNT(*) FROM {}", ident(&shadow)),
+    )
+    .await?;
+    let mut c = db.conn().await?;
+    request_rebuild(&mut c, VIEW).await?;
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let drop_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`ID` <> CONNECTION_ID() AND p.`INFO` LIKE 'DROP TABLE%' AND p.`INFO` LIKE {} \
+           AND p.`STATE` LIKE '%metadata lock%'",
+        q(&format!("%{}%", t1.name)),
+    );
+    let read_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`ID` <> CONNECTION_ID() AND p.`DB` = {} AND p.`INFO` LIKE 'SELECT%' \
+           AND p.`STATE` LIKE '%metadata lock%'",
+        q(&db.name),
+    );
+    let drop_parked = || {
+        let (poll, sql) = (&poll, &drop_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let read_parked = || {
+        let (poll, sql) = (&poll, &read_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let sessions = || {
+        let poll = &poll;
+        let sql = "SELECT `DB`, `COMMAND`, `STATE`, LEFT(`INFO`, 80) \
+                   FROM information_schema.`PROCESSLIST` WHERE `ID` <> CONNECTION_ID() \
+                   AND `COMMAND` <> 'Sleep'";
+        async move { rows(&mut *poll.lock().await, sql).await }
+    };
+    if let Err(e) = wait_until(
+        "the rebuild's DROP of the leftover shadow table to park on the test's read of it",
+        FAULT_BUDGET,
+        drop_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "LOCK TABLES items WRITE").await?;
+    exec(&mut left, "COMMIT").await?;
+    left.disconnect().await.ok();
+    if let Err(e) = wait_until(
+        "the rebuild's read of the source to park on the test's lock of items",
+        FAULT_BUDGET,
+        read_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    // Longer than every wait the test takes while it is armed, so the silence never ends on its
+    // own: the test ends it.
+    let hole = 2 * FAULT_BUDGET.as_millis() as u64;
+    for (name, dir) in [("hole_up", Dir::Upstream), ("hole_down", Dir::Downstream)] {
+        toxi.arm(&p, &Toxic::latency(hole, 0, dir).named(name))
+            .await?;
+    }
+    ensure!(
+        read_parked().await?,
+        "{tag}: the build's read left the lock of items before the silence was read back, so this \
+         run proves nothing"
+    );
+    exec(&mut gate, "UNLOCK TABLES").await?;
+    gate.disconnect().await.ok();
+    let log = eng.log_path.clone();
+    wait_until(
+        "the build to give up on its silent source (a `build failed` line for the view)",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(log_lines_about(log, VIEW, "build failed") > failed_before) }
+        },
+    )
+    .await?;
+    let line = std::fs::read_to_string(&log)?
+        .lines()
+        .rfind(|l| l.contains(VIEW) && l.contains("build failed"))
+        .unwrap_or_default()
+        .to_string();
+    ensure!(
+        line.contains("stopped answering"),
+        "{tag}: the build failed, but not on its silent source: {line}"
+    );
+    ctx.log(format!("the build gave up on its silent source: {line}"));
+    for name in ["hole_up", "hole_down"] {
+        toxi.remove_toxic(&p, name).await?;
+    }
+    let id = definition_id(&mut c, VIEW).await?;
+    let asked = scalar_i64(
+        &mut c,
+        &format!("SELECT `rebuild` FROM `_lazyview` WHERE `id` = {id}"),
+    )
+    .await?;
+    let served_sql =
+        format!("SELECT MIN(`rebuild_served`) FROM `_lazyview_state` WHERE `definition_id` = {id}");
+    wait_until(
+        "the retried build to serve the request once the source answers again",
+        FAULT_BUDGET,
+        || {
+            let (poll, sql) = (&poll, &served_sql);
+            async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? >= asked) }
+        },
+    )
+    .await?;
+    let (stmts, _) = items_txn(&ids, 50);
+    exec_all(&mut c, &stmts).await?;
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "final, the source answering again",
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_src_blackhole_mid_build_read() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhbr", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        src_blackhole_mid_build_read(&ctx, &toxi).await
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The alert-state scenario of PR O-2 (review A-03 "Remains", work list #1 / O-01+O-02): the
 // state in which the process keeps running while a view stops advancing — a refresh that fails
