@@ -349,6 +349,7 @@ jobs:
           save-if: false
       - name: build the streaming suite
         run: cargo test --locked --test binlog_stream --no-run
+          cargo test --locked --test failover_source --no-run
       - name: wait for the writers
         run: docker compose up -d --wait --wait-timeout 300 mysql84a mariadb114a
       - name: start and wait for the readers
@@ -427,6 +428,30 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" async-mariadb114a.log || { echo "::error::$t did not run and pass on mariadb114a"; exit 1; }
           done
+      - name: promote the reader and resume the engine on it (mysql84 pair)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84a=mysql://lv:lv@127.0.0.1:33484/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: mysql84b=mysql://lv:lv@127.0.0.1:33485/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_async_promote_and_resume 2>&1 | tee failover-promote-mysql84a.log
+          grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mysql84a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mysql84a/mysql84b pair"; exit 1; }
+      - name: promote the reader and resume the engine on it (mariadb114 pair)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mariadb114a=mysql://lv:lv@127.0.0.1:33414/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: mariadb114b=mysql://lv:lv@127.0.0.1:33415/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_async_promote_and_resume 2>&1 | tee failover-promote-mariadb114a.log
+          grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mariadb114a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mariadb114a/mariadb114b pair"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -498,6 +523,7 @@ jobs:
           save-if: false
       - name: build the streaming suite
         run: cargo test --locked --test binlog_stream --no-run
+          cargo test --locked --test failover_source --no-run
       - name: wait for node 1 (Synced)
         run: docker compose up -d --wait --wait-timeout 300 galera114-1
       - name: join nodes 2 and 3 by node 1's address
@@ -558,6 +584,18 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" galera-tests.log || { echo "::error::$t did not run and pass on galera114-1"; exit 1; }
           done
+      - name: lose node 1 and resume the engine on node 2 (galera114)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
+          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -640,6 +678,7 @@ jobs:
           save-if: false
       - name: build the streaming suite
         run: cargo test --locked --test binlog_stream --no-run
+          cargo test --locked --test failover_source --no-run
       - name: wait for node 1 (Synced)
         run: docker compose up -d --wait --wait-timeout 300 pxc84-1
       - name: join nodes 2 and 3 by node 1's address
@@ -712,6 +751,18 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" pxc-tests.log || { echo "::error::$t did not run and pass on pxc84-1"; exit 1; }
           done
+      - name: lose node 1 and resume the engine on node 2 (pxc84)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: pxc84=mysql://lv:lv@127.0.0.1:33611/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: pxc84-2=mysql://lv:lv@127.0.0.1:33612/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_pxc_member_switch"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_pxc_member_switch 2>&1 | tee failover-pxc-tests.log
+          grep -q "^test failover_pxc_member_switch \.\.\. ok$" failover-pxc-tests.log || { echo "::error::failover_pxc_member_switch did not run and pass on the pxc84 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -799,6 +850,7 @@ jobs:
           save-if: false
       - name: build the streaming suite
         run: cargo test --locked --test binlog_stream --no-run
+          cargo test --locked --test failover_source --no-run
       - name: wait for node 1
         run: docker compose up -d --wait --wait-timeout 300 gr84-1
       - name: bootstrap the group and join nodes 2 and 3
@@ -881,6 +933,18 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" gr-tests.log || { echo "::error::$t did not run and pass on gr84-1"; exit 1; }
           done
+      - name: change the primary and resume the engine on the new one (gr84)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: gr84=mysql://lv:lv@127.0.0.1:33711/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: gr84-2=mysql://lv:lv@127.0.0.1:33712/lvtest,gr84-3=mysql://lv:lv@127.0.0.1:33713/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_gr_primary_change"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_gr_primary_change 2>&1 | tee failover-gr-tests.log
+          grep -q "^test failover_gr_primary_change \.\.\. ok$" failover-gr-tests.log || { echo "::error::failover_gr_primary_change did not run and pass on the gr84 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -2183,6 +2247,27 @@ jobs:
               integration-tests.log \
               || { echo "::error::$LV_CATCHUP_FILTER filtered nothing out of this cell's suites: catchup::reg_one_lag_retry_per_target_at_a_time was renamed or deleted, so the filter is stale"; exit 1; }
           fi
+      # Its own step, one flavor at a time: a live GTID dump connection pins the binlogs of a
+      # MariaDB server, so that server must hold no other engine while the scenario purges. The
+      # cells' catch-all skips the test (the `none` leg of failover_source in scripts/ci-cells.sh).
+      - name: failover suite, the purge leg (binlogs purged while the engine was down)
+        if: steps.servers-up.outcome == 'success' && matrix.run != 'chaos' && matrix.run != 'excl'
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+          LAZYVIEW_TEST_STRICT: "failover_purged_past_stops"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+        run: |
+          for s in $SERVERS; do
+            f=${s%%:*}; p=${s##*:}
+            LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:$p/lvtest" \
+              cargo test --locked --test failover_source -- --test-threads=1 --color never \
+              failover_purged_past_stops 2>&1 | tee "failover-purged-$f.log" "$LV_TEST_LOGS/failover-purged-$f.log"
+            grep -q "^test failover_purged_past_stops \.\.\. ok$" "failover-purged-$f.log" \
+              || { echo "::error::failover_purged_past_stops did not run and pass on $f"; exit 1; }
+          done
       - name: user-declared index reds (shard ${{ matrix.shard }} indexes)
         # #278 — tests/indexes.rs is the owner-ruled D8 by-design red list, declared THROUGH this
         # gate (handbook 4e, lv-super msg_04a368015c21): scripts/chaos-gate.sh reads

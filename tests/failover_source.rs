@@ -1,0 +1,1059 @@
+//! Source failover, purge and GTID-resume suite (review A-01, work-list item 5: "lazyview
+//! resumes on a promoted replica or a restored server without rebuilding views"; plan
+//! `tmp/out/lvs-gtid/plan/breakdown.md` §5 PR F, absorbing task 101-failover-src and the §7 spec
+//! deltas; lv-super's rulings 2/4/6/7 in `plan/decisions.md` are binding).
+//!
+//! What each scenario pins, and where the engine's own rules live (`src/engine/startup.rs`,
+//! `adopt_decision`):
+//!
+//! | test | topology | proves |
+//! |---|---|---|
+//! | `failover_purged_past_stops` | one server (mysql84, mariadb1011) | binlogs purged while the engine is down: a clean actionable stop, no silent skip, no automatic rebuild; the explicit knob rebuilds and streams on (101 scenario 2) |
+//! | `failover_upgrade_cursor_no_set` | one server | the upgrade case: a saved cursor whose text predates lazyview's GTID set (no `[g=]`) still resumes on its own server by file/pos, with no rebuild, and regains the set (§2.4 upgrade, §7.4 text shape) |
+//! | `failover_crash_resume_gtid_anchor` | one server | SIGKILL mid-load, restart on the same server: the views are exact (nothing lost, nothing doubled), the saved position advanced past the backlog, and the cursor text round-trips `file:pos[g=…]` through `_lazyview_status` (101 scenario 3, §7.4) |
+//! | `failover_async_promote_and_resume` | `failover-async` pair (§3.1/§3.2), one run per writer flavor | promote-and-resume on a promoted async replica (the RDS Multi-AZ analogue): the new `@@server_uuid` and its own binlog series are adopted by GTID with zero rebuilds; an older restore of that node stops cleanly naming the missing ranges (§7.2); a source whose binlogs moved past the saved resume point stops with the §7.3 pre-check; the rebuild knob is the only rebuild path |
+//! | `failover_galera_member_switch` | `galera114` (§3.3) | node 1 streams, node 1 is shut down for good, the engine resumes on node 2 (`wsrep_gtid_mode` continuity): by GTID, no rebuild, views exact, writes flow on node 2 |
+//! | `failover_pxc_member_switch` | `pxc84` (§3.4) | the same member switch on Percona XtraDB Cluster 8.4 with the MySQL GTID text |
+//! | `failover_gr_primary_change` | `gr84` (§3.5) | primary change in Group Replication single-primary: members stamp with the group uuid, so the change is a non-event for the cursor — resume on the new primary, no rebuild |
+//!
+//! Rules this suite obeys: every view-against-source comparison happens **at convergence** (the
+//! writers stopped, the engine caught up, then compare — the owner's rule, through the shared
+//! bounded helpers in `tests/common`; no fixed sleeps, no fixed observation windows); no target
+//! transactions; neutral fixtures only (`entities`, `items`, `links` from `common::recovery`).
+//! Nothing here adds per-event cost to the engine (tests only), allocates on a hot path, or
+//! touches the copy set: `src/` is not modified.
+//!
+//! Environment: the cluster scenarios read the nodes they promote to or switch members on from
+//! `LAZYVIEW_TEST_FAILOVER_DSNS` (comma list `name=dsn`, the shape of `LAZYVIEW_TEST_DSNS`) with
+//! the role names `mysql84b`, `mariadb114b`, `galera114-2`, `pxc84-2`, `gr84-2`, `gr84-3` — set
+//! by the cluster lanes of `.github/workflows/ci.yml` and by `tmp/lvs-cluster.sh` runs. Each lane
+//! filters to its own test names and sets `LAZYVIEW_TEST_STRICT` for them, so a scenario that
+//! finds the wrong topology cannot go green by quietly doing nothing (`Ctx::skip` is a failure
+//! there). `failover_purged_past_stops` purges the server's binlogs and runs only with
+//! `LAZYVIEW_TEST_PURGE_BINLOGS=1` — the shared opt-in `reg_saved_position_purged_while_down`
+//! uses; the lanes and the proof runs set it.
+
+mod common;
+
+use anyhow::{ensure, Context, Result};
+use common::engineproc::EngineProc;
+use common::recovery;
+use common::*;
+use lazyview::source::Position;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+/// Boot + first build + stream open + catch-up: patient for a loaded shared server, bounded.
+const T_CATCH: Duration = Duration::from_secs(180);
+/// How long an engine that must stop at startup gets to say so and leave.
+const T_FATAL: Duration = Duration::from_secs(60);
+/// A shut-down member's port going silent, a GR election, a replica catching up.
+const T_NODE: Duration = Duration::from_secs(120);
+/// One status-row save is due every 500 ms in this suite.
+const T_SAVE: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------------------------
+// Small shared helpers (all harness-side; none of them is a fixed sleep)
+// ---------------------------------------------------------------------------------------------
+
+/// The env every engine of this suite runs with: a position save every 500 ms, so a resume proof
+/// reads the saved cursor without waiting on an arbitrary window.
+fn engine_env<'a>(extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut v = vec![("LAZYVIEW_POSITION_PERSIST_MS", "500")];
+    v.extend_from_slice(extra);
+    v
+}
+
+/// The role DSNs the promote/member-switch scenarios use: `LAZYVIEW_TEST_FAILOVER_DSNS`
+/// (`name=dsn,...`, the `LAZYVIEW_TEST_DSNS` shape).
+fn role_dsn(name: &str) -> Option<String> {
+    let raw = std::env::var("LAZYVIEW_TEST_FAILOVER_DSNS").ok()?;
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((n, d)) = part.split_once('=') {
+            if n.trim() == name {
+                return Some(d.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn role_db(role: &str, dsn: &str, schema: &str) -> Db {
+    Db {
+        flavor: role.to_string(),
+        server_idx: 0,
+        name: schema.to_string(),
+        dsn: dsn_with_db(dsn, schema),
+    }
+}
+
+/// What server the run actually talks to, probed and never guessed from a flavor label: MariaDB
+/// family, a wsrep member (Galera/PXC), a Group Replication member.
+#[derive(Debug, Clone, Copy)]
+struct Kind {
+    maria: bool,
+    wsrep: bool,
+    gr: bool,
+}
+
+async fn probe_kind(base_dsn: &str) -> Result<Kind> {
+    let mut c = connect(base_dsn).await?;
+    let ver = scalar(&mut c, "SELECT VERSION()")
+        .await?
+        .unwrap_or_default();
+    let maria = ver.to_ascii_lowercase().contains("mariadb");
+    // A wsrep member, asked two ways: the flavor's variable (MariaDB answers `1`, the MySQL
+    // family's provider may answer `ON`, a server without the provider has no such variable),
+    // and the provider's own status, which is there even when `performance_schema` is off (the
+    // PXC lane runs with it off).
+    let wsrep_var = scalar(&mut c, "SELECT @@GLOBAL.wsrep_on")
+        .await
+        .ok()
+        .flatten();
+    let wsrep_state = rows(&mut c, "SHOW GLOBAL STATUS LIKE 'wsrep_local_state'")
+        .await
+        .ok()
+        .and_then(|r| r.into_iter().next())
+        .and_then(|r| r.get(1).cloned().flatten());
+    let wsrep = wsrep_var.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+        || wsrep_state.as_deref() == Some("4");
+    let gr = scalar_i64(
+        &mut c,
+        "SELECT COUNT(*) FROM performance_schema.replication_group_members",
+    )
+    .await
+    .unwrap_or(0)
+        > 0;
+    c.disconnect().await.ok();
+    Ok(Kind { maria, wsrep, gr })
+}
+
+/// This run's servers are not the topology the scenario was written for. The lanes filter by
+/// test name and set `LAZYVIEW_TEST_STRICT` for it, so here it is a failure rather than a `SKIP`
+/// line the lane would have to explain; outside a lane it is the shared, visible skip.
+fn wrong_topology(ctx: &Ctx, want: &str) {
+    ctx.skip(&format!("not this topology: {want}"));
+}
+
+/// The neutral workload of `common::recovery`: three tables, three incremental views, seeded
+/// rows — the same fixture the kill-and-recover suite proves against.
+async fn neutral_db(ctx: &Ctx, tag: &str, seed: u64) -> Result<(Db, Vec<recovery::View>)> {
+    let db = ctx.new_db(tag).await?;
+    let mut c = db.conn().await?;
+    exec_all(&mut c, &recovery::neutral_ddl()).await?;
+    ensure_lazyview_table(&mut c).await?;
+    let views = recovery::neutral_views();
+    add_views(&mut c, &recovery::specs(&views)).await?;
+    exec_all(&mut c, &recovery::seed_statements(seed, 200)).await?;
+    c.disconnect().await.ok();
+    Ok((db, views))
+}
+
+/// `n` new rows through the source (ids at and above `base`, spread over the 8 seeded entities;
+/// every second item gets a link, so all three views see the new traffic).
+async fn insert_rows(db: &Db, base: i64, n: i64) -> Result<()> {
+    let mut c = db.conn().await?;
+    for id in base..base + n {
+        exec(
+            &mut c,
+            &format!(
+                "INSERT INTO items (id, entity_id, qty, price) VALUES ({id}, {}, 20, '10.00')",
+                1 + id.rem_euclid(8)
+            ),
+        )
+        .await?;
+        if id % 2 == 0 {
+            exec(
+                &mut c,
+                &format!("INSERT INTO links (id, item_id, tag) VALUES ({id}, {id}, 'tz')"),
+            )
+            .await?;
+        }
+    }
+    c.disconnect().await.ok();
+    Ok(())
+}
+
+/// Start an engine and wait for the state every comparison in this file happens at: booted,
+/// streaming, caught up to the source position.
+async fn start_recover(ctx: &Ctx, db: &Db, extra: &[(&str, &str)]) -> Result<EngineProc> {
+    let mut e = EngineProc::start(ctx, db, &engine_env(extra)).await?;
+    recovery::recover(&mut e, db, T_CATCH).await?;
+    Ok(e)
+}
+
+/// `(server_identity, binlog_cursor)` as the status row holds them — the cursor whose
+/// `file:pos[g=…]` text the §7.4 shape assertions pin.
+async fn status_row(db: &Db) -> Result<(String, String)> {
+    let mut c = db.conn().await?;
+    let id = scalar(&mut c, "SELECT server_identity FROM _lazyview_status")
+        .await?
+        .unwrap_or_default();
+    let cur = scalar(&mut c, "SELECT binlog_cursor FROM _lazyview_status")
+        .await?
+        .unwrap_or_default();
+    c.disconnect().await.ok();
+    Ok((id, cur))
+}
+
+async fn set_saved_identity(db: &Db, identity: &str) -> Result<()> {
+    let mut c = db.conn().await?;
+    exec(
+        &mut c,
+        &format!(
+            "UPDATE _lazyview_status SET server_identity = '{}'",
+            identity.replace('\'', "''")
+        ),
+    )
+    .await?;
+    c.disconnect().await.ok();
+    Ok(())
+}
+
+fn gtid_part(cursor: &str) -> Option<&str> {
+    let (_, rest) = cursor.split_once("[g=")?;
+    rest.split_once(']').map(|(s, _)| s)
+}
+
+/// The set a saved cursor of this flavor must carry: `uuid:interval,…` on the MySQL family,
+/// `domain-server-seq,…` on MariaDB (§7.4).
+fn assert_set_text(kind: Kind, cursor: &str, who: &str) -> Result<()> {
+    let g =
+        gtid_part(cursor).with_context(|| format!("{who}: cursor carries no set: {cursor:?}"))?;
+    ensure!(!g.is_empty(), "{who}: empty GTID set in {cursor:?}");
+    if kind.maria {
+        // `domain-server-seq`, with a run collapsed to `domain-server-lo-hi` (the shape
+        // `src/source/maria.rs::render_list` writes and `src/source/mod.rs:1248` pins).
+        ensure!(
+            g.split(',').all(|e| {
+                let f = e.split('-').collect::<Vec<_>>();
+                (f.len() == 3 || f.len() == 4)
+                    && f.iter()
+                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            }),
+            "{who}: {cursor:?} is not the MariaDB `domain-server-seq` text (§7.4)"
+        );
+    } else {
+        // `uuid:interval[,uuid:interval…]`, an interval a run or a single sequence
+        // (`src/source/mod.rs:1134`).
+        ensure!(
+            g.split(',').all(|e| {
+                let Some((u, seqs)) = e.split_once(':') else {
+                    return false;
+                };
+                !u.is_empty()
+                    && !seqs.is_empty()
+                    && seqs
+                        .split('-')
+                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            }),
+            "{who}: {cursor:?} is not the MySQL `uuid:interval` text (§7.4)"
+        );
+    }
+    Ok(())
+}
+
+/// An engine that must refuse to start: it exits non-zero on its own and its own log names the
+/// reason. A process that instead keeps running (the defect class: a silent wrong resume) never
+/// exits — `wait_exit` reports that, log tail included.
+async fn expect_fatal(e: &mut EngineProc, needles: &[&str], what: &str) -> Result<()> {
+    let st = e
+        .wait_exit(T_FATAL)
+        .with_context(|| format!("{what}: the engine did not stop by itself"))?;
+    ensure!(
+        !st.success(),
+        "{what}: the engine exited {st} instead of stopping with an error"
+    );
+    for n in needles {
+        ensure!(
+            e.log_tail(400).contains(n),
+            "{what}: the engine's stop does not name {n:?}; log tail:\n{}",
+            e.log_tail(40)
+        );
+    }
+    Ok(())
+}
+
+/// The whole-view-build proof for a replacement process, in the shape the kill suite uses: from
+/// its own spawn it moved `full_rebuilds` exactly as often as it announced first builds, it wrote
+/// no `rebuilding` marker, and every build belongs to a pair it genuinely owed. With every view
+/// already live before the switch, `owed` is empty and the three facts collapse to "no view was
+/// ever handed to the whole-view path".
+async fn assert_no_rebuild(who: &str, e: &EngineProc, owed: &[(String, String)]) -> Result<()> {
+    let bl = recovery::build_log(&e.log_path)?;
+    let s0 = e.scrape().await?; // a started engine answers; the counter is its own from spawn
+    recovery::assert_first_builds(
+        who,
+        "resume across the switch",
+        s0.counter("full_rebuilds"),
+        &bl,
+        owed,
+    )
+}
+
+/// The engine's own words for the adoption rules (`src/engine/startup.rs:911`): resuming on
+/// another server is an INFO event and the stream opens **by GTID**. A file/pos resume on a node
+/// with a new identity would prove nothing about the rules, so each cross-server scenario asks.
+fn assert_resumed_by_gtid(e: &EngineProc, who: &str) -> Result<()> {
+    ensure!(
+        common::engineproc::first_line_with(&e.log_path, "the stream opens by GTID", &mut 0)
+            .is_some(),
+        "{who}: the engine never said it opened the stream by GTID; log tail:\n{}",
+        e.log_tail(30)
+    );
+    Ok(())
+}
+
+/// Start an engine on a node whose views are already live and prove it resumed without rebuilding
+/// anything: no owed first builds, the adoption event, the counter and the markers.
+async fn resume_no_rebuild(
+    ctx: &Ctx,
+    db: &Db,
+    views: &[recovery::View],
+    who: &str,
+) -> Result<EngineProc> {
+    let owed = recovery::owed_first_builds(db, &recovery::specs(views)).await?;
+    ensure!(
+        owed.is_empty(),
+        "{who}: views not live before the resume: {owed:?}"
+    );
+    let mut e = EngineProc::start(ctx, db, &engine_env(&[])).await?;
+    recovery::recover(&mut e, db, T_CATCH).await?;
+    assert_resumed_by_gtid(&e, who)?;
+    assert_no_rebuild(who, &e, &owed).await?;
+    Ok(e)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single-server scenarios (mysql84, mariadb1011 via tmp/lvs-suite.sh)
+// ---------------------------------------------------------------------------------------------
+
+/// 101 scenario 2 (+ §7.3 note): binlogs purged while the engine is down — the RDS/Aurora
+/// retention case. The engine refuses cleanly and names the position being gone: no silent skip,
+/// no automatic rebuild (owner rule: a rebuild is an explicit operator choice). With
+/// `LAZYVIEW_ON_MISSING_BINLOG=rebuild` it rebuilds and then streams on exactly.
+#[test]
+fn failover_purged_past_stops() {
+    scenario("failover_purged_past_stops", |ctx| async move {
+        if std::env::var("LAZYVIEW_TEST_PURGE_BINLOGS")
+            .map(|v| v != "1")
+            .unwrap_or(true)
+        {
+            ctx.skip(
+                "purges the server's binlogs; set LAZYVIEW_TEST_PURGE_BINLOGS=1 to run it (only on a server no other binlog reader uses)",
+            );
+            return Ok(());
+        }
+        let (db, views) = neutral_db(&ctx, "fail_purged", ctx.sub_seed("purged")).await?;
+        let mut e = start_recover(&ctx, &db, &[]).await?;
+        insert_rows(&db, 10_000, 40).await?;
+        recovery::recover(&mut e, &db, T_CATCH).await?;
+        e.stop()?;
+
+        let (id, cur) = status_row(&db).await?;
+        ensure!(!id.is_empty(), "no server identity saved: {id:?}");
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        assert_set_text(kind, &cur, "the saved cursor")?;
+        let saved_file = {
+            let mut c = db.conn().await?;
+            let f = scalar(&mut c, "SELECT binlog_file FROM _lazyview_status")
+                .await?
+                .unwrap_or_default();
+            ensure!(!f.is_empty(), "no saved binlog file to purge");
+            // Writes land in newer files, then everything before the newest is purged.
+            for i in 0..2 {
+                exec(&mut c, "FLUSH BINARY LOGS").await?;
+                c.disconnect().await.ok();
+                insert_rows(&db, 11_000 + i * 100, 20).await?;
+                c = db.conn().await?;
+            }
+            exec(&mut c, "FLUSH BINARY LOGS").await?;
+            let logs = rows(&mut c, "SHOW BINARY LOGS").await?;
+            let newest = logs
+                .last()
+                .and_then(|r| r.first().cloned().flatten())
+                .context("no binary logs listed")?;
+            // Evidence for the record (and for a failure): what reads this server's binlog, and
+            // the server's own retention answers, at the moment of the purge.
+            let pl = rows(
+                &mut c,
+                "SELECT ID,USER,COMMAND,IFNULL(STATE,'') FROM information_schema.processlist",
+            )
+            .await?
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .filter_map(|v| v.clone())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect::<Vec<_>>()
+            .join(" ; ");
+            let vars = rows(
+                &mut c,
+                "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('log_bin','log_bin_basename','gtid_purged','gtid_binlog_state','expire_logs_days','max_binlog_size','max_binlog_total_size','max_binlog_total_state')",
+            )
+            .await?
+            .iter()
+            .map(|r| r.iter().filter_map(|v| v.clone()).collect::<Vec<_>>().join("="))
+            .collect::<Vec<_>>()
+            .join(" ; ");
+            ctx.log(format!(
+                "purging to {newest} (list {}); readers [{pl}]; vars [{vars}]",
+                logs.iter()
+                    .filter_map(|r| r.first().cloned().flatten())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+            exec(&mut c, &format!("PURGE BINARY LOGS TO '{newest}'")).await?;
+            // A server that refuses to give the files up (MariaDB keeps the binlogs whose GTIDs
+            // are still in its `gtid_binlog_state`, and says nothing when a purge is refused) is
+            // the same hole made with the server's own hammer: the binlog series the saved
+            // position lives in is gone. Which route was needed is logged as evidence.
+            let mut route = format!("PURGE BINARY LOGS TO '{newest}'");
+            let still = rows(&mut c, "SHOW BINARY LOGS")
+                .await?
+                .iter()
+                .filter_map(|r| r.first().cloned().flatten())
+                .any(|n| n == f);
+            if still {
+                exec(&mut c, "PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 SECOND").await?;
+                route = "PURGE BINARY LOGS BEFORE NOW()".to_string();
+                let still = rows(&mut c, "SHOW BINARY LOGS")
+                    .await?
+                    .iter()
+                    .filter_map(|r| r.first().cloned().flatten())
+                    .any(|n| n == f);
+                if still {
+                    exec(
+                        &mut c,
+                        if kind.maria {
+                            "RESET MASTER"
+                        } else {
+                            "RESET BINARY LOGS AND GTIDS"
+                        },
+                    )
+                    .await?;
+                    route = if kind.maria {
+                        "RESET MASTER"
+                    } else {
+                        "RESET BINARY LOGS AND GTIDS"
+                    }
+                    .to_string();
+                }
+            }
+            ctx.log(format!("the saved binlog went away through: {route}"));
+            c.disconnect().await.ok();
+            // A purged file can linger a moment on MariaDB while the server releases the handle a
+            // dump thread still had (the zombie-binlog-reader caveat PR D recorded): the bounded
+            // wait is on the fact itself, the listing is the evidence a failure quotes.
+            let list = std::sync::Mutex::new(String::from("no listing yet"));
+            let want = f.clone();
+            wait_until(
+                "the saved binlog file to be gone",
+                Duration::from_secs(30),
+                || {
+                    let db = db.clone();
+                    let want = want.clone();
+                    let list = &list;
+                    async move {
+                        let mut c = db.conn().await?;
+                        let left = rows(&mut c, "SHOW BINARY LOGS").await?;
+                        c.disconnect().await.ok();
+                        let names = left
+                            .iter()
+                            .filter_map(|r| r.first().cloned().flatten())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        *list.lock().unwrap() = names.clone();
+                        Ok(!names.split(' ').any(|n| n == want.as_str()))
+                    }
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "{f} was not purged; the server still lists: {}",
+                    list.lock().unwrap()
+                )
+            })?;
+            f
+        };
+
+        // Default policy: a clean, actionable stop — and nothing else happened. The rows written
+        // while the engine was down are *meant* to be missing until it runs again, so the proof
+        // that the refusal did not touch the views is the engine's own log: no whole-view build.
+        let mut e2 = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
+        expect_fatal(
+            &mut e2,
+            &["no longer available", saved_file.as_str()],
+            "purge while down",
+        )
+        .await?;
+        recovery::assert_no_rebuild_markers(
+            "the refused start after a purge",
+            "the purged-past stop",
+            &recovery::build_log(&e2.log_path)?,
+        )?;
+
+        // The operator path: the existing knob, and only it, rebuilds — then streams on.
+        let mut e3 = EngineProc::start(
+            &ctx,
+            &db,
+            &engine_env(&[("LAZYVIEW_ON_MISSING_BINLOG", "rebuild")]),
+        )
+        .await?;
+        recovery::recover(&mut e3, &db, T_CATCH).await?;
+        let bl = recovery::build_log(&e3.log_path)?;
+        let s = e3.scrape().await?;
+        ensure!(
+            !bl.rebuilt.is_empty() || s.counter("full_rebuilds") > 0,
+            "LAZYVIEW_ON_MISSING_BINLOG=rebuild rebuilt nothing; log tail:\n{}",
+            e3.log_tail(30)
+        );
+        insert_rows(&db, 12_000, 40).await?;
+        recovery::recover(&mut e3, &db, T_CATCH).await?;
+        recovery::assert_views_exact(&db, &views).await?;
+        e3.stop()?;
+        Ok(())
+    });
+}
+
+/// §2.4's upgrade case + §7.4's text shape: a cursor whose text predates lazyview's GTID set
+/// (no `[g=…]` — what every pre-GTID cursor looks like) resumes **on its own server** by
+/// file/pos, with no rebuild, and regains the set as the stream advances.
+#[test]
+fn failover_upgrade_cursor_no_set() {
+    scenario("failover_upgrade_cursor_no_set", |ctx| async move {
+        let (db, views) = neutral_db(&ctx, "fail_upgr", ctx.sub_seed("upgrade")).await?;
+        let mut e = start_recover(&ctx, &db, &[]).await?;
+        insert_rows(&db, 20_000, 40).await?;
+        recovery::recover(&mut e, &db, T_CATCH).await?;
+        e.stop()?;
+
+        let (_, cur) = status_row(&db).await?;
+        let (head, g) = cur
+            .split_once("[g=")
+            .with_context(|| format!("the saved cursor carries no set to strip: {cur:?}"))?;
+        ensure!(
+            !head.is_empty() && head.contains(':') && !g.is_empty(),
+            "unexpected cursor shape {cur:?} (expected `file:pos[g=…]`)"
+        );
+        let mut c = db.conn().await?;
+        exec(
+            &mut c,
+            &format!(
+                "UPDATE _lazyview_status SET binlog_cursor = '{}'",
+                head.replace('\'', "''")
+            ),
+        )
+        .await?;
+        c.disconnect().await.ok();
+        // What the pre-GTID cursor says goodbye to: writes land after the saved position, so a
+        // resume that skipped them would leave the views short.
+        insert_rows(&db, 21_000, 40).await?;
+
+        let owed = recovery::owed_first_builds(&db, &recovery::specs(&views)).await?;
+        ensure!(
+            owed.is_empty(),
+            "views not live before the resume: {owed:?}"
+        );
+        let mut e2 = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
+        recovery::recover(&mut e2, &db, T_CATCH).await?;
+        // The rows written while the engine was down arrived through the stream — and a rebuild
+        // would be exact too, so the counter and the log, not the rows, are the proof.
+        assert_no_rebuild("upgrade resume (pre-GTID cursor)", &e2, &owed).await?;
+        recovery::assert_views_exact(&db, &views).await?;
+        // The stream re-attaches the set: the next saves carry it again (§7.4 round-trip).
+        wait_until("the cursor regains [g=", T_SAVE, || {
+            let db = db.clone();
+            async move { Ok(status_row(&db).await?.1.contains("[g=")) }
+        })
+        .await?;
+        e2.stop()?;
+        Ok(())
+    });
+}
+
+/// 101 scenario 3 + §7.4: SIGKILL mid-load, restart on the same server. The views are exact —
+/// nothing lost, nothing doubled (the oracle is each view against its own definition, at
+/// convergence) — the saved position advanced past the backlog, and the cursor text round-trips
+/// through `_lazyview_status` as `file:pos[g=…]`.
+#[test]
+fn failover_crash_resume_gtid_anchor() {
+    scenario("failover_crash_resume_gtid_anchor", |ctx| async move {
+        let (db, views) = neutral_db(&ctx, "fail_kill", ctx.sub_seed("kill")).await?;
+        let mut e1 = start_recover(&ctx, &db, &[]).await?;
+        insert_rows(&db, 30_000, 300).await?;
+        let before = recovery::saved_position(&db).await?;
+        // Mid-load: kill without waiting for the tail. The kernel closes the sockets.
+        e1.kill_now()?;
+        EngineProc::wait_pid_gone(e1.pid(), Duration::from_secs(30))?;
+        let backlog = {
+            let mut c = db.conn().await?;
+            let p = server_position(&mut c).await?;
+            c.disconnect().await.ok();
+            p
+        };
+
+        let owed = recovery::owed_first_builds(&db, &recovery::specs(&views)).await?;
+        ensure!(
+            owed.is_empty(),
+            "views not live before the restart: {owed:?}"
+        );
+        let mut e2 = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
+        recovery::recover(&mut e2, &db, T_CATCH).await?;
+        assert_no_rebuild("crash resume", &e2, &owed).await?;
+        // Exactness at convergence is the dedup oracle: every row once, and only once.
+        recovery::assert_views_exact(&db, &views).await?;
+        let after = recovery::saved_position(&db).await?;
+        ensure!(
+            after.as_ref().is_some_and(|p: &Position| *p >= backlog),
+            "the saved position did not reach the backlog: {after:?} < {backlog:?} (was {before:?})"
+        );
+        let (_, cur) = status_row(&db).await?;
+        let (head, g) = cur
+            .split_once("[g=")
+            .with_context(|| format!("the crash-resume cursor lost the set: {cur:?}"))?;
+        ensure!(
+            head.contains(':') && g.ends_with(']') && !g[..g.len() - 1].is_empty(),
+            "the cursor does not round-trip `file:pos[g=…]`: {cur:?}"
+        );
+        e2.stop()?;
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// failover-async pair: promote-and-resume, older restore, purged-past (§3.1/§3.2, §7.2, §7.3)
+// ---------------------------------------------------------------------------------------------
+
+/// Wait until the replica has executed everything the writer holds (the bounded wait every
+/// promotion here starts from), then cut it and make it writable — the promoted-replica analogue
+/// of RDS Multi-AZ: new `@@server_uuid`, its own binlog series, a continuous GTID set.
+async fn promote(writer_dsn: &str, reader_dsn: &str, maria: bool) -> Result<()> {
+    let mut cw = connect(writer_dsn).await?;
+    let st = if maria {
+        "SELECT @@GLOBAL.gtid_binlog_state"
+    } else {
+        "SELECT @@GLOBAL.gtid_executed"
+    };
+    let want = scalar(&mut cw, st)
+        .await?
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("");
+    ensure!(!want.is_empty(), "the writer reports no GTID state: {st}");
+    cw.disconnect().await.ok();
+
+    let mut cr = connect(reader_dsn).await?;
+    let waited = if maria {
+        format!("SELECT MASTER_GTID_WAIT('{want}', 60)")
+    } else {
+        format!("SELECT WAIT_FOR_EXECUTED_GTID_SET('{want}', 60)")
+    };
+    let ok = scalar(&mut cr, &waited).await?;
+    ensure!(
+        ok.as_deref() == Some("0"),
+        "the reader never reached {want}"
+    );
+    exec(&mut cr, if maria { "STOP SLAVE" } else { "STOP REPLICA" }).await?;
+    cr.disconnect().await.ok();
+
+    // The applier is gone before anything is written on the new writer: bounded waits on the
+    // flavor's own state, at the shared 50 ms beat.
+    let poll = reader_dsn.to_string();
+    if maria {
+        wait_until(
+            "the MariaDB applier to stop",
+            Duration::from_secs(60),
+            || {
+                let dsn = poll.clone();
+                async move {
+                    let mut c = connect(&dsn).await?;
+                    let n = scalar_i64(
+                        &mut c,
+                        "SELECT COUNT(*) FROM information_schema.processlist \
+                     WHERE COMMAND IN ('Slave_IO','Slave_SQL','Binlog Dump')",
+                    )
+                    .await?;
+                    c.disconnect().await.ok();
+                    Ok(n == 0)
+                }
+            },
+        )
+        .await?;
+    } else {
+        wait_until("the replica applier to stop", Duration::from_secs(60), || {
+            let dsn = poll.clone();
+            async move {
+                let mut c = connect(&dsn).await?;
+                let n = scalar_i64(
+                    &mut c,
+                    "SELECT (SELECT COUNT(*) FROM performance_schema.replication_applier_status_by_coordinator \
+                            WHERE SERVICE_STATE='OFF') \
+                            + (SELECT COUNT(*) FROM performance_schema.replication_connection_status \
+                                WHERE CHANNEL_NAME='' AND SERVICE_STATE<>'ON')",
+                )
+                .await?;
+                c.disconnect().await.ok();
+                Ok(n >= 2)
+            }
+        })
+        .await?;
+    }
+    let mut cr = connect(reader_dsn).await?;
+    exec(&mut cr, "SET GLOBAL read_only=OFF").await?;
+    cr.disconnect().await.ok();
+    Ok(())
+}
+
+/// `PURGE BINARY LOGS` up to the newest file, after moving the current writes out of it. Returns
+/// the file that remains (the engine must never be asked to read anything older).
+async fn purge_to_newest(db: &Db) -> Result<String> {
+    let mut c = db.conn().await?;
+    exec(&mut c, "FLUSH BINARY LOGS").await?;
+    exec(&mut c, "FLUSH BINARY LOGS").await?;
+    let logs = rows(&mut c, "SHOW BINARY LOGS").await?;
+    let newest = logs
+        .last()
+        .and_then(|r| r.first().cloned().flatten())
+        .context("the server lists no binary logs")?;
+    exec(&mut c, &format!("PURGE BINARY LOGS TO '{newest}'")).await?;
+    c.disconnect().await.ok();
+    Ok(newest)
+}
+
+/// Async pair (§3.1/§3.2), one run per writer flavor (the lane's `LAZYVIEW_TEST_DSNS` holds both
+/// writers, so `scenario` runs the MySQL and the MariaDB pair in parallel): resume by GTID on the
+/// promoted node with zero rebuilds; then an older restore of that node (its GTID state emptied,
+/// as a restore from an older dump of another node would leave it) stops cleanly naming the
+/// missing ranges (§7.2); then a source whose binlogs moved past the saved resume point stops with
+/// the §7.3 pre-check. The rebuild knob is the only path that rebuilds.
+#[test]
+fn failover_async_promote_and_resume() {
+    scenario("failover_async_promote_and_resume", |ctx| async move {
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        if kind.wsrep || kind.gr {
+            wrong_topology(&ctx, "the async writer/reader pair (failover-async)");
+            return Ok(());
+        }
+        let role = if kind.maria {
+            "mariadb114b"
+        } else {
+            "mysql84b"
+        };
+        let b_dsn = match role_dsn(role) {
+            Some(d) => d,
+            None => {
+                wrong_topology(&ctx, &format!("LAZYVIEW_TEST_FAILOVER_DSNS lacks {role}"));
+                return Ok(());
+            }
+        };
+        let (db, views) = neutral_db(&ctx, "fail_prom", ctx.sub_seed("promote")).await?;
+        let mut e1 = start_recover(&ctx, &db, &[]).await?;
+        insert_rows(&db, 40_000, 40).await?;
+        recovery::recover(&mut e1, &db, T_CATCH).await?;
+        e1.stop()?;
+        let (id_a, cur_a) = status_row(&db).await?;
+        ensure!(!id_a.is_empty(), "no server identity saved: {id_a:?}");
+        assert_set_text(kind, &cur_a, "the writer's saved cursor")?;
+
+        // ---- 1. promote the replica and resume on it --------------------------------------
+        let b_base = dsn_with_db(&b_dsn, "lvtest");
+        promote(&ctx.server().base_dsn, &b_base, kind.maria).await?;
+        let db_b = role_db(role, &b_dsn, &db.name);
+        recovery::wait_table(&db_b, "items", T_NODE).await?;
+        recovery::wait_table(&db_b, "_lazyview_status", T_NODE).await?;
+        let mut e2 =
+            resume_no_rebuild(&ctx, &db_b, &views, "resume on the promoted replica").await?;
+        insert_rows(&db_b, 41_000, 40).await?; // writes flow on the promoted node
+        recovery::recover(&mut e2, &db_b, T_CATCH).await?;
+        recovery::assert_views_exact(&db_b, &views).await?;
+        e2.stop()?;
+        let (_, cur_b) = status_row(&db_b).await?;
+        assert_set_text(kind, &cur_b, "the promoted node's saved cursor")?;
+
+        // ---- 2. an older restore of that node ---------------------------------------------
+        // The node comes back older than what the views consumed: its GTID state emptied, and its
+        // saved state attributed to another server (which is exactly what a restore from an older
+        // dump of a different node looks like to the engine). The stop names the missing side,
+        // touches nothing, and the explicit knob is the only way out.
+        let mut cb = connect(&b_base).await?;
+        exec(
+            &mut cb,
+            if kind.maria {
+                "RESET MASTER"
+            } else {
+                "RESET BINARY LOGS AND GTIDS"
+            },
+        )
+        .await?;
+        cb.disconnect().await.ok();
+        set_saved_identity(&db_b, "restored-from-an-older-dump").await?;
+        let mut e3 = EngineProc::start(&ctx, &db_b, &engine_env(&[])).await?;
+        expect_fatal(
+            &mut e3,
+            &[
+                "this server has not executed what the saved state consumed",
+                "it is missing",
+            ],
+            "older restore",
+        )
+        .await?;
+        let (id3, cur3) = status_row(&db_b).await?;
+        ensure!(
+            cur3 == cur_b && id3 == "restored-from-an-older-dump",
+            "the refused start rewrote the saved state: {id3:?} / {cur3:?} (was {cur_b:?})"
+        );
+        recovery::assert_views_exact(&db_b, &views).await?; // untouched: no partial rebuild
+
+        let mut e4 = EngineProc::start(
+            &ctx,
+            &db_b,
+            &engine_env(&[("LAZYVIEW_ON_MISSING_BINLOG", "rebuild")]),
+        )
+        .await?;
+        recovery::recover(&mut e4, &db_b, T_CATCH).await?;
+        let bl = recovery::build_log(&e4.log_path)?;
+        let s = e4.scrape().await?;
+        ensure!(
+            !bl.rebuilt.is_empty() || s.counter("full_rebuilds") > 0,
+            "the rebuild knob did not rebuild after the refused start; log tail:\n{}",
+            e4.log_tail(30)
+        );
+        insert_rows(&db_b, 42_000, 40).await?;
+        recovery::recover(&mut e4, &db_b, T_CATCH).await?;
+        recovery::assert_views_exact(&db_b, &views).await?;
+        e4.stop()?;
+
+        // ---- 3. the source purged past the saved resume point (§7.3) ----------------------
+        // The node keeps moving while the engine is down and loses those binlogs; the saved
+        // state is attributed to another server, so the cursor goes through the adoption rules,
+        // where the pre-check stops it cleanly — before the server's own dump error, and before
+        // any view is touched.
+        let purged_before = {
+            let mut cb = connect(&b_base).await?;
+            let p = scalar(&mut cb, "SELECT @@GLOBAL.gtid_purged").await?;
+            cb.disconnect().await.ok();
+            p
+        };
+        insert_rows(&db_b, 43_000, 10).await?;
+        purge_to_newest(&db_b).await?;
+        let purged_after = {
+            let mut cb = connect(&b_base).await?;
+            let p = scalar(&mut cb, "SELECT @@GLOBAL.gtid_purged").await?;
+            cb.disconnect().await.ok();
+            p
+        };
+        if purged_before.is_none() || purged_before == purged_after {
+            // Nothing for the pre-check to read on this server (`@@gtid_purged` absent, or it
+            // does not move when binlogs are purged): the engine's answer here is the server's
+            // own dump error, which the file/pos path covers on both flavors
+            // (`failover_purged_past_stops`). Proven where the variable exists (MySQL).
+            ctx.log(format!(
+                "no purged pre-check to prove: @@gtid_purged {purged_before:?} -> {purged_after:?}"
+            ));
+        } else {
+            set_saved_identity(&db_b, "another-node").await?;
+            let mut e5 = EngineProc::start(&ctx, &db_b, &engine_env(&[])).await?;
+            expect_fatal(
+                &mut e5,
+                &["the source has purged past the saved resume point"],
+                "purged past the saved resume point",
+            )
+            .await?;
+            recovery::assert_no_rebuild_markers(
+                "the refused start past the purge point",
+                "the §7.3 pre-check",
+                &recovery::build_log(&e5.log_path)?,
+            )?;
+            let mut e6 = EngineProc::start(
+                &ctx,
+                &db_b,
+                &engine_env(&[("LAZYVIEW_ON_MISSING_BINLOG", "rebuild")]),
+            )
+            .await?;
+            recovery::recover(&mut e6, &db_b, T_CATCH).await?;
+            recovery::assert_views_exact(&db_b, &views).await?;
+            e6.stop()?;
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Galera / PXC / GR member switches (§3.3, §3.4, §3.5)
+// ---------------------------------------------------------------------------------------------
+
+/// Wait until `dsn`'s server stops answering TCP at all (its container left the building).
+async fn wait_port_gone(dsn: &str, t: Duration) -> Result<()> {
+    let hostport = dsn
+        .rsplit_once('@')
+        .map(|(_, r)| r.split('/').next().unwrap_or(r).to_string())
+        .with_context(|| format!("cannot read a host:port from a dsn: {dsn}"))?;
+    wait_until("the member's port to go silent", t, || {
+        let hp = hostport.clone();
+        async move {
+            let addr = hp
+                .as_str()
+                .to_socket_addrs()?
+                .next()
+                .with_context(|| format!("no address for {hp}"))?;
+            Ok(TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_err())
+        }
+    })
+    .await
+}
+
+/// The shared member-switch body: stream on node 1, stop the engine, shut node 1 down for good,
+/// resume on node 2 — by GTID (the wsrep continuity of §3.3/§3.4), with zero rebuilds — and
+/// writes then flow on node 2 with the views exact at convergence.
+async fn member_switch(ctx: &Ctx, tag: &str, role: &str, kind: Kind) -> Result<()> {
+    let n_dsn = match role_dsn(role) {
+        Some(d) => d,
+        None => {
+            wrong_topology(ctx, &format!("LAZYVIEW_TEST_FAILOVER_DSNS lacks {role}"));
+            return Ok(());
+        }
+    };
+    let (db, views) = neutral_db(ctx, &format!("fail_{tag}"), ctx.sub_seed(tag)).await?;
+    let mut e1 = start_recover(ctx, &db, &[]).await?;
+    insert_rows(&db, 60_000, 40).await?;
+    recovery::recover(&mut e1, &db, T_CATCH).await?;
+    e1.stop()?;
+    let (id_a, cur_a) = status_row(&db).await?;
+    ensure!(!id_a.is_empty(), "no server identity saved: {id_a:?}");
+    assert_set_text(kind, &cur_a, "node 1's saved cursor")?;
+
+    // Node 1 is gone — not frozen, not silenced: `SHUTDOWN`, and its container never comes back
+    // (the compose services have `restart: "no"`; the runner tears the family down anyway). What
+    // survives is what every member kept through wsrep: the rows, the metadata, and the
+    // cluster-continuous GTID state the plan's §3.3/§3.4 rest on.
+    let mut c1 = db.conn().await?;
+    let _ = exec(&mut c1, "SHUTDOWN").await; // the connection dies with the server
+    c1.disconnect().await.ok();
+    wait_port_gone(&ctx.server().base_dsn, T_NODE).await?;
+
+    let db_n = role_db(role, &n_dsn, &db.name);
+    recovery::wait_table(&db_n, "items", T_NODE).await?;
+    recovery::wait_table(&db_n, "_lazyview_status", T_NODE).await?;
+    let mut e2 = resume_no_rebuild(ctx, &db_n, &views, &format!("member switch to {role}")).await?;
+    let (_, cur_n) = status_row(&db_n).await?;
+    assert_set_text(kind, &cur_n, &format!("{role}'s saved cursor"))?;
+    ctx.log(format!(
+        "{role}: resumed by GTID with node 1 gone; cursor {cur_n}"
+    ));
+    insert_rows(&db_n, 61_000, 40).await?;
+    recovery::recover(&mut e2, &db_n, T_CATCH).await?;
+    recovery::assert_views_exact(&db_n, &views).await?;
+    e2.stop()?;
+    Ok(())
+}
+
+/// Galera (§3.3): the plan's blocking proof — read node 1, lose it, resume on node 2 with
+/// `wsrep_gtid_mode` continuity, oracle clean, no rebuild.
+#[test]
+fn failover_galera_member_switch() {
+    scenario("failover_galera_member_switch", |ctx| async move {
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        if !kind.maria || !kind.wsrep {
+            wrong_topology(&ctx, "a MariaDB wsrep member (galera114)");
+            return Ok(());
+        }
+        member_switch(&ctx, "galera", "galera114-2", kind).await
+    });
+}
+
+/// PXC 8.4 (§3.4): the same member switch on the MySQL GTID text (the rules the plan puts in
+/// `percona.rs` are the engine's; this is the proof they hold on the cluster).
+#[test]
+fn failover_pxc_member_switch() {
+    scenario("failover_pxc_member_switch", |ctx| async move {
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        if kind.maria || !kind.wsrep {
+            wrong_topology(&ctx, "a MySQL-family wsrep member (pxc84)");
+            return Ok(());
+        }
+        member_switch(&ctx, "pxc", "pxc84-2", kind).await
+    });
+}
+
+/// GR single-primary (§3.5): members stamp with the group uuid, so a primary change is a
+/// non-event for the cursor — stop the group on the primary, wait for the election (bounded, at
+/// the shared 50 ms beat), resume on the new primary with no rebuild.
+#[test]
+fn failover_gr_primary_change() {
+    scenario("failover_gr_primary_change", |ctx| async move {
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        if kind.maria || kind.wsrep || !kind.gr {
+            wrong_topology(&ctx, "a Group Replication member (gr84)");
+            return Ok(());
+        }
+        let roles: Vec<(String, String)> = ["gr84-2", "gr84-3"]
+            .iter()
+            .filter_map(|n| role_dsn(n).map(|d| (n.to_string(), d)))
+            .collect();
+        if roles.len() < 2 {
+            wrong_topology(
+                &ctx,
+                "LAZYVIEW_TEST_FAILOVER_DSNS lacks gr84-2 and/or gr84-3",
+            );
+            return Ok(());
+        }
+        let (db, views) = neutral_db(&ctx, "fail_gr", ctx.sub_seed("gr")).await?;
+        let mut e1 = start_recover(&ctx, &db, &[]).await?;
+        insert_rows(&db, 70_000, 40).await?;
+        recovery::recover(&mut e1, &db, T_CATCH).await?;
+        e1.stop()?;
+        let (_, cur_a) = status_row(&db).await?;
+        assert_set_text(kind, &cur_a, "the primary's saved cursor")?;
+
+        let mut c1 = db.conn().await?;
+        exec(&mut c1, "STOP GROUP_REPLICATION").await?;
+        c1.disconnect().await.ok();
+        // The election: the bounded wait for the condition itself, at the shared 50 ms beat.
+        let t0 = Instant::now();
+        let mut elected: Option<(String, String)> = None;
+        while elected.is_none() {
+            for (name, dsn) in &roles {
+                let mut c = connect(&dsn_with_db(dsn, "lvtest")).await?;
+                let role = scalar(
+                    &mut c,
+                    "SELECT MEMBER_ROLE FROM performance_schema.replication_group_members \
+                     WHERE MEMBER_ID=@@server_uuid",
+                )
+                .await
+                .ok()
+                .flatten();
+                c.disconnect().await.ok();
+                if role.as_deref() == Some("PRIMARY") {
+                    elected = Some((name.clone(), dsn.clone()));
+                    break;
+                }
+            }
+            ensure!(
+                t0.elapsed() < T_NODE,
+                "no survivor became PRIMARY within {T_NODE:?}"
+            );
+            if elected.is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let (name, dsn) = elected.unwrap();
+        ctx.log(format!("the group elected {name}"));
+        let db_n = role_db(&name, &dsn, &db.name);
+        recovery::wait_table(&db_n, "items", T_NODE).await?;
+        recovery::wait_table(&db_n, "_lazyview_status", T_NODE).await?;
+        // The group uuid is what makes a primary change a non-event, so the resume must be the
+        // GTID one; a file/pos resume on the new primary would prove nothing.
+        let mut e2 =
+            resume_no_rebuild(&ctx, &db_n, &views, &format!("primary change to {name}")).await?;
+        insert_rows(&db_n, 71_000, 40).await?;
+        recovery::recover(&mut e2, &db_n, T_CATCH).await?;
+        recovery::assert_views_exact(&db_n, &views).await?;
+        e2.stop()?;
+        Ok(())
+    });
+}
