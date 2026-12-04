@@ -400,7 +400,9 @@ fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
     let epoch = epoch_exprs(plan, &cols, n_visible, &hidden);
     let mut cols = cols;
     if let Some(names) = &plan.output_names {
-        // `CREATE VIEW v (a, b) AS ...`: the view's column names, applied positionally.
+        // `CREATE VIEW v (a, b) AS ...`: the view's column names, applied positionally. This is
+        // the layout side of `analyze::decls::view_column_names` (#543): the parse check and the
+        // target's declaration check below answer from these names, so they cannot drift.
         for (c, n) in cols.iter_mut().zip(names) {
             c.name = n.clone();
         }
