@@ -3479,6 +3479,7 @@ jobs:
             pgsrc::walsender::tests::dropping_a_read_mid_message_loses_nothing \
             pgsrc::walsender::tests::a_server_close_surfaces_as_a_transient_error \
             pgsrc::walsender::tests::backpressure_keeps_answering_keepalives \
+            pgsrc::walsender::tests::a_refund_wakes_the_parked_producer_at_once \
             pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
             pgsrc::walsender::tests::the_session_ceiling_is_the_stated_one \
             pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
@@ -3491,6 +3492,7 @@ jobs:
                    pgsrc::walsender::tests::dropping_a_read_mid_message_loses_nothing \
                    pgsrc::walsender::tests::a_server_close_surfaces_as_a_transient_error \
                    pgsrc::walsender::tests::backpressure_keeps_answering_keepalives \
+                   pgsrc::walsender::tests::a_refund_wakes_the_parked_producer_at_once \
                    pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
                    pgsrc::walsender::tests::the_session_ceiling_is_the_stated_one \
                    pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \

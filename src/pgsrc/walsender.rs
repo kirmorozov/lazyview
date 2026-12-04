@@ -44,7 +44,10 @@
 //!   buffered, and terminally — a refused frame is WAL data and must not be skipped past), the
 //!   queue never holds more than `max_queued_bytes`, and the read buffer is 128 KiB, so one
 //!   session holds at most `max_queued_bytes + max_message_bytes + 128 KiB`, always; production
-//!   defaults are 64 MiB + 64 MiB + 128 KiB. The crate's same path admitted 8192 × 1 GiB.
+//!   defaults are 64 MiB + 64 MiB + 128 KiB. The crate's same path admitted 8192 × 1 GiB. Charges
+//!   are an atomic compare-and-add, and a producer the budget parks waits on the consumer's refund
+//!   signal — no poll tick, no wake to re-check a counter that cannot have moved
+//!   (`a_refund_wakes_the_parked_producer_at_once`).
 //! - **What a WAL message pays** (lv-super's condition 3): one heap allocation per streamed
 //!   message, exactly its payload size — the reader fills a reused `BytesMut` off the socket and
 //!   hands the payload over as `payload.split().freeze()` (one reference-count bump, no copy), and
@@ -87,7 +90,7 @@ use pgwire_replication::protocol::{
 };
 use pgwire_replication::{Lsn, PgWireError, QueryRow, ReplicationConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::Instant;
 
 /// The read buffer between the socket and the framing reader — the crate's own size (its
@@ -107,10 +110,10 @@ const DRAIN_BATCH: usize = 256;
 /// slack — the rule that matters is that everything leaving the queue refunds exactly what was
 /// charged, on both sides, from the same function).
 const EVENT_COMMIT_BYTES: u64 = 32;
-/// How long [`Worker::send_event`] waits before re-checking the byte budget when the budget (not
-/// merely the channel's count) is what is full. The consumer refunds bytes as `next()` hands
-/// events over, so a real stall is rare and short; status updates keep flowing meanwhile.
-const BUDGET_POLL: Duration = Duration::from_millis(5);
+/// A producer parked on a full byte budget waits on `budget_wake` below, which the consumer
+/// signals from `next()` with every refund — no poll tick, no wake to re-check a counter that
+/// cannot have moved (lv-super's guard note of 2026-12-04). Status updates keep flowing on their
+/// own schedule while the producer waits.
 /// Protocol 3.0 — the version the crate's worker starts with (`196608`), and the only one a
 /// maintained PostgreSQL speaks.
 const PROTOCOL_VERSION_3: i32 = 196608;
@@ -249,6 +252,8 @@ pub(crate) struct Walsender {
     /// them as events are read out (single producer, single consumer — the bound holds at
     /// `max_queued_bytes`, plus at most one in-flight charge of a single message).
     queued: Arc<AtomicU64>,
+    /// Signalled with every refund above, waking a producer the budget had parked.
+    budget_wake: Arc<Notify>,
     stop_tx: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
     /// Set by [`Walsender::start`]; decides whether teardown is a graceful `CopyDone` or an
@@ -285,6 +290,7 @@ impl Walsender {
         let (ready_tx, ready_rx) = oneshot::channel::<WireResult<()>>();
         let progress = Arc::new(Progress::new());
         let queued = Arc::new(AtomicU64::new(0));
+        let budget_wake = Arc::new(Notify::new());
 
         let worker = Worker {
             stream,
@@ -295,6 +301,7 @@ impl Walsender {
             stop_rx,
             progress: Arc::clone(&progress),
             queued: Arc::clone(&queued),
+            budget_wake: Arc::clone(&budget_wake),
             budget,
             last_sent: None,
             last_status_sent: Instant::now(),
@@ -334,6 +341,7 @@ impl Walsender {
             events,
             progress,
             queued,
+            budget_wake,
             stop_tx,
             task: Some(task),
             started: false,
@@ -382,9 +390,11 @@ impl Walsender {
             None => Ok(None),
             Some(Err(e)) => Err(e),
             Some(Ok(ev)) => {
-                // Refund exactly what the worker charged for this event (see `queued`).
+                // Refund exactly what the worker charged for this event (see `queued`), and wake a
+                // producer the budget had parked — at once, with no clock in between.
                 let bytes = event_bytes(&ev);
-                self.queued.fetch_sub(bytes, Ordering::Relaxed);
+                self.queued.fetch_sub(bytes, Ordering::Release);
+                self.budget_wake.notify_waiters();
                 Ok(Some(ev))
             }
         }
@@ -536,6 +546,9 @@ struct Worker {
     stop_rx: watch::Receiver<bool>,
     progress: Arc<Progress>,
     queued: Arc<AtomicU64>,
+    /// Woken by `Walsender::next` on every refund; the parked producer waits on this instead of
+    /// re-checking the counter on a clock (see `send_event`).
+    budget_wake: Arc<Notify>,
     budget: QueueBudget,
     /// The position last reported to the server; `None` until the first status update is written.
     last_sent: Option<Lsn>,
@@ -896,6 +909,18 @@ impl Worker {
         };
         // Charged bytes are the real bound (the channel's count bound is a courtesy): spend the
         // permit only once the queue can hold the payload. The consumer refunds on `next()`.
+        //
+        // Waiting is a wake, not a poll (lv-super's guard note of 2026-12-04): the `Notify` future
+        // is ENABLED before the first charge attempt, which registers this task as a waiter, so a
+        // refund that lands between a failed charge and parking here cannot be missed — the waiter
+        // already exists when `next()` signals it. Nothing re-checks the counter on a clock: the
+        // only wakes are refunds, the stop flag and the status schedule. The handle is a local
+        // clone (the wait must not borrow `self` while a handler body needs `&mut self`), and the
+        // future is pinned on the stack: `Notified` is not `Unpin`.
+        let wake_src = Arc::clone(&self.budget_wake);
+        let wake = wake_src.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
         loop {
             if self.charge(bytes) {
                 permit.send(Ok(event));
@@ -911,25 +936,51 @@ impl Worker {
                     }
                 }
 
+                _ = wake.as_mut() => {
+                    // Room may have appeared; the loop's charge attempt says whether it did. If
+                    // the refund was not enough, the next park re-registers and waits for the
+                    // next one.
+                    wake.as_mut().enable();
+                }
+
                 _ = tokio::time::sleep_until(feedback_due) => {
                     self.send_feedback(wire, false).await?;
                 }
-
-                _ = tokio::time::sleep(BUDGET_POLL) => {}
             }
         }
     }
 
-    /// Takes `bytes` off the budget, or returns false when the queue is already full. Single
-    /// producer, and the consumer only ever lowers the counter, so a load that passes the check
-    /// cannot race into an overshoot.
+    /// Takes `bytes` off the budget, or returns false when the queue is already full. An atomic
+    /// compare-and-add, not a load-then-add: the consumer refunds concurrently, and while a
+    /// single-producer loop cannot overshoot on its own, the check and the spend must be ONE
+    /// operation for the bound to mean what it says regardless of who else ever touches the
+    /// counter. A payload larger than the whole budget can never be charged — and must never
+    /// need to be: the framing reader refuses an oversized message terminally before `send_event`
+    /// is reached (`an_oversized_message_ends_the_session_without_forwarding_it`), so a message
+    /// the size of the entire budget is the largest charge there is, and it goes through once the
+    /// queue is empty.
     fn charge(&self, bytes: u64) -> bool {
-        let cur = self.queued.load(Ordering::Relaxed);
-        if cur.saturating_add(bytes) > self.budget.max_queued_bytes {
-            return false;
+        let mut cur = self.queued.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false; // cannot describe itself against the bound; refuse it
+            };
+            if next > self.budget.max_queued_bytes {
+                return false;
+            }
+            // Acquire pairs with `next`'s Release refund: seeing a lower `queued` means seeing the
+            // refund that lowered it, which is what makes the pre-park `enable()` above enough to
+            // close the wake-up race.
+            match self.queued.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(now) => cur = now,
+            }
         }
-        self.queued.fetch_add(bytes, Ordering::Relaxed);
-        true
     }
 
     /// The graceful end of a started session: `CopyDone` tells the server we consumed the stream;
@@ -2342,6 +2393,82 @@ mod tests {
                 "record {i} arrives once the consumer made room"
             );
         }
+        assert_eq!(
+            ws.queued.load(Ordering::Relaxed),
+            0,
+            "every charge the worker took was refunded by `next`"
+        );
+    }
+
+    /// What the parked producer waits ON: the consumer's refund itself, not a clock. The status
+    /// interval is a minute, so while the queue is full the session arms no short timer at all —
+    /// the only wake source that exists is the `Notify` `next()` signals with each refund. If the
+    /// wait were a poll (the 5 ms tick this loop used until lv-super's guard note of 2026-12-04),
+    /// the last event here would ride a tick; the assertion measures the wake the refund itself
+    /// delivers. (The byte bound and the keepalive-while-parked halves are
+    /// `backpressure_keeps_answering_keepalives`; this one pins the wake mechanism alone.)
+    #[tokio::test]
+    async fn a_refund_wakes_the_parked_producer_at_once() {
+        let record = insert_record(b"payload"); // 9 bytes
+        let cost = record.len() as u64;
+        let budget = QueueBudget {
+            max_queued_bytes: cost * 2, // two fit, the third parks the producer
+            max_message_bytes: 64 * 1024,
+        };
+        let cfg = config().with_buffer_size(8); // the count bound must not be what parks the loop
+
+        let (client, server) = duplex(64 * 1024);
+        let mut server = Server::new(server);
+        let (session, _params) = tokio::join!(
+            Walsender::attach_with(Box::new(client), cfg.clone(), None, budget),
+            server.trust_handshake()
+        );
+        let mut ws = session.expect("the session authenticated");
+        let (started, ()) = tokio::join!(ws.start(), async {
+            server.start_streaming(&cfg).await;
+            for i in 0..3u64 {
+                server.xlog(i, i + 1, &record).await;
+            }
+        });
+        started.expect("the server accepted START_REPLICATION");
+
+        // The queue is full to its stated bound and the producer is parked. No short timer exists
+        // (status_interval is a minute), so nothing but a refund can move it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            ws.queued.load(Ordering::Relaxed),
+            cost * 2,
+            "the queue holds exactly its bound, and the producer sits parked on it"
+        );
+
+        for i in 0..2u64 {
+            assert_eq!(
+                ws.next().await.unwrap(),
+                Some(StreamEvent::Data {
+                    payload: Bytes::from(record.clone()),
+                    start: i,
+                    end: i + 1,
+                }),
+                "event {i} of the two the budget let in"
+            );
+        }
+        // The second refund is the last event's ticket: measured from here to its arrival is the
+        // wake itself — the refund signal plus a queue hand-off, with no timer in the path.
+        let asked = Instant::now();
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Data {
+                payload: Bytes::from(record.clone()),
+                start: 2,
+                end: 3,
+            }),
+            "the parked third charge landed on the refund's wake"
+        );
+        assert!(
+            asked.elapsed() < Duration::from_millis(5),
+            "the parked producer took {:?} — a poll tick, not the refund's wake",
+            asked.elapsed()
+        );
         assert_eq!(
             ws.queued.load(Ordering::Relaxed),
             0,
