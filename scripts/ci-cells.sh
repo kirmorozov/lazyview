@@ -204,8 +204,10 @@ src/lib.rs                               base lts
 # of `pgsrc` they fall into the cells' --skips by the rule above and run for real in
 # integration-pgsrc: the plaintext session in "transport stream + ack", on each pin of the floor
 # (pg17..pg19), and the TLS one (S2a-tls) in "transport over TLS" on pg17-tls, the grid's only ssl=on
-# server. The binary has no other test, hence the `* -` line: a third test appears, no leg takes it,
-# and the self-test says so instead of shard d quietly running a session against no source. The loop
+# server. Both are legs of their own rather than part of the binary's default `* cells` leg (which
+# takes only what the two filters do not name here: the shared `common::benchwork` units the suite
+# links). A THIRD test that needs a PostgreSQL source would have to be named here the same way —
+# leave it out and the cells' skip guard is what catches it, red rather than quietly green. The loop
 # itself (src/pgsrc/walsender.rs) is proven by the lib tests of `pgsrc::walsender::tests::`, named as
 # a `pgsrc` leg because integration-pgsrc's step "walsender loop" runs them by name.
 # The #521 TLS legs of `lib` are that shape on the target side: the two verify_full_* tests of
@@ -237,7 +239,6 @@ soak                soak_long                                       none the loc
 pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
 pgsrc_transport     pgsrc_transport_streams_a_commit_and_acks_it_to_the_server  pgsrc
 pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
-pgsrc_transport     *                                                           -
 
 binlog_stream       *                                               cells cluster
 otel_off_free       *                                               base cells
