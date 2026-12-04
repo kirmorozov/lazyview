@@ -290,19 +290,24 @@ pub enum Flavor {
 }
 
 /// The read-endpoint pre-flight (read-endpoint plan PR G §6), on the read connection, asked
-/// only when `LAZYVIEW_READ_DSN` is set. Refuses (never warns) a reader that cannot be fenced
-/// exactly: GTIDs plus the flavor's own timed GTID wait, the Galera extras where the node runs
-/// Galera, the group membership where it runs Group Replication. The rules are the flavor's;
+/// only when the host turned the read endpoint on. Refuses (never warns) a reader that cannot be
+/// fenced exactly: GTIDs plus the flavor's own timed GTID wait, the Galera extras where the node
+/// runs Galera, the group membership where it runs Group Replication. The rules are the flavor's;
 /// the engine asks this once at connect, never on the event path.
+///
+/// `setting` is the operator's setting that turns the read endpoint on, named in every refusal so
+/// the text tells the operator what to unset. The copied flavor files never name a setting of
+/// their own: the host hands the name in, so a copy of these files names its own setting.
 pub(crate) async fn read_preflight(
     conn: &mut mysql_async::Conn,
     flavor: Flavor,
     ceil_s: u64,
+    setting: &str,
 ) -> anyhow::Result<()> {
     match flavor {
-        Flavor::MySql => mysql::read_preflight(conn, ceil_s).await,
-        Flavor::Percona => percona::read_preflight(conn, ceil_s).await,
-        Flavor::MariaDb => maria::read_preflight(conn, ceil_s).await,
+        Flavor::MySql => mysql::read_preflight(conn, ceil_s, setting).await,
+        Flavor::Percona => percona::read_preflight(conn, ceil_s, setting).await,
+        Flavor::MariaDb => maria::read_preflight(conn, ceil_s, setting).await,
     }
 }
 

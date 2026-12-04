@@ -112,6 +112,13 @@ tests/regressions/*                      base lts slow multi
 tests/supervisor.rs                      base lts slow supoff
 tests/binlog_stream.rs                   base lts slow cluster
 tests/failover_source.rs                 base cluster
+# the read endpoint suite (PR G2, read-endpoint plan section 7): every case of this binary
+# needs a SECOND server to read from (a replica, another Galera member, another Group
+# Replication member), so the cluster legs are where it proves anything -- the failover-async
+# pair (mysql84a/mysql84b, mariadb114a/mariadb114b), galera114 and gr84, each with its own
+# LAZYVIEW_TEST_READ_DSNS next to the family LAZYVIEW_TEST_DSNS, and strict there on the
+# tests that lane can run. The same shape as tests/failover_source.rs above.
+tests/read_endpoint.rs                     base lts slow cluster
 tests/pgsrc_replication.rs               base lts pgsrc
 # the S2a walsender transport (#482): its one test is a `pgsrc` leg, run by the step "transport
 # stream + ack" of integration-pgsrc over the three majors the source floor keeps (pg17..pg19), so
@@ -290,6 +297,7 @@ failover_source     failover_galera_                    cluster
 failover_source     failover_pxc_                    cluster
 failover_source     failover_gr_                    cluster
 failover_source     *                                               cells cluster
+read_endpoint       *                                               cells cluster
 otel_off_free       *                                               base cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 '
