@@ -505,6 +505,22 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   same debt any behind target has: a maintained `full`-mode target catches up the whole view on
   its own streamed build, and any other is reported down and rebuilt once it answers again
   ([metrics](operations.md#metrics)). Each failure is that target's alone.
+* The online pass that converges a view's declared indexes follows the same rule. Each of its
+  statements on a target — the read of the table's index set, and each online `CREATE INDEX` or
+  `DROP INDEX` — runs for as long as the target answers a connection of its own, opened every
+  `LAZYVIEW_TARGET_TIMEOUT_MS`, so an index built on a large table is waited for. A target that
+  answers nothing ends only its own turn of the pass: the engine logs `declared index reconcile got
+  no answer, retrying in …` at WARN, naming the view and the target, the target's `pending_indexes`
+  record keeps naming what it owes, and the pass is tried again on its backoff. Every other target
+  and every other view keeps being maintained meanwhile ([declared indexes](#declared-indexes)).
+* A build's reads of its source follow the same rule. While one of the build's source round trips
+  waits — the `SELECT` that fills the new table and each of its chunks, the probe, the cascade seed,
+  the read-endpoint position wait — the engine opens a connection of its own to the source every
+  `LAZYVIEW_TARGET_TIMEOUT_MS`; one that gets through the 10 s connect bound means the source is only
+  busy and the read runs on. A source that answers nothing fails the whole build, since every target
+  needs its rows: the engine logs `build failed: the source read stopped after N row(s): the peer
+  stopped answering …` at WARN, the view's row reads `error` with that reason, and the build is
+  retried with backoff once the source answers again.
 * Changing `targets` builds the view on the new targets, then drops it from the removed ones.
 
 ## Changes while running
@@ -694,7 +710,10 @@ the record goes to the row in an `UPDATE` that names only `pending_indexes` — 
 it lacks BEFORE its statement goes to the server: once the statement is on the server, the
 engine's own read of the table queues behind its pending exclusive metadata lock, so afterwards the
 question has no answer. The record then stands until the pass that finds the set converged clears
-it. It names every declaration the table does not carry, the `FULLTEXT` awaiting its rebuild
+it. A target that stops answering while the pass has a statement on it is no verdict either: that
+target's record stands, the pass is retried on its backoff, and the other targets go on
+([targets](#targets-one-source-many-servers), the `LAZYVIEW_TARGET_TIMEOUT_MS` rule a build follows).
+It names every declaration the table does not carry, the `FULLTEXT` awaiting its rebuild
 included; an index the view no longer declares is not owed (the pass drops an extra key in silence,
 and a removed declaration clears its record); and a record survives the restart, so a run that died
 with one of its statements in flight still names what it owes after the start. Three readouts say
