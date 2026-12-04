@@ -1230,27 +1230,34 @@ jobs:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
         if: needs.scope.outputs.code == 'true'
-        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
-        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
-        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
-        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
-        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
-        # eating the job's whole timeout budget.
+        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
+        # BELOW this job's 20-min timeout so a stall reaches the retry, never the job
+        # timeout (#532: run 47265604480 burned the whole 20-min budget inside a stalled
+        # step whose 25-min bound was above the job's; the retry never ran, and `unit
+        # tests` — a required check — cancelled with no ::error:: naming the cause).
+        # #484/#500 ship ONE debuginfo-stripped tar.zst (~0.7 GB): measured over the last
+        # 10 green main runs (47073818152..47272150450), a normal download took at most
+        # 107 s (unit tests, run 47263660484); the pre-#484 run 47073818152, still pulling
+        # the old 3.1 GB zip of 36 raw binaries, peaked at 326 s — that artifact no longer
+        # exists. 5 min is ~3x the worst normal download: a stall (9efe168 logged nothing
+        # for 90 min) dies fast as an infra failure, and the pair below costs at most
+        # 2 x 5 min + this job's measured test time (0.9 min worst over those runs),
+        # comfortably under 20.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448: ONE bounded retry of the whole download after the first attempt failed (the
-        # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
-        # died; a fresh attempt costs at most another 25 min). continue-on-error stays on the
-        # first step only: if this one fails too, the job fails. No test step retries anything.
+        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
+        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
+        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
+        # stays on the first step only: if this one fails too, the job fails. No test step
+        # retries anything.
         if: needs.scope.outputs.code == 'true' && steps.bins-get.outcome == 'failure'
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
@@ -1682,27 +1689,33 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
-        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
-        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
-        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
-        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
-        # eating the job's whole timeout budget.
+        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
+        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
+        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
+        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
+        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
+        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
+        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
+        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
+        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
+        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
+        # measured test time, under every downloading job's own timeout-minutes (tightest:
+        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448: ONE bounded retry of the whole download after the first attempt failed (the
-        # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
-        # died; a fresh attempt costs at most another 25 min). continue-on-error stays on the
-        # first step only: if this one fails too, the job fails. No test step retries anything.
+        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
+        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
+        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
+        # stays on the first step only: if this one fails too, the job fails. No test step
+        # retries anything.
         if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
@@ -2471,27 +2484,33 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
-        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
-        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
-        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
-        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
-        # eating the job's whole timeout budget.
+        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
+        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
+        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
+        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
+        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
+        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
+        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
+        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
+        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
+        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
+        # measured test time, under every downloading job's own timeout-minutes (tightest:
+        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448: ONE bounded retry of the whole download after the first attempt failed (the
-        # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
-        # died; a fresh attempt costs at most another 25 min). continue-on-error stays on the
-        # first step only: if this one fails too, the job fails. No test step retries anything.
+        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
+        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
+        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
+        # stays on the first step only: if this one fails too, the job fails. No test step
+        # retries anything.
         if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
@@ -2659,27 +2678,33 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
-        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
-        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
-        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
-        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
-        # eating the job's whole timeout budget.
+        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
+        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
+        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
+        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
+        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
+        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
+        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
+        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
+        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
+        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
+        # measured test time, under every downloading job's own timeout-minutes (tightest:
+        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448: ONE bounded retry of the whole download after the first attempt failed (the
-        # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
-        # died; a fresh attempt costs at most another 25 min). continue-on-error stays on the
-        # first step only: if this one fails too, the job fails. No test step retries anything.
+        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
+        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
+        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
+        # stays on the first step only: if this one fails too, the job fails. No test step
+        # retries anything.
         if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
@@ -3028,27 +3053,33 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
-        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
-        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
-        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
-        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
-        # eating the job's whole timeout budget.
+        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
+        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
+        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
+        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
+        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
+        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
+        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
+        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
+        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
+        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
+        # measured test time, under every downloading job's own timeout-minutes (tightest:
+        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448: ONE bounded retry of the whole download after the first attempt failed (the
-        # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
-        # died; a fresh attempt costs at most another 25 min). continue-on-error stays on the
-        # first step only: if this one fails too, the job fails. No test step retries anything.
+        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
+        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
+        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
+        # stays on the first step only: if this one fails too, the job fails. No test step
+        # retries anything.
         if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
@@ -3279,27 +3310,33 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
-        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
-        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
-        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
-        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
-        # eating the job's whole timeout budget.
+        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
+        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
+        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
+        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
+        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
+        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
+        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
+        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
+        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
+        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
+        # measured test time, under every downloading job's own timeout-minutes (tightest:
+        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448: ONE bounded retry of the whole download after the first attempt failed (the
-        # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
-        # died; a fresh attempt costs at most another 25 min). continue-on-error stays on the
-        # first step only: if this one fails too, the job fails. No test step retries anything.
+        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
+        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
+        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
+        # stays on the first step only: if this one fails too, the job fails. No test step
+        # retries anything.
         if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
@@ -3737,27 +3774,33 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
-        # #448: this download stays bounded with ONE retry: the 3.1 GB zip of 36 raw binaries
-        # took 1-11 min here (measured over the jobs that download it in runs 46670391537,
-        # 46710255221, 46631713631: p100 651 s; the digest-mismatch failure of 46670391537 spent
-        # 722 s inside the action's own retries). #484 ships ONE debuginfo-stripped tar.zst
-        # (~0.7 GB), so the normal case is seconds; 25 min stays as the stall bound: a stalled
-        # download (9efe168 logged nothing for 90 min) dies fast as an infra failure instead of
-        # eating the job's whole timeout budget.
+        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
+        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
+        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
+        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
+        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
+        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
+        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
+        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
+        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
+        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
+        # measured test time, under every downloading job's own timeout-minutes (tightest:
+        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448: ONE bounded retry of the whole download after the first attempt failed (the
-        # digest-mismatch of 46670391537 spent 12 min inside the action's own retries and still
-        # died; a fresh attempt costs at most another 25 min). continue-on-error stays on the
-        # first step only: if this one fails too, the job fails. No test step retries anything.
+        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
+        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
+        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
+        # stays on the first step only: if this one fails too, the job fails. No test step
+        # retries anything.
         if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 25
+        timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-bins
