@@ -2648,7 +2648,8 @@ jobs:
       COMPOSE_PROFILES: ${{ needs.scope.outputs.pg == 'full' && 'chaos' || '' }}
       # pg fast starts the source and the newest GA major only (owner 2026-11-27: "the
       # postgres-target job on the newest PG"); pg full every major and the daemon.
-      SERVICES: ${{ needs.scope.outputs.pg == 'full' && 'mysql84 pg14 pg15 pg16 pg17 pg18 pg19 toxiproxy' || 'mysql84 pg19' }}
+      # pg16-tls (full only) is the TLS-enabled target for the verify-full leg of #521 below.
+      SERVICES: ${{ needs.scope.outputs.pg == 'full' && 'mysql84 pg14 pg15 pg16 pg16-tls pg17 pg18 pg19 toxiproxy' || 'mysql84 pg19' }}
       FULL: ${{ needs.scope.outputs.pg == 'full' }}
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-multi: start servers (toxiproxy with them, profile `chaos`),
@@ -2715,6 +2716,32 @@ jobs:
         # below is local after it -- compose pulls only what is missing.
         timeout-minutes: 15
         run: scripts/ci-compose-pull.sh $SERVICES
+      - name: generate the pg16-tls certificate (verify-full leg, #521)
+        # The TLS target needs its certificate before it boots (ssl=on reads them at start), so this
+        # runs before the servers come up. A self-signed CA signs a server certificate naming only
+        # `localhost`: the target connects as `localhost` (chain + host name verified) and is refused
+        # as `127.0.0.1` (no IP SAN) -- exactly what the TLS leg asserts. The container's postgres
+        # (uid 999) must own and be the only reader of the leaf key (mode 0600), so it is chowned;
+        # the client trusts the CA (LAZYVIEW_TEST_PG_TLS_CA points at ca.crt). Full tier only, the
+        # same gate that puts pg16-tls in SERVICES.
+        if: needs.scope.outputs.pg == 'full'
+        run: |
+          set -eu
+          dir=tmp/ci-pg-tls
+          rm -rf "$dir"; mkdir -p "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$dir/ca.key" -out "$dir/ca.crt" \
+            -days 3650 -subj "/CN=lazyview test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey rsa:2048 -nodes -keyout "$dir/server.key" -out "$dir/server.csr" \
+            -subj "/CN=localhost"
+          printf 'subjectAltName=DNS:localhost\n' > "$dir/server.ext"
+          openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
+            -CAcreateserial -out "$dir/server.crt" -days 3650 -extfile "$dir/server.ext"
+          chmod 644 "$dir/ca.crt" "$dir/server.crt"
+          chmod 600 "$dir/server.key" "$dir/ca.key"
+          # the server (postgres uid 999 in the container) must own the leaf key it reads
+          sudo chown 999:999 "$dir/server.key" "$dir/ca.key"
+          echo "pg16-tls certificate: $(openssl x509 -in "$dir/server.crt" -noout -subject -ext subjectAltName | tr '\n' ' ')"
       - name: start the servers (in the background)
         run: |
           read -ra services <<<"$SERVICES"
@@ -2735,7 +2762,7 @@ jobs:
       - name: server versions
         run: |
           echo "mysql84: $(docker compose exec -T mysql84 sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')"
-          for s in pg14 pg15 pg16 pg17 pg18 pg19; do
+          for s in pg14 pg15 pg16 pg16-tls pg17 pg18 pg19; do
             case " $SERVICES " in *" $s "*) ;; *) continue;; esac
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
@@ -2791,6 +2818,32 @@ jobs:
       # In the MySQL-family jobs they run nowhere: the chaos binary is excluded from the plain
       # shards (its suites run only in the run:"chaos" cells) and those cells have no PostgreSQL
       # server, so strict would refuse their skip and every one of them would be red.
+      - name: PostgreSQL target TLS leg (verify-full connects, wrong host refused, #521)
+        # The regression this PR fixes: LAZYVIEW_TLS=verify-full used to be rejected by tokio-postgres
+        # at DSN parse time, so the target never connected. The two lib tests reach the real
+        # PgConn::connect over TLS to pg16-tls: as `localhost` it connects (chain + host name verified),
+        # as `127.0.0.1` it is refused (no IP SAN). Gated on the full set (the only tier that starts
+        # pg16-tls) and on the servers being up, the way the other PG steps are.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
+        timeout-minutes: 10
+        env:
+          # The certificate names only `localhost`; the good leg uses it, the bad leg swaps to 127.0.0.1.
+          LAZYVIEW_TEST_PG_TLS_DSN: postgres://lv:lv@localhost:35442/lvtest
+          LAZYVIEW_TEST_PG_TLS_CA: ${{ github.workspace }}/tmp/ci-pg-tls/ca.crt
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+            --color never --test-threads=1 --exact \
+            target::postgres::connect::tests::verify_full_connects_to_a_tls_server \
+            target::postgres::connect::tests::verify_full_refuses_a_wrong_host_name 2>&1 \
+            | tee "$LV_TEST_LOGS/pg-target-tls.log"
+          log="$LV_TEST_LOGS/pg-target-tls.log"
+          for t in verify_full_connects_to_a_tls_server verify_full_refuses_a_wrong_host_name; do
+            grep -q "^test target::postgres::connect::tests::$t \.\.\. ok$" "$log" \
+              || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
+          done
       - name: chaos scenarios (postgres target)
         # steps.servers-up.outcome == 'success' is the #489 gate: always() alone ran these suites
         # against a server or a proxy that never started (run 46880663529). See the up-check step.
