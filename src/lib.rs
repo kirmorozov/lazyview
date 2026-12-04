@@ -39,6 +39,9 @@ pub mod mv;
 pub mod plan_swap;
 pub mod supervisor;
 pub mod target;
+/// The one rustls `ClientConfig` builder both PostgreSQL halves use (ring provider, `sslrootcert`
+/// rules): `src/target/postgres/connect.rs` and `src/pgsrc/walsender.rs`.
+pub(crate) mod tls;
 
 // The unit tests' counting allocator: `cfg(test)` only, so the library and the shipping binary
 // keep the system allocator (src/alloc_measure.rs).

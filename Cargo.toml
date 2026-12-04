@@ -52,13 +52,20 @@ webpki-roots = "1.0"
 # `CryptoProvider::get_default()` instead of building its own config. Our own target TLS is
 # unaffected (it builds an explicit ring `ClientConfig`), which is why only the binlog TLS test
 # showed it. Taking the feature as the S2a first draft did would have broken MySQL-family TLS in
-# production. And the transport does not need it: it speaks plaintext and refuses an `sslmode=` DSN
-# by name instead of downgrading (`src/pgsrc/transport.rs`,
-# `a_dsn_that_asks_for_tls_is_refused_not_downgraded`), and the one TLS call it makes is
-# `cfg.tls.mode.requires_tls()`, which the crate keeps outside the feature's `cfg` gate. When the
-# transport grows TLS, the feature comes back as a decision with the provider question settled the
-# same way `PgConn::connect` settles it above — an explicit provider, never the process default.
+# production; `cargo tree -e normal` proves the tree stays aws-lc-free (it is a row gate for S2a-tls).
+# So the crate stays what it is good at — the replication PROTOCOL (framing, CopyData, SCRAM) — and
+# the walsender CLIENT LOOP is ours (lv-super ruling 2026-12-03, "option 4"): `src/pgsrc/walsender.rs`
+# drives those public primitives itself and speaks TLS through the `tokio-rustls` line below. No
+# fork, no vendored copy, no second provider. That path also fixes what the crate's TLS would have
+# given us: its `Prefer`/`Require` modes install a `NoVerifier` (chain and hostname unchecked) and
+# set a process-global crypto provider, while our loop verifies against the same `ClientConfig`
+# builder the target uses (`src/tls.rs`).
 pgwire-replication = { version = "=0.5.0", default-features = false, features = ["scram"] }
+# The walsender's TLS (`src/pgsrc/walsender.rs`, S2a-tls). Asked for exactly the way
+# `tokio-postgres-rustls` above asks for it — no defaults, `ring` only, `tls12` for the servers
+# that still negotiate it — so there is one crypto provider in the tree and `ClientConfig::builder`
+# is always called with it explicitly (`src/tls.rs`), never through the process default.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Named for one type: the replication crate's XLogData payload is a `bytes::Bytes`, and
 # `src/pgsrc/transport.rs` passes that handle to the caller instead of copying it (owner rule: no
 # allocation per event beyond what the crate hands us). The version already in `Cargo.lock`
@@ -147,6 +154,14 @@ rand = "0.10"
 # need. It is a dev-dependency feature only: edition 2021's resolver v2 keeps it out of the
 # library and the binary, and `cargo build --release` never sees it.
 tokio = { version = "1", features = ["test-util"] }
+# The SCRAM duplex tests (`src/pgsrc/walsender.rs`) play the SERVER half of SCRAM-SHA-256, which
+# the replication crate does not offer — it ships `ScramClient` only. `ring` gives PBKDF2-HMAC-SHA256
+# and the two HMACs the exchange needs, `b64` the wire's base64 fields. Both are crates already in
+# `Cargo.lock` (`ring` through rustls' ring provider, `base64` 0.22 through the replication crate's
+# `scram` feature), so the lock does not move. `b64` is renamed because the graph holds a second
+# `base64` (0.23, through the OTLP stack): an unrenamed name would not resolve.
+ring = "0.17"
+b64 = { package = "base64", version = "0.22" }
 
 [profile.release]
 lto = true

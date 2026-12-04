@@ -12,6 +12,9 @@ pub(crate) mod catalog;
 /// integration test drives as a caller would (`tests/pgsrc_transport.rs`), and the plan's S2a line
 /// asks for a transport-level client. The items themselves decide what leaves the crate.
 pub mod transport;
+/// The walsender client loop we own (TLS, framing, status updates, the byte bound): see its
+/// module doc for why the `pgwire-replication` crate does not speak TLS for us.
+pub(crate) mod walsender;
 
 #[cfg(test)]
 mod tests;
