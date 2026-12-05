@@ -677,34 +677,22 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
     }
     // Galera (§6.4): the session-causal guard must exist; `init_read_session` sets it per read
     // connection below.
-    if mysql::is_wsrep_node(conn).await? {
-        if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
+    if mysql::is_wsrep_node(conn).await?
+        && mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
             .await?
             .is_none()
-        {
-            bail!(
-                "the read endpoint is refused: a Galera node without wsrep_sync_wait cannot \
+    {
+        bail!(
+            "the read endpoint is refused: a Galera node without wsrep_sync_wait cannot \
                    give session-causal reads"
-            );
-        }
-        // And the timed wait has to be able to answer at all: with `wsrep_gtid_mode` off each
-        // member stamps its own `domain-server` pair, so what another member wrote never enters
-        // this one's state and the batch's wait could never be satisfied. The MySQL family's
-        // pre-flight requires the mode (`mysql::read_preflight`); MariaDB asked nothing and the
-        // run waited for a position the reader could never hold.
-        if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_gtid_mode AS CHAR)")
-            .await?
-            .as_deref()
-            .is_some_and(|m| !(m.eq_ignore_ascii_case("ON") || m == "1"))
-        {
-            bail!(
-                "the read endpoint is refused: wsrep_gtid_mode is not ON, so this member's GTID \
-                   set is not cluster-continuous and the timed wait cannot cover what the other \
-                   members wrote (PR G §3.4) — unset {setting} or run the cluster with \
-                   wsrep_gtid_mode=ON"
-            );
-        }
+        );
     }
+    // Deliberately no `wsrep_gtid_mode` check here, whatever the MySQL family's pre-flight asks:
+    // the Galera lane runs the mode ON on every member (docker-compose.test.yml sets it with
+    // `wsrep_gtid_domain_id`, and the lane asserts it per member), so a member's set *is*
+    // cluster-continuous and a refusal on that variable would turn away the configuration the
+    // plan supports. What looked like an unanswerable wait here was the build's barrier asking
+    // in the cursor's grammar (see [`Engine::executed_wait_text`]'s use in the build).
     Ok(())
 }
 

@@ -160,8 +160,15 @@ impl Engine {
         // had consumed at spawn, before the seed and the one big SELECT, on the read
         // connection; the probe DDL runs on a writer session of its own. `None` ⇒ today:
         // one connection, no wait.
+        // The *wait* text, not the set text ([`Engine::executed_wait_text`]): this string is
+        // handed to the server as the argument of its timed wait, and on MariaDB the set form a
+        // cursor carries is the interval grammar (`0-33511-1-9`), which its
+        // `MASTER_GTID_WAIT` answers `ERROR 1941: Could not parse GTID list` — every build of a
+        // lane died at its first read while the flush's own wait, rendering the same set the
+        // wait's way, was answered normally. `last_gtid` is one transaction's own id, which both
+        // grammars spell the same.
         let rb_target = self
-            .executed_gtid_text()
+            .executed_wait_text()
             .or_else(|| self.last_gtid.clone())
             .filter(|t| !t.is_empty());
         let rb = self.read_role.as_ref().map(|rr| ReadBarrier {

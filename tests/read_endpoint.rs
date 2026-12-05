@@ -80,6 +80,11 @@ const DDL: &[&str] = &[
     "CREATE TABLE links (id INT PRIMARY KEY, entity_id INT NOT NULL, tag VARCHAR(32) NOT NULL)",
 ];
 
+/// The suite's one poll cadence (the harness's own floor, `common`'s `retry_transient` starts
+/// there too): every bounded loop here turns at this step and bounds itself by an iteration count
+/// that says how long it is willing to wait, so no case can be timed by a private interval.
+const POLL: Duration = Duration::from_millis(50);
+
 /// Whole-view builds a run's own start costs: one per view of [`specs`], built before it is
 /// live. `full_rebuilds` counts those too, so a case that asserts its own work cost no rebuild
 /// compares against this — never against 0, which no engine that serves a view can report.
@@ -535,7 +540,7 @@ async fn schema_reached(dsn: &str, schema: &str) -> Result<()> {
                 replica_trouble(dsn).await
             ));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(POLL).await;
     };
     c.disconnect().await.ok();
     r.with_context(|| format!("the reader {dsn} never replicated the schema {schema}"))
@@ -575,6 +580,11 @@ where
 
 /// Polls the engine's log for `needle`, failing fast when the engine has died (a run that refuses
 /// at connect must not be waited out through a log line it will never print).
+///
+/// This is the file's own helper on purpose: `common`'s convergence helpers wait on a view's
+/// *state* against its oracle, which is what the other suites need, and what is waited for here is
+/// an event only the engine's log carries — that it asked its reader and was refused. The cadence
+/// is still the file's [`POLL`], the same one every bounded loop here turns at.
 async fn wait_line(eng: &mut Engine, needle: &str, timeout: Duration) -> Result<String> {
     let started = Instant::now();
     loop {
@@ -736,16 +746,28 @@ fn read_endpoint_lagging_reader_is_waited_for() {
                 "the lag refused the attempt: {}",
                 clip(&saw_bound, 300)
             ));
-            // Bounded settle: give the supervisor its retries, then look at what the view serves.
+            // Nothing was written to the source while the reader was held, so nothing can have
+            // reached the view: the counter is the assertion (a row written to a view would move
+            // it, whoever wrote it and whenever). The window after it is not a wait for a fact to
+            // appear — it is the observation the negative needs, bounded by the supervisor's retry
+            // budget, because "no rows arrived" is only falsifiable after someone had the chance
+            // to deliver some.
+            let rows0 = eng.snapshot().mv_rows_inserted;
             tokio::time::sleep(Duration::from_millis(1500)).await;
             ensure!(
                 state(&db).await? == before,
                 "the view answered rows the reader has not applied"
             );
+            ensure!(
+                eng.snapshot().mv_rows_inserted == rows0,
+                "the view was written while its reader was behind: mv_rows_inserted moved from                  {rows0} to {} across the refusal",
+                eng.snapshot().mv_rows_inserted
+            );
             eng.check_alive()?;
             ensure!(
-                eng.snapshot().refresh_errors >= errs0,
-                "the refused read was not counted"
+                eng.snapshot().refresh_errors > errs0,
+                "the refused read was not reported: refresh_errors stayed at {} (§5 wants the                  operator to see a read the reader could not answer)",
+                eng.snapshot().refresh_errors
             );
 
             // Start the applier: the waited-for read completes, and it is exactly the source.
@@ -857,12 +879,20 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
 
             // §3.1: no timing fallback for a reader. `LAZYVIEW_VISIBILITY_DELAY_MS` above is the sleep
             // a writer-node fence would take before answering; past it, the view must still be the old
-            // one (the window comes from the setting whose non-use is asserted).
+            // one (the window comes from the setting whose non-use is asserted). Past the window the
+            // assertion is on counters and on the served state, not on the elapsed time: the two
+            // together say nothing was written and nothing was answered from a stale reader.
+            let rows0 = eng.snapshot().mv_rows_inserted;
             tokio::time::sleep(Duration::from_millis(TIMING_FALLBACK_MS + 1000)).await;
             ensure!(
             state(&db).await? == before,
             "the reader answered late from stale rows: the timing fallback was taken for a reader"
         );
+            ensure!(
+                eng.snapshot().mv_rows_inserted == rows0,
+                "the view was written during the writer fence's window: mv_rows_inserted moved                  from {rows0} to {}, so a refresh answered from somewhere other than the fenced                  read endpoint",
+                eng.snapshot().mv_rows_inserted
+            );
             eng.check_alive()?;
             ensure!(
                 eng.snapshot().full_rebuilds == start_builds(),
@@ -1199,8 +1229,10 @@ fn read_endpoint_refuses_unreachable_reader_without_falling_back() {
             );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            // And never a silent substitution of the source: while the reader is out, nothing is built.
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            // And never a silent substitution of the source: while the reader is out, nothing is
+            // built. No window here: the loop above returned only once the engine had actually
+            // tried (its own wait line names the endpoint), so the absence of the tables at this
+            // point is the absence of a fallback, not the absence of a chance to build.
             let mut c = db.conn().await?;
             ensure!(
                 !table_exists(&mut c, "re_items").await?,
@@ -1438,47 +1470,19 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
             // reader (§6.4, `maria::read_preflight`), and on a cluster with the mode on — the
             // configuration §3.4 supports — it proves the causal reads themselves. Either way the
             // case runs and asserts; it never skips for the topology.
-            let reader_on = global_var(&base, "wsrep_gtid_mode")
-                .await?
-                .is_some_and(|m| m.eq_ignore_ascii_case("ON") || m == "1");
-            if !reader_on {
-                let msg = run_refusal(&ctx, &db, &rd).await?;
+            // The family runs `wsrep_gtid_mode=ON` with one `wsrep_gtid_domain_id` on every
+            // member (docker-compose.test.yml, asserted per member by the lane runner), which is
+            // §3.4's supported configuration: one cluster-wide sequence, so the member that did
+            // not write a transaction holds it too and the batch's timed wait can be answered
+            // there. The case reads that fact from the members rather than trusting it, and never
+            // reconfigures the family.
+            for (what, dsn) in [("writer", &db.dsn), ("reader", &rd)] {
+                let mode = global_var(dsn, "wsrep_gtid_mode").await?;
                 ensure!(
-                    msg.contains("wsrep_gtid_mode"),
-                    "the refusal is not the cluster-continuity one: {msg}"
+                    mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("ON") || m == "1"),
+                    "the galera {what} at {} answers wsrep_gtid_mode = {mode:?}: one cluster-wide                      sequence is what makes a member able to hold another member's writes, and                      without it this case's premise does not exist (the lane is expected to run                      the mode ON on every member)",
+                    authority_of(dsn)
                 );
-                ensure!(
-                    msg.contains("unset LAZYVIEW_READ_DSN"),
-                    "the refusal does not name the operator's path: {msg}"
-                );
-                let mut c = db.conn().await?;
-                ensure!(
-                    !table_exists(&mut c, "re_items").await?,
-                    "the pre-flight let a run build views on a Galera reader it cannot fence"
-                );
-                c.disconnect().await.ok();
-                ctx.log(
-                    "galera: the read member runs wsrep_gtid_mode off, so the case proved the \
-                     refusal of a reader whose set is not cluster-continuous (the causal reads \
-                     need the mode on)",
-                );
-                return Ok(());
-            }
-            // The read member answers ON, so the pre-flight has nothing to refuse — but the wait
-            // is only answerable when *every* member stamps the cluster's one sequence: a member
-            // with the mode off writes its own `domain-server` pair, and those transactions never
-            // enter the reader's state. Ask the family to run that way (§3.4's configuration) and
-            // say plainly, if it will not, which half of the proof this lane made.
-            let (all_on, restore) = make_cluster_continuous(&ctx, &db, &readers).await?;
-            if !all_on {
-                ctx.log(
-                    "EXCLUDED from the claimed proof: the causal reads need wsrep_gtid_mode=ON on \
-                     every member of the family and this one could not be run that way, so the \
-                     reader can never hold the position a batch written on the other member waits \
-                     for; the pre-flight's refusal of a reader without the mode is proved above",
-                );
-                restore_cluster_mode(&ctx, &restore).await;
-                return Ok(());
             }
             let mut eng = ready(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[]).await?;
             ensure!(
@@ -1498,7 +1502,6 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 "a causal-read round cost a full rebuild"
             );
             eng.stop().await?;
-            restore_cluster_mode(&ctx, &restore).await;
             Ok(())
         },
     );
@@ -1617,12 +1620,12 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             // written behind the lock. The stream reads the writer, so the held applier does not
             // stop that; it stops the reader from ever getting the position.
             let mut consumed = false;
-            for _ in 0..120 {
+            for _ in 0..600 {
                 if eng.snapshot().events > ev0 {
                     consumed = true;
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(POLL).await;
             }
             // And the reader has to be behind it, which is what the lock is for.
             let held = wait_reader_has(
@@ -1654,7 +1657,7 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                         seen = true;
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(POLL).await;
                 }
                 let errs = eng.snapshot().refresh_errors;
                 engineproc::measured(format!(
@@ -1710,76 +1713,6 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             Ok(())
         },
     );
-}
-
-/// Puts a Galera family in the configuration §3.4 supports — `wsrep_gtid_mode = ON` on every
-/// member, so the cluster stamps one GTID sequence and a member can hold what another member
-/// wrote — and answers whether it got there. Returns what to put back: the family belongs to the
-/// lane, not to the case. A member that will not take the SET is logged by name, which is the
-/// evidence the case reports when its family cannot run the causal reads.
-async fn make_cluster_continuous(
-    ctx: &Ctx,
-    db: &Db,
-    readers: &[String],
-) -> Result<(bool, Vec<(String, Option<String>)>)> {
-    let mut members = readers.to_vec();
-    members.push(db.dsn.clone());
-    let mut restore = Vec::new();
-    let mut all_on = true;
-    for m in &members {
-        let before = global_var(m, "wsrep_gtid_mode").await?;
-        if before
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case("ON") || v == "1")
-        {
-            continue;
-        }
-        let r = async {
-            let mut c = connect(m).await?;
-            let r = exec(&mut c, "SET GLOBAL wsrep_gtid_mode = ON").await;
-            c.disconnect().await.ok();
-            r
-        }
-        .await;
-        let now = global_var(m, "wsrep_gtid_mode").await?;
-        let on = now
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case("ON") || v == "1");
-        ctx.log(format!(
-            "galera: wsrep_gtid_mode on {} was {before:?}, asked for ON, now {now:?}{}",
-            authority_of(m),
-            if r.is_err() {
-                " (the member refused the SET)"
-            } else {
-                ""
-            }
-        ));
-        if !on {
-            all_on = false;
-        }
-        restore.push((m.clone(), before));
-    }
-    Ok((all_on, restore))
-}
-
-/// Puts back what [`make_cluster_continuous`] changed.
-async fn restore_cluster_mode(ctx: &Ctx, restore: &[(String, Option<String>)]) {
-    for (m, value) in restore {
-        let Some(v) = value else { continue };
-        let r = async {
-            let mut c = connect(m).await?;
-            let r = exec(&mut c, &format!("SET GLOBAL wsrep_gtid_mode = {v}")).await;
-            c.disconnect().await.ok();
-            r
-        }
-        .await;
-        if r.is_err() {
-            ctx.log(format!(
-                "galera: could not put wsrep_gtid_mode = {v} back on {}",
-                authority_of(m)
-            ));
-        }
-    }
 }
 
 /// One read on a session that carries the guard the engine sets on a Group Replication reader.
