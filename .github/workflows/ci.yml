@@ -488,9 +488,24 @@ jobs:
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
           cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mysql84a.log
+          rc=${PIPESTATUS[0]}
+          n=$(set -- $cases; echo $#)
+          # Anti-vacuity, read the way libtest computes its own verdict: (a) every named case
+          # started -- a filter that selects nothing is a failure, not a green run -- and (b)
+          # the filtered run passed whole: an `ok` summary with exactly $n passed, 0 failed, 0
+          # ignored (so nothing skipped and none of the other cases leaked in). The one-line
+          # `... ok` form is no longer demanded: a case that logs its own MEASURED lines gets
+          # its `ok` on the line after the prefix (libtest writes the prefix when the test
+          # starts and the suite's own lines land in between), and demanding the one-line shape
+          # failed a case that had passed -- run 47531055587's gr84 leg, `test result: ok. 4
+          # passed; 0 failed`, killed by this loop. The summary is the authority either way.
           for t in $cases; do
-            grep -q "^test $t \.\.\. ok$" read-endpoint-mysql84a.log || { echo "::error::$t did not run and pass reading from mysql84b"; exit 1; }
+            grep -q "^test $t \.\.\." read-endpoint-mysql84a.log || { echo "::error::$t never started (a filter that selects nothing is a failure)"; exit 1; }
           done
+          grep -qE "^test result: ok\. $n passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" read-endpoint-mysql84a.log || {
+            echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
+            exit 1; }
+          [ "$rc" = 0 ] || exit "$rc"
       - name: read the mariadb114a writer's rows on the mariadb114b replica
         timeout-minutes: 25
         env:
@@ -510,9 +525,24 @@ jobs:
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
           cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mariadb114a.log
+          rc=${PIPESTATUS[0]}
+          n=$(set -- $cases; echo $#)
+          # Anti-vacuity, read the way libtest computes its own verdict: (a) every named case
+          # started -- a filter that selects nothing is a failure, not a green run -- and (b)
+          # the filtered run passed whole: an `ok` summary with exactly $n passed, 0 failed, 0
+          # ignored (so nothing skipped and none of the other cases leaked in). The one-line
+          # `... ok` form is no longer demanded: a case that logs its own MEASURED lines gets
+          # its `ok` on the line after the prefix (libtest writes the prefix when the test
+          # starts and the suite's own lines land in between), and demanding the one-line shape
+          # failed a case that had passed -- run 47531055587's gr84 leg, `test result: ok. 4
+          # passed; 0 failed`, killed by this loop. The summary is the authority either way.
           for t in $cases; do
-            grep -q "^test $t \.\.\. ok$" read-endpoint-mariadb114a.log || { echo "::error::$t did not run and pass reading from mariadb114b"; exit 1; }
+            grep -q "^test $t \.\.\." read-endpoint-mariadb114a.log || { echo "::error::$t never started (a filter that selects nothing is a failure)"; exit 1; }
           done
+          grep -qE "^test result: ok\. $n passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" read-endpoint-mariadb114a.log || {
+            echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
+            exit 1; }
+          [ "$rc" = 0 ] || exit "$rc"
       - name: collect server logs
         if: failure()
         run: |
@@ -697,9 +727,24 @@ jobs:
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
           cases="read_endpoint_without_settings_reads_the_source read_endpoint_galera_reads_are_causal_never_stale read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-galera114.log
+          rc=${PIPESTATUS[0]}
+          n=$(set -- $cases; echo $#)
+          # Anti-vacuity, read the way libtest computes its own verdict: (a) every named case
+          # started -- a filter that selects nothing is a failure, not a green run -- and (b)
+          # the filtered run passed whole: an `ok` summary with exactly $n passed, 0 failed, 0
+          # ignored (so nothing skipped and none of the other cases leaked in). The one-line
+          # `... ok` form is no longer demanded: a case that logs its own MEASURED lines gets
+          # its `ok` on the line after the prefix (libtest writes the prefix when the test
+          # starts and the suite's own lines land in between), and demanding the one-line shape
+          # failed a case that had passed -- run 47531055587's gr84 leg, `test result: ok. 4
+          # passed; 0 failed`, killed by this loop. The summary is the authority either way.
           for t in $cases; do
-            grep -q "^test $t \.\.\. ok$" read-endpoint-galera114.log || { echo "::error::$t did not run and pass reading from another member"; exit 1; }
+            grep -q "^test $t \.\.\." read-endpoint-galera114.log || { echo "::error::$t never started (a filter that selects nothing is a failure)"; exit 1; }
           done
+          grep -qE "^test result: ok\. $n passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" read-endpoint-galera114.log || {
+            echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
+            exit 1; }
+          [ "$rc" = 0 ] || exit "$rc"
       - name: collect server logs
         if: failure()
         run: |
@@ -1114,9 +1159,24 @@ jobs:
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
           cases="read_endpoint_without_settings_reads_the_source read_endpoint_gr_secondary_never_stale_and_guard_is_bounded read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back"
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-gr84.log
+          rc=${PIPESTATUS[0]}
+          n=$(set -- $cases; echo $#)
+          # Anti-vacuity, read the way libtest computes its own verdict: (a) every named case
+          # started -- a filter that selects nothing is a failure, not a green run -- and (b)
+          # the filtered run passed whole: an `ok` summary with exactly $n passed, 0 failed, 0
+          # ignored (so nothing skipped and none of the other cases leaked in). The one-line
+          # `... ok` form is no longer demanded: a case that logs its own MEASURED lines gets
+          # its `ok` on the line after the prefix (libtest writes the prefix when the test
+          # starts and the suite's own lines land in between), and demanding the one-line shape
+          # failed a case that had passed -- run 47531055587's gr84 leg, `test result: ok. 4
+          # passed; 0 failed`, killed by this loop. The summary is the authority either way.
           for t in $cases; do
-            grep -q "^test $t \.\.\. ok$" read-endpoint-gr84.log || { echo "::error::$t did not run and pass reading from a secondary"; exit 1; }
+            grep -q "^test $t \.\.\." read-endpoint-gr84.log || { echo "::error::$t never started (a filter that selects nothing is a failure)"; exit 1; }
           done
+          grep -qE "^test result: ok\. $n passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" read-endpoint-gr84.log || {
+            echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
+            exit 1; }
+          [ "$rc" = 0 ] || exit "$rc"
       - name: collect server logs
         if: failure()
         run: |
