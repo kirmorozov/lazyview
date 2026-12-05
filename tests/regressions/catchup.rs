@@ -1337,16 +1337,6 @@ fn reg_whole_view_refresh_sweeps_the_view_in_chunks() {
     });
 }
 
-/// One `<field>=<number>` of the sweep's closing INFO line (`chunks` of `... chunks=116 ...`).
-fn log_field(line: &str, field: &str) -> Option<u64> {
-    let rest = line.split_once(&format!(" {field}="))?.1;
-    rest.chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()
-}
-
 /// R-02, composite unit: the sweep of
 /// [`reg_whole_view_refresh_sweeps_the_view_in_chunks`] over a view whose unit is a *pair*
 /// (`GROUP BY l.gid, l.pos`). Everything the chunking is derived from is per-column here, where a
@@ -1579,8 +1569,12 @@ fn reg_whole_view_sweep_memory_is_bounded_by_the_batch() {
             "SELECT l.gid, COUNT(*) AS n, SUM(v.val) AS s FROM ent_link l \
              JOIN ent_val v ON v.eid = l.eid AND v.aid = 11 GROUP BY l.gid",
         )];
-        // The unsupervised whole-view refresh (the supervisor's variant is the sweep's other
-        // route, tested in tests/supervisor.rs), at the batch that makes it one.
+        // This case drives the UNSUPERVISED route (`LAZYVIEW_SUPERVISOR=off`): the engine's own
+        // sweep in `src/engine/sweep.rs`. The supervised route — the one production runs, whose
+        // `chunks` and `max_chunk_rows` the supervisor reports through `supervisor::Outcome` — is
+        // the case that runs under the supervisor, `tests/supervisor.rs`'s
+        // `sup_whole_view_refresh_runs_from_the_unit_cursors`, which asserts these same three
+        // counters there and cross-checks them the same way.
         let ov = [
             ("LAZYVIEW_QUERY_CHUNK", "2"),
             ("LAZYVIEW_SUPERVISOR", "off"),
@@ -1617,32 +1611,41 @@ fn reg_whole_view_sweep_memory_is_bounded_by_the_batch() {
         let d = eng.snapshot().since(&f0);
         let s = eng.stats_of(&db, "r_sweep_mem_g")?;
         // What the sweep said about itself, and what `/stats` says: the same numbers, so the
-        // operator's counters are the engine's own counts and not a second, softer story. Both
-        // cursors walk the view at the pinned batch: the source's 96 units and the target's 100,
-        // two to a chunk, so ~98 chunks — and `>=` below, because a chunk that finds nothing to
-        // delete still counts as work done.
+        // operator's counters are the engine's own counts and not a second, softer story. Both are
+        // pinned by EQUALITY, not by a range: pass S reads one chunk per two of the 96 units the
+        // source still has, pass T one per two of the 100 the target still holds (the 4 the deletes
+        // took are removed by pass T itself), so 48 + 50 = 98 chunks at the pinned batch. Nothing
+        // writes while the cursors run in this case; the only things that could move the count are
+        // a unit appearing or vanishing between the two cursors' opens (the incremental path may
+        // run during a sweep, lv-super's ruling 5) and a `Vanished::Ambiguous` chunk, which a
+        // numeric unit key cannot produce — so if this ever fails, one of those is what happened,
+        // and the message says so rather than absorbing it in a tolerance.
         let logged_chunks = log_field(&line, "chunks").unwrap_or_default();
         let logged_rows = log_field(&line, "max_chunk_rows").unwrap_or_default();
-        let chunks_at_batch = VIEW_ROWS / CHUNK_ROWS * 2; // both passes, at CHUNK units each
+        let chunks_at_batch = u64::from((UNITS - DELETED) / CHUNK) + VIEW_ROWS / CHUNK_ROWS;
         ensure!(
-            s.whole_view_sweeps >= 1
-                && s.sweep_chunks >= logged_chunks
-                && s.sweep_chunks >= chunks_at_batch - 6
-                && s.sweep_chunks <= chunks_at_batch + 6
-                && s.sweep_max_chunk_rows == logged_rows,
-            "the sweep's stats do not match what the sweep reported (`chunks={logged_chunks} \
-             max_chunk_rows={logged_rows}`, expected ~{chunks_at_batch} at a {CHUNK}-unit batch): \
-             {s:?} — the line was {line:?}"
-        );
-        // The bound is the batch, whatever the size of the view: the widest chunk of the whole
-        // refresh held `CHUNK` rows of the view — 1/50th of its 100 rows, over a source of
-        // `VIEW_SOURCE_ROWS` — where the single whole read the sweep replaced took all of it in
-        // one statement.
-        ensure!(
-            s.sweep_max_chunk_rows == CHUNK_ROWS && VIEW_ROWS / CHUNK_ROWS == 50,
-            "the sweep's peak chunk is not the batch: peak {} view rows for a view of \
-             {VIEW_ROWS} rows and {VIEW_SOURCE_ROWS} source rows at a {CHUNK}-unit batch: {s:?}",
+            s.whole_view_sweeps == 1
+                && s.sweep_chunks == chunks_at_batch
+                && logged_chunks == chunks_at_batch
+                && s.sweep_max_chunk_rows == CHUNK_ROWS
+                && logged_rows == CHUNK_ROWS,
+            "the sweep's stats are not the sweep's own account: `/stats` says {} chunks and a peak \
+             of {} rows, its line says {logged_chunks} and {logged_rows}, and the two cursors at a \
+             {CHUNK}-unit batch owe exactly {chunks_at_batch} chunks and {CHUNK_ROWS} rows \
+             (a count off by a chunk means a unit appeared or vanished between the cursors' opens, \
+             or a chunk went `Vanished::Ambiguous`): {s:?} — the line was {line:?}",
+            s.sweep_chunks,
             s.sweep_max_chunk_rows
+        );
+        // The bound is the batch, whatever the size of the view: this view is 50 chunks wide (100
+        // rows at a 2-unit batch) over `VIEW_SOURCE_ROWS` source rows, and the peak pinned above is
+        // ONE chunk — 1/50th of what the single whole read held in its one statement. The ratio is
+        // the fixture's own, asserted here so the case cannot be quietly shrunk to one chunk.
+        ensure!(
+            VIEW_ROWS / CHUNK_ROWS == 50
+                && VIEW_SOURCE_ROWS / VIEW_ROWS == u64::from(ROWS_PER_UNIT),
+            "the case is no longer a view many times the batch: {VIEW_ROWS} view rows, \
+             {VIEW_SOURCE_ROWS} source rows at a {CHUNK}-unit batch of {CHUNK_ROWS} rows"
         );
         // Bounded, exact, and never a rebuild: the whole view was refreshed in chunks (not one
         // read: `whole_view_refreshes` is the single-read/rebuild alarm and stays 0), across more

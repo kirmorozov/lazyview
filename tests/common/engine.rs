@@ -663,6 +663,21 @@ pub async fn quiesce(engine: &mut Engine, db: &Db) -> Result<()> {
     Ok(())
 }
 
+/// One `<field>=<number>` of a structured engine log line (`chunks` of `... chunks=116 ...`), so a
+/// test can check a counter of `/stats` against the engine's own report of it instead of against a
+/// second estimate of it: both whole-view sweep routes print their `chunks` and `max_chunk_rows`
+/// when the sweep ends (`src/engine/sweep.rs`, `src/supervisor.rs`), and `/stats` must say the same
+/// numbers. `None` when the line has no such field or its value is not a number; the caller decides
+/// whether that is a failure or a default.
+pub fn log_field(line: &str, field: &str) -> Option<u64> {
+    let rest = line.split_once(&format!(" {field}="))?.1;
+    rest.chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
 pub use lazyview::stats::ViewSnapshot as ViewStats;
 
 /// The health address the harness gives an engine: port `0`, so the **kernel** picks the port in the

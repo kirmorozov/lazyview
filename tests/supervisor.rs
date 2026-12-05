@@ -759,9 +759,12 @@ fn sup_whole_view_refresh_runs_from_the_unit_cursors() {
         verify(&ctx, &mut eng, &db, &specs, "after the sweep").await?;
         // /stats is published at the end of a flush; wait (bounded) for the flush that counts
         // the gap and applied the whole refresh it triggered, as the #167 pair does.
-        // (The `whole_view_refreshes` counter for a sweep is PR F's accounting; here the
-        // evidence is the per-view `source_queries` scaling with the unit count over the
-        // batch — one read per chunk of pass S plus one existence read per chunk of pass T.)
+        // (The per-view `source_queries` scaling with the unit count over the batch is the
+        // cursors' evidence — one read per chunk of pass S plus one existence read per chunk of
+        // pass T. The sweep's OWN accounting, `whole_view_sweeps` / `sweep_chunks` /
+        // `sweep_max_chunk_rows`, is asserted for both views below; `whole_view_refreshes` is
+        // deliberately not the sweep's counter, which stays the read-whole-in-one-statement alarm
+        // `assert_no_rebuilds` and `scripts/stats-check.sh` hold at 0 for an incremental view.)
         let floor = (units / 2 + units / 10) as u64;
         let names = ["s_sweep", "s_sweep2"];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -802,6 +805,97 @@ fn sup_whole_view_refresh_runs_from_the_unit_cursors() {
             ensure!(
                 s.rows_deleted == 12 && s.rows_unchanged == 108,
                 "{name}: the vanished units were not deleted exactly: {s:?}"
+            );
+        }
+        // The sweep's own account of itself, on the route production runs. `run_sweep` prints ONE
+        // line per whole-view refresh (`src/supervisor.rs`, the same shape as the unsupervised
+        // sweep's completion line in `src/engine/sweep.rs`) carrying the chunks its two cursors
+        // walked and the most view rows any one of them held — the same two numbers the run reports
+        // in `supervisor::Outcome` and the engine folds into the view's `/stats`
+        // (`whole_view_sweeps`, `sweep_chunks`, `sweep_max_chunk_rows`). Both are checked against
+        // that line, so the counter is measured against the engine's evidence and not against a
+        // second estimate of it, and both are pinned by EQUALITY: pass S reads one chunk per
+        // `CHUNK` of the 108 units the source still answers for (54), pass T one per `CHUNK` of the
+        // 120 the target still holds (60 — the 12 the parent delete took are removed by pass T
+        // itself, which is what `rows_deleted == 12` above proves), and one chunk of this GROUP BY
+        // view is `CHUNK` rows. Nothing writes while the cursors run in this case; the only things
+        // that could move the count are a unit appearing or vanishing between the two cursors'
+        // opens (the incremental path may run during a sweep, lv-super's ruling 5) and a
+        // `Vanished::Ambiguous` chunk, which a numeric unit key cannot produce.
+        const CHUNK: u64 = 2; // LAZYVIEW_QUERY_CHUNK, the restart's override above
+        const CHUNK_ROWS: u64 = CHUNK; // one view row per unit of this GROUP BY view
+        const VANISHED: u64 = 12; // the groups under entity 6, as `rows_deleted` asserts above
+        let all_units = units as u64;
+        let source_units = all_units - VANISHED;
+        let chunks_at_batch = source_units / CHUNK + all_units / CHUNK;
+        // What the two cursors owe, spelled once for both failure paths: pass S over the units the
+        // source still answers for, pass T over the ones the target still holds, one chunk per
+        // `CHUNK` units, one view row per unit.
+        let why = format!(
+            "pass S over the source's {source_units} units, pass T over the target's \
+             {all_units}, at a {CHUNK}-unit batch of {CHUNK_ROWS} view rows per unit"
+        );
+        for name in ["s_sweep", "s_sweep2"] {
+            // The per-view needle is the `view=<name> chunks=` pair of the run's completion line
+            // (`... INFO lazyview::supervisor: whole-view refresh: swept the view in chunks,
+            // nothing held view=s_sweep chunks=114 max_chunk_rows=2 chunk=2 source_units=108`):
+            // both views log the same message, and `s_sweep2`'s line cannot match
+            // `view=s_sweep chunks=`, so the pair says THIS view's run ended — and the assertion
+            // below holds the view's `/stats` to what that run said about itself.
+            let needle = format!("view={name} chunks=");
+            // The line IS one of the asserted values, so its absence is reported with the values it
+            // was meant to be checked against (and the view's `/stats`), not as a bare timeout: a
+            // red that names which side disagreed is the difference between a diagnosis and a
+            // flake narrative (lv-super-deputy's requirement, #596's first run).
+            let line = match eng.wait_log_line(&needle, t_catchup()).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let s = eng.stats_of(&db, name)?;
+                    let (sweeps, chunks, max_rows, refreshes) = (
+                        s.whole_view_sweeps,
+                        s.sweep_chunks,
+                        s.sweep_max_chunk_rows,
+                        s.whole_view_refreshes,
+                    );
+                    bail!(
+                        "{name}: no whole-view sweep completion line matching `{needle}` within \
+                         t_catchup — line=<none within t_catchup>; `/stats` for this view says \
+                         whole_view_sweeps={sweeps} sweep_chunks={chunks} \
+                         sweep_max_chunk_rows={max_rows} whole_view_refreshes={refreshes}; the run \
+                         was expected to report chunks={chunks_at_batch} \
+                         max_chunk_rows={CHUNK_ROWS} ({why}); full snapshot {s:?}; wait error \
+                         {e:#}"
+                    );
+                }
+            };
+            ctx.log(line.clone());
+            let s = eng.stats_of(&db, name)?;
+            let (logged_chunks, logged_rows) = (
+                log_field(&line, "chunks"),
+                log_field(&line, "max_chunk_rows"),
+            );
+            ensure!(
+                s.whole_view_sweeps == 1
+                    && s.sweep_chunks == chunks_at_batch
+                    && s.sweep_max_chunk_rows == CHUNK_ROWS
+                    && s.whole_view_refreshes == 0
+                    && logged_chunks == Some(chunks_at_batch)
+                    && logged_rows == Some(CHUNK_ROWS),
+                "{name}: the supervised sweep did not account for itself as it reported itself — \
+                 whole_view_sweeps: expected 1, got {} | sweep_chunks: expected {chunks_at_batch}, \
+                 /stats says {}, the completion line says {logged_chunks:?} (expected \
+                 {chunks_at_batch}) | sweep_max_chunk_rows: expected {CHUNK_ROWS}, /stats says {}, \
+                 the completion line says {logged_rows:?} (expected {CHUNK_ROWS}) | \
+                 whole_view_refreshes: expected 0, got {} | one completed sweep is one refresh, and \
+                 the whole view was never read in one statement | why that count: {why} | the only \
+                 movement a correct engine can show is a unit appearing or vanishing between the \
+                 two cursors' opens (the incremental path may run during a sweep, lv-super's ruling \
+                 5) or a chunk going `Vanished::Ambiguous`, which a numeric unit key cannot produce \
+                 | completion line: {line} | full snapshot: {s:?}",
+                s.whole_view_sweeps,
+                s.sweep_chunks,
+                s.sweep_max_chunk_rows,
+                s.whole_view_refreshes,
             );
         }
         // The write bound is the pool's, unchanged by the run's shape: the cursor's permit
