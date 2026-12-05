@@ -542,6 +542,27 @@ impl Scraped {
         self.gauge(&format!("{name}_total")).round().max(0.0) as u64
     }
 
+    /// The write ops of the refresh supervisor that hold a permit on a target's write pool *right
+    /// now*: `lazyview_supervisor_inflight{pool="write"}` over every target (`Endpoint::acquire`'s
+    /// gauge, `src/supervisor.rs:530`) — the same ops the leadership fence walks by connection id to
+    /// end the writes of a replaced instance (`Run::fence_writes_in_flight`, `src/supervisor.rs:835`),
+    /// from a moment earlier: the gauge counts the op from the permit, the fence's own set from the
+    /// moment its connection is known (`Inflight::new`, `src/supervisor.rs:1652`). `None` means the
+    /// scrape carries no write pool at all — a caller measuring "no write is running" must treat that
+    /// as unmeasured, not as zero. `Some(0)` is what a holder at rest looks like: a write op that has
+    /// been admitted and has not finished its statements is `Some(1)` or more for as long as it lives,
+    /// so it is visible while it reads the target and while it builds its diff, which is exactly when
+    /// the row counters it will charge have not moved yet.
+    pub fn write_ops_in_flight(&self) -> Option<u64> {
+        let mut seen = None;
+        for s in &self.samples {
+            if s.name == "lazyview_supervisor_inflight" && s.label("pool") == Some("write") {
+                seen = Some(seen.unwrap_or(0).max(s.value.max(0.0).round() as u64));
+            }
+        }
+        seen
+    }
+
     /// A labelled metric: `("applied_binlog_pos", "file", "binlog.000001")`.
     pub fn labelled(&self, name: &str, key: &str, value: &str) -> Option<f64> {
         let bare = name.strip_prefix("lazyview_").unwrap_or(name);
