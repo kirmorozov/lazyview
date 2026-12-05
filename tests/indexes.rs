@@ -6766,6 +6766,84 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
     );
 }
 
+/// The other shape a rebuild cannot carry, and the quieter one: MySQL 8.0.13+ stores
+/// `CREATE INDEX hm_mix ON item_totals ((n * 2), total)`, an EXPRESSION part beside a column part.
+/// Folding only the `STATISTICS` rows that have a column would re-create the operator's index as
+/// `(total)` — its name kept, its key narrowed, nothing said. `fold_hand_made` refuses a mixed index
+/// as it refuses a pure expression one (which is also what PostgreSQL's `indkey` read already did, so
+/// the families agree), and the rebuild's whole report is then one ERROR line. `edge · MYF`
+/// (a) H1's script, then by hand `CREATE INDEX hm_mix ON item_totals ((n * 2), total)`; (b) corpus
+/// `B`; (c) a rebuild — a source column's type changes, so the definition and the operator's index
+/// are untouched — swaps in a table that carries `i_total` and NOT `hm_mix`, under any key.
+#[test]
+fn idx_a_rebuild_refuses_to_carry_a_mixed_expression_index_narrower() {
+    scenario(
+        "idx_a_rebuild_refuses_to_carry_a_mixed_expression_index_narrower",
+        |ctx| async move {
+            let case = im_case("lvt_im_mixexpr", &[IM_DECL]);
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            check_myf(&mut eng, &mut sc, case, "source").await?;
+            exec(
+                &mut sc,
+                "CREATE INDEX hm_mix ON item_totals ((n * 2), total)",
+            )
+            .await?;
+            // The witness is the swap the engine announced after it renamed the new table under the
+            // live name ([`myf_swaps`]), never `Metrics::full_rebuilds`, which moves when a build
+            // STARTS (src/engine/build.rs:209) while the old table is still the one being served.
+            let swapped = myf_swaps(&eng.log_path, IM_VIEW)?;
+            let created = myf_create_time(&mut sc, IM_VIEW).await?;
+            exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let got = myf_idx(&mut sc, IM_VIEW).await?;
+                if myf_swaps(&eng.log_path, IM_VIEW)? > swapped
+                    && got.iter().any(|(n, ..)| n == "i_total")
+                {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): the rebuild did not swap in a table carrying its declared index (the \
+                     engine has announced {} swap(s) under this name, it had {swapped}; the live \
+                     table was created at {created:?} and carries {got:?})",
+                    case.id,
+                    myf_swaps(&eng.log_path, IM_VIEW)?,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let got = myf_idx(&mut sc, IM_VIEW).await?;
+            ensure!(
+                !got.iter().any(|(n, ..)| n == "hm_mix"),
+                "{} (c): a mixed expression index came back across the rebuild — a key of the \
+                 columns alone is a DIFFERENT index wearing the operator's name: {got:?}",
+                case.id,
+            );
+            let said = reported_lines(&eng.log_path, "hm_mix")?;
+            ensure!(
+                said.len() == 1,
+                "{} (c): an index a rebuild cannot carry is ONE ERROR line, it is {said:?}",
+                case.id,
+            );
+            ensure!(
+                said[0].contains("ERROR") && said[0].contains("expression"),
+                "{} (c): the line must be an ERROR saying what cannot be re-created: {:?}",
+                case.id,
+                said[0],
+            );
+            println!(
+                "MEASURED {} (c): the table the rebuild swapped in (previous one created \
+                 {created:?}) carries {got:?}, and the engine's whole report on the mixed index is \
+                 {said:?}",
+                case.id,
+            );
+            eng.stop().await
+        },
+    );
+}
+
 /// A definition may carry a broken index line: the view is accepted, it runs, and the RECONCILER —
 /// not the parser — writes the ERROR, once when the declaration first appears and once again at
 /// EVERY start, and never on the periodic recheck (owner, 2026-12-04). The good declarations of the

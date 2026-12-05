@@ -1141,8 +1141,9 @@ pub(crate) async fn mysql_hand_made(
 /// a syntax error and `mysql_apply` records as a declaration's refusal, so the carried index was
 /// missing from the new table with a record of it and no line about it (measured on
 /// `idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once`). A NULL `COLUMN_NAME` is an
-/// expression index, which has no column at all: it keeps both lists empty, and
-/// [`fold_hand_made`] gives it its `why`.
+/// expression part: it sets [`CarryRow::expr`], which refuses the index WHOLE — including the mixed
+/// shape `((a+b), c)` that MySQL 8.0.13+ really does store, where the columns left over would render
+/// a narrower index under the operator's name.
 fn fold_statistics_rows(
     table: &str,
     stats: Vec<(String, Option<String>, i64, String, Option<i64>)>,
@@ -1157,6 +1158,12 @@ fn fold_statistics_rows(
         let part = part.map(|p| p as u64);
         match rows.iter_mut().find(|r| r.name == name) {
             Some(r) => {
+                // A NULL `COLUMN_NAME` on a LATER row is the shape MySQL 8.0.13+ allows as
+                // `((a+b), c)`: the index mixes an expression with columns. It must be refused as a
+                // whole, because the only key `HandMade` can render is its column list — carrying
+                // such an index over would put a NARROWER index on the new table under the same name,
+                // which is the loss this fold exists to prevent.
+                r.expr |= col.is_none();
                 if let Some(c) = col {
                     r.cols.push(c);
                     r.parts.push(part);
@@ -1165,9 +1172,11 @@ fn fold_statistics_rows(
                 r.fulltext |= fulltext;
             }
             None => {
+                let expr = col.is_none();
                 let cols: Vec<String> = col.into_iter().collect();
                 rows.push(CarryRow {
                     parts: cols.iter().map(|_| part).collect(),
+                    expr,
                     cols,
                     name: name.clone(),
                     unique: non_unique == 0,
@@ -1191,6 +1200,10 @@ pub(crate) struct CarryRow {
     pub(crate) cols: Vec<String>,
     /// The prefix length of each column as the index stores it (MySQL's `SUB_PART`), `None` = whole.
     pub(crate) parts: Vec<Option<u64>>,
+    /// One of the index's key parts was an EXPRESSION (`COLUMN_NAME IS NULL`), so the index is not a
+    /// key over columns at all — not even for the parts that are: `((a+b), c)` carries as `(c)`,
+    /// which is a different index under the same name. Refused whole, like the pure expression case.
+    pub(crate) expr: bool,
     pub(crate) unique: bool,
     /// Whether the access method is one lazyview renders back as itself: MySQL's `BTREE`/`FULLTEXT`,
     /// PostgreSQL's `btree`.
@@ -1222,7 +1235,12 @@ pub(crate) fn fold_hand_made(rows: Vec<CarryRow>, cols: &[String]) -> Vec<HandMa
         if h.why.is_none() && !r.btree {
             h.why = Some(format!("{} index", r.kind));
         }
-        if h.why.is_none() && h.cols.is_empty() {
+        if h.why.is_none() && (r.expr || h.cols.is_empty()) {
+            // The pure expression index (`(a+b)`) has no columns at all; the mixed one (`((a+b), c)`)
+            // has some, and rendering those would hand the new table a NARROWER index under the
+            // operator's name. Both are refused, the same words, the same ONE ERROR line — which is
+            // also what makes the two families agree: PostgreSQL's catalog reports an expression part
+            // as a `0` in `indkey` and refuses the index whole.
             h.why = Some("an index over an expression, not a column".to_string());
         }
         // A column the new table does not have: the one ERROR line names it.
@@ -2921,5 +2939,54 @@ mod tests {
                 .parts,
             "`name`(3)"
         );
+    }
+
+    /// MySQL 8.0.13+ stores `CREATE INDEX hm_mix ON t ((a+b), c)` as two `STATISTICS` rows, the
+    /// expression part's with `COLUMN_NAME IS NULL`. Folding only the rows that have a column left
+    /// `hm_mix` with the key `(c)` — the operator's index, same name, NARROWER, and no ERROR line
+    /// saying so, which is the loss this fold exists to prevent. A mixed index is refused the way the
+    /// pure expression index is (and the way PostgreSQL's read of `indkey` already refused it), so the
+    /// two families agree on what "the same index again" means.
+    #[test]
+    fn an_index_mixing_an_expression_with_a_column_is_not_carried() {
+        let rows = fold_statistics_rows(
+            "item_totals",
+            vec![
+                // `((a+b), c)`: the expression part first.
+                ("hm_mix".into(), None, 1, "BTREE".into(), None),
+                ("hm_mix".into(), Some("c".into()), 1, "BTREE".into(), None),
+                // `(c, (a+b))`: the same shape with the expression part last, and a prefix on the
+                // column, so nothing about the surviving rows could tell it from an honest key.
+                (
+                    "hm_last".into(),
+                    Some("c".into()),
+                    1,
+                    "BTREE".into(),
+                    Some(2),
+                ),
+                ("hm_last".into(), None, 1, "BTREE".into(), None),
+                // The honest key beside them, to prove the refusal is not a blanket.
+                ("hm_c".into(), Some("c".into()), 1, "BTREE".into(), None),
+            ],
+            &[],
+        );
+        let carried = fold_hand_made(rows, &["c".to_string()]);
+        for name in ["hm_mix", "hm_last"] {
+            let h = carried.iter().find(|h| h.name == name).unwrap();
+            assert_eq!(
+                h.why.as_deref(),
+                Some("an index over an expression, not a column"),
+                "{name} mixes an expression part with a column: the rebuild must name it and leave \
+                 it, not create a narrower index under the operator's name"
+            );
+            assert!(
+                h.wanted(Kind::Mysql).is_none(),
+                "{name} must render nothing at all: {h:?}"
+            );
+        }
+        // …and the honest key of the same table still rides the rebuild.
+        let honest = carried.iter().find(|h| h.name == "hm_c").unwrap();
+        assert!(honest.why.is_none());
+        assert_eq!(honest.cols, vec!["c".to_string()]);
     }
 }
