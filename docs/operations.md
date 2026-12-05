@@ -347,7 +347,11 @@ table does not carry yet because the online pass still owes them — asked of th
 statement went out, and back to 0 when the pass converges the set. Above 0 is normal while an index
 is being added, so alert on one that *stays* above 0, see
 [declared indexes](views.md#declared-indexes); not the same series as `lazyview_view_ids_pending`,
-which counts buffered row ids) and `lazyview_view_source_lag_seconds` (seconds this view is
+which counts buffered row ids), `lazyview_view_covered_keys` (declarations the view's table serves
+with its own primary key — the declared key it already is, and indexes over exactly its columns;
+satisfied, never pending, see
+[the declared `PRIMARY KEY`](views.md#the-declared-primary-key)) and
+`lazyview_view_source_lag_seconds` (seconds this view is
 behind the source's clock, 0 once it has applied every change to the tables it reads that the
 reader has seen: the engine's own writes (its position saves, state rows and the views' own
 tables) and rows of tables no view reads never count, so an idle source reads exactly 0 while it
@@ -424,6 +428,8 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `failed_index_count` | how many; the `lazyview_view_failed_indexes` gauge above, whose alert signal is `> 0` |
 | `pending_indexes` | the declared indexes the view's table does not carry yet: `[{target, index, since_unix}]`, `index` being the name the target knows the index under (on PostgreSQL the physical `<view>_<name>`). The online pass asked the table what it lacks before sending its statement and owes these until a pass converges the set — a record beside the failed list, so the view keeps serving its rows and stays `ready` ([declared indexes](views.md#declared-indexes)) |
 | `pending_index_count` | how many; the `lazyview_view_pending_indexes` gauge above. Above 0 is the normal state while an index is being added; one that stays above 0 says a declaration is waiting (a `FULLTEXT` on its rebuild, a metadata lock held by a reader), never that the rows are wrong |
+| `covered_keys` | declarations the view's table serves with its own primary key: `[{target, name, columns, primary}]` — the key the definition declares that the table's key already is (`primary: true`, `name` the one `ADD CONSTRAINT` wrote, `PRIMARY` when the clause named none), and every plain or `UNIQUE` index over exactly the key's columns in that order (`primary: false`, the index's name). Satisfied, never pending, never built a second time; derived from the table by the same read that decides `pending_indexes`, so the two never disagree ([the declared `PRIMARY KEY`](views.md#the-declared-primary-key)) |
+| `covered_key_count` | how many; the `lazyview_view_covered_keys` gauge above. `0` when the view declares no key and no index the key covers |
 | `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change to the tables it reads that the reader has seen and the stream has proven it reached the source's head (a binlog heartbeat); the age of the newest applied change during a backlog. An idle caught-up source is exactly 0, however long it has been idle — writes to other tables and the engine's own bookkeeping (position saves, state rows, the views' own tables) never move it. Both sides are the source's own clock, so no host clock skew enters it |
 | `balanced` | `ids_marked == ids_absorbed + entities_updated + ids_pending` |
 

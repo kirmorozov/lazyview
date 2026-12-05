@@ -659,7 +659,6 @@ long): `<view>: not implemented yet: <clause kind> (<clause text>) is ignored`.
 
 | You write (one clause of `ALTER TABLE <view> …`) | `clause kind` |
 |---|---|
-| `ADD PRIMARY KEY (id)`, `ADD CONSTRAINT pk PRIMARY KEY (id)` | `ADD PRIMARY KEY` |
 | `ADD [COLUMN] sig INT`, `ADD COLUMN sig VARCHAR(32) AS (…) VIRTUAL`, `ADD (sig INT)` | `ADD COLUMN` |
 | `ADD CONSTRAINT fk FOREIGN KEY (…) REFERENCES …` | `ADD FOREIGN KEY` |
 | `ADD CONSTRAINT chk CHECK (…)` | `ADD CHECK` |
@@ -676,8 +675,10 @@ spellings a dump writes (`DEFAULT CHARSET`, `DEFAULT COLLATE`, `CHARACTER SET`, 
 `DISABLE KEYS`).
 
 The index clauses of such a statement *are* applied:
-`ADD INDEX i (a), ADD PRIMARY KEY (id)` creates `i` and warns about the primary key. An ignored
-clause is never a failure and never an `ERROR` line.
+`ADD INDEX i (a), ADD PRIMARY KEY (id)` creates `i` and declares the view's key, which the engine
+answers with nothing, one rebuild, or a refusal
+([the declared `PRIMARY KEY`](#the-declared-primary-key)). An ignored clause is never a failure
+and never an `ERROR` line.
 
 **A generated column of the view is not a feature yet.** `ADD [COLUMN]` is on that ignore list
 until [phase 4 (#470)](https://github.com/kirmorozov/lazyview/issues/470) builds it, so a
@@ -750,11 +751,11 @@ question has no answer. The record then stands until the pass that finds the set
 it. A target that stops answering while the pass has a statement on it is no verdict either: that
 target's record stands, the pass is retried on its backoff, and the other targets go on
 ([targets](#targets-one-source-many-servers), the `LAZYVIEW_TARGET_TIMEOUT_MS` rule a build follows).
-It names every declaration the table does not carry, the `FULLTEXT` awaiting its rebuild
-included; an index the view no longer declares is not owed (the pass drops an extra key in silence,
-and a removed declaration clears its record); and a record survives the restart, so a run that died
-with one of its statements in flight still names what it owes after the start. Three readouts say
-the same thing:
+It names every declaration the table does not carry, the `FULLTEXT` and the declared key awaiting
+their rebuild included; an index the view no longer declares is not owed (the pass drops an extra
+key in silence, and a removed declaration clears its record); and a record survives the restart, so
+a run that died with one of its statements in flight still names what it owes after the start.
+Three readouts say the same thing:
 
 | Readout | What it says |
 |---|---|
@@ -776,6 +777,71 @@ Appending a declaration to a definition never rebuilds the view: the index set i
 online. This holds when the definition was written with a trailing `;`, and when the append
 happens while lazyview is stopped. Changing the view's own statement still builds the new version
 online ([changes while running](#changes-while-running)).
+
+### The declared PRIMARY KEY
+
+A definition may declare the view's key once, in the one spelling that means it:
+
+```sql
+CREATE VIEW item_totals AS SELECT owner_id, SUM(amount) AS total FROM items GROUP BY owner_id;
+ALTER TABLE item_totals ADD CONSTRAINT pk_total PRIMARY KEY (owner_id);
+```
+
+The name is optional (`ADD PRIMARY KEY (owner_id)` declares the same key); the key is the table's,
+not one index among others, so a second declaration of the definition — in the same statement or
+a later one — is that statement's own failure, and the key that stands is the first one written.
+
+The key of a view's table is not free: it is the key lazyview maintains the rows by — the
+`GROUP BY` that makes the view one row per group — and the upserts, the deletes and the resume
+check are built on it. So the declaration is answered by the shape of its column list, and one of
+three things happens:
+
+| You declare | What happens |
+|---|---|
+| the columns of the view's own key, in that order | nothing at all: no rebuild, no index, no DDL. The name you gave it is recorded, shown in `/stats` (`covered_keys`) and logged once; the key is reported satisfied, not pending |
+| the same columns in another order | exactly one rebuild of the view, online, through the same shadow path a `FULLTEXT` uses — the key of a table is its clustering, so no online clause can change it, and lazyview never sends `ALTER … ADD/DROP PRIMARY KEY`. A first build of the definition costs no rebuild: its shadow table is keyed the declared way from the start. Until the swap lands the key stands in the pending record under its declared name; afterwards the key is written the way you wrote it |
+| another set of columns | refused at validation, before any DDL: one `ERROR` in the engine log, one record in `_lazyview_state.failed_indexes` naming your constraint (`PRIMARY` when the clause named none), and the view goes on running on the key lazyview derived, maintained as before |
+
+The `ERROR` line quotes both column lists — the one you wrote and the key the view really has —
+so the difference is read, not guessed. And another set of columns is not the only refusal: the
+declaration is also refused when it names a column the view does not define or names one twice;
+when its `CONSTRAINT` name or one of its columns reaches into the engine's reserved `_lv_*`
+namespace (and `PRIMARY`, which every MySQL-family table already calls its key); and when the
+layout cannot carry the key as a real primary key at all — the view is not unique per that
+`GROUP BY` (declare a key only over a `GROUP BY` the view is unique by), a key column is nullable
+(a `PRIMARY KEY` cannot hold `NULL`), one is `TEXT`, `BLOB` or `JSON` (the server will not put one
+in a key), or the key does not fit the index budget of the view's targets (declare it over fewer
+or shorter columns: lazyview never adds a prefix a declaration did not write). Every refusal is
+inert like a failed index: one `ERROR`, one record, the view stays `ready` and keeps its rows, and
+nothing is retried until the text changes (the clause's own, or the view's statement) — a later
+build never re-attempts what the operator was already told no to.
+
+What *changes which key* a clause declares is skipped, not refused, exactly as an index lazyview
+cannot mean is: an expression (functional) part, a prefix length `col(4)`, a per-column
+`ASC`/`DESC` or a partial-index `WHERE` asks for a key the table cannot carry (the key is the
+whole column), so one `WARN` says `… in the declared PRIMARY KEY: no key is declared`, nothing is
+recorded, and the view keeps the key lazyview derived. The options an index clause only ignores
+are ignored here too — `USING BTREE` / `USING HASH`, `COMMENT`, `KEY_BLOCK_SIZE`, `VISIBLE` /
+`INVISIBLE`, `ALGORITHM=`, `LOCK=`, `WITH (…)` — one `WARN` each, and the key is declared
+without them.
+
+A declared index — plain or `UNIQUE` — whose column list is **exactly** the table's
+`PRIMARY KEY`, in that order, *is* that key and is never created a second time: `/stats` reports
+it under `covered_keys` as satisfied. A `UNIQUE` over a *prefix* of the key is still built,
+because it forbids something the key does not, and so is a `FULLTEXT` over the same columns,
+because a key does not search.
+
+Two things to expect:
+
+* On PostgreSQL the constraint keeps lazyview's own physical name — `<view>_pkey`, and after a
+  rebuild the renamed engine name, `<view>_lv_new_pkey` — never the name you wrote: that name is
+  the engine's to recognise, PostgreSQL index names live schema-wide, and a name the server
+  truncates at 63 bytes could never be recognised again. The name you wrote in `ADD CONSTRAINT` is
+  what `/stats` and the engine log report; nothing is renamed on the server for it, and no
+  `ADD CONSTRAINT <name>` is ever sent. (The rule is the same on every family: the name is
+  recorded, never rendered.)
+* `DROP PRIMARY KEY` remains a clause lazyview reads and ignores: one `WARN`, and the table's key
+  is left exactly as the engine maintains it.
 
 ## Metadata tables
 
