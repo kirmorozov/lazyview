@@ -87,6 +87,18 @@ counters!(
     // holding the reported position: a growing number next to a position that finally moves is the
     // bound doing its job, a growing number with the position still is the target's own fault.
     lag_targets_released,
+    // Rows of the unresolved XA transactions this run could not keep: the rows of a table are kept
+    // only while everything the transactions keep (the open one plus every prepared one) fits
+    // `Config::mem.xa_hold_bytes`, and what does not fit is shed here, once per (transaction,
+    // table) (review R-01, the XA bound). `Engine::xa_committed` answers every view that reads a
+    // shed table with ONE whole-view refresh — never a rebuild — so shedding rows can no longer
+    // cost a view its table build, which is what makes this bound act instead of report.
+    xa_rows_dropped,
+    // Prepared transactions whose kept rows outlived `Config::xa_hold_wait` with the budget full
+    // and were shed to make room (`Engine::shed_aged_xa_rows`), one per transaction: the number
+    // that says a stuck `XA PREPARE` stopped costing the instance's memory. The binlog reader never
+    // waits for a prepared transaction, so `binlog_backpressure` says nothing about this bound.
+    xa_txn_shed,
     // Failed refresh attempts of live views (each retried with backoff, never a rebuild).
     refresh_errors,
     definition_reloads,
@@ -240,6 +252,11 @@ pub struct Gauges {
     /// Compare with `Config::mem.lag_hold_bytes`; the bound that acts is per target
     /// (`Config::mem.lag_target_bytes`, `exec::Dedup::lag_overflow`).
     pub lag_bytes_held: AtomicU64,
+    /// Estimated bytes the unresolved XA transactions keep (`Engine::xa_bytes_held`: the open
+    /// transaction's kept rows plus every prepared one's, each charged by the logged size of the
+    /// rows events they came from), published at the housekeeping tick — never per binlog event.
+    /// Compare with `Config::mem.xa_hold_bytes`, the budget that acts on it (`Engine::xa_holds_more`).
+    pub xa_bytes_held: AtomicU64,
 }
 
 /// The ONE shape of "a buffer the engine bounds by bytes, and what its byte budget decided"

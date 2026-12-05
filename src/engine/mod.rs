@@ -627,11 +627,22 @@ struct XaTxn {
     /// is whether the transaction has a start at all.
     start: Cursor,
     rows: Vec<XaRow>,
-    /// Estimated memory of `rows` (`KEY_BYTES` per row, see `buffer_bytes`). The rows of
-    /// tables no view read are kept only while this stays under `Config::mem.xa_hold_bytes`.
+    /// Memory of `rows`, charged as they are kept: one rows event adds its own logged size
+    /// (`BinlogEventHeader::event_size`, the same number the position advances by), which counts
+    /// the image bytes the kept rows actually occupy — the `rows.len() × KEY_BYTES` estimate this
+    /// replaced counted wide images low (review R-01 fact 6). One field read per kept rows event,
+    /// no allocation. `Engine::xa_holds_more` keeps everything the unresolved transactions hold
+    /// (this one's plus every prepared one's) inside `Config::mem.xa_hold_bytes`.
     bytes: usize,
     /// Tables with rows that were not kept (no view read them at the time).
     other_tables: HashSet<TableRef>,
+    /// Tables whose rows were kept and then given up by the XA byte bound, or refused while the
+    /// budget was full (`Engine::xa_shed_table`, review R-01): views that read one of them are owed
+    /// ONE whole-view refresh at the commit (`Engine::xa_committed`), which is what makes it legal
+    /// to shed the rows of a table a view reads at all — the answer is a refresh, never a rebuild.
+    /// The rows of a table no view read yet stay in `other_tables`, whose case (a view defined
+    /// while this transaction was prepared) is the one that still costs a rebuild.
+    shed: HashSet<TableRef>,
     prepared_at: Instant,
     /// Unresolved for longer than [`XA_PIN_MAX`]: no longer holds back the saved position.
     unpinned: bool,
