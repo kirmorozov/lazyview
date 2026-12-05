@@ -1165,12 +1165,17 @@ struct SourceClock {
     /// over a gap reports the length of the gap rather than the age of the epoch. 0: this
     /// connection has read nothing.
     gap_ts: u64,
-    /// The last stamp was a heartbeat (the head-moving stamps are the rows of tables a view
-    /// reads in [`Engine::on_item`]). Only a heartbeat whose payload position is the position
-    /// the views have applied to calls the stream at the head: the server drains its socket to
-    /// the client at once and then heartbeats — a backlog can still sit in the read buffer —
-    /// so the position, not the event type, is what proves the stream caught up with the
-    /// source's binlog.
+    /// The stream is at the source's head as far as the views are concerned: decided by
+    /// position, never by a clock. A heartbeat proves it (#522): the server sends one only
+    /// once its dump has nothing left to send, after every event it sent before it. The
+    /// engine handles that heartbeat only once it has handed over every event read before it
+    /// (the drain queue is empty, and a heartbeat is never queued). So the proof holds when,
+    /// once the heartbeat has moved the boundary on, the boundary is the reader's position:
+    /// outside a transaction, everything read is committed and handed over. Only a change
+    /// to a table a view reads (the routed rows in [`Engine::on_item`]), a reconnect and a held
+    /// reader take it away again. The engine's own writes (position saves, state rows,
+    /// commit-fence rows, the views' own tables), rows of tables no view reads and rotations
+    /// are not changes a view is behind on, whether they arrive while a flush runs or not.
     at_head: bool,
     /// When the server last said its dump was empty (a heartbeat arrived), on the source's
     /// clock — whether or not that heartbeat proved the stream at the head. A view that has
@@ -1182,9 +1187,6 @@ struct SourceClock {
     /// reading is held by a build's byte budget (`hold_for_builds`) — a source that keeps
     /// writing while nothing is read is a growing lag, not a growing head.
     reading: bool,
-    /// The queue a flush left draining still holds events the views have not been handed
-    /// (`Drained`): read, so the source is ahead of the views, and not yet counted as fed.
-    pending_read: bool,
     /// `source UNIX_TIMESTAMP() − local UNIX now`, asked at connect and at the housekeeping
     /// tick: [`Self::now`] is the source's clock between two of those questions.
     offset: i64,
