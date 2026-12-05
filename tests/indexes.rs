@@ -180,7 +180,13 @@ fn engine_key(name: &str) -> bool {
     name == "PRIMARY" || name.contains("_lv_") || name.ends_with("_pkey")
 }
 
-/// (c) `IDX(t) = E(t) ∪ declared set`, nothing else (convergence, not addition: the count matters).
+/// (c) `IDX(t) = E(t) ∪ declared set` for the indexes the definition OWNS: every declaration is on
+/// the table, over the columns, with the uniqueness and the kind it declares. The index model of
+/// 2026-12-04 (owner) splits a view table's indexes three ways — the engine's keys, what the
+/// definition declares, and what a person made by hand — and an index that is neither an engine key
+/// nor declared is the OPERATOR'S own: normal, left exactly where it is, never a failure of
+/// convergence. The strict form, `nothing else`, is [`expect_idx_exact`], for a table no operator
+/// touched by hand.
 fn expect_idx(case: &str, table: &str, got: &[Idx], declared: &[Decl]) -> Result<()> {
     for d in declared {
         let hit = got.iter().find(|(n, _, _, _)| n == d.name);
@@ -223,6 +229,17 @@ fn expect_idx(case: &str, table: &str, got: &[Idx], declared: &[Decl]) -> Result
             d.name,
         );
     }
+    Ok(())
+}
+
+/// (c) `IDX(t) = E(t) ∪ declared set`, **nothing else** (convergence, not addition: the count
+/// matters). The strict form of [`expect_idx`], for the cases whose table no operator touched by
+/// hand: it is what says the engine added nothing of its own. A case that made a hand-made index
+/// asserts with [`expect_idx`] plus its own assertions about that index, because under the index
+/// model of 2026-12-04 an index the engine never built from a declaration is the operator's and
+/// stays on the table.
+fn expect_idx_exact(case: &str, table: &str, got: &[Idx], declared: &[Decl]) -> Result<()> {
+    expect_idx(case, table, got, declared)?;
     let extra: Vec<&String> = got
         .iter()
         .map(|(n, _, _, _)| n)
@@ -388,6 +405,40 @@ async fn pg_wait_idx(
                 .map(|w| format!("`{w}`"))
                 .collect::<Vec<_>>()
                 .join(", "),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The PG twin of [`myf_wait_idx`] for the cases that cannot name what they wait for: on
+/// PostgreSQL the physical name of a declared index depends on the other views of its schema (E7),
+/// so a leg that dropped one by hand asks the catalog for it. `have` is the condition on the whole
+/// index set — written in terms of columns and of [`engine_key`], the way the model itself is — and
+/// the wait is the condition, not a window: 50 ms polls, bounded by `budget`, a dead engine fails
+/// now. Returns the catalog as the poll that satisfied `have` read it.
+async fn pg_wait_idx_where<F>(
+    eng: &mut Engine,
+    client: &Client,
+    case: &str,
+    schema: &str,
+    table: &str,
+    budget: Duration,
+    have: F,
+) -> Result<Vec<Idx>>
+where
+    F: Fn(&[Idx]) -> bool,
+{
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        eng.check_alive()?;
+        let got = pg_idx(client, schema, table).await?;
+        if have(&got) {
+            return Ok(got);
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{case} (c): `{schema}`.`{table}` never carried the index set it is owed within \
+             {budget:?}; it carries {got:?}",
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -933,7 +984,7 @@ async fn check_myf(eng: &mut Engine, c: &mut Conn, case: &Case, target: &str) ->
         // The set is waited for, not sampled: see [`wait_myf_idx`].
         let (got, ddl) =
             wait_myf_idx(eng, c, case.id, case.view, target, case.declared, t_ready()).await?;
-        expect_idx(case.id, case.view, &got, case.declared)?;
+        expect_idx_exact(case.id, case.view, &got, case.declared)?;
         for d in case.declared {
             let shape = key_shape(d);
             ensure!(
@@ -2499,11 +2550,13 @@ async fn settle_proc(c: &mut Conn, view: &str, want: &str, budget: Duration) -> 
 /// E6 — the operator edits the view table by hand (drift). `edge · MYF · PG`
 /// (a) H1's script (declares `i_total (total)`); then by hand on the target: `DROP INDEX i_total ON
 /// item_totals;` and `CREATE INDEX hand_made ON item_totals (n);`; (b) corpus `B`; (c) the engine
-/// re-converges to `IDX = E ∪ { i_total (total) }`: the missing declared index comes back,
-/// `hand_made` is gone, nothing is merely reported (D9 killed the report-only category). Triggers to
-/// pin in the plan: after each swap, on definition change, and on resume — this row pins the resume
-/// trigger; and the existing rule that the binlog seeing index DDL on a view table does not trigger
-/// a rebuild must still hold (tests/regressions/availability.rs:132-175).
+/// re-converges the kind it owns — the missing DECLARED index comes back — and leaves the hand-made
+/// one exactly where it is (the index model of 2026-12-04: kind 3 is normal, never dropped, never
+/// logged), and it still does not merely report the declared one (D9 killed the report-only
+/// category). Triggers to pin in the plan: after each swap, on definition change, and on resume —
+/// this row pins the resume trigger; and the existing rule that the binlog seeing index DDL on a
+/// view table does not trigger a rebuild must still hold
+/// (tests/regressions/availability.rs:132-175).
 #[test]
 fn idx_drift_reconverges_without_report_only() {
     scenario(
@@ -2557,11 +2610,28 @@ fn idx_drift_reconverges_without_report_only() {
                 t_ready(),
             )
             .await?;
+            // (c) the DECLARED index the operator dropped came back: the pass converges the kind it
+            // owns, it does not report it (D9 killed the report-only category)…
             ensure!(
-            !got.iter().any(|(n, ..)| n == "hand_made"),
-            "E6 (c): the hand-made index survived the reconcile — the engine reported instead of \
-             converging (D9 killed the report-only category): {got:?}",
-        );
+                got.iter().any(|(n, ..)| n == "i_total"),
+                "E6 (c): the declared index the operator dropped by hand never came back: {got:?}",
+            );
+            // (c) …and the hand-made one is still there (the index model of 2026-12-04: an index
+            // lazyview never built from a declaration is the operator's own — normal, never dropped),
+            // across a resume as well as across the live pass.
+            ensure!(
+                got.iter().any(|(n, ..)| n == "hand_made"),
+                "E6 (c): the reconcile DROPPED the operator's hand-made index — kind 3 is not the \
+                 engine's to remove, and rebuilding the view to erase it is not an answer either: \
+                 {got:?}",
+            );
+            // (c) and it said NOTHING about it: no ERROR and no WARN names it (no "unexpected
+            // index", no refusal, no reconcile notice — kind 3 is not the engine's to comment on).
+            let said = reported_lines(&eng.log_path, "hand_made")?;
+            ensure!(
+                said.is_empty(),
+                "E6 (c): a hand-made index is never reported; the engine said: {said:?}"
+            );
             eng.stop().await
         },
     );
@@ -5928,6 +5998,929 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
             Ok(())
         })
         .await
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE INDEX MODEL (owner, 2026-12-04): a view table carries three kinds of index — the engine's
+// own keys, the indexes the definition declares, and the indexes a person made by hand. lazyview
+// reconciles the first two and leaves the third alone: it never drops a hand-made index, never
+// logs one, and carries one across a rebuild, because the swap puts a NEW table where the
+// operator's index stood. "Zero declarations" is not a case of its own: an empty declared set is a
+// state like any other, and the pass that is silent for it is the same pass that brings back an
+// index the operator dropped and drops one the definition stopped declaring. All of it is ONE
+// routine (`Engine::reconcile_target`), and its periodic form asks a TARGET once per period — one
+// catalog read covering every view routed at it.
+// ---------------------------------------------------------------------------------------------
+
+/// The lines of the engine log that REPORT `needle`: an ERROR or a WARN naming it, read off the
+/// line's head the way [`failed_error_lines`] reads a level (an INFO line quoting a statement, or a
+/// DEBUG line of the DDL the pass sent, is the engine doing its work, not saying anything about the
+/// index). This is the silence oracle of the index model's third kind: a hand-made index is normal,
+/// the operator's own, and the engine never reports it.
+fn reported_lines(log: &std::path::Path, needle: &str) -> Result<Vec<String>> {
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| l.contains(needle))
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            soakcheck::word(head, "ERROR") || soakcheck::word(head, "WARN")
+        })
+        .map(str::to_string)
+        .collect())
+}
+
+/// Waits (bounded, 50 ms polls) until the MySQL-family table `table` carries NONE of `gone` — the
+/// witness of the drop a declaration the definition removed owes its table. A set that never
+/// shrinks fails at `budget` with what the table still holds, so this is the convergence condition
+/// itself and not a window of time.
+async fn myf_wait_no_idx(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    table: &str,
+    gone: &[&str],
+    budget: Duration,
+) -> Result<Vec<Idx>> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        eng.check_alive()?;
+        let got = myf_idx(c, table).await?;
+        if gone.iter().all(|g| !got.iter().any(|(n, ..)| n == g)) {
+            return Ok(got);
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{case} (c): `{table}` still carries {} after {budget:?} — the definition stopped \
+             declaring them, lazyview built them, and the pass that owes this table its drop has \
+             not delivered it; the table carries {got:?}",
+            gone.iter()
+                .map(|g| format!("`{g}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// H1's view, for the cases below that change the table by hand rather than by definition. The
+/// name is the one the (a) scripts use, so the corpus, the oracle and the engine's record all agree.
+const IM_VIEW: &str = "item_totals";
+const IM_DECL: &str = "CREATE INDEX i_total ON item_totals (total)";
+
+/// The (a) script of the index-model cases: H1's view with `i_total` declared.
+fn im_case(tag: &'static str, decls: &'static [&'static str]) -> &'static Case {
+    Box::leak(Box::new(Case {
+        id: tag,
+        tag,
+        ddl: B,
+        view: IM_VIEW,
+        select: SEL_TOTALS,
+        decls,
+        declared: if decls.is_empty() {
+            &[]
+        } else {
+            own_decls(vec![decl("i_total", &["total"])])
+        },
+        err: &[],
+        pg: false,
+    }))
+}
+
+/// The index model, kind 3: an index the operator made by hand survives everything the engine does
+/// — the live recheck, a start, and a rebuild that swaps in a new table — and is never mentioned in
+/// the log. `edge · MYF`
+/// (a) H1's script; then by hand on the view table `CREATE INDEX hm_n ON item_totals (n)`, and (to
+/// pin that the pass really ran and completed) `DROP INDEX i_total` by hand too; (b) corpus `B`;
+/// (c) the declared index comes back, `hm_n` is still there with its own columns, the view's rows
+/// are the oracle's across all of it, and no line of the log names `hm_n` — before or after a
+/// restart, before or after a rebuild.
+#[test]
+fn idx_hand_made_survives_recheck_start_and_rebuild() {
+    scenario(
+        "idx_hand_made_survives_recheck_start_and_rebuild",
+        |ctx| async move {
+            let case = im_case("lvt_im_hm", &[IM_DECL]);
+            let (db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            check_myf(&mut eng, &mut sc, case, "source").await?;
+            // (a) the operator's own index, and a hand drop of the declared one — the pair is what
+            // proves the recheck ran: the declared index returning is its doing.
+            exec(&mut sc, "CREATE INDEX hm_n ON item_totals (n)").await?;
+            exec(&mut sc, "DROP INDEX i_total ON item_totals").await?;
+            let got = myf_wait_idx(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                &["i_total", "hm_n"],
+                t_ready(),
+            )
+            .await?;
+            expect_idx(case.id, IM_VIEW, &got, case.declared)?;
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.is_empty(),
+                "{} (c): a hand-made index is kind 3 — normal, the operator's, never reported. The \
+                 engine said: {said:?}",
+                case.id,
+            );
+            // (c) a start: the same index is still there, and the resume still says nothing about it
+            // (the resume is one of the four triggers, and the one that used to rebuild the view to
+            // erase an index it had not made).
+            eng.stop().await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            let got = myf_wait_idx(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                &["i_total", "hm_n"],
+                t_ready(),
+            )
+            .await?;
+            expect_idx(case.id, IM_VIEW, &got, case.declared)?;
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.is_empty(),
+                "{} (c): the start reported the operator's index: {said:?}",
+                case.id,
+            );
+            // (c) a rebuild: the swap puts a NEW table in place, so carrying `hm_n` onto it is the
+            // engine's job ("automagically", owner). The trigger is a source column the view reads
+            // changing type — the same one `tests/regressions/availability.rs:496-510` pins as a
+            // rebuild — so the definition, and with it the operator's index, is untouched.
+            let before = eng.snapshot();
+            exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
+            exec(&mut sc, "INSERT INTO items VALUES (9, 4, 3.25)").await?;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let d = eng.snapshot().since(&before);
+                let got = myf_idx(&mut sc, IM_VIEW).await?;
+                if d.full_rebuilds >= 1
+                    && got.iter().any(|(n, ..)| n == "hm_n")
+                    && got.iter().any(|(n, ..)| n == "i_total")
+                {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): the rebuild did not carry the operator's index ({} builds so far, the \
+                     table carries {got:?})",
+                    case.id,
+                    eng.snapshot().since(&before).full_rebuilds,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.is_empty(),
+                "{} (c): the rebuild reported the index it carried: {said:?}",
+                case.id,
+            );
+            // (c) the rows are the oracle's whatever path the indexes rode.
+            let got = rows(
+                &mut sc,
+                &format!("SELECT owner_id, total, n FROM {IM_VIEW} ORDER BY owner_id"),
+            )
+            .await?;
+            let want = rows(
+                &mut sc,
+                "SELECT owner_id, SUM(amount), COUNT(*) FROM items GROUP BY owner_id ORDER BY owner_id",
+            )
+            .await?;
+            ensure!(
+                got == want,
+                "{} (c): the view does not match its oracle: {got:?} vs {want:?}",
+                case.id,
+            );
+            eng.stop().await
+        },
+    );
+}
+
+/// The same case on a PostgreSQL TARGET (owner: the model is one model, and the PostgreSQL swap is
+/// the one place a hand-made index cannot ride the shadow table — its index names are schema-wide
+/// while the live table is still there, so the pass after the swap creates it). `edge · PG target`
+/// (a) H1's script, materialized on `pg`; then by hand: `DROP INDEX <schema>.i_total` (the physical
+/// name of the declaration) and `CREATE INDEX hm_n ON <schema>.item_totals (n)`; (c) the declared
+/// index returns, `hm_n` survives the live pass, a start and a rebuild, and nothing says a word
+/// about it.
+#[test]
+fn idx_hand_made_survives_recheck_start_and_rebuild_pg_target() {
+    scenario(
+        "idx_hand_made_survives_recheck_start_and_rebuild_pg_target",
+        |ctx| async move {
+            let case = im_case("lvt_im_hm_pg", &[IM_DECL]);
+            let id = case.id;
+            let declared = case.declared;
+            with_pg(&ctx, case, Some("pg"), &[], move |client, schema, mut eng, mut sc| async move {
+                settle(&mut eng, &mut sc, id, IM_VIEW, "pg", "ready", t_ready()).await?;
+                // The name a declaration physically carries on PostgreSQL depends on the other
+                // views of its schema (E7: `{view}_{name}` only when the name is shared), so this
+                // leg asks the catalog which name the index really has instead of guessing one. Its
+                // `have` is written in terms of columns and of what the engine owns, never of a
+                // name this leg cannot know in advance.
+                let over = |n: &str, cols: &[String], want: &[&str]| -> bool {
+                    cols.iter().map(|c| c.as_str()).eq(want.iter().copied()) && !engine_key(n)
+                };
+                let got = pg_wait_idx_where(&mut eng, &client, id, &schema, IM_VIEW, t_ready(),
+                    |got| got.iter().any(|(n, c, ..)| over(n, c, &["total"])))
+                    .await?;
+                expect_idx(id, IM_VIEW, &got, declared)?;
+                let owed_name = got
+                    .iter()
+                    .find(|(n, c, ..)| over(n, c, &["total"]))
+                    .map(|(n, ..)| n.clone())
+                    .context("no index over `total` for the operator to drop")?;
+                // (a) by hand, in the target's own schema.
+                client
+                    .batch_execute(&format!(
+                        "DROP INDEX \"{schema}\".\"{owed_name}\"; CREATE INDEX hm_n ON \"{schema}\".\
+                         \"{IM_VIEW}\" (n)"
+                    ))
+                    .await
+                    .with_context(|| format!("the hand edits on {schema}.{IM_VIEW}"))?;
+                // (c) the declared one comes back and the operator's own is still there.
+                pg_wait_idx_where(&mut eng, &client, id, &schema, IM_VIEW, t_ready(),
+                    |got| {
+                        got.iter().any(|(n, c, ..)| over(n, c, &["total"]))
+                            && got
+                                .iter()
+                                .any(|(n, c, ..)| n == "hm_n" && over(n, c, &["n"]))
+                    })
+                    .await?;
+                let said = reported_lines(&eng.log_path, "hm_n")?;
+                ensure!(
+                    said.is_empty(),
+                    "{id} (c): the PostgreSQL pass reported the operator's index: {said:?}",
+                );
+                // (c) and a rebuild: on PostgreSQL the shadow table cannot hold the operator's index
+                // while the live one still owns its name (names are schema-wide), so the pass that
+                // runs after the swap must create it. The trigger is a source column the view reads
+                // changing type, which leaves the definition — and the index — alone.
+                let before = eng.snapshot();
+                exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
+                exec(&mut sc, "INSERT INTO items VALUES (9, 4, 3.25)").await?;
+                let deadline = std::time::Instant::now() + t_ready();
+                loop {
+                    eng.check_alive()?;
+                    let d = eng.snapshot().since(&before);
+                    let got = pg_idx(&client, &schema, IM_VIEW).await?;
+                    if d.full_rebuilds >= 1
+                        && got.iter().any(|(n, c, ..)| over(n, c, &["n"]))
+                        && got.iter().any(|(n, c, ..)| over(n, c, &["total"]))
+                    {
+                        break;
+                    }
+                    ensure!(
+                        std::time::Instant::now() <= deadline,
+                        "{id} (c): the rebuild did not carry the operator's index onto the \
+                         PostgreSQL table ({} builds so far, it carries {got:?})",
+                        eng.snapshot().since(&before).full_rebuilds,
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let said = reported_lines(&eng.log_path, "hm_n")?;
+                ensure!(
+                    said.is_empty(),
+                    "{id} (c): the rebuild reported the index it carried: {said:?}",
+                );
+                eng.stop().await
+            })
+            .await
+        },
+    );
+}
+
+/// The other half of kind 3's contract: what the ENGINE owns comes back on its own. An index the
+/// operator drops by hand is not a failure, not an error and not a state — it is the pass's job, on
+/// the period, while the engine runs; and a start is the same routine, not a second one.
+/// `edge · MYF`
+/// (a) H1's script; by hand `CREATE INDEX hm_n ON item_totals (n)` (the witness that nothing else
+/// moved) and `DROP INDEX i_total ON item_totals`; (b) corpus `B`; (c) the declared index returns
+/// while the engine runs, with no definition change and no restart, and again after a start; the
+/// view stays `ready` with no `last_error` and no failed record, and the operator's index is
+/// untouched throughout.
+#[test]
+fn idx_dropped_declared_index_returns_during_the_recheck_and_at_a_start() {
+    scenario(
+        "idx_dropped_declared_index_returns_during_the_recheck_and_at_a_start",
+        |ctx| async move {
+            let case = im_case("lvt_im_back", &[IM_DECL]);
+            let (db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            check_myf(&mut eng, &mut sc, case, "source").await?;
+            exec(&mut sc, "CREATE INDEX hm_n ON item_totals (n)").await?;
+            // (a) the operator drops what the definition declares.
+            exec(&mut sc, "DROP INDEX i_total ON item_totals").await?;
+            // (c) it comes back on the engine's own clock: nothing was edited, nothing restarted.
+            let got = myf_wait_idx(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                &["i_total", "hm_n"],
+                t_ready(),
+            )
+            .await?;
+            expect_idx(case.id, IM_VIEW, &got, case.declared)?;
+            // (a) again, and (c) a start answers it too — the same routine armed by the resume.
+            exec(&mut sc, "DROP INDEX i_total ON item_totals").await?;
+            eng.stop().await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            let got = myf_wait_idx(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                &["i_total", "hm_n"],
+                t_ready(),
+            )
+            .await?;
+            expect_idx(case.id, IM_VIEW, &got, case.declared)?;
+            // (c) none of this was ever a failure of the view: ready, no error, nothing recorded.
+            let row = settle(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
+            ensure!(
+                row.last_error.is_none(),
+                "{} (c): an index the operator dropped by hand put its view in error: {:?}",
+                case.id,
+                row.last_error,
+            );
+            let rec = failed_record(&mut sc, IM_VIEW, "source").await?;
+            ensure!(
+                rec.is_empty(),
+                "{} (c): a hand-dropped declared index is not a failed declaration: {rec:?}",
+                case.id,
+            );
+            eng.stop().await
+        },
+    );
+}
+
+/// Kind 2 is the engine's own kind: what it built from a declaration is its business, and a
+/// definition that stops declaring it owes its table the DROP — live, and again after a start. The
+/// line between what it drops and what it leaves is its OWN record (`_lazyview_state.built_indexes`),
+/// never a shape: an index over the same columns under another name is kind 3 and stays.
+/// `edge · MYF`
+/// (a) H1's script; by hand `CREATE INDEX hm_total ON item_totals (total)` — the same column the
+/// declaration covers, a different name; then the definition's index line is removed; (b) corpus
+/// `B`; (c) `i_total` disappears and `hm_total` does not, in the live pass and again after a start,
+/// and `/stats` `built_indexes` follows the record on both sides of it.
+#[test]
+fn idx_a_removed_declaration_drops_what_lazyview_built_and_nothing_else() {
+    scenario(
+        "idx_a_removed_declaration_drops_what_lazyview_built_and_nothing_else",
+        |ctx| async move {
+            let case = im_case("lvt_im_undecl", &[IM_DECL]);
+            let (db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            check_myf(&mut eng, &mut sc, case, "source").await?;
+            exec(&mut sc, "CREATE INDEX hm_total ON item_totals (total)").await?;
+            let schema = scalar(&mut sc, "SELECT DATABASE()")
+                .await?
+                .unwrap_or_default();
+            // (c) the engine knows its own index by then: `/stats` lists it and only it.
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let built: Vec<String> = stats_in(&eng, &schema, IM_VIEW)
+                    .map(|s| s.built_indexes.iter().map(|b| b.index.clone()).collect())
+                    .unwrap_or_default();
+                if built == ["i_total"] {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): `/stats` `built_indexes` for `{IM_VIEW}` never said the engine built \
+                     `i_total` — it says {built:?}",
+                    case.id,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // (a) the definition stops declaring it.
+            replace_definition(
+                &mut sc,
+                IM_VIEW,
+                &format!("CREATE VIEW {IM_VIEW} AS {SEL_TOTALS}"),
+            )
+            .await?;
+            // (c) live: what lazyview built goes, what the operator made stays.
+            let got = myf_wait_no_idx(&mut eng, &mut sc, case.id, IM_VIEW, &["i_total"], t_ready())
+                .await?;
+            ensure!(
+                got.iter().any(|(n, ..)| n == "hm_total"),
+                "{} (c): removing a declaration took the operator's own index with it (an index \
+                 over the same columns is kind 3 until lazyview's record says otherwise): {got:?}",
+                case.id,
+            );
+            // (c) the record follows the table.
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let built: Vec<String> = stats_in(&eng, &schema, IM_VIEW)
+                    .map(|s| s.built_indexes.iter().map(|b| b.index.clone()).collect())
+                    .unwrap_or_default();
+                if built.is_empty() {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): `/stats` `built_indexes` still names {:?} after the definition \
+                     dropped it",
+                    case.id,
+                    built,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // (c) a start must not resurrect it: the record says the engine built nothing, so the
+            // pass has nothing to drop and nothing to create.
+            eng.stop().await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            let got = myf_wait_idx(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                &["hm_total"],
+                t_ready(),
+            )
+            .await?;
+            ensure!(
+                !got.iter().any(|(n, ..)| n == "i_total"),
+                "{} (c): the start re-created an index no definition declares: {got:?}",
+                case.id,
+            );
+            let said = reported_lines(&eng.log_path, "hm_total")?;
+            ensure!(
+                said.is_empty(),
+                "{} (c): the start spoke of the operator's index: {said:?}",
+                case.id,
+            );
+            eng.stop().await
+        },
+    );
+}
+
+/// A view that declares no indexes at all is NOT a case of its own (owner, 2026-12-04). An empty
+/// declared set is a state like any other: the pass comes, finds the table where the definition
+/// says it belongs, and says nothing. Silence — not a skipped pass — is what it produces, and the
+/// same pass is what keeps a hand-made index and brings back a hand-dropped one for every other
+/// view. `edge · MYF`
+/// (a) H1's view with no follow-up statement; by hand `CREATE INDEX hm_n ON item_totals (n)`;
+/// (b) corpus `B`; (c) the table holds the engine's keys (the row key among them) and the
+/// operator's index, `/stats` says the engine built and owes and failed nothing, the periodic pass
+/// provably runs for it (it asks the target: the read counter is the witness), and neither at start
+/// nor at rebuild does a line of the log speak about its indexes.
+#[test]
+fn idx_a_view_that_declares_nothing_is_silent_and_keeps_everything() {
+    scenario(
+        "idx_a_view_that_declares_nothing_is_silent_and_keeps_everything",
+        |ctx| async move {
+            let case = im_case("lvt_im_none", &[]);
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            settle(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
+            let got = myf_idx(&mut sc, IM_VIEW).await?;
+            expect_idx_exact(case.id, IM_VIEW, &got, &[])?;
+            ensure!(
+                got.iter().any(|(n, ..)| n.contains("_lv_")),
+                "{} (c): a zero-declaration view lost an engine key: {got:?}",
+                case.id,
+            );
+            // (a) the operator adds one of their own.
+            exec(&mut sc, "CREATE INDEX hm_n ON item_totals (n)").await?;
+            // (c) the pass RUNS for a view that declares nothing — the periodic read of its target
+            // is the witness, so "silent" cannot be bought by skipping the work.
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads > base {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): the periodic pass never asked this target for a view that declares \
+                     nothing — the old zero-declaration skip, which is what let a hand-dropped \
+                     index stay dropped until the definition changed",
+                    case.id,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // (c) silent: nothing is said about this view's indexes, and nothing is recorded.
+            let said = reported_lines(&eng.log_path, "declared index")?;
+            ensure!(
+                said.is_empty(),
+                "{} (c): a view that declares nothing reported an index: {said:?}",
+                case.id,
+            );
+            ensure!(
+                warn_lines(&eng.log_path, "index")? == 0,
+                "{} (c): a view that declares nothing warned about an index",
+                case.id,
+            );
+            let rec = failed_record(&mut sc, IM_VIEW, "source").await?;
+            ensure!(
+                rec.is_empty(),
+                "{} (c): a zero-declaration view holds a failed index: {rec:?}",
+                case.id,
+            );
+            let schema = scalar(&mut sc, "SELECT DATABASE()")
+                .await?
+                .unwrap_or_default();
+            let st = stats_in(&eng, &schema, IM_VIEW)
+                .with_context(|| format!("{}: /stats has no entry for {IM_VIEW}", case.id))?;
+            ensure!(
+                st.built_index_count == 0 && st.pending_index_count == 0 && st.failed_index_count == 0,
+                "{} (c): the empty declared set is not the empty record the model says: built {:?} \
+                 pending {:?} failed {:?}",
+                case.id,
+                st.built_indexes,
+                st.pending_indexes,
+                st.failed_indexes,
+            );
+            // (c) and the operator's index rides a rebuild, still unsaid.
+            let before = eng.snapshot();
+            exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let rebuilt = eng.snapshot().since(&before).full_rebuilds >= 1;
+                let got = myf_idx(&mut sc, IM_VIEW).await?;
+                if rebuilt
+                    && got.iter().any(|(n, ..)| n == "hm_n")
+                    && got.iter().any(|(n, ..)| n.contains("_lv_"))
+                {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): after the rebuild the table carries {got:?}",
+                    case.id,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.is_empty(),
+                "{} (c): the rebuild spoke about the operator's index: {said:?}",
+                case.id,
+            );
+            eng.stop().await
+        },
+    );
+}
+
+/// A rebuild swaps in a NEW table, so a hand-made index that cannot be re-created is lost with the
+/// old one — and the owner's rule for that is ONE ERROR line naming the index and why, while the
+/// swap goes on (2026-12-04). Not a retry, not a state, not a stall: the line is the whole of what
+/// the engine says. `edge · MYF`
+/// (a) H1's script; by hand `CREATE INDEX hm_total ON item_totals (total)` (carriable) and
+/// `CREATE INDEX hm_n ON item_totals (n)`; then the definition drops the column `n`; (b) corpus
+/// `B`; (c) the view rebuilds and serves the oracle's rows, `i_total` and `hm_total` are on the new
+/// table, `hm_n` is not and is named by exactly one ERROR line that also names the column it lost.
+#[test]
+fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
+    scenario(
+        "idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once",
+        |ctx| async move {
+            let case = im_case("lvt_im_carry", &[IM_DECL]);
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            check_myf(&mut eng, &mut sc, case, "source").await?;
+            exec(&mut sc, "CREATE INDEX hm_total ON item_totals (total)").await?;
+            exec(&mut sc, "CREATE INDEX hm_n ON item_totals (n)").await?;
+            // (a) the definition loses the column the second index stands on.
+            let before = eng.snapshot();
+            replace_definition(
+                &mut sc,
+                IM_VIEW,
+                &format!(
+                    "CREATE VIEW {IM_VIEW} AS SELECT owner_id, SUM(amount) AS total FROM items \
+                     GROUP BY owner_id; {IM_DECL}"
+                ),
+            )
+            .await?;
+            // (c) the swap goes on: the view is `ready` and the carriable set is on the new table.
+            settle(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let rebuilt = eng.snapshot().since(&before).full_rebuilds >= 1;
+                let got = myf_idx(&mut sc, IM_VIEW).await?;
+                if rebuilt
+                    && got.iter().any(|(n, ..)| n == "i_total")
+                    && got.iter().any(|(n, ..)| n == "hm_total")
+                {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): the rebuild left the table without what it could carry ({} builds so \
+                     far, it carries {got:?})",
+                    case.id,
+                    eng.snapshot().since(&before).full_rebuilds,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let got = myf_idx(&mut sc, IM_VIEW).await?;
+            ensure!(
+                !got.iter().any(|(n, ..)| n == "hm_n"),
+                "{} (c): an index over a column the new definition does not have came back: \
+                 {got:?}",
+                case.id,
+            );
+            // (c) ONE ERROR, naming the index and the column it lost — no more, no less.
+            let said = reported_lines(&eng.log_path, "hm_n")?;
+            ensure!(
+                said.len() == 1,
+                "{} (c): an index a rebuild cannot carry is ONE ERROR line, it is {said:?}",
+                case.id,
+            );
+            ensure!(
+                said[0].contains("ERROR") && said[0].contains("`n`"),
+                "{} (c): the line must be an ERROR naming the missing column: {:?}",
+                case.id,
+                said[0],
+            );
+            // (c) the rows are the new definition's oracle: the swap completed, degradation aside.
+            let got = rows(
+                &mut sc,
+                &format!("SELECT owner_id, total FROM {IM_VIEW} ORDER BY owner_id"),
+            )
+            .await?;
+            let want = rows(
+                &mut sc,
+                "SELECT owner_id, SUM(amount) FROM items GROUP BY owner_id ORDER BY owner_id",
+            )
+            .await?;
+            ensure!(
+                got == want,
+                "{} (c): the view does not match its oracle after the swap: {got:?} vs {want:?}",
+                case.id,
+            );
+            eng.stop().await
+        },
+    );
+}
+
+/// A definition may carry a broken index line: the view is accepted, it runs, and the RECONCILER —
+/// not the parser — writes the ERROR, once when the declaration first appears and once again at
+/// EVERY start, and never on the periodic recheck (owner, 2026-12-04). The good declarations of the
+/// same definition are built all the same. `edge · MYF`
+/// (a) H1's script, then the definition gains a broken line (`i_ghost` over a column the view does
+/// not have) beside a good one (`i_late` over `n`); (b) corpus `B`; (c) the view is `ready` and
+/// serves its rows, `i_late` is built, `i_ghost` never reaches the table and is recorded with the
+/// column it misses, its ERROR is exactly one line, and the periodic pass that runs twice more adds
+/// none; after a start it is exactly one line again in the new log.
+#[test]
+fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
+    scenario(
+        "idx_a_broken_declaration_says_once_then_again_at_every_start",
+        |ctx| async move {
+            let case = im_case("lvt_im_broken", &[IM_DECL]);
+            let (db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            check_myf(&mut eng, &mut sc, case, "source").await?;
+            let before = eng.snapshot();
+            // (a) the operator's edit: one good line and one broken one, in the same definition.
+            append_statement(
+                &mut sc,
+                IM_VIEW,
+                "CREATE INDEX i_ghost ON item_totals (ghost)",
+            )
+            .await?;
+            append_statement(&mut sc, IM_VIEW, "CREATE INDEX i_late ON item_totals (n)").await?;
+            // (c) the good half is built; the view keeps running.
+            let got = myf_wait_idx(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                &["i_total", "i_late"],
+                t_ready(),
+            )
+            .await?;
+            ensure!(
+                !got.iter().any(|(n, ..)| n == "i_ghost"),
+                "{} (c): the broken declaration reached the table: {got:?}",
+                case.id,
+            );
+            settle(
+                &mut eng,
+                &mut sc,
+                case.id,
+                IM_VIEW,
+                "source",
+                "ready",
+                t_ready(),
+            )
+            .await?;
+            // (c) the record names it and the column it misses.
+            let deadline = std::time::Instant::now() + t_ready();
+            let rec = loop {
+                eng.check_alive()?;
+                let rec = failed_record(&mut sc, IM_VIEW, "source").await?;
+                if rec.iter().any(|f| f.index == "i_ghost") {
+                    break rec;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): the broken declaration was never recorded in \
+                     `_lazyview_state.failed_indexes`: {rec:?}",
+                    case.id,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            let ghost = rec.iter().find(|f| f.index == "i_ghost").unwrap();
+            ensure!(
+                ghost.reason.contains("ghost"),
+                "{} (c): the record of `i_ghost` must name the column it misses: {:?}",
+                case.id,
+                ghost,
+            );
+            // (c) ONE ERROR for it, and the periodic pass adds none: it is witnessed as having run
+            // (two more reads of the target), not as having had time.
+            ensure!(
+                failed_error_lines(&eng.log_path, "i_ghost")? == 1,
+                "{} (c): the broken declaration is ONE ERROR when it appears: {:?}",
+                case.id,
+                reported_lines(&eng.log_path, "i_ghost")?,
+            );
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads >= base + 2 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): the periodic pass did not run twice more to be measured against",
+                    case.id,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            ensure!(
+                failed_error_lines(&eng.log_path, "i_ghost")? == 1,
+                "{} (c): the periodic recheck re-logged the broken declaration: {:?}",
+                case.id,
+                reported_lines(&eng.log_path, "i_ghost")?,
+            );
+            // (c) the rebuild the good declaration never needed: still no rebuild of this view.
+            ensure!(
+                eng.snapshot().since(&before).full_rebuilds == 0,
+                "{} (c): a broken index line rebuilt its view",
+                case.id,
+            );
+            // (c) every start says it again — once.
+            eng.stop().await?;
+            let mut eng = ctx.start_engine(&db, &[])?;
+            ensure!(
+                failed_error_lines(&eng.log_path, "i_ghost")? == 1,
+                "{} (c): the start said the broken declaration {} times: {:?}",
+                case.id,
+                failed_error_lines(&eng.log_path, "i_ghost")?,
+                reported_lines(&eng.log_path, "i_ghost")?,
+            );
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads >= base + 2 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): the periodic pass after the start did not run",
+                    case.id,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            ensure!(
+                failed_error_lines(&eng.log_path, "i_ghost")? == 1,
+                "{} (c): the recheck after the start added to the broken declaration's ERROR: {:?}",
+                case.id,
+                reported_lines(&eng.log_path, "i_ghost")?,
+            );
+            eng.stop().await
+        },
+    );
+}
+
+/// The bound the owner put on the periodic pass (2026-12-04): ONE catalog read per TARGET per
+/// recheck period, covering every view routed at it — "once per index set per table per cycle" is
+/// the promise, and a view added to a target adds work to that one read and no read of its own. The
+/// counter is the engine's own (`index_catalog_reads`), counted per round trip: `performance_schema`
+/// is off on these servers, so the engine is the only witness. `edge · MYF`
+/// (a) three views, each with one declaration, all on the same target; (b) corpus `B`; (c) once the
+/// three are converged, the reads of that target over the periods that pass are the number of
+/// periods — not three times it.
+#[test]
+fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
+    scenario(
+        "idx_the_recheck_asks_a_target_once_per_period_not_once_per_view",
+        |ctx| async move {
+            let src = ctx.new_db("lvt_im_reads").await?;
+            let mut c = src.conn().await?;
+            exec_all(&mut c, B).await?;
+            ensure_lazyview_table(&mut c).await?;
+            let views: [(&str, &str, &str, &str); 3] = [
+                ("item_totals", SEL_TOTALS, IM_DECL, "i_total"),
+                (
+                    "entity_names",
+                    SEL_NAMES,
+                    "CREATE INDEX i_name ON entity_names (name)",
+                    "i_name",
+                ),
+                (
+                    "item_lines",
+                    SEL_LINKS,
+                    "CREATE INDEX i_amount ON item_lines (amount)",
+                    "i_amount",
+                ),
+            ];
+            let mut specs = Vec::new();
+            for &(name, select, decl, _) in views.iter() {
+                let mut s = ViewSpec::new(name, Kind::Incremental, select);
+                s.definition = script(name, select, &[decl]);
+                specs.push(s);
+            }
+            add_views(&mut c, &specs).await?;
+            let mut eng = ctx.start_engine(&src, &[])?;
+            for &(name, _, _, idx) in views.iter() {
+                settle(
+                    &mut eng,
+                    &mut c,
+                    "IM-reads",
+                    name,
+                    "source",
+                    "ready",
+                    t_ready(),
+                )
+                .await?;
+                myf_wait_idx(&mut eng, &mut c, "IM-reads", name, &[idx], t_ready()).await?;
+            }
+            // Steady state: all three are converged, so the only thing left for the pass to do is
+            // the periodic read of the target they share. Wait for two periods' worth of reads and
+            // compare them with the periods that really passed — three views would pay three reads
+            // each if the pass asked per view.
+            const RECHECK: Duration = Duration::from_secs(8);
+            let t0 = std::time::Instant::now();
+            let base = eng.snapshot().index_catalog_reads;
+            loop {
+                eng.check_alive()?;
+                let delta = eng.snapshot().index_catalog_reads - base;
+                let secs = t0.elapsed().as_secs();
+                ensure!(
+                    secs <= (RECHECK.as_secs() * 6 + 60),
+                    "IM-reads (c): the periodic pass asked this target {delta} times and stopped: \
+                     no read in the last {secs}s — the recheck must keep running on its period"
+                );
+                if delta >= 2 {
+                    let rounds = secs / RECHECK.as_secs() + 1;
+                    ensure!(
+                        delta <= rounds + 1,
+                        "IM-reads (c): {delta} catalog reads of ONE target while {rounds} recheck \
+                         periods passed: the periodic pass asks a target, whatever number of views \
+                         it carries (three views would pay about {} reads)",
+                        rounds * 3,
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            eng.stop().await
         },
     );
 }

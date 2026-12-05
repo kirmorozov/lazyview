@@ -560,6 +560,9 @@ impl Engine {
                     // What the view's tables do not carry yet: the shared list, so a flush costs a
                     // reference count, never a copy (see [`Slot::decl_owed`]).
                     pending_indexes: s.decl_owed.clone(),
+                    // What the engine built here itself (kind 2): the list that tells its indexes
+                    // from the operator's, handed over by reference like the other two.
+                    built_indexes: s.built.clone(),
                     // And what their own primary key already serves (see [`Slot::covered_keys`]):
                     // the same hand-over, and the reason a satisfied declaration is never pending.
                     covered_keys: s.covered_keys.clone(),
@@ -973,6 +976,7 @@ pub(super) mod tests {
                 rebuild_served,
                 failed_indexes: Vec::new(),
                 pending_indexes: Vec::new(),
+                built_indexes: Vec::new(),
             }
         }
         fn rows(v: &[((&str, &str), u64, u64)]) -> HashMap<(String, String), meta::StateRow> {
