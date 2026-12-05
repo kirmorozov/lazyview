@@ -500,9 +500,12 @@ impl Engine {
                     .or(s.next.as_ref().map(|n| &n.plan))
                     .or(s.last_plan.as_ref());
                 let mode = plan.map(|p| mode_name(p).0).unwrap_or("unknown");
-                let (tally, pending, cached) = match s.live.as_mut() {
+                let (tally, pending, cached, budget_events) = match s.live.as_mut() {
                     Some(l) => {
                         let mut t = std::mem::take(&mut l.dirty.tally);
+                        // The cascade cache's budget decisions since the last flush (R-01): a
+                        // u64 take on the same buffer the tally is taken from, reported below.
+                        let budget_events = std::mem::take(&mut l.dirty.cascade_budget_events);
                         // Rows the core's consumer skipped are not counted by `feed_rows`
                         // (that is executor (b)'s path): lift them into the engine's counter
                         // as this tally takes them.
@@ -521,11 +524,13 @@ impl Engine {
                                 .iter()
                                 .map(|r| r.rows.len() as u64)
                                 .sum(),
+                            budget_events,
                         )
                     }
                     None => Default::default(),
                 };
                 crate::metrics::Metrics::add(&self.metrics.cascade_rows, tally.cascade_rows);
+                crate::metrics::Metrics::add(&self.metrics.cascade_budget_events, budget_events);
                 // Freshness (review O-01): a view left with nothing buffered has applied every
                 // change it was handed, so its stamp is the head it was fed to — one `u64` store
                 // per flush per view, never per event. A view with work kept, a build in flight,
@@ -570,6 +575,17 @@ impl Engine {
                 }
             })
             .collect();
+        // The cascade cache's kept bytes (R-01, budget PR M4): the counter the call sites of
+        // `crate::accumulate` maintain, so this is one integer read per live version per flush
+        // — no map walk, nothing per event. The gauge sums over views; the budget each cache is
+        // held to is `Config::mem.cascade_hold_bytes`.
+        let cascade_held = self
+            .slots
+            .iter()
+            .filter_map(|s| s.live.as_ref())
+            .map(|l| l.dirty.cache_bytes)
+            .sum();
+        crate::metrics::Metrics::set(&self.metrics.gauges.cascade_bytes_held, cascade_held);
         self.stats_tx.send(views);
     }
 

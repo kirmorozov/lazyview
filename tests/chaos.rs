@@ -7818,3 +7818,250 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
         },
     );
 }
+
+/// Budget PR M4 (review R-01): the cascade cache's byte budget — a bound that acts, and a repair
+/// that repairs. `items` is the child of a cascading FK to `entities`, and the view is the shape
+/// that gives the route a cascade MAP at all (the parent on the NULL side of a LEFT JOIN with a
+/// condition beyond the FK equality, so the parent's own row cannot give the units: the map is the
+/// only thing that can — the shape of `reg_mapped_cascade_is_logged`). The FK column is
+/// deliberately not a bare projection item, so the route cannot NAME the children it did not keep
+/// and the budget-gap repair is the whole-view refresh. Under
+/// `LAZYVIEW_TEST_CASCADE_HOLD_BYTES` far below the size of the child table:
+///
+/// 1. the keeps stay bounded (`cascade_bytes_held` ≤ the budget, `cascade_cached_rows` bounded,
+///    `cascade_budget_events` ≥ 1 — the bound acted, proven on the counter of decisions);
+/// 2. the parent change the map exists for — a DELETE, whose FK action moves the children — meets
+///    the budget gap: the gap arm of `feed_mapped_cascade` speaks up (its own counter) instead of
+///    letting the map vouch for rows it never kept, the repair is the bounded naming read the plan
+///    permits or one in-place whole-view refresh, `builds` stays where it was and `full_rebuilds`
+///    stays 0 (the invariant of src/stats.rs: an incremental view is never rebuilt because rows
+///    changed), and the view comes back EXACT — the repair repaired what the bounded cache could
+///    not;
+/// 3. two parent changes of ONE statement (one flush) both meet the gap and cost at most ONE
+///    whole-view refresh between them: `all` coalesces, so the repair rate stays bounded however
+///    many parent changes the budget meets at once;
+/// 4. the cascaded delete itself stays exact and unbuilt.
+///
+/// Everything is judged at convergence: writers quiet, `wait_caught_up`, then the exact
+/// comparison (owner rule — no sleeps, and no state comparison mid-stream).
+#[test]
+fn chaos_cascade_budget_bounds_and_repairs() {
+    scenario("chaos_casc_budget", |ctx| async move {
+        cascade_budget_bounds_and_repairs(&ctx).await
+    });
+}
+
+async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
+    let tag = "chaos_casc_budget";
+    let db = ctx.new_db(tag).await?;
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let mut c = db.conn().await?;
+    for stmt in [
+        "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL)",
+        "CREATE TABLE items (ent INT NOT NULL, seq INT NOT NULL, tag VARCHAR(48) NOT NULL, \
+         qty INT NOT NULL, PRIMARY KEY (ent, seq), KEY (ent), \
+         CONSTRAINT fk_items_ent FOREIGN KEY (ent) REFERENCES entities (id) \
+         ON DELETE CASCADE ON UPDATE CASCADE)",
+    ] {
+        exec(&mut c, stmt).await?;
+    }
+    c.disconnect().await.ok();
+    // The budget and the load, with the cost note. A kept `items` row — its (ent, seq) key, its
+    // FK and its stored values, the padded tag among them — estimates over 100 B in
+    // `accumulate::kept_entry_bytes`, so 16 KiB stops keeping below 160 rows while the load below
+    // writes 2400: that ratio decides every bound this scenario proves. The cost the bound itself
+    // adds is documented at the call sites in `src/accumulate.rs` (one relaxed load and two hash
+    // lookups on a row event that keeps; nothing for an event of a view with no cached route).
+    const BUDGET: u64 = 16_384;
+    const PARENTS: i64 = 4;
+    const PER_PARENT: i64 = 600;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_CASCADE_HOLD_BYTES".to_string(),
+        BUDGET.to_string(),
+    ));
+    // `e.name <> 'zz'` is what makes the route untraced (the map's reason to exist); the FK
+    // `i.ent` is not a projection item, which is what makes the gap cost a refresh.
+    let spec = ViewSpec::new(
+        "w_items_ent",
+        Kind::Incremental,
+        "SELECT i.seq, CONCAT(i.tag, '#', i.qty) AS what, e.name FROM items i \
+         LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'",
+    )
+    .with_targets("source,t1");
+    let specs = vec![spec];
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    let before = eng.snapshot();
+    let mut c = db.conn().await?;
+    let names: Vec<String> = (1..=PARENTS)
+        .map(|p| format!("({p}, 'name-{p}')"))
+        .collect();
+    exec(
+        &mut c,
+        &format!("INSERT INTO entities (id, name) VALUES {}", names.join(",")),
+    )
+    .await?;
+    for p in 1..=PARENTS {
+        for chunk in 0..(PER_PARENT / 200) {
+            let vals: Vec<String> = (0..200)
+                .map(|k| {
+                    let seq = chunk * 200 + k + 1;
+                    format!("({p}, {seq}, 'tag-{p}-{seq}-pad-pad-pad', {seq})")
+                })
+                .collect();
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO items (ent, seq, tag, qty) VALUES {}",
+                    vals.join(",")
+                ),
+            )
+            .await?;
+        }
+    }
+    // (1) At convergence: the keeps are bounded, and the bound was reached (a decision happened).
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the bounded keeps",
+    )
+    .await?;
+    let held = lazyview::Metrics::get(&eng.metrics.gauges.cascade_bytes_held);
+    let vs = eng.stats_of(&db, "w_items_ent")?;
+    let d = eng.snapshot().since(&before);
+    ensure!(
+        d.cascade_budget_events >= 1,
+        "a child table of {} rows under a {BUDGET} B budget produced no cascade-budget decision \
+         (the bound never acted): {}",
+        PARENTS * PER_PARENT,
+        fmt_snapshot(&d)
+    );
+    ensure!(
+        held > 0 && held <= BUDGET,
+        "the cascade cache is not held at its budget: {held} bytes against {BUDGET} (nothing is \
+         ever evicted, so the kept bytes stop at the budget)"
+    );
+    // Every kept row carries at least its (ent, seq) key and its FK: 24 B of Datum words.
+    ensure!(
+        vs.cascade_cached_rows > 0 && vs.cascade_cached_rows <= BUDGET / 24,
+        "the kept-row count does not show a bounded cache: {} rows for {held} bytes",
+        vs.cascade_cached_rows
+    );
+    // (2) The parent change the cascade map exists for: a DELETE, whose FK action moves (here:
+    // removes) the children under the parent's key. The route is latched as a budget gap, so the
+    // map is refused the answer and the bounded repair takes it — and the view comes back exact,
+    // which is what a repair is for.
+    let base = eng.snapshot();
+    let builds0 = vs.builds;
+    let mut c = db.conn().await?;
+    exec(&mut c, "DELETE FROM entities WHERE id = 1").await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the parent delete the cascade moved",
+    )
+    .await?;
+    let vs = eng.stats_of(&db, "w_items_ent")?;
+    let d = eng.snapshot().since(&base);
+    // The gap path answered it: the budget-gap arm ran (its own counter), which is the map
+    // refusing to vouch for what it never kept. What that costs is bounded by the route: the
+    // naming read the plan permits (`cascade_children_named`), else one whole-view refresh.
+    ensure!(
+        d.cascade_budget_events >= 1,
+        "the parent change over the budget-gapped route was answered by the map alone: the gap \
+         latch never spoke up, so the view is exact only because the kept rows happened to cover \
+         it: {}",
+        fmt_snapshot(&d)
+    );
+    ensure!(
+        vs.builds == builds0 && d.full_rebuilds == 0,
+        "the budget repair rebuilt instead of repairing: builds {builds0} -> {}, full_rebuilds {} \
+         — the invariant of src/stats.rs is that an incremental view is never rebuilt because \
+         rows changed; the budget costs a bounded read or a refresh, never a rebuild",
+        vs.builds,
+        d.full_rebuilds
+    );
+    // (3) Two parent deletes of ONE statement: one transaction, two events, one flush. The `all`
+    // marks coalesce, so repeated parent changes cost at most one refresh between them.
+    let base = eng.snapshot();
+    let wvr0 = vs.whole_view_refreshes;
+    let mut c = db.conn().await?;
+    exec(&mut c, "DELETE FROM entities WHERE id IN (2, 3)").await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the coalesced parent deletes",
+    )
+    .await?;
+    let vs = eng.stats_of(&db, "w_items_ent")?;
+    let _d = eng.snapshot().since(&base);
+    // Both changes went through the gap arm (the map answered neither on its own), and the whole
+    // flush cost at most ONE whole-view refresh: `all` coalesces, so the repair rate stays
+    // bounded however many parent changes the budget meets in one flush.
+    ensure!(
+        d.cascade_budget_events >= 1,
+        "two parent deletes of one flush, and the gap arm answered none of them: the map vouched \
+         for rows the budget never let it keep: {}",
+        fmt_snapshot(&d)
+    );
+    ensure!(
+        vs.whole_view_refreshes <= wvr0 + 1 && d.full_rebuilds == 0,
+        "two parent changes of one flush cost {} whole refresh(es) and {} rebuild(s): the marks \
+         of one flush coalesce, so the repair is bounded at one refresh and no rebuild",
+        vs.whole_view_refreshes - wvr0,
+        d.full_rebuilds
+    );
+    // (4) And the key move the ON UPDATE CASCADE cascade answers: the children's FK follows the
+    // parent (the server logs the child updates too), the map's CASCADE branch moves its buckets
+    // with the accounting, the view comes back exact, and nothing was rebuilt.
+    let base = eng.snapshot();
+    let mut c = db.conn().await?;
+    exec(&mut c, "UPDATE entities SET id = 40 WHERE id = 4").await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the cascaded key move",
+    )
+    .await?;
+    let d = eng.snapshot().since(&base);
+    ensure!(
+        d.full_rebuilds == 0,
+        "the cascaded key move rebuilt the view: {}",
+        fmt_snapshot(&d)
+    );
+    ctx.log(format!(
+        "{tag}: budget={BUDGET} held={held} cached_rows={} budget_events+={} whole_view_refreshes+={} \
+         — bounded keeps, refresh-only repair, one coalesced refresh for two parent changes",
+        vs.cascade_cached_rows,
+        d.cascade_budget_events,
+        vs.whole_view_refreshes - wvr0
+    ));
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}

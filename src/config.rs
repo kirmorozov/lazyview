@@ -244,11 +244,16 @@ pub struct Config {
     /// the budget the total gave it (see `Engine::build_budget_action`: past it an attempt is
     /// dropped and the shared binlog reader keeps reading).
     pub test_lag_build_hold_bytes: Option<usize>,
+    /// Test hook `LAZYVIEW_TEST_CASCADE_HOLD_BYTES=<bytes>`: the byte budget of the in-memory
+    /// cascade cache (`crate::cascade`, the kept child rows; the bound acts at the put/child/
+    /// parent call sites of `crate::accumulate`) instead of the budget the total gave it, so a
+    /// test can run that cache far below the size of the child table it keeps rows for.
+    pub test_cascade_hold_bytes: Option<usize>,
     /// The engine's byte budgets — the read-ahead queue, the build hold, the XA hold, the lag
-    /// hold and the dedup core — derived once at startup from `LAZYVIEW_MEMORY_BUDGET_BYTES`,
-    /// the container's cgroup limit, or the historical constants (the rule and the order in
-    /// [`crate::mem`], review R-01 / N-06). The two hooks above override the field they name;
-    /// everything else the engine reads for a byte budget is this.
+    /// hold, the dedup core and the cascade cache — derived once at startup from
+    /// `LAZYVIEW_MEMORY_BUDGET_BYTES`, the container's cgroup limit, or the historical constants
+    /// (the rule and the order in [`crate::mem`], review R-01 / N-06). The hooks above override
+    /// the field they name; everything else the engine reads for a byte budget is this.
     pub mem: crate::mem::MemoryBudget,
     /// `LAZYVIEW_LAG_OVER_BUDGET=pause|drop_refresh` (default `pause`): the bound that acts on the
     /// keys kept for a target that is behind — `pause` holds them to the target's own share of the
@@ -658,6 +663,8 @@ impl Config {
             Some(num("LAZYVIEW_TEST_LAG_TARGET_BYTES", 0)? as usize).filter(|&n| n > 0);
         let test_lag_build_hold_bytes =
             Some(num("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", 0)? as usize).filter(|&b| b > 0);
+        let test_cascade_hold_bytes =
+            Some(num("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", 0)? as usize).filter(|&b| b > 0);
         let mut mem = crate::mem::MemoryBudget::resolve_with(
             explicit_total,
             &crate::mem::CgroupPaths::default(),
@@ -666,6 +673,9 @@ impl Config {
         // A test that shrinks one buffer below what the total gives it still can (the hooks).
         if let Some(b) = test_build_hold_bytes {
             mem.build_hold_bytes = b;
+        }
+        if let Some(b) = test_cascade_hold_bytes {
+            mem.cascade_hold_bytes = b;
         }
         if let Some(b) = test_lag_hold_bytes {
             mem.lag_hold_bytes = b;
@@ -712,6 +722,7 @@ impl Config {
             test_lag_hold_bytes,
             test_lag_target_bytes,
             test_lag_build_hold_bytes,
+            test_cascade_hold_bytes,
             mem,
             lag_over_budget,
             lag_hold_max,
