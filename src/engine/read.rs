@@ -150,16 +150,32 @@ impl Engine {
         // cadence: one stalled MariaDB run measured 680 statements and WARN lines a second for a
         // position that had no chance. `read_asked` says whether this turn sent anything, so the
         // caller logs one WARN per window instead of one per turn.
-        if let Some((held, _)) = &self.read_hold {
+        if let Some((held, until)) = &self.read_hold {
             if held == target {
-                self.read_asked = false;
-                let role = self
-                    .read_role
-                    .as_ref()
-                    .expect("read barrier asked without a read endpoint");
-                return Err(lag_error(&role.endpoint, target, role.bound_ms).context(
-                    "its wait failed less than one batch window ago (no statement sent)",
-                ));
+                let now = Instant::now();
+                if now >= *until {
+                    // The window is over: the reader has had it to apply in, so the question is
+                    // worth asking again — and it has to be asked, or a position refused once is
+                    // never asked a second time and the run stalls in front of a reader that
+                    // caught up long ago.
+                    self.read_hold = None;
+                } else {
+                    self.read_asked = false;
+                    let role = self
+                        .read_role
+                        .as_ref()
+                        .expect("read barrier asked without a read endpoint");
+                    let e = Err(lag_error(&role.endpoint, target, role.bound_ms).context(
+                        "its wait failed less than one batch window ago (no statement sent)",
+                    ));
+                    // The caller retries a failed attempt at once, and a turn that asks nothing
+                    // returns in microseconds: held turns have to cost the window they stand in
+                    // for, or the loop turns over a position that cannot be answered at a
+                    // sub-millisecond cadence (one stalled run: 319,127 lines and no statement in
+                    // 400 s). A waited ask costs the bound the same way; it costs the server too.
+                    tokio::time::sleep(until.saturating_duration_since(now)).await;
+                    return e;
+                }
             }
         }
         let (endpoint, ceil_s, bound_ms) = {
