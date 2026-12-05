@@ -5984,6 +5984,8 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
     let deadline = Instant::now() + BOUND;
     let mut why = "its row counters moved";
     let mut last_inflight;
+    let mut last_saved: Option<lazyview::binlog::Position> = None;
+    let mut rest_rows;
     loop {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let s = a.scrape().await?;
@@ -5996,7 +5998,10 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
         // The floor claim, read fresh every step on the off arm; the on arm is #581's predicate
         // exactly and ignores it.
         let saved_reached_head = if off_leg {
-            saved_row(db).await?.0 >= head
+            let p = saved_row(db).await?.0;
+            let reached = p >= head;
+            last_saved = Some(p);
+            reached
         } else {
             true
         };
@@ -6010,7 +6015,26 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
         ) {
             RestStep::Rest => {
                 still += 1;
+                rest_rows = now;
                 if still >= 3 {
+                    // #587: the proof's own witnesses, on the real stderr (the pattern
+                    // `skip_scenario` proves survives the harness capture), so a *passing* leg
+                    // shows in the CI log which arm ran and what it measured — the deputy's
+                    // ruling on the report: evidence, not a green line.
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{}",
+                        rest_evidence_line(
+                            what,
+                            off_leg,
+                            &s,
+                            &head,
+                            last_saved.as_ref(),
+                            inflight,
+                            rest_rows
+                        )
+                    );
                     return Ok(s);
                 }
             }
@@ -6032,6 +6056,65 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
             a.log_tail(15)
         );
     }
+}
+
+/// The one line [`wait_at_rest`] writes to the real stderr when it declares rest (#587): the
+/// witnesses the arm that ran actually measured. Real stderr because the harness captures a
+/// passing test's stdout (`skip_scenario`'s SKIP lines ride the same path); a green leg must
+/// still show *why* it is green — which arm ran, what the scrape carried, and the floor claim
+/// the off arm rested on. `pool samples` counts `lazyview_supervisor_inflight{pool="write"}`:
+/// zero on the off arm is the proof that the off arm ran on a scrape with no write pool at all,
+/// and `Some(0)` on the on arm is #581's tightening, visible where it is measurable.
+fn rest_evidence_line(
+    what: &str,
+    off_leg: bool,
+    s: &Scraped,
+    head: &lazyview::binlog::Position,
+    saved: Option<&lazyview::binlog::Position>,
+    inflight: Option<u64>,
+    rows: u64,
+) -> String {
+    let pool = s
+        .samples
+        .iter()
+        .filter(|x| x.name == "lazyview_supervisor_inflight" && x.label("pool") == Some("write"))
+        .count();
+    let held = s
+        .samples
+        .iter()
+        .find(|x| x.name == "lazyview_lag_bytes_held" || x.name == "lag_bytes_held")
+        .map_or_else(|| "<absent>".to_string(), |x| x.value.to_string());
+    let building = s
+        .samples
+        .iter()
+        .find(|x| x.name == "lazyview_views_building" || x.name == "views_building")
+        .map_or_else(|| "<absent>".to_string(), |x| x.value.to_string());
+    let pos = |p: &lazyview::binlog::Position| format!("{}:{}", p.file, p.pos);
+    let (arm, claim) = if off_leg {
+        (
+            "off",
+            format!(
+                "the floor claim: saved row {} >= head {} (read fresh every poll), and the holders \
+                 of the floor read lag_bytes_held={held}, views_building={building}",
+                saved.map_or_else(|| "<unread>".to_string(), pos),
+                pos(head),
+            ),
+        )
+    } else {
+        (
+            "on",
+            format!(
+                "the write-pool gauge: ops in flight Some({}) with lag_bytes_held={held}, \
+                 views_building={building} (#581's rule; the saved row is not consulted on this arm)",
+                inflight.unwrap_or(u64::MAX)
+            ),
+        )
+    };
+    format!(
+        "REST-EVIDENCE [{what}] supervisor {arm}: rest after 3 consecutive scrapes — {claim}; \
+         row counters still at {rows}; pool samples in the scrape \
+         (lazyview_supervisor_inflight pool=write): {pool}"
+    )
 }
 
 /// The leg's supervisor mode, as the harness and the engines it spawns agree on it:
