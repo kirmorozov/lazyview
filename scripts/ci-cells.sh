@@ -269,7 +269,7 @@ src/lib.rs                               base lts
 # read_endpoint (PR G2) is `cluster` alone, not `cells cluster` like the two rows above it: every
 # case of that binary -- the anti-vacuity one included, which asserts that a reader the run was *not*
 # pointed at answers no connection of the schema -- needs a second server present, so on one server
-# in a cell all twelve skip and the no-allowlist guard fails the shard (measured in run 47514061057:
+# in a cell eight of the ten skip and the no-allowlist guard fails the shard (measured in run 47514061057:
 # the mysql group D, the mariadb group D and its advisory twin, each red at "skip guard (no SKIP, no
 # ignored tests)" over `SKIP read_endpoint_*` lines). A case added there without a route of its own
 # lands in `cluster`, where the anti-vacuity loop of the cluster legs has to see it run: the answer CI
