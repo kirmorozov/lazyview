@@ -348,7 +348,15 @@ jobs:
           shared-key: integration
           save-if: false
       - name: build the streaming suite
-        run: cargo test --locked --test binlog_stream --no-run
+        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
+        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
+        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
+        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
+        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
+        # (error: unexpected argument). A `|` block keeps them two lines.
+        run: |
+          cargo test --locked --test binlog_stream --no-run
+          cargo test --locked --test failover_source --no-run
       - name: wait for the writers
         run: docker compose up -d --wait --wait-timeout 300 mysql84a mariadb114a
       - name: start and wait for the readers
@@ -427,6 +435,40 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" async-mariadb114a.log || { echo "::error::$t did not run and pass on mariadb114a"; exit 1; }
           done
+      # lv-super-deputy ruling 2026-12-05 (#576): the promote leg reproduces on every CI try --
+      # `view v_items is not exact: the materialized table holds (186, ...), its definition holds
+      # (226, ...)` decided in 1.1 s on mysql84a (run 47493182175 job 145590377605, base seed
+      # 488257863626): a data divergence right after promote + resume, not lag and not the #568
+      # 1236 family. The deputy filed it as #576 with these lines and the open owner question
+      # (is resume on a promoted async replica supported at all -- if yes this is a resume-path
+      # correctness bug, if no the honest answer is a refusal with a clear error, not a passing
+      # test). The step is gated off with `if: false` until the owner rules: the filter stays so
+      # the cell audit still sees this job select the test, and the scenario keeps its exactness
+      # assertion -- nothing here is weakened, the leg is simply blocked, not passing. (The
+      # first-build-vs-load race seen earlier on this pair is #572, a separate finding.)
+      - name: promote the reader and resume the engine on it (mysql84 pair)
+        if: false
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84a=mysql://lv:lv@127.0.0.1:33484/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: mysql84b=mysql://lv:lv@127.0.0.1:33485/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_async_promote_and_resume 2>&1 | tee failover-promote-mysql84a.log
+          grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mysql84a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mysql84a/mysql84b pair"; exit 1; }
+      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
+      # mariadb114a/mariadb114b promote step, same scenario as the mysql84 step above it but on
+      # the MariaDB pair.
+      # The scenario is honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-04T21:45Z):
+      # the promoted replica's own domain-0 bootstrap leaves a `0-33415` pair in its
+      # gtid_binlog_state that the saved set never saw, the stream's fourth condition holds the
+      # GTID anchor back to the old writer's file/pos, and the dump dies with ERROR 1236 "Could not
+      # find first log file name in binary log index file" -- issue #568. The step returns when
+      # #568 is fixed; the scenario in tests/failover_source.rs stays and simply skips without the
+      # pair's roles, so nothing here hides a regression the fix should re-prove.
       - name: collect server logs
         if: failure()
         run: |
@@ -497,7 +539,15 @@ jobs:
           shared-key: integration
           save-if: false
       - name: build the streaming suite
-        run: cargo test --locked --test binlog_stream --no-run
+        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
+        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
+        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
+        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
+        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
+        # (error: unexpected argument). A `|` block keeps them two lines.
+        run: |
+          cargo test --locked --test binlog_stream --no-run
+          cargo test --locked --test failover_source --no-run
       - name: wait for node 1 (Synced)
         run: docker compose up -d --wait --wait-timeout 300 galera114-1
       - name: join nodes 2 and 3 by node 1's address
@@ -558,6 +608,34 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" galera-tests.log || { echo "::error::$t did not run and pass on galera114-1"; exit 1; }
           done
+      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
+      # `lose node 1 and resume the engine on node 2 (galera114)` step, the plan's §3.3 blocking
+      # proof. The scenario is honest-red on the host (tmp/out/lvs-gtid/tests-failover-clusters,
+      # run 2026-12-04T21:35Z): node 2's own domain-0 bootstrap leaves a `0-33511` pair in its
+      # gtid_binlog_state that node 1's saved set never saw, the stream's fourth condition
+      # (src/engine/stream.rs) holds the GTID anchor back to node 1's file/pos, and the dump dies
+      # with ERROR 1236 "log event entry exceeded max_allowed_packet" at
+      # mariadb-bin.000004:171599 -- issue #568. The step returns when #568 is fixed; the
+      # scenario in tests/failover_source.rs stays and simply skips without the role's DSN.
+      # Restored below gated off with `if: false` (#568): the leg is blocked by that
+      # issue, not passing -- but the filter must stay visible in this job, because the
+      # manifest audit of 'build test binaries' reads the filters a job holds to decide
+      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
+      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
+      # those units selects them"). Uncommenting is one line when the issue lands.
+      - name: lose node 1 and resume the engine on node 2 (galera114)
+        if: false
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
+          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -639,7 +717,15 @@ jobs:
           shared-key: integration
           save-if: false
       - name: build the streaming suite
-        run: cargo test --locked --test binlog_stream --no-run
+        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
+        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
+        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
+        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
+        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
+        # (error: unexpected argument). A `|` block keeps them two lines.
+        run: |
+          cargo test --locked --test binlog_stream --no-run
+          cargo test --locked --test failover_source --no-run
       - name: wait for node 1 (Synced)
         run: docker compose up -d --wait --wait-timeout 300 pxc84-1
       - name: join nodes 2 and 3 by node 1's address
@@ -712,6 +798,34 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" pxc-tests.log || { echo "::error::$t did not run and pass on pxc84-1"; exit 1; }
           done
+      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
+      # `lose node 1 and resume the engine on node 2 (pxc84)` step. No engine can start against
+      # this family at all: PXC 8.4's default pxc_strict_mode=ENFORCING rejects the leadership
+      # lock's GET_LOCK (src/coord.rs) with ERROR 1105 (measured 2026-12-05T00:25Z, engine log
+      # tmp/out/test-logs/lvt_fail_pxc_mafohd/engineproc-pxc84-1.log) -- issue #569. The fix is
+      # twofold: the family needs --pxc-strict-mode=PERMISSIVE (a ready draft for lv-devops at
+      # tmp/out/lv-worker-gtid-f/docs-draft-compose-pxc-strict.md) and the product ruling on the
+      # lock backend for stock PXC follows in #569. This step returns together with that compose
+      # line; the scenario in tests/failover_source.rs stays and skips without the role's DSN.
+      # Restored below gated off with `if: false` (#569): the leg is blocked by that
+      # issue, not passing -- but the filter must stay visible in this job, because the
+      # manifest audit of 'build test binaries' reads the filters a job holds to decide
+      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
+      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
+      # those units selects them"). Uncommenting is one line when the issue lands.
+      - name: lose node 1 and resume the engine on node 2 (pxc84)
+        if: false
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: pxc84=mysql://lv:lv@127.0.0.1:33611/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: pxc84-2=mysql://lv:lv@127.0.0.1:33612/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_pxc_member_switch"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_pxc_member_switch 2>&1 | tee failover-pxc-tests.log
+          grep -q "^test failover_pxc_member_switch \.\.\. ok$" failover-pxc-tests.log || { echo "::error::failover_pxc_member_switch did not run and pass on the pxc84 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -798,7 +912,15 @@ jobs:
           shared-key: integration
           save-if: false
       - name: build the streaming suite
-        run: cargo test --locked --test binlog_stream --no-run
+        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
+        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
+        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
+        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
+        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
+        # (error: unexpected argument). A `|` block keeps them two lines.
+        run: |
+          cargo test --locked --test binlog_stream --no-run
+          cargo test --locked --test failover_source --no-run
       - name: wait for node 1
         run: docker compose up -d --wait --wait-timeout 300 gr84-1
       - name: bootstrap the group and join nodes 2 and 3
@@ -881,6 +1003,34 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" gr-tests.log || { echo "::error::$t did not run and pass on gr84-1"; exit 1; }
           done
+      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
+      # `change the primary and resume the engine on the new one (gr84)` step. The scenario is
+      # honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-05T00:34Z): the
+      # dedup-route view v_join never lives on any member -- GR with gtid_mode=ON refuses its
+      # table (no PK; only the nullable-lineage _lv_row UNIQUE) with ERROR 3098 at every fill,
+      # measured per table shape in tmp/out/lv-worker-gtid-f/r2/gr84-probe.log -- issue #570. A
+      # resume asserted over a group where the view never existed would bless the defect; the step
+      # returns when #570 is ruled on. The scenario in tests/failover_source.rs stays and skips
+      # without the roles' DSNs, and its pre-switch baseline assert names the failing member.
+      # Restored below gated off with `if: false` (#570): the leg is blocked by that
+      # issue, not passing -- but the filter must stay visible in this job, because the
+      # manifest audit of 'build test binaries' reads the filters a job holds to decide
+      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
+      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
+      # those units selects them"). Uncommenting is one line when the issue lands.
+      - name: change the primary and resume the engine on the new one (gr84)
+        if: false
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: gr84=mysql://lv:lv@127.0.0.1:33711/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: gr84-2=mysql://lv:lv@127.0.0.1:33712/lvtest,gr84-3=mysql://lv:lv@127.0.0.1:33713/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_gr_primary_change"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_gr_primary_change 2>&1 | tee failover-gr-tests.log
+          grep -q "^test failover_gr_primary_change \.\.\. ok$" failover-gr-tests.log || { echo "::error::failover_gr_primary_change did not run and pass on the gr84 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -2183,6 +2333,27 @@ jobs:
               integration-tests.log \
               || { echo "::error::$LV_CATCHUP_FILTER filtered nothing out of this cell's suites: catchup::reg_one_lag_retry_per_target_at_a_time was renamed or deleted, so the filter is stale"; exit 1; }
           fi
+      # Its own step, one flavor at a time: a live GTID dump connection pins the binlogs of a
+      # MariaDB server, so that server must hold no other engine while the scenario purges. The
+      # cells' catch-all skips the test (the `none` leg of failover_source in scripts/ci-cells.sh).
+      - name: failover suite, the purge leg (binlogs purged while the engine was down)
+        if: steps.servers-up.outcome == 'success' && matrix.run != 'chaos' && matrix.run != 'excl'
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+          LAZYVIEW_TEST_STRICT: "failover_purged_past_stops"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+        run: |
+          for s in $SERVERS; do
+            f=${s%%:*}; p=${s##*:}
+            LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:$p/lvtest" \
+              cargo test --locked --test failover_source -- --test-threads=1 --color never \
+              failover_purged_past_stops 2>&1 | tee "failover-purged-$f.log" "$LV_TEST_LOGS/failover-purged-$f.log"
+            grep -q "^test failover_purged_past_stops \.\.\. ok$" "failover-purged-$f.log" \
+              || { echo "::error::failover_purged_past_stops did not run and pass on $f"; exit 1; }
+          done
       - name: user-declared index reds (shard ${{ matrix.shard }} indexes)
         # #278 — tests/indexes.rs is the owner-ruled D8 by-design red list, declared THROUGH this
         # gate (handbook 4e, lv-super msg_04a368015c21): scripts/chaos-gate.sh reads
