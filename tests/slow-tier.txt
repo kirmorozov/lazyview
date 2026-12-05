@@ -25,4 +25,3 @@ health            lag_grows_while_the_reader_is_held                          # 
 soak_widen        idle_widening_refreshes_only_the_kind_readers               # 35.7
 health            health_probe_transitions                                    # 32.6
 regressions       reg_down_target_keeps_its_keys                              # 32.4
-health            lag_idle_source_stays_zero                                  # 30.3
