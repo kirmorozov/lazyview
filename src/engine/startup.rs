@@ -166,7 +166,7 @@ pub(super) fn adopt_decision(
         ));
     }
     let saved = source::parse_set(flavor, saved_text);
-    let executed = source::consumed_state(flavor, &st).unwrap_or_default();
+    let executed = source::consumed_state(flavor, st).unwrap_or_default();
     let executed = source::parse_set(flavor, executed);
     if !mysql::gtid_subset(&saved, &executed) {
         let missing = source::render_set(flavor, &mysql::gtid_missing(&saved, &executed));
