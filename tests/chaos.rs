@@ -5313,6 +5313,24 @@ const TAKEOVER: Duration = Duration::from_secs(90);
 /// each connection on its own (`src/health/server.rs::admit`), and each one that was answered before
 /// the exit is a sample the harness owns no matter how fast the process then left.
 const WAKE_ARMS: usize = 4;
+/// How much of the woken instance's engine log a failure of this scenario prints. The 15 lines the
+/// #565 CI red carried were all the takeover's own fence lines: the write they were meant to judge
+/// had already scrolled out, and the report could not say which op moved a counter. A fenced instance
+/// logs its beats, the gate's holds, the takeover and every refused write, so the window this bar
+/// judges does not fit in 15 lines.
+const LOG_TAIL: usize = 120;
+/// The counters that name *what kind* of op moved the bars, kept apart so a red can tell "the fence
+/// killed one of ours" (`supervisor_zombie_kills`) from "we read the takeover at our own beat"
+/// (`leader_fenced`) and "a chunk went out after all" (`mv_rows_upserted`, `refresh_errors`) instead
+/// of leaving the reader of the report to guess. Read as maxima over the window, like the bars.
+const FENCE_COUNTERS: [&str; 6] = [
+    "mv_rows_upserted",
+    "supervisor_zombie_kills",
+    "refresh_errors",
+    "units_refreshed",
+    "leader_beat_failures",
+    "leader_fenced",
+];
 
 /// The fencing epoch of this schema's instance row — the witness that exactly one takeover happened
 /// (`coord::bump_epoch` runs once per takeover, and only on a takeover).
@@ -5915,13 +5933,24 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The holder at rest (#393): everything the source holds is applied *and* its row counters have
-/// stood still across three scrapes. Convergence, never a pause (`BOUND` bounds the wait, 20 ms is
-/// the polling step). The frozen-instance scenario compares an instance against its *own* counters,
-/// so the number it compares against has to be one the instance cannot legitimately move
-/// afterwards: a scrape taken while the writers hammer moves between the scrape and the `SIGSTOP`,
-/// and charges the holder — as a write made after its lock was gone — for work it was still entitled
-/// to do as the leader. That drift is what made #393 red; it is not a fencing verdict.
+/// The holder at rest (#393, #565): everything the source holds is applied, *no write op of the
+/// instance is running*, and its row counters have stood still across three scrapes. Convergence,
+/// never a pause (`BOUND` bounds the wait, 20 ms is the polling step). The frozen-instance scenario
+/// compares an instance against its *own* counters, so the number it compares against has to be one
+/// the instance cannot legitimately move afterwards: a scrape taken while the writers hammer moves
+/// between the scrape and the `SIGSTOP`, and charges the holder — as a write made after its lock was
+/// gone — for work it was still entitled to do as the leader. That drift is what made #393 red; it is
+/// not a fencing verdict.
+///
+/// Settled row counters alone do not say that (#565's mariadb130 red: one row and one statement above
+/// a baseline of a holder that looked at rest). A write op charges nothing while it reads the target
+/// and builds its diff — `read_old` moves `mv_queries` only (`src/mv.rs:1926`), the row counters come
+/// later, at `src/mv.rs:649` and `src/mv.rs:2198` — so an op that started just before the last settle
+/// scrape is invisible to it and lands its statements after the `SIGSTOP`, which is after the lease is
+/// another instance's. The supervisor's own gauge of the ops holding a permit on a target's write
+/// pool ([`Scraped::write_ops_in_flight`]) is what closes that window: it counts an op from before
+/// its first statement, and it is the same population the leadership fence walks to end the writes of
+/// a replaced instance.
 async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
     let head = {
         let mut c = db.conn().await?;
@@ -5941,7 +5970,8 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let s = a.scrape().await?;
         let now = s.counter("mv_rows_inserted") + s.counter("mv_rows_deleted");
-        if now == last {
+        let inflight = s.write_ops_in_flight();
+        if now == last && inflight == Some(0) {
             still += 1;
             if still >= 3 {
                 return Ok(s);
@@ -5952,7 +5982,11 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
         }
         ensure!(
             Instant::now() < deadline,
-            "the holder's row counters never settled {what} within {BOUND:?}; log tail:\n{}",
+            "the holder came to rest {} within {BOUND:?}: its row counters last read {now} and it \
+             still holds {} write op(s) on a target (None is a scrape without write pools, which is \
+             not a measurement); log tail:\n{}",
+            what,
+            inflight.map_or_else(|| "?".to_string(), |n| n.to_string()),
             a.log_tail(15)
         );
     }
@@ -5987,7 +6021,22 @@ struct Woken {
     /// Successful `/metrics` reads between the wake and the exit. Zero of them means the bar below
     /// was never measured, which the scenario reports as a failure rather than as a pass.
     samples: usize,
+    /// The highest total of the two row counters a write moves: `mv_rows_inserted` (charged after a
+    /// completed INSERT chunk, keyed chunks included — `mv_rows_upserted` is a subset of it, see
+    /// `src/mv.rs:652`) and `mv_rows_deleted` (charged from the delete *plan* before any statement,
+    /// `src/mv.rs:2198`). The baseline is the same total at rest; only its growth is a write. Read
+    /// repeatedly, because a process this side of the fence can die at any moment.
     rows: u64,
+    /// The three row counters apart, so a red says which one moved and therefore which statement
+    /// shape charged it.
+    inserted: u64,
+    deleted: u64,
+    /// `units_changed`: charged only after an op's whole chunk of statements completed
+    /// (`src/mv.rs:2273`), so it separates a completed write from one the fence cut in half.
+    units_changed: u64,
+    /// [`FENCE_COUNTERS`], as maxima over the window: the counters that say what kind of op moved the
+    /// bars (the zombie fence of one of our own ops, a failed refresh, a beat that read the takeover).
+    extra: Vec<(&'static str, u64)>,
     queries: u64,
     flushes: u64,
     rebuilds: u64,
@@ -6004,6 +6053,24 @@ impl Woken {
         self.rows = self
             .rows
             .max(s.counter("mv_rows_inserted") + s.counter("mv_rows_deleted"));
+        // The same numbers apart, so a red names the counter that moved: `mv_rows_inserted` is
+        // charged after a completed INSERT chunk (`src/mv.rs:650`, keyed chunks count the same rows
+        // into `mv_rows_upserted` as a subset, `src/mv.rs:652`), `mv_rows_deleted` is charged from the
+        // *plan* before any statement (`src/mv.rs:2198`), and `units_changed` only after an op's whole
+        // chunk of statements ran (`src/mv.rs:2273`). Their split is what tells a read apart from a
+        // write the fence cut in half.
+        self.inserted = self.inserted.max(s.counter("mv_rows_inserted"));
+        self.deleted = self.deleted.max(s.counter("mv_rows_deleted"));
+        self.units_changed = self.units_changed.max(s.counter("units_changed"));
+        // Max over the window of the counters that name the shape of the op (#565: a red that cannot
+        // say whether the fence killed the op or the op completed is not a report).
+        for name in FENCE_COUNTERS {
+            let v = s.counter(name);
+            match self.extra.iter_mut().find(|(n, _)| *n == name) {
+                Some(e) => e.1 = e.1.max(v),
+                None => self.extra.push((name, v)),
+            }
+        }
         self.queries = self.queries.max(s.counter("mv_queries"));
         self.flushes = self.flushes.max(s.counter("flushes"));
         self.rebuilds = self.rebuilds.max(s.counter("full_rebuilds"));
@@ -6026,29 +6093,117 @@ impl Woken {
 /// belongs to an instance with nothing left to apply.
 ///
 /// It holds only the counters a *write* moves, and that is the point. No statement that changes a
-/// target can be issued without moving `mv_rows_inserted` or `mv_rows_deleted`: `insert_rows` adds the
-/// chunk's length beside the statement itself (`src/mv.rs:562`), and
-/// `write_diff` adds the rows its diff *planned* to delete before it issues anything (`src/mv.rs:1847`,
-/// the plan built in `diff` at `src/mv.rs:1671`, `1761`, `1769`) — so a write that happened is in the
-/// counters even when its statement matched nothing in the table. `mv_queries` is deliberately not a
-/// bar: it counts statements against the target, and its sites include three reads *of* the target —
-/// `mv::read_old` (`src/mv.rs:1570`), the first statement of every write op (`src/supervisor.rs:1164`);
-/// `mv::target_units` (`src/mv.rs:1249`, no caller today); and the client's materialized read
-/// (`src/engine/read.rs:450`, the query path, which no scenario here takes). A replaced instance
-/// whose write op was admitted before its own beat found the takeover therefore issues that read
-/// on its way out and writes nothing: mysql97 seed 608035583973 (run 46069607081, job
-/// 140755328056, #420) stood at rows 261 and rebuilds 7 while statements went 7 to 9, with the
-/// fence refusing all four write ops the log names (`write failed: target source: fenced: ...`).
-/// The property is *writes nothing*; the
-/// statement count is evidence, never the bar (lv-super's ruling 2026-11-27).
+/// target can be issued without moving `mv_rows_inserted` or `mv_rows_deleted`: `insert_rows` adds
+/// the chunk's length beside the statement itself, once it completed (`src/mv.rs:649`), and
+/// `write_diff` adds the rows its diff *planned* to delete before it issues anything
+/// (`src/mv.rs:2198`) — so a write that happened, or got that far, is in the counters even when its
+/// statement matched nothing in the table. `mv_queries` is deliberately not a bar: it counts
+/// statements against the target, and its sites include reads *of* the target — `mv::read_old`
+/// (`src/mv.rs:1926`), the first statement of every write op (`src/supervisor.rs:1655`), and the
+/// client's materialized read (`src/engine/read.rs:488`, the query path, which no scenario here
+/// takes). A replaced instance whose write op was admitted before its own beat found the takeover
+/// therefore issues that read on its way out and writes nothing: mysql97 seed 608035583973 (run
+/// 46069607081, job 140755328056, #420) stood at rows 261 and rebuilds 7 while statements went 7 to
+/// 9, with the fence refusing all four write ops the log names (`write failed: target source:
+/// fenced: ...`). The property is *writes nothing*; the statement count is evidence, never the bar
+/// (lv-super's ruling 2026-11-27). [`chaos_selftest_frozen_bar_counts_writes_not_target_reads`] pins
+/// that ruling; [`chaos_selftest_frozen_bar_catches_a_half_run_write_op`] pins the shapes #565 put
+/// in view — what a write op charges when it is cut in half, and what it charges when it runs.
 #[derive(Clone, Copy, Debug)]
 struct AtRest {
     /// `mv_rows_inserted` + `mv_rows_deleted`, at their highest over the samples of the holder.
+    /// `mv_rows_upserted` is deliberately not added: it is a subset of the inserted rows.
     rows: u64,
     /// `mv_queries`: reported as evidence, never compared.
     queries: u64,
     /// `full_rebuilds`: a rebuild rewrites the table, so it is a write.
     rebuilds: u64,
+}
+
+impl From<&Woken> for AtRest {
+    /// The same three counters read off a window. A window of an instance that did nothing is that
+    /// instance's baseline, which is what the pins below build a red out of.
+    fn from(w: &Woken) -> Self {
+        AtRest {
+            rows: w.rows,
+            queries: w.queries,
+            rebuilds: w.rebuilds,
+        }
+    }
+}
+
+/// The window of the holder *at rest*: `rows` rows it wrote while it was the leader, `statements`
+/// statements against the target, `rebuilds` builds. Every row the holder wrote went through
+/// `insert_rows` (`src/mv.rs:649`), so they all sit in `mv_rows_inserted`.
+fn holder_at_rest(rows: u64, statements: u64, rebuilds: u64) -> Woken {
+    let mut w = Woken {
+        samples: 3,
+        rows,
+        queries: statements,
+        rebuilds,
+        ..Default::default()
+    };
+    w.inserted = rows;
+    w.deleted = 0;
+    w.extra = vec![("mv_rows_upserted", 0)];
+    w
+}
+
+/// The window of the woken instance when it moved these amounts **above** `rest` — the counters are
+/// cumulative, so a window of an instance that wrote one row reads `rest.rows + 1`, not `1`. The
+/// charges come from the lines that make them, so the pins below cannot drift away from the product
+/// without the product's charging lines having moved:
+///
+///  * `read_old` (`src/mv.rs:1926`) — one statement, no row counter. This is all a write op whose
+///    diff came back empty leaves behind, and the bar has to allow it (#420);
+///  * the delete legs (`src/mv.rs:2219`, `2234`, `2260`) — `mv_rows_deleted` gains the rows the
+///    *plan* holds, charged at `src/mv.rs:2198` **before any statement is issued**; the DELETEs
+///    themselves add only `mv_queries` (`src/mv.rs:750`, `859`, `906`);
+///  * `insert_rows` (`src/mv.rs:649`) — `mv_queries` and `mv_rows_inserted` gain the chunk, once the
+///    statement completed. A keyed chunk counts itself into `mv_rows_upserted` too, as a subset of
+///    those inserted rows, which is why [`AtRest::rows`] adds only the two counters: adding the third
+///    would count every upserted row twice;
+///  * a build (`src/engine/build.rs:206`) — `full_rebuilds`.
+///
+/// `statements` is the caller's, because how many statements an op issues depends on its shape (one
+/// `read_old`, then one delete leg, then one insert leg) and statements are evidence, not the bar.
+fn write_window(
+    rest: &Woken,
+    rows_inserted: u64,
+    rows_deleted: u64,
+    rows_upserted: u64,
+    statements: u64,
+    rebuilds: u64,
+) -> Woken {
+    let mut w = Woken {
+        samples: 1,
+        rows: rest.rows + rows_inserted + rows_deleted,
+        queries: rest.queries + statements,
+        rebuilds: rest.rebuilds + rebuilds,
+        ..Default::default()
+    };
+    w.inserted = rest.inserted + rows_inserted;
+    w.deleted = rest.deleted + rows_deleted;
+    w.extra = vec![("mv_rows_upserted", rows_upserted)];
+    w
+}
+
+/// The charge of one write op over `keys` deleted keys that **only planned** its statements: what
+/// `/metrics` holds once `write_diff` reached the delete charge (`src/mv.rs:2198`) and the instance
+/// was then fenced or killed before the DELETE ran. Only its `read_old` was issued, and its
+/// `units_changed` (`src/mv.rs:2273`) never ran. The bar must refuse it: from outside, a write
+/// attempt that far is a write, and a replaced instance has no business getting that far after its
+/// lock was gone.
+fn planned_write(rest: &Woken, ops: u64, keys: u64) -> Woken {
+    write_window(rest, 0, keys * ops, 0, ops, 0)
+}
+
+/// The charge of the same op once its statements ran to completion: the `read_old`, the delete, the
+/// keyed upsert — three statements, rows in both row counters, and the op's `units_changed`.
+fn executed_write(rest: &Woken, ops: u64, keys: u64, rows: u64) -> Woken {
+    let mut w = write_window(rest, rows * ops, keys * ops, rows * ops, 3 * ops, 0);
+    w.units_changed = rows * ops;
+    w
 }
 
 impl AtRest {
@@ -6087,21 +6242,12 @@ impl AtRest {
 /// nothing, so `LAZYVIEW_TEST_STRICT=chaos_` is satisfied by running it.
 #[test]
 fn chaos_selftest_frozen_bar_counts_writes_not_target_reads() {
-    // The exact numbers of the red (job 140755328056): two `read_old` SELECTs, no write. The bar that
-    // also required `mv_queries` to stand still refused this — a fenced instance reading the target
-    // on its way out, writing nothing.
-    let rest = AtRest {
-        rows: 261,
-        queries: 7,
-        rebuilds: 7,
-    };
-    let fenced = Woken {
-        samples: 2,
-        rows: 261,
-        queries: 9,
-        rebuilds: 7,
-        ..Default::default()
-    };
+    // The exact numbers of the #420 red (job 140755328056): two `read_old` SELECTs, no write. The bar
+    // that also required `mv_queries` to stand still refused this — a fenced instance reading the
+    // target on its way out, writing nothing.
+    let held = holder_at_rest(261, 7, 7);
+    let rest = AtRest::from(&held);
+    let fenced = write_window(&held, 0, 0, 0, 2, 0);
     assert_eq!(
         rest.wrote(&fenced),
         None,
@@ -6115,45 +6261,126 @@ fn chaos_selftest_frozen_bar_counts_writes_not_target_reads() {
 
     // A bar that cannot see a write is no bar: every shape below is a write and fails it, whatever
     // the statement count says about it.
-    for wrote in [
-        // one INSERT or one DELETE's worth of rows above the at-rest baseline, no statement drift;
-        Woken {
-            samples: 1,
-            rows: 262,
-            queries: 7,
-            rebuilds: 7,
-            ..Default::default()
-        },
-        // the same row, alongside the statement growth the red had — reads excuse nothing;
-        Woken {
-            samples: 2,
-            rows: 262,
-            queries: 9,
-            rebuilds: 7,
-            ..Default::default()
-        },
+    for (what, wrote) in [
+        // one DELETE the op planned and the fence cut off before it ran (the charge of
+        // `src/mv.rs:2198` alone);
+        (
+            "planned one delete and never issued it",
+            planned_write(&held, 1, 1),
+        ),
+        // three keys planned, none issued;
+        (
+            "planned three deletes and never issued them",
+            planned_write(&held, 1, 3),
+        ),
+        // one op whose three statements all ran;
+        (
+            "ran all three statements of one op",
+            executed_write(&held, 1, 1, 1),
+        ),
+        // the same row, alongside the statement growth the #420 red had — reads excuse nothing;
+        ("ran one op and two extra reads", {
+            let mut w = executed_write(&held, 1, 1, 1);
+            w.queries += 2;
+            w
+        }),
         // a view rebuilt outside the first build, which rewrites the table;
-        Woken {
-            samples: 1,
-            rows: 261,
-            queries: 7,
-            rebuilds: 8,
-            ..Default::default()
-        },
+        ("rebuilt a view", write_window(&held, 0, 0, 0, 0, 1)),
         // and both at once.
-        Woken {
-            samples: 3,
-            rows: 300,
-            queries: 20,
-            rebuilds: 9,
-            ..Default::default()
-        },
+        (
+            "wrote rows and rebuilt",
+            write_window(&held, 39, 20, 0, 13, 2),
+        ),
     ] {
         assert!(
             rest.wrote(&wrote).is_some(),
-            "a fenced instance that wrote {wrote:?} passed the bar of {rest:?}"
+            "a fenced instance that {what} passed the bar of {rest:?}: {wrote:?}"
         );
     }
+}
+
+/// The other half of the #565 lesson. The CI message of that mariadb130 red (seed 354837971404, run
+/// 47446609458) said "1 row(s) and 0 rebuild(s) above the baseline of a holder at rest — 5 samples,
+/// 1 target statement", and *that shape is ambiguous*: it is what a completed one-row INSERT looks
+/// like (`src/mv.rs:649` charges the statement and its chunk together), and it is equally what a
+/// delete charged from its plan looks like when the statement was never issued (`src/mv.rs:2198`).
+/// The scenario now reports the counters apart, which is the only way the red can name the event;
+/// this pins the two shapes it can name, and keeps the bar refusing both.
+///
+/// The bar must keep allowing what the pin above allows — reads — and must count a keyed chunk once:
+/// `mv_rows_upserted` is a *subset* of `mv_rows_inserted` (`src/mv.rs:652`), so adding it to the bar
+/// would double every upserted row.
+#[test]
+fn chaos_selftest_frozen_bar_catches_a_half_run_write_op() {
+    // The numbers of a green mariadb130 window of this scenario (2026-12-05): the holder had written
+    // 251 rows in 13 statements and built 7 views.
+    let held = holder_at_rest(251, 13, 7);
+    let rest = AtRest::from(&held);
+
+    // One `read_old` and nothing else: what every green window looks like.
+    let read = write_window(&held, 0, 0, 0, 1, 0);
+    assert_eq!(
+        rest.wrote(&read),
+        None,
+        "one read refused the bar: {read:?}"
+    );
+    assert_eq!(rest.statements(&read), 1, "the evidence line lost the read");
+
+    // An op the fence cut in half: the plan charge only. A bar of completed statements alone would
+    // call this clean — it is not, the instance reached `write_diff` after losing its lock.
+    let half = planned_write(&held, 1, 1);
+    assert_eq!(
+        half.inserted, held.inserted,
+        "a planned delete must not read as an insert"
+    );
+    assert_eq!(
+        half.deleted,
+        held.deleted + 1,
+        "the plan charge of `src/mv.rs:2198` is what makes a half-run op visible"
+    );
+    assert_eq!(
+        half.units_changed, 0,
+        "an op cut in half never reaches its `units_changed` charge (`src/mv.rs:2273`)"
+    );
+    assert!(
+        rest.wrote(&half).is_some(),
+        "a write op the fence cut in half passed the bar: {half:?}"
+    );
+
+    // The same op, completed: rows in both counters, three statements, `units_changed` charged.
+    let done = executed_write(&held, 1, 1, 1);
+    assert_eq!(
+        done.inserted,
+        held.inserted + 1,
+        "a completed insert must show in mv_rows_inserted"
+    );
+    assert_eq!(
+        done.deleted,
+        held.deleted + 1,
+        "a completed delete must show in mv_rows_deleted"
+    );
+    assert_eq!(
+        done.queries,
+        rest.queries + 3,
+        "one op is three statements: the read, the delete, the insert"
+    );
+    assert_ne!(
+        done.units_changed, 0,
+        "a completed op charges units_changed"
+    );
+    assert!(
+        rest.wrote(&done).is_some(),
+        "a completed write op passed the bar: {done:?}"
+    );
+
+    // A keyed chunk of four rows: `mv_rows_upserted` counts the same four rows again, and the bar
+    // must see four, not eight.
+    let keyed = write_window(&held, 4, 0, 4, 3, 0);
+    assert_eq!(
+        rest.wrote(&keyed),
+        Some((4, 0)),
+        "a keyed chunk counted twice (mv_rows_upserted is a subset of mv_rows_inserted): {keyed:?}"
+    );
 }
 
 /// The owner's "connection crash / pull the plug / power out case" (2026-11-17): a frozen host sends
@@ -6239,6 +6466,16 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
             // Pull the plug: the process stops, its sockets stay open, and the server cannot know it is
             // gone — the only thing that can end its lock session is the lease.
             let pre_rows = pre.counter("mv_rows_inserted") + pre.counter("mv_rows_deleted");
+            // The same total apart, and the counter a write op charges only once its whole chunk of
+            // statements ran. A red has to say which of the three moved: they are charged at
+            // different points of an op, so the split is what names the statement that ran (#565).
+            let pre_ins = pre.counter("mv_rows_inserted");
+            let pre_del = pre.counter("mv_rows_deleted");
+            let pre_uc = pre.counter("units_changed");
+            let baseline_extra: Vec<(&'static str, u64)> = FENCE_COUNTERS
+                .iter()
+                .map(|n| (*n, pre.counter(n)))
+                .collect();
             let pre_queries = pre.counter("mv_queries");
             let pre_flushes = pre.counter("flushes");
             let pre_rebuilds = pre.counter("full_rebuilds");
@@ -6429,15 +6666,15 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
                  {armed_note}); the bar below would not have been measured; log tail:\n{}",
                 tw.elapsed(),
                 if gone { "its exit" } else { "now" },
-                a.log_tail(15)
+                a.log_tail(LOG_TAIL)
             );
             let st = a.wait_exit(Duration::from_secs(90))?;
             // What the target statements it issued were, in the words of the code that counts them:
             // the two counters below cannot be left where they were by a write (an INSERT adds its
-            // chunk's length beside the statement, `src/mv.rs:562`, and the deletes are counted from
-            // the plan before the first of them runs, `src/mv.rs:1847`), so statements that grew while
+            // chunk's length beside the statement, `src/mv.rs:649`, and the deletes are counted from
+            // the plan before the first of them runs, `src/mv.rs:2198`), so statements that grew while
             // both stood still were reads of the target — the `read_old` a write op issues before it
-            // diffs its chunk (`src/mv.rs:1570`, `src/supervisor.rs:1164`), whose diff came back empty
+            // diffs its chunk (`src/mv.rs:1926`, `src/supervisor.rs:1655`), whose diff came back empty
             // because the replacement had applied the same backlog already (#420).
             let statement_evidence = if woken.queries > pre_queries {
                 format!(
@@ -6451,19 +6688,30 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
             };
             if woken.samples > 0 {
                 let wrote = at_rest.wrote(&woken);
+                let window_extra = &woken.extra;
                 ensure!(
                     wrote.is_none(),
                     "the woken instance wrote after its lock was gone: {} row(s) and {} rebuild(s) \
-                     above the baseline of a holder at rest (rows {pre_rows}, rebuilds \
-                     {pre_rebuilds}) — {} sample(s) of its /metrics between the SIGCONT and its exit, \
-                     {statement_evidence}, with {backlog} writer batch(es) of backlog it had never \
-                     read and the replacement's saved row {position_woken:?} to compare against. \
-                     Neither counter can survive a write untouched (`src/mv.rs:562`, `src/mv.rs:1847`), \
-                     so a write gate let a fenced instance through; log tail:\n{}",
+                     above the baseline of a holder at rest (rows {pre_rows}, statements \
+                     {pre_queries}, rebuilds {pre_rebuilds}) — {} sample(s) of its /metrics between \
+                     the SIGCONT and its exit, {} target statement(s) above the baseline, with \
+                     {backlog} writer batch(es) of backlog it had never read and the replacement's \
+                     saved row {position_woken:?} to compare against. Which counter moved names the \
+                     statement: mv_rows_inserted {pre_ins} -> {} (charged beside its INSERT, once it \
+                     completed, `src/mv.rs:649`), mv_rows_deleted {pre_del} -> {} (charged from the \
+                     delete *plan*, before the statement is issued, `src/mv.rs:2198`), units_changed \
+                     {pre_uc} -> {} (charged only after the op's whole chunk of statements ran, \
+                     `src/mv.rs:2273`). No statement of `write_diff` exists that moves neither, so a \
+                     write gate let this instance through after its lock was gone; its fence counters \
+                     {window_extra:?} against the baseline {baseline_extra:?}; log tail:\n{}",
                     wrote.map_or(0, |(r, _)| r),
                     wrote.map_or(0, |(_, b)| b),
                     woken.samples,
-                    a.log_tail(15)
+                    at_rest.statements(&woken),
+                    woken.inserted,
+                    woken.deleted,
+                    woken.units_changed,
+                    a.log_tail(LOG_TAIL)
                 );
             }
             // The same bar from the database, at rest on both sides of the wake window (#417), and the
@@ -6483,13 +6731,13 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
                  rest: its save landed after the takeover bumped the epoch (the replacement's is {}); \
                  log tail:\n{}",
                 epoch_before + 1,
-                a.log_tail(15)
+                a.log_tail(LOG_TAIL)
             );
             ensure!(
                 position_rest >= position_woken,
                 "the saved position went backwards at rest, from {position_woken:?} to \
                  {position_rest:?}, while the replaced instance was awake; log tail:\n{}",
-                a.log_tail(15)
+                a.log_tail(LOG_TAIL)
             );
             let state_rest = mv_tables(&db, &specs).await?;
             let mut moved_views = 0usize;
@@ -6513,7 +6761,7 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
                  have written them; diff:\n{moved}log tail:\n{}",
                 specs.len(),
                 woken.samples,
-                a.log_tail(15)
+                a.log_tail(LOG_TAIL)
             );
             // The saved position is checked where a stale save would show: on the target. The row is
             // one row for both engines (`LOCK_INSTANCE`), and `meta::save_position` writes it under
@@ -6537,12 +6785,12 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
             !st.success(),
             "the woken instance exited successfully ({st}) — a replaced instance must leave as the \
              fenced one; log tail:\n{}",
-            a.log_tail(15)
+            a.log_tail(LOG_TAIL)
         );
             ensure!(
                 fenced,
                 "the woken instance left without ever naming the takeover; log tail:\n{}",
-                a.log_tail(15)
+                a.log_tail(LOG_TAIL)
             );
             // The row half of bar (a). Both position saves of a run are `UPDATE … WHERE instance_id
             // = ? AND epoch = ?`, so a fenced instance cannot move the row the replacement owns —
