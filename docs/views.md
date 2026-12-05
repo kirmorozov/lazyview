@@ -533,6 +533,28 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   What the view owes stays buffered meanwhile and the loop keeps running — it still answers
   [`/livez`](operations.md#health-endpoints), stops when asked, and picks up where it was once the
   source answers again, with no restart.
+* The metadata connection follows the same rule. It is the connection that reads `_lazyview` and
+  writes `_lazyview_state` and `_lazyview_status`, and each of its round trips — a position save, a
+  `_lazyview_state` write, a read of `_lazyview`, the checks a start makes of lazyview's own tables —
+  runs for as long as that endpoint answers a connection of its own, opened every
+  `LAZYVIEW_TARGET_TIMEOUT_MS`, within the 10 s connect bound. An endpoint that answers nothing ends
+  the statement within one `LAZYVIEW_TARGET_TIMEOUT_MS` plus that bound: the loop logs `saving the
+  binlog position: the peer stopped answering while a long statement ran …; reconnecting` at WARN
+  (the words name whichever statement it was) and gives that connection up, because a late answer to
+  it would be read as the answer to the next one. A start whose own checks of those tables are ended
+  this way fails the start, which whoever supervises the process runs again. Nothing goes on the
+  given-up connection — every round trip on it answers `not sent: …` at WARN — until the next
+  position save or definitions read opens a new one (`metadata connection re-established` at INFO,
+  `metadata connection still unreachable` at WARN, asked again at the save after it). A flush writes
+  its refreshes to the targets before the save of its position, so the views keep being maintained
+  while the endpoint is silent, every save attempt
+  paying one connect bound for that new connection; the first save that gets through writes the
+  position the loop has reached, so the saved position only catches up, and a restart in between
+  re-applies what was applied since the last saved position, which gives the same result
+  ([restart and resume](operations.md#restart-and-resume)). A silent endpoint cannot prove the
+  leadership lock either, because the lock's own session lives on that same endpoint: then the engine
+  holds these writes and waits for the lock's next beat instead of reconnecting, as it does whenever
+  the lock is unproven.
 * A target that answers nothing while a start checks whether its table can be resumed is not
   resumed: it is built once it answers (`the resume check got no answer from the target` at WARN),
   the path an unreachable target already takes.
