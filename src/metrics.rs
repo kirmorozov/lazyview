@@ -131,6 +131,13 @@ counters!(
     // The counterpart of `cascade_children_named`: it shows the fallback the naming did not cover.
     // Counted in the engine from the fact the feed reports on the dirty buffer, never in accumulate.
     cascade_gap_mark_all,
+    // The decisions the cascade cache's byte budget made (review R-01, budget PR M4): times a
+    // child row was NOT kept because keeping it would have taken the cache past
+    // `Config::mem.cascade_hold_bytes`, and times a parent change on a route whose kept rows the
+    // budget stopped had to pay the bounded name read or the whole-view refresh instead of the
+    // map. Counted at the call sites in `crate::accumulate` as a fact on the dirty buffer and
+    // reported per flush by `publish_stats`; it counts decisions, never plain events.
+    cascade_budget_events,
     // Beats of the leadership lock's own session that could not be answered (review A-06): the
     // session is dropped and re-opened, and the lock confirmed again, on the next beat. One count
     // per beat, never per binlog event: a GC pause or a proxy blip shows here, not in a fatality.
@@ -207,6 +214,12 @@ pub struct Gauges {
     /// Compare with `Config::mem.lag_hold_bytes`; the bound that acts is per target
     /// (`Config::mem.lag_target_bytes`, `exec::Dedup::lag_overflow`).
     pub lag_bytes_held: AtomicU64,
+    /// Estimated bytes of the child rows the cascade cache keeps, all live versions together
+    /// (`crate::cascade`, the counter `ViewDirty::cache_bytes` the call sites of
+    /// `crate::accumulate` maintain), published per flush in `publish_stats` — never per binlog
+    /// event. Compare with `Config::mem.cascade_hold_bytes` (the budget of one cache; this gauge
+    /// sums over views, review R-01 / N-06).
+    pub cascade_bytes_held: AtomicU64,
 }
 
 /// Gauges of one supervisor connection pool (`pool` = `read` | `write`, `endpoint` = `source` or

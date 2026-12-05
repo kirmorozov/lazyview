@@ -758,6 +758,7 @@ impl Engine {
             swapped,
             lock_wait,
             cache,
+            seed_gap,
             refused,
         } = match n.done.take().unwrap() {
             Ok(b) => b,
@@ -767,6 +768,16 @@ impl Engine {
             }
         };
         let log = n.dirty.cache.install(cache);
+        // The seeded cache arrived whole and its read already enforced the byte budget, so the
+        // buffer accounts it with the one walk (R-01); `drain` below replays the seeding log
+        // through the budget-checked child/parent call sites and adjusts from there. A route the
+        // seed skipped keeps its gap (latched, warned once).
+        n.dirty.cache_bytes = accumulate::cache_bytes(&n.dirty.cache);
+        for (ci, &skipped) in seed_gap.iter().enumerate() {
+            if skipped {
+                accumulate::note_cascade_over_budget(&mut n.dirty, ci);
+            }
+        }
         accumulate::drain(&n.plan, &mut n.dirty, log);
         n.refused.extend(refused);
         n.swapped.extend(swapped);
@@ -1256,6 +1267,11 @@ impl Engine {
             ..Default::default()
         };
         live_dirty.cache = std::mem::take(&mut n.dirty.cache);
+        // The byte-budget bookkeeping belongs to the cache, so it moves with it (R-01);
+        // `merge` below deliberately does not fold these (the `cache` rule).
+        live_dirty.cache_bytes = std::mem::take(&mut n.dirty.cache_bytes);
+        live_dirty.cascade_budget_gap = std::mem::take(&mut n.dirty.cascade_budget_gap);
+        live_dirty.cascade_budget_events = std::mem::take(&mut n.dirty.cascade_budget_events);
         live_dirty.merge(n.dirty);
         live_dirty.all |= full_again;
         // Changes not applied to the shadow (a swap that was retried, or ran in the background)
@@ -1749,6 +1765,7 @@ pub(super) async fn swap_task(
             swapped,
             lock_wait,
             cache: cascade::Cache::default(),
+            seed_gap: Vec::new(),
             refused: Vec::new(),
         }),
     });
@@ -1856,8 +1873,19 @@ pub(super) async fn prepare_target(
 /// cascade after this read is in the binlog this version replays, so none falls between the
 /// two reads. Plain reads, no transaction: the caller reads the binlog position AFTER the seed,
 /// so the gap window covers every change the seed may have seen (replay re-derives the rest).
-pub(super) async fn seed_cache(conn: &mut Conn, plan: &ViewPlan) -> Result<cascade::Cache> {
+pub(super) async fn seed_cache(
+    conn: &mut Conn,
+    plan: &ViewPlan,
+    skipped: &mut Vec<bool>,
+) -> Result<cascade::Cache> {
     let mut cache = cascade::Cache::default();
+    // The byte budget (R-01, budget PR M4): the seed read keeps rows only while they fit it,
+    // cumulatively over the routes, so a build of a view over a huge child table cannot fill
+    // the cache from the source alone. A route that had to skip is returned in `skipped` so the
+    // install site latches its gap (`ViewDirty::cascade_budget_gap`); the rows a skip drops are
+    // the rows a later parent change names or refreshes for, bounded work, never a rebuild.
+    let budget = crate::accumulate::cascade_budget();
+    let mut held: u64 = 0;
     for (ci, c) in plan.cascades.iter().enumerate() {
         let Some(sql) = cascade::seed_sql(c) else {
             continue;
@@ -1869,6 +1897,15 @@ pub(super) async fn seed_cache(conn: &mut Conn, plan: &ViewPlan) -> Result<casca
         while let Some(row) = result.next().await? {
             let vals = row.unwrap();
             let (key, kept) = cascade::seed_row(c, vals);
+            let e = crate::accumulate::kept_entry_bytes(&key, &kept) as u64;
+            if budget > 0 && held + e > budget {
+                if skipped.len() <= ci {
+                    skipped.resize(ci + 1, false);
+                }
+                skipped[ci] = true;
+                continue;
+            }
+            held += e;
             cache.put(ci, key, kept);
         }
     }
@@ -2000,7 +2037,14 @@ pub(super) async fn build_task(
                     .with_context(|| format!("the build of `{name}` cannot read its source"))?;
             }
         }
-        let cache = on_source(&src_peer, every, m, seed_cache(&mut src, &plan)).await?;
+        let mut seed_gap = Vec::new();
+        let cache = on_source(
+            &src_peer,
+            every,
+            m,
+            seed_cache(&mut src, &plan, &mut seed_gap),
+        )
+        .await?;
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -2191,6 +2235,7 @@ pub(super) async fn build_task(
             swapped,
             lock_wait,
             cache,
+            seed_gap,
             refused,
         })
     }
@@ -2418,6 +2463,7 @@ pub(super) mod tests {
                     swapped: Vec::new(),
                     lock_wait: Vec::new(),
                     cache: cascade::Cache::default(),
+                    seed_gap: Vec::new(),
                     refused: Vec::new(),
                 }),
             };
