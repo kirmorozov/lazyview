@@ -574,6 +574,10 @@ impl Engine {
                     // fill the log and the loop with a question that cannot be answered sooner
                     // (see [`Engine::read_wait_on`]).
                     if self.read_asked {
+                        // §5: a refused read attempt is an error the operator sees, not a quiet
+                        // stall. Counted once per ask, never once per turn of the flush loop (a
+                        // held answer sent no statement and asked nothing).
+                        Metrics::add(&self.metrics.refresh_errors, 1);
                         warn!("read endpoint not caught up: {e:#}");
                     } else {
                         debug!("read endpoint not caught up: {e:#}");

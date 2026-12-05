@@ -80,6 +80,13 @@ const DDL: &[&str] = &[
     "CREATE TABLE links (id INT PRIMARY KEY, entity_id INT NOT NULL, tag VARCHAR(32) NOT NULL)",
 ];
 
+/// Whole-view builds a run's own start costs: one per view of [`specs`], built before it is
+/// live. `full_rebuilds` counts those too, so a case that asserts its own work cost no rebuild
+/// compares against this — never against 0, which no engine that serves a view can report.
+fn start_builds() -> u64 {
+    specs().len() as u64
+}
+
 /// The views under test. `re_join_sum` is the incremental join whose refresh resolves units with
 /// key lookups on the read connection (the statement the cancel bounds); `re_items` is a plain
 /// incremental projection over one table, so its lookups never touch `links` and a whole-view
@@ -694,6 +701,9 @@ fn read_endpoint_lagging_reader_is_waited_for() {
                 ctx.skip("the reader has no applier to stop (the lane's reader is not a replica of the writer)");
                 return Ok(());
             }
+            // Whatever an earlier case left holding the applier back, this one measures from a
+            // released one (and a replica whose threads a dead case left stopped starts again).
+            applier_delay(&base, maria, 0).await?;
             if !pair_holds(&db, &base, 11).await? {
                 ctx.skip("the reader does not replicate this seat's writer: the pair cases run on the seat that is the family's writer");
                 return Ok(());
@@ -754,7 +764,7 @@ fn read_endpoint_lagging_reader_is_waited_for() {
             verify(&ctx, &mut eng, &db, &specs(), "after the reader caught up").await?;
             let s = eng.snapshot();
             ensure!(
-                s.full_rebuilds == 0,
+                s.full_rebuilds == start_builds(),
                 "a lagging reader cost a full rebuild: {s:?}"
             );
             eng.stop().await?;
@@ -790,6 +800,9 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
                 ctx.skip("the reader has no applier to stop (the lane's reader is not a replica of the writer)");
                 return Ok(());
             }
+            // Whatever an earlier case left holding the applier back, this one measures from a
+            // released one (and a replica whose threads a dead case left stopped starts again).
+            applier_delay(&base, maria, 0).await?;
             if !pair_holds(&db, &base, 11).await? {
                 ctx.skip("the reader does not replicate this seat's writer: the pair cases run on the seat that is the family's writer");
                 return Ok(());
@@ -852,7 +865,7 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
         );
             eng.check_alive()?;
             ensure!(
-                eng.snapshot().full_rebuilds == 0,
+                eng.snapshot().full_rebuilds == start_builds(),
                 "a failed read rebuilt the view"
             );
 
@@ -894,6 +907,7 @@ fn read_endpoint_delayed_applier_completes_with_correct_rows() {
                 ctx.skip("the reader has no applier to hold back (the lane's reader is not a replica of the writer)");
                 return Ok(());
             }
+            applier_delay(&base, maria, 0).await?;
             if !pair_holds(&db, &base, 22).await? {
                 ctx.skip("the reader does not replicate this seat's writer: the pair cases run on the seat that is the family's writer");
                 return Ok(());
@@ -921,7 +935,7 @@ fn read_endpoint_delayed_applier_completes_with_correct_rows() {
              took {took:?} (bound 8000 ms)"
         ));
             ensure!(
-                eng.snapshot().full_rebuilds == 0,
+                eng.snapshot().full_rebuilds == start_builds(),
                 "a held-back applier cost a full rebuild"
             );
             eng.stop().await?;
@@ -958,6 +972,7 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
                 ctx.skip("the reader has no applier (holding a lock on a cluster member would stall the family)");
                 return Ok(());
             }
+            applier_delay(&base, maria, 0).await?;
             if !pair_holds(&db, &base, 33).await? {
                 ctx.skip("the reader does not replicate this seat's writer: the pair cases run on the seat that is the family's writer");
                 return Ok(());
@@ -1055,7 +1070,7 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
                 "a cancelled lookup changed what the view serves"
             );
             ensure!(
-                eng.snapshot().full_rebuilds == 0,
+                eng.snapshot().full_rebuilds == start_builds(),
                 "a cancelled lookup fell back to a full rebuild"
             );
             eng.check_alive()?;
@@ -1079,7 +1094,7 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             )
             .await?;
             ensure!(
-                eng.snapshot().full_rebuilds == 0,
+                eng.snapshot().full_rebuilds == start_builds(),
                 "a rebuild after the release"
             );
             eng.stop().await?;
@@ -1244,8 +1259,10 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                 let strict =
                     scalar(&mut r, "SELECT CAST(@@GLOBAL.gtid_strict_mode AS CHAR)").await?;
                 r.disconnect().await.ok();
+                // `CAST(... AS CHAR)` of a bool variable answers "1" on some servers and "ON" on
+                // others (the lane's MariaDB 11.4 prints ON): both say the same thing.
                 ensure!(
-                    strict.as_deref() == Some("1"),
+                    matches!(strict.as_deref(), Some("1") | Some("ON")),
                     "the reader runs with gtid_strict_mode = {strict:?}, so this lane cannot create \
                      the condition the case is about"
                 );
@@ -1414,6 +1431,39 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
             add_rows(&db, 1, 20).await?;
             let rd = reader_dsn(&readers, 0, &db.name);
             let rd = dsn_authority(&rd, &authority_of(&base));
+            // A Galera cluster stamps one GTID pair for every member's writes only with
+            // `wsrep_gtid_mode` on; with it off, the writer's transactions never enter the
+            // reader's state and the batch's timed wait could never be satisfied. PR G's rule is
+            // refuse, never read: on such a cluster this case proves the pre-flight refuses the
+            // reader (§6.4, `maria::read_preflight`), and on a cluster with the mode on — the
+            // configuration §3.4 supports — it proves the causal reads themselves. Either way the
+            // case runs and asserts; it never skips for the topology.
+            let continuous = global_var(&base, "wsrep_gtid_mode")
+                .await?
+                .is_some_and(|m| m.eq_ignore_ascii_case("ON") || m == "1");
+            if !continuous {
+                let msg = run_refusal(&ctx, &db, &rd).await?;
+                ensure!(
+                    msg.contains("wsrep_gtid_mode"),
+                    "the refusal is not the cluster-continuity one: {msg}"
+                );
+                ensure!(
+                    msg.contains("unset LAZYVIEW_READ_DSN"),
+                    "the refusal does not name the operator's path: {msg}"
+                );
+                let mut c = db.conn().await?;
+                ensure!(
+                    !table_exists(&mut c, "re_items").await?,
+                    "the pre-flight let a run build views on a Galera reader it cannot fence"
+                );
+                c.disconnect().await.ok();
+                ctx.log(
+                    "galera: wsrep_gtid_mode is off on this family, so the case proved the refusal \
+                     of a reader whose set is not cluster-continuous (the causal reads need the \
+                     mode on)",
+                );
+                return Ok(());
+            }
             let mut eng = ready(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[]).await?;
             ensure!(
                 reader_conns(&base, &db.name).await? >= 1,
@@ -1428,7 +1478,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 verify(&ctx, &mut eng, &db, &specs(), &format!("galera round {r}")).await?;
             }
             ensure!(
-                eng.snapshot().full_rebuilds == 0,
+                eng.snapshot().full_rebuilds == start_builds(),
                 "a causal-read round cost a full rebuild"
             );
             eng.stop().await?;
@@ -1508,7 +1558,9 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
 
             // (2) Hold the secondary's applier behind a row lock, then read on a session that carries
             // the guard the engine sets. No server-side timeout: it stays blocked.
-            let mut holder = connect(&base).await?;
+            // The lock is on the case's own table, so the session starts in the case's schema:
+            // `base` carries the family's default schema, where these tables were never created.
+            let mut holder = connect(&dsn_with_db(&base, &db.name)).await?;
             exec(&mut holder, "SET GLOBAL super_read_only = OFF")
                 .await
                 .context("the secondary refused super_read_only = OFF")?;
@@ -1573,7 +1625,7 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             )
             .await?;
             ensure!(
-                eng.snapshot().full_rebuilds == 0,
+                eng.snapshot().full_rebuilds == start_builds(),
                 "the held applier cost a full rebuild"
             );
             eng.stop().await?;

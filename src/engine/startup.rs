@@ -166,11 +166,7 @@ pub(super) fn adopt_decision(
         ));
     }
     let saved = source::parse_set(flavor, saved_text);
-    let executed = st
-        .executed
-        .as_deref()
-        .or(st.binlog_state.as_deref())
-        .unwrap_or_default();
+    let executed = source::consumed_state(flavor, &st).unwrap_or_default();
     let executed = source::parse_set(flavor, executed);
     if !mysql::gtid_subset(&saved, &executed) {
         let missing = source::render_set(flavor, &mysql::gtid_missing(&saved, &executed));
@@ -1038,7 +1034,10 @@ impl Engine {
             }
             None => {
                 let st = e.on_stream(async |c| binlog::gtid_state(c).await).await?;
-                match st.executed.as_deref().filter(|g| !g.is_empty()) {
+                // The flavor's own field ([`source::consumed_state`]): an empty seed here is not
+                // a harmless nothing-to-do, it is no wait at all for the first build — the reader
+                // answers from whatever it happens to hold.
+                match source::consumed_state(e.flavor, &st).filter(|g| !g.is_empty()) {
                     Some(g) => {
                         let seed = source::parse_set(e.flavor, g);
                         // The high-water read comes last: every transaction the seed claims

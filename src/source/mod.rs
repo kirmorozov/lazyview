@@ -264,6 +264,19 @@ pub(crate) fn render_wait(flavor: Flavor, set: &mysql::GtidSet) -> String {
     }
 }
 
+/// The set this server has written to its binlog, in the field the flavor fills:
+/// `@@GLOBAL.gtid_executed` for the MySQL family, `@@GLOBAL.gtid_binlog_state` for MariaDB, where
+/// the former is NULL. Every question of the form "what does this server have" — the seed of the
+/// consumed set, the adoption check's `saved ⊆ executed` — has to ask the one its flavor answers:
+/// asking only the MySQL one left MariaDB runs claiming they had consumed nothing, and a run that
+/// has consumed nothing asks its reader no wait at all.
+pub(crate) fn consumed_state<'a>(flavor: Flavor, st: &'a GtidState) -> Option<&'a str> {
+    match flavor {
+        Flavor::MySql | Flavor::Percona => st.executed.as_deref(),
+        Flavor::MariaDb => st.binlog_state.as_deref(),
+    }
+}
+
 /// The consumed set in the flavor's own set grammar — the `[g=…]` text a cursor carries.
 pub(crate) fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     match flavor {
@@ -1256,6 +1269,45 @@ mod tests {
         assert_eq!(
             render_wait(Flavor::MySql, &parse_set(Flavor::MySql, "u:1-5,u:9")),
             "u:1-5,u:9"
+        );
+    }
+
+    /// The set a run consumes is the field the flavor fills. `@@GLOBAL.gtid_executed` is MySQL's
+    /// — on MariaDB it is NULL and the written set is `@@GLOBAL.gtid_binlog_state` — so a seed
+    /// that read only the MySQL field left MariaDB runs with an empty consumed set, and an empty
+    /// set asks no wait at all: the first build of a run read the reader's rows before its
+    /// applier had them (#556's MariaDB lanes: `mv_rows_inserted` 36 of the source's 40, the four
+    /// missing transactions already consumed from the stream, no wait asked, no refusal given).
+    #[test]
+    fn the_consumed_set_is_the_field_the_flavor_fills() {
+        let st = |executed: Option<&str>, binlog: Option<&str>| super::GtidState {
+            mode: None,
+            executed: executed.map(str::to_string),
+            purged: None,
+            binlog_state: binlog.map(str::to_string),
+        };
+        assert_eq!(
+            super::consumed_state(Flavor::MariaDb, &st(None, Some("0-1-40"))).as_deref(),
+            Some("0-1-40"),
+            "MariaDB's written set is gtid_binlog_state"
+        );
+        assert_eq!(
+            super::consumed_state(Flavor::MariaDb, &st(Some("u:1-9"), Some("0-1-40"))).as_deref(),
+            Some("0-1-40"),
+            "a gtid_executed a server happens to report is not MariaDB's answer"
+        );
+        assert_eq!(
+            super::consumed_state(Flavor::MySql, &st(Some("u:1-9"), None)).as_deref(),
+            Some("u:1-9")
+        );
+        // The MySQL family has no second field to fall back to: binlog_state is MariaDB's.
+        assert_eq!(
+            super::consumed_state(Flavor::MySql, &st(None, Some("0-1-40"))),
+            None
+        );
+        assert_eq!(
+            super::consumed_state(Flavor::Percona, &st(None, None)),
+            None
         );
     }
 
