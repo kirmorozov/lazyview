@@ -1,5 +1,7 @@
 # lazyview
 
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/kirmorozov/lazyview)
+
 Materialized views for MySQL, Percona Server and MariaDB, with PostgreSQL 14–19 as a target. You
 store a view definition (a `SELECT`) in a table. lazyview, a small Rust service that reads the
 binlog as a replica, materializes it as a real table — an InnoDB table on the source server or on
