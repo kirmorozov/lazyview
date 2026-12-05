@@ -102,7 +102,9 @@ pub(crate) fn create_sql_marked(
             if let (Some(cs), Some(co)) = (&c.charset, &c.collation) {
                 d.push_str(&format!(" CHARACTER SET {cs} COLLATE {co}"));
             }
-            let in_pk = primary && layout.unit_pos.contains(&i);
+            // The key columns are NOT NULL (a PRIMARY KEY cannot hold one): the same set the inline
+            // `PRIMARY KEY` below writes, whichever order it writes them in.
+            let in_pk = primary && layout.key_cols().contains(&i);
             d.push_str(if in_pk { " NOT NULL" } else { " NULL" });
             if i >= layout.n_visible {
                 d.push_str(" INVISIBLE");
@@ -275,6 +277,10 @@ pub(crate) fn row_key_collision(layout: &Layout, e: &anyhow::Error) -> bool {
 
 /// Whether `table` has the unique index its rows are upserted by (see [`Layout::row_key`]);
 /// true when the layout has none. Tables created before upserts lack `_lv_row`.
+///
+/// The columns are compared as a SET, not position by position: the index is the table's own key,
+/// which a declared PRIMARY KEY writes in the order the view declared, and a resume that compared
+/// against the unit order would call such a table broken and rebuild it for nothing.
 pub(crate) async fn has_row_index(
     conn: &mut Conn,
     schema: &str,
@@ -284,11 +290,17 @@ pub(crate) async fn has_row_index(
     let Some(index) = row_index_name(layout) else {
         return Ok(true);
     };
-    let cols = if index == ROW_INDEX {
-        &layout.identity
+    let want: Vec<String> = if index == ROW_INDEX {
+        layout.identity.clone()
     } else {
-        &layout.unit_pos
-    };
+        // The table's own key, in the order its DDL writes it: the declared order when the view
+        // declares a PRIMARY KEY (`Layout::decl_pk`), so this compares against what is really on
+        // the table instead of against the unit order (which a declared key may reorder).
+        layout.key_cols().to_vec()
+    }
+    .iter()
+    .map(|&p| layout.cols[p].name.clone())
+    .collect();
     let parts: Vec<(String, i64, Option<i64>)> = conn
         .exec(
             "SELECT CAST(COLUMN_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), CAST(SUB_PART AS SIGNED) \
@@ -297,13 +309,30 @@ pub(crate) async fn has_row_index(
             (schema, table, index),
         )
         .await?;
-    Ok(parts.len() == cols.len()
+    Ok(is_row_key(&want, &parts))
+}
+
+/// Whether the parts the server lists for the table's row index are exactly the columns `want`:
+/// equal as a SET, every part unique and whole (no `SUB_PART` prefix).
+///
+/// A SET and not a sequence, because an index's columns are a key the operator may have declared in
+/// their own order: the DDL of a view that declares a PRIMARY KEY writes `PRIMARY KEY (b, a)` while
+/// the view's unit is `(a, b)` (owner ruling of 2026-12-03), and a resume that compared position by
+/// position would call that table broken and rebuild it for nothing. Both directions are checked: a
+/// one-sided test would let a key with a repeated part pass.
+fn is_row_key(want: &[String], parts: &[(String, i64, Option<i64>)]) -> bool {
+    want.len() == parts.len()
         && parts
             .iter()
-            .zip(cols.iter())
-            .all(|((name, non_unique, sub), &p)| {
-                *non_unique == 0 && sub.is_none() && name.eq_ignore_ascii_case(&layout.cols[p].name)
-            }))
+            .all(|(_name, non_unique, sub)| *non_unique == 0 && sub.is_none())
+        && parts
+            .iter()
+            .all(|(name, _, _)| want.iter().any(|w| name.eq_ignore_ascii_case(w)))
+        && want.iter().all(|w| {
+            parts
+                .iter()
+                .any(|(name, _, _)| name.eq_ignore_ascii_case(w))
+        })
 }
 
 /// `BASE TABLE` / `VIEW` / None.
@@ -776,7 +805,86 @@ mod tests {
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
             declared_unique: false,
+            decl_pk: None,
         }
+    }
+
+    /// The row key a resume accepts is the key's COLUMNS, whichever order the table lists them in:
+    /// a view that declares `PRIMARY KEY (grp, id)` builds a table whose `PRIMARY` reads `grp, id`
+    /// while its unit is `id, grp`, and a comparison by position would call that table broken and
+    /// rebuild it (see [`is_row_key`]). A part that is a prefix, a non-unique index, a missing
+    /// column or a repeated one is not the key.
+    #[test]
+    fn the_row_key_of_a_reordered_table_is_still_its_key() {
+        let part = |n: &str| (n.to_string(), 0i64, None::<i64>);
+        let want = || vec!["id".to_string(), "grp".to_string()];
+        assert!(is_row_key(&want(), &[part("id"), part("grp")]));
+        assert!(
+            is_row_key(&want(), &[part("grp"), part("id")]),
+            "the declared order is not a difference"
+        );
+        assert!(
+            is_row_key(&want(), &[part("ID"), part("Grp")]),
+            "names, not case"
+        );
+        assert!(
+            !is_row_key(&want(), &[part("id"), ("grp".into(), 0, Some(4))]),
+            "a prefix part is not the whole column"
+        );
+        assert!(
+            !is_row_key(&want(), &[part("id"), ("grp".into(), 1, None)]),
+            "a non-unique index is not the row key"
+        );
+        assert!(
+            !is_row_key(&want(), &[part("id")]),
+            "a column of the key is missing"
+        );
+        assert!(
+            !is_row_key(&want(), &[part("id"), part("grp"), part("total")]),
+            "the index holds a column the key does not"
+        );
+        assert!(
+            !is_row_key(&want(), &[part("id"), part("id")]),
+            "a repeated part is not two columns"
+        );
+    }
+
+    /// The owner's ruling of 2026-12-03, in the DDL: a declared key is the view's unit key in the
+    /// ORDER the operator wrote, inline in the `CREATE TABLE` the shadow is built with — never an
+    /// `ALTER … ADD PRIMARY KEY` after it, and never a second structure beside it. The name
+    /// `ADD CONSTRAINT` gave the key is recorded, never rendered (lv-super's ruling of 2026-12-04):
+    /// the physical key keeps the name the engine owns, `PRIMARY` on this family.
+    #[test]
+    fn a_declared_key_is_written_in_the_order_it_was_declared() {
+        let cols = || vec![col("a", "int", "int"), col("b", "int", "int")];
+        let mut l = layout(cols(), 2, vec![0, 1], true);
+        l.identity = vec![0, 1];
+        assert!(
+            create_sql_marked(&l, "s", "t", None).contains("PRIMARY KEY (`a`, `b`)"),
+            "with no declaration the key keeps the unit order"
+        );
+        l.decl_pk = Some(crate::mv::DeclPk {
+            pos: vec![1, 0],
+            name: Some("pk_t".to_string()),
+        });
+        let sql = create_sql_marked(&l, "s", "t", None);
+        assert!(sql.contains("PRIMARY KEY (`b`, `a`)"), "{sql}");
+        assert!(!sql.contains("PRIMARY KEY (`a`, `b`)"), "{sql}");
+        assert!(
+            !sql.contains("pk_t") && !sql.contains("CONSTRAINT"),
+            "the declared name is recorded for `/stats`, never rendered into the DDL: {sql}"
+        );
+        // The NOT NULLs sit on the key's COLUMNS, not on its first or last: the same set in either
+        // order, which is what keeps the upsert's row key (`RowIndex::Primary` over the unit) and
+        // the resume check agreeing with the DDL the table was built with.
+        for c in ["`a` int NOT NULL", "`b` int NOT NULL"] {
+            assert!(sql.contains(c), "{c} of {sql}");
+        }
+        // And the key is still ONE key: no `_lv_unit`, no `_lv_row` beside it.
+        assert!(
+            !sql.contains("_lv_unit") && !sql.contains("_lv_row"),
+            "{sql}"
+        );
     }
 
     /// The ownership marker text and the quoting of the table comment (moved here with the items

@@ -1402,6 +1402,10 @@ impl Engine {
             .as_ref()
             .map(|p| p.ignored.clone())
             .unwrap_or_default();
+        // The key the definition declares, if it declares one (owner ruling of 2026-12-03): the
+        // reconcile pass decides what the view's tables do with it, exactly as it decides what to do
+        // with the indexes the same script declares.
+        let pk_decl = parsed.as_ref().and_then(|p| p.pk.clone());
         let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
         // A definition that does not parse (any more) keeps the name it had — in its own row, or
         // in the state row the last run left — so its last good table stays (it is in error, not
@@ -1447,6 +1451,10 @@ impl Engine {
             // run left recorded (`try_resume`); a built one starts empty and the pass fills it.
             decl_owed: Arc::default(),
             decl_owed_unsaved: HashSet::default(),
+            // The key the script declares, read above with the rest of it; nothing is satisfied by
+            // the table's own key until the pass has asked the table (owner ruling of 2026-12-03).
+            pk_decl,
+            covered_keys: Arc::default(),
             targets: d.targets.clone(),
             live: None,
             next: None,
@@ -1544,6 +1552,14 @@ impl Engine {
                 .iter()
                 .filter_map(|t| self.targets.get(t).map(|s| s.kind)),
         );
+        // The key the definition declares, resolved against this layout BEFORE any table is asked
+        // whether it is the table this definition describes (owner ruling of 2026-12-03): a table
+        // whose key already IS the declared one must resume on it, not rebuild, and a table keyed the
+        // engine's way must not resume as if the declaration did not exist. `shape_matches` and the
+        // converge below read this one field, which is why nothing here may ask them before it is set.
+        // A declaration the layout refuses resolves to `None` — the view runs on the key the engine
+        // derived, and the pass that records the refusal is the online one.
+        layout.decl_pk = self.slots[idx].plan_decl_pk(&layout).0;
         let mut resumed = Vec::new();
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
@@ -1695,11 +1711,11 @@ impl Engine {
             // (`Engine::reconcile_target`): a target that goes silent here ends its own turn, never
             // the resume (#530).
             let r = self.reconcile_target(idx, t, &name, &layout).await;
-            let r = r.map(|(outcome, no)| {
-                if !no.is_empty() {
-                    refused.push((t.clone(), no));
+            let r = r.map(|rec| {
+                if !rec.refused.is_empty() {
+                    refused.push((t.clone(), rec.refused));
                 }
-                outcome
+                rec.outcome
             });
             match r {
                 Ok(target::decls::Outcome::Changed) | Ok(target::decls::Outcome::Current) => {
@@ -1751,7 +1767,7 @@ impl Engine {
             catalog_head,
             table_heads: HashMap::new(),
         });
-        self.slots[idx].sync_declared_unique();
+        self.slots[idx].sync_declared_keys();
         Ok(rest)
     }
 }

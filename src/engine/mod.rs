@@ -451,6 +451,18 @@ struct Slot {
     /// Targets of this view whose persisted `pending_indexes` record is behind [`Slot::decl_owed`]:
     /// a write that did not land (or was held by the leadership gate) is owed to the next pass.
     decl_owed_unsaved: HashSet<String>,
+    /// The PRIMARY KEY the definition declares, if it declares one (owner ruling of 2026-12-03):
+    /// `ALTER TABLE <view> ADD [CONSTRAINT <name>] PRIMARY KEY (cols)`, at most one per view, as the
+    /// grammar read it ([`analyze::PkDecl`]). The slot only carries what the definition said:
+    /// whether the engine can honour it is [`target::decls::plan_pk`]'s rule, asked of the layout,
+    /// and what its table really has is the reconcile pass's question ([`target::decls::pk_state`]).
+    pk_decl: Option<analyze::PkDecl>,
+    /// The declarations this view's tables serve with their own primary key: the key the statement
+    /// declared, which the table's key already is, and any declared index over exactly its columns
+    /// (rules (a) and (d) of the owner's ruling of 2026-12-03). `/stats`' `covered_keys`, and the
+    /// one INFO line that names the key the operator gave it. Recomputed by the reconcile pass from
+    /// the table's own index set, so unlike the two records above it is never persisted.
+    covered_keys: Arc<Vec<crate::stats::CoveredKey>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1387,13 +1399,67 @@ impl Slot {
     }
 
     /// The declarations the view still wants on `target`: every declared index but the ones
-    /// recorded as failed there (#278, owner 2026-12-01: "forget about it").
+    /// recorded as failed there (#278, owner 2026-12-01: "forget about it"). What the table's own
+    /// primary key covers is not asked for either, but that is decided where the set is turned into
+    /// statements ([`target::decls::desired`]), from the same layout the key is rendered from — this
+    /// list stays what the definition declares, which is also what the failed record is keyed by.
     fn decls_for(&self, target: &str) -> Vec<analyze::IndexDecl> {
         self.decls
             .iter()
             .filter(|d| !self.idx_failed_on(target, &d.stmt))
             .cloned()
             .collect()
+    }
+
+    /// The key this view declares, resolved against `layout` (owner ruling of 2026-12-03): what
+    /// [`crate::target::unit_index`] renders as the table's PRIMARY KEY, beside the refusal to
+    /// record when the declaration is not the key the view has. A key recorded failed on ANY of the
+    /// view's targets is not declared at all: a table has one key, so one target's "this is not the
+    /// key I can build" decides it for every one of them — and the failed record is what says so,
+    /// until the statement changes, which is what the fingerprint of [`Self::prune_idx_failed`]
+    /// tracks.
+    fn plan_decl_pk(
+        &self,
+        layout: &mv::Layout,
+    ) -> (Option<mv::DeclPk>, Option<target::decls::Refusal>) {
+        target::decls::plan_pk(&self.name, self.pk_for_build().as_ref(), layout)
+    }
+
+    /// The key this view declares for anything that would build it: the declaration, unless one of
+    /// its targets has it recorded as failed — in which case there is no declaration at all, the
+    /// table is keyed the way the engine derives it, and the failed record is what says why (a table
+    /// has ONE key, so one target's "this is not the key I can build" decides it for every target of
+    /// the view). This is the half of [`Self::plan_decl_pk`] a build can ask without the engine:
+    /// [`crate::engine::build::build_task`] holds the layout but not the records, so the answer
+    /// travels to it in [`BuildSpec::pk`].
+    fn pk_for_build(&self) -> Option<analyze::PkDecl> {
+        match &self.pk_decl {
+            Some(p) if !self.targets.iter().any(|t| self.idx_failed_on(t, &p.stmt)) => {
+                Some(p.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Replaces `target`'s half of the `/stats` `covered_keys` record ([`Slot::covered_keys`]) and
+    /// says whether it changed. The reconcile pass derives the list from the table's own index set,
+    /// so a target that declares nothing has no entries; an unchanged record rewrites nothing, which
+    /// keeps the flush's fold at a reference count and, more importantly, keeps the one INFO line the
+    /// pass logs about a satisfied key to the moment the table's key really did become the declared
+    /// one (the pass runs every few seconds, and a definition does not change that often).
+    fn set_covered(&mut self, target: &str, list: Vec<crate::stats::CoveredKey>) -> bool {
+        if self
+            .covered_keys
+            .iter()
+            .filter(|c| c.target == target)
+            .eq(list.iter())
+        {
+            return false;
+        }
+        let l = Arc::make_mut(&mut self.covered_keys);
+        l.retain(|c| c.target != target);
+        l.extend(list);
+        true
     }
 
     /// Whether `index` — the name a target knows the index under, the spelling the pending record
@@ -1420,18 +1486,34 @@ impl Slot {
         })
     }
 
-    /// Brings the live layout's [`mv::Layout::declared_unique`] in line with the view's
-    /// declarations: any declared UNIQUE, built, not yet built (rows with a new key must stop being
-    /// upserted before the index exists, not after) or recorded as failed. A failed one stays on
-    /// the table until the pass drops it, and a new key upserted in between overwrites the row
-    /// that holds its value (#463; measured at r2 `abad32e`: the lag retry ran between the record
-    /// and the pass). Once it is gone, a plain INSERT of a new key can only meet the row's own
-    /// key, which goes back to the upsert (`mv::insert_new_rows`).
-    fn sync_declared_unique(&mut self) {
+    /// Brings the live layout's two declaration-derived fields in line with what the view declares
+    /// now, after a definition reload ([`mv::Layout::declared_unique`], [`mv::Layout::decl_pk`]).
+    ///
+    /// `declared_unique`: any declared UNIQUE, built, not yet built (rows with a new key must stop
+    /// being upserted before the index exists, not after) or recorded as failed. A failed one stays
+    /// on the table until the pass drops it, and a new key upserted in between overwrites the row
+    /// that holds its value (#463; measured at r2 `abad32e`: the lag retry ran between the record and
+    /// the pass). Once it is gone, a plain INSERT of a new key can only meet the row's own key, which
+    /// goes back to the upsert (`mv::insert_new_rows`).
+    ///
+    /// `decl_pk`: the key the definition declares, re-resolved against the layout (the rule is
+    /// [`target::decls::plan_pk`]'s, and a reload can change either side of it). The writes that
+    /// follow a re-declaration must target the key the table has, and the reconcile pass is what puts
+    /// the declared one on it — so the flag cannot lag the definition.
+    fn sync_declared_keys(&mut self) {
         let unique = self.decls.iter().any(|d| d.unique);
-        if let Some(l) = self.live.as_mut() {
-            l.layout.declared_unique = unique;
+        // Resolved while the slot is only read: the layout the key is checked against is the live
+        // version's own, and the answer is written to it below.
+        let (decl, has_live) = match &self.live {
+            Some(l) => (self.plan_decl_pk(&l.layout).0, true),
+            None => (None, false),
+        };
+        if !has_live {
+            return;
         }
+        let l = self.live.as_mut().expect("the live version checked above");
+        l.layout.declared_unique = unique;
+        l.layout.decl_pk = decl;
     }
 
     /// Forgets the record of every declaration that is gone — changed, removed, or under a view
@@ -1446,6 +1528,10 @@ impl Slot {
             .iter()
             .map(|d| d.stmt.as_str())
             .chain(self.decl_refused.iter().map(|r| r.stmt.as_str()))
+            // The declared key too: a definition that changes its `ADD PRIMARY KEY` — adds columns,
+            // drops the clause, renames the constraint — is a new declaration, and the one refusal
+            // the key can earn is owed its one new attempt (owner ruling of 2026-12-03).
+            .chain(self.pk_decl.iter().map(|p| p.stmt.as_str()))
             .map(|stmt| decl_fingerprint(&self.hash, stmt))
             .collect();
         let kept = |f: &crate::stats::FailedIndex| {
@@ -1505,4 +1591,10 @@ struct BuildSpec {
     /// How those declarations are NAMED on this target (#278, E7 (c) PG): the shared names of the
     /// views that share this target's schema, computed while the engine could still see them all.
     naming: target::decls::Naming,
+    /// The PRIMARY KEY the definition declares, if it declares one and no target of the view has it
+    /// recorded as failed (owner ruling of 2026-12-03, [`Slot::pk_for_build`]): the same declaration
+    /// on every spec of one build, because a view declares one key and a table has one key.
+    /// `build_task` is the one that resolves it — it holds the layout the rule ([`target::decls::plan_pk`])
+    /// needs, and the build thread cannot read the engine's records.
+    pk: Option<analyze::PkDecl>,
 }

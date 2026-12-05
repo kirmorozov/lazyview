@@ -116,6 +116,11 @@ impl Engine {
                     // #278: what this target still wants; a declaration recorded failed on it is
                     // not tried again by a build either.
                     decls: self.slots[idx].decls_for(t),
+                    // The key the definition declares (owner ruling of 2026-12-03), read through the
+                    // failed records so a build never re-attempts a key the operator was already told
+                    // no to. Like every field here it is the slot's own answer, taken before the build
+                    // thread runs; `build_task` resolves it against the layout it probes.
+                    pk: self.slots[idx].pk_for_build(),
                     opts: self.targets[t].opts.clone(),
                     kind: self.targets[t].kind,
                     srv: self.targets[t].srv.clone(),
@@ -1318,7 +1323,7 @@ impl Engine {
         }
         self.slots[i].stats.carried(carried.0, carried.1);
         // #278: the layout the build started with knew the records of that moment only.
-        self.slots[i].sync_declared_unique();
+        self.slots[i].sync_declared_keys();
         // The build seeded a cascade cache for this version: a target on the core runs with it.
         self.reseed_core_cache(def_id);
         if replan_after {
@@ -1956,7 +1961,29 @@ pub(super) async fn build_task(
         // written without the upsert (`mv::Layout::declared_unique`). The specs hold what each
         // target still wants.
         layout.declared_unique = targets.iter().any(|s| s.decls.iter().any(|d| d.unique));
+        // The key the definition declares, resolved against this layout (owner ruling of
+        // 2026-12-03): from here to the swap, every table this build creates is keyed the declared
+        // way — the inline `PRIMARY KEY (...)` of both families' `create_sql`, the row key the
+        // upserts use and the resume check that reads it back all render through
+        // [`crate::target::unit_index`], which reads this one field. The rule is the reconcile pass's
+        // own ([`target::decls::plan_pk`]), so a build and a pass can never disagree about what the
+        // key of this view is. A declaration the layout refuses is reported on every target, like an
+        // index a target refused, and the view is built on the key the engine derived. A key already
+        // recorded failed reaches this as `None` (see [`BuildSpec::pk`]): a build never re-attempts
+        // what the operator was already told no to.
         let mut refused: Vec<(String, target::decls::Refusal)> = Vec::new();
+        let (decl_pk, pk_refused) = match targets.first() {
+            // Every spec of one build carries the same declaration: the view declares one key, and
+            // the engine decides it for the view, not per target (a table has one key).
+            Some(s) => target::decls::plan_pk(&name, s.pk.as_ref(), &layout),
+            None => (None, None),
+        };
+        layout.decl_pk = decl_pk;
+        if let Some(r) = pk_refused {
+            for s in &targets {
+                refused.push((s.target.clone(), r.clone()));
+            }
+        }
         // The cascade cache is read on the source before the table is filled, so that no
         // cascade falls between the two reads: the binlog this version replays holds the rest.
         // The build's one wait (PR G §3.3, R-03 "Remains": the build is one SELECT) is asked

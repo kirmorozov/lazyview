@@ -1185,6 +1185,12 @@ pub(crate) fn fit_key_prefixed(cols: &[(&MvCol, KeyPart)], plan: &KeyPlan) -> Op
 /// columns fit the plan, otherwise a non-unique index over as many leading unit columns as fit
 /// (long strings as prefixes, which only the MySQL family has). None when not even the first unit
 /// column can be indexed; unit DELETEs and INSERTs stay correct without an index.
+///
+/// The order the PRIMARY KEY is written in is the view's when its definition declares one:
+/// [`Layout::key_cols`] is the declared order then, the unit order otherwise. Same columns either
+/// way, so this stays the one seam that decides whether the table has a primary key at all, and
+/// everything that renders the key — [`row_index`] here, `row_index_name` and the inline
+/// `PRIMARY KEY (...)` of both families' `create_table_sql` — follows it.
 pub(crate) fn unit_index(layout: &Layout, plan: &KeyPlan) -> Option<(bool, String)> {
     let parts: Vec<(&MvCol, KeyPart)> = layout
         .unit_pos
@@ -1195,7 +1201,7 @@ pub(crate) fn unit_index(layout: &Layout, plan: &KeyPlan) -> Option<(bool, Strin
         let full: Option<u64> = parts.iter().map(|(_, k)| k.full_bytes()).sum();
         if full.is_some_and(|b| b <= plan.budget) {
             let cols = layout
-                .unit_pos
+                .key_cols()
                 .iter()
                 .map(|&p| plan.quote(&layout.cols[p].name))
                 .collect::<Vec<_>>()
@@ -1276,13 +1282,25 @@ pub(crate) fn lineage_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String, S
 /// One non-unique index `_lv_p<k>` per set of partial unit positions the unit index does not
 /// start with: a partial refresh reads and replaces the rows matching those columns alone (an
 /// index range instead of a scan).
+///
+/// "Starts with" is asked of the key as the table actually writes it ([`Layout::key_cols`]), which
+/// a declared PRIMARY KEY reorders: a set the primary key leads is served by it and needs no index
+/// of its own, and a set it does not lead must have one even when the unit order leads it.
 pub(crate) fn partial_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String, String)> {
     let unit_index = unit_index(layout, plan).is_some();
+    let key = layout.key_cols();
     layout
         .partial
         .iter()
         .enumerate()
-        .filter(|(_, at)| !(unit_index && at.iter().copied().eq(0..at.len())))
+        .filter(|(_, at)| {
+            !(unit_index
+                && at.len() <= key.len()
+                && at
+                    .iter()
+                    .map(|&u| layout.unit_pos[u])
+                    .eq(key[..at.len()].iter().copied()))
+        })
         .filter_map(|(k, at)| {
             let parts: Vec<(&MvCol, KeyPart)> = at
                 .iter()
@@ -1434,6 +1452,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
             declared_unique: false,
+            decl_pk: None,
         };
         let plan = KeyPlan::for_layout(&layout, Kind::Mysql);
         assert_eq!(plan.widths, Kind::Postgres);
@@ -1488,6 +1507,7 @@ mod tests {
                 partial: Vec::new(),
                 key_budget: budget,
                 declared_unique: false,
+                decl_pk: None,
             };
             (KeyPlan::for_layout(&layout, Kind::Mysql), layout)
         };
@@ -1644,6 +1664,7 @@ mod tests {
                 partial: Vec::new(),
                 key_budget: PG_KEY_BYTES,
                 declared_unique: false,
+                decl_pk: None,
             };
             let plan = KeyPlan::for_layout(&layout, Kind::Postgres);
             let parts: Vec<(&MvCol, KeyPart)> =

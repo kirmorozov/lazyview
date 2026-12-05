@@ -33,6 +33,7 @@ fn fold(view: &str, tally: Tally, flush: Flush, pending: u64) -> Fold {
         // The tests below count rows and flushes, not the index records of the view.
         failed_indexes: Arc::default(),
         pending_indexes: Arc::default(),
+        covered_keys: Arc::default(),
     }
 }
 
