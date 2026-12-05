@@ -700,6 +700,16 @@ impl Engine {
             target_bytes: cfg.mem.lag_target_bytes,
             hold_max: cfg.lag_hold_max,
         });
+        // Every engine carries the budget it was configured with, and this is the only place an
+        // engine is built: `Engine` is private to this module with one construction site (below),
+        // `Engine::start` is `pub(super)` with one caller (`run`), so no path reaches an `Engine`
+        // without the `set_cascade_budget` above having run. Pinned here because the alternative is
+        // silent — `CASCADE_BUDGET` starts at 0, which means the bound is off.
+        debug_assert_eq!(
+            crate::accumulate::cascade_budget(),
+            cfg.mem.cascade_hold_bytes as u64,
+            "the cascade cache's byte budget is resolved where the engine is built"
+        );
         // Detached: the task ends when the engine, owner of its only sender, is dropped.
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
