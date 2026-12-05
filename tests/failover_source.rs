@@ -375,7 +375,10 @@ async fn executed_state(base_dsn: &str, maria: bool) -> Result<String> {
         .collect::<Vec<_>>()
         .join("");
     c.disconnect().await.ok();
-    ensure!(!got.is_empty(), "the server reports no executed GTID state via {st}");
+    ensure!(
+        !got.is_empty(),
+        "the server reports no executed GTID state via {st}"
+    );
     Ok(got)
 }
 
@@ -407,12 +410,7 @@ async fn wait_covers(node_dsn: &str, want: &str, maria: bool) -> Result<()> {
                         "1",
                     )
                 };
-                let done = scalar(&mut c, &q)
-                    .await
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(yes);
+                let done = scalar(&mut c, &q).await.ok().flatten().as_deref() == Some(yes);
                 c.disconnect().await.ok();
                 Ok(done)
             }
