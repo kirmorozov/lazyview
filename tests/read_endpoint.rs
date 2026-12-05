@@ -74,6 +74,14 @@ const READ_KILL_ALLOWANCE_MS: u64 = 1000;
 /// believed: well past any bound in this file, far inside the servers' `lock_wait_timeout`.
 const BLOCK_PROOF: Duration = Duration::from_secs(6);
 
+/// The window a lagging reader is watched for, when the assertion is that nothing was served.
+/// It is one batch bound plus a slack ([`DEFAULT_BOUND_MS`] is the `LAZYVIEW_READ_MAX_LAG_MS` the
+/// run is started with) because the fact being denied is "a read at the bound completed": had the
+/// reader been answerable, its wait would have returned and the refresh landed inside one bound.
+/// A window shorter than the bound could not tell a refused read from a slow one, which is the
+/// difference this case exists over — so the length is the engine's number, not this file's.
+const LAG_OBSERVE: Duration = Duration::from_millis(DEFAULT_BOUND_MS + 500);
+
 /// The tables of every case: neutral names, no application vocabulary (the copy-set rule).
 const DDL: &[&str] = &[
     "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL)",
@@ -548,6 +556,18 @@ async fn schema_reached(dsn: &str, schema: &str) -> Result<()> {
 
 /// `@@GLOBAL` variable as text, `None` where the server does not know it (the flavor and topology
 /// gates: `wsrep_on`, `group_replication_consistency`).
+/// One `SHOW GLOBAL STATUS` counter's value. The wsrep state is reported there, not as a
+/// `@@GLOBAL` variable, and it is the members' own account of whether they are one component.
+async fn status_var(base: &str, name: &str) -> Result<Option<String>> {
+    let mut c = connect(base).await?;
+    let r = rows(&mut c, &format!("SHOW GLOBAL STATUS LIKE '{name}'")).await;
+    c.disconnect().await.ok();
+    Ok(r?
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().nth(1).flatten()))
+}
+
 async fn global_var(base: &str, name: &str) -> Result<Option<String>> {
     let mut c = connect(base).await?;
     let r = scalar(&mut c, &format!("SELECT CAST(@@GLOBAL.{name} AS CHAR)")).await;
@@ -753,7 +773,7 @@ fn read_endpoint_lagging_reader_is_waited_for() {
             // budget, because "no rows arrived" is only falsifiable after someone had the chance
             // to deliver some.
             let rows0 = eng.snapshot().mv_rows_inserted;
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(LAG_OBSERVE).await;
             ensure!(
                 state(&db).await? == before,
                 "the view answered rows the reader has not applied"
@@ -1484,6 +1504,63 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                     authority_of(dsn)
                 );
             }
+            // The premise, from the members themselves. `wsrep_provider` only says a member
+            // loaded the provider; these three say it is in the same component as the writer and
+            // applies what the other members commit — which is the whole ability the causal leg is
+            // about. The state texts go to the log too: they are the numbers that say whether a
+            // member can ever hold the position the other one's writes reach.
+            let mut members = Vec::new();
+            for (what, dsn) in [("writer", &db.dsn), ("reader", &rd)] {
+                let size = status_var(dsn, "wsrep_cluster_size").await?;
+                let state = status_var(dsn, "wsrep_local_state_comment").await?;
+                let applied = status_var(dsn, "wsrep_last_committed").await?;
+                let gtid = global_var(dsn, "gtid_binlog_state").await?;
+                ctx.log(format!(
+                    "galera {what} {}: wsrep_cluster_size={size:?} wsrep_local_state_comment={state:?} \
+                     wsrep_last_committed={applied:?} gtid_binlog_state={gtid:?}",
+                    authority_of(dsn)
+                ));
+                members.push((what, size, applied));
+            }
+            let same_size = members[0].1 == members[1].1 && members[0].1.as_deref() == Some("3");
+            if !same_size {
+                ctx.log(format!(
+                    "EXCLUDED from the claimed proof: the two members are not one component \
+                     (wsrep_cluster_size {:?} on the writer, {:?} on the reader), so the reader is \
+                     not receiving what the writer commits and no wait for it could be answered; \
+                     the lane's galera family is the thing to fix, not the engine",
+                    members[0].1, members[1].1
+                ));
+                return Ok(());
+            }
+            // And the writes really do cross: one row on the writer, then the reader's own applied
+            // counter has to move. Bounded, and its budget is a fact about the provider, not a
+            // settle window: the poll ends when the number moves.
+            let before = status_var(&rd, "wsrep_last_committed").await?;
+            add_rows(&db, 400, 402).await?;
+            let mut crossed = false;
+            for _ in 0..600 {
+                let now = status_var(&rd, "wsrep_last_committed").await?;
+                if now != before {
+                    crossed = true;
+                    ctx.log(format!(
+                        "galera: what the writer committed reached the reader (\
+                         wsrep_last_committed {before:?} -> {now:?})"
+                    ));
+                    break;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+            if !crossed {
+                ctx.log(format!(
+                    "EXCLUDED from the claimed proof: 30 s after the writer committed, the reader's \
+                     wsrep_last_committed had not moved from {before:?}: this family's members do \
+                     not replicate to each other, so the causal leg asks the reader for a position \
+                     it will never hold; that is the family's configuration, and the numbers are in \
+                     the log above"
+                ));
+                return Ok(());
+            }
             let mut eng = ready(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[]).await?;
             ensure!(
                 reader_conns(&base, &db.name).await? >= 1,
@@ -1682,7 +1759,11 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             }
             // Release the lock and let the applier drain; the guarded read comes back with the rows.
             let t_kill = Instant::now();
-            exec(&mut holder, "COMMIT").await?;
+            // The holder read rows under `FOR UPDATE` and wrote nothing, so releasing it is a
+            // rollback; committing it instead can be refused by the group (`ERROR 1180 … 'Lock
+            // deadlock; Retry transaction' during COMMIT` on a secondary whose applier raced the
+            // same locks), which would fail the case over the way it tidied up.
+            exec(&mut holder, "ROLLBACK").await?;
             exec(&mut holder, "SET GLOBAL super_read_only = ON").await?;
             holder.disconnect().await.ok();
             wait_reader_has(&base, &set, ctx.server().is_mariadb(), t_catchup()).await?;
