@@ -302,6 +302,13 @@ struct Next {
     /// table they belong to is swapped in, not before (a build that is never swapped in recorded
     /// nothing, and the next one tries again).
     refused: Vec<(String, target::decls::Refusal)>,
+    /// The hand-made indexes the table this version replaces was carrying, read off it by the build
+    /// ([`Built::carry`]) and kept HERE rather than on the report: a build that leaves its swap to
+    /// `swap_task` is finished by TWO reports — the build's own, which carries them and says
+    /// nothing was swapped, and the swap task's, which says what swapped and knows nothing about
+    /// indexes — and [`Engine::apply_build_report`] writes the later one over the earlier. Only the
+    /// run that really swapped owes the set, and only the version is there for both runs.
+    carry: Vec<(String, Vec<target::decls::HandMade>)>,
     /// Targets already swapped (a swap interrupted on one target is resumed on the rest).
     swapped: HashSet<String>,
     /// Targets whose swap gave up on its own bounded lock wait (`swap_lock_wait_s`, a reader

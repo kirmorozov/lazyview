@@ -253,6 +253,7 @@ impl Engine {
             hash,
             decl_hash,
             refused: Vec::new(),
+            carry: Vec::new(),
             swapped: HashSet::new(),
             lock_wait: HashSet::new(),
             started: self.boundary.to_position(),
@@ -480,6 +481,23 @@ impl Engine {
                 let view = n.name.clone();
                 let swapping = n.swapping;
                 let moved = slots[i].def_id != def_id;
+                // The carry is the build's own reading of the table this version replaces, and the
+                // report that names the swap may be a DIFFERENT report: a build that leaves its swap
+                // to `swap_task` is finished twice — the build's own report (carry set, nothing
+                // swapped yet) and the swap task's (`carry: Vec::new()`, which knows only the rename)
+                // — and this function writes the later one over the earlier. So the set is folded onto
+                // the VERSION here, where both reports pass, and the run that really renames is the one
+                // that hands it to the online pass. Measured on a PostgreSQL target, where the deferred
+                // carry is an operator's only path onto the new table: the build reported
+                // `carry=[("pg", ["hm_n"])] swapped=[]`, the swap task reported `carry=[]
+                // swapped=["pg"]`, and the pass after the swap was handed nothing.
+                if let Ok(b) = done.result.as_ref() {
+                    for (t, hand) in &b.carry {
+                        if !n.carry.iter().any(|(x, _)| x == t) {
+                            n.carry.push((t.clone(), hand.clone()));
+                        }
+                    }
+                }
                 n.done = Some(done.result);
                 n.lost = None;
                 debug!(
@@ -762,7 +780,9 @@ impl Engine {
             lock_wait,
             cache,
             refused,
-            carry,
+            // Already folded onto `n.carry` by `apply_build_report`, which every report of this
+            // generation passes through — including the swap task's, which brings none of its own.
+            carry: _,
         } = match n.done.take().unwrap() {
             Ok(b) => b,
             Err(e) => {
@@ -771,6 +791,10 @@ impl Engine {
             }
         };
         let log = n.dirty.cache.install(cache);
+        // Everything this version's build read off the table it replaces, gathered by
+        // `apply_build_report` from every report of this generation (the build's own and, when the
+        // swap was left to `swap_task`, the swap task's too).
+        let carry = n.carry.clone();
         accumulate::drain(&n.plan, &mut n.dirty, log);
         n.refused.extend(refused);
         n.swapped.extend(swapped);
@@ -2156,6 +2180,13 @@ pub(super) async fn build_task(
                 let carry: Vec<target::decls::HandMade> =
                     hand.into_iter().filter(|h| h.why.is_none()).collect();
                 if !carry.is_empty() {
+                    debug!(
+                        view = %name,
+                        target = %spec.target,
+                        "the rebuild carries {} hand-made index(es) of `{name}` onto the shadow: {}",
+                        carry.len(),
+                        carry.iter().map(|h| format!("`{}`", h.name)).collect::<Vec<_>>().join(", ")
+                    );
                     carry_all.push((spec.target.clone(), carry.clone()));
                 }
                 let declared = target::decls::apply_shadow(
@@ -2684,6 +2715,72 @@ pub(super) mod tests {
             save_floor_of(&boundary, &[s], |_| None, None),
             since,
             "the live version's own debt, not the routine build's read"
+        );
+    }
+
+    /// The carry is what the BUILD read off the table its swap replaces, so the report that only
+    /// names the swap must not drop it. A build that leaves its swap to `swap_task` is finished by two
+    /// reports — the build's (carry set, nothing swapped yet) and the swap task's (renamed, `carry`
+    /// empty by that path's construction) — and `apply_build_report` writes the later over the
+    /// earlier. Measured on a PostgreSQL target, where the deferred carry is an operator's index's only
+    /// path onto the new table: `carry=[("pg", ["hm_n"])] swapped=[]` then `carry=[] swapped=["pg"]`,
+    /// and the online pass after the rename was handed nothing, so the index went with the old table
+    /// without one line about it.
+    #[test]
+    fn the_carry_of_a_build_survives_the_report_that_only_names_the_swap() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut n = next(&p, pos("binlog.000004", 90), None);
+        n.generation = 41;
+        let mut slots = [slot(None, Some(n))];
+        let m = Metrics::default();
+        let report =
+            |swapped: Vec<&str>, carry: Vec<(String, Vec<target::decls::HandMade>)>| BuildDone {
+                def_id: 7,
+                generation: 41,
+                result: Ok(Built {
+                    layout: layout(),
+                    failed: Vec::new(),
+                    swapped: swapped.into_iter().map(str::to_string).collect(),
+                    lock_wait: Vec::new(),
+                    cache: cascade::Cache::default(),
+                    refused: Vec::new(),
+                    carry,
+                }),
+            };
+        let hand = vec![(
+            "t1".to_string(),
+            vec![target::decls::HandMade {
+                name: "hm_n".into(),
+                cols: vec!["n".into()],
+                parts: vec![None],
+                unique: false,
+                fulltext: false,
+                why: None,
+            }],
+        )];
+        // The build's own report: the shadow is ready, the swap is still owed.
+        assert!(Engine::apply_build_report(
+            &mut slots,
+            &m,
+            report(Vec::new(), hand)
+        ));
+        // The swap task's report, which names the rename and knows nothing about indexes.
+        assert!(Engine::apply_build_report(
+            &mut slots,
+            &m,
+            report(vec!["t1"], Vec::new())
+        ));
+        let n = slots[0].next.as_ref().unwrap();
+        assert_eq!(
+            n.carry
+                .iter()
+                .map(|(t, h)| (
+                    t.as_str(),
+                    h.iter().map(|x| x.name.as_str()).collect::<Vec<_>>()
+                ))
+                .collect::<Vec<_>>(),
+            vec![("t1", vec!["hm_n"])],
+            "the version that swapped still owes the operator's index to the online pass"
         );
     }
 }
