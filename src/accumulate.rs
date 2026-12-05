@@ -390,6 +390,33 @@ pub struct ViewDirty {
     pub tally: Tally,
     /// Per-version cascade cache (`crate::cascade`): kept by `take`, dropped by `merge`.
     pub cache: crate::cascade::Cache,
+    /// Estimated bytes the kept child rows of `cache` occupy (review R-01, budget PR M4):
+    /// maintained by the put/child/parent call sites below (`cache_child`, `cache_parent`) so the
+    /// byte budget `Config::mem.cascade_hold_bytes` has a bound that acts. Not malloc accounting:
+    /// `kept_entry_bytes` is a deterministic estimate over the stored values, so a removal
+    /// subtracts exactly what the insertion of the same entry added (the entry is looked up by
+    /// key before removal). Kept with `cache` by `take`; not carried by `merge` (the `cache`
+    /// rule). Cost: per kept row event, two hash lookups and one size walk over the row's datums
+    /// — no allocation; per parent change, one pass over the moved FK bucket, which
+    /// `Cache::parent` pays anyway; per flush and process, nothing (the gauge is one read of
+    /// this integer).
+    pub cache_bytes: u64,
+    /// Per mapped cascade route: the byte budget stopped keeping its rows, so the map cannot
+    /// vouch that it names every child under a parent key (rows skipped at keep time, and the
+    /// build's seed read skipped rows too). A parent change on such a route does not trust the
+    /// map alone: the route names the units from the materialized table where it can
+    /// (`name_cascade`), else the whole view is refreshed in place (`mark_all_gap`) — a refresh,
+    /// never a rebuild (owner rule), and `all` coalesces so N parent changes in one flush cost
+    /// one refresh. The latch heals when the route is seeded again (a build), never while it
+    /// keeps rows the budget has not accounted for. Kept with `cache` by `take`; not carried by
+    /// `merge`.
+    pub cascade_budget_gap: Vec<bool>,
+    /// Times the byte budget made a decision on `cache` since the last report (a skipped keep,
+    /// or a gap-forced name read / whole-view refresh at a parent change): a fact on the buffer
+    /// that the engine reports as the `cascade_budget_events` Metric in `publish_stats`, never
+    /// counted in accumulate itself (the `gap_mark_all` pattern). Kept with `tally` by `take`;
+    /// not carried by `merge`.
+    pub cascade_budget_events: u64,
 }
 
 impl ViewDirty {
@@ -514,10 +541,20 @@ impl ViewDirty {
 
     pub fn take(&mut self) -> ViewDirty {
         let n = self.images.len();
+        // The byte-budget bookkeeping belongs to the cache, which this buffer keeps (below):
+        // save the three fields, hand everything else to the flush, give the cache's record back.
+        let (cache_bytes, budget_gap, budget_events) = (
+            std::mem::take(&mut self.cache_bytes),
+            std::mem::take(&mut self.cascade_budget_gap),
+            std::mem::take(&mut self.cascade_budget_events),
+        );
         let mut out = std::mem::take(self);
         self.images = vec![KeySet::default(); n];
         self.tally = std::mem::take(&mut out.tally);
         self.cache = std::mem::take(&mut out.cache);
+        self.cache_bytes = cache_bytes;
+        self.cascade_budget_gap = budget_gap;
+        self.cascade_budget_events = budget_events;
         if out.images.len() < n {
             out.images.resize(n, KeySet::default());
         }
@@ -1588,7 +1625,14 @@ fn feed_mapped_cascade(
         (Some(n), true, FkAction::Cascade) => kept_under_new(c, &dirty.cache, ci, &old, n),
         _ => Vec::new(),
     };
-    let fed = match dirty.cache.parent(ci, &old, new.as_ref()) {
+    // A route the byte budget stopped (see `ViewDirty::cascade_budget_gap`): the map cannot
+    // vouch that it names every child under `old` — rows the budget skipped were never kept,
+    // and the seed read skipped its share too — so whatever the map below answers, the units of
+    // the rows it is missing are unknown. Decide after `old` moves into the arms; the clone is
+    // paid only while the route is gapped, on a parent change (never per row event).
+    let budget_gap = dirty.cascade_budget_gap.get(ci).copied().unwrap_or(false);
+    let old_for_gap = budget_gap.then(|| old.clone());
+    let fed = match cache_parent(dirty, ci, &old, new.as_ref()) {
         // Logged while seeding: `drain` expands it once the cache is installed, so the
         // version must hold this change's position until then.
         None => Fed::Recorded,
@@ -1647,7 +1691,197 @@ fn feed_mapped_cascade(
         dirty.rebuild = true;
         return Fed::Recorded;
     }
+    // The budget-gap answer of the note above: name the units from the materialized table where
+    // the route can (one bounded read per route per flush, deduplicated in `name_pending`), else
+    // pay one in-place whole-view refresh — a refresh, never a rebuild (owner rule), and `all`
+    // and the pending names coalesce, so consecutive parent deletes of one flush cost one
+    // refresh (the acceptance the review asks: bounded repair rate, `all` not `rebuild`).
+    if let Some(old) = old_for_gap {
+        if c.name_cols.is_some() {
+            dirty.name_cascade(ci, old);
+        } else {
+            dirty.mark_all_gap(plan);
+        }
+        dirty.cascade_budget_events += 1;
+        return Fed::Recorded;
+    }
     fed
+}
+
+// --- The cascade cache's byte budget (review R-01, budget PR M4) -------------------------
+//
+// `src/cascade.rs` is in the verbatim-copy set for lazy-wire-fire, so the counter and the
+// stop-keep live here, at the call sites, and the cache itself is untouched. The budget arrives
+// once at engine startup (`set_cascade_budget`, beside the other budgets resolved from
+// `Config::mem`): what the hot path pays per event that touches a cached route is one relaxed
+// atomic load and one deterministic size estimate — no allocation, and nothing at all for the
+// events that touch no cached route (these wrappers run only where the cache ran before). Past
+// the budget nothing more is kept (the `put` is skipped) and the route is latched as a gap;
+// parent changes on a gapped route pay the bounded name read or one whole-view refresh (see
+// `feed_mapped_cascade`), a refresh and never a rebuild. No kept entry is ever evicted (a
+// half-evicted map would lie about what it holds), so the cache sits at budget + one entry's
+// overshoot, which is why the gauge may read a hair above the budget and stays there.
+
+/// The cascade cache's byte budget (`Config::mem.cascade_hold_bytes`), stored once at engine
+/// startup like the other M1 budgets — the hot path reads a number, it resolves nothing.
+/// 0 means unbounded: the default for unit tests and library use, the pre-budget behaviour.
+static CASCADE_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Records the process-wide cascade cache budget (see [`CASCADE_BUDGET`]): called once from the
+/// engine's startup with `Config::mem.cascade_hold_bytes`, like the dedup core's bound.
+pub fn set_cascade_budget(bytes: u64) {
+    CASCADE_BUDGET.store(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn cascade_budget() -> u64 {
+    CASCADE_BUDGET.load(Ordering::Relaxed)
+}
+
+/// Estimated bytes of one stored value: the same value always gives the same number, which is
+/// what makes an insertion and the removal of that same entry cancel exactly (a removal looks
+/// the entry up by key before dropping it). Not malloc accounting: the `Datum` word is taken
+/// inline and only `Bytes` adds heap — the same direction of undercount as the engine's
+/// `KEY_BYTES` estimate ("wide images count low"), which the sizing rule prices in.
+fn datum_bytes(d: &Datum) -> usize {
+    match d {
+        Datum::Bytes(b) => b.len(),
+        _ => 0,
+    }
+}
+
+fn key_bytes(k: &Key) -> usize {
+    k.len() * std::mem::size_of::<Datum>() + k.iter().map(datum_bytes).sum::<usize>()
+}
+
+/// The estimate for one kept child row: its key, its FK and its stored column values (the
+/// `HashMap` slot overhead stays uncounted, as `KEY_BYTES` leaves it: a known low estimate the
+/// sizing rule multiplies, not a leak).
+pub(crate) fn kept_entry_bytes(key: &Key, row: &KeptRow) -> usize {
+    key_bytes(key)
+        + key_bytes(&row.fk)
+        + row.values.len() * std::mem::size_of::<Option<Datum>>()
+        + row.values.iter().flatten().map(datum_bytes).sum::<usize>()
+}
+
+/// The kept bytes of a whole cache (the estimate above): the two places a cache arrives whole
+/// rather than row by row account with this one walk — a build installing its seeded cache (the
+/// seed read enforced the budget as it filled), and the rare `restore_lost_caches`. Once per
+/// build or sync, never per event.
+pub(crate) fn cache_bytes(cache: &cascade::Cache) -> u64 {
+    cache
+        .routes
+        .iter()
+        .flat_map(|r| r.rows.iter())
+        .map(|(k, row)| kept_entry_bytes(k, row) as u64)
+        .sum()
+}
+
+/// Latches route `ci`'s budget gap (see [`ViewDirty::cascade_budget_gap`]), warns once per
+/// latch (a transition, not per event: the same cache warns again only when it heals and gaps
+/// afresh) and counts the decision into the report fact.
+pub(crate) fn note_cascade_over_budget(dirty: &mut ViewDirty, ci: usize) {
+    if dirty.cascade_budget_gap.len() <= ci {
+        dirty.cascade_budget_gap.resize(ci + 1, false);
+    }
+    dirty.cascade_budget_events += 1;
+    if !dirty.cascade_budget_gap[ci] {
+        dirty.cascade_budget_gap[ci] = true;
+        tracing::warn!(
+            route = ci,
+            budget = cascade_budget(),
+            held = dirty.cache_bytes,
+            "the cascade cache reached its byte budget: this route stops keeping child rows, and a parent change on it costs a bounded name read or a whole-view refresh (the memory budget of the process, and so this budget, is set by LAZYVIEW_MEMORY_BUDGET_BYTES)"
+        );
+    }
+}
+
+/// `Cache::child` at the byte budget: accounts `ViewDirty::cache_bytes` exactly on both sides
+/// (the entry leaving is looked up by key, the entry entering is estimated with the same
+/// function), and past the budget keeps the removal only — which frees memory — skipping the
+/// keep and latching the route's gap. While the cache is seeding the change is logged for
+/// `drain`, which accounts it then (the rows map does not move here).
+fn cache_child(dirty: &mut ViewDirty, ci: usize, old: Option<Key>, new: Option<(Key, KeptRow)>) {
+    if dirty.cache.is_seeding() {
+        dirty.cache.child(ci, old, new);
+        return;
+    }
+    // What leaves the map: the entry under `old`, and the entry the put replaces under the new
+    // key (`feed_map_with_image` passes old = None when only the FK moved). Two hash lookups on
+    // a hot path that already pays its hash updates inside `Cache::child`; O(1) each.
+    let mut freed: u64 = 0;
+    if let Some(k) = old.as_ref() {
+        if let Some(r) = dirty.cache.rows(ci).and_then(|rt| rt.rows.get(k)) {
+            freed += kept_entry_bytes(k, r) as u64;
+        }
+    }
+    let add = new
+        .as_ref()
+        .map(|(k, row)| kept_entry_bytes(k, row) as u64)
+        .unwrap_or(0);
+    if let Some((nk, _)) = new
+        .as_ref()
+        .filter(|(k, _)| old.as_ref().is_none_or(|o| o != k))
+    {
+        if let Some(r) = dirty.cache.rows(ci).and_then(|rt| rt.rows.get(nk)) {
+            freed += kept_entry_bytes(nk, r) as u64;
+        }
+    }
+    let after = dirty.cache_bytes.saturating_sub(freed).saturating_add(add);
+    let budget = cascade_budget();
+    if add > 0 && budget > 0 && after > budget {
+        // Stop keeping: apply the removals only, and make the route a gap. No eviction of kept
+        // rows, and no silently stale view: a parent change on the route takes the name read or
+        // the whole-view refresh (`feed_mapped_cascade`), and a build seeds the route again.
+        dirty.cache.child(ci, old, None);
+        dirty.cache_bytes = dirty.cache_bytes.saturating_sub(freed);
+        note_cascade_over_budget(dirty, ci);
+        return;
+    }
+    dirty.cache.child(ci, old, new);
+    dirty.cache_bytes = after;
+}
+
+/// `Cache::parent` with the accounting: the rows a delete / SET NULL drops free their bytes, and
+/// a CASCADE key update pays the FK values' size difference (every row of the bucket carries the
+/// FK it is bucketed under, so the delta is `n × (key_bytes(new) − key_bytes(old))` — no clone
+/// of the bucket). The bucket is sized before the call because `Cache::parent` returns the rows,
+/// not their keys; one O(bucket) pass beside the one `Cache::parent` itself pays.
+fn cache_parent(
+    dirty: &mut ViewDirty,
+    ci: usize,
+    old: &Key,
+    new: Option<&Key>,
+) -> Option<Vec<KeptRow>> {
+    let bucket = dirty
+        .cache
+        .rows(ci)
+        .and_then(|rt| rt.by_fk.get(old))
+        .map(|keys| {
+            (
+                keys.len(),
+                keys.iter()
+                    .filter_map(|k| {
+                        dirty
+                            .cache
+                            .rows(ci)
+                            .and_then(|rt| rt.rows.get(k))
+                            .map(|r| kept_entry_bytes(k, r) as u64)
+                    })
+                    .sum::<u64>(),
+            )
+        })
+        .unwrap_or((0, 0));
+    let rows = dirty.cache.parent(ci, old, new);
+    if rows.is_some() {
+        if children_vanish(new) {
+            dirty.cache_bytes = dirty.cache_bytes.saturating_sub(bucket.1);
+        } else if let Some(nk) = new {
+            let per = key_bytes(nk) as i64 - key_bytes(old) as i64;
+            let held = dirty.cache_bytes as i64 + per * bucket.0 as i64;
+            dirty.cache_bytes = held.max(0) as u64;
+        }
+    }
+    rows
 }
 
 /// Whether the children of a parent change have vanished from where the cascade map keeps them:
@@ -1852,7 +2086,7 @@ pub(crate) fn feed_map_with_image(
         .map(|(k, _)| k.clone())
         .filter(|k| new.as_ref().is_none_or(|(nk, _)| nk != k));
     let seeding = dirty.cache.is_seeding();
-    dirty.cache.child(ci, old_key, new);
+    cache_child(dirty, ci, old_key, new);
     // A ready cache changes in memory only: nothing is buffered to refresh and a restart seeds
     // the cache again, so no replay position is held (Recorded would pin the version's `since`
     // on an empty buffer, e.g. a row of a level the view does not read). While seeding, the
@@ -1908,7 +2142,7 @@ pub(crate) fn replay_with_image(
 pub fn drain(plan: &ViewPlan, dirty: &mut ViewDirty, log: Vec<cascade::Logged>) {
     for entry in log {
         match entry {
-            cascade::Logged::Child { route, old, new } => dirty.cache.child(route, old, new),
+            cascade::Logged::Child { route, old, new } => cache_child(dirty, route, old, new),
             cascade::Logged::Parent { route, old, new } => {
                 let c = &plan.cascades[route];
                 if dirty.cache.gap {
@@ -1927,7 +2161,7 @@ pub fn drain(plan: &ViewPlan, dirty: &mut ViewDirty, log: Vec<cascade::Logged>) 
                     }
                     _ => Vec::new(),
                 };
-                if let Some(rows) = dirty.cache.parent(route, &old, new.as_ref()) {
+                if let Some(rows) = cache_parent(dirty, route, &old, new.as_ref()) {
                     if rows.is_empty()
                         && moved.is_empty()
                         && dirty.cache.gap
@@ -1961,6 +2195,22 @@ pub fn drain(plan: &ViewPlan, dirty: &mut ViewDirty, log: Vec<cascade::Logged>) 
                 }
                 if !moved.is_empty() {
                     expand(plan, route, moved, new.as_ref(), dirty);
+                }
+                // The budget-gap answer, as in `feed_mapped_cascade`: a route whose kept rows the
+                // byte budget stopped cannot name every child this parent change moved, so the
+                // units the map is missing stand for the name read or the whole-view refresh.
+                if dirty
+                    .cascade_budget_gap
+                    .get(route)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    if c.name_cols.is_some() {
+                        dirty.name_cascade(route, old.clone());
+                    } else {
+                        dirty.mark_all_gap(plan);
+                    }
+                    dirty.cascade_budget_events += 1;
                 }
             }
         }

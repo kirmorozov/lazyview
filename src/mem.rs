@@ -145,6 +145,14 @@ pub struct MemoryBudget {
     pub lag_target_bytes: usize,
     /// The dedup core's own byte bound (`exec::Dedup::new`: its caller stops reading above it).
     pub dedup_max_bytes: usize,
+    /// The in-memory cascade cache (`crate::cascade`: the kept child rows of mapped cascades,
+    /// review R-01's unbounded buffer). The bound that acts lives at the put/child/parent call
+    /// sites of `crate::accumulate` (the counter `ViewDirty::cache_bytes`): past it no further
+    /// child row is kept, the route is latched as a gap, and a parent change on that route costs
+    /// a bounded name read or a whole-view refresh — a refresh, never a rebuild. Half the hold
+    /// the total gives the correctness buffers: a cache miss costs bounded work (a refresh), an
+    /// overflow here costs the memory the owner wants for steady operation.
+    pub cascade_hold_bytes: usize,
 }
 
 impl MemoryBudget {
@@ -162,6 +170,8 @@ impl MemoryBudget {
         // one number (and the catch-up is the one hold that must never be traded against the
         // shared binlog reader — see `MemoryBudget::lag_build_hold_bytes`).
         let catch_up = (hold / 4).min(reserve).max(MIN_BYTES);
+        // The cascade cache is bounded at half a hold (see `MemoryBudget::cascade_hold_bytes`).
+        let cascade = (hold / 2).max(MIN_BYTES);
         let as_usize = |b: u64| b.min(usize::MAX as u64) as usize;
         Self {
             source,
@@ -178,6 +188,7 @@ impl MemoryBudget {
             // few replicas behind together still fit the hold the total gave this buffer.
             lag_target_bytes: as_usize((hold / LAG_TARGET_SHARE).max(1)),
             dedup_max_bytes: as_usize(hold),
+            cascade_hold_bytes: as_usize(cascade),
         }
     }
 
