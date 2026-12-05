@@ -426,8 +426,12 @@ impl Engine {
     /// The source's binlog position now (right after a catalog read: every DDL that read saw is
     /// before it); `None` if it cannot be read.
     pub(super) async fn catalog_head(&mut self) -> Option<Position> {
-        self.src
-            .run(async |c| binlog::current_position(c).await)
+        // A position of the stream, so a position of the stream's server ([`Engine::on_stream`]):
+        // it is compared against the cursor and against DDL the stream carries, and the reader's
+        // coordinates describe its own relaying log. The catalog read itself stays on the reader:
+        // every DDL it saw came out of the writer's stream, so the writer's position now is still
+        // an upper bound for what that read could have seen.
+        self.on_stream(async |c| binlog::current_position(c).await)
             .await
             .ok()
     }

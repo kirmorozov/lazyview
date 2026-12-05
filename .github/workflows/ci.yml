@@ -498,9 +498,9 @@ jobs:
           LAZYVIEW_TEST_READ_DSNS: mariadb114b=mysql://lv:lv@127.0.0.1:33415/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          # The MariaDB pre-flight refusal is not strict here yet: the case runs on the flavor's
-          # own unfenceable condition and lv-super reviews its outcome before it is demanded.
-          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back"
+          # The §6 refusal is demanded here too: its condition is the flavor's own unfenceable
+          # state (MASTER_GTID_WAIT refused with gtid_strict_mode off), created on the reader.
+          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
         run: |
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never 2>&1 | tee read-endpoint-mariadb114a.log
           for t in read_endpoint_without_settings_reads_the_source \
@@ -509,7 +509,8 @@ jobs:
                    read_endpoint_delayed_applier_completes_with_correct_rows \
                    read_endpoint_blocked_lookup_is_cancelled_at_the_deadline \
                    read_endpoint_refuses_reader_that_is_the_writer \
-                   read_endpoint_refuses_unreachable_reader_without_falling_back; do
+                   read_endpoint_refuses_unreachable_reader_without_falling_back \
+                   read_endpoint_refuses_reader_the_flavor_cannot_fence; do
             grep -q "^test $t \.\.\. ok$" read-endpoint-mariadb114a.log || { echo "::error::$t did not run and pass reading from mariadb114b"; exit 1; }
           done
       - name: collect server logs
@@ -686,13 +687,14 @@ jobs:
           LAZYVIEW_TEST_READ_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest,galera114-3=mysql://lv:lv@127.0.0.1:33513/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_galera_reads_are_causal_never_stale,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back"
+          LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_galera_reads_are_causal_never_stale,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
         run: |
           cargo test --locked --test read_endpoint -- --test-threads=1 --color never 2>&1 | tee read-endpoint-galera114.log
           for t in read_endpoint_without_settings_reads_the_source \
                    read_endpoint_galera_reads_are_causal_never_stale \
                    read_endpoint_refuses_reader_that_is_the_writer \
-                   read_endpoint_refuses_unreachable_reader_without_falling_back; do
+                   read_endpoint_refuses_unreachable_reader_without_falling_back \
+                   read_endpoint_refuses_reader_the_flavor_cannot_fence; do
             grep -q "^test $t \.\.\. ok$" read-endpoint-galera114.log || { echo "::error::$t did not run and pass reading from another member"; exit 1; }
           done
       - name: collect server logs

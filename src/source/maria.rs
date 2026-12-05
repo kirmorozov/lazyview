@@ -638,7 +638,12 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
             (),
         )
         .await
-        .context("the read endpoint cannot run MASTER_GTID_WAIT (grants? GTIDs?)")?;
+        .with_context(|| {
+            format!(
+                "the read endpoint cannot run MASTER_GTID_WAIT (grants? GTIDs? gtid_strict_mode?) \
+                 — a reader whose wait does not run cannot be fenced exactly; unset {setting}"
+            )
+        })?;
     match r {
         Some(Some(0)) => {}
         Some(Some(n)) => bail!(
@@ -652,10 +657,7 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
     }
     // Galera (§6.4): the session-causal guard must exist; `init_read_session` sets it per read
     // connection below.
-    if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_on AS CHAR)")
-        .await?
-        .as_deref()
-        == Some("1")
+    if mysql::is_wsrep_node(conn).await?
         && mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
             .await?
             .is_none()
@@ -676,10 +678,7 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
 /// provider default stays (the batch's GTID wait above remains the freshness bound — a stalled
 /// applier hangs the read, it never answers stale).
 pub(crate) async fn init_read_session(conn: &mut Conn, ceil_s: u64) -> Result<()> {
-    if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_on AS CHAR)")
-        .await?
-        .as_deref()
-        == Some("1")
+    if mysql::is_wsrep_node(conn).await?
     {
         conn.query_drop("SET SESSION wsrep_sync_wait = 1").await?;
         // The bound is asked, not demanded: an older provider without the variable keeps its
