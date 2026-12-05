@@ -240,8 +240,18 @@ pub struct Gauges {
     /// Estimated bytes of the child rows the cascade cache keeps, all live versions together
     /// (`crate::cascade`, the counter `ViewDirty::cache_bytes` the call sites of
     /// `crate::accumulate` maintain), published per flush in `publish_stats` — never per binlog
-    /// event. Compare with `Config::mem.cascade_hold_bytes` (the budget of one cache; this gauge
-    /// sums over views, review R-01 / N-06).
+    /// event. And what it is NOT: the reading of one budget. `Config::mem.cascade_hold_bytes` bounds
+    /// ONE live version's cache (`ViewDirty::cache_bytes` is per view), so this sum is expected to
+    /// sit above that field as soon as two views keep rows at all: the ceiling to compare it with is
+    /// `N × cascade_hold_bytes` for the `N` live versions with a mapped cascade route — the views the
+    /// instance maintains whose child rows the cache keeps (`docs/views.md`, cascading foreign keys)
+    /// — and a value
+    /// above the one-cache budget is the rule working, not a leak. Read the pair: a sum near its
+    /// ceiling plus a growing `cascade_budget_events` says which views stopped keeping and are paying
+    /// the bounded name read or the whole-view refresh instead, and the answer is more memory to the
+    /// process (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold and so this budget follow) or fewer
+    /// cascade views. Bounding this buffer for the PROCESS rather than per view is the open question
+    /// written up in the body of #592, not a behaviour of this gauge (review R-01 / N-06).
     pub cascade_bytes_held: AtomicU64,
 }
 

@@ -1727,10 +1727,31 @@ fn feed_mapped_cascade(
 /// 0 means unbounded: the default for unit tests and library use, the pre-budget behaviour.
 static CASCADE_BUDGET: AtomicU64 = AtomicU64::new(0);
 
-/// Records the process-wide cascade cache budget (see [`CASCADE_BUDGET`]): called once from the
-/// engine's startup with `Config::mem.cascade_hold_bytes`, like the dedup core's bound.
-pub fn set_cascade_budget(bytes: u64) {
-    CASCADE_BUDGET.store(bytes, Ordering::Relaxed);
+/// Records the cascade cache's byte budget (see [`CASCADE_BUDGET`]).
+///
+/// Not `pub`, and one caller: the engine's startup (`Engine::start`, beside the other budgets
+/// resolved from `Config::mem`). `Engine` is a private type with a single construction site, in that
+/// same function, and `start` is `pub(super)` with one caller (`run`), so building an engine without
+/// this running is not a path — and the `debug_assert` at the construction site says so in the build
+/// that could otherwise take the shortcut, because 0 here means the whole bound is off. Every unit
+/// test that sets it goes through `CascadeBudgetGuard`, which restores what it found.
+///
+/// One static for the process, while the counter it bounds is per live version: what it shares with
+/// the total it was derived from is the *process* (the cgroup limit, or `LAZYVIEW_MEMORY_BUDGET_BYTES`,
+/// and `LAZYVIEW_TEST_CASCADE_HOLD_BYTES`, which is process env too), so every engine in a process
+/// resolves the same number and the last startup is a no-op for the others. Where that is not true —
+/// a fixture with two engines and two configs — the last startup wins for every engine, so it says
+/// so once here instead of leaving it silent. See the body of #592 for why a static and not the
+/// per-instance field `exec::Dedup::new` takes.
+pub(crate) fn set_cascade_budget(bytes: u64) {
+    let previous = CASCADE_BUDGET.swap(bytes, Ordering::Relaxed);
+    if previous != 0 && bytes != 0 && previous != bytes {
+        tracing::warn!(
+            previous,
+            bytes,
+            "the cascade cache's byte budget is one process-wide number: the last engine to start set it for every engine in this process (engines that share a process normally resolve the same value, since the memory total and LAZYVIEW_TEST_CASCADE_HOLD_BYTES are both per process)"
+        );
+    }
 }
 
 pub(crate) fn cascade_budget() -> u64 {

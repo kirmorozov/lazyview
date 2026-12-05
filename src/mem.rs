@@ -152,6 +152,21 @@ pub struct MemoryBudget {
     /// a bounded name read or a whole-view refresh — a refresh, never a rebuild. Half the hold
     /// the total gives the correctness buffers: a cache miss costs bounded work (a refresh), an
     /// overflow here costs the memory the owner wants for steady operation.
+    ///
+    /// Its SCOPE is a view's, not the process's, which the sizing rule's word "share" does not say:
+    /// the counter it bounds is `ViewDirty::cache_bytes`, one per live version, so `N` views with a
+    /// mapped cascade route can hold `N × cascade_hold_bytes` between them and the half-hold is the
+    /// ceiling of ONE view's cache. Concretely: the fallback total (1152 MiB → a 256 MiB hold) gives
+    /// 128 MiB per cache, and the 7 cascade views the project's own reliability workload runs
+    /// (`tests/common/soakwork.rs::soak_cascade_views`) can reach 896 MiB of it — three quarters of
+    /// what the process was given, for a buffer the rule priced at half a hold; a 4 GiB container
+    /// (a 992 MiB hold) is 496 MiB per cache and the same multiple of that. Nothing caps the number
+    /// of views, so no view count turns this into a bound on the process. What follows from that is
+    /// stated where an operator reads it ([`crate::metrics`]: `cascade_bytes_held` is the SUM over
+    /// live versions and may read above this field; comparing it with the total needs the factor of
+    /// N) rather than hidden, and the process-wide form of the bound — one shared counter, with what
+    /// that costs a small view whose keeps a big view exhausted, since `cascade_budget_gap` is
+    /// per-view today — is the open question carried in the body of #592 for the owner.
     pub cascade_hold_bytes: usize,
 }
 
