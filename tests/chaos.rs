@@ -5951,7 +5951,23 @@ fn unix_ms() -> u64 {
 /// pool ([`Scraped::write_ops_in_flight`]) is what closes that window: it counts an op from before
 /// its first statement, and it is the same population the leadership fence walks to end the writes of
 /// a replaced instance.
+///
+/// #587: with the supervisor off there is no pool to carry that gauge ever
+/// (`Supervisor::new` returns `None` for `Off`, `src/supervisor.rs:791`), and off mode has no
+/// observable that counts an admitted write op before its first statement — the fence's own
+/// in-flight set is supervisor-owned (`Writes::None`, `src/engine/fence.rs:98`, not exported as a
+/// metric), `heartbeat_unix` is advanced *inside* the sequential chunk loop
+/// (`for chunk in chunks { self.metrics.beat(); .. }`, `src/engine/refresh.rs:1095-1096`) and so
+/// proves loop liveness, not write idleness, and `inflight_rows` is set only from the supervisor
+/// (`src/supervisor.rs:669,690`). What off mode does have is the delivery floor and its pins
+/// ([`rest_step`]'s off arm): any admitted, unfinished work holds the saved position back, so the
+/// save row — written at the flush's end, after every bar-charged statement of that flush
+/// (`src/engine/flush.rs:604`) — plus the gauges of the holders (a lag retry's claimed bytes count
+/// toward `lag_bytes_held`; a version building shows in `views_building`) carry the same proof the
+/// gauge carries on-mode. The rule #581 wrote stands either way: a scrape without write pools is
+/// unmeasured, never zero, and the two arms never substitute for each other.
 async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
+    let off_leg = supervisor_off_leg();
     let head = {
         let mut c = db.conn().await?;
         let p = server_position(&mut c).await?;
@@ -5966,30 +5982,304 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
     let mut last = at.counter("mv_rows_inserted") + at.counter("mv_rows_deleted");
     let mut still = 0;
     let deadline = Instant::now() + BOUND;
+    let mut why = "its row counters moved";
+    let mut last_inflight;
+    let mut last_saved: Option<lazyview::binlog::Position> = None;
+    let mut rest_rows;
     loop {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let s = a.scrape().await?;
         let now = s.counter("mv_rows_inserted") + s.counter("mv_rows_deleted");
         let inflight = s.write_ops_in_flight();
-        if now == last && inflight == Some(0) {
-            still += 1;
-            if still >= 3 {
-                return Ok(s);
-            }
+        last_inflight = match inflight {
+            Some(n) => n.to_string(),
+            None => "None (no write pools on this scrape)".to_string(),
+        };
+        // The floor claim, read fresh every step on the off arm; the on arm is #581's predicate
+        // exactly and ignores it.
+        let saved_reached_head = if off_leg {
+            let p = saved_row(db).await?.0;
+            let reached = p >= head;
+            last_saved = Some(p);
+            reached
         } else {
-            still = 0;
-            last = now;
+            true
+        };
+        match rest_step(
+            off_leg,
+            inflight,
+            now == last,
+            saved_reached_head,
+            s.gauge("lag_bytes_held").max(0.0).round() as u64,
+            s.gauge("views_building").max(0.0).round() as u64,
+        ) {
+            RestStep::Rest => {
+                still += 1;
+                rest_rows = now;
+                if still >= 3 {
+                    // #587: the proof's own witnesses, on the real stderr (the pattern
+                    // `skip_scenario` proves survives the harness capture), so a *passing* leg
+                    // shows in the CI log which arm ran and what it measured — the deputy's
+                    // ruling on the report: evidence, not a green line.
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{}",
+                        rest_evidence_line(
+                            what,
+                            off_leg,
+                            &s,
+                            &head,
+                            last_saved.as_ref(),
+                            inflight,
+                            rest_rows
+                        )
+                    );
+                    return Ok(s);
+                }
+            }
+            RestStep::Waiting(w) => {
+                still = 0;
+                last = now;
+                why = w;
+            }
+            RestStep::Mismatch(m) => {
+                anyhow::bail!("wait_at_rest ({what}): {m}; log tail:\n{}", a.log_tail(15));
+            }
         }
         ensure!(
             Instant::now() < deadline,
-            "the holder came to rest {} within {BOUND:?}: its row counters last read {now} and it \
-             still holds {} write op(s) on a target (None is a scrape without write pools, which is \
-             not a measurement); log tail:\n{}",
-            what,
-            inflight.map_or_else(|| "?".to_string(), |n| n.to_string()),
+            "the holder came to rest {what} within {BOUND:?}: its row counters last read {now} \
+             and {why} (supervisor {}, write ops in flight on a target: {last_inflight}, saved \
+             position reached the source position: {saved_reached_head}); log tail:\n{}",
+            if off_leg { "off" } else { "on" },
             a.log_tail(15)
         );
     }
+}
+
+/// The one line [`wait_at_rest`] writes to the real stderr when it declares rest (#587): the
+/// witnesses the arm that ran actually measured. Real stderr because the harness captures a
+/// passing test's stdout (`skip_scenario`'s SKIP lines ride the same path); a green leg must
+/// still show *why* it is green — which arm ran, what the scrape carried, and the floor claim
+/// the off arm rested on. `pool samples` counts `lazyview_supervisor_inflight{pool="write"}`:
+/// zero on the off arm is the proof that the off arm ran on a scrape with no write pool at all,
+/// and `Some(0)` on the on arm is #581's tightening, visible where it is measurable.
+fn rest_evidence_line(
+    what: &str,
+    off_leg: bool,
+    s: &Scraped,
+    head: &lazyview::binlog::Position,
+    saved: Option<&lazyview::binlog::Position>,
+    inflight: Option<u64>,
+    rows: u64,
+) -> String {
+    let pool = s
+        .samples
+        .iter()
+        .filter(|x| x.name == "lazyview_supervisor_inflight" && x.label("pool") == Some("write"))
+        .count();
+    let held = s
+        .samples
+        .iter()
+        .find(|x| x.name == "lazyview_lag_bytes_held" || x.name == "lag_bytes_held")
+        .map_or_else(|| "<absent>".to_string(), |x| x.value.to_string());
+    let building = s
+        .samples
+        .iter()
+        .find(|x| x.name == "lazyview_views_building" || x.name == "views_building")
+        .map_or_else(|| "<absent>".to_string(), |x| x.value.to_string());
+    let pos = |p: &lazyview::binlog::Position| format!("{}:{}", p.file, p.pos);
+    let (arm, claim) = if off_leg {
+        (
+            "off",
+            format!(
+                "the floor claim: saved row {} >= head {} (read fresh every poll), and the holders \
+                 of the floor read lag_bytes_held={held}, views_building={building}",
+                saved.map_or_else(|| "<unread>".to_string(), pos),
+                pos(head),
+            ),
+        )
+    } else {
+        (
+            "on",
+            format!(
+                "the write-pool gauge: ops in flight Some({}) with lag_bytes_held={held}, \
+                 views_building={building} (#581's rule; the saved row is not consulted on this arm)",
+                inflight.unwrap_or(u64::MAX)
+            ),
+        )
+    };
+    format!(
+        "REST-EVIDENCE [{what}] supervisor {arm}: rest after 3 consecutive scrapes — {claim}; \
+         row counters still at {rows}; pool samples in the scrape \
+         (lazyview_supervisor_inflight pool=write): {pool}"
+    )
+}
+
+/// The leg's supervisor mode, as the harness and the engines it spawns agree on it:
+/// `EngineProc::start_with` hands the child the leg's `LAZYVIEW_SUPERVISOR` unless the test names
+/// its own (`tests/common/engineproc.rs:1027-1029`) and the frozen scenario's `LOCK_ENV` names
+/// none, so the env value *is* what those engines run with. Parsed the way `src/config.rs:483-493`
+/// parses it (trim, ASCII lowercase; unset is not `off`).
+fn supervisor_off_leg() -> bool {
+    std::env::var("LAZYVIEW_SUPERVISOR")
+        .map(|v| v.trim().eq_ignore_ascii_case("off"))
+        .unwrap_or(false)
+}
+
+/// One scrape's verdict for [`wait_at_rest`], kept pure so [`chaos_selftest_rest_step_arms_never_substitute`]
+/// pins it in every leg.
+#[derive(Debug, PartialEq, Eq)]
+enum RestStep {
+    /// This scrape counts as a step toward rest.
+    Rest,
+    /// Not rest yet; the words are what the timeout line reports.
+    Waiting(&'static str),
+    /// The scrape contradicts the leg's mode: an arm never answers for the other mode, and a leg
+    /// whose engines did not start as the leg says is an error, not a quieter path to green.
+    Mismatch(&'static str),
+}
+
+/// The two arms of the rest predicate (#587).
+///
+/// **Supervisor on** — #581's rule, unchanged: `Some(0)` write ops on a target *and* still row
+/// counters; `None` is unmeasured and refuses (a `Mismatch`, not a pass and not a wait), because
+/// on this leg the pool exists from the first write op and its absence means the harness or the
+/// mode is wrong.
+///
+/// **Supervisor off** — no gauge exists to carry the claim, so the proof comes from what is real
+/// there: the saved position is the delivery floor — "everything up to it is applied to every live
+/// table" (`after_boundary`, `src/engine/lag.rs:860-880`) written at `src/engine/flush.rs:604`
+/// after every bar-charged statement of the flush — and *every* admitted, unfinished work pins
+/// that floor back: the in-flight round's buffer (`FloorPin::LiveSince`, "while a round is in
+/// flight its changes are in neither the table nor the slot, and `since` must hold the floor
+/// back", `src/engine/lag.rs:464-470`), a lag entry (`FloorPin::Lag`) whose claimed bytes stay
+/// counted in `lag_bytes_held` while its retry runs (`lag_holder_rows` sums `lag_retries`), a due
+/// dedup id (`FloorPin::Dedup`) and a building version (`FloorPin::Building`, published as
+/// `views_building`). Off mode has no detached writer to slip past the pins either: `lag_service`
+/// claims only when a supervisor exists (`src/engine/lag.rs:1853-1856`) and the sweep driver task
+/// only reads (`src/engine/sweep.rs:141`). The one window invisible to *both* arms is a routine
+/// full-mode rebuild: `build_task` holds no write permit even when the supervisor runs
+/// (`src/engine/build.rs:175`), so the gauge is blind to it too — equal strength, and none of the
+/// scenario's `CHAOS_VIEWS` is a full-mode view.
+fn rest_step(
+    off_leg: bool,
+    inflight: Option<u64>,
+    rows_still: bool,
+    saved_reached_head: bool,
+    lag_bytes_held: u64,
+    views_building: u64,
+) -> RestStep {
+    if off_leg {
+        if inflight.is_some() {
+            return RestStep::Mismatch(
+                "the scrape carries supervisor write-pool samples although the leg runs \
+                 LAZYVIEW_SUPERVISOR=off: the engines did not start with the leg's mode",
+            );
+        }
+        if !rows_still {
+            RestStep::Waiting("its row counters moved")
+        } else if !saved_reached_head {
+            RestStep::Waiting(
+                "the saved position (the delivery floor) has not reached the source position, so \
+                 the engine still owes a write of this run",
+            )
+        } else if lag_bytes_held > 0 {
+            RestStep::Waiting(
+                "it still holds keys a behind target is owed (a lag retry is armed or running, \
+                 and pins the floor)",
+            )
+        } else if views_building > 0 {
+            RestStep::Waiting("a version is building (it pins the floor at its start)")
+        } else {
+            RestStep::Rest
+        }
+    } else {
+        match inflight {
+            None => RestStep::Mismatch(
+                "the scrape carries no write pool although the leg runs the supervisor: None is \
+                 unmeasured, not zero (#581, #587)",
+            ),
+            Some(n) if n >= 1 => RestStep::Waiting("it still holds write op(s) on a target"),
+            Some(_) if !rows_still => RestStep::Waiting("its row counters moved"),
+            Some(_) => RestStep::Rest,
+        }
+    }
+}
+
+/// #587: the two arms of [`rest_step`] are pinned apart. The on arm keeps every one of #581's
+/// refusals (`None` is never rest, `Some(1..)` is never rest — the #565 half-run); the off arm
+/// refuses rest until the floor claim has landed and nothing is owed to a behind target or
+/// building; and neither arm ever substitutes for the other's mode. This runs as a unit test in
+/// every leg — supervisor on and off alike — so the refusal that protects the on-mode tightening
+/// is itself enforced in the leg whose gauge cannot enforce it.
+#[test]
+fn chaos_selftest_rest_step_arms_never_substitute() {
+    // --- supervisor on: #581's rule, byte for byte. ---
+    // A scrape without write pools is unmeasured, never zero, even with everything else quiet:
+    // this is the exact hole #581 closed and #587 refuses to reopen.
+    assert!(
+        matches!(
+            rest_step(false, None, true, true, 0, 0),
+            RestStep::Mismatch(_)
+        ),
+        "None read as rest on the supervisor-on arm"
+    );
+    // An admitted op that has charged nothing yet (reading the target, building its diff) is the
+    // #565 half-run: quiet counters must not call it rest.
+    assert!(matches!(
+        rest_step(false, Some(1), true, true, 0, 0),
+        RestStep::Waiting(_)
+    ));
+    assert!(matches!(
+        rest_step(false, Some(2), true, true, 0, 0),
+        RestStep::Waiting(_)
+    ));
+    // Moved counters are never rest, whatever the gauge says.
+    assert!(matches!(
+        rest_step(false, Some(0), false, true, 0, 0),
+        RestStep::Waiting(_)
+    ));
+    // The one rest shape: no op holds a pool permit, counters still.
+    assert_eq!(rest_step(false, Some(0), true, true, 0, 0), RestStep::Rest);
+
+    // --- supervisor off: the floor claim replaces the gauge; this is None-as-zero's opposite. ---
+    // Quiet counters alone are the pre-#581 lie: the save (the delivery floor) must have landed.
+    assert!(matches!(
+        rest_step(true, None, true, false, 0, 0),
+        RestStep::Waiting(_)
+    ));
+    // Keys owed to a behind target mean a retry is armed or mid-retry, and its pins hold the
+    // floor: not rest.
+    assert!(matches!(
+        rest_step(true, None, true, true, 1, 0),
+        RestStep::Waiting(_)
+    ));
+    // A version building pins the floor at its start: not rest.
+    assert!(matches!(
+        rest_step(true, None, true, true, 0, 1),
+        RestStep::Waiting(_)
+    ));
+    // Moved counters are never rest off-mode either.
+    assert!(matches!(
+        rest_step(true, None, false, true, 0, 0),
+        RestStep::Waiting(_)
+    ));
+    // The off arm's rest shape: floor landed, nothing owed, nothing building, counters still.
+    assert_eq!(rest_step(true, None, true, true, 0, 0), RestStep::Rest);
+
+    // --- The arms never substitute: a scrape that contradicts the leg's mode is an error. ---
+    // Pool samples while the leg says off: the engines did not start with the leg's mode.
+    assert!(matches!(
+        rest_step(true, Some(0), true, true, 0, 0),
+        RestStep::Mismatch(_)
+    ));
+    // No samples at all while the leg says on: the gauge arm refuses to guess.
+    assert!(matches!(
+        rest_step(false, None, true, true, 0, 0),
+        RestStep::Mismatch(_)
+    ));
 }
 
 /// Every MV table of `specs` on the `source` target, read the way the oracle reads one
