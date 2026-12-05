@@ -29,7 +29,7 @@ pub struct ParsedDef {
     /// The key the definition declares, if it declares one (#…, owner ruling of 2026-12-03):
     /// `ALTER TABLE <view> ADD [CONSTRAINT <name>] PRIMARY KEY (cols)`, at most one per view. What
     /// the engine does with it — accepted because its columns are the view's key, applied by the one
-    /// rebuild, recorded as satisfied — is `crate::target::decls`' and `crate::engine`'s decision.
+    /// rebuild, recorded as satisfied — is the target decls module's and the engine's decision.
     pub pk: Option<PkDecl>,
     /// The follow-up statements the view does not take ([`RefusedDecl`]): refused one by one, so
     /// the view itself still parses and is maintained without them.

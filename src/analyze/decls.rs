@@ -23,9 +23,9 @@
 //! The third spelling is a different thing: it declares the table's **primary key**, one per view,
 //! so it is read into [`ParsedStmt::pk`] rather than into the index set ([`PkDecl`]). What the
 //! engine does with it — the column-set rule that accepts it, the one rebuild that applies a
-//! reordered one, the record that says it is satisfied — is `crate::target::decls`' and
-//! `crate::engine`'s; the grammar only reads it, and refuses what it cannot mean (see
-//! [`pk_body`]).
+//! reordered one, the record that says it is satisfied — is decided by the target decls module and
+//! by the engine's declared-index pass; the grammar only reads it, and refuses what it cannot mean
+//! (see [`pk_body`]).
 //!
 //! Everything else the parser can **read** in a follow-up statement it accepts and **ignores with
 //! one WARN** (owner 2026-12-03: "lets allow syntax to work so m2-cdc will be able to finish the
@@ -74,7 +74,7 @@ pub struct IndexDecl {
 /// the statement as written.
 ///
 /// A view declares at most one: it is the table's key, not one index among others, so it is not a
-/// member of the index set and [`crate::target::decls`] decides what the engine does with it — the
+/// member of the index set and the target decls module decides what the engine does with it — the
 /// column-set rule that accepts it, the one rebuild a reordered one costs, the record that says the
 /// table's own key already satisfies it. The grammar only reads it and refuses what it cannot mean
 /// (an expression part, a prefix length, a sort order, a `WHERE`: see [`pk_body`]).
@@ -1179,7 +1179,7 @@ pub(crate) fn accept(
 /// stays out of the engine's `_lv_*` namespace; every column is one the view defines), plus the one
 /// its own shape asks for — no column twice, and a `CONSTRAINT` name outside the engine's namespace.
 /// Whether its columns are the view's key is a question about the plan and the layout, not about the
-/// statement, so `crate::target::decls` answers that one.
+/// statement, so the target decls module answers that one.
 fn check_pk(view: &str, cols: &[String], p: &PkDecl) -> Result<()> {
     if !p.table.eq_ignore_ascii_case(view) {
         bail!(
