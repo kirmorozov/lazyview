@@ -1007,6 +1007,12 @@ struct Engine {
     /// the text in a flush (the position save, the fence), never on the event path.
     executed_text: Option<String>,
     executed_dirty: bool,
+    /// The read endpoint's wait that failed last, and until when the same position is not asked
+    /// again (one batch window: see [`Engine::read_wait_on`]).
+    read_hold: Option<(String, Instant)>,
+    /// Whether the last [`Engine::read_wait_on`] sent a statement (WARN) or held its answer
+    /// (DEBUG): the caller of the batch wait logs with this.
+    read_asked: bool,
     /// High-water mark of the seeding read (see the seeding block of `run`): the stream must
     /// consume through this position before the set may be persisted or anchor a dump. A set
     /// seeded from the server's executed state also claims transactions committed after the

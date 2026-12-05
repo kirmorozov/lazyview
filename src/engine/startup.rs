@@ -777,6 +777,8 @@ impl Engine {
             executed: source::mysql::GtidSet::new(),
             executed_text: None,
             executed_dirty: false,
+            read_hold: None,
+            read_asked: true,
             gtid_seed_hiw: None,
             gtid_seed_unproven: false,
             replay_until: None,
@@ -1183,6 +1185,9 @@ impl Engine {
                 self.commit_fenced = None;
                 // …and the read-node role: a failover may have moved the endpoint.
                 self.read_node = None;
+                // …and a refused read wait is not held across a heal: the new pool may answer a
+                // position the old one could not (another node of the same endpoint).
+                self.read_hold = None;
                 // and re-probes the consistent snapshot: a verdict made on the dead connection
                 // must not survive the reconnect.
                 self.snapshot_fence = None;

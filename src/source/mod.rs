@@ -251,6 +251,19 @@ pub(crate) fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -
     }
 }
 
+/// The consumed set in the shape the flavor's **timed wait** parses. Not [`render_set`]: the
+/// cursor's `[g=…]` text and the argument of `MASTER_GTID_WAIT` /
+/// `WAIT_FOR_EXECUTED_GTID_SET` are different grammars, and only the MySQL family's two agree.
+/// MariaDB's function reads one high-water mark per `domain-server` pair and refuses the
+/// interval form outright (`ERROR 1941 Could not parse GTID list`), so handing it the cursor's
+/// text made every read-endpoint wait fail without ever asking the reader anything.
+pub(crate) fn render_wait(flavor: Flavor, set: &mysql::GtidSet) -> String {
+    match flavor {
+        Flavor::MySql | Flavor::Percona => mysql::render_set(set),
+        Flavor::MariaDb => maria::wait_list(set),
+    }
+}
+
 /// The consumed set in the flavor's own set grammar — the `[g=…]` text a cursor carries.
 pub(crate) fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     match flavor {
@@ -1211,6 +1224,39 @@ mod tests {
         ));
         // empty saved set
         assert!(mysql::gtid_subset(&s(""), &s("0-1-100")));
+    }
+
+    /// The read endpoint's wait asks in the shape `MASTER_GTID_WAIT` parses, and that shape is not
+    /// the cursor's: a set the engine consumed as a window (`0-1-40-60`) goes out as one
+    /// high-water mark, and no token of it may carry four fields — the server's parser answers
+    /// `ERROR 1941 Could not parse GTID list` for those, which is what #556's MariaDB lanes
+    /// measured. The MySQL family's wait keeps the set grammar (its function reads intervals).
+    #[test]
+    fn the_read_wait_asks_in_the_shape_the_server_parses() {
+        use super::{parse_set, render_wait};
+        let maria = |t: &str| render_wait(Flavor::MariaDb, &parse_set(Flavor::MariaDb, t));
+        assert_eq!(maria("0-1-100"), "0-1-100");
+        assert_eq!(
+            maria("0-1-40-60"),
+            "0-1-60",
+            "a window asks its high-water mark"
+        );
+        assert_eq!(maria("0-1-3,0-1-10-12"), "0-1-12");
+        assert_eq!(maria("1-2-5,0-7-9,0-10-1"), "0-10-1,0-7-9,1-2-5");
+        for token in maria("0-33414-109,0-33414-110-121").split(',') {
+            assert_eq!(
+                token.split('-').count(),
+                3,
+                "{token:?} is the cursor's shape, which MASTER_GTID_WAIT refuses (1941)"
+            );
+        }
+        // The empty set asks for nothing (the caller asks nothing); never a four-field token.
+        assert_eq!(maria(""), "");
+        // The MySQL family's wait is its set grammar, intervals and all.
+        assert_eq!(
+            render_wait(Flavor::MySql, &parse_set(Flavor::MySql, "u:1-5,u:9")),
+            "u:1-5,u:9"
+        );
     }
 
     /// PR C: the `[g=…]` text → the list `SET @slave_connect_state` takes. One high-water mark

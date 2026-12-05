@@ -131,7 +131,7 @@ impl Engine {
     pub(super) async fn read_barrier(&mut self) -> Result<()> {
         let Some(t) = read_wait_target(
             self.read_role.is_some(),
-            self.executed_gtid_text().as_deref(),
+            self.executed_wait_text().as_deref(),
             self.last_gtid.as_deref(),
         ) else {
             return Ok(());
@@ -142,6 +142,26 @@ impl Engine {
     /// One timed wait on the read connection for the given position. The transient heal rides
     /// the engine's policy (`heal_src`), as the writer fence's does.
     pub(super) async fn read_wait_on(&mut self, target: &str) -> Result<()> {
+        // One ask per position per batch window. A wait that comes back failed for this same
+        // position cannot be answered sooner by asking again: the reader has not applied more in
+        // the meantime. A *timeout* costs the bound's worth of server time anyway, but a server
+        // that refuses the question (a GTID list it cannot parse, a lost privilege, a member that
+        // left the group) answers in microseconds, and the flush loop turns on a sub-millisecond
+        // cadence: one stalled MariaDB run measured 680 statements and WARN lines a second for a
+        // position that had no chance. `read_asked` says whether this turn sent anything, so the
+        // caller logs one WARN per window instead of one per turn.
+        if let Some((held, _)) = &self.read_hold {
+            if held == target {
+                self.read_asked = false;
+                let role = self
+                    .read_role
+                    .as_ref()
+                    .expect("read barrier asked without a read endpoint");
+                return Err(lag_error(&role.endpoint, target, role.bound_ms).context(
+                    "its wait failed less than one batch window ago (no statement sent)",
+                ));
+            }
+        }
         let (endpoint, ceil_s, bound_ms) = {
             let rr = self
                 .read_role
@@ -151,13 +171,31 @@ impl Engine {
         };
         self.metrics.beat();
         let flavor = self.flavor;
-        let id = self
+        self.read_asked = true;
+        let r = self
             .src
             .run(async |c| {
                 wait_for_read_position(c, flavor, target, ceil_s, &endpoint, bound_ms).await?;
                 Ok(c.id())
             })
-            .await?;
+            .await;
+        let id = match r {
+            Ok(id) => {
+                self.read_hold = None;
+                id
+            }
+            Err(e) => {
+                // Held for one batch window (see the entry of this method): the same question,
+                // asked sooner, gets the same answer. A transient failure is not held — healing
+                // the pool may genuinely change the answer (another node of the endpoint, the
+                // server back up), so that one is asked again on the next turn.
+                if !binlog::is_transient(&e) {
+                    self.read_hold =
+                        Some((target.to_string(), Instant::now() + self.cfg.batch_window));
+                }
+                return Err(e);
+            }
+        };
         // The statements this connection runs next are bounded by the cancel, and the cancel has to
         // name this session: its id comes from here, on a round trip the batch takes anyway (never
         // an extra one per lookup).
