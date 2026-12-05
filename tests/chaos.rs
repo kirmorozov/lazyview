@@ -5983,7 +5983,7 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
     let mut still = 0;
     let deadline = Instant::now() + BOUND;
     let mut why = "its row counters moved";
-    let mut last_inflight = String::new();
+    let mut last_inflight;
     loop {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let s = a.scrape().await?;
@@ -6020,10 +6020,7 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
                 why = w;
             }
             RestStep::Mismatch(m) => {
-                anyhow::bail!(
-                    "wait_at_rest ({what}): {m}; log tail:\n{}",
-                    a.log_tail(15)
-                );
+                anyhow::bail!("wait_at_rest ({what}): {m}; log tail:\n{}", a.log_tail(15));
             }
         }
         ensure!(
@@ -6044,7 +6041,7 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
 /// parses it (trim, ASCII lowercase; unset is not `off`).
 fn supervisor_off_leg() -> bool {
     std::env::var("LAZYVIEW_SUPERVISOR")
-        .map(|v| v.trim().to_ascii_lowercase() == "off")
+        .map(|v| v.trim().eq_ignore_ascii_case("off"))
         .unwrap_or(false)
 }
 
@@ -6121,9 +6118,7 @@ fn rest_step(
                 "the scrape carries no write pool although the leg runs the supervisor: None is \
                  unmeasured, not zero (#581, #587)",
             ),
-            Some(n) if n >= 1 => {
-                RestStep::Waiting("it still holds write op(s) on a target")
-            }
+            Some(n) if n >= 1 => RestStep::Waiting("it still holds write op(s) on a target"),
             Some(_) if !rows_still => RestStep::Waiting("its row counters moved"),
             Some(_) => RestStep::Rest,
         }
@@ -6142,7 +6137,10 @@ fn chaos_selftest_rest_step_arms_never_substitute() {
     // A scrape without write pools is unmeasured, never zero, even with everything else quiet:
     // this is the exact hole #581 closed and #587 refuses to reopen.
     assert!(
-        matches!(rest_step(false, None, true, true, 0, 0), RestStep::Mismatch(_)),
+        matches!(
+            rest_step(false, None, true, true, 0, 0),
+            RestStep::Mismatch(_)
+        ),
         "None read as rest on the supervisor-on arm"
     );
     // An admitted op that has charged nothing yet (reading the target, building its diff) is the
