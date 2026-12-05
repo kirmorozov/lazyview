@@ -112,6 +112,16 @@ tests/regressions/*                      base lts slow multi
 tests/supervisor.rs                      base lts slow supoff
 tests/binlog_stream.rs                   base lts slow cluster
 tests/failover_source.rs                 base cluster
+# the read endpoint suite (PR G2, read-endpoint plan section 7): every case of this binary
+# needs a SECOND server to read from (a replica, another Galera member, another Group
+# Replication member), so the cluster legs are where it proves anything -- the failover-async
+# pair (mysql84a/mysql84b, mariadb114a/mariadb114b), galera114 and gr84, each with its own
+# LAZYVIEW_TEST_READ_DSNS next to the family LAZYVIEW_TEST_DSNS, and strict there on the
+# tests that lane can run. The same shape as tests/failover_source.rs above, which is why this
+# row has no `lts slow`: one server in a cell is not a replica, a wsrep member or a GR member, and
+# there every case of this binary skips (red in run 47514061057: mysql84 D, mariadb D and advisory
+# D each died at the no-allowlist guard over `SKIP read_endpoint_lagging_reader_is_waited_for`).
+tests/read_endpoint.rs                     base cluster
 tests/pgsrc_replication.rs               base lts pgsrc
 # the S2a walsender transport (#482): its one test is a `pgsrc` leg, run by the step "transport
 # stream + ack" of integration-pgsrc over the three majors the source floor keeps (pg17..pg19), so
@@ -255,6 +265,15 @@ src/lib.rs                               base lts
 # steps are gated off with `if: false` while their issues block them (#568 galera, #569 pxc,
 # #570 gr; the promote leg awaits the owner ruling on #576) -- blocked legs, recorded as such in
 # ci.yml, not passing ones; one line each re-arms them when the issues land.
+#
+# read_endpoint (PR G2) is `cluster` alone, not `cells cluster` like the two rows above it: every
+# case of that binary -- the anti-vacuity one included, which asserts that a reader the run was *not*
+# pointed at answers no connection of the schema -- needs a second server present, so on one server
+# in a cell eight of the ten skip and the no-allowlist guard fails the shard (measured in run 47514061057:
+# the mysql group D, the mariadb group D and its advisory twin, each red at "skip guard (no SKIP, no
+# ignored tests)" over `SKIP read_endpoint_*` lines). A case added there without a route of its own
+# lands in `cluster`, where the anti-vacuity loop of the cluster legs has to see it run: the answer CI
+# should give, not a silent skip. Its steps in ci.yml name the family's cases for the same reason.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -290,6 +309,7 @@ failover_source     failover_galera_                    cluster
 failover_source     failover_pxc_                    cluster
 failover_source     failover_gr_                    cluster
 failover_source     *                                               cells cluster
+read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 '
