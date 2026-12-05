@@ -3145,6 +3145,60 @@ jobs:
             indexes-pg-tests.log tests/indexes-known-red.txt || gate=$?
           [ "$n" -gt 0 ] || { echo "::error::indexes (postgres target): no PostgreSQL leg ran (LAZYVIEW_TEST_PG_DSNS lost?)"; exit 1; }
           exit "$gate"
+      # The PostgreSQL-target leg of tests/xa.rs (PR #588, review R-01): the one test of that suite whose
+      # subject is a view materialized on a PostgreSQL target. It is filtered OUT of every integration
+      # cell by scripts/ci-cells.sh --skips (its leg there names this job, LEGS), because a cell has no
+      # PostgreSQL server at all: there tests/common/pg.rs servers_or_skip could only print a SKIP, and
+      # the job-ending skip guard of #285 reads a SKIP in a job that holds the test as a red with no
+      # allowlist -- run 47557707367 lost "integration (latest-lts group, shard D)" and "integration
+      # (supervisor-off group, shard D, supervisor off)" on exactly that line, while every local run had
+      # the test for real. So the case runs here, where a PostgreSQL target sits next to mysql84: the same
+      # pair as the step above (pg16 on the full tier, pg19 on the fast one) and the same discipline as
+      # the #521 TLS leg -- strict on the xa_ prefix plus REQUIRE_PG=1 turns a skip into a failure, and
+      # the log is then read for this test BY NAME, so a run that never executed it cannot be green. What
+      # it measures is the finding: the shed rows of a table are paid back with ONE whole read of a view
+      # on a PostgreSQL target, and that read count does not grow with the view.
+      - name: XA rows shed on a PostgreSQL target (one whole read)
+        # The first build on both targets, the two seeded views (1 001 and 6 002 units), the refused
+        # branch and the exact compares on both targets; same bound the indexes leg above carries.
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+          # The full tier has pg16, the supported baseline and the server this finding was priced on; the
+          # fast tier boots only the newest GA major, so the leg follows the choice the step above makes.
+          LAZYVIEW_TEST_PG_DSNS: ${{ needs.scope.outputs.pg == 'full' && 'pg16=postgres://lv:lv@127.0.0.1:35432/lvtest' || 'pg19=postgres://lv:lv@127.0.0.1:35437/lvtest' }}
+          # The target must be there: a lost service or a lost opt-in fails, it does not skip (the rule of
+          # every PostgreSQL step in this job).
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          # And so must the measurement: a SKIP of an xa_ test here is a FAILED test, never a green step
+          # that quietly ran nothing (tests/common/mod.rs skip_scenario).
+          LAZYVIEW_TEST_STRICT: "xa_"
+          # The engine runs on the grants of docs/server-setup.md, as in the cells and the indexes leg.
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_HEALTH_ADDR: "off"
+        # --color never: the greps below read this log as plain text. --exact: only this test of the
+        # binary runs, so no other test of tests/xa.rs can put a SKIP line into the file the guard reads
+        # (the suite stays in shard D's catch-all for everything else, minus this one filter). A SKIP of
+        # the test itself still lands in the log without --nocapture: tests/common/mod.rs skip_scenario
+        # writes it to the process stderr, past libtest's capture -- the shape shard D printed it in. The
+        # log joins $LV_TEST_LOGS, so this job's skip guard judges it too.
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv xa -- \
+            --test-threads=1 --color never --exact \
+            xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read 2>&1 \
+            | tee "$LV_TEST_LOGS/xa-pg-target.log"
+          rc=${PIPESTATUS[0]}
+          log="$LV_TEST_LOGS/xa-pg-target.log"
+          t=xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read
+          # Required by name, the gate of the TLS leg above: strict must have turned a missing server or a
+          # missing opt-in into a failure, so a printed SKIP here means the leg did not run for real.
+          grep -qF "SKIP $t:" "$log" \
+            && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=xa_ must fail, not skip (see $log)"; exit 1; }
+          grep -q "^test $t \.\.\. ok\$" "$log" \
+            || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
+          exit "$rc"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
