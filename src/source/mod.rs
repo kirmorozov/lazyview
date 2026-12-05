@@ -270,7 +270,7 @@ pub(crate) fn render_wait(flavor: Flavor, set: &mysql::GtidSet) -> String {
 /// consumed set, the adoption check's `saved ⊆ executed` — has to ask the one its flavor answers:
 /// asking only the MySQL one left MariaDB runs claiming they had consumed nothing, and a run that
 /// has consumed nothing asks its reader no wait at all.
-pub(crate) fn consumed_state<'a>(flavor: Flavor, st: &'a GtidState) -> Option<&'a str> {
+pub(crate) fn consumed_state(flavor: Flavor, st: &GtidState) -> Option<&str> {
     match flavor {
         Flavor::MySql | Flavor::Percona => st.executed.as_deref(),
         Flavor::MariaDb => st.binlog_state.as_deref(),
@@ -1287,17 +1287,17 @@ mod tests {
             binlog_state: binlog.map(str::to_string),
         };
         assert_eq!(
-            super::consumed_state(Flavor::MariaDb, &st(None, Some("0-1-40"))).as_deref(),
+            super::consumed_state(Flavor::MariaDb, &st(None, Some("0-1-40"))),
             Some("0-1-40"),
             "MariaDB's written set is gtid_binlog_state"
         );
         assert_eq!(
-            super::consumed_state(Flavor::MariaDb, &st(Some("u:1-9"), Some("0-1-40"))).as_deref(),
+            super::consumed_state(Flavor::MariaDb, &st(Some("u:1-9"), Some("0-1-40"))),
             Some("0-1-40"),
             "a gtid_executed a server happens to report is not MariaDB's answer"
         );
         assert_eq!(
-            super::consumed_state(Flavor::MySql, &st(Some("u:1-9"), None)).as_deref(),
+            super::consumed_state(Flavor::MySql, &st(Some("u:1-9"), None)),
             Some("u:1-9")
         );
         // The MySQL family has no second field to fall back to: binlog_state is MariaDB's.

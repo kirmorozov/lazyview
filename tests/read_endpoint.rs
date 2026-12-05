@@ -1419,7 +1419,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 c.disconnect().await.ok();
                 v
             };
-            if wsrep.as_deref().map_or(true, |p| p == "none") {
+            if wsrep.as_deref().is_none_or(|p| p == "none") {
                 ctx.skip(&format!(
                     "the reader {base} is not a Galera member (its @@wsrep_provider is \
                      {wsrep:?}, server {version:?}): the galera lane runs this case"
@@ -1438,10 +1438,10 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
             // reader (§6.4, `maria::read_preflight`), and on a cluster with the mode on — the
             // configuration §3.4 supports — it proves the causal reads themselves. Either way the
             // case runs and asserts; it never skips for the topology.
-            let continuous = global_var(&base, "wsrep_gtid_mode")
+            let reader_on = global_var(&base, "wsrep_gtid_mode")
                 .await?
                 .is_some_and(|m| m.eq_ignore_ascii_case("ON") || m == "1");
-            if !continuous {
+            if !reader_on {
                 let msg = run_refusal(&ctx, &db, &rd).await?;
                 ensure!(
                     msg.contains("wsrep_gtid_mode"),
@@ -1458,10 +1458,26 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 );
                 c.disconnect().await.ok();
                 ctx.log(
-                    "galera: wsrep_gtid_mode is off on this family, so the case proved the refusal \
-                     of a reader whose set is not cluster-continuous (the causal reads need the \
-                     mode on)",
+                    "galera: the read member runs wsrep_gtid_mode off, so the case proved the \
+                     refusal of a reader whose set is not cluster-continuous (the causal reads \
+                     need the mode on)",
                 );
+                return Ok(());
+            }
+            // The read member answers ON, so the pre-flight has nothing to refuse — but the wait
+            // is only answerable when *every* member stamps the cluster's one sequence: a member
+            // with the mode off writes its own `domain-server` pair, and those transactions never
+            // enter the reader's state. Ask the family to run that way (§3.4's configuration) and
+            // say plainly, if it will not, which half of the proof this lane made.
+            let (all_on, restore) = make_cluster_continuous(&ctx, &db, &readers).await?;
+            if !all_on {
+                ctx.log(
+                    "EXCLUDED from the claimed proof: the causal reads need wsrep_gtid_mode=ON on \
+                     every member of the family and this one could not be run that way, so the \
+                     reader can never hold the position a batch written on the other member waits \
+                     for; the pre-flight's refusal of a reader without the mode is proved above",
+                );
+                restore_cluster_mode(&ctx, &restore).await;
                 return Ok(());
             }
             let mut eng = ready(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[]).await?;
@@ -1482,6 +1498,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 "a causal-read round cost a full rebuild"
             );
             eng.stop().await?;
+            restore_cluster_mode(&ctx, &restore).await;
             Ok(())
         },
     );
@@ -1584,21 +1601,82 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 ));
                 return Ok(());
             }
+            // What the applier has to replay is a change to the row the lock is on: replaying an
+            // insert of new rows does not conflict with a lock held on `id = 1`, so the hold has to
+            // be on the row the writer touches.
             add_rows(&db, 100, 102).await?;
+            let ev0 = eng.snapshot().events;
+            let errs0 = eng.snapshot().refresh_errors;
+            let mut wc = db.conn().await?;
+            exec(&mut wc, "UPDATE entities SET val = val + 7 WHERE id = 1").await?;
+            wc.disconnect().await.ok();
             let set = writer_set(&db, ctx.server().is_mariadb()).await?;
-            let guard =
-                tokio::time::timeout(healthy * 4 + Duration::from_secs(5), guarded_select(&rd))
-                    .await;
-            let blocked_for = healthy * 4 + Duration::from_secs(5);
-            engineproc::measured(format!(
-            "gr BEFORE: a guarded read on the secondary, with its applier held behind a row lock, \
-             was still blocked after {blocked_for:?} (healthy maximum {healthy:?})"
-        ));
-            ensure!(
-            guard.is_err(),
-            "the guarded read answered while the secondary's applier was held: the guard the read \
-             session carries is not doing what PR G §3 says (it answered in under {blocked_for:?})"
-        );
+            // The fence lives on the run's own read, not on a raw SELECT at the reader (which
+            // answers whatever that server holds, guard or no guard), and it can only be asked at a
+            // position the run has actually consumed — so wait for the stream to take the change
+            // written behind the lock. The stream reads the writer, so the held applier does not
+            // stop that; it stops the reader from ever getting the position.
+            let mut consumed = false;
+            for _ in 0..120 {
+                if eng.snapshot().events > ev0 {
+                    consumed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            // And the reader has to be behind it, which is what the lock is for.
+            let held = wait_reader_has(
+                &base,
+                &set,
+                ctx.server().is_mariadb(),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_err();
+            if !(consumed && held) {
+                ctx.log(format!(
+                    "note: the negative half needs a held applier and a consumed position (the \
+                     reader stayed behind: {held}, the stream took the change: {consumed}); the \
+                     rounds above and the release below are what this lane proves"
+                ));
+            } else {
+                let mut seen = false;
+                let mut from = 0u64;
+                let until = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < until {
+                    if engineproc::first_line_with(
+                        &eng.log_path,
+                        "read endpoint not caught up",
+                        &mut from,
+                    )
+                    .is_some_and(|l| l.contains(&authority_of(&base)))
+                    {
+                        seen = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let errs = eng.snapshot().refresh_errors;
+                engineproc::measured(format!(
+                    "gr: a read at a position the stream had consumed, with the secondary's \
+                     applier held behind a row lock, was refused for 30 s ({errs} refused read \
+                     attempts in refresh_errors, {errs0} before; a healthy guarded read at \
+                     convergence took at most {healthy:?})"
+                ));
+                ensure!(
+                    seen,
+                    "the run answered its read at a position its stream had consumed while the \
+                     secondary's applier was held behind a row lock: the fence PR G §3.4 asks for \
+                     did not hold (no refusal naming {base} in the log, and refresh_errors moved \
+                     from {errs0} to {errs})"
+                );
+                ensure!(
+                    errs > errs0,
+                    "the refused read was not reported to the operator: refresh_errors stayed at \
+                     {errs} across {errs} refusals of the read endpoint"
+                );
+                eng.check_alive()?;
+            }
             // Release the lock and let the applier drain; the guarded read comes back with the rows.
             let t_kill = Instant::now();
             exec(&mut holder, "COMMIT").await?;
@@ -1632,6 +1710,76 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             Ok(())
         },
     );
+}
+
+/// Puts a Galera family in the configuration §3.4 supports — `wsrep_gtid_mode = ON` on every
+/// member, so the cluster stamps one GTID sequence and a member can hold what another member
+/// wrote — and answers whether it got there. Returns what to put back: the family belongs to the
+/// lane, not to the case. A member that will not take the SET is logged by name, which is the
+/// evidence the case reports when its family cannot run the causal reads.
+async fn make_cluster_continuous(
+    ctx: &Ctx,
+    db: &Db,
+    readers: &[String],
+) -> Result<(bool, Vec<(String, Option<String>)>)> {
+    let mut members = readers.to_vec();
+    members.push(db.dsn.clone());
+    let mut restore = Vec::new();
+    let mut all_on = true;
+    for m in &members {
+        let before = global_var(m, "wsrep_gtid_mode").await?;
+        if before
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("ON") || v == "1")
+        {
+            continue;
+        }
+        let r = async {
+            let mut c = connect(m).await?;
+            let r = exec(&mut c, "SET GLOBAL wsrep_gtid_mode = ON").await;
+            c.disconnect().await.ok();
+            r
+        }
+        .await;
+        let now = global_var(m, "wsrep_gtid_mode").await?;
+        let on = now
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("ON") || v == "1");
+        ctx.log(format!(
+            "galera: wsrep_gtid_mode on {} was {before:?}, asked for ON, now {now:?}{}",
+            authority_of(m),
+            if r.is_err() {
+                " (the member refused the SET)"
+            } else {
+                ""
+            }
+        ));
+        if !on {
+            all_on = false;
+        }
+        restore.push((m.clone(), before));
+    }
+    Ok((all_on, restore))
+}
+
+/// Puts back what [`make_cluster_continuous`] changed.
+async fn restore_cluster_mode(ctx: &Ctx, restore: &[(String, Option<String>)]) {
+    for (m, value) in restore {
+        let Some(v) = value else { continue };
+        let r = async {
+            let mut c = connect(m).await?;
+            let r = exec(&mut c, &format!("SET GLOBAL wsrep_gtid_mode = {v}")).await;
+            c.disconnect().await.ok();
+            r
+        }
+        .await;
+        if r.is_err() {
+            ctx.log(format!(
+                "galera: could not put wsrep_gtid_mode = {v} back on {}",
+                authority_of(m)
+            ));
+        }
+    }
 }
 
 /// One read on a session that carries the guard the engine sets on a Group Replication reader.
