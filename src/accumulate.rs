@@ -1805,35 +1805,49 @@ fn cache_child(dirty: &mut ViewDirty, ci: usize, old: Option<Key>, new: Option<(
         dirty.cache.child(ci, old, new);
         return;
     }
-    // What leaves the map: the entry under `old`, and the entry the put replaces under the new
-    // key (`feed_map_with_image` passes old = None when only the FK moved). Two hash lookups on
-    // a hot path that already pays its hash updates inside `Cache::child`; O(1) each.
-    let mut freed: u64 = 0;
+    // What leaves the map, counted in the two parts a refusal separates: `removed` is the entry under
+    // `old`, which `Cache::child` removes on both paths; `replaced` is the entry the put overwrites
+    // under the new key, which leaves ONLY when the put runs (`feed_map_with_image` passes
+    // old = None for an update that keeps the child's key or moves only the FK, and the row is then
+    // in the map). Two hash lookups on a hot path that already pays its hash updates inside
+    // `Cache::child`; O(1) each.
+    let mut removed: u64 = 0;
     if let Some(k) = old.as_ref() {
         if let Some(r) = dirty.cache.rows(ci).and_then(|rt| rt.rows.get(k)) {
-            freed += kept_entry_bytes(k, r) as u64;
+            removed += kept_entry_bytes(k, r) as u64;
         }
     }
     let add = new
         .as_ref()
         .map(|(k, row)| kept_entry_bytes(k, row) as u64)
         .unwrap_or(0);
+    let mut replaced: u64 = 0;
     if let Some((nk, _)) = new
         .as_ref()
         .filter(|(k, _)| old.as_ref().is_none_or(|o| o != k))
     {
         if let Some(r) = dirty.cache.rows(ci).and_then(|rt| rt.rows.get(nk)) {
-            freed += kept_entry_bytes(nk, r) as u64;
+            replaced += kept_entry_bytes(nk, r) as u64;
         }
     }
-    let after = dirty.cache_bytes.saturating_sub(freed).saturating_add(add);
+    let after = dirty
+        .cache_bytes
+        .saturating_sub(removed)
+        .saturating_sub(replaced)
+        .saturating_add(add);
     let budget = cascade_budget();
     if add > 0 && budget > 0 && after > budget {
         // Stop keeping: apply the removals only, and make the route a gap. No eviction of kept
         // rows, and no silently stale view: a parent change on the route takes the name read or
-        // the whole-view refresh (`feed_mapped_cascade`), and a build seeds the route again.
+        // the whole-view refresh (`feed_mapped_cascade`), and a build seeds the route again. The
+        // counter pays `removed` and nothing else — the entry under the new key is still in the map
+        // (the image the refused put would have replaced it with never arrived, and the route's gap
+        // latch is what keeps that kept row from being trusted for a parent change), so its bytes
+        // leaving the counter would have the counter understate the map for good: the bound stops
+        // binding while the gauge that reads this same counter still reports room
+        // (`cascade_budget_counter_is_the_maps_own_bytes`).
         dirty.cache.child(ci, old, None);
-        dirty.cache_bytes = dirty.cache_bytes.saturating_sub(freed);
+        dirty.cache_bytes = dirty.cache_bytes.saturating_sub(removed);
         note_cascade_over_budget(dirty, ci);
         return;
     }
@@ -3548,6 +3562,348 @@ mod tests {
             feed_map_with_image(&p, to_mid, &mut s, None, Some(&row(&[5, 1])), None),
             Fed::Recorded
         );
+    }
+
+    /// The budget is one process-wide static (`set_cascade_budget`), so the tests that set it hold
+    /// this and restore the value they found on the way out.
+    static CASCADE_BUDGET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Sets the cascade cache's byte budget for one test and restores what it found (see
+    /// [`CASCADE_BUDGET_LOCK`]). A test that wants a refusal makes its OWN kept rows big rather than
+    /// its budget small: every other test of this binary keeps a handful of rows of a few hundred
+    /// bytes, so it stays far below whatever budget is set here, whatever order the threads run in.
+    struct CascadeBudgetGuard {
+        _serial: Option<std::sync::MutexGuard<'static, ()>>,
+        previous: u64,
+    }
+
+    impl CascadeBudgetGuard {
+        fn unbounded() -> Self {
+            let serial = CASCADE_BUDGET_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = cascade_budget();
+            set_cascade_budget(u64::MAX);
+            Self {
+                _serial: Some(serial),
+                previous,
+            }
+        }
+
+        fn set(&self, bytes: u64) {
+            set_cascade_budget(bytes);
+        }
+    }
+
+    impl Drop for CascadeBudgetGuard {
+        fn drop(&mut self) {
+            set_cascade_budget(self.previous);
+            drop(self._serial.take());
+        }
+    }
+
+    /// The counter the budget decides with IS the map's own bytes (the review of #592, finding A):
+    /// after keeps that fit, keeps the budget refused, replacements of an entry the put would have
+    /// overwritten, and the parent moves of a mapped cascade, `ViewDirty::cache_bytes` equals the
+    /// full walk of the cache. The shape that drifted is a refused keep whose put would have
+    /// REPLACED an entry: a refusal applies the removals only (`Cache::child(ci, old, None)`), which
+    /// removes `old` and nothing else, so the bytes of the entry under the NEW key never leave the
+    /// map and must not leave the counter either. `feed_map_with_image` passes `old = None` for the
+    /// ordinary case of an update that keeps the child's key (and for one that moves only the FK), so
+    /// every such refusal used to lose that entry's bytes from the counter for good: the bound
+    /// stopped binding, and invisibly, because `cascade_bytes_held` reads this same counter. The
+    /// integration evidence is `chaos_cascade_budget_bounds_and_repairs`; this is the unit pin, and a
+    /// red here is the proof that the counter drifted.
+    #[test]
+    fn cascade_budget_counter_is_the_maps_own_bytes() {
+        use std::sync::Arc;
+
+        use mysql_async::consts::ColumnType;
+        use mysql_async::Value;
+
+        use crate::analyze::{parse_definition, plan};
+        use crate::catalog::{Column, FkAction, ForeignKey, TableInfo};
+
+        let int = |n: &str| Column::new(n, "int", "int", None, None, None, false);
+        let txt = |n: &str| Column::new(n, "varchar", "varchar", None, None, None, false);
+        let fk = |parent: &str, child_col: usize, parent_col: &str| ForeignKey {
+            parent: ("db".into(), parent.into()),
+            child_cols: vec![child_col],
+            parent_cols: vec![parent_col.into()],
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::Cascade,
+        };
+        let table = |name: &str, columns: Vec<Column>, pk: Vec<usize>, cascades| {
+            let t = TableInfo {
+                schema: "db".into(),
+                name: name.into(),
+                columns,
+                pk,
+                unique_keys: vec![],
+                cascades,
+                is_view: false,
+                view_bases: vec![],
+            };
+            (("db".to_string(), name.to_string()), Arc::new(t))
+        };
+        // grp(id) <- mid(id varchar, gid) <- leaf(seq, mid_id varchar, qty, tag), the leaf's PK the
+        // pair (seq, tag) so its FK is NOT part of its key: an update that moves only the FK keeps
+        // the key, which is the shape `cache_child` sees as `old = None`. The FK is a string and its
+        // value is the bulk of a kept row (the map stores the key, the FK and what a predicate
+        // reads), so a few rows reach the budget, and a parent key update moves a whole bucket for a
+        // price the estimator has to get right. The view reads only `leaf`, so `mid` is a level the
+        // view does not read and both routes are mapped (the shape of
+        // `cache_only_cascade_changes_hold_no_replay_position` above).
+        let tables: std::collections::HashMap<_, _> = [
+            table("grp", vec![int("id")], vec![0], vec![]),
+            table(
+                "mid",
+                vec![txt("id"), int("gid")],
+                vec![0],
+                vec![fk("grp", 1, "id")],
+            ),
+            table(
+                "leaf",
+                vec![int("seq"), txt("mid_id"), int("qty"), int("tag")],
+                vec![0, 3],
+                vec![fk("mid", 1, "id")],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let p = plan(
+            &parse_definition(
+                "CREATE VIEW v AS SELECT seq, mid_id, qty, tag FROM leaf WHERE qty >= 0",
+            )
+            .unwrap(),
+            "db",
+            &tables,
+        )
+        .unwrap();
+        let ci = |child: &str| p.cascades.iter().position(|c| c.child.1 == child).unwrap();
+        let (to_mid, to_leaf) = (ci("mid"), ci("leaf"));
+        assert!(
+            p.cascades[to_mid].map.is_some() && p.cascades[to_leaf].map.is_some(),
+            "a route with no map keeps nothing, and this test would assert nothing"
+        );
+        let (ty_int, ty_txt) = (
+            ColumnType::MYSQL_TYPE_LONG,
+            ColumnType::MYSQL_TYPE_VAR_STRING,
+        );
+        let row = |vals: Vec<Option<BinlogValue<'static>>>, kinds: &[ColumnType]| {
+            BinlogRow::new(
+                vals,
+                Arc::from(
+                    kinds
+                        .iter()
+                        .map(|&k| mysql_async::Column::new(k))
+                        .collect::<Vec<_>>(),
+                ),
+            )
+        };
+        let txt_v = |v: &str| Some(BinlogValue::Value(Value::Bytes(v.as_bytes().to_vec())));
+        let int_v = |v: i64| Some(BinlogValue::Value(Value::Int(v)));
+        let leaf_row = |seq: i64, mid_id: &str, qty: i64, tag: i64| {
+            row(
+                vec![int_v(seq), txt_v(mid_id), int_v(qty), int_v(tag)],
+                &[ty_int, ty_txt, ty_int, ty_int],
+            )
+        };
+        let mid_row = |id: &str, gid: i64| row(vec![txt_v(id), int_v(gid)], &[ty_txt, ty_int]);
+        let grp_row = |id: i64| row(vec![int_v(id)], &[ty_int]);
+        // A kept row costs about twice its FK value (the key holds it, the FK and the stored column
+        // too), so with a 64 KiB FK the whole budget is a couple of rows — and the budget itself
+        // stays far above anything another test of this binary can hold.
+        let bulk = 64 << 10;
+        let fk_of = |len: usize| -> String { "a".repeat(len) };
+        let guard = CascadeBudgetGuard::unbounded();
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        let check = |d: &ViewDirty, step: &str| {
+            assert_eq!(
+                d.cache_bytes,
+                cache_bytes(&d.cache),
+                "step `{step}`: the budget's counter is not the map's own bytes"
+            );
+        };
+        // One row with the budget open, to read the price of an entry off the map itself.
+        let fk = fk_of(bulk);
+        assert_eq!(
+            feed_map_with_image(
+                &p,
+                to_leaf,
+                &mut d,
+                None,
+                Some(&leaf_row(1, &fk, 5, 7)),
+                None
+            ),
+            Fed::Skipped
+        );
+        let entry = cache_bytes(&d.cache);
+        assert!(
+            entry >= 2 * bulk as u64,
+            "the FK value is the entry's bulk: {entry}"
+        );
+        // The budget now holds exactly two such rows.
+        guard.set(2 * entry);
+        check(&d, "one kept row");
+
+        // 1. A second row still fits: the counter gains exactly its bytes.
+        assert_eq!(
+            feed_map_with_image(
+                &p,
+                to_leaf,
+                &mut d,
+                None,
+                Some(&leaf_row(2, &fk, 5, 7)),
+                None
+            ),
+            Fed::Skipped
+        );
+        check(&d, "keep that fits");
+        assert_eq!(d.cache_bytes, 2 * entry);
+
+        // 2. A third does not: the keep is refused and the route latched as a gap. The map keeps
+        //    what it had (nothing is ever evicted), so the counter must too.
+        let events = d.cascade_budget_events;
+        assert_eq!(
+            feed_map_with_image(
+                &p,
+                to_leaf,
+                &mut d,
+                None,
+                Some(&leaf_row(3, &fk, 5, 7)),
+                None
+            ),
+            Fed::Skipped
+        );
+        check(&d, "keep the budget refused");
+        assert_eq!(
+            d.cache_bytes,
+            2 * entry,
+            "a refused keep neither adds nor drops bytes"
+        );
+        assert_eq!(d.cache.rows(to_leaf).unwrap().rows.len(), 2);
+        assert!(d.cascade_budget_gap[to_leaf], "the route is a gap");
+        assert!(d.cascade_budget_events > events, "the decision is counted");
+
+        // 3. THE SHAPE FINDING A IS ABOUT: an update that keeps the child's key (here it moves the
+        //    FK to a longer value, so the keep does not fit) reaches `cache_child` with `old = None`
+        //    while the row IS in the map. The put it skips would have replaced that entry; it stays
+        //    in the map, so its bytes stay in the counter.
+        let grown = fk_of(bulk + 3);
+        let events = d.cascade_budget_events;
+        assert_eq!(
+            feed_map_with_image(
+                &p,
+                to_leaf,
+                &mut d,
+                Some(&leaf_row(1, &fk, 5, 7)),
+                Some(&leaf_row(1, &grown, 5, 7)),
+                None,
+            ),
+            Fed::Skipped
+        );
+        check(
+            &d,
+            "refused replacement of a kept row (old = None, the key stays)",
+        );
+        assert!(d.cascade_budget_events > events);
+
+        // 4. The same shape through the other `old = None` entry point: a keep of a key the map
+        //    already holds, whose put would have overwritten the entry it still holds.
+        assert_eq!(
+            feed_map_with_image(
+                &p,
+                to_leaf,
+                &mut d,
+                None,
+                Some(&leaf_row(2, &grown, 5, 7)),
+                None
+            ),
+            Fed::Skipped
+        );
+        check(
+            &d,
+            "refused keep over an entry it would have replaced (old = None, insert)",
+        );
+        assert_eq!(
+            d.cache.rows(to_leaf).unwrap().rows.len(),
+            2,
+            "and nothing was evicted"
+        );
+
+        // 5. A replacement that FITS: here the put really does replace the entry, so the bytes of
+        //    what it held do leave the counter — the pair the refusal arms above must agree with.
+        assert_eq!(
+            feed_map_with_image(
+                &p,
+                to_leaf,
+                &mut d,
+                Some(&leaf_row(1, &fk, 5, 7)),
+                Some(&leaf_row(1, &fk, 6, 7)),
+                None,
+            ),
+            Fed::Skipped
+        );
+        check(&d, "replacement that fits");
+
+        // 6. And one that fits while shrinking the row: the replaced entry's bytes leave, the
+        //    smaller new entry's arrive.
+        let half = fk_of(bulk / 2);
+        assert_eq!(
+            feed_map_with_image(
+                &p,
+                to_leaf,
+                &mut d,
+                Some(&leaf_row(2, &fk, 5, 7)),
+                Some(&leaf_row(2, &half, 5, 7)),
+                None,
+            ),
+            Fed::Skipped
+        );
+        check(&d, "replacement that fits and shrinks");
+        assert!(
+            d.cache_bytes < 2 * entry,
+            "the smaller row is cheaper: {} < {}",
+            d.cache_bytes,
+            2 * entry
+        );
+
+        // 7. A parent's key update (ON UPDATE CASCADE) re-puts the bucket under the new key: the
+        //    counter pays n × (key_bytes(new) − key_bytes(old)) for the rows it moves.
+        feed_cascade_with_image(
+            &p,
+            to_leaf,
+            &mut d,
+            Some(&mid_row(&fk, 1)),
+            Some(&mid_row(&grown, 1)),
+            None,
+        );
+        check(
+            &d,
+            "parent CASCADE key update (the bucket moves under the new fk)",
+        );
+        assert!(
+            !d.rebuild,
+            "the repair of a gapped route is never a rebuild"
+        );
+
+        // 8. The parent deleted: its children's bytes really leave with them.
+        feed_cascade_with_image(&p, to_leaf, &mut d, Some(&mid_row(&grown, 1)), None, None);
+        check(&d, "parent delete (the bucket vanishes)");
+        feed_cascade_with_image(&p, to_leaf, &mut d, Some(&mid_row(&half, 1)), None, None);
+        check(&d, "second parent delete (the rest of the map)");
+        assert_eq!(d.cache_bytes, 0, "the map is empty, so the counter is too");
+        assert!(d.cache.rows(to_leaf).unwrap().rows.is_empty());
+
+        // 9. The level the view does not read, on its own route: a keep, then its parent's delete
+        //    dropping it (`cache_parent` of a second route, the same invariant).
+        feed_map_with_image(&p, to_mid, &mut d, None, Some(&mid_row(&fk, 2)), None);
+        check(&d, "keep of the unread level");
+        assert!(d.cache_bytes > 0, "and it kept something to account for");
+        feed_cascade_with_image(&p, to_mid, &mut d, Some(&grp_row(2)), None, None);
+        check(&d, "grandparent delete drops the unread level's rows");
+        assert_eq!(d.cache_bytes, 0);
     }
 
     #[test]
