@@ -866,6 +866,7 @@ impl Engine {
                 .await?;
             let out = run_pending(self.sup.as_ref().expect("supervised"), &mut p).await;
             self.metrics.beat();
+            self.note_sweep(i, &out);
             return finish_refresh(dirty, p, out);
         }
         let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
@@ -1330,6 +1331,13 @@ impl Engine {
                 .await;
             self.metrics.beat();
             for (n, ((i, mut st, p), out)) in started.into_iter().zip(outs).enumerate() {
+                // The run that walked the two unit cursors accounts for itself here as well: this
+                // is the dispatch a supervised flush actually takes (see [`Self::note_sweep`]), so
+                // without it the sweep's chunks and peak stay in its completion line and never
+                // reach the view's `/stats`.
+                if let Some(out) = out.as_ref() {
+                    self.note_sweep(i, out);
+                }
                 let r = match (p, out) {
                     (Ok(p), Some(out)) => finish_refresh(&mut st.dirty, p, out),
                     (Err(e), _) => Err(e),
@@ -1421,6 +1429,30 @@ impl Engine {
             }
         }
         r
+    }
+
+    /// The supervisor's whole-view sweep reports itself in the view's stats once, at the end of
+    /// the run (R-02): the run knows it walked the two unit cursors (`swept`), and its chunk count
+    /// and peak chunk are the operator's bound (`sweep_chunks`, `sweep_max_chunk_rows` in
+    /// `/stats`). One [`crate::stats::Flush::swept`] call per whole refresh — never per chunk, never
+    /// per binlog event, and nothing when the run was not a sweep.
+    ///
+    /// Both supervised dispatch sites call this, and the flush loop needs the second: with the
+    /// supervisor on, a flush refreshes every view together through [`Self::refresh_all_live`]
+    /// (`flush.rs`'s `together`), so `refresh`'s own supervised branch is only the build's
+    /// (`build.rs`: the changes buffered since the seed, on the shadow table) and the lag retry's
+    /// (which never owes the whole view, guard R1). Counting it in one place and calling it from
+    /// both is what keeps `/stats` from telling one story while the run's completion line tells
+    /// another — the shape the supervised case in `tests/supervisor.rs` now checks.
+    ///
+    /// If you add a third supervised dispatch site (a third place that runs `run_pending`), call
+    /// this from it too. The rule is enforced by a test, not by the type system: any site that
+    /// forgets it makes that case red, because it holds the view's `sweep_chunks` and
+    /// `sweep_max_chunk_rows` to the chunk counts the same run prints when it ends.
+    fn note_sweep(&mut self, i: usize, out: &Result<supervisor::Outcome>) {
+        if let Some(o) = out.as_ref().ok().filter(|o| o.swept) {
+            self.slots[i].stats.swept(o.chunks as u64, o.max_chunk_rows);
+        }
     }
 }
 

@@ -271,6 +271,39 @@ fn builds_and_whole_view_refreshes() {
     assert_eq!(snap.views.keys().collect::<Vec<_>>(), ["s.w"]);
 }
 
+/// The sweep's accounting (R-02): `Flush::swept` is called once per sweep, so two sweeps of one
+/// flush are two whole-view refreshes and five chunks, and `sweep_max_chunk_rows` is the PEAK of
+/// their chunks (12, not 17 and not 12+5) — the number an operator checks against the batch to
+/// see that the whole-view refresh is bounded by the batch and not by the view. A sweep is not
+/// the rebuild alarm: `whole_view_refreshes` stays 0, so the storm check
+/// (`assert_no_rebuilds`, `scripts/stats-check.sh`) keeps meaning what it said.
+#[test]
+fn sweeps_account_once_and_keep_their_bound() {
+    let mut agg = Aggregator::default();
+    let mut f = Flush::default();
+    f.swept(3, 12); // one sweep: 3 chunks, the widest held 12 rows
+    f.swept(2, 5); // another, narrower: the peak stays 12
+    agg.apply(vec![fold("s.v", Tally::default(), f, 0)]);
+    let s = agg.view("s.v");
+    assert_eq!(
+        (s.whole_view_sweeps, s.sweep_chunks, s.sweep_max_chunk_rows),
+        (2, 5, 12)
+    );
+    assert_eq!(s.whole_view_refreshes, 0);
+    assert!(s.balanced(), "{s:?}");
+    let j = agg.snapshot().to_json();
+    assert_eq!(j["views"]["s.v"]["whole_view_sweeps"], 2);
+    assert_eq!(j["views"]["s.v"]["sweep_chunks"], 5);
+    assert_eq!(j["views"]["s.v"]["sweep_max_chunk_rows"], 12);
+    let mut out = String::new();
+    agg.snapshot()
+        .write_prometheus(&mut out, |v| v.replace('"', "\\\""));
+    assert!(out.contains("lazyview_view_whole_view_sweeps_total{view=\"s.v\"} 2\n"));
+    assert!(out.contains("lazyview_view_sweep_chunks_total{view=\"s.v\"} 5\n"));
+    assert!(out.contains("# TYPE lazyview_view_sweep_max_chunk_rows gauge\n"));
+    assert!(out.contains("lazyview_view_sweep_max_chunk_rows{view=\"s.v\"} 12\n"));
+}
+
 /// A view whose refresh keeps failing while it stays `ready` (O-02): the engine's streak
 /// reaches `/metrics` and `/stats` as reported, and the success that ends the streak (a fold
 /// carrying 0) clears it — it is a point-in-time value, not a cumulative counter.

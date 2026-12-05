@@ -1337,16 +1337,6 @@ fn reg_whole_view_refresh_sweeps_the_view_in_chunks() {
     });
 }
 
-/// One `<field>=<number>` of the sweep's closing INFO line (`chunks` of `... chunks=116 ...`).
-fn log_field(line: &str, field: &str) -> Option<u64> {
-    let rest = line.split_once(&format!(" {field}="))?.1;
-    rest.chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()
-}
-
 /// R-02, composite unit: the sweep of
 /// [`reg_whole_view_refresh_sweeps_the_view_in_chunks`] over a view whose unit is a *pair*
 /// (`GROUP BY l.gid, l.pos`). Everything the chunking is derived from is per-column here, where a
@@ -1507,6 +1497,169 @@ fn reg_whole_view_refresh_sweeps_a_composite_unit_in_chunks() {
                 && s.cascade_gaps >= 1
                 && s.builds == 0,
             "the composite whole view was not swept in chunks across rounds: {} {s:?}",
+            fmt_snapshot(&d)
+        );
+        eng.stop().await
+    });
+}
+
+/// The owner's bar for R-02 (`brutal_production_readiness_f2_refined.md` §3.3, blocker 2): "its
+/// memory is bounded by the batch, whatever the size of the view" — and the operator can SEE the
+/// bound, not just trust it. A view of 100 units (100 rows, 600 source rows behind them) is swept
+/// at `LAZYVIEW_QUERY_CHUNK=2` units, so the widest chunk any statement of the whole refresh held
+/// is 2 rows: 1/50th of the view, and of the 100 rows (from 600 source rows) the single whole
+/// read collected in its one statement. That peak is what `/stats` publishes as the view's
+/// `sweep_max_chunk_rows` (`src/stats.rs`). The three
+/// sweep counters are the engine's own accounting, cross-checked here against the chunks the
+/// sweep itself reported closing with, so what `/stats` says and what the engine did cannot drift
+/// apart; and the view is compared with its definition exactly afterwards, because a bound that
+/// lost rows would prove nothing. The gap window is the #167 one, so the debt is real: no lookup
+/// can name the units the deletes left, which is exactly what a whole-view refresh is for.
+#[test]
+fn reg_whole_view_sweep_memory_is_bounded_by_the_batch() {
+    scenario("reg_sweep_mem_bound", |ctx| async move {
+        const UNITS: u32 = 100;
+        const ROWS_PER_UNIT: u32 = 6;
+        const CHUNK: u32 = 2;
+        const DELETED: u32 = 4; // units whose parent rows the gap window takes
+        /// View rows of one chunk: the bound no chunk of the sweep may cross. The view's GROUP BY
+        /// collapses each unit's `ROWS_PER_UNIT` source rows server-side, so a chunk of `CHUNK`
+        /// units returns `CHUNK` rows; the source rows behind them are never held at all.
+        const CHUNK_ROWS: u64 = CHUNK as u64;
+        /// Rows of the whole view: what the single whole read held (R-02's blocker), 50 chunks.
+        const VIEW_ROWS: u64 = UNITS as u64;
+        /// Source rows of the whole view, the same view before its GROUP BY.
+        const VIEW_SOURCE_ROWS: u64 = UNITS as u64 * ROWS_PER_UNIT as u64;
+        let eid = |g: u32, r: u32| (g - 1) * ROWS_PER_UNIT + (r - 1) + 1;
+        let (mut ents, mut links, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for g in 1..=UNITS {
+            for r in 1..=ROWS_PER_UNIT {
+                let e = eid(g, r);
+                ents.push(format!("({e}, 'e{e}')"));
+                links.push(format!("({g}, {e}, {r})"));
+                vals.push(format!("({e}, 11, {})", g * 1000 + r));
+            }
+        }
+        let groups: Vec<String> = (1..=UNITS).map(|g| format!("({g}, 'g{g}')")).collect();
+        let mut ddl: Vec<String> = vec![
+            "CREATE TABLE grp (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+            "CREATE TABLE ent (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+            "CREATE TABLE ent_link (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+             pos INT NOT NULL, PRIMARY KEY (gid, eid), \
+             FOREIGN KEY (eid) REFERENCES ent (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+             FOREIGN KEY (gid) REFERENCES grp (gid) ON DELETE CASCADE ON UPDATE CASCADE)"
+                .into(),
+            "CREATE TABLE ent_val (vid BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, \
+             eid INT UNSIGNED NOT NULL, aid SMALLINT UNSIGNED NOT NULL, val INT NULL, \
+             UNIQUE KEY ent_val_aid (eid, aid), \
+             FOREIGN KEY (eid) REFERENCES ent (eid) ON DELETE CASCADE ON UPDATE CASCADE)"
+                .into(),
+        ];
+        ddl.push(format!("INSERT INTO grp VALUES {}", groups.join(", ")));
+        ddl.push(format!("INSERT INTO ent VALUES {}", ents.join(", ")));
+        ddl.push(format!("INSERT INTO ent_link VALUES {}", links.join(", ")));
+        ddl.push(format!(
+            "INSERT INTO ent_val (eid, aid, val) VALUES {}",
+            vals.join(", ")
+        ));
+        let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
+        let specs = vec![ViewSpec::new(
+            "r_sweep_mem_g",
+            Kind::Incremental,
+            "SELECT l.gid, COUNT(*) AS n, SUM(v.val) AS s FROM ent_link l \
+             JOIN ent_val v ON v.eid = l.eid AND v.aid = 11 GROUP BY l.gid",
+        )];
+        // This case drives the UNSUPERVISED route (`LAZYVIEW_SUPERVISOR=off`): the engine's own
+        // sweep in `src/engine/sweep.rs`. The supervised route — the one production runs, whose
+        // `chunks` and `max_chunk_rows` the supervisor reports through `supervisor::Outcome` — is
+        // the case that runs under the supervisor, `tests/supervisor.rs`'s
+        // `sup_whole_view_refresh_runs_from_the_unit_cursors`, which asserts these same three
+        // counters there and cross-checks them the same way.
+        let ov = [
+            ("LAZYVIEW_QUERY_CHUNK", "2"),
+            ("LAZYVIEW_SUPERVISOR", "off"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_sweep_mem_bound", &ddl, &specs, &ov).await?;
+        let mut sc = db.conn().await?;
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the build").await?;
+        // The gap window: four units' parent rows are deleted, each in its own transaction, while
+        // the engine is down, and replayed from before the startup seed. Their children are gone
+        // from the source and from the cascade cache, so the units they leave in the target can
+        // only be found by sweeping the target against the source.
+        let keys: Vec<u32> = (1..=DELETED)
+            .flat_map(|g| (1..=ROWS_PER_UNIT).map(move |r| eid(g, r)))
+            .collect();
+        let del: Vec<String> = keys
+            .iter()
+            .map(|e| format!("DELETE FROM ent WHERE eid = {e}"))
+            .collect();
+        let del: Vec<&str> = del.iter().map(String::as_str).collect();
+        let mut eng = replay_after_restart(&ctx, &db, eng, &del, &ov).await?;
+        wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
+        // A new engine counts from zero, so its baseline is its start (#426).
+        let f0 = lazyview::Snapshot::default();
+        eng.wait_log_line("whole-view refresh: reading the source again", t_catchup())
+            .await?;
+        // The sweep's own account of what it did, printed once, when its last chunk landed.
+        let line = eng
+            .wait_log_line("swept the view in chunks", t_catchup())
+            .await?;
+        ctx.log(line.clone());
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "the units the deletes took").await?;
+        let d = eng.snapshot().since(&f0);
+        let s = eng.stats_of(&db, "r_sweep_mem_g")?;
+        // What the sweep said about itself, and what `/stats` says: the same numbers, so the
+        // operator's counters are the engine's own counts and not a second, softer story. Both are
+        // pinned by EQUALITY, not by a range: pass S reads one chunk per two of the 96 units the
+        // source still has, pass T one per two of the 100 the target still holds (the 4 the deletes
+        // took are removed by pass T itself), so 48 + 50 = 98 chunks at the pinned batch. Nothing
+        // writes while the cursors run in this case; the only things that could move the count are
+        // a unit appearing or vanishing between the two cursors' opens (the incremental path may
+        // run during a sweep, lv-super's ruling 5) and a `Vanished::Ambiguous` chunk, which a
+        // numeric unit key cannot produce — so if this ever fails, one of those is what happened,
+        // and the message says so rather than absorbing it in a tolerance.
+        let logged_chunks = log_field(&line, "chunks").unwrap_or_default();
+        let logged_rows = log_field(&line, "max_chunk_rows").unwrap_or_default();
+        let chunks_at_batch = u64::from((UNITS - DELETED) / CHUNK) + VIEW_ROWS / CHUNK_ROWS;
+        ensure!(
+            s.whole_view_sweeps == 1
+                && s.sweep_chunks == chunks_at_batch
+                && logged_chunks == chunks_at_batch
+                && s.sweep_max_chunk_rows == CHUNK_ROWS
+                && logged_rows == CHUNK_ROWS,
+            "the sweep's stats are not the sweep's own account: `/stats` says {} chunks and a peak \
+             of {} rows, its line says {logged_chunks} and {logged_rows}, and the two cursors at a \
+             {CHUNK}-unit batch owe exactly {chunks_at_batch} chunks and {CHUNK_ROWS} rows \
+             (a count off by a chunk means a unit appeared or vanished between the cursors' opens, \
+             or a chunk went `Vanished::Ambiguous`): {s:?} — the line was {line:?}",
+            s.sweep_chunks,
+            s.sweep_max_chunk_rows
+        );
+        // The bound is the batch, whatever the size of the view: this view is 50 chunks wide (100
+        // rows at a 2-unit batch) over `VIEW_SOURCE_ROWS` source rows, and the peak pinned above is
+        // ONE chunk — 1/50th of what the single whole read held in its one statement. The ratio is
+        // the fixture's own, asserted here so the case cannot be quietly shrunk to one chunk.
+        ensure!(
+            VIEW_ROWS / CHUNK_ROWS == 50
+                && VIEW_SOURCE_ROWS / VIEW_ROWS == u64::from(ROWS_PER_UNIT),
+            "the case is no longer a view many times the batch: {VIEW_ROWS} view rows, \
+             {VIEW_SOURCE_ROWS} source rows at a {CHUNK}-unit batch of {CHUNK_ROWS} rows"
+        );
+        // Bounded, exact, and never a rebuild: the whole view was refreshed in chunks (not one
+        // read: `whole_view_refreshes` is the single-read/rebuild alarm and stays 0), across more
+        // than one flush (so the binlog reader kept running between chunks), with the gap that
+        // owed it actually there (`cascade_gaps`: without it the waits above were waits for
+        // nothing), and the target exact for it (`verify` above).
+        ensure!(
+            s.whole_view_refreshes == 0
+                && s.builds == 0
+                && d.full_rebuilds == 0
+                && d.flushes >= 2
+                && d.source_queries >= 90
+                && s.cascade_gaps >= 1,
+            "the memory-bound whole-view refresh was not a bounded sweep of the view: {} {s:?}",
             fmt_snapshot(&d)
         );
         eng.stop().await
