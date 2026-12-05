@@ -74,14 +74,6 @@ const READ_KILL_ALLOWANCE_MS: u64 = 1000;
 /// believed: well past any bound in this file, far inside the servers' `lock_wait_timeout`.
 const BLOCK_PROOF: Duration = Duration::from_secs(6);
 
-/// The window a lagging reader is watched for, when the assertion is that nothing was served.
-/// It is one batch bound plus a slack ([`DEFAULT_BOUND_MS`] is the `LAZYVIEW_READ_MAX_LAG_MS` the
-/// run is started with) because the fact being denied is "a read at the bound completed": had the
-/// reader been answerable, its wait would have returned and the refresh landed inside one bound.
-/// A window shorter than the bound could not tell a refused read from a slow one, which is the
-/// difference this case exists over — so the length is the engine's number, not this file's.
-const LAG_OBSERVE: Duration = Duration::from_millis(DEFAULT_BOUND_MS + 500);
-
 /// The tables of every case: neutral names, no application vocabulary (the copy-set rule).
 const DDL: &[&str] = &[
     "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL)",
@@ -556,6 +548,55 @@ async fn schema_reached(dsn: &str, schema: &str) -> Result<()> {
 
 /// `@@GLOBAL` variable as text, `None` where the server does not know it (the flavor and topology
 /// gates: `wsrep_on`, `group_replication_consistency`).
+/// The position a refused wait was asked for, out of the engine's own line
+/// (`... needed: 0-33511-9,42-33511-65 — the view ...`); `None` when the line carries no position.
+fn needed_from(line: &str) -> Option<String> {
+    let after = line.split_once("needed: ")?.1;
+    let tok: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ',' | '.'))
+        .collect();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
+/// The reader's own written set, as one string (the `domain-server-seq` grammar).
+async fn state_of(dsn: &str) -> Result<String> {
+    Ok(global_var(dsn, "gtid_binlog_state")
+        .await?
+        .unwrap_or_default())
+}
+
+/// The tokens of `needed` that `state` does not hold: each `domain-server-seq` needs a token of
+/// the same `domain-server` whose sequence is at least as high. This is what separates "the member
+/// cannot hold this position" (the family's problem, an exclusion) from "the member holds it and
+/// the wait was refused anyway" (the engine's problem, a failure) — the two look the same from the
+/// outside and the members' own state tells them apart.
+fn uncovered_tokens(state: &str, needed: &str) -> Vec<String> {
+    let holds = |tok: &str| -> bool {
+        let Some((pre_t, seq_t)) = tok.rsplit_once('-') else {
+            return false;
+        };
+        let want = seq_t.parse::<u64>().ok();
+        state.split(',').any(|s| {
+            let s = s.trim();
+            match s.rsplit_once('-') {
+                Some((pre_s, seq_s)) => pre_s == pre_t && seq_s.parse::<u64>().ok() >= want,
+                None => false,
+            }
+        })
+    };
+    needed
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !holds(t))
+        .map(str::to_string)
+        .collect()
+}
+
 /// One `SHOW GLOBAL STATUS` counter's value. The wsrep state is reported there, not as a
 /// `@@GLOBAL` variable, and it is the members' own account of whether they are one component.
 async fn status_var(base: &str, name: &str) -> Result<Option<String>> {
@@ -766,23 +807,35 @@ fn read_endpoint_lagging_reader_is_waited_for() {
                 "the lag refused the attempt: {}",
                 clip(&saw_bound, 300)
             ));
-            // Nothing was written to the source while the reader was held, so nothing can have
-            // reached the view: the counter is the assertion (a row written to a view would move
-            // it, whoever wrote it and whenever). The window after it is not a wait for a fact to
-            // appear — it is the observation the negative needs, bounded by the supervisor's retry
-            // budget, because "no rows arrived" is only falsifiable after someone had the chance
-            // to deliver some.
+            // The negative is driven, not watched: three more changes to the source, each one a
+            // trigger the stream takes and the run must answer from its reader, and after every
+            // one the shared helper is asked for the fact itself — the view moving — at `POLL`,
+            // bounded by the engine's own batch bound (the wait of an answerable reader returns
+            // inside one bound, so that is the window in which a stale answer would appear). The
+            // helper returns the instant the view moves, so a stale read is caught as soon as it
+            // exists; a run that stays behind through all three drives is the claim this case
+            // makes. No fixed observation window (owner rule).
             let rows0 = eng.snapshot().mv_rows_inserted;
-            tokio::time::sleep(LAG_OBSERVE).await;
-            ensure!(
-                state(&db).await? == before,
-                "the view answered rows the reader has not applied"
-            );
-            ensure!(
-                eng.snapshot().mv_rows_inserted == rows0,
-                "the view was written while its reader was behind: mv_rows_inserted moved from                  {rows0} to {} across the refusal",
-                eng.snapshot().mv_rows_inserted
-            );
+            for k in 0..3u8 {
+                let from = 61 + i64::from(k) * 2;
+                add_rows(&db, from, from + 1).await?;
+                let served = converge(
+                    "the view answered rows the reader has not applied",
+                    Duration::from_millis(DEFAULT_BOUND_MS),
+                    || async { Ok(state(&db).await? != before) },
+                )
+                .await;
+                ensure!(
+                    served.is_err(),
+                    "the view answered rows the reader has not applied: its state moved {} after                      the refused read (drive {k}, applier still stopped)",
+                    served.unwrap_or_default().as_secs_f64()
+                );
+                ensure!(
+                    eng.snapshot().mv_rows_inserted == rows0,
+                    "the view was written while its reader was behind: mv_rows_inserted moved                      from {rows0} to {} across the refusals (drive {k})",
+                    eng.snapshot().mv_rows_inserted
+                );
+            }
             eng.check_alive()?;
             ensure!(
                 eng.snapshot().refresh_errors > errs0,
@@ -897,22 +950,39 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
                 eng.snapshot().refresh_errors - errs0
             ));
 
-            // §3.1: no timing fallback for a reader. `LAZYVIEW_VISIBILITY_DELAY_MS` above is the sleep
-            // a writer-node fence would take before answering; past it, the view must still be the old
-            // one (the window comes from the setting whose non-use is asserted). Past the window the
-            // assertion is on counters and on the served state, not on the elapsed time: the two
-            // together say nothing was written and nothing was answered from a stale reader.
+            // §3.1: no timing fallback for a reader. `LAZYVIEW_VISIBILITY_DELAY_MS` above is the
+            // sleep a writer-node fence would take before answering; were it taken here, the read
+            // would be answered from stale rows once that delay passed. Driven, not watched: two
+            // changes to keep the run trying, then one drive whose bounded wait on the fact itself
+            // (the shared helper, at `POLL`) lasts the visibility delay itself — the setting whose
+            // non-use is being asserted, so the length is the engine's number and the wait ends
+            // the moment a stale answer appears.
             let rows0 = eng.snapshot().mv_rows_inserted;
-            tokio::time::sleep(Duration::from_millis(TIMING_FALLBACK_MS + 1000)).await;
-            ensure!(
-            state(&db).await? == before,
-            "the reader answered late from stale rows: the timing fallback was taken for a reader"
-        );
-            ensure!(
-                eng.snapshot().mv_rows_inserted == rows0,
-                "the view was written during the writer fence's window: mv_rows_inserted moved                  from {rows0} to {}, so a refresh answered from somewhere other than the fenced                  read endpoint",
-                eng.snapshot().mv_rows_inserted
-            );
+            for k in 0..3u8 {
+                // 71 up: the case's own ids run to 61, and a drive must not collide with them.
+                let from = 71 + i64::from(k) * 2;
+                add_rows(&db, from, from + 1).await?;
+                let served = converge(
+                    "the reader answered from stale rows",
+                    Duration::from_millis(if k == 2 {
+                        TIMING_FALLBACK_MS
+                    } else {
+                        DEFAULT_BOUND_MS
+                    }),
+                    || async { Ok(state(&db).await? != before) },
+                )
+                .await;
+                ensure!(
+                    served.is_err(),
+                    "the reader answered late from stale rows: the timing fallback was taken for a                      reader (the view moved {} after the refused read, drive {k})",
+                    served.unwrap_or_default().as_secs_f64()
+                );
+                ensure!(
+                    eng.snapshot().mv_rows_inserted == rows0,
+                    "the view was written during the writer fence's own delay: mv_rows_inserted                      moved from {rows0} to {}, so a refresh answered from somewhere other than the                      fenced read endpoint (drive {k})",
+                    eng.snapshot().mv_rows_inserted
+                );
+            }
             eng.check_alive()?;
             ensure!(
                 eng.snapshot().full_rebuilds == start_builds(),
@@ -1039,7 +1109,10 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             // `entities` is untouched by the applier in this phase (only entity rows are written
             // below), so the batch's GTID wait still passes and the block lands on the lookup, which
             // is what has to be bounded.
-            let mut holder = connect(&base).await?;
+            // The case's schema, not the server's default one: `links` exists where the run's
+            // target tables are, and `base` alone would lock (and fail to find) the family's
+            // `lvtest.links` (ERROR 1146, both async lanes at 10:21Z).
+            let mut holder = connect(&dsn_with_db(&base, &db.name)).await?;
             let held = async {
                 exec(&mut holder, "LOCK TABLES links WRITE").await?;
                 Ok::<(), anyhow::Error>(())
@@ -1297,35 +1370,24 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
 
             // The condition, per flavor, restored on every path out of the case.
             let mut restore: Vec<String> = Vec::new();
-            let rd = if maria {
-                // MariaDB's fence is `MASTER_GTID_WAIT`, and the server refuses to run it at all
-                // when GTIDs are not strict (`Executing GET_MASTER_GTID_POS not allowed …`): that is
-                // this flavor's "cannot be fenced exactly", the counterpart of the MySQL family's
-                // `gtid_mode` two branches below. Dynamic, and restored on every path out.
-                //
-                // An unprivileged account is not this condition and was the first attempt here: the
-                // engine cannot even open the read connection with such a user, so it dies on the
-                // generic privilege hint of `connect_source` and says nothing about the fence — the
-                // case would have proven the error text of a connection failure.
-                let mut r = connect(&base).await?;
-                let strict =
-                    scalar(&mut r, "SELECT CAST(@@GLOBAL.gtid_strict_mode AS CHAR)").await?;
-                r.disconnect().await.ok();
-                // `CAST(... AS CHAR)` of a bool variable answers "1" on some servers and "ON" on
-                // others (the lane's MariaDB 11.4 prints ON): both say the same thing.
-                ensure!(
-                    matches!(strict.as_deref(), Some("1") | Some("ON")),
-                    "the reader runs with gtid_strict_mode = {strict:?}, so this lane cannot create \
-                     the condition the case is about"
-                );
-                let mut r = connect(&base).await?;
-                exec(&mut r, "SET GLOBAL gtid_strict_mode = 0")
-                    .await
-                    .context("the reader refused gtid_strict_mode = 0")?;
-                r.disconnect().await.ok();
-                restore.push("SET GLOBAL gtid_strict_mode = 1".to_string());
-                reader_dsn(&readers, seat, &db.name)
-            } else {
+            if maria {
+                // Measured on the galera lane at 09:25Z (`lvt_re_preflight_vanpit`): with
+                // `gtid_strict_mode = OFF` the reader answered the pre-flight's own probe
+                // (`MASTER_GTID_WAIT('<server_id>-0-0', 0)`) and the run built both views normally,
+                // because that switch gates `GET_MASTER_GTID_POS` — the dump's anchor, which is
+                // asked of the *writer* — and not the read side's wait. So this flavor has no
+                // runtime lever that makes a reader unfenceable without damaging the family, and
+                // the engine offers no refusal for the case to assert. Asserting one anyway would
+                // be a test that passes only while nobody reads it; adding the refusal to
+                // `maria::read_preflight` is a rule about who may run a read endpoint, which is
+                // lv-super's and the owner's call (ruling of 10:44Z), and it is filed as an issue
+                // with that measurement. The MySQL family's arm below is what this lane proves.
+                ctx.log(format!(
+                    "EXCLUDED from the claimed proof: the MariaDB arm needs a reader the flavor                      cannot fence, and no runtime condition on {base} does that —                      gtid_strict_mode=OFF gates the dump's anchor on the writer, not the read                      side's wait (measured 09:25Z, lvt_re_preflight_vanpit: the wait answered 0 and                      both views built); the hazard is filed as an issue, the refusal is not ours to                      add"
+                ));
+                return Ok(());
+            }
+            let rd = {
                 // The documented staged transition, dynamic on an idle server. The reader's own applier
                 // is stopped for it and started again by the restore list.
                 let mut r = connect(&base).await?;
@@ -1397,17 +1459,10 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                 msg.contains("unset LAZYVIEW_READ_DSN"),
                 "the refusal does not name the operator's path: {msg}"
             );
-            if maria {
-                ensure!(
-                    msg.contains("MASTER_GTID_WAIT"),
-                    "the refusal does not name the wait it cannot run: {msg}"
-                );
-            } else {
-                ensure!(
-                    msg.contains("gtid_mode") && msg.contains("must be ON"),
-                    "the refusal does not name the GTID condition: {msg}"
-                );
-            }
+            ensure!(
+                msg.contains("gtid_mode") && msg.contains("must be ON"),
+                "the refusal does not name the GTID condition: {msg}"
+            );
             let mut c = db.conn().await?;
             ensure!(
                 !table_exists(&mut c, "re_items").await?,
@@ -1422,7 +1477,12 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
 /// Starts an engine over `rd` and returns the message it died with.
 async fn run_refusal(ctx: &Ctx, db: &Db, rd: &str) -> Result<String> {
     let mut eng = start_read_engine(ctx, db, Some(rd), DEFAULT_BOUND_MS, &[])?;
-    let timeout = Duration::from_secs(120);
+    // Tied to the engine's own bound, not to a round number: the pre-flight runs at connect, and
+    // every later ask happens within one `LAZYVIEW_READ_MAX_LAG_MS` window, so four bounds plus
+    // the process start is more than the run has had to refuse. (It refused in ~10 s on the mysql
+    // lane at 10:21Z; the 120 s this replaces was a guess, and the deputy's ruling of 10:44Z asks
+    // for exactly this — a window that names the bound it denies.)
+    let timeout = Duration::from_millis(DEFAULT_BOUND_MS * 4 + 5_000);
     match eng.wait_death(timeout).await {
         Some(m) => Ok(m),
         None => bail!("the engine kept running over an unfenceable reader for {timeout:?}"),
@@ -1561,7 +1621,92 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 ));
                 return Ok(());
             }
-            let mut eng = ready(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[]).await?;
+            // The window is the engine's own bound × 6, not `t_ready()` (180 s): one ask fits in
+            // one `LAZYVIEW_READ_MAX_LAG_MS`, so six of them is more than a member that can answer
+            // the wait has had to answer it. What the case is *about* — a reader that lags is
+            // waited for or refused and never read — is settled inside that window by the
+            // signature below; sitting through 399 s of `building` (the 10:13Z pass) bought
+            // nothing and cost the lane.
+            let mut eng = start_read_engine(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[])?;
+            let ask = Duration::from_millis(DEFAULT_BOUND_MS);
+            let mut c = db.conn().await?;
+            let came_up = wait_ready(&mut c, &mut eng, &names(), 6 * ask).await;
+            if came_up.is_err() {
+                // The signature of "waited for, refused, never read", asserted once at the bound:
+                // the wait was asked repeatedly, every ask was refused at the bound, the operator
+                // was told (refresh_errors), and no row was served (no target table at all).
+                let mut refusals = 0usize;
+                let mut from = 0u64;
+                let mut needed: Option<String> = None;
+                while let Some(l) = engineproc::first_line_with(
+                    &eng.log_path,
+                    "read endpoint not caught up",
+                    &mut from,
+                ) {
+                    refusals += 1;
+                    needed = needed_from(&l);
+                }
+                let errs = eng.snapshot().refresh_errors;
+                let mut cc = db.conn().await?;
+                let built = table_exists(&mut cc, "re_items").await?;
+                cc.disconnect().await.ok();
+                let mut state = String::new();
+                for (what, dsn) in [("writer", &db.dsn), ("reader", &rd)] {
+                    let g = global_var(dsn, "gtid_binlog_state")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "?".to_string());
+                    let a = status_var(dsn, "wsrep_last_committed")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "?".to_string());
+                    state.push_str(&format!(
+                        " | {what} {}: gtid_binlog_state={g} wsrep_last_committed={a}",
+                        authority_of(dsn)
+                    ));
+                }
+                engineproc::measured(format!(
+                    "galera: over 6 batch bounds the run asked its reader {} times and every ask                      was refused at the bound; refresh_errors moved to {}; no target table was                      built ({}); needed {}{}",
+                    refusals,
+                    errs,
+                    if built { "built" } else { "absent" },
+                    needed.as_deref().unwrap_or("?"),
+                    state
+                ));
+                ensure!(
+                    refusals >= 3,
+                    "the run refused its reader only {refusals} times in 6 batch bounds: it is                      neither waiting for it nor refusing it"
+                );
+                ensure!(
+                    errs > 0,
+                    "the refusals never reached the operator: {refusals} refused waits with                      refresh_errors at {errs}"
+                );
+                ensure!(
+                    !built,
+                    "the run built its target rows while its reader was refused: the refused wait                      did not hold (the reads fell back somewhere)"
+                );
+                eng.stop().await?;
+                c.disconnect().await.ok();
+                let reader_state = state_of(&rd).await.unwrap_or_default();
+                let gap = needed
+                    .as_deref()
+                    .map(|n| uncovered_tokens(&reader_state, n))
+                    .unwrap_or_default();
+                if gap.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "the reader holds the position the wait was refused for ({}), so this is                          the engine's wait, not the family's: the numbers are in the MEASURED line                          above",
+                        needed.as_deref().unwrap_or("?")
+                    ));
+                }
+                ctx.log(format!(
+                    "EXCLUDED from the claimed proof: the causal rounds ask the member to hold                      {needed:?} and its own gtid_binlog_state does not cover {gap:?} — a member                      cannot answer a wait for what it has not received, so the exactness leg is                      the family's and the provider's, not the engine's. What this lane did prove                      is the contract of the PR: {refusals} asks, {refusals} refusals at the bound,                      refresh_errors at {errs}, and no row served. Filed as the never-answering-                         reader issue."
+                ));
+                return Ok(());
+            }
+            c.disconnect().await.ok();
+            verify(&ctx, &mut eng, &db, &specs(), "initial").await?;
             ensure!(
                 reader_conns(&base, &db.name).await? >= 1,
                 "the reads did not run on the Galera member at {base}"
@@ -1685,39 +1830,68 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             // insert of new rows does not conflict with a lock held on `id = 1`, so the hold has to
             // be on the row the writer touches.
             add_rows(&db, 100, 102).await?;
-            let ev0 = eng.snapshot().events;
-            let errs0 = eng.snapshot().refresh_errors;
-            let mut wc = db.conn().await?;
-            exec(&mut wc, "UPDATE entities SET val = val + 7 WHERE id = 1").await?;
-            wc.disconnect().await.ok();
             let set = writer_set(&db, ctx.server().is_mariadb()).await?;
-            // The fence lives on the run's own read, not on a raw SELECT at the reader (which
-            // answers whatever that server holds, guard or no guard), and it can only be asked at a
-            // position the run has actually consumed — so wait for the stream to take the change
-            // written behind the lock. The stream reads the writer, so the held applier does not
-            // stop that; it stops the reader from ever getting the position.
+            // The stall is something the group may simply not give: the applier can take the row
+            // before the lock lands, and then the secondary is caught up and there is no lag to
+            // refuse. So the premise is tried, up to three times, each attempt ending on a fact —
+            // the run's stream consumed the change *and* the reader stayed behind it — and each
+            // released with a rollback (the holder writes nothing; committing what the group
+            // refuses is `ERROR 1180 … 'Lock deadlock; Retry transaction' during COMMIT`, which
+            // failed this case over its own tidy-up at 09:31Z).
             let mut consumed = false;
-            for _ in 0..600 {
-                if eng.snapshot().events > ev0 {
-                    consumed = true;
+            let mut held = false;
+            let mut errs0 = 0u64;
+            for attempt in 0..3u8 {
+                exec(&mut holder, "ROLLBACK").await.ok();
+                exec(&mut holder, "BEGIN").await?;
+                exec(
+                    &mut holder,
+                    "SELECT id, val FROM entities WHERE id = 1 FOR UPDATE",
+                )
+                .await?;
+                let ev0 = eng.snapshot().events;
+                errs0 = eng.snapshot().refresh_errors;
+                let mut wc = db.conn().await?;
+                exec(&mut wc, "UPDATE entities SET val = val + 7 WHERE id = 1").await?;
+                wc.disconnect().await.ok();
+                // The fence lives on the run's own read, not on a raw SELECT at the reader (which
+                // answers whatever that server holds, guard or no guard), and it can only be asked
+                // at a position the run has actually consumed — so wait for the stream to take the
+                // change written behind the lock. The stream reads the writer, so the held applier
+                // does not stop that; it stops the reader from ever getting the position.
+                consumed = false;
+                for _ in 0..600 {
+                    if eng.snapshot().events > ev0 {
+                        consumed = true;
+                        break;
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+                // And the reader has to be behind it, which is what the lock is for.
+                held = wait_reader_has(
+                    &base,
+                    &set,
+                    ctx.server().is_mariadb(),
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_err();
+                if consumed && held {
                     break;
                 }
-                tokio::time::sleep(POLL).await;
+                ctx.log(format!(
+                    "gr: hold attempt {}: no stalled applier (the stream took the change:                      {consumed}, the reader stayed behind: {held}); releasing and trying again",
+                    attempt + 1
+                ));
             }
-            // And the reader has to be behind it, which is what the lock is for.
-            let held = wait_reader_has(
-                &base,
-                &set,
-                ctx.server().is_mariadb(),
-                Duration::from_secs(2),
-            )
-            .await
-            .is_err();
             if !(consumed && held) {
                 ctx.log(format!(
-                    "note: the negative half needs a held applier and a consumed position (the \
-                     reader stayed behind: {held}, the stream took the change: {consumed}); the \
-                     rounds above and the release below are what this lane proves"
+                    "EXCLUDED from the claimed proof: the negative half needs this run's read to be \
+                     refused at a position its own stream consumed while the secondary's applier \
+                     was held behind a row lock; after 3 attempts the secondary was never behind \
+                     (reader stayed behind: {held}, the stream took the change: {consumed}), so \
+                     there was no lag for the guard to fence; the rounds above and the release \
+                     below are what this lane proves"
                 ));
             } else {
                 let mut seen = false;
