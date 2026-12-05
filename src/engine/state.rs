@@ -977,6 +977,7 @@ pub(super) mod tests {
                 failed_indexes: Vec::new(),
                 pending_indexes: Vec::new(),
                 built_indexes: Vec::new(),
+                carry_indexes: Vec::new(),
             }
         }
         fn rows(v: &[((&str, &str), u64, u64)]) -> HashMap<(String, String), meta::StateRow> {

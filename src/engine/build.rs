@@ -1126,7 +1126,7 @@ impl Engine {
         // armed at once rather than at the next recheck.
         for (t, hand) in carry {
             if n.swapped.contains(&t) {
-                self.slots[i].carry.insert(t, hand);
+                self.set_carry(i, &t, &hand).await;
             }
         }
         if !self.slots[i].carry.is_empty() {

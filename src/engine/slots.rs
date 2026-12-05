@@ -403,6 +403,7 @@ pub(super) mod tests {
             // already current — which is what they assert about positions, not about indexes.
             decl_hash: "h".to_string(),
             refused: Vec::new(),
+            carry: Vec::new(),
             swapped: HashSet::new(),
             lock_wait: HashSet::new(),
             started,
@@ -473,6 +474,7 @@ pub(super) mod tests {
             built: Arc::default(),
             built_unsaved: HashSet::default(),
             carry: BTreeMap::new(),
+            carry_unsaved: HashSet::default(),
             // No definition here declares anything, so no key is declared and nothing is satisfied
             // by the table's own key (the floors below are positions, not declarations).
             pk_decl: None,

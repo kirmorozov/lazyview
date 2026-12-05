@@ -479,9 +479,16 @@ struct Slot {
     /// that pass creates these beside the declarations. Cleared per target as soon as the table
     /// carries them, which is also what stops the engine re-creating one the operator has dropped.
     ///
-    /// Memory only, never persisted: a record of the operator's indexes would outlive their owner's
-    /// hand and bring back an index they deleted.
+    /// Persisted, as `_lazyview_state.carry_indexes` ([`crate::meta::set_carry_indexes`]), which is
+    /// the only difference from [`Slot::built`] and the reason for it: a built index's key comes from
+    /// a declaration the definition still holds, while a carried index has no declaration anywhere —
+    /// the catalog read of the table the swap dropped was the only copy of its columns. A PostgreSQL
+    /// rebuild defers its operator's indexes by design, so "the engine died before the pass" is the
+    /// ordinary path, not an edge: without this record the index left with the old table and nothing
+    /// anywhere said so.
     carry: BTreeMap<String, Vec<target::decls::HandMade>>,
+    /// Targets of this view whose persisted `carry_indexes` record is behind [`Slot::carry`].
+    carry_unsaved: HashSet<String>,
     /// The PRIMARY KEY the definition declares, if it declares one (owner ruling of 2026-12-03):
     /// `ALTER TABLE <view> ADD [CONSTRAINT <name>] PRIMARY KEY (cols)`, at most one per view, as the
     /// grammar read it ([`analyze::PkDecl`]). The slot only carries what the definition said:

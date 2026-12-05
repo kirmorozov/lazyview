@@ -6056,6 +6056,17 @@ fn reported_lines(log: &std::path::Path, needle: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Every line of the engine's log that names `needle`, at ANY level — for the cases whose contract is
+/// "exactly one line, and it is this one", where the ERROR/WARN filter of [`reported_lines`] would
+/// read as silence and call it a pass.
+fn said_lines(log: &std::path::Path, needle: &str) -> Result<Vec<String>> {
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| l.contains(needle))
+        .map(str::to_string)
+        .collect())
+}
+
 /// How many tables the engine has swapped under `view`'s name so far — its own statement of the
 /// fact (`info!(view, targets, "live")`, `src/engine/build.rs` at the end of `finish_next`, which
 /// the rename precedes). A rebuild test waits on THIS, not on a counter or a clock:
@@ -6227,6 +6238,12 @@ fn idx_hand_made_survives_recheck_start_and_rebuild() {
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            println!(
+                "MEASURED {} (c): the swap put a NEW table under {IM_VIEW} (the one it replaced was \
+                 created {created:?}) and it carries {:?}",
+                case.id,
+                myf_idx(&mut sc, IM_VIEW).await?,
+            );
             let said = reported_lines(&eng.log_path, "hm_n")?;
             ensure!(
                 said.is_empty(),
@@ -6341,6 +6358,12 @@ fn idx_hand_made_survives_recheck_start_and_rebuild_pg_target() {
                     );
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
+                println!(
+                    "MEASURED {id} (c): the swap gave the live name a new relation ({swapped} → \
+                     {}) and it carries {:?}",
+                    pg_table_oid(&client, &schema, IM_VIEW).await?,
+                    pg_idx(&client, &schema, IM_VIEW).await?,
+                );
                 let said = reported_lines(&eng.log_path, "hm_n")?;
                 ensure!(
                     said.is_empty(),
@@ -6349,6 +6372,130 @@ fn idx_hand_made_survives_recheck_start_and_rebuild_pg_target() {
                 eng.stop().await
             })
             .await
+        },
+    );
+}
+
+/// The carry is a RECORD, not a memory, and this is the case that says so. A PostgreSQL rebuild
+/// cannot name the operator's index while the live table still owns the name (names are schema-wide),
+/// so it defers creating them to the online pass that runs AFTER the swap — which leaves a window in
+/// which the only copy of an operator's key is in this process's RAM. Kill the engine there and the
+/// index left with the old table: the table that named its columns is dropped by the swap, no
+/// declaration mentions it, and kind 3 is by design invisible, so nothing would ever have said so.
+/// `edge · PG target`
+/// (a) H1's script materialized on `pg`, ready; the engine is stopped and the state row carries what
+/// a swap leaves behind when the process dies before the pass — `carry_indexes`, in the form
+/// [`crate::meta::render_carry_indexes`] writes it; (c) a start reads the record back, says ONE line
+/// naming what the last run owed, the online pass creates the index over the columns the record says,
+/// and the record is cleared behind it — so the operator dropping that index by hand afterwards is not
+/// overruled by the next start.
+#[test]
+fn idx_a_carry_the_dead_engine_owed_is_created_by_the_next_start() {
+    scenario(
+        "idx_a_carry_the_dead_engine_owed_is_created_by_the_next_start",
+        |ctx| async move {
+            let case = im_case("lvt_im_carryrow", &[IM_DECL]);
+            let id = case.id;
+            let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+                ctx.log(format!(
+                    "{}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                     integration-pg job, step `indexes (postgres target)`)",
+                    case.id
+                ));
+                return Ok(());
+            };
+            pg_leg_ran(&ctx.test, case.id, &server);
+            let pgdb = pg::new_pg_db(&server, case.tag).await?;
+            let spec = spec_of(case, Some("pg"));
+            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &ov).await?;
+            let client = pg::connect(&pgdb.dsn).await?;
+            let schema = pgdb.schema.clone();
+            settle(&mut eng, &mut sc, id, IM_VIEW, "pg", "ready", t_ready()).await?;
+            // (a) The engine dies in the window. Stopping it here is not a stand-in for the crash:
+            // everything the record has to survive is in the state row at this point, and the new
+            // engine starts with no memory of any rebuild.
+            eng.stop().await?;
+            exec(
+                &mut sc,
+                "UPDATE `_lazyview_state` SET `carry_indexes` = \
+                 '[{\"index\":\"hm_carry\",\"columns\":[\"n\"],\"parts\":[null],\"unique\":false,\
+                 \"fulltext\":false}]' \
+                 WHERE `name` = 'item_totals' AND `target` = 'pg'",
+            )
+            .await?;
+            // `COALESCE(…, '')`, the way this file reads the other nullable JSON columns: a NULL is
+            // the record's cleared state and `typed_first` must not choke on it, while NO ROW at all is
+            // a different failure — no state row to hold the record — and stays `None`.
+            let read_record = || {
+                "SELECT COALESCE(CAST(`carry_indexes` AS CHAR), '') FROM `_lazyview_state` \
+                 WHERE `name` = 'item_totals' AND `target` = 'pg'"
+                    .to_string()
+            };
+            let wrote: Option<String> = typed_first(&mut sc, read_record()).await?;
+            ensure!(
+                wrote.as_deref().is_some_and(|w| !w.is_empty()),
+                "{id} (a): the UPDATE hit no state row or wrote nothing ({wrote:?}), so the case \
+                 would prove nothing (no `ready` row for `item_totals`/`pg` to carry the record)"
+            );
+            // (c) The next start is a different process with no idea what the last one planned.
+            let mut eng = ctx.start_engine(&db, &ov)?;
+            let got =
+                pg_wait_idx_where(&mut eng, &client, id, &schema, IM_VIEW, t_ready(), |got| {
+                    got.iter().any(|(n, c, _, _)| {
+                        n == "hm_carry" && c.iter().map(String::as_str).eq(["n"]) && !engine_key(n)
+                    })
+                })
+                .await?;
+            println!(
+                "MEASURED {id} (c): a start armed by _lazyview_state.carry_indexes put {:?} on \
+                 {schema}.{IM_VIEW}",
+                got.iter()
+                    .map(|(n, c, u, k)| (n.clone(), c.clone(), *u, k.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            // (c) the record is spent behind it, which is what keeps kind 3 ordinary: an operator who
+            // drops this index by hand must not have it back at the next start. Read on a wait, not
+            // once: the witness above is the PostgreSQL catalog and this row is a MySQL write, and the
+            // pass puts the index on the table BEFORE it rewrites the row, so a single read here can
+            // land in between and call a pass a failure.
+            let mut left: Option<String>;
+            let until = std::time::Instant::now() + t_ready();
+            loop {
+                left = typed_first(&mut sc, read_record()).await?;
+                if left.as_deref() == Some("") {
+                    break;
+                }
+                if std::time::Instant::now() > until {
+                    bail!(
+                        "{id} (c): the pass created the carried index but left the record \
+                         ({left:?}), so every later start would owe the operator's index again"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            println!(
+                "MEASURED {id} (c): the online pass created the carried index the dead run owed and \
+                 cleared `_lazyview_state.carry_indexes` behind it"
+            );
+            // (c) ONE line said about it at the start, and not one ERROR or WARN: an index the
+            // operator owns is never a failure of the view.
+            let said = said_lines(&eng.log_path, "carry_indexes")?;
+            ensure!(
+                said.len() == 1 && said[0].contains("hm_carry"),
+                "{id} (c): a carry the last run left is ONE line at the start, it is {said:?}"
+            );
+            let said = reported_lines(&eng.log_path, "hm_carry")?;
+            ensure!(
+                said.is_empty(),
+                "{id} (c): the engine reported the operator's own index as a problem: {said:?}"
+            );
+            // (c) and the view itself is ordinary: ready, serving its oracle's rows.
+            settle(&mut eng, &mut sc, id, IM_VIEW, "pg", "ready", t_ready()).await?;
+            eng.stop().await?;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            Ok(())
         },
     );
 }

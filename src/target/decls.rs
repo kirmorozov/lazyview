@@ -212,6 +212,44 @@ impl HandMade {
             fulltext: self.fulltext,
         })
     }
+
+    /// The persisted form of this index, for `_lazyview_state.carry_indexes`
+    /// ([`crate::meta::set_carry_indexes`]) — the only copy of an operator's key once the table the
+    /// rebuild replaced is dropped. `None` for an index that cannot be re-created: an engine that
+    /// comes back must not be handed a shape it would refuse again at every start, and the ERROR for
+    /// that index was written by the build that read it.
+    pub(crate) fn carried(&self, target: &str) -> Option<crate::stats::CarryIndex> {
+        if self.why.is_some() || self.cols.is_empty() {
+            return None;
+        }
+        Some(crate::stats::CarryIndex {
+            target: target.to_string(),
+            index: self.name.clone(),
+            columns: self.cols.clone(),
+            // One entry per column, always: `wanted` reads a missing entry as the whole column, and
+            // the record is the same rule, so a shorter list would mean something else to the reader
+            // that finds it after a restart.
+            parts: (0..self.cols.len())
+                .map(|i| self.parts.get(i).copied().flatten())
+                .collect(),
+            unique: self.unique,
+            fulltext: self.fulltext,
+        })
+    }
+
+    /// The index a persisted [`crate::stats::CarryIndex`] describes. `why` is `None`: only a
+    /// renderable index was ever written ([`HandMade::carried`]), and `parts` is one entry per column
+    /// by that same rule.
+    pub(crate) fn from_carried(c: &crate::stats::CarryIndex) -> Self {
+        Self {
+            name: c.index.clone(),
+            cols: c.columns.clone(),
+            parts: c.parts.clone(),
+            unique: c.unique,
+            fulltext: c.fulltext,
+            why: None,
+        }
+    }
 }
 
 /// The columns of `layout` a user statement may index: the projection, not the hidden

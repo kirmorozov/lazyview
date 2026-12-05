@@ -1459,8 +1459,10 @@ impl Engine {
             built: Arc::default(),
             built_unsaved: HashSet::default(),
             // Only a rebuild fills this: what it found hand-made on the table it replaced and left
-            // for the online pass to create (PostgreSQL).
+            // for the online pass to create (PostgreSQL). Loaded from `_lazyview_state.carry_indexes`
+            // at startup, so an engine that died between the swap and that pass does not lose them.
             carry: BTreeMap::new(),
+            carry_unsaved: HashSet::default(),
             // The key the script declares, read above with the rest of it; nothing is satisfied by
             // the table's own key until the pass has asked the table (owner ruling of 2026-12-03).
             pk_decl,

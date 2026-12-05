@@ -476,6 +476,10 @@ impl Engine {
                 .any(|h| refused.iter().any(|r| r.name.eq_ignore_ascii_case(&h.name)))
         {
             self.slots[idx].carry.remove(t);
+            // …and the state row with it, or the next start would arm the pass again with indexes it
+            // did not create — and an index the operator drops by hand after this would come back.
+            self.slots[idx].carry_unsaved.insert(t.to_string());
+            self.save_carry(idx, t).await;
         }
         Ok(target::decls::Reconciled {
             outcome,
@@ -547,6 +551,67 @@ impl Engine {
         let targets: Vec<String> = self.slots[idx].built_unsaved.iter().cloned().collect();
         for t in targets {
             self.save_built(idx, &t).await;
+        }
+    }
+
+    /// Arms the deferred carry of one target — the hand-made indexes a rebuild read off the table it
+    /// replaced and this engine has not put on the new one yet — and puts the record on the state row
+    /// at once. Writing here rather than at the flush is the point of the whole thing: the window this
+    /// record exists for is the one between the swap and the pass, and a record that only landed at the
+    /// next flush would be exactly as lost as no record at all.
+    pub(super) async fn set_carry(
+        &mut self,
+        idx: usize,
+        target: &str,
+        hand: &[target::decls::HandMade],
+    ) {
+        self.slots[idx]
+            .carry
+            .insert(target.to_string(), hand.to_vec());
+        self.slots[idx].carry_unsaved.insert(target.to_string());
+        self.save_carry(idx, target).await;
+    }
+
+    /// Puts one target's deferred carry on its state row, behind the same leadership gate as every
+    /// other `_lazyview_state` write ([`Self::save_built`]); one that did not land stays in
+    /// [`Slot::carry_unsaved`] for the flush to try again. An empty set writes NULL, which is what
+    /// makes an index the operator drops by hand stay dropped across the next restart.
+    async fn save_carry(&mut self, idx: usize, target: &str) {
+        if self.leader_holds_writes() {
+            self.slots[idx].carry_unsaved.insert(target.to_string());
+            return;
+        }
+        let name = self.slots[idx].name.clone();
+        let list: Vec<crate::stats::CarryIndex> = self.slots[idx]
+            .carry
+            .get(target)
+            .map(|v| v.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|h| h.carried(target))
+            .collect();
+        let saved = self
+            .meta
+            .run(async |c| meta::set_carry_indexes(c, &name, target, &list).await)
+            .await;
+        if let Err(e) = saved {
+            warn!(view = %name, target = %target,
+                  "writing _lazyview_state.carry_indexes: {e:#}; kept for the next pass");
+            self.slots[idx].carry_unsaved.insert(target.to_string());
+        } else {
+            self.slots[idx].carry_unsaved.remove(target);
+        }
+    }
+
+    /// Writes every carry of slot `idx` whose record is behind, from the flush (the rule of
+    /// [`Self::save_built_records`]).
+    pub(super) async fn save_carry_records(&mut self, idx: usize) {
+        if self.slots[idx].carry_unsaved.is_empty() || self.leader_holds_writes() {
+            return;
+        }
+        let targets: Vec<String> = self.slots[idx].carry_unsaved.iter().cloned().collect();
+        for t in targets {
+            self.save_carry(idx, &t).await;
         }
     }
 
@@ -642,6 +707,48 @@ impl Engine {
             .flat_map(|r| r.built_indexes.iter().cloned())
             .collect();
         s.built = Arc::new(built);
+        // The carries the last engine of this view owed its tables, read back for every target
+        // (kind 3). This is the whole of finding (c): a rebuild swaps the table and defers the
+        // operator's indexes to the online pass, and on a PostgreSQL target that deferral is the
+        // normal path — so the pass has to be able to run after the process that planned it is gone.
+        // Armed at once, exactly as a rebuild arms it from the inside.
+        let mut carry: Vec<(String, Vec<target::decls::HandMade>)> = Vec::new();
+        for t in &s.targets {
+            if let Some(r) = states.get(&(s.name.clone(), t.clone())) {
+                if !r.carry_indexes.is_empty() {
+                    carry.push((
+                        t.clone(),
+                        r.carry_indexes
+                            .iter()
+                            .map(target::decls::HandMade::from_carried)
+                            .collect(),
+                    ));
+                }
+            }
+        }
+        if !carry.is_empty() {
+            info!(
+                view = %s.name,
+                "the last run left {} index(es) of `{}` to create after a rebuild ({}): the online \
+                 pass is armed to put them on the tables that swapped, from \
+                 _lazyview_state.carry_indexes",
+                carry.iter().map(|(_, h)| h.len()).sum::<usize>(),
+                s.name,
+                carry
+                    .iter()
+                    .map(|(t, h)| format!(
+                        "{t}: {}",
+                        h.iter()
+                            .map(|x| format!("`{}`", x.name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            s.decl_due = Some(Instant::now());
+        }
+        s.carry = carry.into_iter().collect();
         if list.is_empty() {
             return;
         }

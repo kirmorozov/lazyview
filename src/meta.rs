@@ -20,6 +20,7 @@ use mysql_async::Params;
 
 use crate::source::{Cursor, Flavor};
 use crate::stats::BuiltIndex;
+use crate::stats::CarryIndex;
 use crate::stats::FailedIndex;
 use crate::stats::PendingIndex;
 
@@ -88,6 +89,7 @@ const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `failed_indexes` TEXT NULL,
   `pending_indexes` TEXT NULL,
   `built_indexes` TEXT NULL,
+  `carry_indexes` TEXT NULL,
   `refreshed_at` TIMESTAMP(3) NULL,
   `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`name`, `target`)
@@ -190,6 +192,16 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         "built_indexes",
         "TEXT NULL AFTER `pending_indexes`",
     ),
+    (
+        // The index model of 2026-12-04, its second half: the hand-made indexes a REBUILD read off
+        // the table it replaced, which a PostgreSQL target has not put on the new one yet — the
+        // online pass owes them, and the shape of an operator's index lives nowhere else once the old
+        // table is dropped ([`set_carry_indexes`]). Without this column an engine that swapped a table
+        // and then died before that pass lost those indexes with no trace at all.
+        STATE,
+        "carry_indexes",
+        "TEXT NULL AFTER `built_indexes`",
+    ),
 ];
 
 /// The definitions table, always schema-qualified: in the advanced setup it lives in a schema of
@@ -273,6 +285,9 @@ const REQUIRED: &[(&str, &[&str])] = &[
             // The index model of 2026-12-04: which indexes lazyview built itself (kind 2), so an
             // operator's own index is never mistaken for one of the engine's.
             "built_indexes",
+            // The carry of a rebuild that has not been created on the new table yet (kind 3), the
+            // only place the shape of an operator's index is kept once the old table is dropped.
+            "carry_indexes",
             "refreshed_at",
             "updated_at",
         ],
@@ -738,6 +753,11 @@ pub struct StateRow {
     /// own indexes from the operator's, so a restart drops what the definition stopped declaring and
     /// leaves every hand-made index exactly where it is.
     pub built_indexes: Vec<BuiltIndex>,
+    /// The hand-made indexes a rebuild of this view read off the table it replaced and the online pass
+    /// has not created on the new one yet (kind 3 of the index model, see [`set_carry_indexes`]). Read
+    /// at startup: it is what makes a deferred carry survive the death of the engine that planned it,
+    /// which on a PostgreSQL target is the normal path, not an edge.
+    pub carry_indexes: Vec<CarryIndex>,
 }
 
 pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
@@ -754,21 +774,24 @@ pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), Sta
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     )> = conn
         .query(
             "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, \
              `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
-             CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR) \
+             CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR), \
+             CAST(`carry_indexes` AS CHAR) \
              FROM `_lazyview_state`",
         )
         .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(n, t, id, hash, state, managed, access, served, pending, failed, built)| {
+            |(n, t, id, hash, state, managed, access, served, pending, failed, built, carried)| {
                 let pending_indexes = parse_pending_indexes(&t, pending.as_deref());
                 let failed_indexes = parse_failed_indexes(&t, failed.as_deref());
                 let built_indexes = parse_built_indexes(&t, built.as_deref());
+                let carry_indexes = parse_carry_indexes(&t, carried.as_deref());
                 (
                     (n, t),
                     StateRow {
@@ -781,6 +804,7 @@ pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), Sta
                         pending_indexes,
                         failed_indexes,
                         built_indexes,
+                        carry_indexes,
                     },
                 )
             },
@@ -1035,6 +1059,88 @@ pub async fn set_built_indexes(
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `built_indexes` = ? WHERE `name` = ? AND `target` = ?",
         (render_built_indexes(list), name, target),
+    )
+    .await?;
+    Ok(())
+}
+
+/// `_lazyview_state.carry_indexes`: a JSON array of `{index, columns, parts, unique, fulltext}` (the
+/// row names the view and the target), NULL while nothing is owed to the online pass. Unlike
+/// [`render_built_indexes`] this record carries the KEY, because a carried hand-made index has no
+/// declaration: the catalog read of the table the rebuild replaced was the only place its columns
+/// were written down, and that table is dropped by the swap.
+pub fn render_carry_indexes(list: &[CarryIndex]) -> Option<String> {
+    if list.is_empty() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = list.iter().map(CarryIndex::to_json).collect();
+    Some(serde_json::Value::Array(items).to_string())
+}
+
+/// The record [`render_carry_indexes`] wrote, for `target`. An entry that is not a renderable key —
+/// no name, no column, or a `parts` list that is not one entry per column — records nothing, which
+/// is the safe answer twice over: the engine creates nothing it did not read, and a carried index is
+/// by definition one the view runs WITHOUT, so saying nothing about it leaves the table correct and
+/// the operator's next `CREATE INDEX` correct too.
+pub fn parse_carry_indexes(target: &str, text: Option<&str>) -> Vec<CarryIndex> {
+    let Some(serde_json::Value::Array(items)) =
+        text.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|i| {
+            let columns: Vec<String> = i
+                .get("columns")?
+                .as_array()?
+                .iter()
+                .map(|c| c.as_str().map(str::to_string))
+                .collect::<Option<_>>()?;
+            if columns.is_empty() {
+                return None;
+            }
+            let parts: Vec<Option<u64>> = match i.get("parts") {
+                Some(serde_json::Value::Array(p)) => p
+                    .iter()
+                    .map(|x| {
+                        if x.is_null() {
+                            Some(None)
+                        } else {
+                            x.as_u64().map(Some)
+                        }
+                    })
+                    .collect::<Option<_>>()?,
+                _ => Vec::new(),
+            };
+            if !parts.is_empty() && parts.len() != columns.len() {
+                return None;
+            }
+            Some(CarryIndex {
+                target: target.to_string(),
+                index: i.get("index")?.as_str()?.to_string(),
+                columns,
+                parts,
+                unique: i.get("unique").and_then(|v| v.as_bool()).unwrap_or(false),
+                fulltext: i.get("fulltext").and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// Writes the hand-made indexes the online pass owes one view and target, the deferred half of a
+/// rebuild's carry (see [`set_built_indexes`] for the sibling records). Only this column is written;
+/// the pass that creates them writes it back empty, which is what makes an index the operator then
+/// drops by hand stay dropped across a restart.
+pub async fn set_carry_indexes(
+    conn: &mut Conn,
+    name: &str,
+    target: &str,
+    list: &[CarryIndex],
+) -> Result<()> {
+    conn.exec_drop(
+        "UPDATE `_lazyview_state` SET `carry_indexes` = ? WHERE `name` = ? AND `target` = ?",
+        (render_carry_indexes(list), name, target),
     )
     .await?;
     Ok(())
@@ -1764,6 +1870,61 @@ mod tests {
             vec![BuiltIndex {
                 target: "pg".into(),
                 index: "i".into()
+            }]
+        );
+    }
+
+    /// The carry record reads back exactly what was written — the KEY included, since a carried
+    /// hand-made index has no declaration anywhere and this text is the only copy of its columns. A
+    /// value that is not a renderable key records nothing (no name, no column, a `parts` list that is
+    /// not one entry per column): the engine then creates nothing it did not read, which for kind 3
+    /// leaves the table correct — a carried index is by definition one the view runs without, so the
+    /// failure mode is an operator's index they must re-create, never a wrong one created for them.
+    #[test]
+    fn carry_indexes_round_trip() {
+        let c = CarryIndex {
+            target: "pg".into(),
+            index: "hm_two".into(),
+            columns: vec!["total".into(), "name".into()],
+            parts: vec![None, Some(2)],
+            unique: true,
+            fulltext: false,
+        };
+        assert_eq!(render_carry_indexes(&[]), None);
+        let text = render_carry_indexes(std::slice::from_ref(&c)).unwrap();
+        assert_eq!(parse_carry_indexes("pg", Some(&text)), vec![c]);
+        assert!(parse_carry_indexes("pg", None).is_empty());
+        assert!(parse_carry_indexes("pg", Some("hm_two")).is_empty());
+        assert!(
+            parse_carry_indexes("pg", Some("[{\"index\":\"hm\"}]")).is_empty(),
+            "no columns"
+        );
+        assert!(
+            parse_carry_indexes("pg", Some("[{\"index\":\"hm\",\"columns\":[]}]")).is_empty(),
+            "an index over nothing is not an index"
+        );
+        assert!(
+            parse_carry_indexes(
+                "pg",
+                Some("[{\"index\":\"hm\",\"columns\":[\"a\",\"b\"],\"parts\":[null]}]")
+            )
+            .is_empty(),
+            "a `parts` list that is not one entry per column would render the wrong key"
+        );
+        // No `parts` at all is the whole key, which is what PostgreSQL's read writes (it builds no
+        // prefixed index) — and the row's own target wins over anything the text claims.
+        assert_eq!(
+            parse_carry_indexes(
+                "mysql84",
+                Some("[{\"index\":\"hm\",\"columns\":[\"a\"],\"target\":\"other\"}]")
+            ),
+            vec![CarryIndex {
+                target: "mysql84".into(),
+                index: "hm".into(),
+                columns: vec!["a".into()],
+                parts: Vec::new(),
+                unique: false,
+                fulltext: false,
             }]
         );
     }

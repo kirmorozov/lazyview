@@ -301,6 +301,49 @@ impl BuiltIndex {
     }
 }
 
+/// An index the engine read off the table a REBUILD replaced and has not put on the new one yet: the
+/// persisted half of the carry ([`crate::target::decls::HandMade`]) that a PostgreSQL rebuild defers
+/// to the online pass, because index names there belong to the whole schema and the old table is still
+/// holding them while the new one is built.
+///
+/// It is persisted where [`BuiltIndex`] is not, and for the opposite reason: a built index's shape
+/// comes from a declaration the definition still holds, so its record names only, while a carried
+/// index has NO declaration anywhere — the catalog read of a table that no longer exists was the only
+/// place its key lived. Without this column an engine that swapped a table and then died before the
+/// pass lost the operator's indexes with no trace, and "reconciled automatically" would have meant
+/// "automatically, provided the process stays up".
+///
+/// The shape is what makes it a carry and not a declaration: the pass that creates one never records
+/// it as built, so the index is the operator's from the moment it is on the table — droppable by hand
+/// for good, never logged, never an error.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CarryIndex {
+    pub target: String,
+    /// The name the operator gave it. A carried index keeps its own name on the new table; it is not
+    /// a declaration and gets no `{view}_` prefix.
+    pub index: String,
+    /// The key, in order.
+    pub columns: Vec<String>,
+    /// The prefix length of each column as the index stores it (MySQL's `SUB_PART`), `None` = whole.
+    /// One entry per column, always: a shorter list is refused by [`crate::meta::parse_carry_indexes`].
+    pub parts: Vec<Option<u64>>,
+    pub unique: bool,
+    pub fulltext: bool,
+}
+
+impl CarryIndex {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "index": self.index,
+            "columns": self.columns,
+            "parts": self.parts,
+            "unique": self.unique,
+            "fulltext": self.fulltext,
+        })
+    }
+}
+
 /// A declaration the view runs **with**, because the table's own primary key already is it or
 /// covers it (owner ruling of 2026-12-03, rules (a) and (d)):
 ///
