@@ -2651,6 +2651,7 @@ pub(super) mod tests {
             swapped: vec!["t1".to_string()],
             lock_wait: Vec::new(),
             cache: crate::cascade::Cache::default(),
+            seed_gap: Vec::new(),
             refused: Vec::new(),
         };
 
