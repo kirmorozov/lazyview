@@ -242,6 +242,18 @@ src/lib.rs                               base lts
 # CREATE_REPLICATION_SLOT in the transport. `base` is the unit job that runs every lib test; `pgsrc`
 # is the step "postgres source code", which names each of them again — rule 5 fails if the step stops
 # naming one, the same gate #482 built for the transport's two tests.
+#
+# failover_source (PR #558), the four filters after binlog_stream: the purge scenario is its own
+# step of the integration job (ci.yml, one flavor at a time: a live dump pins the binlogs of a
+# MariaDB server while it purges), so the cells must not run it. The three topology filters are
+# not the cells either: a single shard server is not an async pair, a wsrep member or a GR
+# member, and the visible skip of the wrong topology would trip the shard skip guard (red in run
+# 47493182175's mariadb D, advisory D and supervisor-off D). failover_async_ is a cluster leg: the
+# failover-async job runs the promote proof (red, carried by #572 with the step active per the
+# lv-super-deputy ruling 2026-12-05). The galera/pxc/gr trio is `none` for as long as their steps
+# stay suspended with their in-file comments (#568, #569, #570): a unit may not claim tests no
+# live job selects -- exactly what the manifest self-test catches -- so each row flips back to
+# `cluster` when its issue lands and its step returns.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -273,9 +285,9 @@ lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster
-failover_source     failover_galera_                    cluster
-failover_source     failover_pxc_                    cluster
-failover_source     failover_gr_                    cluster
+failover_source     failover_galera_                    none
+failover_source     failover_pxc_                    none
+failover_source     failover_gr_                    none
 failover_source     *                                               cells cluster
 otel_off_free       *                                               base cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
