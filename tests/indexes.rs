@@ -1200,15 +1200,22 @@ const CASE_H3: Case = Case {
 /// (a) H3's view — `CREATE VIEW entity_names AS SELECT id, name FROM entities;` +
 /// `CREATE FULLTEXT INDEX ft_name ON entity_names (name);`, which the build's shadow path creates (a
 /// live table never gets a `FULLTEXT`: online-ddl-research.md item 1); (b) the view is being fed while
-/// the reconcile runs; (c) the user appends `CREATE INDEX i_id ON entity_names (id);` and the online
-/// pass builds it — with the **product's** clause: MariaDB's `ALGORITHM=NOCOPY` and NO `LOCK=NONE`,
-/// because its server refuses `LOCK=NONE` for any ALTER of a table that HAS a `FULLTEXT` index
-/// (item 1), while MySQL/Percona assert `ALGORITHM=INPLACE LOCK=NONE`. The SQL family alone cannot
-/// tell the two apart, which is the assertion `index_kind_supported_per_flavor` makes at the seam and
-/// this case makes at the server. The table ends as the same table carrying `E ∪ { ft_name, i_id }`
-/// (no replacement), the view stays `ready` with no `last_error`, and the row written before the
-/// reconcile is in the view after it: the clause is what guarantees the wait never blocked the
-/// target's writers.
+/// the reconcile runs; (c) the user appends `CREATE INDEX i_name ON entity_names (name);` and the
+/// online pass builds it — with the **product's** clause: MariaDB's `ALGORITHM=NOCOPY` and NO
+/// `LOCK=NONE`, because its server refuses `LOCK=NONE` for any ALTER of a table that HAS a `FULLTEXT`
+/// index (item 1), while MySQL/Percona assert `ALGORITHM=INPLACE LOCK=NONE`. The SQL family alone
+/// cannot tell the two apart, which is the assertion `index_kind_supported_per_flavor` makes at the
+/// seam and this case makes at the server. The table ends as the same table carrying
+/// `E ∪ { ft_name, i_name }` (no replacement), the view stays `ready` with no `last_error`, and the
+/// row written before the reconcile is in the view after it: the clause is what guarantees the wait
+/// never blocked the target's writers.
+///
+/// The appended index is over `name` and not over `id` (which is what #332 wrote) because this view's
+/// table IS keyed by `id`: a declaration over exactly the key is that key and lazyview never creates a
+/// second copy of it (owner ruling of 2026-12-03, rule (d)), so the case would assert a clause that
+/// never reaches the server. `pk_declared_as_the_derived_key_needs_nothing` is where a declaration over
+/// the key is asserted, and this one stays what it was written for: the online add of a table that
+/// carries a `FULLTEXT`.
 #[test]
 fn idx_later_declaration_on_a_table_with_fulltext() {
     scenario(
@@ -1264,7 +1271,7 @@ fn idx_later_declaration_on_a_table_with_fulltext() {
             append_statement(
                 &mut sc,
                 "entity_names",
-                "CREATE INDEX i_id ON entity_names (id)",
+                "CREATE INDEX i_name ON entity_names (name)",
             )
             .await?;
             let case = Case {
@@ -1275,9 +1282,12 @@ fn idx_later_declaration_on_a_table_with_fulltext() {
                 select: SEL_NAMES,
                 decls: own_strs(vec![
                     "CREATE FULLTEXT INDEX ft_name ON entity_names (name)",
-                    "CREATE INDEX i_id ON entity_names (id)",
+                    "CREATE INDEX i_name ON entity_names (name)",
                 ]),
-                declared: own_decls(vec![fulltext("ft_name", &["name"]), decl("i_id", &["id"])]),
+                declared: own_decls(vec![
+                    fulltext("ft_name", &["name"]),
+                    decl("i_name", &["name"]),
+                ]),
                 err: own_strs(vec![]),
                 pg: false,
             };
@@ -1825,55 +1835,114 @@ const H7_DECLARED: &[Decl] = &[
 /// (a) H1's view with its index declared as `ALTER TABLE item_totals ADD INDEX i_total (total);`
 /// plus one statement carrying two comma-separated clauses, `ADD UNIQUE KEY u_owner (owner_id),
 /// ADD INDEX i_n (n);` (the shape `mysqldump` writes); (b) corpus `B`, no writes; (c) the view
-/// table carries exactly `E ∪ { i_total (total), u_owner (owner_id) UNIQUE, i_n (n) }` — the same
-/// set the `CREATE INDEX` spelling of those three gives (H1, H2) — and the view is `ready` with no
-/// failed declaration.
+/// table carries exactly `E ∪ { i_total (total), i_n (n) }` — the same set the `CREATE INDEX`
+/// spelling of these two gives (H1, H2) — and the view is `ready` with no failed declaration.
+///
+/// `u_owner (owner_id)` is in the script and NOT on the table, on purpose: `owner_id` is this view's
+/// whole key, and a `UNIQUE` over exactly the key forbids nothing the key does not already forbid, so
+/// lazyview records it as satisfied by the key instead of building a second copy of it (owner ruling of
+/// 2026-12-03, rule (d)). The declaration is still the statement's own clause, so its spelling is still
+/// what this case tests; that it is reported as covered is what the (c) below asserts.
 #[test]
 fn idx_declared_with_alter_spelling() {
     scenario("idx_declared_with_alter_spelling", |ctx| async move {
         case_both(&ctx, &CASE_H9).await?;
-        // (c) an ignored clause of the same statement says one WARN and costs nothing: the index
-        // clauses of the statement are applied, the primary key is not a declaration, records no
-        // failure and takes no ERROR line (owner 2026-12-03, with lv-super's binding).
+        // (c) ONE statement carrying all four kinds of clause the owner's ruling of 2026-12-03
+        // distinguishes, so the four answers cannot be confused with each other or attributed to a
+        // different statement:
+        //   ADD INDEX i_total (total)                      → built online, as always;
+        //   ADD CONSTRAINT pk_owner PRIMARY KEY (owner_id)  → a declared key the table already is:
+        //                                                     rule (a), nothing is done for it;
+        //   ADD UNIQUE KEY u_owner (owner_id)               → over exactly that key: rule (d), covered
+        //                                                     by it and never created;
+        //   DROP PRIMARY KEY                               → the clause that IS still read and
+        //                                                     ignored: one WARN, no failure (the key of
+        //                                                     a managed table always stands).
+        // The ignored clause says one WARN and costs nothing: the index clauses are applied, and
+        // neither the key nor the covered declaration records a failure or takes an ERROR line.
         let case = Box::leak(Box::new(Case {
             id: "H9",
             tag: "idx_h9_ign",
             decls: Box::leak(Box::new([
-                "ALTER TABLE item_totals ADD INDEX i_total (total), ADD PRIMARY KEY (owner_id), \
-                 ADD UNIQUE KEY u_owner (owner_id)",
+                "ALTER TABLE item_totals ADD INDEX i_total (total), \
+                 ADD CONSTRAINT pk_owner PRIMARY KEY (owner_id), \
+                 ADD UNIQUE KEY u_owner (owner_id), DROP PRIMARY KEY",
             ])),
-            declared: own_decls(vec![
-                decl("i_total", &["total"]),
-                unique("u_owner", &["owner_id"]),
-            ]),
+            declared: own_decls(vec![decl("i_total", &["total"])]),
             err: &[],
             pg: false,
             ..CASE_H9
         }));
-        let (_db, mut eng, mut sc) = open(&ctx, "idx_h9_ign", B, &spec_of(case, None), &[]).await?;
+        let (db, mut eng, mut sc) = open(&ctx, "idx_h9_ign", B, &spec_of(case, None), &[]).await?;
         check_myf(&mut eng, &mut sc, case, "source").await?;
         let rec = failed_record(&mut sc, "item_totals", "source").await?;
         ensure!(
             rec.is_empty(),
-            "H9 (c): an ignored clause writes no failed record — `_lazyview_state.failed_indexes` \
-             of `item_totals` holds {rec:?}",
+            "H9 (c): an ignored clause writes no failed record, and neither a key the table already \
+             is nor a declaration that key covers is a failure — \
+             `_lazyview_state.failed_indexes` of `item_totals` holds {rec:?}",
         );
         let log = std::fs::read_to_string(&eng.log_path)?;
+        let said: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("ADD CONSTRAINT pk_owner PRIMARY KEY"))
+            .collect();
+        ensure!(
+            said.iter().all(|l| !l.contains("ERROR")),
+            "H9 (c): a key the table already is must not be an error: {said:?}",
+        );
+        ensure!(
+            said.iter().all(|l| !l.contains("not implemented yet")),
+            "H9 (c): `ADD … PRIMARY KEY` became a declaration (owner ruling of 2026-12-03), so it is \
+             never an ignored clause and never says `not implemented yet`: {said:?}",
+        );
         let noisy: Vec<&str> = log
             .lines()
-            .filter(|l| l.contains("ADD PRIMARY KEY"))
+            .filter(|l| l.contains("DROP PRIMARY KEY"))
             .collect();
         ensure!(
             noisy.iter().all(|l| !l.contains("ERROR")),
-            "H9 (c): an ignored clause is never an ERROR: {noisy:?}",
+            "H9 (c): dropping the key is read and ignored, never an ERROR: {noisy:?}",
         );
-        let n = warn_lines(&eng.log_path, "not implemented yet: ADD PRIMARY KEY")?;
+        let n = warn_lines(&eng.log_path, "not implemented yet: DROP PRIMARY KEY")?;
         ensure!(
             n == 1,
-            "H9 (c): the ignored clause of the statement is ONE `not implemented yet` WARN, it is \
-             {n}: {noisy:?}",
+            "H9 (c): the clause that is still read and ignored is ONE `not implemented yet` WARN, it \
+             is {n}: {noisy:?}",
         );
-        drop(_db);
+        // And the two answers the key gives are the ones `/stats` reports: the declared key as the key
+        // the table is, under the name the operator wrote, and `u_owner` as satisfied by it rather than
+        // as an index the view runs without. Read off the reconcile pass's own record, so the wait is
+        // for that pass and not for a pause (no fixed sleep).
+        let deadline = std::time::Instant::now() + t_ready();
+        loop {
+            eng.check_alive()?;
+            let st = eng.stats_of(&db, "item_totals")?;
+            let covered: Vec<(String, Vec<String>, bool)> = st
+                .covered_keys
+                .iter()
+                .map(|k| (k.name.clone(), k.columns.clone(), k.primary))
+                .collect();
+            let key_said = covered
+                .iter()
+                .any(|(n, c, p)| n == "pk_owner" && c == &vec!["owner_id".to_string()] && *p);
+            let covers = covered
+                .iter()
+                .any(|(n, c, p)| n == "u_owner" && c == &vec!["owner_id".to_string()] && !*p);
+            if key_said && covers && st.pending_indexes.is_empty() && st.failed_indexes.is_empty() {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "H9 (c): `/stats` never said the declared key is the key the table is (`pk_owner`) and \
+                 that the declaration over exactly it is satisfied by it (`u_owner`), with nothing owed \
+                 and nothing refused: covered {covered:?}, pending {:?}, failed {:?}",
+                st.pending_indexes,
+                st.failed_indexes
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(db);
         eng.stop().await
     });
 }
@@ -1888,11 +1957,7 @@ const CASE_H9: Case = Case {
         "ALTER TABLE item_totals ADD INDEX i_total (total)",
         "ALTER TABLE item_totals ADD UNIQUE KEY u_owner (owner_id), ADD INDEX i_n (n)",
     ],
-    declared: &[
-        decl("i_total", &["total"]),
-        unique("u_owner", &["owner_id"]),
-        decl("i_n", &["n"]),
-    ],
+    declared: &[decl("i_total", &["total"]), decl("i_n", &["n"])],
     err: &[],
     pg: true,
 };
