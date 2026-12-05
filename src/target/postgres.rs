@@ -947,14 +947,97 @@ impl PgConn {
         schema: &str,
         table: &str,
     ) -> Result<Vec<crate::target::decls::Actual>> {
+        Ok(self
+            .index_sets(schema, std::slice::from_ref(&table.to_string()))
+            .await?
+            .remove(table)
+            .unwrap_or_default())
+    }
+
+    /// The index sets of SEVERAL tables of one schema in ONE `pg_index` read — the shape the
+    /// periodic reconcile of a target needs (owner, 2026-12-04: one catalog read per target per
+    /// cycle, whatever number of views it holds). Keyed by the name as the CALLER spells it; a
+    /// table the server does not report is absent, which the caller reads as "no table there".
+    pub(crate) async fn index_sets(
+        &self,
+        schema: &str,
+        tables: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<crate::target::decls::Actual>>> {
+        let mut out: std::collections::HashMap<String, Vec<crate::target::decls::Actual>> =
+            Default::default();
+        if tables.is_empty() {
+            return Ok(out);
+        }
         let rows = self
             .client
             .query(
-                "SELECT c.relname::text, i.indisunique, i.indisvalid, am.amname::text, \
+                "SELECT t.relname::text, c.relname::text, i.indisunique, i.indisvalid, am.amname::text, \
                         (SELECT array_agg(a.attname::text ORDER BY x.ord) \
                            FROM unnest(i.indkey) WITH ORDINALITY x(attnum, ord) \
                            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum), \
                         i.indisprimary \
+                 FROM pg_index i \
+                 JOIN pg_class c ON c.oid = i.indexrelid \
+                 JOIN pg_class t ON t.oid = i.indrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 JOIN pg_am am ON am.oid = c.relam \
+                 WHERE n.nspname = $1 AND t.relname = ANY($2) \
+                 ORDER BY t.relname, c.relname",
+                &[&schema.to_string(), &tables.to_vec()],
+            )
+            .await
+            .with_context(|| format!("reading the indexes of {schema}"))?;
+        for t in tables {
+            out.insert(t.clone(), Vec::new());
+        }
+        for r in rows {
+            let table: String = r.get(0);
+            let Some(bucket) = out
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&table))
+                .map(|(_, v)| v)
+            else {
+                continue;
+            };
+            bucket.push(crate::target::decls::Actual {
+                name: r.get::<_, String>(1),
+                unique: r.get::<_, bool>(2),
+                invalid: !r.get::<_, bool>(3),
+                fulltext: false, // PostgreSQL has no FULLTEXT index type; E9 refuses the kind.
+                cols: r.get::<_, Option<Vec<String>>>(5).unwrap_or_default(),
+                // The table's own key is read from `pg_index`, never from its name: this family
+                // names it `{table}_pkey`, and after a swap it carries the renamed engine name
+                // (`{view}_lv_new_pkey`), which no name test could tell from a user's index.
+                primary: r.get::<_, bool>(6),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The **hand-made** indexes (kind 3) of one of our tables, for the rebuild that carries them
+    /// onto the shadow (see [`crate::target::decls::HandMade`]). Same rule as the MySQL family's
+    /// [`crate::target::decls::mysql_hand_made`]: everything the table carries that is neither an
+    /// engine key nor one lazyview built from a declaration (`built`) is the operator's.
+    ///
+    /// An index lazyview cannot render back as itself comes with `why` set — a non-`btree` access
+    /// method (GIN, GiST, HASH, SPATIAL), a partial index (`indpred`), an index over an expression
+    /// (`indkey` carries a 0), one invalidated by a failed `CREATE INDEX CONCURRENTLY`, or a column
+    /// the new layout does not have.
+    pub(crate) async fn hand_made(
+        &self,
+        schema: &str,
+        table: &str,
+        built: &[String],
+        cols: &[String],
+    ) -> Result<Vec<crate::target::decls::HandMade>> {
+        let stats = self
+            .client
+            .query(
+                "SELECT c.relname::text, i.indisunique, i.indisvalid, am.amname::text, \
+                        i.indpred IS NOT NULL, i.indisprimary, i.indkey::text, \
+                        (SELECT array_agg(a.attname::text ORDER BY x.ord) \
+                           FROM unnest(i.indkey) WITH ORDINALITY x(attnum, ord) \
+                           JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum) \
                  FROM pg_index i \
                  JOIN pg_class c ON c.oid = i.indexrelid \
                  JOIN pg_class t ON t.oid = i.indrelid \
@@ -966,20 +1049,49 @@ impl PgConn {
             )
             .await
             .with_context(|| format!("reading the indexes of {schema}.{table}"))?;
-        Ok(rows
-            .iter()
-            .map(|r| crate::target::decls::Actual {
-                name: r.get::<_, String>(0),
-                unique: r.get::<_, bool>(1),
-                invalid: !r.get::<_, bool>(2),
-                fulltext: false, // PostgreSQL has no FULLTEXT index type; E9 refuses the kind.
-                cols: r.get::<_, Option<Vec<String>>>(4).unwrap_or_default(),
-                // The table's own key is read from `pg_index`, never from its name: this family
-                // names it `{table}_pkey`, and after a swap it carries the renamed engine name
-                // (`{view}_lv_new_pkey`), which no name test could tell from a user's index.
-                primary: r.get::<_, bool>(5),
-            })
-            .collect())
+        let mut rows: Vec<crate::target::decls::CarryRow> = Vec::new();
+        for r in stats {
+            let name: String = r.get(0);
+            if crate::target::decls::is_engine_key(table, &name)
+                || built.iter().any(|b| b.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let valid: bool = r.get(2);
+            let am: String = r.get(3);
+            let partial: bool = r.get(4);
+            let primary: bool = r.get(5);
+            let key: String = r.get::<_, Option<String>>(6).unwrap_or_default();
+            let cols_of: Vec<String> = r.get::<_, Option<Vec<String>>>(7).unwrap_or_default();
+            if primary {
+                // A key the catalog calls primary is the table's own key whatever name it carries
+                // (after a swap it may hold the renamed engine name): never carried, never an error.
+                continue;
+            }
+            // `indkey` carries a `0` for every part that is an expression rather than a column.
+            let expr = key.split_whitespace().any(|p| p == "0");
+            let why = if !valid {
+                Some("it is INVALID, the aftermath of a failed build".to_string())
+            } else if partial {
+                Some("a partial index (`WHERE …`), which lazyview does not render".to_string())
+            } else if expr {
+                Some("an index over an expression, not a column".to_string())
+            } else {
+                // A non-`btree` access method is answered by `fold_hand_made`, from `kind`.
+                None
+            };
+            rows.push(crate::target::decls::CarryRow {
+                name,
+                cols: cols_of,
+                parts: Vec::new(),
+                unique: r.get(1),
+                btree: am == "btree",
+                fulltext: false,
+                kind: am,
+                why,
+            });
+        }
+        Ok(crate::target::decls::fold_hand_made(rows, cols))
     }
 
     /// Converges the index set of one of our tables to the declared set (#278). Every statement

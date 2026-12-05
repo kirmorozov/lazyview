@@ -2652,6 +2652,7 @@ pub(super) mod tests {
             lock_wait: Vec::new(),
             cache: crate::cascade::Cache::default(),
             refused: Vec::new(),
+            carry: Vec::new(),
         };
 
         // A build of a version that is not live yet, still running: the position stops at its

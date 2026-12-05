@@ -19,6 +19,7 @@ use mysql_async::Conn;
 use mysql_async::Params;
 
 use crate::source::{Cursor, Flavor};
+use crate::stats::BuiltIndex;
 use crate::stats::FailedIndex;
 use crate::stats::PendingIndex;
 
@@ -86,6 +87,7 @@ const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `last_error` TEXT NULL,
   `failed_indexes` TEXT NULL,
   `pending_indexes` TEXT NULL,
+  `built_indexes` TEXT NULL,
   `refreshed_at` TIMESTAMP(3) NULL,
   `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`name`, `target`)
@@ -178,6 +180,16 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
         "pending_indexes",
         "TEXT NULL AFTER `failed_indexes`",
     ),
+    (
+        // The index model of 2026-12-04: the indexes lazyview BUILT on this view's table FROM a
+        // declaration — its record of kind 2, the line between an index it owes the view and an
+        // index the operator made by hand ([`set_built_indexes`]). Without it the engine could not
+        // tell its own index from the operator's, and "never drop a hand-made index" and "drop what
+        // the definition no longer declares" would be the same impossible question.
+        STATE,
+        "built_indexes",
+        "TEXT NULL AFTER `pending_indexes`",
+    ),
 ];
 
 /// The definitions table, always schema-qualified: in the advanced setup it lives in a schema of
@@ -258,6 +270,9 @@ const REQUIRED: &[(&str, &[&str])] = &[
             // #278 (PR-4): what the online pass owes the view's table, so REQUIRED has to name it
             // the moment MIGRATIONS adds it (unit test `required_covers_create_and_migrations`).
             "pending_indexes",
+            // The index model of 2026-12-04: which indexes lazyview built itself (kind 2), so an
+            // operator's own index is never mistaken for one of the engine's.
+            "built_indexes",
             "refreshed_at",
             "updated_at",
         ],
@@ -718,6 +733,11 @@ pub struct StateRow {
     /// [`set_pending_indexes`]). Read at startup both to show what a view runs without and to
     /// decide the resume of a run that died mid-`ALTER` (`Engine::load_slots`).
     pub pending_indexes: Vec<PendingIndex>,
+    /// The indexes lazyview built on this view and target FROM a declaration (kind 2 of the index
+    /// model, see [`set_built_indexes`]). Read at startup: it is what lets the first pass tell its
+    /// own indexes from the operator's, so a restart drops what the definition stopped declaring and
+    /// leaves every hand-made index exactly where it is.
+    pub built_indexes: Vec<BuiltIndex>,
 }
 
 pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
@@ -733,19 +753,22 @@ pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), Sta
         i64,
         Option<String>,
         Option<String>,
+        Option<String>,
     )> = conn
         .query(
             "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, \
              `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
-             CAST(`failed_indexes` AS CHAR) FROM `_lazyview_state`",
+             CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR) \
+             FROM `_lazyview_state`",
         )
         .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(n, t, id, hash, state, managed, access, served, pending, failed)| {
+            |(n, t, id, hash, state, managed, access, served, pending, failed, built)| {
                 let pending_indexes = parse_pending_indexes(&t, pending.as_deref());
                 let failed_indexes = parse_failed_indexes(&t, failed.as_deref());
+                let built_indexes = parse_built_indexes(&t, built.as_deref());
                 (
                     (n, t),
                     StateRow {
@@ -757,6 +780,7 @@ pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), Sta
                         rebuild_served: served.max(0) as u64,
                         pending_indexes,
                         failed_indexes,
+                        built_indexes,
                     },
                 )
             },
@@ -959,6 +983,58 @@ pub async fn set_pending_indexes(
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `pending_indexes` = ? WHERE `name` = ? AND `target` = ?",
         (render_pending_indexes(list), name, target),
+    )
+    .await?;
+    Ok(())
+}
+
+/// `_lazyview_state.built_indexes`: a JSON array of `{index}` (the row names the view and the
+/// target), NULL when the engine built nothing there. Names only, on purpose: the record answers
+/// "did lazyview make this index", and nothing else, so an unrelated edit to the definition cannot
+/// invalidate it and turn an index the engine made into one it would leave on the table forever.
+pub fn render_built_indexes(list: &[BuiltIndex]) -> Option<String> {
+    if list.is_empty() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = list
+        .iter()
+        .map(|b| serde_json::json!({ "index": b.index }))
+        .collect();
+    Some(serde_json::Value::Array(items).to_string())
+}
+
+/// The record [`render_built_indexes`] wrote, for `target`. A value that is not that shape records
+/// nothing: with no record the pass treats every non-engine index as the operator's, which is the
+/// safe answer — it drops none of them, and the next pass that creates an index rewrites the record.
+pub fn parse_built_indexes(target: &str, text: Option<&str>) -> Vec<BuiltIndex> {
+    let Some(serde_json::Value::Array(items)) =
+        text.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|i| {
+            Some(BuiltIndex {
+                target: target.to_string(),
+                index: i.get("index")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Writes the indexes lazyview built on one view and target (the index model of 2026-12-04). Only
+/// this column is written, never `state`, `managed` or `refreshed_at`; a row that does not exist yet
+/// is not created here, as for the other two index records.
+pub async fn set_built_indexes(
+    conn: &mut Conn,
+    name: &str,
+    target: &str,
+    list: &[BuiltIndex],
+) -> Result<()> {
+    conn.exec_drop(
+        "UPDATE `_lazyview_state` SET `built_indexes` = ? WHERE `name` = ? AND `target` = ?",
+        (render_built_indexes(list), name, target),
     )
     .await?;
     Ok(())
@@ -1662,5 +1738,33 @@ mod tests {
         assert!(parse_pending_indexes("mysql84", None).is_empty());
         assert!(parse_pending_indexes("mysql84", Some("by_order")).is_empty());
         assert!(parse_pending_indexes("mysql84", Some("[{\"index\": 1}]")).is_empty());
+    }
+
+    /// The built-index record reads back exactly what was written, and an empty or malformed value
+    /// records NOTHING rather than stopping the start. Reading nothing is the safe answer by design
+    /// (the index model of 2026-12-04): with no record the pass treats every index that is not one
+    /// of the engine's keys as the operator's own, so the worst a broken column can do is leave a
+    /// dropped declaration's index on the table until the next pass rewrites the record — never take
+    /// a hand-made index away.
+    #[test]
+    fn built_indexes_round_trip() {
+        let b = BuiltIndex {
+            target: "mysql84".into(),
+            index: "item_totals_by_order".into(),
+        };
+        assert_eq!(render_built_indexes(&[]), None);
+        let text = render_built_indexes(std::slice::from_ref(&b)).unwrap();
+        assert_eq!(parse_built_indexes("mysql84", Some(&text)), vec![b]);
+        assert!(parse_built_indexes("mysql84", None).is_empty());
+        assert!(parse_built_indexes("mysql84", Some("by_order")).is_empty());
+        assert!(parse_built_indexes("mysql84", Some("[{\"index\": 1}]")).is_empty());
+        // The row names the target, so the record's own copy of it is the row's, never the text's.
+        assert_eq!(
+            parse_built_indexes("pg", Some("[{\"index\":\"i\",\"target\":\"other\"}]")),
+            vec![BuiltIndex {
+                target: "pg".into(),
+                index: "i".into()
+            }]
+        );
     }
 }

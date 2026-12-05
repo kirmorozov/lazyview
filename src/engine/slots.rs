@@ -466,9 +466,13 @@ pub(super) mod tests {
             idx_failed: Arc::default(),
             idx_unsaved: BTreeSet::new(),
             idx_collided: BTreeSet::new(),
-            // Nothing is declared, so nothing is owed to record either (#278 PR-4).
+            // Nothing is declared, so nothing is owed to record either (#278 PR-4), and nothing was
+            // ever built here — which is what makes every index on such a table the operator's.
             decl_owed: Arc::default(),
             decl_owed_unsaved: HashSet::default(),
+            built: Arc::default(),
+            built_unsaved: HashSet::default(),
+            carry: BTreeMap::new(),
             // No definition here declares anything, so no key is declared and nothing is satisfied
             // by the table's own key (the floors below are positions, not declarations).
             pk_decl: None,

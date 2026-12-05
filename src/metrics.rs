@@ -178,6 +178,12 @@ counters!(
     // flight can be named by such a report (#429). One count per report; `on_build_done` says it at
     // debug, and the soak's no-WARN oracle is what an operator compares this counter with.
     late_build_reports,
+    // Reads of a TARGET's whole index set by the periodic reconcile of declared indexes (owner
+    // ruling of 2026-12-04: the pass asks a target once per recheck period, whatever number of views
+    // it holds, so this is one per target per period and NOT one per view). The counter is what the
+    // oracle of `tests/indexes.rs` reads to prove the bound: a view added to the same target must
+    // not move it. Counted per round trip, never per view and never per index.
+    index_catalog_reads,
 );
 
 /// Point-in-time values (may go down), maintained by the engine.

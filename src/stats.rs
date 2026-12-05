@@ -272,6 +272,35 @@ impl PendingIndex {
     }
 }
 
+/// An index lazyview **built itself**, from a declaration in the view's definition: the engine's own
+/// record of kind 2 of the index model (`crate::target::decls`), and the line between an index the
+/// engine owes the view and an index the operator made by hand.
+///
+/// What makes an index the engine's is this record and nothing else: an index listed here that the
+/// definition no longer declares is dropped (the declaration is gone, so the index it built goes),
+/// and an index the table carries that is neither one of the engine's keys nor named here is the
+/// operator's — never dropped, never logged, and carried across a rebuild. `/stats` lists it as the
+/// indexes the view runs WITH; the persisted copy is `_lazyview_state.built_indexes`.
+///
+/// A name, not a shape: the index lazyview created stays its own whatever the definition's
+/// fingerprint became since, so an unrelated edit to the view cannot turn it into the operator's.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BuiltIndex {
+    pub target: String,
+    /// The physical name on the target: the declared one, or on PostgreSQL the physical
+    /// `{view}_{name}` the pass created it under.
+    pub index: String,
+}
+
+impl BuiltIndex {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "target": self.target,
+            "index": self.index,
+        })
+    }
+}
+
 /// A declaration the view runs **with**, because the table's own primary key already is it or
 /// covers it (owner ruling of 2026-12-03, rules (a) and (d)):
 ///
@@ -334,6 +363,11 @@ pub struct Fold {
     /// The declared indexes the engine still owes this view's table, as the engine holds them:
     /// shared, so a flush hands them over with a reference count, never a copy.
     pub pending_indexes: Arc<Vec<PendingIndex>>,
+    /// The indexes lazyview BUILT on this view's tables from a declaration (kind 2 of the index
+    /// model, see [`BuiltIndex`]): what the engine itself made, which is the only thing that tells
+    /// its indexes from the operator's. Shared like the two records above, so a flush hands it over
+    /// with a reference count and never a copy.
+    pub built_indexes: Arc<Vec<BuiltIndex>>,
     /// The declarations this view's tables serve with their own primary key (see [`CoveredKey`]).
     /// The reconcile pass recomputes it, so unlike the two records above it is never persisted and
     /// a flush hands it over with a reference count, never a copy.
@@ -361,6 +395,8 @@ struct ViewStats {
     failed_indexes: Arc<Vec<FailedIndex>>,
     /// The declared indexes the engine still owes the view's table (see [`PendingIndex`]).
     pending_indexes: Arc<Vec<PendingIndex>>,
+    /// What lazyview built itself from a declaration (see [`BuiltIndex`]).
+    built_indexes: Arc<Vec<BuiltIndex>>,
     /// The declarations the table's own primary key serves (see [`CoveredKey`]).
     covered_keys: Arc<Vec<CoveredKey>>,
 }
@@ -377,12 +413,14 @@ impl ViewStats {
             source_lag_seconds,
             failed_indexes,
             pending_indexes,
+            built_indexes,
             covered_keys,
             ..
         } = f;
         // A record, not a tally: the newest batch's list is the view's.
         self.failed_indexes = failed_indexes;
         self.pending_indexes = pending_indexes;
+        self.built_indexes = built_indexes;
         self.covered_keys = covered_keys;
         self.mode = mode;
         // A gauge, not a counter: the newest batch's value is the view's freshness.
@@ -440,6 +478,8 @@ impl ViewStats {
             failed_index_count: self.failed_indexes.len() as u64,
             pending_indexes: self.pending_indexes.to_vec(),
             pending_index_count: self.pending_indexes.len() as u64,
+            built_indexes: self.built_indexes.to_vec(),
+            built_index_count: self.built_indexes.len() as u64,
             covered_keys: self.covered_keys.to_vec(),
             covered_key_count: self.covered_keys.len() as u64,
         }
@@ -542,6 +582,17 @@ macro_rules! view_snapshot_fields {
             /// How many: their sum is `0` when the view declares no key and no index the key covers.
             covered_key_count: u64, json "covered_key_count",
                 series ("covered_keys", "Declarations the view's table serves with its own primary key (the declared key it already is, and indexes over exactly its columns; satisfied, never pending).", false);
+            /// The indexes lazyview BUILT on this view's tables from a declaration, with their
+            /// targets ([`BuiltIndex`]) — kind 2 of the index model. An index that is on a target's
+            /// table and is in NEITHER this list nor the engine's keys is the OPERATOR'S own
+            /// (hand-made): the reconciler never drops it, never logs it and never calls it an
+            /// error, and a rebuild carries it onto the new table (owner, 2026-12-04).
+            built_indexes: Vec<BuiltIndex>, json "built_indexes", list (BuiltIndex::to_json);
+            /// How many: `0` for a view that declares nothing, which is a state and not a case —
+            /// such a view's table is silent and holds only the engine's keys plus whatever its
+            /// operator added.
+            built_index_count: u64, json "built_index_count",
+                series ("built_indexes", "Indexes lazyview built on this view's tables from a declaration (anything else on the table is the operator's own and is left alone).", false);
         }
     };
 }
