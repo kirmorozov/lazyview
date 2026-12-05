@@ -344,9 +344,10 @@ statement went out, and back to 0 when the pass converges the set. Above 0 is no
 is being added, so alert on one that *stays* above 0, see
 [declared indexes](views.md#declared-indexes); not the same series as `lazyview_view_ids_pending`,
 which counts buffered row ids) and `lazyview_view_source_lag_seconds` (seconds this view is
-behind the source's clock, 0 once it has applied everything the reader has seen; both sides of the
-number are the source's own clock, so it reads 0 for a caught-up view while the source is idle —
-unlike
+behind the source's clock, 0 once it has applied every change to the tables it reads that the
+reader has seen: the engine's own writes (its position saves, state rows and the views' own
+tables) and rows of tables no view reads never count, so an idle source reads exactly 0 while it
+stays idle. Both sides of the number are the source's own clock — unlike
 `lazyview_applied_position_age_seconds`, which also grows then and stays a diagnostic).
 
 Alerts worth having: `lazyview_streaming == 0` for 10 minutes, `lazyview_views_error > 0`, and
@@ -419,7 +420,7 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `failed_index_count` | how many; the `lazyview_view_failed_indexes` gauge above, whose alert signal is `> 0` |
 | `pending_indexes` | the declared indexes the view's table does not carry yet: `[{target, index, since_unix}]`, `index` being the name the target knows the index under (on PostgreSQL the physical `<view>_<name>`). The online pass asked the table what it lacks before sending its statement and owes these until a pass converges the set — a record beside the failed list, so the view keeps serving its rows and stays `ready` ([declared indexes](views.md#declared-indexes)) |
 | `pending_index_count` | how many; the `lazyview_view_pending_indexes` gauge above. Above 0 is the normal state while an index is being added; one that stays above 0 says a declaration is waiting (a `FULLTEXT` on its rebuild, a metadata lock held by a reader), never that the rows are wrong |
-| `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change the reader has seen (an idle caught-up source is exactly 0, however long it has been idle), the age of the newest applied change during a backlog. Both sides are the source's own clock, so no host clock skew enters it |
+| `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change to the tables it reads that the reader has seen and the stream has proven it reached the source's head (a binlog heartbeat); the age of the newest applied change during a backlog. An idle caught-up source is exactly 0, however long it has been idle — writes to other tables and the engine's own bookkeeping (position saves, state rows, the views' own tables) never move it. Both sides are the source's own clock, so no host clock skew enters it |
 | `balanced` | `ids_marked == ids_absorbed + entities_updated + ids_pending` |
 
 Every mark either finds its id pending or adds it to the buffer, from which the next flush
