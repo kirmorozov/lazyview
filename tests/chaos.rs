@@ -2012,6 +2012,311 @@ fn chaos_meta_blackhole_mid_position_save() {
     });
 }
 
+/// Rows in `view`'s live target table on `db`, read over a direct connection — the target-side
+/// witness that no write landed (independent of the engine's own `mv_*` counters).
+async fn count_target_rows(db: &Db, view: &str) -> Result<i64> {
+    let mut c = db.conn().await?;
+    let n = scalar_i64(&mut c, &format!("SELECT COUNT(*) FROM `{view}`")).await?;
+    c.disconnect().await.ok();
+    Ok(n)
+}
+
+/// #557: the whole source endpoint — the binlog, query and metadata roles *and* the leadership
+/// lock's own session, all to one server — goes silent together in the middle of a refresh, and no
+/// target write may land while either peer is unacknowledged.
+///
+/// #542, #549 and #554 each bounded one role's round trips (`SourceConn`) or closed the write gates
+/// when the lock stopped answering, but none of them put the source and the lock under the silence
+/// *at once*, which is what a whole-endpoint partition (the server, its network, a restart) actually
+/// looks like. This scenario is that case:
+///
+/// 1. The flush's position save is parked on a row lock of `_lazyview_status` (the same gate
+///    [`meta_blackhole_mid_position_save`] uses), so a metadata round trip is provably in flight.
+/// 2. Two proxies to the one server — one carrying every source role, the other the lock's own
+///    session — are black-holed in both directions with a `latency` toxic long enough to outlast
+///    every wait below. Only *then* is the test's own lock on the status row released, so the save's
+///    answer is produced by the server but never reaches lazyview.
+/// 3. While it is still holed: the loop must give up on the silent metadata round trip (the #549 /
+///    #554 liveness), the leadership beat must have noticed the silent lock and closed the write
+///    gates (`leader_uncertain` climbs), and NOTHING may reach the target — no `mv_*` write, no whole
+///    rebuild, the target's own table unchanged and the reported applied position kept inside the
+///    window the silence allows — even as the trigger is driven again and again. A lone instance must
+///    not fence itself.
+/// 4. After healing: the roles reconnect, the view takes the rows written during the silence and
+///    converges (the entities/items/links oracle) with no whole rebuild.
+///
+/// Fail-before (base `7d33fc0`, before #554 made the metadata role a `SourceConn`): the parked save
+/// is a raw, unbounded round trip on the silent endpoint, so step 3's "gave up on the silent metadata
+/// round trip" line never appears while holed — the RED, captured before healing exactly as #549's own
+/// scenario captures its RED. The no-write, gate-closed, applied-bounded and no-rebuild assertions are
+/// invariants that hold on base and head alike.
+///
+/// Why the reported position is bounded rather than frozen: the give-up at step 3 is what *ends* the
+/// held flush, and a flush reports its applied position only after the position save returns
+/// (`src/engine/flush.rs:625` `after_boundary`, `src/engine/lag.rs:877` `set_applied`). So the row that
+/// the parked save held back is reported a moment *after* the give-up's log line: the position moves
+/// once, up to what the engine had already applied to the target before the silence was armed — correct
+/// behaviour, and the target's own row count (checked every drive) is the witness that nothing more
+/// landed. Freezing `applied()` at the value read next to the give-up line therefore raced with that
+/// report and failed on the honest engine (CI run 47477857161: `percona97` and `mariadb131`, both at
+/// drive 0, no `mv_*` write). What the silence does forbid is progress on data it could not have read:
+/// the position may not go backwards, and may not pass the source's binlog end taken when the silence
+/// was armed (`silent_cap`) — the rows the drives write sit past that ceiling, so consuming them
+/// trips it, and the converged comparison after healing proves the rows arrived only then.
+async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_items_direct";
+    const SAVE: &str = "saving the binlog position";
+    const TAG: &str = "chaos_wesr";
+    /// How many times to drive new source changes while the endpoint is silent and assert the target
+    /// did not move. Nothing happens is shown by driving the trigger, never by waiting a window.
+    const DRIVE: usize = 8;
+    let db = ctx.new_db(TAG).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{TAG}_t1")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(TAG), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs("t1")
+        .into_iter()
+        .filter(|s| s.name == VIEW)
+        .collect();
+    ensure!(specs.len() == 1, "{TAG}: no chaos view named {VIEW}");
+    // Two proxies to the ONE server this scenario runs on: one carries every source role, the other
+    // the leadership lock's own session. Both must go silent together to be the whole endpoint.
+    let up = toxi::upstream(ctx.flavor());
+    let psrc = toxi.proxy(&db.name, "src", &up).await?;
+    toxi.wait_listening(&psrc).await?;
+    let plock = toxi.proxy(&db.name, "lock", &up).await?;
+    toxi.wait_listening(&plock).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    let src_dsn = proxied_engine_dsn(&db, psrc.listen)?;
+    for k in [
+        "LAZYVIEW_DSN",
+        "LAZYVIEW_TEST_BINLOG_DSN",
+        "LAZYVIEW_TEST_QUERY_DSN",
+        "LAZYVIEW_TEST_META_DSN",
+    ] {
+        ov.push((k.to_string(), src_dsn.clone()));
+    }
+    ov.push((
+        "LAZYVIEW_TEST_LOCK_DSN".to_string(),
+        proxied_engine_dsn(&db, plock.listen)?,
+    ));
+    // The liveness probe's period and the save cadence, as #549's scenario sets them, and a 1 s lock
+    // beat (the rules' floor) so the leadership silence is noticed within a couple of seconds.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    ov.push(("LAZYVIEW_POSITION_PERSIST_MS".into(), "500".into()));
+    ov.push(("LAZYVIEW_LOCK_HEARTBEAT_MS".into(), "1000".into()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build",
+    )
+    .await?;
+    let log = eng.log_path.clone();
+    // The no-rebuild window opens after the first builds (F6).
+    let window = eng.snapshot();
+
+    // Park the flush's position save on a row lock of the status row, so a metadata round trip is
+    // provably in flight before the silence is armed (the same mechanism as
+    // `meta_blackhole_mid_position_save`).
+    let save_sql = format!(
+        "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+         WHERE p.`ID` <> CONNECTION_ID() AND p.`DB` = {} \
+           AND p.`INFO` LIKE 'UPDATE `_lazyview_status`%'",
+        q(&db.name),
+    );
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let save_parked = || {
+        let (poll, sql) = (&poll, &save_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "START TRANSACTION").await?;
+    exec(
+        &mut gate,
+        "SELECT `instance_id` FROM `_lazyview_status` FOR UPDATE",
+    )
+    .await?;
+    let mut c = db.conn().await?;
+    let (stmts, _) = items_txn(&ids, 5);
+    exec_all(&mut c, &stmts).await?;
+    c.disconnect().await.ok();
+    wait_until(
+        "the flush's position save to park on the test's lock of the status row",
+        FAULT_BUDGET,
+        save_parked,
+    )
+    .await?;
+
+    // Black-hole both proxies to the one server in both directions, for longer than every wait below
+    // takes: the silence ends only when this test ends it. Then release the test's own lock on the
+    // status row: the server answers the parked save, and the answer never reaches lazyview.
+    let hole = 2 * FAULT_BUDGET.as_millis() as u64;
+    for p in [&psrc, &plock] {
+        for (name, dir) in [("hole_up", Dir::Upstream), ("hole_down", Dir::Downstream)] {
+            toxi.arm(p, &Toxic::latency(hole, 0, dir).named(name))
+                .await?;
+        }
+    }
+    ensure!(
+        save_parked().await?,
+        "{TAG}: the position save left the status-row lock before the silence was armed, so this run \
+         proves nothing"
+    );
+    // The source's binlog end at the moment the silence opens, read over a direct connection: every
+    // position the engine may still report from here on belongs to a change written *before* this
+    // line, so nothing it reports while holed may pass it. Anything the drives below write — and the
+    // released save's own `_lazyview_status` write — sits past it, so consuming any of it is caught.
+    let mut cc = db.conn().await?;
+    let silent_cap = server_position(&mut cc).await?;
+    cc.disconnect().await.ok();
+    exec(&mut gate, "ROLLBACK").await?;
+    gate.disconnect().await.ok();
+
+    // Two independent witnesses must appear while it is still holed: the loop gave up on the silent
+    // metadata round trip (#549 / #554), and the leadership beat closed the write gates on the silent
+    // lock. Neither is a target write, so they prove the engine noticed without writing anything.
+    let uncertain_before = ctr(&eng.metrics, "leader_uncertain");
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        eng.check_alive()?;
+        let done = log_lines_about(&log, SAVE, "stopped answering") > 0
+            && ctr(&eng.metrics, "leader_uncertain") > uncertain_before;
+        if done || Instant::now() > until {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ensure!(
+        log_lines_about(&log, SAVE, "stopped answering") > 0,
+        "{TAG}: the loop never gave up on the silent metadata round trip (no '{SAVE} ... stopped \
+         answering') while the whole endpoint was silent — the #554 liveness give-up is what ends the \
+         held refresh, and without it the run wedges on the unacknowledged save (the fail-before)"
+    );
+    ensure!(
+        ctr(&eng.metrics, "leader_uncertain") > uncertain_before,
+        "{TAG}: the leadership gate never closed on the silent lock (leader_uncertain stayed at \
+         {uncertain_before})"
+    );
+
+    // With the gates closed, drive the trigger again and again: nothing may reach the target while
+    // the source and the lock are both silent. The source being silent means these rows cannot even
+    // be read; the closed gates are the second, independent bar that no write is issued at all.
+    let before = eng.snapshot();
+    let before_applied = eng.applied();
+    let before_rows = count_target_rows(&t1, VIEW).await?;
+    for i in 0..DRIVE {
+        let mut tc = db.conn().await?;
+        let (st, _) = items_txn(&ids, 4);
+        exec_all(&mut tc, &st).await?;
+        tc.disconnect().await.ok();
+        // Let anything already queued run, then prove the target did not move.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eng.check_alive()?;
+        let d = eng.snapshot().since(&before);
+        ensure!(
+            d.mv_queries == 0
+                && d.mv_rows_inserted == 0
+                && d.mv_rows_upserted == 0
+                && d.mv_rows_deleted == 0
+                && d.full_rebuilds == 0,
+            "{TAG}: a target write was issued while the source and the lock were both silent (drive \
+             {i}): mv_queries {}, mv_rows_inserted {}, mv_rows_upserted {}, mv_rows_deleted {}, \
+             full_rebuilds {}",
+            d.mv_queries,
+            d.mv_rows_inserted,
+            d.mv_rows_upserted,
+            d.mv_rows_deleted,
+            d.full_rebuilds,
+        );
+        // The reported position is bounded, not frozen: the give-up at step 3 is what ends the held
+        // flush, and a flush reports its applied position only after the position save returns
+        // (`src/engine/flush.rs:625` `after_boundary`, `src/engine/lag.rs:877` `set_applied`), so the
+        // rows the parked save held back are reported a moment after the give-up's log line — correct
+        // behaviour, and the target's own row count below is the witness that nothing more landed.
+        // Freezing the value read next to that line raced with this report and failed the honest
+        // engine (CI run 47477857161: `percona97` and `mariadb131`, both at drive 0, no `mv_*` write).
+        // What the silence does forbid is progress on data it could not have read: no move backwards,
+        // and nothing past what the source had written when the silence was armed.
+        let a = eng.applied().with_context(|| {
+            format!(
+                "{TAG}: the engine stopped reporting an applied position while its source was \
+                 silent (drive {i})"
+            )
+        })?;
+        ensure!(
+            before_applied.as_ref().is_none_or(|b| a >= *b) && a <= silent_cap,
+            "{TAG}: the reported applied position left the window the silence allows (drive \
+             {i}): {before_applied:?} -> {a}, the source's binlog end at the silence being \
+             {silent_cap} — a move backwards is the stream restarting on its own, a move past \
+             the ceiling is source data written during the silence"
+        );
+        let rows = count_target_rows(&t1, VIEW).await?;
+        ensure!(
+            rows == before_rows,
+            "{TAG}: the target view `{VIEW}` changed rows ({before_rows} -> {rows}) while the source \
+             and the lock were both silent (drive {i})"
+        );
+        ensure!(
+            ctr(&eng.metrics, "leader_fenced") == 0,
+            "{TAG}: the lone instance fenced itself while the lock was silent"
+        );
+    }
+
+    // Heal: end the silence on both proxies, let the roles reconnect and the view catch up on the
+    // rows written during the silence.
+    for p in [&psrc, &plock] {
+        for name in ["hole_up", "hole_down"] {
+            toxi.remove_toxic(p, name).await?;
+        }
+    }
+    let mut sc = db.conn().await?;
+    eng.wait_caught_up(&mut sc, t_catchup()).await?;
+    sc.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "converged after healing the whole endpoint",
+    )
+    .await?;
+    assert_no_rebuilds(
+        &eng,
+        &db,
+        &specs,
+        &window,
+        "after healing the whole-endpoint silence",
+    )?;
+    ensure!(
+        log_lines_about(&log, "", "metadata connection re-established") > 0,
+        "{TAG}: the view converged, but the loop never reconnected its metadata role after healing"
+    );
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_whole_endpoint_silent_mid_refresh() {
+    let _one = toxi::exclusive();
+    scenario("chaos_wesr", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        whole_endpoint_silent_mid_refresh(&ctx, &toxi).await
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The alert-state scenario of PR O-2 (review A-03 "Remains", work list #1 / O-01+O-02): the
 // state in which the process keeps running while a view stops advancing — a refresh that fails
