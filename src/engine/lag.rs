@@ -947,8 +947,9 @@ impl Engine {
     /// per target, on that target's own share (`Config::mem.lag_target_bytes`) and the hold's
     /// deadline (`Config::lag_hold_max`), decided by the executor hook
     /// `exec::Dedup::lag_overflow` at the site that consumes its keys. The arm
-    /// `Config::lag_over_budget` names which bound that is; `drop_refresh` is refused at config
-    /// time until M2b lands the bounded sweep it ends in.
+    /// `Config::lag_over_budget` names which bound that is; `drop_refresh` (M2b) skips the
+    /// per-target share and the deadline for the key sets — its target is answered by the
+    /// streamed fill, not by this report alone.
     pub(super) fn lag_over_budget(&self) -> Option<usize> {
         let held = self.lag_held_bytes();
         (held > self.cfg.mem.lag_hold_bytes).then_some(held)
