@@ -2039,16 +2039,30 @@ async fn count_target_rows(db: &Db, view: &str) -> Result<i64> {
 /// 3. While it is still holed: the loop must give up on the silent metadata round trip (the #549 /
 ///    #554 liveness), the leadership beat must have noticed the silent lock and closed the write
 ///    gates (`leader_uncertain` climbs), and NOTHING may reach the target — no `mv_*` write, no whole
-///    rebuild, the reported applied position frozen and the target's own table unchanged — even as the
-///    trigger is driven again and again. A lone instance must not fence itself.
+///    rebuild, the target's own table unchanged and the reported applied position kept inside the
+///    window the silence allows — even as the trigger is driven again and again. A lone instance must
+///    not fence itself.
 /// 4. After healing: the roles reconnect, the view takes the rows written during the silence and
 ///    converges (the entities/items/links oracle) with no whole rebuild.
 ///
 /// Fail-before (base `7d33fc0`, before #554 made the metadata role a `SourceConn`): the parked save
 /// is a raw, unbounded round trip on the silent endpoint, so step 3's "gave up on the silent metadata
 /// round trip" line never appears while holed — the RED, captured before healing exactly as #549's own
-/// scenario captures its RED. The no-write, gate-closed, applied-frozen and no-rebuild assertions are
+/// scenario captures its RED. The no-write, gate-closed, applied-bounded and no-rebuild assertions are
 /// invariants that hold on base and head alike.
+///
+/// Why the reported position is bounded rather than frozen: the give-up at step 3 is what *ends* the
+/// held flush, and a flush reports its applied position only after the position save returns
+/// (`src/engine/flush.rs:625` `after_boundary`, `src/engine/lag.rs:877` `set_applied`). So the row that
+/// the parked save held back is reported a moment *after* the give-up's log line: the position moves
+/// once, up to what the engine had already applied to the target before the silence was armed — correct
+/// behaviour, and the target's own row count (checked every drive) is the witness that nothing more
+/// landed. Freezing `applied()` at the value read next to the give-up line therefore raced with that
+/// report and failed on the honest engine (CI run 47477857161: `percona97` and `mariadb131`, both at
+/// drive 0, no `mv_*` write). What the silence does forbid is progress on data it could not have read:
+/// the position may not go backwards, and may not pass the source's binlog end taken when the silence
+/// was armed (`silent_cap`) — the rows the drives write sit past that ceiling, so consuming them
+/// trips it, and the converged comparison after healing proves the rows arrived only then.
 async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     const VIEW: &str = "w_items_direct";
     const SAVE: &str = "saving the binlog position";
@@ -2154,6 +2168,13 @@ async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()>
         "{TAG}: the position save left the status-row lock before the silence was armed, so this run \
          proves nothing"
     );
+    // The source's binlog end at the moment the silence opens, read over a direct connection: every
+    // position the engine may still report from here on belongs to a change written *before* this
+    // line, so nothing it reports while holed may pass it. Anything the drives below write — and the
+    // released save's own `_lazyview_status` write — sits past it, so consuming any of it is caught.
+    let mut cc = db.conn().await?;
+    let silent_cap = server_position(&mut cc).await?;
+    cc.disconnect().await.ok();
     exec(&mut gate, "ROLLBACK").await?;
     gate.disconnect().await.ok();
 
@@ -2215,9 +2236,27 @@ async fn whole_endpoint_silent_mid_refresh(ctx: &Ctx, toxi: &Toxi) -> Result<()>
             d.mv_rows_deleted,
             d.full_rebuilds,
         );
+        // The reported position is bounded, not frozen: the give-up at step 3 is what ends the held
+        // flush, and a flush reports its applied position only after the position save returns
+        // (`src/engine/flush.rs:625` `after_boundary`, `src/engine/lag.rs:877` `set_applied`), so the
+        // rows the parked save held back are reported a moment after the give-up's log line — correct
+        // behaviour, and the target's own row count below is the witness that nothing more landed.
+        // Freezing the value read next to that line raced with this report and failed the honest
+        // engine (CI run 47477857161: `percona97` and `mariadb131`, both at drive 0, no `mv_*` write).
+        // What the silence does forbid is progress on data it could not have read: no move backwards,
+        // and nothing past what the source had written when the silence was armed.
+        let a = eng.applied().with_context(|| {
+            format!(
+                "{TAG}: the engine stopped reporting an applied position while its source was \
+                 silent (drive {i})"
+            )
+        })?;
         ensure!(
-            eng.applied() == before_applied,
-            "{TAG}: the engine reported a new applied position while its source was silent (drive {i})"
+            before_applied.as_ref().is_none_or(|b| a >= *b) && a <= silent_cap,
+            "{TAG}: the reported applied position left the window the silence allows (drive \
+             {i}): {before_applied:?} -> {a}, the source's binlog end at the silence being \
+             {silent_cap} — a move backwards is the stream restarting on its own, a move past \
+             the ceiling is source data written during the silence"
         );
         let rows = count_target_rows(&t1, VIEW).await?;
         ensure!(
