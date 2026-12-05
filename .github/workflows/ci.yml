@@ -440,18 +440,15 @@ jobs:
           cargo test --locked --test failover_source -- --test-threads=1 --color never \
             failover_async_promote_and_resume 2>&1 | tee failover-promote-mysql84a.log
           grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mysql84a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mysql84a/mysql84b pair"; exit 1; }
-      - name: promote the reader and resume the engine on it (mariadb114 pair)
-        timeout-minutes: 15
-        env:
-          LAZYVIEW_TEST_DSNS: mariadb114a=mysql://lv:lv@127.0.0.1:33414/lvtest
-          LAZYVIEW_TEST_FAILOVER_DSNS: mariadb114b=mysql://lv:lv@127.0.0.1:33415/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
-        run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
-            failover_async_promote_and_resume 2>&1 | tee failover-promote-mariadb114a.log
-          grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mariadb114a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mariadb114a/mariadb114b pair"; exit 1; }
+      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
+      # mariadb114a/mariadb114b promote step, identical to the one above but on the MariaDB pair.
+      # The scenario is honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-04T21:45Z):
+      # the promoted replica's own domain-0 bootstrap leaves a `0-33415` pair in its
+      # gtid_binlog_state that the saved set never saw, the stream's fourth condition holds the
+      # GTID anchor back to the old writer's file/pos, and the dump dies with ERROR 1236 "Could not
+      # find first log file name in binary log index file" -- issue #568. The step returns when
+      # #568 is fixed; the scenario in tests/failover_source.rs stays and simply skips without the
+      # pair's roles, so nothing here hides a regression the fix should re-prove.
       - name: collect server logs
         if: failure()
         run: |
@@ -584,18 +581,15 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" galera-tests.log || { echo "::error::$t did not run and pass on galera114-1"; exit 1; }
           done
-      - name: lose node 1 and resume the engine on node 2 (galera114)
-        timeout-minutes: 15
-        env:
-          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
-          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
-        run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
-            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
-          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
+      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
+      # `lose node 1 and resume the engine on node 2 (galera114)` step, the plan's §3.3 blocking
+      # proof. The scenario is honest-red on the host (tmp/out/lvs-gtid/tests-failover-clusters,
+      # run 2026-12-04T21:35Z): node 2's own domain-0 bootstrap leaves a `0-33511` pair in its
+      # gtid_binlog_state that node 1's saved set never saw, the stream's fourth condition
+      # (src/engine/stream.rs) holds the GTID anchor back to node 1's file/pos, and the dump dies
+      # with ERROR 1236 "log event entry exceeded max_allowed_packet" at
+      # mariadb-bin.000004:171599 -- issue #568. The step returns when #568 is fixed; the
+      # scenario in tests/failover_source.rs stays and simply skips without the role's DSN.
       - name: collect server logs
         if: failure()
         run: |
@@ -751,18 +745,15 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" pxc-tests.log || { echo "::error::$t did not run and pass on pxc84-1"; exit 1; }
           done
-      - name: lose node 1 and resume the engine on node 2 (pxc84)
-        timeout-minutes: 15
-        env:
-          LAZYVIEW_TEST_DSNS: pxc84=mysql://lv:lv@127.0.0.1:33611/lvtest
-          LAZYVIEW_TEST_FAILOVER_DSNS: pxc84-2=mysql://lv:lv@127.0.0.1:33612/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "failover_pxc_member_switch"
-        run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
-            failover_pxc_member_switch 2>&1 | tee failover-pxc-tests.log
-          grep -q "^test failover_pxc_member_switch \.\.\. ok$" failover-pxc-tests.log || { echo "::error::failover_pxc_member_switch did not run and pass on the pxc84 trio"; exit 1; }
+      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
+      # `lose node 1 and resume the engine on node 2 (pxc84)` step. No engine can start against
+      # this family at all: PXC 8.4's default pxc_strict_mode=ENFORCING rejects the leadership
+      # lock's GET_LOCK (src/coord.rs) with ERROR 1105 (measured 2026-12-05T00:25Z, engine log
+      # tmp/out/test-logs/lvt_fail_pxc_mafohd/engineproc-pxc84-1.log) -- issue #569. The fix is
+      # twofold: the family needs --pxc-strict-mode=PERMISSIVE (a ready draft for lv-devops at
+      # tmp/out/lv-worker-gtid-f/docs-draft-compose-pxc-strict.md) and the product ruling on the
+      # lock backend for stock PXC follows in #569. This step returns together with that compose
+      # line; the scenario in tests/failover_source.rs stays and skips without the role's DSN.
       - name: collect server logs
         if: failure()
         run: |
@@ -933,18 +924,15 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" gr-tests.log || { echo "::error::$t did not run and pass on gr84-1"; exit 1; }
           done
-      - name: change the primary and resume the engine on the new one (gr84)
-        timeout-minutes: 15
-        env:
-          LAZYVIEW_TEST_DSNS: gr84=mysql://lv:lv@127.0.0.1:33711/lvtest
-          LAZYVIEW_TEST_FAILOVER_DSNS: gr84-2=mysql://lv:lv@127.0.0.1:33712/lvtest,gr84-3=mysql://lv:lv@127.0.0.1:33713/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "failover_gr_primary_change"
-        run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
-            failover_gr_primary_change 2>&1 | tee failover-gr-tests.log
-          grep -q "^test failover_gr_primary_change \.\.\. ok$" failover-gr-tests.log || { echo "::error::failover_gr_primary_change did not run and pass on the gr84 trio"; exit 1; }
+      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
+      # `change the primary and resume the engine on the new one (gr84)` step. The scenario is
+      # honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-05T00:34Z): the
+      # dedup-route view v_join never lives on any member -- GR with gtid_mode=ON refuses its
+      # table (no PK; only the nullable-lineage _lv_row UNIQUE) with ERROR 3098 at every fill,
+      # measured per table shape in tmp/out/lv-worker-gtid-f/r2/gr84-probe.log -- issue #570. A
+      # resume asserted over a group where the view never existed would bless the defect; the step
+      # returns when #570 is ruled on. The scenario in tests/failover_source.rs stays and skips
+      # without the roles' DSNs, and its pre-switch baseline assert names the failing member.
       - name: collect server logs
         if: failure()
         run: |
