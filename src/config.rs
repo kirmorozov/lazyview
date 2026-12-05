@@ -237,6 +237,12 @@ pub struct Config {
     /// the budget the total gave it (see `Engine::build_budget_action`: past it an attempt is
     /// dropped and the shared binlog reader keeps reading).
     pub test_lag_build_hold_bytes: Option<usize>,
+    /// Test hook `LAZYVIEW_TEST_XA_HOLD_BYTES=<bytes>`: the byte budget of the rows the XA
+    /// transactions of this run keep (the open one plus every prepared one) instead of the budget
+    /// the total gave it, so a test can run that buffer far below its size. Past it the rows of a
+    /// table are no longer kept and the views that read it take one whole-view refresh at the
+    /// commit (`Engine::xa_shed_table`, `Engine::xa_committed`; the review R-01 XA bound).
+    pub test_xa_hold_bytes: Option<usize>,
     /// The engine's byte budgets — the read-ahead queue, the build hold, the XA hold, the lag
     /// hold and the dedup core — derived once at startup from `LAZYVIEW_MEMORY_BUDGET_BYTES`,
     /// the container's cgroup limit, or the historical constants (the rule and the order in
@@ -255,6 +261,14 @@ pub struct Config {
     /// position waits for them (`lag_floor`), so keep this below the source's binlog retention —
     /// a target that outlives it would otherwise be replayed from a purged binlog.
     pub lag_hold_max: Duration,
+    /// `LAZYVIEW_XA_HOLD_WAIT_MS=<ms>` (default 60 000): how long the rows a PREPARED XA
+    /// transaction keeps are held before the XA byte bound sheds them (`Engine::shed_aged_xa_rows`,
+    /// review R-01). The hold is a bound and not a wait on a party that may never return: the
+    /// transaction's rows stop being kept the moment the budget is full (so nothing grows while an
+    /// unresolved prepared transaction waits), and only what is already kept past this deadline is
+    /// given up — the binlog reader never waits for a prepared transaction, which is the one thing
+    /// a stuck `XA PREPARE` must never cost the whole instance. `0` sheds prepared rows at once.
+    pub xa_hold_wait: Duration,
     /// Test hook `LAZYVIEW_TEST_FAIL_IDENTITY=<n>`: the first `n` source identity reads of a
     /// start fail (see `engine::server_identity`), the stand-in for a connection blip there.
     pub test_fail_identity: Option<usize>,
@@ -602,6 +616,9 @@ impl Config {
             Some(num("LAZYVIEW_TEST_LAG_TARGET_BYTES", 0)? as usize).filter(|&n| n > 0);
         let test_lag_build_hold_bytes =
             Some(num("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", 0)? as usize).filter(|&b| b > 0);
+        let test_xa_hold_bytes =
+            Some(num("LAZYVIEW_TEST_XA_HOLD_BYTES", 0)? as usize).filter(|&b| b > 0);
+        let xa_hold_wait = Duration::from_millis(num("LAZYVIEW_XA_HOLD_WAIT_MS", 60_000)?);
         let mut mem = crate::mem::MemoryBudget::resolve_with(
             explicit_total,
             &crate::mem::CgroupPaths::default(),
@@ -619,6 +636,9 @@ impl Config {
         }
         if let Some(b) = test_lag_build_hold_bytes {
             mem.lag_build_hold_bytes = b;
+        }
+        if let Some(b) = test_xa_hold_bytes {
+            mem.xa_hold_bytes = b;
         }
         Ok(Config {
             dsn,
@@ -656,9 +676,11 @@ impl Config {
             test_lag_hold_bytes,
             test_lag_target_bytes,
             test_lag_build_hold_bytes,
+            test_xa_hold_bytes,
             mem,
             lag_over_budget,
             lag_hold_max,
+            xa_hold_wait,
             test_fail_identity: Some(num("LAZYVIEW_TEST_FAIL_IDENTITY", 0)? as usize)
                 .filter(|&n| n > 0),
             test_fail_snapshot: Some(num("LAZYVIEW_TEST_FAIL_SNAPSHOT", 0)? as usize)
@@ -1222,9 +1244,10 @@ mod tests {
                 c.test_build_hold_bytes,
                 c.test_lag_hold_bytes,
                 c.test_lag_build_hold_bytes,
+                c.test_xa_hold_bytes,
                 c.test_floor_stall_ms
             ),
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         );
         let c = cfg(&[
             ("LAZYVIEW_DSN", "x"),
@@ -1361,6 +1384,8 @@ mod tests {
             ("LAZYVIEW_MEMORY_BUDGET_BYTES", "96Mi"),
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1700000"),
             ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "32"),
+            ("LAZYVIEW_TEST_XA_HOLD_BYTES", "4096"),
+            ("LAZYVIEW_XA_HOLD_WAIT_MS", "250"),
         ])
         .unwrap();
         assert_eq!(
@@ -1368,10 +1393,23 @@ mod tests {
             (crate::mem::BudgetSource::Env, 96 << 20)
         );
         assert_eq!(c.mem.drain_max_bytes, 2 << 20);
-        assert_eq!(c.mem.xa_hold_bytes, 16 << 20);
-        assert_eq!(c.mem.dedup_max_bytes, 16 << 20, "untouched by either hook");
+        assert_eq!(
+            c.mem.xa_hold_bytes, 4096,
+            "the XA hook decides its own budget"
+        );
+        assert_eq!(
+            c.mem.dedup_max_bytes,
+            16 << 20,
+            "untouched by any of the hooks"
+        );
         assert_eq!(c.mem.build_hold_bytes, 1_700_000, "the hook still decides");
         assert_eq!(c.mem.lag_hold_bytes, 32, "and this one too");
+        assert_eq!(c.xa_hold_wait, Duration::from_millis(250));
+        assert_eq!(
+            cfg(&[("LAZYVIEW_DSN", "x")]).unwrap().xa_hold_wait,
+            Duration::from_secs(60),
+            "the default: one minute of holding a prepared transaction's rows, no more"
+        );
         for bad in ["", "max", "96 Mis", "0"] {
             assert!(
                 with(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_MEMORY_BUDGET_BYTES", bad)]).is_err(),
