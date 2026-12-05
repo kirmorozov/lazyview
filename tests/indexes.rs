@@ -340,6 +340,31 @@ async fn pg_idx(client: &Client, schema: &str, table: &str) -> Result<Vec<Idx>> 
         .collect())
 }
 
+/// Which table the target's live name points at, as `pg_class.oid`: the witness that a PostgreSQL
+/// REBUILD is over. A rebuild swaps by renaming the shadow table into the live name
+/// (`src/target/postgres.rs:400-404`), so the name comes to point at a different relation, and
+/// waiting for the oid to move is waiting for the swap itself — which is what a case must wait for,
+/// since `Metrics::full_rebuilds` counts a build when it STARTS (`src/engine/build.rs:209`) and
+/// therefore moves while the old table is still the one being served.
+async fn pg_table_oid(client: &Client, schema: &str, table: &str) -> Result<i64> {
+    let oid: Option<i64> = client
+        .query(
+            "SELECT c.oid::int8 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &table],
+        )
+        .await
+        .with_context(|| format!("the oid of {schema}.{table} (pg_class)"))?
+        .into_iter()
+        .next()
+        .map(|r| r.get(0));
+    ensure!(
+        oid.is_some(),
+        "`{schema}.{table}` does not exist on the target"
+    );
+    Ok(oid.unwrap())
+}
+
 /// Waits for the MySQL-family table `table` to carry every name in `want`, and returns the index
 /// set as the poll last read it.
 ///
@@ -6151,15 +6176,21 @@ fn idx_hand_made_survives_recheck_start_and_rebuild() {
             // engine's job ("automagically", owner). The trigger is a source column the view reads
             // changing type — the same one `tests/regressions/availability.rs:496-510` pins as a
             // rebuild — so the definition, and with it the operator's index, is untouched.
-            let before = eng.snapshot();
+            //
+            // What is waited for is the SWAP, not a build: `CREATE_TIME` moves only when the new
+            // table comes under the name, while `Metrics::full_rebuilds` counts a build when it
+            // STARTS (src/engine/build.rs:209) and would let this loop break on a rebuild whose old
+            // table is still the one being served (measured: the rows were then read from the table
+            // before the carried indexes and the new columns were on it).
+            let swapped = myf_create_time(&mut sc, IM_VIEW).await?;
             exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
             exec(&mut sc, "INSERT INTO items VALUES (9, 4, 3.25)").await?;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
                 eng.check_alive()?;
-                let d = eng.snapshot().since(&before);
+                let now = myf_create_time(&mut sc, IM_VIEW).await?;
                 let got = myf_idx(&mut sc, IM_VIEW).await?;
-                if d.full_rebuilds >= 1
+                if now != swapped
                     && got.iter().any(|(n, ..)| n == "hm_n")
                     && got.iter().any(|(n, ..)| n == "i_total")
                 {
@@ -6167,10 +6198,10 @@ fn idx_hand_made_survives_recheck_start_and_rebuild() {
                 }
                 ensure!(
                     std::time::Instant::now() <= deadline,
-                    "{} (c): the rebuild did not carry the operator's index ({} builds so far, the \
-                     table carries {got:?})",
+                    "{} (c): the rebuild did not carry the operator's index onto the table it \
+                     swapped in (the live table was created at {now:?}, it was {swapped:?}, and it \
+                     carries {got:?})",
                     case.id,
-                    eng.snapshot().since(&before).full_rebuilds,
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -6261,15 +6292,20 @@ fn idx_hand_made_survives_recheck_start_and_rebuild_pg_target() {
                 // while the live one still owns its name (names are schema-wide), so the pass that
                 // runs after the swap must create it. The trigger is a source column the view reads
                 // changing type, which leaves the definition — and the index — alone.
-                let before = eng.snapshot();
+                //
+                // The wait is on the swap itself (`pg_table_oid`: the rename at
+                // src/target/postgres.rs:400-404 gives the live name a new relation), not on
+                // `Metrics::full_rebuilds`, which counts a build when it STARTS
+                // (src/engine/build.rs:209) and so moves while the old table is still served.
+                let swapped = pg_table_oid(&client, &schema, IM_VIEW).await?;
                 exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
                 exec(&mut sc, "INSERT INTO items VALUES (9, 4, 3.25)").await?;
                 let deadline = std::time::Instant::now() + t_ready();
                 loop {
                     eng.check_alive()?;
-                    let d = eng.snapshot().since(&before);
+                    let now = pg_table_oid(&client, &schema, IM_VIEW).await?;
                     let got = pg_idx(&client, &schema, IM_VIEW).await?;
-                    if d.full_rebuilds >= 1
+                    if now != swapped
                         && got.iter().any(|(n, c, ..)| over(n, c, &["n"]))
                         && got.iter().any(|(n, c, ..)| over(n, c, &["total"]))
                     {
@@ -6277,9 +6313,9 @@ fn idx_hand_made_survives_recheck_start_and_rebuild_pg_target() {
                     }
                     ensure!(
                         std::time::Instant::now() <= deadline,
-                        "{id} (c): the rebuild did not carry the operator's index onto the \
-                         PostgreSQL table ({} builds so far, it carries {got:?})",
-                        eng.snapshot().since(&before).full_rebuilds,
+                        "{id} (c): the rebuild did not carry the operator's index onto the table it \
+                         swapped in (the live name points at {now}, it pointed at {swapped}, and it \
+                         carries {got:?})",
                     );
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -6504,7 +6540,7 @@ fn idx_a_view_that_declares_nothing_is_silent_and_keeps_everything() {
             let got = myf_idx(&mut sc, IM_VIEW).await?;
             expect_idx_exact(case.id, IM_VIEW, &got, &[])?;
             ensure!(
-                got.iter().any(|(n, ..)| n.contains("_lv_")),
+                got.iter().any(|(n, ..)| engine_key(n)),
                 "{} (c): a zero-declaration view lost an engine key: {got:?}",
                 case.id,
             );
@@ -6560,23 +6596,28 @@ fn idx_a_view_that_declares_nothing_is_silent_and_keeps_everything() {
                 st.pending_indexes,
                 st.failed_indexes,
             );
-            // (c) and the operator's index rides a rebuild, still unsaid.
-            let before = eng.snapshot();
+            // (c) and the operator's index rides a rebuild, still unsaid. The wait is the swap
+            // (`CREATE_TIME` of the live name moving to the new table), not `full_rebuilds`: that
+            // counter moves when a build starts (src/engine/build.rs:209), so a loop gated on it
+            // breaks on a rebuild whose old table — which already carried `hm_n` — is still served,
+            // and the carry would never be judged.
+            let swapped = myf_create_time(&mut sc, IM_VIEW).await?;
             exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
                 eng.check_alive()?;
-                let rebuilt = eng.snapshot().since(&before).full_rebuilds >= 1;
+                let now = myf_create_time(&mut sc, IM_VIEW).await?;
                 let got = myf_idx(&mut sc, IM_VIEW).await?;
-                if rebuilt
+                if now != swapped
                     && got.iter().any(|(n, ..)| n == "hm_n")
-                    && got.iter().any(|(n, ..)| n.contains("_lv_"))
+                    && got.iter().any(|(n, ..)| engine_key(n))
                 {
                     break;
                 }
                 ensure!(
                     std::time::Instant::now() <= deadline,
-                    "{} (c): after the rebuild the table carries {got:?}",
+                    "{} (c): after the rebuild the table created at {now:?} (was {swapped:?}) \
+                     carries {got:?}",
                     case.id,
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -6612,7 +6653,7 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
             exec(&mut sc, "CREATE INDEX hm_total ON item_totals (total)").await?;
             exec(&mut sc, "CREATE INDEX hm_n ON item_totals (n)").await?;
             // (a) the definition loses the column the second index stands on.
-            let before = eng.snapshot();
+            let swapped = myf_create_time(&mut sc, IM_VIEW).await?;
             replace_definition(
                 &mut sc,
                 IM_VIEW,
@@ -6623,6 +6664,10 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
             )
             .await?;
             // (c) the swap goes on: the view is `ready` and the carriable set is on the new table.
+            // `ready` alone is not the witness — it was ready before the edit too — so the loop
+            // waits for the NEW table (`CREATE_TIME` of the live name moving) and for what has to be
+            // on it. `Metrics::full_rebuilds` cannot be the witness: it counts a build when it STARTS
+            // (src/engine/build.rs:209), so it moves before anything is swapped.
             settle(
                 &mut eng,
                 &mut sc,
@@ -6636,9 +6681,9 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
             let deadline = std::time::Instant::now() + t_ready();
             loop {
                 eng.check_alive()?;
-                let rebuilt = eng.snapshot().since(&before).full_rebuilds >= 1;
+                let now = myf_create_time(&mut sc, IM_VIEW).await?;
                 let got = myf_idx(&mut sc, IM_VIEW).await?;
-                if rebuilt
+                if now != swapped
                     && got.iter().any(|(n, ..)| n == "i_total")
                     && got.iter().any(|(n, ..)| n == "hm_total")
                 {
@@ -6646,10 +6691,9 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
                 }
                 ensure!(
                     std::time::Instant::now() <= deadline,
-                    "{} (c): the rebuild left the table without what it could carry ({} builds so \
-                     far, it carries {got:?})",
+                    "{} (c): the rebuild left the table it swapped in (created at {now:?}, was \
+                     {swapped:?}) without what it could carry: {got:?}",
                     case.id,
-                    eng.snapshot().since(&before).full_rebuilds,
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -6803,9 +6847,28 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
                 "{} (c): a broken index line rebuilt its view",
                 case.id,
             );
-            // (c) every start says it again — once.
+            // (c) every start says it again — once. What is waited for first is the start having
+            // done its own work: the first reconcile pass reading this target's indexes can only
+            // happen after startup read `_lazyview_state` back, which is the read that produces the
+            // line. `start_engine` returns while the engine is still connecting, and counting the
+            // lines before that counts an empty file (measured: engine-1.log held 0 lines).
             eng.stop().await?;
             let mut eng = ctx.start_engine(&db, &[])?;
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads > base {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{} (c): after the start the reconcile never asked this target, so the record \
+                     the start read back was never judged",
+                    case.id,
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             ensure!(
                 failed_error_lines(&eng.log_path, "i_ghost")? == 1,
                 "{} (c): the start said the broken declaration {} times: {:?}",
