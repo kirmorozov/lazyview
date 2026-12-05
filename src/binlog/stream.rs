@@ -731,14 +731,18 @@ impl BinlogReader {
         self.t.event_ts
     }
 
-    /// The position the last heartbeat's payload carried — where the server's dump stood when it
-    /// said "nothing left to send" — 0 until the first heartbeat of this connection, and after
-    /// that the last one's (a heartbeat only ever moves it forward).
+    /// The position the last heartbeat's payload carried — the **server-side** stream head: where
+    /// the server's dump stood when it said "nothing left to send". Zero until the first heartbeat
+    /// of this connection, and after that the last one's (a heartbeat only ever moves it forward).
     ///
-    /// Embedder seam: a server drains its socket to the client at once, so a heartbeat proves
-    /// the *client* is caught up only when the position it carries is the one the embedder has
-    /// applied to; comparing it against the embedder's applied position is how "N seconds
-    /// behind the source" avoids calling a backlog sitting in the read buffer "at the head".
+    /// Embedder seam, unused inside this repo: nothing here compares it against what lazyview
+    /// has applied. The engine's `Heartbeat` arm proves a heartbeat head from
+    /// [`BinlogReader::position`] instead: the engine never queues a heartbeat, so when it
+    /// handles one the reader has read nothing past it, and that position is the head. This
+    /// accessor is kept for an embedder running its own read loop: a server drains its socket to
+    /// the client at once, so the payload proves the *client* caught up only once the embedder
+    /// has applied to that position, which is what lets it tell "at the head" from "the backlog
+    /// still sitting in the socket".
     pub fn heartbeat_head(&self) -> u64 {
         self.t.head_pos
     }
@@ -1335,11 +1339,14 @@ impl Tracker {
                 Item::Gtid { gtid }
             }
             ty::HEARTBEAT | ty::HEARTBEAT_V2 => {
-                // The payload is the position the server's dump stands at — 8-byte log position
-                // (v2 adds the 4-byte server id). The server sends heartbeats only while it has
-                // nothing left to send, so this is the stream's head as the server sees it; an
-                // embedder that must tell "at the head" from "socket still holds the backlog"
-                // compares it against what it has applied (see [`BinlogReader::heartbeat_head`]).
+                // The payload is the position the server's dump stands at — the stream's head as
+                // the server sees it: 8-byte log position (v2 adds the 4-byte server id). The
+                // server sends heartbeats only while it has nothing left to send. Nothing here
+                // compares it against what lazyview has applied: the engine's `Heartbeat` arm
+                // proves the head from the reader's own position (`BinlogReader::position`), the
+                // end of the last real event read, which a heartbeat does not move. The payload
+                // is kept for embedders with their own read loop (see
+                // [`BinlogReader::heartbeat_head`]).
                 self.head_pos = ev
                     .data()
                     .get(..8)
