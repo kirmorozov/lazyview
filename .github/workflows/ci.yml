@@ -480,15 +480,15 @@ jobs:
           # (the read endpoint must not be able to go unproven quietly).
           LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
         run: |
-          cargo test --locked --test read_endpoint -- --test-threads=1 --color never 2>&1 | tee read-endpoint-mysql84a.log
-          for t in read_endpoint_without_settings_reads_the_source \
-                   read_endpoint_lagging_reader_is_waited_for \
-                   read_endpoint_lagging_reader_fails_at_the_bound \
-                   read_endpoint_delayed_applier_completes_with_correct_rows \
-                   read_endpoint_blocked_lookup_is_cancelled_at_the_deadline \
-                   read_endpoint_refuses_reader_that_is_the_writer \
-                   read_endpoint_refuses_unreachable_reader_without_falling_back \
-                   read_endpoint_refuses_reader_the_flavor_cannot_fence; do
+          # Only the cases this family can run, named: a case that needs a shape the family
+          # is not (an async replica pair here, a wsrep member, a GR secondary) would print a
+          # SKIP, and this job's skip guard has no allowlist — a skipped case is not a passed
+          # one. The same list is the anti-vacuity check below, so a case that stops being
+          # selected fails the leg instead of vanishing from it (the shape of the lane's own
+          # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mysql84a.log
+          for t in $cases; do
             grep -q "^test $t \.\.\. ok$" read-endpoint-mysql84a.log || { echo "::error::$t did not run and pass reading from mysql84b"; exit 1; }
           done
       - name: read the mariadb114a writer's rows on the mariadb114b replica
@@ -502,15 +502,15 @@ jobs:
           # state (MASTER_GTID_WAIT refused with gtid_strict_mode off), created on the reader.
           LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
         run: |
-          cargo test --locked --test read_endpoint -- --test-threads=1 --color never 2>&1 | tee read-endpoint-mariadb114a.log
-          for t in read_endpoint_without_settings_reads_the_source \
-                   read_endpoint_lagging_reader_is_waited_for \
-                   read_endpoint_lagging_reader_fails_at_the_bound \
-                   read_endpoint_delayed_applier_completes_with_correct_rows \
-                   read_endpoint_blocked_lookup_is_cancelled_at_the_deadline \
-                   read_endpoint_refuses_reader_that_is_the_writer \
-                   read_endpoint_refuses_unreachable_reader_without_falling_back \
-                   read_endpoint_refuses_reader_the_flavor_cannot_fence; do
+          # Only the cases this family can run, named: a case that needs a shape the family
+          # is not (an async replica pair here, a wsrep member, a GR secondary) would print a
+          # SKIP, and this job's skip guard has no allowlist — a skipped case is not a passed
+          # one. The same list is the anti-vacuity check below, so a case that stops being
+          # selected fails the leg instead of vanishing from it (the shape of the lane's own
+          # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mariadb114a.log
+          for t in $cases; do
             grep -q "^test $t \.\.\. ok$" read-endpoint-mariadb114a.log || { echo "::error::$t did not run and pass reading from mariadb114b"; exit 1; }
           done
       - name: collect server logs
@@ -689,12 +689,15 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_galera_reads_are_causal_never_stale,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
         run: |
-          cargo test --locked --test read_endpoint -- --test-threads=1 --color never 2>&1 | tee read-endpoint-galera114.log
-          for t in read_endpoint_without_settings_reads_the_source \
-                   read_endpoint_galera_reads_are_causal_never_stale \
-                   read_endpoint_refuses_reader_that_is_the_writer \
-                   read_endpoint_refuses_unreachable_reader_without_falling_back \
-                   read_endpoint_refuses_reader_the_flavor_cannot_fence; do
+          # Only the cases this family can run, named: a case that needs a shape the family
+          # is not (an async replica pair here, a wsrep member, a GR secondary) would print a
+          # SKIP, and this job's skip guard has no allowlist — a skipped case is not a passed
+          # one. The same list is the anti-vacuity check below, so a case that stops being
+          # selected fails the leg instead of vanishing from it (the shape of the lane's own
+          # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_galera_reads_are_causal_never_stale read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
+          cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-galera114.log
+          for t in $cases; do
             grep -q "^test $t \.\.\. ok$" read-endpoint-galera114.log || { echo "::error::$t did not run and pass reading from another member"; exit 1; }
           done
       - name: collect server logs
@@ -1103,11 +1106,15 @@ jobs:
           # this step's `measured` lines: the healthy guarded read, the blocked one, the cancel.
           LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_gr_secondary_never_stale_and_guard_is_bounded,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back"
         run: |
-          cargo test --locked --test read_endpoint -- --test-threads=1 --color never 2>&1 | tee read-endpoint-gr84.log
-          for t in read_endpoint_without_settings_reads_the_source \
-                   read_endpoint_gr_secondary_never_stale_and_guard_is_bounded \
-                   read_endpoint_refuses_reader_that_is_the_writer \
-                   read_endpoint_refuses_unreachable_reader_without_falling_back; do
+          # Only the cases this family can run, named: a case that needs a shape the family
+          # is not (an async replica pair here, a wsrep member, a GR secondary) would print a
+          # SKIP, and this job's skip guard has no allowlist — a skipped case is not a passed
+          # one. The same list is the anti-vacuity check below, so a case that stops being
+          # selected fails the leg instead of vanishing from it (the shape of the lane's own
+          # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
+          cases="read_endpoint_without_settings_reads_the_source read_endpoint_gr_secondary_never_stale_and_guard_is_bounded read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back"
+          cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-gr84.log
+          for t in $cases; do
             grep -q "^test $t \.\.\. ok$" read-endpoint-gr84.log || { echo "::error::$t did not run and pass reading from a secondary"; exit 1; }
           done
       - name: collect server logs
