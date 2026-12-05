@@ -435,6 +435,12 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" async-mariadb114a.log || { echo "::error::$t did not run and pass on mariadb114a"; exit 1; }
           done
+      # lv-super-deputy ruling 2026-12-05: this leg stays ACTIVE even though it reproduces on
+      # every CI try -- issue #572 (first build racing a concurrent load: the file/pos dump opens
+      # after the build's snapshot, the view stays short while lag reads zero) carries the red,
+      # exactly as #568's comment carries the mariadb promote below it. A green here is #572
+      # fixed; deleting the step would hide the bug. The scenario itself passed 3/3 on the
+      # author's host -- the window is CI-timing.
       - name: promote the reader and resume the engine on it (mysql84 pair)
         timeout-minutes: 15
         env:
@@ -448,7 +454,8 @@ jobs:
             failover_async_promote_and_resume 2>&1 | tee failover-promote-mysql84a.log
           grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mysql84a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mysql84a/mysql84b pair"; exit 1; }
       # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # mariadb114a/mariadb114b promote step, identical to the one above but on the MariaDB pair.
+      # mariadb114a/mariadb114b promote step, same scenario as the mysql84 step above it but on
+      # the MariaDB pair.
       # The scenario is honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-04T21:45Z):
       # the promoted replica's own domain-0 bootstrap leaves a `0-33415` pair in its
       # gtid_binlog_state that the saved set never saw, the stream's fourth condition holds the

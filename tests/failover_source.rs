@@ -98,6 +98,11 @@ struct Kind {
     maria: bool,
     wsrep: bool,
     gr: bool,
+    /// The server actually runs with GTIDs on (`gtid_mode=ON` on the MySQL family; MariaDB's
+    /// `domain-server-seq` ids have no off switch). Several of the compose servers — mysql80,
+    /// percona84 — run with it off, and on those an engine saves a file/pos cursor with no set
+    /// by design (§7.3), so a set expectation there would be the test's error, not the engine's.
+    gtid_on: bool,
 }
 
 async fn probe_kind(base_dsn: &str) -> Result<Kind> {
@@ -128,8 +133,26 @@ async fn probe_kind(base_dsn: &str) -> Result<Kind> {
     .await
     .unwrap_or(0)
         > 0;
+    // GTIDs actually on: the MySQL family answers `ON`/`OFF`, MariaDB has no off switch for its
+    // `domain-server-seq` ids. A variable the server does not have reads as off, which is what
+    // makes the file/pos cursor the honest expectation there.
+    let gtid_mode = if maria {
+        "ON".to_string()
+    } else {
+        scalar(&mut c, "SELECT @@GLOBAL.gtid_mode")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    let gtid_on = gtid_mode.eq_ignore_ascii_case("on");
     c.disconnect().await.ok();
-    Ok(Kind { maria, wsrep, gr })
+    Ok(Kind {
+        maria,
+        wsrep,
+        gr,
+        gtid_on,
+    })
 }
 
 /// This run's servers are not the topology the scenario was written for. The lanes filter by
@@ -222,6 +245,16 @@ fn gtid_part(cursor: &str) -> Option<&str> {
 /// The set a saved cursor of this flavor must carry: `uuid:interval,…` on the MySQL family,
 /// `domain-server-seq,…` on MariaDB (§7.4).
 fn assert_set_text(kind: Kind, cursor: &str, who: &str) -> Result<()> {
+    if !kind.gtid_on {
+        // A gtid_mode=OFF server (mysql80, percona84 in the compose file): the engine has no set
+        // to save, and the §7.3 file/pos text is the correct shape — demanding a set here would
+        // be the test asserting a server configuration the lane does not have.
+        ensure!(
+            !cursor.contains("[g=") && cursor.contains(':'),
+            "{who}: a gtid_mode=OFF server saved a set-bearing cursor: {cursor:?}"
+        );
+        return Ok(());
+    }
     let g =
         gtid_part(cursor).with_context(|| format!("{who}: cursor carries no set: {cursor:?}"))?;
     ensure!(!g.is_empty(), "{who}: empty GTID set in {cursor:?}");
@@ -647,23 +680,42 @@ fn failover_upgrade_cursor_no_set() {
         e.stop()?;
 
         let (_, cur) = status_row(&db).await?;
-        let (head, g) = cur
-            .split_once("[g=")
-            .with_context(|| format!("the saved cursor carries no set to strip: {cur:?}"))?;
-        ensure!(
-            !head.is_empty() && head.contains(':') && !g.is_empty(),
-            "unexpected cursor shape {cur:?} (expected `file:pos[g=…]`)"
-        );
-        let mut c = db.conn().await?;
-        exec(
-            &mut c,
-            &format!(
-                "UPDATE _lazyview_status SET binlog_cursor = '{}'",
-                head.replace('\'', "''")
-            ),
-        )
-        .await?;
-        c.disconnect().await.ok();
+        // On a server whose GTIDs are off (mysql80, percona84 in the compose file) the saved
+        // cursor already *is* the pre-GTID text: the synthetic strip would edit what the engine
+        // never wrote. The scenario then proves the same thing it was written for — a cursor of
+        // that text resumes on its own server by file/pos, no rebuild — on the server's own
+        // cursor. On a GTID server it strips a real set, the upgrade case.
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        let (head, g) = match cur.split_once("[g=") {
+            Some(split) => split,
+            None => {
+                ensure!(
+                    !kind.gtid_on,
+                    "the saved cursor carries no set to strip: {cur:?}"
+                );
+                ensure!(
+                    cur.contains(':') && !cur.is_empty(),
+                    "unexpected cursor shape {cur:?} (expected `file:pos` on a gtid_mode=OFF server)"
+                );
+                ("", "")
+            }
+        };
+        if !g.is_empty() {
+            ensure!(
+                !head.is_empty() && head.contains(':'),
+                "unexpected cursor shape {cur:?} (expected `file:pos[g=…]`)"
+            );
+            let mut c = db.conn().await?;
+            exec(
+                &mut c,
+                &format!(
+                    "UPDATE _lazyview_status SET binlog_cursor = '{}'",
+                    head.replace('\'', "''")
+                ),
+            )
+            .await?;
+            c.disconnect().await.ok();
+        }
         // What the pre-GTID cursor says goodbye to: writes land after the saved position, so a
         // resume that skipped them would leave the views short.
         insert_rows(&db, 21_000, 40).await?;
@@ -679,12 +731,16 @@ fn failover_upgrade_cursor_no_set() {
         // would be exact too, so the counter and the log, not the rows, are the proof.
         assert_no_rebuild("upgrade resume (pre-GTID cursor)", &e2, &owed).await?;
         recovery::assert_views_exact(&db, &views).await?;
-        // The stream re-attaches the set: the next saves carry it again (§7.4 round-trip).
-        wait_until("the cursor regains [g=", T_SAVE, || {
-            let db = db.clone();
-            async move { Ok(status_row(&db).await?.1.contains("[g=")) }
-        })
-        .await?;
+        // The stream re-attaches the set: the next saves carry it again (§7.4 round-trip). On a
+        // gtid_mode=OFF server there is no set to regain — the file/pos cursor staying as it is
+        // (exact views, no rebuild) is the whole proof there.
+        if kind.gtid_on {
+            wait_until("the cursor regains [g=", T_SAVE, || {
+                let db = db.clone();
+                async move { Ok(status_row(&db).await?.1.contains("[g=")) }
+            })
+            .await?;
+        }
         e2.stop()?;
         Ok(())
     });
@@ -727,13 +783,24 @@ fn failover_crash_resume_gtid_anchor() {
             "the saved position did not reach the backlog: {after:?} < {backlog:?} (was {before:?})"
         );
         let (_, cur) = status_row(&db).await?;
-        let (head, g) = cur
-            .split_once("[g=")
-            .with_context(|| format!("the crash-resume cursor lost the set: {cur:?}"))?;
-        ensure!(
-            head.contains(':') && g.ends_with(']') && !g[..g.len() - 1].is_empty(),
-            "the cursor does not round-trip `file:pos[g=…]`: {cur:?}"
-        );
+        // The cursor text the flavor must carry after a crash resume — the same §7.4 split as
+        // `assert_set_text`, applied to the post-crash save: a set on a GTID server (the anchor
+        // survived the SIGKILL), the pure file/pos text where GTIDs are off.
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        if kind.gtid_on {
+            let (head, g) = cur
+                .split_once("[g=")
+                .with_context(|| format!("the crash-resume cursor lost the set: {cur:?}"))?;
+            ensure!(
+                head.contains(':') && g.ends_with(']') && !g[..g.len() - 1].is_empty(),
+                "the cursor does not round-trip `file:pos[g=…]`: {cur:?}"
+            );
+        } else {
+            ensure!(
+                !cur.contains("[g=") && cur.contains(':'),
+                "a gtid_mode=OFF server saved a set-bearing cursor: {cur:?}"
+            );
+        }
         e2.stop()?;
         Ok(())
     });

@@ -271,7 +271,11 @@ pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster
-failover_source     failover_purged_past_stops                      none its own step of the integration job (the purge leg, ci.yml): a live GTID dump connection pins the binlogs of a MariaDB server, so no other engine may share that server while this scenario purges
+failover_source     failover_purged_past_stops                    none
+failover_source     failover_async_                    cluster
+failover_source     failover_galera_                    cluster
+failover_source     failover_pxc_                    cluster
+failover_source     failover_gr_                    cluster
 failover_source     *                                               cells cluster
 otel_off_free       *                                               base cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
