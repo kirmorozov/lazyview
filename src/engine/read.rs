@@ -40,9 +40,11 @@ pub(super) const READ_SETTING: &str = "LAZYVIEW_READ_DSN";
 /// `LAZYVIEW_READ_MAX_LAG_MS`) for one lookup statement on the read endpoint: the statement's own
 /// bound is that sum, and the allowance is what the cancel of a blocked statement costs (a fresh
 /// session to the reader, `KILL QUERY`, and the blocked statement's return). MEASURED, not guessed
-/// — see the run cited in `tests/read_endpoint.rs` (the `read_endpoint_gr_before_guard_*`
-/// scenario prints the three numbers it is derived from: the healthy guarded read's maximum, how
-/// long a BEFORE-blocked statement stays blocked, and the cancel's own latency).
+/// — see the runs cited in `tests/read_endpoint.rs`:
+/// `read_endpoint_gr_secondary_never_stale_and_guard_is_bounded` prints the healthy guarded read's
+/// maximum at convergence and how long the run's read stayed refused with the secondary's applier
+/// held (the statement the cancel has to free), and `read_endpoint_blocked_lookup_is_cancelled_at_
+/// the_deadline` prints the cancel's own round trip.
 pub(super) const READ_KILL_ALLOWANCE_MS: u64 = 1000;
 
 /// The wait target of one read batch (PR G §3): the executed GTID set, falling back to the
