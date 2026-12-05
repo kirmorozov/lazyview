@@ -191,8 +191,12 @@ impl HandMade {
         let parts = self
             .cols
             .iter()
-            .zip(self.parts.iter())
-            .map(|(c, p)| match p {
+            .enumerate()
+            // One entry per column, and a missing entry means the whole column: PostgreSQL's read
+            // renders no prefixed index at all and leaves the list empty. Zip would stop at the
+            // shorter side and render `CREATE INDEX … ()`, which the server answers as a syntax
+            // error — recorded as a declaration's refusal, so the index was simply not there.
+            .map(|(i, c)| match self.parts.get(i).copied().flatten() {
                 Some(n) => format!("{}({n})", super::quote_ident(kind, c)),
                 None => super::quote_ident(kind, c),
             })
@@ -1122,6 +1126,28 @@ pub(crate) async fn mysql_hand_made(
             (schema, table),
         )
         .await?;
+    Ok(fold_hand_made(
+        fold_statistics_rows(table, stats, built),
+        cols,
+    ))
+}
+
+/// Folds the `information_schema.STATISTICS` rows of one table (one row per key part) into the
+/// indexes a rebuild has to re-create, dropping the engine's own keys and what lazyview built.
+///
+/// **`parts` holds exactly one entry per column**, `None` = the whole column: `SUB_PART` is NULL for
+/// a whole column, so collecting it with `into_iter()` yields *no* entry and the key of the first
+/// index of a table rendered empty — `CREATE INDEX \`hm_total\` ON … ()`, which the server answers as
+/// a syntax error and `mysql_apply` records as a declaration's refusal, so the carried index was
+/// missing from the new table with a record of it and no line about it (measured on
+/// `idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once`). A NULL `COLUMN_NAME` is an
+/// expression index, which has no column at all: it keeps both lists empty, and
+/// [`fold_hand_made`] gives it its `why`.
+fn fold_statistics_rows(
+    table: &str,
+    stats: Vec<(String, Option<String>, i64, String, Option<i64>)>,
+    built: &[String],
+) -> Vec<CarryRow> {
     let mut rows: Vec<CarryRow> = Vec::new();
     for (name, col, non_unique, kind, part) in stats {
         if is_engine_key(table, &name) || built.iter().any(|b| b.eq_ignore_ascii_case(&name)) {
@@ -1138,24 +1164,28 @@ pub(crate) async fn mysql_hand_made(
                 r.unique &= non_unique == 0;
                 r.fulltext |= fulltext;
             }
-            None => rows.push(CarryRow {
-                name: name.clone(),
-                cols: col.into_iter().collect(),
-                parts: part.into_iter().map(Some).collect(),
-                unique: non_unique == 0,
-                btree: kind.eq_ignore_ascii_case("BTREE") || fulltext,
-                fulltext,
-                kind,
-                why: None,
-            }),
+            None => {
+                let cols: Vec<String> = col.into_iter().collect();
+                rows.push(CarryRow {
+                    parts: cols.iter().map(|_| part).collect(),
+                    cols,
+                    name: name.clone(),
+                    unique: non_unique == 0,
+                    btree: kind.eq_ignore_ascii_case("BTREE") || fulltext,
+                    fulltext,
+                    kind,
+                    why: None,
+                });
+            }
         }
     }
-    Ok(fold_hand_made(rows, cols))
+    rows
 }
 
 /// One index of a table's catalog, folded to what re-CREATING it needs. The MySQL family folds one
 /// `STATISTICS` row per key part into it; PostgreSQL, whose catalog reports an index whole, fills
 /// `why` itself for the shapes only it has (a partial or an INVALID index).
+#[derive(Debug)]
 pub(crate) struct CarryRow {
     pub(crate) name: String,
     pub(crate) cols: Vec<String>,
@@ -2726,5 +2756,170 @@ mod tests {
             &naming(),
         );
         assert_eq!(want.len(), 4, "no key, so nothing is covered by it");
+    }
+
+    /// A carried index as the catalog's read returns it, before `why` is decided.
+    fn hand(name: &str, cols: &[&str], parts: &[Option<u64>]) -> HandMade {
+        HandMade {
+            name: name.to_string(),
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            parts: parts.to_vec(),
+            unique: false,
+            fulltext: false,
+            why: None,
+        }
+    }
+
+    /// The whole point of carrying is that the new table gets **the same index**, so the key is
+    /// rendered from what the catalog reported — prefix included where the index stores one. A
+    /// rendered `CREATE INDEX … ()` is the bug this pins: the MySQL read reported `SUB_PART` NULL for
+    /// a whole column, collecting it dropped the entry, and `cols.zip(parts)` then rendered no key at
+    /// all — the server answered `ERROR 1064`, `mysql_apply` recorded it as a declaration's refusal,
+    /// and the carried index was gone from the swapped-in table with no line about it.
+    #[test]
+    fn a_carried_index_renders_the_key_the_catalog_read() {
+        // A plain single-column index: `SUB_PART` NULL, so the list is `[None]`.
+        assert_eq!(
+            hand("hm_total", &["total"], &[None])
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`total`"
+        );
+        // An index over no column at all renders no key — and it is never sent, because
+        // `fold_hand_made` gives such a row its `why` and `wanted` refuses one (`#[test]` below).
+        assert_eq!(
+            hand("hm_expr", &[], &[]).wanted(Kind::Mysql).unwrap().parts,
+            ""
+        );
+        // The same plain index as the PostgreSQL read returns it: that family stores no prefixes and
+        // leaves the list empty. Still the column, never nothing.
+        assert_eq!(
+            hand("hm_total", &["total"], &[])
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`total`"
+        );
+        // A prefix is carried as the catalog stored it; the other key parts keep their columns.
+        assert_eq!(
+            hand("hm_p", &["name"], &[Some(3)])
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`name`(3)"
+        );
+        assert_eq!(
+            hand("hm_two", &["a", "b"], &[None, Some(2)])
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`a`, `b`(2)"
+        );
+        // The other family's own quoting.
+        assert_eq!(
+            hand("hm_two", &["a", "b"], &[])
+                .wanted(Kind::Postgres)
+                .unwrap()
+                .parts,
+            "\"a\", \"b\""
+        );
+        // Nothing renderable comes out of an index the catalog already says is impossible.
+        let mut h = hand("hm_e", &["total"], &[None]);
+        h.why = Some("column `total` does not exist".to_string());
+        assert!(h.wanted(Kind::Mysql).is_none(), "a `why` is never rendered");
+    }
+
+    /// The MySQL read folds one `STATISTICS` row per key part: the parts list has to stay **one entry
+    /// per column**, or the key of the first index of a table renders empty (see
+    /// [`a_carried_index_renders_the_key_the_catalog_read`]).
+    #[test]
+    fn statistics_rows_fold_with_one_part_entry_per_column() {
+        let rows = fold_statistics_rows(
+            "item_totals",
+            vec![
+                (
+                    "hm_total".into(),
+                    Some("total".into()),
+                    1,
+                    "BTREE".into(),
+                    None,
+                ),
+                (
+                    "hm_p".into(),
+                    Some("name".into()),
+                    1,
+                    "BTREE".into(),
+                    Some(3),
+                ),
+                ("hm_two".into(), Some("a".into()), 0, "BTREE".into(), None),
+                (
+                    "hm_two".into(),
+                    Some("b".into()),
+                    0,
+                    "BTREE".into(),
+                    Some(2),
+                ),
+                // The engine's own key and what lazyview built are not hand-made: gone.
+                (
+                    "item_totals_pkey".into(),
+                    Some("_lv_u1".into()),
+                    0,
+                    "BTREE".into(),
+                    None,
+                ),
+                (
+                    "i_total".into(),
+                    Some("total".into()),
+                    1,
+                    "BTREE".into(),
+                    None,
+                ),
+                // An expression index: NULL column, no key part.
+                ("hm_expr".into(), None, 1, "BTREE".into(), None),
+            ],
+            &["i_total".to_string()],
+        );
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        // The fold keeps the rows in the order they arrived — the read asks for them `ORDER BY
+        // INDEX_NAME, SEQ_IN_INDEX`, so the server's order is what a real rebuild carries in.
+        assert_eq!(names, vec!["hm_total", "hm_p", "hm_two", "hm_expr"]);
+        assert!(
+            rows.iter().all(|r| r.cols.len() == r.parts.len()),
+            "every column carries its own part entry: {rows:?}"
+        );
+        let total = rows.iter().find(|r| r.name == "hm_total").unwrap();
+        assert_eq!(
+            (total.cols.as_slice(), total.parts.as_slice()),
+            (&["total".to_string()][..], &[None][..])
+        );
+        let two = rows.iter().find(|r| r.name == "hm_two").unwrap();
+        assert_eq!(two.parts, vec![None, Some(2)]);
+        assert!(
+            two.unique,
+            "NON_UNIQUE is the same for every part of one index"
+        );
+        let expr = rows.iter().find(|r| r.name == "hm_expr").unwrap();
+        assert!(expr.cols.is_empty() && expr.parts.is_empty());
+        // …and the fold gives that one its `why`, so nothing renders an empty key from it either.
+        let carried = fold_hand_made(
+            rows,
+            &["total".into(), "name".into(), "a".into(), "b".into()],
+        );
+        let expr = carried.iter().find(|h| h.name == "hm_expr").unwrap();
+        assert_eq!(
+            expr.why.as_deref(),
+            Some("an index over an expression, not a column")
+        );
+        assert_eq!(
+            carried
+                .iter()
+                .find(|h| h.name == "hm_p")
+                .unwrap()
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`name`(3)"
+        );
     }
 }

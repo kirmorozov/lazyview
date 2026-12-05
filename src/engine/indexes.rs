@@ -19,9 +19,14 @@ use tracing::{debug, error, info, warn, Level};
 /// The period of the declared-index recheck (E4): how soon an index the operator dropped by hand, or
 /// one the definition stopped declaring, is noticed while the engine runs. Every live view is asked
 /// again on this period — an empty declared set is not a reason to skip one (owner, 2026-12-04) — and
-/// it is the same span [`Engine::IDX_READ_TTL`] answers a target's catalog read for, so "one read per
-/// target per period" and "one pass per view per period" are the same clock.
-pub(super) const RECHECK: Duration = Duration::from_secs(8);
+/// it is the clock [`Engine::IDX_READ_TTL`] measures a target's catalog read against: the window is
+/// half of this, deliberately, so that a pass is never answered out of a read that only looks young
+/// (see that constant for what equal spans measured).
+pub(super) const RECHECK: Duration = Duration::from_secs(RECHECK_SECS);
+
+/// [`RECHECK`] in whole seconds, so [`Engine::IDX_READ_TTL`] can be a constant fraction of it
+/// (`Duration` divides only at runtime). Half is the read window: keep the two in step here.
+const RECHECK_SECS: u64 = 8;
 
 impl Engine {
     /// Records what the online pass owes one target of slot `idx` (see [`Slot::decl_owed`]): the
@@ -280,12 +285,21 @@ impl Engine {
         }
     }
 
-    /// The window one read of a table's index set answers for: the periodic pass's own period
+    /// The window one read of a table's index set answers for: **half** the periodic pass's period
     /// ([`RECHECK`]). This is what makes the owner's bound — **one catalog read per target per
     /// period** — a property of the engine rather than an accident of when each view happened to be
     /// armed: the second and Nth view of a target to come round in the same period are answered from
     /// the read the first one took.
-    pub(super) const IDX_READ_TTL: Duration = RECHECK;
+    ///
+    /// It has to be STRICTLY shorter than the cadence it serves, and half of it is the plain choice.
+    /// With the window equal to the period, an entry read a hair before a tick is still young when
+    /// the tick comes round, and the same thing happens on the next tick and the one after: every
+    /// pass is answered from the cache and the target is never asked again. Measured on
+    /// `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`: three views of one target,
+    /// one read at the start and then no read for the 109 s the test watched. "Silent because
+    /// converged" and "silent because not looking" must not be the same line, and equal windows make
+    /// them so — a hand-dropped index would wait for the next thing the engine itself changed.
+    pub(super) const IDX_READ_TTL: Duration = Duration::from_secs(RECHECK_SECS / 2);
 
     /// The re-arm of a pass that found nothing to do, put on the engine's recheck grid rather than
     /// at `now + RECHECK`: every view comes round on the same tick, so one target is asked once per
@@ -674,14 +688,22 @@ impl Engine {
     /// until they change ([`decl_fingerprint`]). The view's state is not touched: it stays `ready`
     /// and is maintained without them. A refusal already recorded is not logged again. The pass
     /// that converges the table is armed, so an index a later write broke is dropped there.
+    ///
+    /// Returns whether the record gained anything **new**: the caller's schedule depends on that
+    /// difference. A declaration the target refuses every pass (a column that does not exist) is one
+    /// verdict, not a verdict per pass, and treating it as one every pass leaves a pass that never
+    /// rests: it re-arms at `now` and does no work — the record is already written, the target's
+    /// answer is the read the period already holds — while the grid that brings every other view
+    /// round stops meaning anything.
     pub(super) async fn record_idx_failures(
         &mut self,
         idx: usize,
         target: &str,
         refused: Vec<target::decls::Refusal>,
-    ) {
+    ) -> bool {
         let now = crate::metrics::unix_now();
         let s = &mut self.slots[idx];
+        let mut added = false;
         let mut new = Vec::new();
         for r in refused {
             let fps: Vec<String> = r
@@ -710,6 +732,7 @@ impl Engine {
             new.push(r);
         }
         if !new.is_empty() {
+            added = true;
             for r in &new {
                 error!(view = %s.name, target = %target, index = %r.name,
                        "declared index `{}` of view `{}` failed on target {target}: {}; the view \
@@ -739,6 +762,7 @@ impl Engine {
         }
         self.save_idx_records(idx).await;
         self.save_owed_records(idx).await;
+        added
     }
 
     /// Writes the failure record of every target of slot `idx` whose persisted copy is behind
@@ -899,12 +923,16 @@ impl Engine {
             }
         }
         for (idx, def_id, name, hash, targets, layout, plan) in due {
+            // Whether this pass recorded a verdict the record did not already hold (see the arming
+            // at the end): a declaration the target refuses every pass must not pin the next pass to
+            // `now`, and only a NEW one owes the table an immediate pass.
+            let mut recorded = false;
             // The statements the parse refused are recorded on every target first: they are not
             // declarations of the view, so there is nothing of theirs to converge.
             let parse = self.slots[idx].parse_refusals();
             if !parse.is_empty() {
                 for t in &targets {
-                    self.record_idx_failures(idx, t, parse.clone()).await;
+                    recorded |= self.record_idx_failures(idx, t, parse.clone()).await;
                 }
             }
             self.save_idx_records(idx).await;
@@ -919,7 +947,7 @@ impl Engine {
             layout.decl_pk = decl_pk;
             if let Some(r) = pk_refused {
                 for t in &targets {
-                    self.record_idx_failures(idx, t, vec![r.clone()]).await;
+                    recorded |= self.record_idx_failures(idx, t, vec![r.clone()]).await;
                 }
             }
             self.save_idx_records(idx).await;
@@ -940,7 +968,15 @@ impl Engine {
                 && self.slots[idx].built.is_empty()
                 && self.slots[idx].carry.is_empty()
             {
-                let due = self.idx_next_due(Instant::now() + RECHECK);
+                // Same arming rule as the end of a full pass: a verdict that is new to the record
+                // re-arms at once (the `now` [`Self::record_idx_failures`] already set), everything
+                // else rides the grid, so a view that declares nothing is still asked once a period
+                // and a hand-dropped index is still noticed within one.
+                let due = if recorded {
+                    Instant::now()
+                } else {
+                    self.idx_next_due(Instant::now() + RECHECK)
+                };
                 let s = &mut self.slots[idx];
                 s.decl_due = Some(due);
                 s.decl_pending = false;
@@ -1061,9 +1097,16 @@ impl Engine {
             }
             // The verdicts first: each refused declaration is recorded once and forgotten. The
             // table is not owed it any more, so it never holds the row in `building` either.
-            let recorded = !refused.is_empty();
+            //
+            // `recorded` is a NEW verdict, not an answer: a declaration the target refuses every
+            // pass (`i_ghost` over a column the view has never had) is one ERROR and one record
+            // (#469: "not tried again until its declaration changes"), and pinning the next pass to
+            // `now` because the target said the same thing again is a pass that never rests. The
+            // first one that lands does re-arm at once, so the declarations that are still sound
+            // converge without waiting for the period.
+            let mut recorded = false;
             for (t, no) in refused {
-                self.record_idx_failures(idx, &t, no).await;
+                recorded |= self.record_idx_failures(idx, &t, no).await;
             }
             if !errs.is_empty() {
                 // No answer is not a verdict: the pass is retried with a backoff, and the view's

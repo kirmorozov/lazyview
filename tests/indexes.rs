@@ -6056,6 +6056,23 @@ fn reported_lines(log: &std::path::Path, needle: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// How many tables the engine has swapped under `view`'s name so far — its own statement of the
+/// fact (`info!(view, targets, "live")`, `src/engine/build.rs` at the end of `finish_next`, which
+/// the rename precedes). A rebuild test waits on THIS, not on a counter or a clock:
+/// `Metrics::full_rebuilds` counts a build when it **starts** (`src/engine/build.rs:209`), so it is
+/// true while the OLD table is still the one being served, and
+/// `information_schema.TABLES.CREATE_TIME` resolves only to a second, so a swap that lands in the
+/// same second as the table it replaced reads as "no rebuild happened" (a rebuild of this fixture
+/// fills and indexes the shadow in ~0.3 s). A line the engine wrote after the rename is wrong about
+/// neither.
+fn myf_swaps(log: &std::path::Path, view: &str) -> Result<usize> {
+    let needle = format!("lazyview::engine::build: live view={view} targets=");
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| l.contains(needle.as_str()))
+        .count())
+}
+
 /// Waits (bounded, 50 ms polls) until the MySQL-family table `table` carries NONE of `gone` — the
 /// witness of the drop a declaration the definition removed owes its table. A set that never
 /// shrinks fails at `budget` with what the table still holds, so this is the convergence condition
@@ -6177,20 +6194,23 @@ fn idx_hand_made_survives_recheck_start_and_rebuild() {
             // changing type — the same one `tests/regressions/availability.rs:496-510` pins as a
             // rebuild — so the definition, and with it the operator's index, is untouched.
             //
-            // What is waited for is the SWAP, not a build: `CREATE_TIME` moves only when the new
-            // table comes under the name, while `Metrics::full_rebuilds` counts a build when it
-            // STARTS (src/engine/build.rs:209) and would let this loop break on a rebuild whose old
-            // table is still the one being served (measured: the rows were then read from the table
-            // before the carried indexes and the new columns were on it).
-            let swapped = myf_create_time(&mut sc, IM_VIEW).await?;
+            // What is waited for is the SWAP, not a build: the witness is the line the engine writes
+            // after it renamed the new table under the view's name ([`myf_swaps`]).
+            // `Metrics::full_rebuilds` counts a build when it STARTS (src/engine/build.rs:209) and
+            // would let this loop break on a rebuild whose old table is still the one being served
+            // (measured: the rows were then read from the table before the carried indexes and the new
+            // columns were on it), and `CREATE_TIME` resolves to a second, so a swap that lands in the
+            // same second as the table it replaced would read as no swap at all; it is reported here
+            // only so a failure says what the live table is.
+            let swapped = myf_swaps(&eng.log_path, IM_VIEW)?;
+            let created = myf_create_time(&mut sc, IM_VIEW).await?;
             exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
             exec(&mut sc, "INSERT INTO items VALUES (9, 4, 3.25)").await?;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
                 eng.check_alive()?;
-                let now = myf_create_time(&mut sc, IM_VIEW).await?;
                 let got = myf_idx(&mut sc, IM_VIEW).await?;
-                if now != swapped
+                if myf_swaps(&eng.log_path, IM_VIEW)? > swapped
                     && got.iter().any(|(n, ..)| n == "hm_n")
                     && got.iter().any(|(n, ..)| n == "i_total")
                 {
@@ -6199,9 +6219,11 @@ fn idx_hand_made_survives_recheck_start_and_rebuild() {
                 ensure!(
                     std::time::Instant::now() <= deadline,
                     "{} (c): the rebuild did not carry the operator's index onto the table it \
-                     swapped in (the live table was created at {now:?}, it was {swapped:?}, and it \
-                     carries {got:?})",
+                     swapped in (the engine has said it swapped {} table(s) under this name, it had \
+                     said {swapped}; the live table was created at {created:?} and it carries \
+                     {got:?})",
                     case.id,
+                    myf_swaps(&eng.log_path, IM_VIEW)?,
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -6596,19 +6618,21 @@ fn idx_a_view_that_declares_nothing_is_silent_and_keeps_everything() {
                 st.pending_indexes,
                 st.failed_indexes,
             );
-            // (c) and the operator's index rides a rebuild, still unsaid. The wait is the swap
-            // (`CREATE_TIME` of the live name moving to the new table), not `full_rebuilds`: that
-            // counter moves when a build starts (src/engine/build.rs:209), so a loop gated on it
+            // (c) and the operator's index rides a rebuild, still unsaid. The wait is the swap the
+            // engine itself announced ([`myf_swaps`]), not `full_rebuilds` and not `CREATE_TIME`:
+            // that counter moves when a build starts (src/engine/build.rs:209), so a loop gated on it
             // breaks on a rebuild whose old table — which already carried `hm_n` — is still served,
-            // and the carry would never be judged.
-            let swapped = myf_create_time(&mut sc, IM_VIEW).await?;
+            // and the carry would never be judged; and `CREATE_TIME` resolves to a second, which a
+            // ~0.3 s rebuild can land inside. The time the live table was made is reported on a
+            // failure only, to say which table the answer came from.
+            let swapped = myf_swaps(&eng.log_path, IM_VIEW)?;
+            let created = myf_create_time(&mut sc, IM_VIEW).await?;
             exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
                 eng.check_alive()?;
-                let now = myf_create_time(&mut sc, IM_VIEW).await?;
                 let got = myf_idx(&mut sc, IM_VIEW).await?;
-                if now != swapped
+                if myf_swaps(&eng.log_path, IM_VIEW)? > swapped
                     && got.iter().any(|(n, ..)| n == "hm_n")
                     && got.iter().any(|(n, ..)| engine_key(n))
                 {
@@ -6616,9 +6640,10 @@ fn idx_a_view_that_declares_nothing_is_silent_and_keeps_everything() {
                 }
                 ensure!(
                     std::time::Instant::now() <= deadline,
-                    "{} (c): after the rebuild the table created at {now:?} (was {swapped:?}) \
-                     carries {got:?}",
+                    "{} (c): after the rebuild (the engine has announced {} swap(s) under this name, \
+                     it had {swapped}) the table created at {created:?} carries {got:?}",
                     case.id,
+                    myf_swaps(&eng.log_path, IM_VIEW)?,
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -6653,7 +6678,8 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
             exec(&mut sc, "CREATE INDEX hm_total ON item_totals (total)").await?;
             exec(&mut sc, "CREATE INDEX hm_n ON item_totals (n)").await?;
             // (a) the definition loses the column the second index stands on.
-            let swapped = myf_create_time(&mut sc, IM_VIEW).await?;
+            let swapped = myf_swaps(&eng.log_path, IM_VIEW)?;
+            let created = myf_create_time(&mut sc, IM_VIEW).await?;
             replace_definition(
                 &mut sc,
                 IM_VIEW,
@@ -6665,9 +6691,10 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
             .await?;
             // (c) the swap goes on: the view is `ready` and the carriable set is on the new table.
             // `ready` alone is not the witness — it was ready before the edit too — so the loop
-            // waits for the NEW table (`CREATE_TIME` of the live name moving) and for what has to be
-            // on it. `Metrics::full_rebuilds` cannot be the witness: it counts a build when it STARTS
-            // (src/engine/build.rs:209), so it moves before anything is swapped.
+            // waits for the swap the engine announced after it renamed the new table under the live
+            // name ([`myf_swaps`]) and for what has to be on it. `Metrics::full_rebuilds` cannot be
+            // the witness: it counts a build when it STARTS (src/engine/build.rs:209), so it moves
+            // before anything is swapped; and `CREATE_TIME` of the live name resolves to a second.
             settle(
                 &mut eng,
                 &mut sc,
@@ -6681,9 +6708,8 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
             let deadline = std::time::Instant::now() + t_ready();
             loop {
                 eng.check_alive()?;
-                let now = myf_create_time(&mut sc, IM_VIEW).await?;
                 let got = myf_idx(&mut sc, IM_VIEW).await?;
-                if now != swapped
+                if myf_swaps(&eng.log_path, IM_VIEW)? > swapped
                     && got.iter().any(|(n, ..)| n == "i_total")
                     && got.iter().any(|(n, ..)| n == "hm_total")
                 {
@@ -6691,9 +6717,11 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
                 }
                 ensure!(
                     std::time::Instant::now() <= deadline,
-                    "{} (c): the rebuild left the table it swapped in (created at {now:?}, was \
-                     {swapped:?}) without what it could carry: {got:?}",
+                    "{} (c): the rebuild left the table it swapped in (the engine has announced {} \
+                     swap(s) under this name, it had {swapped}; the live table was created at \
+                     {created:?}) without what it could carry: {got:?}",
                     case.id,
+                    myf_swaps(&eng.log_path, IM_VIEW)?,
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

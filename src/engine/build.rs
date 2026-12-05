@@ -775,29 +775,6 @@ impl Engine {
         n.refused.extend(refused);
         n.swapped.extend(swapped);
         n.lock_wait.extend(lock_wait);
-        // A swap put a NEW table where the old one's indexes stood, so whatever the engine remembers
-        // of that table's index set describes a table that no longer exists: the pass that runs next
-        // has to read the one the view now serves. (The memory is what the bound on the periodic read
-        // is made of — forgetting it here is what stops that bound from answering a fresh table out of
-        // the old one's set.)
-        let swapped_view = n.name.clone();
-        for t in &n.swapped {
-            self.forget_index_set(t, &swapped_view);
-        }
-        // The hand-made indexes of the tables this build replaced, remembered for the online pass
-        // (owner, 2026-12-04: a rebuild carries them, "automagically"). The MySQL family created them
-        // on the shadow table and the pass finds them there and forgets the entry; PostgreSQL could
-        // not (its index names are schema-wide while the live table is still in the schema), so the
-        // pass creates them from here. Only a target that really swapped owes them, and the pass is
-        // armed at once rather than at the next recheck.
-        for (t, hand) in carry {
-            if n.swapped.contains(&t) {
-                self.slots[i].carry.insert(t, hand);
-            }
-        }
-        if !self.slots[i].carry.is_empty() {
-            self.slots[i].decl_due = Some(Instant::now());
-        }
         // Targets the build could not use are retried later; the view goes live on the rest.
         let mut first_err = None;
         for (t, e) in failed {
@@ -1100,6 +1077,36 @@ impl Engine {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
             self.next_failed(i, n, e).await;
             return;
+        }
+        // A swap put a NEW table where the old one's indexes stood, so whatever the engine remembers
+        // of that table's index set describes a table that no longer exists: the pass that runs next
+        // has to read the one the view now serves. (The memory is what the bound on the periodic read
+        // is made of — forgetting it here is what stops that bound from answering a fresh table out of
+        // the set of the table that used to hold this name.)
+        //
+        // This is deliberately AFTER the swaps above, not beside the report's own `swapped` set: the
+        // swap of a target the loop itself performs (the tail a swap task left, N-01/N-02) is recorded
+        // only here, and reading `n.swapped` before it asked whether a table that had not been swapped
+        // yet had been swapped, and answered no — measured on a PostgreSQL target, where the answer
+        // was `swapped={} contained=false` while the rename had just run, and the operator's carried
+        // index went with the old table in silence.
+        let swapped_view = n.name.clone();
+        for t in &n.swapped {
+            self.forget_index_set(t, &swapped_view);
+        }
+        // The hand-made indexes of the tables this build replaced, remembered for the online pass
+        // (owner, 2026-12-04: a rebuild carries them, "automagically"). The MySQL family created them
+        // on the shadow table and the pass finds them there and forgets the entry; PostgreSQL could
+        // not (its index names are schema-wide while the live table is still in the schema), so the
+        // pass creates them from here. Only a target that really swapped owes them, and the pass is
+        // armed at once rather than at the next recheck.
+        for (t, hand) in carry {
+            if n.swapped.contains(&t) {
+                self.slots[i].carry.insert(t, hand);
+            }
+        }
+        if !self.slots[i].carry.is_empty() {
+            self.slots[i].decl_due = Some(Instant::now());
         }
         let def_id = self.slots[i].def_id;
         // #278 (E4): a build that was already under way when the user appended a declaration made
