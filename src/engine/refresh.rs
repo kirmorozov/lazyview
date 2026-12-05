@@ -1170,9 +1170,9 @@ impl Engine {
             Metrics::add(&self.metrics.units_refreshed, 1);
         } else if dirty.all {
             // The supervised form of the whole-view refresh of a unit-based view (see
-            // `refresh`): the read of the whole view and the in-place apply subsume every
-            // buffered unit, so no lookups run and the job has no unit filter (`units`
-            // stays None: all rows).
+            // `refresh`): the run's unit chunks subsume every buffered unit, so no lookups run
+            // and the job has no unit filter (`units` stays None — the supervisor walks the two
+            // unit cursors, `Supervisor::run_sweep`, and reads the view never whole).
             p.whole = true;
             Metrics::add(&self.metrics.units_refreshed, 1);
         } else {
@@ -1430,7 +1430,7 @@ pub(super) async fn run_pending(
     p: &mut PendingRefresh,
 ) -> Result<supervisor::Outcome> {
     match p.job.take() {
-        Some(job) if !p.idle => sup.run(job, p.units.as_ref(), &p.partial).await,
+        Some(job) if !p.idle => sup.run(job, p.units.as_ref(), &p.partial, p.whole).await,
         _ => Ok(supervisor::Outcome::default()),
     }
 }

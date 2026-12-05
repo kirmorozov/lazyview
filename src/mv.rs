@@ -1197,7 +1197,7 @@ enum UnitRead {
 /// project, and its `dirty.all` is a rebuild), a plan without units, or a view whose rows are not
 /// a set of units — a window function or a top-N. There the unit list is wider than the view, and
 /// a chunk of it would delete rows the view keeps, so the caller keeps the read it has today.
-fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
+pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
     if !plan.is_incremental() {
         bail!(
             "view `{}`: the unit cursor reads an incremental plan's FROM clause",
