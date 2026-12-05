@@ -566,7 +566,15 @@ impl Config {
             Ok(role_dsn_opt(prefix)?.or(Some(dsn.clone())))
         };
         let test_binlog_dsn = role_dsn("LAZYVIEW_TEST_BINLOG")?;
-        let test_query_dsn = role_dsn("LAZYVIEW_TEST_QUERY")?;
+        // The query role alone defaults to `None`, not to `LAZYVIEW_DSN` (issue #560). It is the role
+        // `LAZYVIEW_READ_DSN` moves, and `Engine::start` resolves it as
+        // `test_query_dsn.or(read_dsn)`: with a default of `Some(LAZYVIEW_DSN)` the value said the
+        // same thing whether the chaos hook was set or not, the `or` was unreachable, and an engine
+        // with a read endpoint refused that endpoint as the writer — the setting could never be used.
+        // Unset now means unset; `role_opts(.., &cfg.dsn)` still lands the role on LAZYVIEW_DSN, so
+        // nothing else sees a difference. The two other hooks keep their default: nothing `.or()`s
+        // them, so for them `Some(dsn)` and `None` would indeed be the same engine.
+        let test_query_dsn = role_dsn_opt("LAZYVIEW_TEST_QUERY")?;
         let test_meta_dsn = role_dsn("LAZYVIEW_TEST_META")?;
         // The optional read endpoint (PR G): `LAZYVIEW_READ_DSN` moves the query role to a
         // reader; unlike the test hooks it defaults to `None` (unset ⇒ no second endpoint is
@@ -1320,7 +1328,9 @@ mod tests {
         assert_eq!(c.test_plan_delay, None);
         assert_eq!(c.test_build_hold_bytes, None);
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
-        assert_eq!(c.test_query_dsn.as_deref(), Some(dsn));
+        // Not `Some(dsn)`: an unset chaos hook is `None`, which is what lets `LAZYVIEW_READ_DSN`
+        // reach the role it moves (issue #560); the role still runs on `dsn` (issue #556's red).
+        assert_eq!(c.test_query_dsn.as_deref(), None);
         assert_eq!(c.plan_timeout, Duration::from_millis(1500));
     }
 
@@ -1530,13 +1540,46 @@ mod tests {
         assert_eq!(c.read_max_lag_ms, 0);
     }
 
+    /// The read endpoint must reach the role it is the reason for (PR G §2, issue #560, proven red
+    /// by the suite of #556): with no chaos hook set, `LAZYVIEW_READ_DSN` is what the query role
+    /// gets; with the hook really set, the hook wins, because that is how the network tests route
+    /// queries somewhere else.
+    #[test]
+    fn the_read_dsn_moves_the_query_role_and_the_chaos_hook_still_wins() {
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "mysql://lv:p@h:3306/db"),
+            ("LAZYVIEW_READ_DSN", "mysql://lv:p@reader:3306/db"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.test_query_dsn.as_deref(),
+            None,
+            "unset hook ⇒ nothing shadows the read endpoint"
+        );
+        assert_eq!(c.read_dsn.as_deref(), Some("mysql://lv:p@reader:3306/db"));
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "mysql://lv:p@h:3306/db"),
+            ("LAZYVIEW_READ_DSN", "mysql://lv:p@reader:3306/db"),
+            ("LAZYVIEW_TEST_QUERY_DSN", "mysql://lv:p@chaos:3306/db"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.test_query_dsn.as_deref(),
+            Some("mysql://lv:p@chaos:3306/db"),
+            "a chaos hook that is actually set still routes the query role"
+        );
+    }
+
     #[test]
     fn role_source_dsns_default_to_the_service_dsn() {
         // Unset ⇒ every role stays on LAZYVIEW_DSN: the isolation of the network tests costs
         // nothing when the hooks are absent, and no second endpoint is ever opened.
         let c = cfg(&[("LAZYVIEW_DSN", "mysql://lv:p@h:3306/db")]).unwrap();
         assert_eq!(c.test_binlog_dsn.as_deref(), Some("mysql://lv:p@h:3306/db"));
-        assert_eq!(c.test_query_dsn.as_deref(), Some("mysql://lv:p@h:3306/db"));
+        // The query role is the exception, and by design (issue #560): unset here means "the hook is
+        // not in play", which is what `LAZYVIEW_READ_DSN` is waiting for. It runs on the service DSN
+        // all the same — `role_opts(None, &cfg.dsn)` — see `the_read_dsn_moves_the_query_role_..`.
+        assert_eq!(c.test_query_dsn.as_deref(), None);
         assert_eq!(c.test_meta_dsn.as_deref(), Some("mysql://lv:p@h:3306/db"));
         // Set ⇒ one endpoint per role, read exactly the way LAZYVIEW_DSN is read: `mariadb://`
         // is the alias there, `<PREFIX>_TLS` that hook's TLS mode, the parts an alternative.

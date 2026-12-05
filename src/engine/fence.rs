@@ -658,7 +658,13 @@ impl Engine {
             && self.boundary.is_some()
         {
             if self.read_node.is_none() {
-                self.read_node = self.src.run(async |c| mysql::read_node(c).await).await.ok();
+                // Asked of the stream server: the reader is read-only by definition, and a
+                // read-only answer from it would rule this fence out for the whole connection
+                // ([`Engine::on_stream`]).
+                self.read_node = self
+                    .on_stream(async |c| mysql::read_node(c).await)
+                    .await
+                    .ok();
             }
             if self.read_node != Some(true) {
                 let mut state = FenceState {
@@ -669,15 +675,17 @@ impl Engine {
                 let fallback = self.fallback_wait();
                 let mut report = crate::source::FenceReport::default();
                 let at = self.boundary.to_position();
-                let metrics = &self.metrics;
-                let instance_id = &self.cfg.instance_id;
+                // Held across the round trip, which takes `&mut self` (the stream server's
+                // connection): an `Arc` clone and a copy of the instance id, once per fence step —
+                // never per event, next to the `FenceState` clone above.
+                let metrics = self.metrics.clone();
+                let instance_id = self.cfg.instance_id.clone();
                 match self
-                    .src
-                    .run(async |c| {
+                    .on_stream(async |c| {
                         mysql::commit_order(
                             c,
                             &at,
-                            instance_id,
+                            &instance_id,
                             &fallback,
                             &mut state,
                             &mut report,
@@ -723,18 +731,15 @@ impl Engine {
         // (the boundary shape of `retry_src`), and let the caller fall back to the visibility
         // delay only once the tries are spent.
         let fail = self.cfg.test_fail_snapshot;
-        retry_src(
-            &self.metrics,
-            "reading the binlog snapshot position",
-            &mut self.src,
-            &self.query_opts,
-            self.cfg.lock_wait_s,
-            |try_no, src| {
-                Box::pin(src.run(async move |c| {
+        // The stream server's consistent-snapshot position ([`Engine::on_stream`]): it is a
+        // position in the stream, and the reader's answer would be a position in its own copy.
+        self.retry_stream("reading the binlog snapshot position", |try_no, src| {
+            Box::pin(
+                src.run(async move |c| {
                     crate::source::maria::snapshot_position(c, fail, try_no).await
-                }))
-            },
-        )
+                }),
+            )
+        })
         .await
     }
 

@@ -228,6 +228,18 @@ fn readers_or_skip(ctx: &Ctx, test: &str, seat: usize) -> Option<Vec<String>> {
     Some(r)
 }
 
+/// The reader's own flavor, asked of the server itself. The lane's label says which family booted
+/// it (`galera114` is a MariaDB server, `pxc84` a MySQL one), which is not a fact about the server
+/// this case is about to change: asking is the only answer that cannot be wrong.
+async fn reader_is_mariadb(base: &str) -> Result<bool> {
+    let mut c = connect(base).await?;
+    let v = scalar(&mut c, "SELECT @@VERSION").await?;
+    c.disconnect().await.ok();
+    Ok(v.unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("mariadb"))
+}
+
 /// The reader of `seat`, as the admin DSN (no schema of ours: these are the family's own servers).
 fn reader_base(readers: &[String], seat: usize) -> String {
     readers[seat].clone()
@@ -1119,7 +1131,6 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
         "read_endpoint_refuses_reader_the_flavor_cannot_fence",
         |ctx| async move {
             let db = ctx.new_db("re_preflight").await?;
-            let maria = ctx.server().is_mariadb();
             let seat = db.server_idx;
             let readers = match readers_or_skip(
                 &ctx,
@@ -1130,29 +1141,38 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                 None => return Ok(()),
             };
             let base = reader_base(&readers, seat);
+            let maria = reader_is_mariadb(&base).await?;
             prepare(&db).await?;
             add_rows(&db, 1, 5).await?;
 
             // The condition, per flavor, restored on every path out of the case.
             let mut restore: Vec<String> = Vec::new();
             let rd = if maria {
-                // An account that cannot ask the reader's wait function anything: the pre-flight must
-                // refuse it, not read from an unfenceable session.
-                let user = format!(
-                    "lv_nogrant_{}",
-                    db.name.split('_').next_back().unwrap_or("x")
+                // MariaDB's fence is `MASTER_GTID_WAIT`, and the server refuses to run it at all
+                // when GTIDs are not strict (`Executing GET_MASTER_GTID_POS not allowed …`): that is
+                // this flavor's "cannot be fenced exactly", the counterpart of the MySQL family's
+                // `gtid_mode` two branches below. Dynamic, and restored on every path out.
+                //
+                // An unprivileged account is not this condition and was the first attempt here: the
+                // engine cannot even open the read connection with such a user, so it dies on the
+                // generic privilege hint of `connect_source` and says nothing about the fence — the
+                // case would have proven the error text of a connection failure.
+                let mut r = connect(&base).await?;
+                let strict =
+                    scalar(&mut r, "SELECT CAST(@@GLOBAL.gtid_strict_mode AS CHAR)").await?;
+                r.disconnect().await.ok();
+                ensure!(
+                    strict.as_deref() == Some("1"),
+                    "the reader runs with gtid_strict_mode = {strict:?}, so this lane cannot create \
+                     the condition the case is about"
                 );
-                let mut a = connect(&base).await?;
-                exec(
-                    &mut a,
-                    &format!("CREATE USER IF NOT EXISTS '{user}'@'%' IDENTIFIED BY 'lv'"),
-                )
-                .await
-                .context("creating the unprivileged read account on the reader")?;
-                exec(&mut a, &format!("GRANT USAGE ON *.* TO '{user}'@'%'")).await?;
-                a.disconnect().await.ok();
-                restore.push(format!("DROP USER IF EXISTS '{user}'@'%'"));
-                dsn_with_user(&dsn_with_db(&base, &db.name), &format!("{user}:lv"))
+                let mut r = connect(&base).await?;
+                exec(&mut r, "SET GLOBAL gtid_strict_mode = 0")
+                    .await
+                    .context("the reader refused gtid_strict_mode = 0")?;
+                r.disconnect().await.ok();
+                restore.push("SET GLOBAL gtid_strict_mode = 1".to_string());
+                reader_dsn(&readers, seat, &db.name)
             } else {
                 // The documented staged transition, dynamic on an idle server. The reader's own applier
                 // is stopped for it and started again by the restore list.
@@ -1162,12 +1182,21 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                     .context("stopping the reader's applier")?;
                 r.disconnect().await.ok();
                 restore.push("START REPLICA".to_string());
-                for s in [
-                    "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
-                    "SET GLOBAL enforce_gtid_consistency = 'WARN'",
-                    "SET GLOBAL enforce_gtid_consistency = 'OFF'",
-                    "SET GLOBAL gtid_mode = 'OFF_PERMISSIVE'",
-                    "SET GLOBAL gtid_mode = 'OFF'",
+                // Staged, dynamic, and stopped at OFF_PERMISSIVE: that is already "not ON", which
+                // is all the pre-flight needs to refuse. The last step to OFF is MySQL's to refuse
+                // (3111 on a server with GTID history, and 8.4 keeps enforce_gtid_consistency from
+                // going OFF at all), and the fence treats OFF_PERMISSIVE exactly as OFF — so the
+                // case asks the server for the condition the endpoint actually sees, not for a
+                // harder one it gains nothing from.
+                for (s, back) in [
+                    (
+                        "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
+                        "SET GLOBAL gtid_mode = 'ON'",
+                    ),
+                    (
+                        "SET GLOBAL gtid_mode = 'OFF_PERMISSIVE'",
+                        "SET GLOBAL gtid_mode = 'ON_PERMISSIVE'",
+                    ),
                 ] {
                     let mut r = connect(&base).await?;
                     let e = exec(&mut r, s)
@@ -1175,21 +1204,14 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                         .with_context(|| format!("the reader refused {s}"));
                     r.disconnect().await.ok();
                     e?;
-                    restore.push(match s {
-                        "SET GLOBAL enforce_gtid_consistency = 'WARN'" => {
-                            "SET GLOBAL enforce_gtid_consistency = 'ON'".to_string()
-                        }
-                        _ => s
-                            .replace("= 'OFF'", "= 'ON'")
-                            .replace("= 'OFF_PERMISSIVE'", "= 'ON'"),
-                    });
+                    restore.push(back.to_string());
                 }
                 let mut r = connect(&base).await?;
                 let mode = scalar(&mut r, "SELECT @@GLOBAL.gtid_mode").await?;
                 r.disconnect().await.ok();
                 ensure!(
-                    mode.as_deref() == Some("OFF"),
-                    "the reader's gtid_mode is {mode:?}"
+                    mode.as_deref() != Some("ON"),
+                    "the reader's gtid_mode is still {mode:?}: the pre-flight would accept it"
                 );
                 reader_dsn(&readers, seat, &db.name)
             };
@@ -1223,7 +1245,12 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
                 msg.contains("unset LAZYVIEW_READ_DSN"),
                 "the refusal does not name the operator's path: {msg}"
             );
-            if !maria {
+            if maria {
+                ensure!(
+                    msg.contains("MASTER_GTID_WAIT"),
+                    "the refusal does not name the wait it cannot run: {msg}"
+                );
+            } else {
                 ensure!(
                     msg.contains("gtid_mode") && msg.contains("must be ON"),
                     "the refusal does not name the GTID condition: {msg}"
@@ -1281,8 +1308,22 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                     return Ok(());
                 }
             };
-            if global_var(&base, "wsrep_on").await?.as_deref() != Some("1") {
-                ctx.skip("the reader is not a Galera member (the galera lane runs this case)");
+            // The provider, not `wsrep_on`: on PXC that variable is session-scoped only, and a
+            // member that has loaded a provider is a member whatever one session's copy says.
+            let wsrep = global_var(&base, "wsrep_provider").await?;
+            let version = {
+                let mut c = connect(&base).await?;
+                let v = scalar(&mut c, "SELECT @@VERSION_COMMENT")
+                    .await
+                    .unwrap_or(None);
+                c.disconnect().await.ok();
+                v
+            };
+            if wsrep.as_deref() != Some("1") {
+                ctx.skip(&format!(
+                    "the reader {base} is not a Galera member (@@wsrep_provider = {wsrep:?}, \
+                     server {version:?}): the galera lane runs this case"
+                ));
                 return Ok(());
             }
             let db = seat;

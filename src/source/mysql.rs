@@ -147,7 +147,12 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
             (),
         )
         .await
-        .context("the read endpoint cannot run WAIT_FOR_EXECUTED_GTID_SET")?;
+        .with_context(|| {
+            format!(
+                "the read endpoint cannot run WAIT_FOR_EXECUTED_GTID_SET (grants? GTIDs?) — a \
+                 reader whose wait does not run cannot be fenced exactly; unset {setting}"
+            )
+        })?;
     match r {
         Some(Some(_)) => {}
         Some(None) | None => bail!(
@@ -157,10 +162,7 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
     }
     // Galera family (PXC runs it too, §3.4): the session-causal guard must exist, and the set
     // must be cluster-continuous, or the timed wait means nothing across writers.
-    if var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_on AS CHAR)")
-        .await?
-        .as_deref()
-        == Some("1")
+    if is_wsrep_node(conn).await?
     {
         if var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
             .await?
@@ -183,7 +185,11 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
             );
         }
     }
-    // Group Replication: the member must be ONLINE, or reads stall the moment the guard is set.
+    // Group Replication: a member that is not ONLINE is refused — reads stall the moment the
+    // guard is set, and a RECOVERING member answers from behind. The member table decides, not the
+    // variable: `group_replication_consistency` exists on every MySQL 8.4 server whether or not the
+    // server ever joined a group, so a plain asynchronous replica (the replica lanes of #556) is not
+    // in a group and has nothing to be ONLINE for — its fence is the timed GTID wait, proven above.
     if var_opt(
         conn,
         "SELECT CAST(@@GLOBAL.group_replication_consistency AS CHAR)",
@@ -191,7 +197,7 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
     .await?
     .is_some()
     {
-        let online: Option<String> = conn
+        let state: Option<String> = conn
             .exec_first(
                 "SELECT CAST(member_state AS CHAR) FROM performance_schema.replication_group_members \
                  WHERE member_id = @@GLOBAL.server_uuid",
@@ -200,12 +206,13 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
             .await
             .context("the read endpoint is in a group but its membership is unreadable")?
             .flatten();
-        if online.as_deref() != Some("ONLINE") {
-            bail!(
-                "the read endpoint is refused: this Group Replication member is {} \
-                 (must be ONLINE)",
-                online.as_deref().unwrap_or("<absent>")
-            );
+        if let Some(state) = state {
+            if state != "ONLINE" {
+                bail!(
+                    "the read endpoint is refused: this Group Replication member is {state} \
+                     (must be ONLINE) — unset {setting} or bring the member ONLINE",
+                );
+            }
         }
     }
     Ok(())
@@ -227,6 +234,17 @@ pub(crate) async fn init_read_session(conn: &mut Conn, _ceil_s: u64) -> Result<(
             .await?;
     }
     Ok(())
+}
+
+/// Whether this server runs a wsrep provider (Galera: MariaDB's or Percona's). The provider is
+/// asked, not `wsrep_on`: on Percona XtraDB Cluster 8.4 that variable is session-scoped only, so
+/// `@@GLOBAL.wsrep_on` is an unknown system variable there and a check written on it silently never
+/// runs on the very flavor it is there for — the session-causal guard of `maria::init_read_session`
+/// included. A server that does not know the variable at all is not a wsrep node.
+pub(crate) async fn is_wsrep_node(conn: &mut Conn) -> Result<bool> {
+    Ok(var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_provider AS CHAR)")
+        .await?
+        .is_some_and(|p| p != "none"))
 }
 
 /// What the commit-order fence step concluded (see [`commit_order`]).
