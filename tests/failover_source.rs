@@ -18,7 +18,11 @@
 //!
 //! Rules this suite obeys: every view-against-source comparison happens **at convergence** (the
 //! writers stopped, the engine caught up, then compare — the owner's rule, through the shared
-//! bounded helpers in `tests/common`; no fixed sleeps, no fixed observation windows); no target
+//! bounded helpers in `tests/common`; no fixed sleeps, no fixed observation windows); a
+//! cross-server scenario pins that baseline on **both** sides of the switch — the old node must
+//! hold every view live (exact views, `ready`+`managed` state rows) before it goes, and the new
+//! node must have applied everything the old one committed before its metadata is read (a
+//! wsrep/GR member keeps draining its certified queue after the old primary leaves); no target
 //! transactions; neutral fixtures only (`entities`, `items`, `links` from `common::recovery`).
 //! Nothing here adds per-event cost to the engine (tests only), allocates on a hot path, or
 //! touches the copy set: `src/` is not modified.
@@ -302,6 +306,119 @@ fn assert_resumed_by_gtid(e: &EngineProc, who: &str) -> Result<()> {
         e.log_tail(30)
     );
     Ok(())
+}
+
+/// The state rows as the engine wrote them, one line each (`v_join@source=error/0`): a failure
+/// that refuses the switch quotes them, so the reader sees what the node itself believes about
+/// each view instead of only the harness's summary of it.
+async fn state_rows_dump(db: &Db) -> Result<String> {
+    let mut c = db.conn().await?;
+    let d = rows(
+        &mut c,
+        "SELECT CONCAT(`name`, '@', `target`, '=', `state`, '/', `managed`) \
+         FROM `_lazyview_state`",
+    )
+    .await?
+    .into_iter()
+    .filter_map(|r| r.first()?.clone())
+    .collect::<Vec<_>>()
+    .join(", ");
+    c.disconnect().await.ok();
+    Ok(d)
+}
+
+/// Pin the baseline **where the switch happens**, not only where it ends: the engine has just
+/// stopped at convergence on the node the run streamed from (writers stopped, it caught up), and
+/// that node itself must hold every view live — `ready` and `managed` in the state rows — with
+/// the views exact against their definitions. Without this a switch can run off a node that
+/// never had the view at all, and the resume's owed-build check then reports someone else's
+/// failure as the new node's debt (round 1's `views not live before the resume:
+/// [("v_join", "source")]` on the elected GR primary was a build the **old** primary had already
+/// lost to `ERROR 3098`, and the resumed node merely replicated the state rows that said so). A
+/// failure here names the node, quotes the state rows and the engine's own `WARN`/`ERROR` lines.
+async fn assert_live_before_switch(
+    e: &EngineProc,
+    db: &Db,
+    views: &[recovery::View],
+    who: &str,
+) -> Result<()> {
+    let owed = recovery::owed_first_builds(db, &recovery::specs(views)).await?;
+    ensure!(
+        owed.is_empty(),
+        "{who}: views not live on the node before the switch: {owed:?}; state rows [{}]; the \
+         engine's own complaints:\n{}",
+        state_rows_dump(db).await?,
+        e.log_tail(400)
+            .lines()
+            .filter(|l| l.contains("ERROR") || l.contains("WARN"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    recovery::assert_views_exact(db, views).await?;
+    Ok(())
+}
+
+/// The GTID state a server reports as executed: `@@GLOBAL.gtid_executed` on the MySQL family,
+/// `@@GLOBAL.gtid_binlog_state` on MariaDB, whitespace folded — the form every GTID wait here
+/// and in `promote` compares on.
+async fn executed_state(base_dsn: &str, maria: bool) -> Result<String> {
+    let mut c = connect(base_dsn).await?;
+    let st = if maria {
+        "SELECT @@GLOBAL.gtid_binlog_state"
+    } else {
+        "SELECT @@GLOBAL.gtid_executed"
+    };
+    let got = scalar(&mut c, st)
+        .await?
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("");
+    c.disconnect().await.ok();
+    ensure!(!got.is_empty(), "the server reports no executed GTID state via {st}");
+    Ok(got)
+}
+
+/// Wait (bounded, at the shared 50 ms beat, on the condition itself) until `node_dsn` has
+/// executed everything `want` lists. A wsrep/GR member keeps draining its certified queue after
+/// the old primary leaves, so reading the engine's metadata there before it has caught up reads
+/// history that predates the last build — and a "resumed with zero rebuilds" measured against
+/// that proves nothing. The same convergence rule `promote` already applies to the async pair,
+/// now on the member switch and the primary change too. A refused connection (an election under
+/// way, a member still joining) simply means "not yet".
+async fn wait_covers(node_dsn: &str, want: &str, maria: bool) -> Result<()> {
+    let dsn = node_dsn.to_string();
+    let want = want.to_string();
+    wait_until(
+        "the new node to have applied everything the old node committed",
+        T_NODE,
+        || {
+            let dsn = dsn.clone();
+            let want = want.clone();
+            async move {
+                let Ok(mut c) = connect(&dsn).await else {
+                    return Ok(false);
+                };
+                let (q, yes) = if maria {
+                    (format!("SELECT MASTER_GTID_WAIT('{want}', 1)"), "0")
+                } else {
+                    (
+                        format!("SELECT GTID_SUBSET('{want}', @@GLOBAL.gtid_executed)"),
+                        "1",
+                    )
+                };
+                let done = scalar(&mut c, &q)
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(yes);
+                c.disconnect().await.ok();
+                Ok(done)
+            }
+        },
+    )
+    .await
 }
 
 /// Start an engine on a node whose views are already live and prove it resumed without rebuilding
@@ -632,20 +749,7 @@ fn failover_crash_resume_gtid_anchor() {
 /// promotion here starts from), then cut it and make it writable — the promoted-replica analogue
 /// of RDS Multi-AZ: new `@@server_uuid`, its own binlog series, a continuous GTID set.
 async fn promote(writer_dsn: &str, reader_dsn: &str, maria: bool) -> Result<()> {
-    let mut cw = connect(writer_dsn).await?;
-    let st = if maria {
-        "SELECT @@GLOBAL.gtid_binlog_state"
-    } else {
-        "SELECT @@GLOBAL.gtid_executed"
-    };
-    let want = scalar(&mut cw, st)
-        .await?
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("");
-    ensure!(!want.is_empty(), "the writer reports no GTID state: {st}");
-    cw.disconnect().await.ok();
+    let want = executed_state(writer_dsn, maria).await?;
 
     let mut cr = connect(reader_dsn).await?;
     let waited = if maria {
@@ -759,6 +863,8 @@ fn failover_async_promote_and_resume() {
         let (id_a, cur_a) = status_row(&db).await?;
         ensure!(!id_a.is_empty(), "no server identity saved: {id_a:?}");
         assert_set_text(kind, &cur_a, "the writer's saved cursor")?;
+        // The pair is cut over only from a writer that genuinely held the views.
+        assert_live_before_switch(&e1, &db, &views, "the async pair's writer").await?;
 
         // ---- 1. promote the replica and resume on it --------------------------------------
         let b_base = dsn_with_db(&b_dsn, "lvtest");
@@ -926,6 +1032,10 @@ async fn member_switch(ctx: &Ctx, tag: &str, role: &str, kind: Kind) -> Result<(
     let (id_a, cur_a) = status_row(&db).await?;
     ensure!(!id_a.is_empty(), "no server identity saved: {id_a:?}");
     assert_set_text(kind, &cur_a, "node 1's saved cursor")?;
+    // Node 2 is asked to be the survivor only after node 1 is proven to have held the views
+    // (converged), and everything node 1 had committed is captured as the set node 2 must cover.
+    assert_live_before_switch(&e1, &db, &views, "member switch: node 1 before it goes").await?;
+    let want = executed_state(&ctx.server().base_dsn, kind.maria).await?;
 
     // Node 1 is gone — not frozen, not silenced: `SHUTDOWN`, and its container never comes back
     // (the compose services have `restart: "no"`; the runner tears the family down anyway). What
@@ -939,6 +1049,10 @@ async fn member_switch(ctx: &Ctx, tag: &str, role: &str, kind: Kind) -> Result<(
     let db_n = role_db(role, &n_dsn, &db.name);
     recovery::wait_table(&db_n, "items", T_NODE).await?;
     recovery::wait_table(&db_n, "_lazyview_status", T_NODE).await?;
+    // The survivor is still applying what the group certified while node 1 stood: read its
+    // metadata only after it covers node 1's committed state (a table-only wait would pass on a
+    // node that has not applied the last builds yet).
+    wait_covers(&dsn_with_db(&n_dsn, "lvtest"), &want, kind.maria).await?;
     let mut e2 = resume_no_rebuild(ctx, &db_n, &views, &format!("member switch to {role}")).await?;
     let (_, cur_n) = status_row(&db_n).await?;
     assert_set_text(kind, &cur_n, &format!("{role}'s saved cursor"))?;
@@ -1009,6 +1123,12 @@ fn failover_gr_primary_change() {
         e1.stop()?;
         let (_, cur_a) = status_row(&db).await?;
         assert_set_text(kind, &cur_a, "the primary's saved cursor")?;
+        // The election runs only from a primary that genuinely held the views, and everything it
+        // had committed is captured first: the survivor keeps applying the certified queue after
+        // the stop, so that is the set it must cover before its metadata is read.
+        assert_live_before_switch(&e1, &db, &views, "the primary before it leaves the group")
+            .await?;
+        let want = executed_state(&ctx.server().base_dsn, false).await?;
 
         let mut c1 = db.conn().await?;
         exec(&mut c1, "STOP GROUP_REPLICATION").await?;
@@ -1046,6 +1166,9 @@ fn failover_gr_primary_change() {
         let db_n = role_db(&name, &dsn, &db.name);
         recovery::wait_table(&db_n, "items", T_NODE).await?;
         recovery::wait_table(&db_n, "_lazyview_status", T_NODE).await?;
+        // The new primary is still draining its certified queue: read its metadata only once it
+        // covers everything the old primary had committed.
+        wait_covers(&dsn_with_db(&dsn, "lvtest"), &want, false).await?;
         // The group uuid is what makes a primary change a non-event, so the resume must be the
         // GTID one; a file/pos resume on the new primary would prove nothing.
         let mut e2 =
