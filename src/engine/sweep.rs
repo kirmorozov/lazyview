@@ -109,6 +109,10 @@ pub(super) struct Sweep {
     failed: Vec<(String, anyhow::Error)>,
     /// What the sweep has applied, for the line that closes it.
     chunks: u64,
+    /// The most view rows one of its chunks held at once (R-02's observable, and the number
+    /// `/stats` reports as the view's `sweep_max_chunk_rows`): the source rows of its biggest
+    /// source chunk, or the old rows of its biggest vanished-unit delete.
+    max_chunk_rows: u64,
     source_units: usize,
     target_units: usize,
 }
@@ -198,6 +202,7 @@ impl Sweep {
             driver: Some(driver),
             failed: Vec::new(),
             chunks: 0,
+            max_chunk_rows: 0,
             source_units: 0,
             target_units: 0,
         }
@@ -350,6 +355,7 @@ impl Engine {
                         })
                         .await?;
                     work.source_queries += 1;
+                    sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
                     // Converted once for the chunk and shared by every target of it (PR A).
                     let new = mv::prepare(layout, rows);
                     for t in targets {
@@ -404,6 +410,7 @@ impl Engine {
                                     .await
                                 })
                                 .await?;
+                            sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
                             let new = mv::prepare(layout, rows);
                             match self
                                 .apply_target(&target, table, layout, Some(&chunk), &new)
@@ -422,7 +429,12 @@ impl Engine {
                             .apply_target(&target, table, layout, Some(&del), &empty)
                             .await
                         {
-                            Ok(a) => work.rows.applied(&a),
+                            Ok(a) => {
+                                // The chunk's old rows are what this chunk held: the diff against
+                                // the empty `Prepared` deletes every one of them.
+                                sweep.max_chunk_rows = sweep.max_chunk_rows.max(a.deleted);
+                                work.rows.applied(&a)
+                            }
                             Err(e) => sweep.failed.push((target.clone(), e)),
                         }
                     }
@@ -442,10 +454,18 @@ impl Engine {
             view = %plan.name,
             table,
             chunks = sweep.chunks,
+            max_chunk_rows = sweep.max_chunk_rows,
             source_units = sweep.source_units,
             target_units = sweep.target_units,
             "whole-view refresh: swept the view in chunks, nothing held",
         );
+        // The operator's proof of the bound (R-02): this sweep is ONE whole-view refresh, with
+        // its chunk count and its peak chunk in `/stats` (`whole_view_sweeps`, `sweep_chunks`,
+        // `sweep_max_chunk_rows`). Called once here, at the completion, never per chunk and never
+        // per binlog event.
+        self.slots[i]
+            .stats
+            .swept(sweep.chunks, sweep.max_chunk_rows);
         failed.extend(std::mem::take(&mut sweep.failed));
         drop(sweep);
         Metrics::add(&self.metrics.units_refreshed, 1);

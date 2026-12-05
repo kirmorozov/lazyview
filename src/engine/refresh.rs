@@ -866,6 +866,12 @@ impl Engine {
                 .await?;
             let out = run_pending(self.sup.as_ref().expect("supervised"), &mut p).await;
             self.metrics.beat();
+            // The supervisor's whole-view sweep reports itself in the view's stats once, at the
+            // end of the run (R-02): the run knows it walked the two unit cursors (`swept`), and
+            // its chunk count and peak chunk are the operator's bound. One call per whole refresh.
+            if let Some(o) = out.as_ref().ok().filter(|o| o.swept) {
+                self.slots[i].stats.swept(o.chunks as u64, o.max_chunk_rows);
+            }
             return finish_refresh(dirty, p, out);
         }
         let mut failed: Vec<(String, anyhow::Error)> = Vec::new();

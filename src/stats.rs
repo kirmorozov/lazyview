@@ -9,6 +9,12 @@
 //! incremental view is never rebuilt because rows changed, so `whole_view_refreshes` > 0 there
 //! is the storm alarm.
 //!
+//! A whole-view refresh that walked the view a unit chunk at a time (the sweep of
+//! `src/engine/sweep.rs`, R-02) is not a rebuild and is not counted by that alarm: it is one
+//! `whole_view_sweeps`, with `sweep_chunks` the chunks it wrote and `sweep_max_chunk_rows` the
+//! most view rows any ONE of them held at once — the proof that its memory is bounded by the
+//! batch and not by the size of the view.
+//!
 //! Accounting: every mark either finds its id pending (`ids_absorbed`) or adds it to the buffer,
 //! from which it is refreshed once (`entities_updated`) or still waits (`ids_pending`), so
 //! `ids_marked = ids_absorbed + entities_updated + ids_pending` after every flush. A whole-view
@@ -179,6 +185,15 @@ pub struct Flush {
     work: Work,
     builds: u64,
     whole: u64,
+    /// Whole-view refreshes that ran as a sweep (R-02, `src/engine/sweep.rs`): ONE per completed
+    /// sweep, never per chunk (see [`Flush::swept`]). Deliberately separate from `whole`, which
+    /// is the rebuild alarm (`assert_no_rebuilds`, `scripts/stats-check.sh`): a sweep is a
+    /// refresh of the view in chunks, which an incremental view is allowed to need.
+    sweeps: u64,
+    /// Unit chunks those sweeps wrote, summed over them.
+    sweep_chunks: u64,
+    /// The largest chunk of view rows any one sweep of this flush held at once (0: no sweep).
+    sweep_max_chunk_rows: u64,
     last_whole: Option<(&'static str, u64)>,
     last_refresh_unix: u64,
 }
@@ -210,6 +225,18 @@ impl Flush {
         } else {
             self.builds += 1;
         }
+    }
+
+    /// The view's whole-view refresh ran as a sweep (R-02, see `src/engine/sweep.rs`): it wrote
+    /// `chunks` unit chunks, the largest of which held `max_chunk_rows` view rows at once.
+    ///
+    /// Called ONCE per completed sweep, where the sweep knows its totals — never per chunk (the
+    /// sweep is one refresh of the view, not one per chunk) and never per binlog event. The cost
+    /// is three integers on the slot's flush, folded once per flush like every other counter.
+    pub fn swept(&mut self, chunks: u64, max_chunk_rows: u64) {
+        self.sweeps += 1;
+        self.sweep_chunks += chunks;
+        self.sweep_max_chunk_rows = self.sweep_max_chunk_rows.max(max_chunk_rows);
     }
 
     /// `ids` pending ids handed to the live version's buffer by a build, `absorbed` of them
@@ -352,6 +379,9 @@ struct ViewStats {
     work: Work,
     builds: u64,
     whole: u64,
+    sweeps: u64,
+    sweep_chunks: u64,
+    sweep_max_chunk_rows: u64,
     last_whole: Option<(&'static str, u64)>,
     last_refresh_unix: u64,
     /// Consecutive failed refreshes, as the engine last reported them (a successful refresh
@@ -397,6 +427,11 @@ impl ViewStats {
         self.work.add(&flush.work);
         self.builds += flush.builds;
         self.whole += flush.whole;
+        self.sweeps += flush.sweeps;
+        self.sweep_chunks += flush.sweep_chunks;
+        // A peak, not a tally: the largest chunk any sweep of this view ever held is the number
+        // an operator checks against the batch (`sweep_max_chunk_rows` never shrinks).
+        self.sweep_max_chunk_rows = self.sweep_max_chunk_rows.max(flush.sweep_max_chunk_rows);
         if flush.last_whole.is_some() {
             self.last_whole = flush.last_whole;
         }
@@ -428,6 +463,9 @@ impl ViewStats {
             rows_deleted: r.deleted,
             rows_unchanged: r.unchanged,
             whole_view_refreshes: self.whole,
+            whole_view_sweeps: self.sweeps,
+            sweep_chunks: self.sweep_chunks,
+            sweep_max_chunk_rows: self.sweep_max_chunk_rows,
             last_whole_view_refresh: self.last_whole.map(|(why, at)| (why.to_string(), at)),
             builds: self.builds,
             source_queries: self.work.source_queries,
@@ -501,6 +539,20 @@ macro_rules! view_snapshot_fields {
                 series ("rows_unchanged", "View rows compared and found unchanged.", true);
             whole_view_refreshes: u64, json "whole_view_refreshes",
                 series ("whole_view_refreshes", "Rebuilds of the whole view that replaced a live version.", true);
+            /// Whole-view refreshes that walked the view a unit chunk at a time (R-02): one per
+            /// sweep, never one per chunk. A sweep is a refresh, not a rebuild, so it is counted
+            /// here and not in `whole_view_refreshes`, whose non-zero value on an incremental view
+            /// is the storm alarm (`assert_no_rebuilds`, `scripts/stats-check.sh`).
+            whole_view_sweeps: u64, json "whole_view_sweeps",
+                series ("whole_view_sweeps", "Whole-view refreshes that swept the view in unit chunks.", true);
+            /// Unit chunks those sweeps wrote, summed (the batch the view was swept at shows in
+            /// this over `whole_view_sweeps`).
+            sweep_chunks: u64, json "sweep_chunks",
+                series ("sweep_chunks", "Unit chunks the view's whole-view sweeps wrote.", true);
+            /// The largest chunk of view rows one sweep chunk held at once: the memory bound of a
+            /// whole-view refresh, which is the batch and never the view (R-02).
+            sweep_max_chunk_rows: u64, json "sweep_max_chunk_rows",
+                series ("sweep_max_chunk_rows", "Most view rows a whole-view sweep held for one chunk.", false);
             /// Reason and unix time of the last whole-view refresh.
             last_whole_view_refresh: Option<(String, u64)>, json "last_whole_view_refresh",
                 object ("reason", "unix");

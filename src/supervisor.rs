@@ -22,7 +22,7 @@
 //! threads, idle pooled connections closed after [`INACTIVE_TTL`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -726,6 +726,14 @@ pub struct Outcome {
     pub failed: Vec<(String, anyhow::Error)>,
     /// Ops started (chunks read).
     pub chunks: usize,
+    /// The most view rows one op of this run held at once: the source rows of its biggest chunk
+    /// (R-02's observable). For a sweep this is the batch, never the view; the single whole read
+    /// the sweep replaced reports the whole view here, which is exactly why it is the blocker.
+    pub max_chunk_rows: u64,
+    /// Whether this run was the whole-view sweep of [`Supervisor::run_sweep`] (the two unit
+    /// cursors) rather than the single read. The engine counts a sweep once in
+    /// `whole_view_sweeps` (`src/stats.rs`) from this flag, never per chunk.
+    pub swept: bool,
     /// View rows written per kind, over every target.
     pub rows: crate::stats::Rows,
 }
@@ -742,12 +750,24 @@ struct Run {
     /// One write op at a time per target (tables without a unit index).
     serial: Option<HashMap<String, Arc<Semaphore>>>,
     writes: AtomicUsize,
+    /// The most view rows any one chunk op of this run held at once (R-02's observable,
+    /// [`Outcome::max_chunk_rows`]): one relaxed max per chunk op, no lock, nothing per event.
+    chunk_rows: AtomicU64,
     /// Rows written (one lock per chunk and target).
     rows: Mutex<crate::stats::Rows>,
     /// The leadership gate every write op of this run passes (review A-06 condition 3): shared by
     /// the whole run, so a takeover that lands in the middle of a refresh stops the write ops this
     /// run has not issued yet.
     gate: Arc<dyn LeaderGate>,
+}
+
+impl Run {
+    /// Records that one chunk op of this run held `n` view rows at once. One relaxed atomic max
+    /// per chunk op (a chunk of the view, never the view), so the run's peak is observable in
+    /// [`Outcome::max_chunk_rows`] without a lock on the hot path.
+    fn note_chunk_rows(&self, n: usize) {
+        self.chunk_rows.fetch_max(n as u64, Ordering::Relaxed);
+    }
 }
 
 /// The pools and limits of the refresh supervisor.
@@ -922,6 +942,7 @@ impl Supervisor {
             failed: Mutex::new(BTreeMap::new()),
             serial,
             writes: AtomicUsize::new(0),
+            chunk_rows: AtomicU64::new(0),
             rows: Mutex::new(Default::default()),
             gate: self.gate.clone(),
         });
@@ -990,6 +1011,8 @@ impl Supervisor {
         Ok(Outcome {
             failed: failed.into_iter().collect(),
             chunks,
+            max_chunk_rows: run.chunk_rows.load(Ordering::Relaxed),
+            swept: false,
             rows,
         })
     }
@@ -1176,6 +1199,8 @@ impl Supervisor {
         Ok(Outcome {
             failed: failed.into_iter().collect(),
             chunks,
+            max_chunk_rows: run.chunk_rows.load(Ordering::Relaxed),
+            swept: true,
             rows,
         })
     }
@@ -1478,6 +1503,7 @@ async fn read_chunk(
 /// reaches the target through [`write_op`] directly.
 async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Value>>) -> Result<()> {
     let job = &run.job;
+    run.note_chunk_rows(rows.len());
     let _held = run.budget.hold(rows.len(), &run.metrics);
     let prepared = if rows.len() >= OFFLOAD_ROWS {
         let layout = job.layout.clone();
@@ -1582,7 +1608,12 @@ async fn vanished_op(
             }
             let chunk = Some(mv::keys_chunk(&keys));
             match write_op(&run, t, &chunk, &empty).await {
-                Ok(a) => metrics::lock(&run.rows).applied(&a),
+                Ok(a) => {
+                    // What this op held is the chunk's OLD rows: the diff against the empty
+                    // `Prepared` deletes every one of them, so `deleted` is their count.
+                    run.note_chunk_rows(a.deleted as usize);
+                    metrics::lock(&run.rows).applied(&a)
+                }
                 Err(e) => {
                     metrics::lock(&run.failed).entry(name).or_insert(e);
                 }
