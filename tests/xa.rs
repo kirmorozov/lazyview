@@ -223,3 +223,313 @@ fn xa_commit_prepared_before_start() {
         Ok(())
     });
 }
+
+/// One bound, one test: the rows an unresolved XA transaction keeps for a table its views DO read
+/// (review R-01: the buffer that had no bound at all). `LAZYVIEW_TEST_XA_HOLD_BYTES=32 KiB`, where
+/// the derived budget is 256 MiB, and one transaction writing ~1 MiB of row images to `items`:
+/// thirty times its budget. The bound must act (rows refused, the `xa_bytes_held` gauge held at the
+/// budget plus at most one rows event), the repair must be a whole-view REFRESH (the view is exact
+/// against the source after the commit, and it took no build and no rebuild-kind whole refresh), and
+/// the shared binlog reader must never have waited (`binlog_backpressure` unmoved: a prepared
+/// transaction is nobody's reason to pause the instance).
+#[test]
+fn xa_rows_beyond_the_budget_are_shed_and_refresh_the_views() {
+    scenario("xa_hold_over_budget", |ctx| async move {
+        const BUDGET: u64 = 32 * 1024;
+        let specs = vec![ViewSpec::new(
+            "v_items",
+            Kind::Incremental,
+            "SELECT id, grp, qty FROM items",
+        )];
+        let (db, mut eng) = setup_views(
+            &ctx,
+            "xa_hold_over",
+            &[
+                "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(16) NOT NULL, qty INT NOT NULL)",
+                "INSERT INTO items VALUES (1, 'seed', 1)",
+            ],
+            &specs,
+            &[("LAZYVIEW_TEST_XA_HOLD_BYTES", "32768")],
+        )
+        .await?;
+        let mut c = db.conn().await?;
+        // ~1 MiB of row images in one prepared transaction, in statements of 200 rows: each event
+        // is a few KiB, far under the 64 KiB the assertion below allows as "one more event".
+        let mut body = vec!["XA START 'over'".to_string()];
+        for chunk in 0..25 {
+            let rows: Vec<String> = (0..200)
+                .map(|i| {
+                    let id = chunk * 200 + i + 10;
+                    format!("({id}, 'grp_{id}', {id})")
+                })
+                .collect();
+            body.push(format!("INSERT INTO items VALUES {}", rows.join(",")));
+        }
+        body.push("XA END 'over'".to_string());
+        body.push("XA PREPARE 'over'".to_string());
+        let before = eng.snapshot();
+        let stats0 = eng.stats_of(&db, "v_items")?;
+        let stmts: Vec<&str> = body.iter().map(String::as_str).collect();
+        exec_all(&mut c, &stmts).await?;
+        // The bound acted: the rows of the routed table were refused once the kept bytes were full.
+        let m = eng.metrics.clone();
+        wait_until(
+            "the XA byte bound to refuse the rows of the routed table",
+            std::time::Duration::from_secs(60),
+            || {
+                let m = m.clone();
+                async move { Ok(m.snapshot().xa_rows_dropped >= 1) }
+            },
+        )
+        .await?;
+        // And the buffer it keeps stayed at its budget: at least half of it was used (so the check
+        // above is the cap acting and not a buffer that never filled), and nothing above the budget
+        // plus one rows event was ever retained.
+        wait_until(
+            "the xa_bytes_held gauge to settle at the budget",
+            std::time::Duration::from_secs(60),
+            || {
+                let m = m.clone();
+                async move {
+                    let held = lazyview::Metrics::get(&m.gauges.xa_bytes_held);
+                    Ok(held > BUDGET / 2 && held <= BUDGET + 64 * 1024)
+                }
+            },
+        )
+        .await?;
+        let held = lazyview::Metrics::get(&m.gauges.xa_bytes_held);
+        ctx.log(format!(
+            "prepared over budget: {held} B kept against a {BUDGET} B budget ({} rows events \
+             refused), reader pauses so far {}",
+            m.snapshot().xa_rows_dropped,
+            m.snapshot().binlog_backpressure
+        ));
+        // Nothing of the prepared transaction is visible yet.
+        verify(&ctx, &mut eng, &db, &specs, "XA prepared over budget").await?;
+        exec_all(&mut c, &["XA COMMIT 'over'"]).await?;
+        // The repair is a read of the source, so wait for the refresh that the shed owed to start
+        // (the same order the chaos F6 test uses), and only then compare the view with the source.
+        let sq0 = stats0.source_queries;
+        wait_until(
+            "v_items to read the source for the rows the bound gave up",
+            std::time::Duration::from_secs(60),
+            || {
+                let e = &eng;
+                let d = &db;
+                async move { Ok(e.stats_of(d, "v_items")?.source_queries > sq0) }
+            },
+        )
+        .await?;
+        // The repair: exact against the source, and a refresh rather than a rebuild.
+        verify(&ctx, &mut eng, &db, &specs, "XA committed after the shed").await?;
+        eng.check_alive()?;
+        let d = eng.snapshot().since(&before);
+        ensure!(d.xa_rows_dropped >= 1, "the bound never refused a row");
+        ensure!(
+            d.binlog_backpressure == 0,
+            "the XA bound paused the shared binlog reader {} time(s): a prepared transaction is \
+             nobody's reason to stall the instance",
+            d.binlog_backpressure
+        );
+        let vs = eng.stats_of(&db, "v_items")?;
+        ensure!(
+            vs.builds == stats0.builds && vs.whole_view_refreshes == stats0.whole_view_refreshes,
+            "the shed rows were paid for with a rebuild of an incremental view (builds {} -> {}, \
+             whole refreshes {} -> {})",
+            stats0.builds,
+            vs.builds,
+            stats0.whole_view_refreshes,
+            vs.whole_view_refreshes
+        );
+        ensure!(
+            vs.source_queries > stats0.source_queries,
+            "the view took no whole-view refresh of the source after its rows were shed \
+             (source_queries {} -> {}): the shed was never paid for",
+            stats0.source_queries,
+            vs.source_queries
+        );
+        eng.stop().await?;
+        Ok(())
+    });
+}
+
+/// The other arm of the same bound: rows that WERE kept for a prepared transaction and outlived
+/// `LAZYVIEW_XA_HOLD_WAIT_MS` while the budget stayed full are given up (`Engine::shed_aged_xa_rows`
+/// → `xa_txn_shed`), and what they free is what the next transaction keeps. `items` is written by
+/// two prepared transactions that together pass the 64 KiB budget; after the older one is shed, a
+/// third transaction's rows of `links` are kept — the proof is that `v_links` needs no read of the
+/// source to be exact after its commit, while `v_items`, whose kept rows were given up, does.
+#[test]
+fn xa_prepared_rows_outliving_the_hold_are_shed() {
+    scenario("xa_hold_aged_shed", |ctx| async move {
+        const BUDGET: u64 = 64 * 1024;
+        let specs = vec![
+            ViewSpec::new(
+                "v_items",
+                Kind::Incremental,
+                "SELECT id, grp, qty FROM items",
+            ),
+            ViewSpec::new(
+                "v_links",
+                Kind::Incremental,
+                "SELECT id, item_id, tag FROM links",
+            ),
+        ];
+        let (db, mut eng) = setup_views(
+            &ctx,
+            "xa_hold_aged",
+            &[
+                "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(16) NOT NULL, qty INT NOT NULL)",
+                "CREATE TABLE links (id INT PRIMARY KEY, item_id INT NOT NULL, tag VARCHAR(16) NOT NULL)",
+                "INSERT INTO items VALUES (1, 'seed', 1)",
+            ],
+            &specs,
+            &[
+                ("LAZYVIEW_TEST_XA_HOLD_BYTES", "65536"),
+                ("LAZYVIEW_XA_HOLD_WAIT_MS", "250"),
+            ],
+        )
+        .await?;
+        // One session per prepared transaction: MariaDB refuses a second `XA START` on a session
+        // that has one PREPARED (MySQL detaches it), and three participants of a two-phase commit is
+        // the shape this bound is about anyway.
+        let mut c = db.conn().await?;
+        let mut c2 = db.conn().await?;
+        let mut c3 = db.conn().await?;
+        let insert = |first: i64, n: i64, table: &str| -> Vec<String> {
+            (0..n)
+                .map(|k| {
+                    let id = first + k;
+                    if table == "items" {
+                        format!("INSERT INTO items VALUES ({id}, 'grp_{id}', {id})")
+                    } else {
+                        format!("INSERT INTO links VALUES ({id}, {id}, 'tag_{id}')")
+                    }
+                })
+                .collect()
+        };
+        let before = eng.snapshot();
+        let items0 = eng.stats_of(&db, "v_items")?;
+        let links0 = eng.stats_of(&db, "v_links")?;
+        // The two prepared transactions together pass the budget: the first one's rows are all kept
+        // (it is written while there is room), the second fills the rest and is refused past it.
+        let mut first = vec!["XA START 'aged'".to_string()];
+        first.extend(insert(10, 400, "items"));
+        first.extend(["XA END 'aged'".to_string(), "XA PREPARE 'aged'".to_string()]);
+        let stmts: Vec<&str> = first.iter().map(String::as_str).collect();
+        exec_all(&mut c2, &stmts).await?;
+        let mut second = vec!["XA START 'fill'".to_string()];
+        second.extend(insert(10_000, 3_000, "items"));
+        second.extend(["XA END 'fill'".to_string(), "XA PREPARE 'fill'".to_string()]);
+        let stmts: Vec<&str> = second.iter().map(String::as_str).collect();
+        exec_all(&mut c3, &stmts).await?;
+        // The held bytes are at the budget, and the older prepared transaction is past its deadline:
+        // the bound takes its rows back (it is the party that may never return).
+        let m = eng.metrics.clone();
+        wait_until(
+            "the aged prepared transaction's kept rows to be shed",
+            std::time::Duration::from_secs(60),
+            || {
+                let m = m.clone();
+                async move { Ok(m.snapshot().xa_txn_shed >= 1) }
+            },
+        )
+        .await?;
+        let shed_at = lazyview::Metrics::get(&m.gauges.xa_bytes_held);
+        // The room that came back is what the next transaction keeps: 100 small rows of another
+        // table, which fit the space the shed freed.
+        // And the room that came back is what the next transaction keeps: wait until the hold is
+        // materially below its budget (the tick takes back the next aged transaction's rows on the
+        // same rule), so this one arrives where there is room and must be served from its own rows.
+        wait_until(
+            "the freed room to be reusable",
+            std::time::Duration::from_secs(60),
+            || {
+                let m = m.clone();
+                async move { Ok(lazyview::Metrics::get(&m.gauges.xa_bytes_held) <= BUDGET / 2) }
+            },
+        )
+        .await?;
+        let mut third = vec!["XA START 'fresh'".to_string()];
+        third.extend(insert(500_000, 100, "links"));
+        third.extend([
+            "XA END 'fresh'".to_string(),
+            "XA PREPARE 'fresh'".to_string(),
+        ]);
+        let stmts: Vec<&str> = third.iter().map(String::as_str).collect();
+        exec_all(&mut c, &stmts).await?;
+        verify(&ctx, &mut eng, &db, &specs, "three prepared XAs, one shed").await?;
+        // The preparing sessions go away first, and the commits come from another session: that is
+        // the shape a two-phase coordinator leaves behind (a prepared branch whose session is gone),
+        // and the one both servers resolve.
+        c.disconnect().await.ok();
+        c2.disconnect().await.ok();
+        c3.disconnect().await.ok();
+        let mut c4 = db.conn().await?;
+        for xid in ["aged", "fill", "fresh"] {
+            exec_all(&mut c4, &[&format!("XA COMMIT '{xid}'")]).await?;
+        }
+        let sq0 = items0.source_queries;
+        wait_until(
+            "v_items to read the source for the rows it had to give up",
+            std::time::Duration::from_secs(60),
+            || {
+                let e = &eng;
+                let d = &db;
+                async move { Ok(e.stats_of(d, "v_items")?.source_queries > sq0) }
+            },
+        )
+        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "all three committed").await?;
+        eng.check_alive()?;
+        let d = eng.snapshot().since(&before);
+        ensure!(
+            d.xa_txn_shed >= 1 && d.xa_rows_dropped >= 1,
+            "the aged shed never happened (xa_txn_shed {}, xa_rows_dropped {})",
+            d.xa_txn_shed,
+            d.xa_rows_dropped
+        );
+        ensure!(
+            d.binlog_backpressure == 0,
+            "the XA bound paused the shared binlog reader {} time(s)",
+            d.binlog_backpressure
+        );
+        let items = eng.stats_of(&db, "v_items")?;
+        ensure!(
+            items.builds == items0.builds
+                && items.whole_view_refreshes == items0.whole_view_refreshes,
+            "the shed rows were paid for with a rebuild of an incremental view (builds {} -> {}, \
+             whole refreshes {} -> {})",
+            items0.builds,
+            items.builds,
+            items0.whole_view_refreshes,
+            items.whole_view_refreshes
+        );
+        ensure!(
+            items.source_queries > items0.source_queries,
+            "v_items took no whole-view refresh although its kept rows were shed \
+             (source_queries {} -> {})",
+            items0.source_queries,
+            items.source_queries
+        );
+        let links = eng.stats_of(&db, "v_links")?;
+        ensure!(
+            links.builds == links0.builds
+                && links.whole_view_refreshes == links0.whole_view_refreshes,
+            "the XA bound cost an incremental view a build or a rebuild-kind whole refresh \
+             (v_links: builds {} -> {}, whole refreshes {} -> {})",
+            links0.builds,
+            links.builds,
+            links0.whole_view_refreshes,
+            links.whole_view_refreshes
+        );
+        ctx.log(format!(
+            "aged shed: {shed_at} B held at the shed against a {BUDGET} B budget, {} row image(s) \
+             given up over {} prepared transaction(s); v_items refreshed from the source, v_links \
+             served from its kept rows",
+            d.xa_rows_dropped, d.xa_txn_shed,
+        ));
+        eng.stop().await?;
+        Ok(())
+    });
+}
