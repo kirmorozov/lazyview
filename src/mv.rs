@@ -1239,21 +1239,33 @@ fn unit_types(layout: &Layout) -> Vec<String> {
         .collect()
 }
 
-/// `SELECT DISTINCT <cols> FROM <from> [WHERE <where> [AND <extra>]] [GROUP BY <group>]
-/// [HAVING <having>] ORDER BY <cols>`: the shape a units cursor streams and the existence read of
-/// [`vanished`] asks. The order is by the projected expressions, which `SELECT DISTINCT` requires
-/// of an ORDER BY item; it costs the server nothing when the units are an index's columns, because
-/// the loose index scan answers the DISTINCT and the order in one pass. `extra` is a predicate
-/// over the same FROM clause AND-ed onto the plan's own `WHERE` (the chunk filter).
+/// `SELECT [DISTINCT] <cols>[, <alias_items>] FROM <from> [WHERE <where> [AND <extra>]]
+/// [GROUP BY <group>] [HAVING <having>] ORDER BY <cols>`: the shape a units cursor streams and the
+/// existence read of [`vanished`] asks. The order is by the unit expressions, which `SELECT DISTINCT`
+/// requires of an ORDER BY item; it costs the server nothing when the units are an index's columns,
+/// because the loose index scan answers the DISTINCT and the order in one pass. `extra` is a
+/// predicate over the same FROM clause AND-ed onto the plan's own `WHERE` (the chunk filter).
+///
+/// `alias_items` are the plan's own projection items, carried so its `GROUP BY` and `HAVING` still
+/// resolve (see [`units_alias_items`]); they are never ordered by. Where there are any, the
+/// `GROUP BY` is what folds the rows into units, so `DISTINCT` goes: it would otherwise refuse a
+/// TEXT or JSON view column, and it is the unit columns alone that the cursor reads by position.
 fn distinct_units_sql(
     cols: &[String],
+    alias_items: &[String],
     from: &str,
     where_sql: Option<&str>,
     group_sql: Option<&str>,
     having_sql: Option<&str>,
     extra: Option<&str>,
 ) -> String {
-    let mut sql = format!("SELECT DISTINCT {} FROM {}", cols.join(", "), from);
+    let mut sql = if alias_items.is_empty() {
+        format!("SELECT DISTINCT {} FROM {}", cols.join(", "), from)
+    } else {
+        let mut items = cols.to_vec();
+        items.extend_from_slice(alias_items);
+        format!("SELECT {} FROM {}", items.join(", "), from)
+    };
     match (where_sql, extra) {
         (Some(w), Some(e)) => sql.push_str(&format!(" WHERE ({w}) AND ({e})")),
         (Some(w), None) => sql.push_str(&format!(" WHERE {w}")),
@@ -1273,6 +1285,23 @@ fn distinct_units_sql(
     sql
 }
 
+/// The plan's own projection items to carry into a units statement, so the aliases its `GROUP BY`
+/// and `HAVING` were written against still mean something: a units statement projects the unit
+/// expressions only, and a definition that groups by a select alias (`SELECT status AS st, COUNT(*)
+/// AS n FROM orders GROUP BY st`) then names a column the server has never heard of — MariaDB and
+/// MySQL both answer `ERROR 1054 (42S22): Unknown column 'st' in 'GROUP BY'`, and the whole refresh
+/// of that view would retry the same failing statement forever. Only a grouped plan needs the
+/// carries, and only a grouped plan can afford them: its `GROUP BY` is what yields one row per unit,
+/// so the view's own aggregates ride along without adding a unit to the cursor's list. Every other
+/// plan (a filter, a window) keeps the bare unit projection and the `DISTINCT` that folds it.
+fn units_alias_items(plan: &ViewPlan) -> &[String] {
+    if plan.group_sql.is_some() {
+        &plan.projection
+    } else {
+        &[]
+    }
+}
+
 /// The statement of [`source_units`]: the plan's own unit expressions over its own FROM clause,
 /// with the plan's `WHERE`, `GROUP BY` and `HAVING`. That is all it is: the cursor answers "which
 /// units are there", the per-unit chunk reads do the work, so refreshing a whole view is a
@@ -1283,6 +1312,7 @@ fn units_sql(plan: &ViewPlan, layout: &Layout) -> Result<(String, Vec<UnitRead>)
     Ok((
         distinct_units_sql(
             &cols,
+            units_alias_items(plan),
             &plan.from_sql,
             plan.where_sql.as_deref(),
             plan.group_sql.as_deref(),
@@ -1521,8 +1551,10 @@ pub enum Vanished {
 
 /// Which units of one target chunk the source no longer has: ONE read of the source, the shape of
 /// [`units_sql`] with the chunk's filter AND-ed onto the plan's `WHERE` — the keys only, never a
-/// view row (`SELECT DISTINCT` of the unit expressions, so at most `chunk` rows come back, and the
-/// loose index scan answers it as an index lookup per unit). `fresh`: see [`read_source`].
+/// view row (the unit expressions lead the projection, so at most `chunk` rows come back and the
+/// loose index scan answers it as an index lookup per unit; a grouped plan's own items ride along
+/// at the end, where the read never looks, only to keep its `GROUP BY` aliases defined).
+/// `fresh`: see [`read_source`].
 ///
 /// This is the pass that makes the target's cursor safe to delete from: the units the source still
 /// answers for are left to their own chunk refresh, and only the units it is silent about are
@@ -1573,6 +1605,7 @@ pub async fn vanished(
     let (filter, params) = chunk.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
     let sql = distinct_units_sql(
         &cols,
+        units_alias_items(plan),
         &plan.from_sql,
         plan.where_sql.as_deref(),
         plan.group_sql.as_deref(),
@@ -3406,12 +3439,62 @@ mod tests {
         );
         let (sql, read) = units_sql(&p, &l).unwrap();
         assert_eq!(read, vec![UnitRead::Raw]);
+        // The unit columns lead — the cursor reads them by position — and the plan's own items ride
+        // along, so a `GROUP BY` or `HAVING` that names one of their aliases still resolves. The
+        // `GROUP BY` is what folds the rows into units, so no `DISTINCT` is needed to order by.
         assert!(
-            sql.starts_with(&format!("SELECT DISTINCT {} FROM", p.unit_exprs[0])),
+            sql.starts_with(&format!(
+                "SELECT {}, {}, {} FROM",
+                p.unit_exprs[0], p.projection[0], p.projection[1]
+            )),
             "{sql}"
         );
         assert!(sql.contains("GROUP BY"), "{sql}");
         assert!(sql.contains("HAVING COUNT(*) > 2"), "{sql}");
+        assert!(
+            sql.ends_with(&format!(" ORDER BY {}", p.unit_exprs[0])),
+            "{sql}"
+        );
+    }
+
+    /// A definition that groups by one of its own select aliases (`… AS k … GROUP BY k`) is a shape
+    /// the units statement must still answer: the alias is only defined by the projection that
+    /// declared it, so a units statement of the unit expressions alone leaves the server answering
+    /// `ERROR 1054 (42S22): Unknown column 'k' in 'GROUP BY'` — and a whole refresh that fails that
+    /// way retries a statement that can never work, so the view never catches up (the red of #555).
+    #[test]
+    fn the_units_statement_defines_the_aliases_its_group_by_names() {
+        let p = ev_plan("CREATE VIEW v AS SELECT g AS k, COUNT(*) AS n FROM ev GROUP BY k");
+        assert!(p.is_incremental(), "{:?}", p.mode);
+        assert!(p.having_sql.is_none(), "{:?}", p.having_sql);
+        let l = layout(
+            vec![
+                col("k", "int", "int", None),
+                col("n", "bigint", "bigint", None),
+            ],
+            2,
+            vec![0],
+            true,
+        );
+        let (sql, read) = units_sql(&p, &l).unwrap();
+        assert_eq!(read, vec![UnitRead::Raw]);
+        // (The definition's own `GROUP BY` is what the server sees: the alias, as written.)
+        assert!(sql.contains("GROUP BY k"), "{sql}");
+        for item in &p.projection {
+            assert!(
+                sql.contains(item),
+                "the alias `{item}` is undefined in {sql}"
+            );
+        }
+        // The units are still the only thing ordered by, and still the only thing read back.
+        assert!(
+            sql.ends_with(&format!(" ORDER BY {}", p.unit_exprs[0])),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("DISTINCT"),
+            "the GROUP BY folds the rows: {sql}"
+        );
     }
 
     /// A TIMESTAMP unit is the epoch `Layout::source_sql` reads its epoch columns as, and the key
@@ -3619,6 +3702,7 @@ mod tests {
             let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
             let sql = distinct_units_sql(
                 &cols,
+                units_alias_items(&p),
                 &p.from_sql,
                 p.where_sql.as_deref(),
                 p.group_sql.as_deref(),
@@ -3631,7 +3715,10 @@ mod tests {
         let ints = UnitChunk::Ints(vec![1, 2, 9]);
         let (sql, f, params) = build(&ints);
         assert!(
-            sql.starts_with(&format!("SELECT DISTINCT {} FROM {}", cols[0], p.from_sql)),
+            sql.starts_with(&format!(
+                "SELECT {}, {}, {} FROM {}",
+                cols[0], p.projection[0], p.projection[1], p.from_sql
+            )),
             "{sql}"
         );
         assert!(

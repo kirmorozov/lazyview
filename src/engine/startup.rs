@@ -1422,6 +1422,7 @@ impl Engine {
         self.slots.push(Slot {
             def_id: d.id,
             name,
+            sweep: None,
             wanted: parsed
                 .map(|p| analyze::referenced_tables(&p.query, &self.schema))
                 .unwrap_or_default(),

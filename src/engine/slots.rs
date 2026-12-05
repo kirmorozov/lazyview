@@ -418,6 +418,7 @@ pub(super) mod tests {
         Slot {
             def_id: 7,
             name: "db.v".to_string(),
+            sweep: None,
             definition: String::new(),
             hash: "h".to_string(),
             targets: vec!["t1".to_string()],

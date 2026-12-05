@@ -1157,6 +1157,7 @@ impl Engine {
             );
             let r = self
                 .refresh(
+                    i,
                     &g.plan,
                     &g.layout,
                     &mut g.dirty,
