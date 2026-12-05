@@ -559,7 +559,7 @@ impl Engine {
         if self.read_role.is_some() {
             let t = read_wait_target(
                 true,
-                self.executed_gtid_text().as_deref(),
+                self.executed_wait_text().as_deref(),
                 self.last_gtid.as_deref(),
             );
             let Some(g) = t else { return true };
@@ -569,7 +569,15 @@ impl Engine {
                     if binlog::is_transient(&e) {
                         self.heal_src().await;
                     }
-                    warn!("read endpoint not caught up: {e:#}");
+                    // One WARN per position per batch window, not one per turn of the flush loop:
+                    // a wait the server refuses at once (no statement, no wait) would otherwise
+                    // fill the log and the loop with a question that cannot be answered sooner
+                    // (see [`Engine::read_wait_on`]).
+                    if self.read_asked {
+                        warn!("read endpoint not caught up: {e:#}");
+                    } else {
+                        debug!("read endpoint not caught up: {e:#}");
+                    }
                     return false;
                 }
             }
@@ -777,6 +785,19 @@ impl Engine {
     /// the event path); `None` until the reader has consumed a GTID — a pre-GTID cursor text,
     /// byte for byte. `None` for the whole run too when the seed's claim could not be proven
     /// (`gtid_seed_unproven`): an unproven set must ride no save and anchor no dump.
+    /// The consumed set in the shape the read endpoint's wait parses ([`source::render_wait`]).
+    /// The same set as [`Engine::executed_gtid_text`], rendered for the reader's function rather
+    /// than for the cursor: MariaDB's `MASTER_GTID_WAIT` refuses the interval form the `[g=…]`
+    /// text carries, and the cursor must keep its intervals (the dump anchors on them), so the
+    /// wait gets its own render. Rendered on demand — once per flush's wait, on a path that
+    /// already builds the wait's statement; nothing on the event path.
+    pub(super) fn executed_wait_text(&mut self) -> Option<String> {
+        if self.executed.is_empty() || self.gtid_seed_unproven {
+            return None;
+        }
+        Some(source::render_wait(self.flavor, &self.executed))
+    }
+
     pub(super) fn executed_gtid_text(&mut self) -> Option<String> {
         if self.executed_dirty {
             self.executed_text = if self.executed.is_empty() || self.gtid_seed_unproven {

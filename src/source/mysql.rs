@@ -162,8 +162,7 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
     }
     // Galera family (PXC runs it too, §3.4): the session-causal guard must exist, and the set
     // must be cluster-continuous, or the timed wait means nothing across writers.
-    if is_wsrep_node(conn).await?
-    {
+    if is_wsrep_node(conn).await? {
         if var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
             .await?
             .is_none()
@@ -242,9 +241,11 @@ pub(crate) async fn init_read_session(conn: &mut Conn, _ceil_s: u64) -> Result<(
 /// runs on the very flavor it is there for — the session-causal guard of `maria::init_read_session`
 /// included. A server that does not know the variable at all is not a wsrep node.
 pub(crate) async fn is_wsrep_node(conn: &mut Conn) -> Result<bool> {
-    Ok(var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_provider AS CHAR)")
-        .await?
-        .is_some_and(|p| p != "none"))
+    Ok(
+        var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_provider AS CHAR)")
+            .await?
+            .is_some_and(|p| p != "none"),
+    )
 }
 
 /// What the commit-order fence step concluded (see [`commit_order`]).

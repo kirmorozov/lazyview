@@ -429,7 +429,7 @@ async fn pair_holds(db: &Db, reader: &str, tag: i64) -> Result<bool> {
         return Ok(false);
     }
     let dsn = dsn_with_db(reader, &db.name);
-    Ok(converge(
+    let held = converge(
         &format!("the reader replicates {}", db.name),
         Duration::from_secs(20),
         || async {
@@ -450,7 +450,88 @@ async fn pair_holds(db: &Db, reader: &str, tag: i64) -> Result<bool> {
         },
     )
     .await
-    .is_ok())
+    .is_ok();
+    if !held {
+        // A lane's topology is not a failure, but it must not be a mystery either: "the reader
+        // never showed the writer's row" is the whole premise of the pair cases, and a replica
+        // that stopped applying says why in its own status.
+        println!(
+            "pair_holds: {} never reached the reader {reader} within 20 s — {}",
+            db.name,
+            replica_trouble(reader).await
+        );
+    }
+    Ok(held)
+}
+
+/// Why this replica is not answering, in the server's own words: the connection and applier
+/// threads' state and last error. A server without those tables (MariaDB keeps the same
+/// information only in `SHOW SLAVE STATUS`'s columns) answers nothing here, and the caller sees
+/// that verbatim rather than a silent empty string.
+async fn replica_trouble(base: &str) -> String {
+    let mut out = Vec::new();
+    match connect(base).await {
+        Ok(mut c) => {
+            for (name, sql) in [
+                (
+                    "io",
+                    "SELECT CONCAT('state=',SERVICE_STATE,' errno=',LAST_ERROR_NUMBER,\
+                     ' msg=',LAST_ERROR_MESSAGE) \
+                     FROM performance_schema.replication_connection_status",
+                ),
+                (
+                    "sql",
+                    "SELECT CONCAT('state=',SERVICE_STATE,' errno=',LAST_ERROR_NUMBER,\
+                     ' msg=',LAST_ERROR_MESSAGE) \
+                     FROM performance_schema.replication_applier_status_by_coordinator",
+                ),
+            ] {
+                match rows(&mut c, sql).await {
+                    Ok(rs) if rs.is_empty() => out.push(format!("{name}: no row")),
+                    Ok(rs) => {
+                        for r in rs {
+                            let t = r.first().and_then(|v| v.clone()).unwrap_or_default();
+                            out.push(format!("{name}:{t}"));
+                        }
+                    }
+                    Err(e) => {
+                        let t = format!("{e:#}");
+                        out.push(format!("{}:{}", name, t.split('\n').next().unwrap_or("")));
+                    }
+                }
+            }
+            c.disconnect().await.ok();
+        }
+        Err(e) => out.push(format!("connect: {e:#}")),
+    }
+    out.join(" | ")
+}
+
+/// Waits (bounded, polled at 100 ms — the reader's own catalog is the only thing that can answer
+/// and it sends no event) until the reader's catalog names this schema. §6 changes the reader's
+/// server next, and its MySQL branch stops the applier: a schema the reader has not replicated
+/// yet would be frozen on the source, and the pre-flight would die on "database does not exist" —
+/// an answer to a different question than the case asks.
+async fn schema_reached(dsn: &str, schema: &str) -> Result<()> {
+    let sql =
+        format!("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '{schema}'");
+    let started = Instant::now();
+    let mut c = connect(dsn).await?;
+    let r = loop {
+        let v = scalar(&mut c, &sql).await.unwrap_or(None);
+        if v.as_deref() == Some("1") {
+            break Ok(());
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            break Err(anyhow::anyhow!(
+                "it did not answer within 60 s: {}",
+                replica_trouble(dsn).await
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    c.disconnect().await.ok();
+    r.with_context(|| format!("the reader {dsn} never replicated the schema {schema}"))
 }
 
 /// `@@GLOBAL` variable as text, `None` where the server does not know it (the flavor and topology
@@ -1144,6 +1225,8 @@ fn read_endpoint_refuses_reader_the_flavor_cannot_fence() {
             let maria = reader_is_mariadb(&base).await?;
             prepare(&db).await?;
             add_rows(&db, 1, 5).await?;
+            // The reader must have the schema before its server is changed: see [`schema_reached`].
+            schema_reached(&base, &db.name).await?;
 
             // The condition, per flavor, restored on every path out of the case.
             let mut restore: Vec<String> = Vec::new();
@@ -1319,10 +1402,10 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 c.disconnect().await.ok();
                 v
             };
-            if wsrep.as_deref() != Some("1") {
+            if wsrep.as_deref().map_or(true, |p| p == "none") {
                 ctx.skip(&format!(
-                    "the reader {base} is not a Galera member (@@wsrep_provider = {wsrep:?}, \
-                     server {version:?}): the galera lane runs this case"
+                    "the reader {base} is not a Galera member (its @@wsrep_provider is \
+                     {wsrep:?}, server {version:?}): the galera lane runs this case"
                 ));
                 return Ok(());
             }
