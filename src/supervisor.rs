@@ -30,7 +30,7 @@ use anyhow::{anyhow, Context, Result};
 use mysql_async::{Conn, Opts, OptsBuilder, PoolConstraints, PoolOpts, Value};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::accumulate::{ChunkCursor, UnitChunk, UnitSet};
 use crate::analyze::ViewPlan;
@@ -1188,18 +1188,27 @@ impl Supervisor {
             return Err(e);
         }
         let failed = std::mem::take(&mut *metrics::lock(&run.failed));
-        debug!(
+        // The most rows one chunk of this run held, read once (`Outcome::max_chunk_rows`).
+        let peak = run.chunk_rows.load(Ordering::Relaxed);
+        // One INFO line per whole-view refresh (C2, #345 #319), the same shape as the unsupervised
+        // sweep's completion line (`src/engine/sweep.rs`): this run is ONE refresh of the view, not
+        // one per chunk, and the two numbers that make that claim checkable — the chunks the two
+        // cursors walked and the most view rows any one of them held — are what `/stats` publishes
+        // for the view (`sweep_chunks`, `sweep_max_chunk_rows`). Printed once per refresh, never
+        // per chunk, so an operator and a test read the engine's own account instead of estimating it.
+        info!(
             view = %job.plan.name,
             chunks,
+            max_chunk_rows = peak,
             chunk,
             source_units = s_units,
-            "refreshed the whole view in unit chunks"
+            "whole-view refresh: swept the view in chunks, nothing held",
         );
         let rows = *metrics::lock(&run.rows);
         Ok(Outcome {
             failed: failed.into_iter().collect(),
             chunks,
-            max_chunk_rows: run.chunk_rows.load(Ordering::Relaxed),
+            max_chunk_rows: peak,
             swept: true,
             rows,
         })
