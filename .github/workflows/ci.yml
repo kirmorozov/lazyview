@@ -348,7 +348,14 @@ jobs:
           shared-key: integration
           save-if: false
       - name: build the streaming suite
-        run: cargo test --locked --test binlog_stream --no-run
+        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
+        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
+        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
+        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
+        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
+        # (error: unexpected argument). A `|` block keeps them two lines.
+        run: |
+          cargo test --locked --test binlog_stream --no-run
           cargo test --locked --test failover_source --no-run
       - name: wait for the writers
         run: docker compose up -d --wait --wait-timeout 300 mysql84a mariadb114a
@@ -519,7 +526,14 @@ jobs:
           shared-key: integration
           save-if: false
       - name: build the streaming suite
-        run: cargo test --locked --test binlog_stream --no-run
+        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
+        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
+        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
+        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
+        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
+        # (error: unexpected argument). A `|` block keeps them two lines.
+        run: |
+          cargo test --locked --test binlog_stream --no-run
           cargo test --locked --test failover_source --no-run
       - name: wait for node 1 (Synced)
         run: docker compose up -d --wait --wait-timeout 300 galera114-1
@@ -671,7 +685,14 @@ jobs:
           shared-key: integration
           save-if: false
       - name: build the streaming suite
-        run: cargo test --locked --test binlog_stream --no-run
+        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
+        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
+        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
+        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
+        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
+        # (error: unexpected argument). A `|` block keeps them two lines.
+        run: |
+          cargo test --locked --test binlog_stream --no-run
           cargo test --locked --test failover_source --no-run
       - name: wait for node 1 (Synced)
         run: docker compose up -d --wait --wait-timeout 300 pxc84-1
@@ -840,7 +861,14 @@ jobs:
           shared-key: integration
           save-if: false
       - name: build the streaming suite
-        run: cargo test --locked --test binlog_stream --no-run
+        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
+        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
+        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
+        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
+        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
+        # (error: unexpected argument). A `|` block keeps them two lines.
+        run: |
+          cargo test --locked --test binlog_stream --no-run
           cargo test --locked --test failover_source --no-run
       - name: wait for node 1
         run: docker compose up -d --wait --wait-timeout 300 gr84-1
