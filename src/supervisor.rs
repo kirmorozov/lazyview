@@ -761,6 +761,16 @@ pub struct Supervisor {
     /// Held for a lookup or an insert, across no await, once per target per refresh.
     write: Mutex<BTreeMap<String, Arc<Endpoint>>>,
     cpu: Arc<Semaphore>,
+    /// The whole-view sweeps, ONE at a time (R-02). A sweep's cursors hold a permit of the read
+    /// pool, and one permit of a target's write pool, for the whole duration of their pass; N
+    /// sweeps at once could therefore take every permit of a pool and starve the chunk ops of
+    /// all of them — the exact shape a startup seed with several gap windows makes (several
+    /// views refreshed as a whole at the same moment, on `LAZYVIEW_MAX_SOURCE_CONCURRENCY`
+    /// permits). One sweep at a time leaves a permit spare for the ops of the run holding the
+    /// cursors; the other whole refreshes wait here, which costs nothing on the hot path (this
+    /// is taken once per whole refresh, never per binlog event) and never gates the single-read
+    /// whole path, which holds no cursor.
+    sweeps: Arc<Semaphore>,
     budget: Arc<Budget>,
     metrics: Arc<Metrics>,
     /// The leadership gate installed by the engine (review A-06 condition 3, ruling 1); until it
@@ -796,6 +806,7 @@ impl Supervisor {
             read,
             write: Mutex::new(BTreeMap::new()),
             cpu: Arc::new(Semaphore::new(cfg.cpu_workers.max(1))),
+            sweeps: Arc::new(Semaphore::new(1)),
             budget: Arc::new(Budget {
                 max: cfg.max_inflight_rows.max(1),
                 used: AtomicUsize::new(0),
@@ -875,11 +886,17 @@ impl Supervisor {
     /// started has finished.
     /// `partial`: per set of the plan's partial units, partial unit keys; their chunks constrain
     /// only those unit positions (every unit matching a key is refreshed).
+    /// `whole`: the [`crate::engine`] flag of the same name — a unit-based view refreshed as a
+    /// whole (the gap window, `accumulate::mark_all`). When the plan has a unit list a cursor can
+    /// walk and the pools can hold the cursors, the run is fed by the two unit cursors of
+    /// [`Self::run_sweep`] (R-02: the view is never held whole); otherwise it keeps the single
+    /// whole read (a global aggregate's one row, a plan with no unit list, a PostgreSQL target).
     pub async fn run(
         &self,
         job: Job,
         units: Option<&UnitSet>,
         partial: &[UnitSet],
+        whole: bool,
     ) -> Result<Outcome> {
         let parallel = job
             .targets
@@ -908,6 +925,20 @@ impl Supervisor {
             rows: Mutex::new(Default::default()),
             gate: self.gate.clone(),
         });
+        // The whole-view refresh of a unit-based view (R-02): the two unit cursors feed the op
+        // pipeline instead of one `Some(None)` chunk that reads the whole view. The guard is
+        // `mv::streamable` — the same one both cursors and the existence read ask — plus the
+        // pools: a cursor holds a permit and a connection of its own for the run's whole
+        // duration, so a pool of one permit would wait on its own cursor (see
+        // [`Self::sweep_permits`]). Anything the guard refuses keeps today's single read.
+        if whole
+            && units.is_none()
+            && partial.is_empty()
+            && mv::streamable(&run.job.plan, &run.job.layout).is_ok()
+            && self.sweep_permits(&run.job)
+        {
+            return self.run_sweep(run).await;
+        }
         // The units, then each set of partial unit keys.
         let mut cursors: Vec<(Option<Vec<usize>>, ChunkCursor)> = units
             .map(|u| (None, ChunkCursor::new(u.clone())))
@@ -917,28 +948,21 @@ impl Supervisor {
                     .map(|(at, s)| (Some(at.clone()), ChunkCursor::new(s.clone()))),
             )
             .collect();
-        let mut whole = units.is_none();
+        // One read of the whole view: a global aggregate's one row, or a whole unit-based
+        // refresh the sweep guard above refused.
+        let mut single = units.is_none();
         let mut ops: JoinSet<Result<()>> = JoinSet::new();
         let mut read_err: Option<anyhow::Error> = None;
         let mut chunks = 0;
-        let reap = |r: Result<Result<()>, tokio::task::JoinError>,
-                    read_err: &mut Option<anyhow::Error>| {
-            let e = match r {
-                Ok(Ok(())) => return,
-                Ok(Err(e)) => e,
-                Err(j) => anyhow!("internal: refresh op failed: {j}"),
-            };
-            read_err.get_or_insert(e);
-        };
         loop {
             while let Some(r) = ops.try_join_next() {
-                reap(r, &mut read_err);
+                reap_op(r, &mut read_err);
             }
             if read_err.is_some() {
                 break;
             }
-            let chunk = if whole {
-                whole = false;
+            let chunk = if single {
+                single = false;
                 Some(None)
             } else {
                 next_chunk(&mut cursors, size.unwrap_or(1)).map(Some)
@@ -950,7 +974,7 @@ impl Supervisor {
             ops.spawn(chunk_op(run.clone(), chunk, permit));
         }
         while let Some(r) = ops.join_next().await {
-            reap(r, &mut read_err);
+            reap_op(r, &mut read_err);
         }
         if let Some(e) = read_err {
             return Err(e);
@@ -961,6 +985,192 @@ impl Supervisor {
             chunks,
             chunk_size = size.unwrap_or(0),
             "refreshed concurrently"
+        );
+        let rows = *metrics::lock(&run.rows);
+        Ok(Outcome {
+            failed: failed.into_iter().collect(),
+            chunks,
+            rows,
+        })
+    }
+
+    /// Whether a whole-view sweep can run on `job`'s pools: each cursor of [`Self::run_sweep`]
+    /// holds one endpoint permit and its connection for the run's whole duration (the cursor
+    /// *is* the connection's open result set — see [`mv::UnitStream`]), and the chunk ops of the
+    /// same run must still be able to read and write, so both pools need one permit to spare.
+    /// A PostgreSQL target has no unit cursor yet (lv-super's ruling 7: the PostgreSQL leg
+    /// comes with its own client's stream, not as code nothing calls), so such a job keeps the
+    /// single whole read. Cost note (owner rule): the two cursors are opened once per whole
+    /// refresh, never per binlog event; each is one statement on a connection of its own, and
+    /// the vanished-unit pass is one bounded key-only read per chunk of a target's units.
+    fn sweep_permits(&self, job: &Job) -> bool {
+        self.read.max >= 2
+            && job
+                .targets
+                .iter()
+                .all(|t| matches!(t.kind, crate::target::Kind::Mysql) && t.endpoint.max >= 2)
+    }
+
+    /// The whole-view refresh of a unit-based view (R-02: no path may hold a whole view in
+    /// memory): two unit cursors feed the very op pipeline the unit path uses, so the run holds
+    /// one chunk's rows, never the view's. Pass S walks the source's units ([`mv::source_units`],
+    /// one chunk of keys at a time) through the ordinary [`chunk_op`]; pass T then walks each
+    /// target's own units ([`mv::target_units`]) and [`vanished_op`] asks the source once per
+    /// chunk which of them it no longer has, deleting exactly those. Budget, permits, serial
+    /// targets and the `Run::failed` skip semantics are unchanged from [`Self::run`]; `chunks`
+    /// scales with the view over the batch, `peak_writes` stays bounded by the endpoints.
+    /// Cursor state is engine memory only (no new durable state, lv-super ruling 4): a failed
+    /// source read or cursor ends the run like a read failure, `dirty.all` stays set, and the
+    /// retry sweeps the view again from the start — chunks are idempotent re-writes. A target
+    /// whose cursor cannot be opened is reported in [`Outcome::failed`] as a failed write is, so
+    /// `retry_lag` re-seeds exactly that target as a whole refresh.
+    async fn run_sweep(&self, run: Arc<Run>) -> Result<Outcome> {
+        // One sweep at a time (see [`Supervisor::sweeps`]): the cursors below hold a permit of
+        // the read pool, and one of a target's write pool, for their whole pass, so two sweeps
+        // at once could take every permit of a pool and starve both runs' chunk ops. The ops
+        // this run spawns never take the gate, so a run never waits on itself.
+        let _sweep = self.sweeps.clone().acquire_owned().await;
+        let job = &run.job;
+        let n_units = job.plan.unit_exprs.len().max(1);
+        // Unit keys per chunk: the job's own max chunk (the engine's `LAZYVIEW_QUERY_CHUNK`,
+        // within the statement's placeholder budget), narrowed to what the existence read binds
+        // on top of its chunk filter — one parameter per key column per key plus one per column
+        // (the bound `mv::vanished` asks). The cursors clamp to their side of the same bound.
+        let chunk = job
+            .max_chunk
+            .min((mv::MAX_PARAMS / n_units).saturating_sub(1).max(1))
+            .max(1);
+        let mut ops: JoinSet<Result<()>> = JoinSet::new();
+        let mut read_err: Option<anyhow::Error> = None;
+        let mut chunks = 0usize;
+        // Pass S: the source's units, streamed on a connection of the read pool of their own —
+        // the cursor holds one permit while the chunk ops run on the others. Started now, once,
+        // and never per binlog event.
+        let s_permit = self.read.acquire().await;
+        let mut s_conn = match self.read.conn().await {
+            Ok(WriteConn::Mysql(c)) => c,
+            Ok(_) => unreachable!("internal: a read pool built for another family"),
+            Err(e) => {
+                drop(s_permit);
+                return Err(e);
+            }
+        };
+        let mut s_cur =
+            match mv::source_units(&mut s_conn, &job.plan, &job.layout, chunk, &self.metrics).await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(s_conn);
+                    drop(s_permit);
+                    return Err(e);
+                }
+            };
+        loop {
+            while let Some(r) = ops.try_join_next() {
+                reap_op(r, &mut read_err);
+            }
+            if read_err.is_some() {
+                break;
+            }
+            let next = match s_cur.next_chunk().await {
+                Ok(n) => n,
+                Err(e) => {
+                    // The cursor's connection is gone or the read failed: the same end a failed
+                    // source read has on the single read — the run fails, `dirty.all` survives.
+                    read_err.get_or_insert(e);
+                    break;
+                }
+            };
+            let Some(ch) = next else { break };
+            self.budget.admit().await;
+            let permit = self.read.acquire().await;
+            chunks += 1;
+            ops.spawn(chunk_op(run.clone(), Some(ch), permit));
+        }
+        let s_units = s_cur.units();
+        let _ = s_cur.finish().await;
+        drop(s_conn);
+        drop(s_permit);
+        // Pass T: each target's own units, so the units that vanished from the source while the
+        // view was behind (#167's gap windows) are seen too. One target cursor at a time; its
+        // ops' deletes go to that target alone, on the permit the cursor does not hold.
+        // The empty `Prepared` is the delete side of that diff: one value, shared, per run.
+        let empty = Arc::new(mv::prepare(&job.layout, Vec::new()));
+        for t in 0..job.targets.len() {
+            if read_err.is_some() {
+                break;
+            }
+            let name = job.targets[t].name.clone();
+            if metrics::lock(&run.failed).contains_key(&name) {
+                continue;
+            }
+            let target = &job.targets[t];
+            let t_permit = target.endpoint.acquire().await;
+            let mut t_conn = match target.endpoint.conn().await {
+                Ok(WriteConn::Mysql(c)) => c,
+                Ok(_) => unreachable!("internal: sweep_permits admits MySQL targets only"),
+                Err(e) => {
+                    drop(t_permit);
+                    metrics::lock(&run.failed).entry(name).or_insert(e);
+                    continue;
+                }
+            };
+            let mut t_cur = match mv::target_units(
+                &mut t_conn,
+                &target.schema,
+                &job.table,
+                &job.plan,
+                &job.layout,
+                chunk,
+                &self.metrics,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(t_conn);
+                    drop(t_permit);
+                    metrics::lock(&run.failed).entry(name).or_insert(e);
+                    continue;
+                }
+            };
+            loop {
+                while let Some(r) = ops.try_join_next() {
+                    reap_op(r, &mut read_err);
+                }
+                if read_err.is_some() || metrics::lock(&run.failed).contains_key(&name) {
+                    break;
+                }
+                let next = match t_cur.next_chunk().await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        read_err.get_or_insert(e);
+                        break;
+                    }
+                };
+                let Some(ch) = next else { break };
+                self.budget.admit().await;
+                let permit = self.read.acquire().await;
+                chunks += 1;
+                ops.spawn(vanished_op(run.clone(), ch, t, permit, empty.clone()));
+            }
+            let _ = t_cur.finish().await;
+            drop(t_conn);
+            drop(t_permit);
+        }
+        while let Some(r) = ops.join_next().await {
+            reap_op(r, &mut read_err);
+        }
+        if let Some(e) = read_err {
+            return Err(e);
+        }
+        let failed = std::mem::take(&mut *metrics::lock(&run.failed));
+        debug!(
+            view = %job.plan.name,
+            chunks,
+            chunk,
+            source_units = s_units,
+            "refreshed the whole view in unit chunks"
         );
         let rows = *metrics::lock(&run.rows);
         Ok(Outcome {
@@ -1170,39 +1380,104 @@ fn next_chunk(cursors: &mut Vec<(Option<Vec<usize>>, ChunkCursor)>, n: usize) ->
     None
 }
 
+/// Folds one finished op's result into the run's read error (the first failure wins; the ops a
+/// run started still run to their end — see [`Supervisor::run`]).
+fn reap_op(r: Result<Result<()>, tokio::task::JoinError>, read_err: &mut Option<anyhow::Error>) {
+    let e = match r {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e,
+        Err(j) => anyhow!("internal: refresh op failed: {j}"),
+    };
+    read_err.get_or_insert(e);
+}
+
 /// Reads a chunk from the sources, then writes it to every target (concurrently).
 async fn chunk_op(run: Arc<Run>, chunk: Option<UnitChunk>, permit: Permit) -> Result<()> {
-    let job = &run.job;
-    let rows = retrying(
-        &run.metrics,
-        "reading the sources",
-        Policy::STATEMENTS,
-        || async {
-            // The read pool is a source, and a source is always the MySQL family (§0.2).
-            let WriteConn::Mysql(mut c) = run.read.conn().await? else {
-                unreachable!("internal: a read pool built for another family")
-            };
-            match tokio::time::timeout(
-                job.timeout,
-                mv::read_source(
-                    &mut c,
-                    &job.plan,
-                    &job.layout,
-                    chunk.as_ref(),
-                    &run.metrics,
-                    job.fresh,
-                ),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(anyhow::Error::new(Timeout(job.timeout))),
-            }
-        },
-    )
-    .await;
+    let rows = read_chunk(&run, chunk.as_ref(), None).await;
     drop(permit);
     let rows = rows?;
+    write_chunk(run, chunk, rows).await
+}
+
+/// The source read of one chunk, with the read retry and the statement timeout of [`chunk_op`].
+/// `conn`: a connection already in hand, reused for this read (the vanished op asks the source
+/// on the connection its existence read used); `None`: a pooled one per try, as every chunk
+/// read of the unit path does (a retry that lost its connection dials a fresh one).
+async fn read_chunk(
+    run: &Run,
+    chunk: Option<&UnitChunk>,
+    conn: Option<&mut Conn>,
+) -> Result<Vec<Vec<Value>>> {
+    let job = &run.job;
+    match conn {
+        Some(c) => {
+            // The retry's future owns what it reads (see `retrying_mut`): cheap `Arc` clones
+            // per try, so it borrows only the connection it is handed.
+            let (plan, layout, metrics) =
+                (job.plan.clone(), job.layout.clone(), run.metrics.clone());
+            let (fresh, timeout) = (job.fresh, job.timeout);
+            let chunk = chunk.cloned();
+            retrying_mut(
+                &run.metrics,
+                "reading the sources",
+                Policy::STATEMENTS,
+                c,
+                |c| {
+                    let (plan, layout, metrics, chunk) =
+                        (plan.clone(), layout.clone(), metrics.clone(), chunk.clone());
+                    Box::pin(async move {
+                        match tokio::time::timeout(
+                            timeout,
+                            mv::read_source(c, &plan, &layout, chunk.as_ref(), &metrics, fresh),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(anyhow::Error::new(Timeout(timeout))),
+                        }
+                    })
+                },
+            )
+            .await
+        }
+        None => {
+            retrying(
+                &run.metrics,
+                "reading the sources",
+                Policy::STATEMENTS,
+                || async {
+                    // The read pool is a source, and a source is always the MySQL family (§0.2).
+                    let WriteConn::Mysql(mut c) = run.read.conn().await? else {
+                        unreachable!("internal: a read pool built for another family")
+                    };
+                    match tokio::time::timeout(
+                        job.timeout,
+                        mv::read_source(
+                            &mut c,
+                            &job.plan,
+                            &job.layout,
+                            chunk,
+                            &run.metrics,
+                            job.fresh,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow::Error::new(Timeout(job.timeout))),
+                    }
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// Prepares a chunk's rows and writes them to every target not failed yet (concurrently). The
+/// ordinary chunk op and the vanished op's `Ambiguous` answer share this; a delete-only op
+/// reaches the target through [`write_op`] directly.
+async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Value>>) -> Result<()> {
+    let job = &run.job;
     let _held = run.budget.hold(rows.len(), &run.metrics);
     let prepared = if rows.len() >= OFFLOAD_ROWS {
         let layout = job.layout.clone();
@@ -1234,6 +1509,87 @@ async fn chunk_op(run: Arc<Run>, chunk: Option<UnitChunk>, permit: Permit) -> Re
     }
     while writes.join_next().await.is_some() {}
     Ok(())
+}
+
+/// The vanished-chunk existence op of a whole-view sweep (see [`Supervisor::run_sweep`]): ONE
+/// bounded, key-only read of the source for one chunk of one target's units ([`mv::vanished`]
+/// answers with at most a chunk of unit keys — no view row is ever held), then:
+/// * the units the source is silent about have their rows deleted on target `t` alone — the
+///   ordinary chunk path against the run's empty `Prepared` (`read_old` + `diff` + `write_diff`
+///   inside [`write_op`]), the same delete the per-unit path already makes exact;
+/// * [`mv::Vanished::Ambiguous`] (the source answered under a case-insensitive collation with a
+///   key it spells differently than the chunk does) hands the chunk to the ordinary shape
+///   instead — a source read of just that chunk and a write to every target, so the server does
+///   the comparison and the end state is the same as today's whole rewrite of the unit.
+async fn vanished_op(
+    run: Arc<Run>,
+    chunk: UnitChunk,
+    t: usize,
+    permit: Permit,
+    empty: Arc<Prepared>,
+) -> Result<()> {
+    let job = &run.job;
+    let mut c = match run.read.conn().await {
+        Ok(WriteConn::Mysql(c)) => c,
+        Ok(_) => unreachable!("internal: a read pool built for another family"),
+        Err(e) => return Err(e),
+    };
+    let (plan, layout, metrics) = (job.plan.clone(), job.layout.clone(), run.metrics.clone());
+    let (fresh, timeout) = (job.fresh, job.timeout);
+    let chunk = Arc::new(chunk);
+    let v = retrying_mut(
+        &run.metrics,
+        "reading which units of a chunk the source still has",
+        Policy::STATEMENTS,
+        &mut c,
+        |c| {
+            // The retry's future owns what it reads (see `retrying_mut`): cheap `Arc` clones
+            // per try, so it borrows only the connection it is handed.
+            let (plan, layout, metrics, chunk) =
+                (plan.clone(), layout.clone(), metrics.clone(), chunk.clone());
+            Box::pin(async move {
+                match tokio::time::timeout(
+                    timeout,
+                    mv::vanished(c, &plan, &layout, &chunk, &metrics, fresh),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::Error::new(Timeout(timeout))),
+                }
+            })
+        },
+    )
+    .await;
+    match v? {
+        mv::Vanished::Ambiguous => {
+            // Continue on the same connection: the existence read and the chunk read are one
+            // op, and the permit is dropped only once both statements are done.
+            let rows = read_chunk(&run, Some(chunk.as_ref()), Some(&mut c)).await;
+            drop(permit);
+            let rows = rows?;
+            write_chunk(run, Some(Arc::unwrap_or_clone(chunk)), rows).await
+        }
+        mv::Vanished::Keys(keys) => {
+            drop(permit);
+            drop(c);
+            if keys.is_empty() {
+                return Ok(());
+            }
+            let name = run.job.targets[t].name.clone();
+            if metrics::lock(&run.failed).contains_key(&name) {
+                return Ok(());
+            }
+            let chunk = Some(mv::keys_chunk(&keys));
+            match write_op(&run, t, &chunk, &empty).await {
+                Ok(a) => metrics::lock(&run.rows).applied(&a),
+                Err(e) => {
+                    metrics::lock(&run.failed).entry(name).or_insert(e);
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Writes a prepared chunk to target `t` (retried on overload errors).

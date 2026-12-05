@@ -669,3 +669,152 @@ fn sup_binlog_read_while_a_flush_waits() {
         Ok(())
     });
 }
+
+/// R-02: the supervised whole-view refresh is fed by the two unit cursors, never by one read of
+/// the whole view. A view far larger than the batch is made whole-dirty by a replayed cascade
+/// parent delete — the #167 gap window — and at `LAZYVIEW_QUERY_CHUNK=2` the run must read and
+/// write it a chunk of units at a time: the view's `source_queries` scales with the unit count
+/// (a chunk read of pass S plus an existence read of pass T per two units), while the refresh
+/// still counts as ONE whole refresh, no rebuild happens, the view is exact at convergence, and
+/// the peak of writes in flight stays inside the pool bound the endpoints set.
+#[test]
+fn sup_whole_view_refresh_runs_from_the_unit_cursors() {
+    scenario("sup_sweep", |ctx| async move {
+        let db = ctx.new_db("sup_sweep").await?;
+        let units: i64 = 120;
+        let mut ddl: Vec<String> = vec![
+            "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+            "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                .into(),
+            "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, \
+             pos INT NOT NULL, PRIMARY KEY (gid, eid), \
+             FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, \
+             FOREIGN KEY (gid) REFERENCES items (gid))"
+                .into(),
+        ];
+        let items: Vec<String> = (1..=units).map(|g| format!("({g}, 'i{g}')")).collect();
+        ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+        ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".into());
+        // One link per group; the groups under entity 6 are the ones the parent delete vanishes.
+        let links: Vec<String> = (1..=units)
+            .map(|g| format!("({g}, {}, {})", if g % 10 == 3 { 6 } else { 5 }, g * 10))
+            .collect();
+        ddl.push(format!(
+            "INSERT INTO links (gid, eid, pos) VALUES {}",
+            links.join(", ")
+        ));
+        let mut c = db.conn().await?;
+        exec_all(&mut c, &ddl).await?;
+        drop(c);
+        let specs = vec![
+            ViewSpec::new(
+                "s_sweep",
+                Kind::Incremental,
+                "SELECT l.gid, COUNT(*) AS n, SUM(l.pos) AS s FROM links l GROUP BY l.gid",
+            ),
+            // A second unit-based view over the same cascade: the replayed parent delete makes BOTH
+            // whole-dirty at the same moment, so two sweeps run side by side — each holding its
+            // cursors' permits — which is what must not starve the read pool of the chunk ops
+            // (#573's startup stampede). Same aggregates, reordered, so both plans are the shape
+            // the unit path already proves.
+            ViewSpec::new(
+                "s_sweep2",
+                Kind::Incremental,
+                "SELECT l.gid, SUM(l.pos) AS s, COUNT(*) AS n FROM links l GROUP BY l.gid",
+            ),
+        ];
+        let (mut eng, _) = start_with_views(
+            &ctx,
+            &db,
+            &specs,
+            &[
+                ("LAZYVIEW_SUPERVISOR", "fixed"),
+                ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+            ],
+        )
+        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+        let mut sc = db.conn().await?;
+        eng.stop().await?;
+        // The replayed parent delete (its rows are gone before the startup seed read): the
+        // resume counts a gap and the unit-based view is refreshed as a whole — of `units`
+        // units, against a batch of 2.
+        exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
+        let mut eng = ctx.start_engine(
+            &db,
+            &[
+                ("LAZYVIEW_SUPERVISOR", "fixed"),
+                ("LAZYVIEW_QUERY_CHUNK", "2"),
+                ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+            ],
+        )?;
+        wait_ready(
+            &mut sc,
+            &mut eng,
+            &common::workload::names(&specs),
+            t_ready(),
+        )
+        .await?;
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the sweep").await?;
+        // /stats is published at the end of a flush; wait (bounded) for the flush that counts
+        // the gap and applied the whole refresh it triggered, as the #167 pair does.
+        // (The `whole_view_refreshes` counter for a sweep is PR F's accounting; here the
+        // evidence is the per-view `source_queries` scaling with the unit count over the
+        // batch — one read per chunk of pass S plus one existence read per chunk of pass T.)
+        let floor = (units / 2 + units / 10) as u64;
+        let names = ["s_sweep", "s_sweep2"];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let stats = loop {
+            let got: Vec<_> = names.iter().map(|n| eng.view_stats(&db, n)).collect();
+            if got.iter().all(|s| {
+                s.as_ref()
+                    .is_some_and(|s| s.cascade_gaps >= 1 && s.source_queries >= floor)
+            }) {
+                break got.into_iter().map(Option::unwrap).collect::<Vec<_>>();
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "the replayed parent delete never produced a counted gap-window sweep fed \
+                 by the unit cursors for both views (two sweeps at once must not starve the \
+                 pools of each other's chunk ops): last {got:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        let d = eng.snapshot();
+        for (name, s) in names.into_iter().zip(&stats) {
+            // The gap window ran as ONE refresh (one sweep, not one per chunk: the whole view
+            // was refreshed once, in chunks), and no rebuild happened on the way.
+            ensure!(
+                s.flushes == 1 && d.full_rebuilds == 0,
+                "{name}: the gap window was not exactly one refresh without a rebuild: {s:?} {}",
+                fmt_snapshot(&d)
+            );
+            // The proof of the cursors: the single whole read costs ONE source query (plus the
+            // replayed units' chunk refreshes). Fed by the cursors, the same run read the source
+            // once per chunk of pass S (~54) and once per chunk of pass T (60) — `floor` is far
+            // above the single read and below the sweep's total.
+            ensure!(
+                s.source_queries >= floor,
+                "{name}: the whole-view refresh was not fed by the unit cursors: {s:?}"
+            );
+            // The 12 units the parent delete vanished lost their rows and only theirs.
+            ensure!(
+                s.rows_deleted == 12 && s.rows_unchanged == 108,
+                "{name}: the vanished units were not deleted exactly: {s:?}"
+            );
+        }
+        // The write bound is the pool's, unchanged by the run's shape: the cursor's permit
+        // included, never more than `LAZYVIEW_MAX_TARGET_CONCURRENCY` write ops at once.
+        let peak = peak_writes(&eng);
+        ctx.log(format!(
+            "sweep-fed whole refresh: {stats:?} peak writes {peak} {}",
+            fmt_snapshot(&d)
+        ));
+        ensure!(
+            peak <= 2,
+            "writes in flight {peak} passed the pool bound of 2"
+        );
+        eng.stop().await
+    });
+}

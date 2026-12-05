@@ -1374,8 +1374,12 @@ struct PendingRefresh {
     /// Partial unit keys, per set of the plan's partial units.
     partial: Vec<UnitSet>,
     global: bool,
-    /// A unit-based view refreshed as a whole (gap window, `accumulate::mark_all`): the job
-    /// reads and applies the whole view; the run clears the buffer (see `finish_refresh`).
+    /// A unit-based view refreshed as a whole (gap window, `accumulate::mark_all`). The run is
+    /// fed by the two unit cursors (`Supervisor::run_sweep`, R-02): the view is read and applied
+    /// a chunk of units at a time and never held whole; the run still clears the buffer (see
+    /// `finish_refresh`), because the chunks cover every unit the buffer could hold. A plan with
+    /// no unit list to walk, a PostgreSQL target, or pools too small for a cursor keep the
+    /// single whole read (see `Supervisor::sweep_permits`).
     whole: bool,
     /// A global view without changes: nothing to do.
     idle: bool,
