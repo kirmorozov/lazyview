@@ -2330,10 +2330,38 @@ fn reg_catchup_work_counts_only_its_own_queries() {
         .await?;
         for chunk in 0..4 {
             let at = |i: usize| chunk * 1000 + i;
-            exec(&mut c, &format!("INSERT INTO regs2 VALUES {}", values(1000, |i| format!("({}, CONCAT('r', {}))", at(i), at(i))))).await?;
-            exec(&mut c, &format!("INSERT INTO custs2 VALUES {}", values(1000, |i| format!("({0}, {0}, CONCAT('c', {0}))", at(i))))).await?;
-            exec(&mut c, &format!("INSERT INTO orders2 VALUES {}", values(1000, |i| format!("({}, {}, 'new')", at(i), at(i))))).await?;
-            exec(&mut c, &format!("INSERT INTO pays2 VALUES {}", values(1000, |i| format!("({}, {}, 1.00)", at(i), at(i))))).await?;
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO regs2 VALUES {}",
+                    values(1000, |i| format!("({}, CONCAT('r', {}))", at(i), at(i)))
+                ),
+            )
+            .await?;
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO custs2 VALUES {}",
+                    values(1000, |i| format!("({0}, {0}, CONCAT('c', {0}))", at(i)))
+                ),
+            )
+            .await?;
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO orders2 VALUES {}",
+                    values(1000, |i| format!("({}, {}, 'new')", at(i), at(i)))
+                ),
+            )
+            .await?;
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO pays2 VALUES {}",
+                    values(1000, |i| format!("({}, {}, 1.00)", at(i), at(i)))
+                ),
+            )
+            .await?;
         }
         ensure_lazyview_table(&mut c).await?;
         let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
@@ -2388,7 +2416,11 @@ fn reg_catchup_work_counts_only_its_own_queries() {
         // statement is. Renaming regions instead would ask nothing: the changed row is the group
         // key's own row, so the images answer it (an earlier shape of this line did exactly that
         // and left the counter where it was).
-        exec(&mut c, "UPDATE custs2 SET reg_id = (id + 1500) % 4000 WHERE id < 2000").await?;
+        exec(
+            &mut c,
+            "UPDATE custs2 SET reg_id = (id + 1500) % 4000 WHERE id < 2000",
+        )
+        .await?;
         let t = std::time::Instant::now();
         let lookups = loop {
             if let Some(n) = logged_lookups(&eng, "r_c_work") {
