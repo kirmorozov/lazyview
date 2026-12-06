@@ -23,8 +23,10 @@
 #   scripts/ci-cover.sh --self-test    the whole rule on fixtures, no network: covered / not covered by
 #                                      tier, a failed run, an in-progress run, another sha, one check
 #                                      short, the run itself, a stale run, a moved base, a main push,
-#                                      the nightly, and ci:full on a draft (it runs the full set, so
-#                                      only a full run covers it)
+#                                      the nightly, ci:full on a draft (it runs the full set, so only a
+#                                      full run covers it), a ci:selected draft run covering the ready
+#                                      run (and a red / missing / foreign-sha proof NOT covering it), and
+#                                      a base-only run NOT covering a ci:selected run (its cells must run)
 #
 # THE RULE, exactly:
 #   * a candidate is a run of THIS workflow (ci.yml) with head_sha == this run's head sha, status
@@ -42,6 +44,15 @@
 #     can never cover a manual run.
 #   * a push to main or v* and the nightly (schedule / workflow_call) never short-circuit: they are the
 #     proof of main, and they run their set every time.
+#   * THE DRAFT PROVES THE READY RUN (owner 2026-12-06 "will it speed up ci/cd?"): a DRAFT pull request
+#     labelled `ci:selected` (scripts/ci-cells.sh scope) or a `selected=true` dispatch runs the path-
+#     selected required set on the head, so its check-runs sit there. When the lander marks the PR ready,
+#     the ready_for_review run finds that completed successful pull_request/workflow_dispatch run of the
+#     SAME head sha as a candidate and is COVERED by it -- ready costs the two cheap jobs (scope + `ci ok`)
+#     instead of the path-selected set again. This is the same all-or-nothing rule, not a per-check one:
+#     the ready run is skipped ONLY when a single green run on the exact head passed EVERY check it needs;
+#     any red, pending or missing check, or a proof on a different sha, forces the ready run to run. So no
+#     required check is ever skipped without a SUCCESS on the exact head (self_test cases 15-16).
 #   * nothing here weakens what a landing needs: the covering run is a green run of this workflow on
 #     the exact head sha, which is the proof lv-super's landing pass already reads (tmp/lvs-land-ready.sh).
 set -euo pipefail
@@ -470,7 +481,43 @@ cluster=false'
     case ",$seen_job," in *",$jid,"*) ;; *) err "ci.yml's job '$jid' was not read by the self-test (renamed? a covered run would go unproven)";; esac
   done
 
-  [ $rc = 0 ] && echo "ci-cover self-test: ok (14 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run's soak / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated)"
+  # 15. THE DRAFT PROVES THE READY RUN (the `ci:selected` label, owner 2026-12-06 "will it speed up
+  #     ci/cd?"). A DRAFT pull request labelled ci:selected (or a `selected=true` dispatch) ran the
+  #     PATH-SELECTED set on the head; when the lander marks the PR ready, the ready_for_review run is
+  #     COVERED by that run, so ready costs ~1-2 min. But the reuse must never skip a required check that
+  #     has no SUCCESS on the EXACT head: a red, missing or foreign-sha proof forces the ready run to run.
+  sc=$(scope_of false '[]' "$FILES")   # the ready pull_request run's need (the path-selected set)
+  # (a) a completed successful path-selected draft run on the head covers the ready run.
+  fixture "$(cand 27 "$SHA" pull_request completed success "$NOW" "$dir/ready")"
+  [ "$(covered_of "$sc" "$dir/c.json")" = true ] || err "a completed successful ci:selected draft run on the head did not cover the ready run: marking ready should reuse it, not pay for a second full run"
+  # (b) SAFETY: the same proof but MISSING one integration cell on the head does NOT cover -- a required
+  #     check that never succeeded on the exact head must still run (ci-cover's all-or-nothing cover).
+  fixture "$(cand 28 "$SHA" pull_request completed success "$NOW" "$dir/ready-nocells")"
+  [ "$(covered_of "$sc" "$dir/c.json")" = false ] || err "a path-selected draft run missing an integration cell covered the ready run: a required check would be skipped with no SUCCESS on the exact head"
+  # (c) SAFETY: the same proof but FAILED does NOT cover.
+  fixture "$(cand 29 "$SHA" pull_request completed failure "$NOW" "$dir/ready")"
+  [ "$(covered_of "$sc" "$dir/c.json")" = false ] || err "a FAILED ci:selected draft run covered the ready run"
+  # (d) SAFETY: the proof on ANOTHER sha does NOT cover -- success must be on the exact head.
+  fixture "$(cand 30 "$OTHER" pull_request completed success "$NOW" "$dir/ready")"
+  [ "$(covered_of "$sc" "$dir/c.json")" = false ] || err "a ci:selected draft run on another head sha covered the ready run: success must be on the exact head"
+  # (e) the lander's `selected=true` dispatch (a workflow_dispatch of the path-selected set, no soak)
+  #     covers the ready run just the same (ci-cover accepts a workflow_dispatch candidate).
+  fixture "$(cand 32 "$SHA" workflow_dispatch completed success "$NOW" "$dir/ready")"
+  [ "$(covered_of "$sc" "$dir/c.json")" = true ] || err "a selected=true dispatch of the path-selected set did not cover the ready run"
+
+  # 16. A BASE-ONLY run NEVER wrongly covers a ci:selected run: the draft's earlier (pre-label) fast run
+  #     is a completed successful pull_request run on the same head, but it ran no integration cell, so it
+  #     must NOT cover the ci:selected run -- that run has to actually EXECUTE its path-selected cells, not
+  #     be skipped because a base run sits on the head. (The exact-head success rule, seen from the side of
+  #     the run being decided.) A full-or-ready candidate does cover it.
+  sc=$(scope_of true '["ci:selected"]' "$FILES")   # the ci:selected draft run's need (heavy + cells)
+  grep -qxF 'heavy=true' <<<"$sc" || err "the self-test's ci:selected scope did not get the heavy set (a base candidate would then wrongly cover it)"
+  fixture "$(cand 33 "$SHA" pull_request completed success "$NOW" "$dir/base")"
+  [ "$(covered_of "$sc" "$dir/c.json")" = false ] || err "a base-only (fast) run on the head covered a ci:selected run: the selected run must EXECUTE its cells, not be skipped by a run that ran none"
+  fixture "$(cand 34 "$SHA" pull_request completed success "$NOW" "$dir/ready")"
+  [ "$(covered_of "$sc" "$dir/c.json")" = true ] || err "a completed successful path-selected run did not cover an identical ci:selected run on the same head"
+
+  [ $rc = 0 ] && echo "ci-cover self-test: ok (16 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run's soak / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run)"
   return $rc
 }
 
