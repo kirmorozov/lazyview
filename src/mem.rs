@@ -24,12 +24,66 @@
 //! container limit cannot disagree any more: with the limit as the total, the budgets *are* the
 //! limit, and a manifest that is too small for them is no longer possible.
 //!
+//! # What that sum actually commits (review R-8, #592)
+//!
+//! "Each of the four holds `U / 4`" is the whole of the process's committed memory, and it is
+//! committed exactly: the four holds — the changes buffered for builds, the rows of a prepared XA
+//! transaction, the keys kept for targets that are behind, and the dedup core — add up to `U`
+//! itself, which is `total − R`. Nothing else may be counted as another share of `U`, because there
+//! is nothing left to share: a fifth process hold would have to come out of `R`, and `R` is the
+//! room the rule leaves for what it does not police (the `DRAIN_DIVISOR` comment is the same
+//! admission about the queue). The two extra buffers are therefore derived the other way, and the
+//! sum of the committed shares has to be read with its one qualification:
+//!
+//! ```text
+//! queue  +  four holds           =  U/32 + U        ≤ total   while U/32 ≤ R
+//! ```
+//!
+//! — which the rule holds for every total up to `U = 4 GiB`, the point where the queue's own share
+//! outgrows `R`'s ceiling of 128 MiB (both halves are asserted per total, in the tests of this
+//! module, rather than left to be inferred).
+//!
 //! The fifth hold — the changes buffered for lagging targets' whole-view catch-up builds, all of
 //! them together — is deliberately not another share of `U`: it is a quarter of the build hold,
 //! itself capped by `R`. The reason is the one rule that holds it: that buffer is the one the
 //! engine must be free to give up rather than pause the shared binlog reader for, so its size is
 //! bounded by what the engine already keeps outside the budgets and not by the memory the holds
-//! were promised (lv-super ruling 2026-11-27, `MemoryBudget::lag_build_hold_bytes`).
+//! were promised (lv-super ruling 2026-11-27, `MemoryBudget::lag_build_hold_bytes`). It is a
+//! sub-share, so it is not added to the sum above: the build hold is already in it.
+//!
+//! The sixth buffer is the in-memory cascade cache, and it is neither of those things: it is not a
+//! share of `U` (that would be the over-commitment `4 × U/4 + U/8`, which is what R-8 was raised
+//! against), and it is not a sub-share of a hold either, because no hold's owner spends these
+//! bytes. What it is, is a **ceiling on one live version's cache** — the counter it bounds is
+//! `ViewDirty::cache_bytes`, one per version — sized at half a hold (`U / 8`,
+//! [`MemoryBudget::cascade_hold_bytes`]) so that a cache miss costs bounded work (a bounded name
+//! read or a whole-view refresh) instead of the memory the owner wants for steady operation. Its
+//! aggregate is therefore a multiple of the number of versions, and the honest statement of it is
+//! this sentence: **the process's total bounds each cache and nothing bounds the number of views**,
+//! so the memory the cascade caches can hold between them is
+//!
+//! ```text
+//! views × live versions × U/8,        with live versions ≤ 2 per view
+//! ```
+//!
+//! where the factor of versions is bounded structurally — a slot has one `live` version and at most
+//! one `next` building (`src/engine/mod.rs`), and the `next` of at most `LAZYVIEW_BUILD_CONCURRENCY`
+//! views exists at a time (the build semaphore) — while `views` is whatever the operator's DDL
+//! defines. On the numbers: the project's own reliability workload, the 7 cascade views of
+//! `tests/common/soakwork.rs::soak_cascade_views`, holds 7 × 128 MiB = **896 MiB** at the fallback
+//! total (three quarters of the 1152 MiB the process was given) and 7 × 512 MiB = **3.5 GiB** at
+//! `U = 4 GiB` — twice either figure with a build in flight on each of the seven, which is the
+//! `N = 2` case. Widening the workload rather than the total, at `U = 4 GiB`: 64 cascade views with
+//! a live and a building version each can hold 64 × 2 × 512 MiB = **64 GiB** on a process whose
+//! total was 4224 MiB. That the
+//! aggregate is unbounded in `views` is the property, not an accident of wording: it is why
+//! `lazyview_bytes_held{kind="cascade"}` is reported as a sum over versions with the per-version
+//! budget beside it, and why bounding this buffer for the process — one shared counter, and what
+//! that costs a small view whose keeps a big view exhausted, since the gap latch is per version too
+//! — is the open question carried in the body of #592 for the owner rather than a behaviour of this
+//! rule. What bounds each cache is the bound itself: past `U / 8` no further child row is kept and
+//! the route is latched as a gap, and no kept entry is ever evicted, so a cache sits at `U/8` plus
+//! one entry's overshoot and never above it ([`crate::accumulate`]).
 //!
 //! All of this runs once, in `Config::from_lookup` at startup. The hot path only reads the
 //! numbers `Config` carries; nothing here is called per binlog event.
@@ -145,6 +199,38 @@ pub struct MemoryBudget {
     pub lag_target_bytes: usize,
     /// The dedup core's own byte bound (`exec::Dedup::new`: its caller stops reading above it).
     pub dedup_max_bytes: usize,
+    /// The in-memory cascade cache (`crate::cascade`: the kept child rows of mapped cascades,
+    /// review R-01's unbounded buffer). The bound that acts lives at the put/child/parent call
+    /// sites of `crate::accumulate` (the counter `ViewDirty::cache_bytes`): past it no further
+    /// child row is kept, the route is latched as a gap, and a parent change on that route costs
+    /// a bounded name read or a whole-view refresh — a refresh, never a rebuild. Half the hold
+    /// the total gives the correctness buffers: a cache miss costs bounded work (a refresh), an
+    /// overflow here costs the memory the owner wants for steady operation.
+    ///
+    /// Its SCOPE is a live version's, not the process's, which the sizing rule's word "share" does
+    /// not say and R-8 asked to state: the counter it bounds is `ViewDirty::cache_bytes`, one per
+    /// live version, so this field is the ceiling of ONE version's cache and the process's total for
+    /// the buffer is a multiple of it — `views × live versions × cascade_hold_bytes`. Each factor is
+    /// bounded by something except the first: at most one `live` and one building `next` version per
+    /// slot ([`crate::engine`]'s `Slot`), the `next` of at most `LAZYVIEW_BUILD_CONCURRENCY` views at
+    /// a time (the build semaphore), and each cache capped at this number plus one entry's overshoot
+    /// (nothing is evicted, `crate::accumulate`) — while **nothing bounds the number of views**: it
+    /// is what the operator's DDL defines. Concretely: the fallback total (1152 MiB → a 256 MiB
+    /// hold) gives 128 MiB per cache, so the 7 cascade views of the project's own reliability
+    /// workload (`tests/common/soakwork.rs::soak_cascade_views`) reach 896 MiB of it — three quarters
+    /// of what the process was given, for a buffer the rule priced at half a hold — and 1792 MiB with
+    /// a build in flight on each; at `U = 4 GiB` the ceiling is 512 MiB and 64 cascade views with a
+    /// live and a building version each can hold 64 GiB. No view count turns this into a bound on the
+    /// process. What follows from that is stated where an operator reads it ([`crate::metrics`]'s
+    /// `HeldGauge`: `lazyview_bytes_held{kind="cascade"}` is the SUM over live versions and may read
+    /// above this field, with `lazyview_bytes_budget_bytes{kind="cascade"}` beside it as the
+    /// per-version figure) rather than hidden, and the process-wide form of the bound — one shared
+    /// counter, with what that costs a small view whose keeps a big view exhausted, since
+    /// `cascade_budget_gap` is per version too — is the open question carried in the body of #592 for
+    /// the owner. The arithmetic of all of it is pinned by `the_committed_shares_fit_the_total` and
+    /// `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` below, so that a change to any
+    /// of these factors is a decision and not a drift.
+    pub cascade_hold_bytes: usize,
 }
 
 impl MemoryBudget {
@@ -154,14 +240,31 @@ impl MemoryBudget {
     pub fn from_total(total: u64, source: BudgetSource) -> Self {
         let reserve = (total / 8).clamp(RESERVE_MIN, RESERVE_MAX);
         let u = total.saturating_sub(reserve);
+        // The four holds below are `U / 4` apiece, which is `U` exactly: together they ARE the
+        // process's committed memory, and the queue's `U / 32` on top of them is the part `R`
+        // absorbs (`DRAIN_DIVISOR`'s comment). Nothing else may be derived as another share of `U`;
+        // `the_committed_shares_fit_the_total` is the test of that sentence and of where it stops
+        // being true (the queue outgrowing `R`'s ceiling above `U = 4 GiB`).
         let drain = (u / DRAIN_DIVISOR).max(MIN_BYTES);
         let hold = (u / HOLD_DIVISOR).max(MIN_BYTES);
         // The hold of a lag catch-up is a SUB-SHARE of the build hold (a quarter of it), itself
-        // capped by the reserve the rule already keeps outside the budgets: whatever the total, the
-        // four holds plus this fifth still fit it, which is the whole point of deriving them from
-        // one number (and the catch-up is the one hold that must never be traded against the
-        // shared binlog reader — see `MemoryBudget::lag_build_hold_bytes`).
+        // capped by the reserve the rule already keeps outside the budgets — so it is NOT one more
+        // term in the committed sum above: the build hold it is carved out of is already counted, and
+        // the cap is what stops a large container turning the catch-up into memory the four holds
+        // were promised. (And the catch-up is the one hold that must never be traded against the
+        // shared binlog reader — see `MemoryBudget::lag_build_hold_bytes`.) Same for
+        // `lag_target_bytes` below: a quarter of the lag hold, so a share of a counted term, not a
+        // term.
         let catch_up = (hold / 4).min(reserve).max(MIN_BYTES);
+        // The cascade cache: HALF a hold (`U / 8`), and deliberately not a share of `U` either. It is
+        // the ceiling of ONE live version's cache — the counter it bounds is `ViewDirty::cache_bytes`,
+        // one per version, so `views × live versions` of them exist at once — and so it is neither a
+        // fifth process hold (that would be the over-committed `4 × U/4 + U/8`, the arithmetic R-8
+        // was raised against) nor a sub-share of a hold (no hold's owner spends these bytes, which is
+        // what makes `lag_build_hold_bytes` a sub-share rather than an extra term). The module docs
+        // price the aggregate and say what bounds each factor and what bounds none of them;
+        // `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` is the test of it.
+        let cascade = (hold / 2).max(MIN_BYTES);
         let as_usize = |b: u64| b.min(usize::MAX as u64) as usize;
         Self {
             source,
@@ -178,6 +281,7 @@ impl MemoryBudget {
             // few replicas behind together still fit the hold the total gave this buffer.
             lag_target_bytes: as_usize((hold / LAG_TARGET_SHARE).max(1)),
             dedup_max_bytes: as_usize(hold),
+            cascade_hold_bytes: as_usize(cascade),
         }
     }
 
@@ -365,6 +469,177 @@ mod tests {
             "and the catch-up hold stops at the reserve: {}",
             m.lag_build_hold_bytes
         );
+    }
+
+    /// The committed sum of the sizing rule, stated per total instead of implied by the module docs
+    /// (review R-8, #592). What the process commits is the four holds — the changes buffered for
+    /// builds, the rows of a prepared XA transaction, the keys kept for targets that are behind, the
+    /// dedup core — at `U / 4` apiece, which is `U` exactly, plus the queue's `U / 32` out of the
+    /// reserve. The two sub-shares are deliberately NOT terms of their own, and the test says which
+    /// they are and what they are inside of: `lag_build_hold_bytes` is a quarter of the build hold
+    /// (capped by the reserve), `lag_target_bytes` a quarter of the lag hold. The cascade cache is
+    /// not in this sum either, and not because it is small: the counter it bounds is one per live
+    /// version, so there is no process share of it to commit — its aggregate is the next test's
+    /// business, and the module docs' sentence that nothing bounds the number of views.
+    #[test]
+    fn the_committed_shares_fit_the_total() {
+        // 48 MiB (the reserve at its floor) through the fallback total, whose historical constants
+        // `fallback_is_the_historical_constants` pins (32 / 256 / 256 / 256 / 256 MiB), up to the
+        // largest container the rule's own promise covers: `U = 4 GiB`, i.e. 4224 MiB of total.
+        for total_mib in [48u64, 128, 512, 1024, 1152, 2048, 4224] {
+            let m = MemoryBudget::from_total(total_mib * MIB, BudgetSource::CgroupV2);
+            let holds = m.build_hold_bytes + m.xa_hold_bytes + m.lag_hold_bytes + m.dedup_max_bytes;
+            let committed = m.drain_max_bytes + holds;
+            assert!(
+                committed <= m.total as usize,
+                "{} MiB total: the queue and the four holds commit {} MiB of {} MiB",
+                total_mib,
+                committed >> 20,
+                m.total >> 20,
+            );
+            // The holds are the whole of `U`, not a share of it with room left over: this is the
+            // arithmetic R-8 turned on, and why the cascade cache could not be a fifth term.
+            assert_eq!(
+                holds,
+                (m.total as usize) - m.reserve,
+                "{} MiB total: the four holds are `U` itself",
+                total_mib
+            );
+            // The sub-shares, each inside a term already counted above (the reason they are not
+            // added), and the catch-up additionally capped by the reserve the rule keeps outside.
+            assert!(
+                m.lag_build_hold_bytes <= m.build_hold_bytes && m.lag_build_hold_bytes <= m.reserve,
+                "{} MiB total: the catch-up hold is a share of the build hold, capped by the reserve",
+                total_mib
+            );
+            assert!(
+                m.lag_target_bytes <= m.lag_hold_bytes,
+                "{} MiB total: one behind target's share is inside the lag hold",
+                total_mib
+            );
+            // And the qualification of the promise, named rather than left out: the queue fits the
+            // reserve while `U ≤ 4 GiB`, and past that its own share outgrows the reserve's ceiling.
+            assert_eq!(
+                m.drain_max_bytes <= m.reserve,
+                (m.total as usize) - m.reserve <= 4096 * MIB_US,
+                "{} MiB total: the queue is absorbed by the reserve exactly while `U ≤ 4 GiB`",
+                total_mib
+            );
+        }
+        // Above that ceiling the sum of the committed shares passes the total, on main's own rule and
+        // without the cascade cache's help: the queue's `U / 32` keeps growing while the reserve
+        // stopped at 128 MiB. Said here because a reader of "the budgets ARE the limit" deserves the
+        // boundary — and because it is the reason a fifth process hold was never on the table.
+        let big = MemoryBudget::from_total(64 * 1024 * MIB, BudgetSource::CgroupV2);
+        let committed = big.drain_max_bytes
+            + big.build_hold_bytes
+            + big.xa_hold_bytes
+            + big.lag_hold_bytes
+            + big.dedup_max_bytes;
+        assert!(
+            committed > big.total as usize,
+            "a 64 GiB container: the queue alone ({} MiB) is past the reserve ({} MiB), so the \
+             committed shares read {} MiB against a total of {} MiB",
+            big.drain_max_bytes >> 20,
+            big.reserve >> 20,
+            committed >> 20,
+            big.total >> 20,
+        );
+    }
+
+    /// The cascade cache's arithmetic, on the page and under the test (review R-8): half a hold is
+    /// the ceiling of ONE live version's cache; what the process can hold in the buffer is
+    /// `views × live versions × cascade_hold_bytes`; every factor of that but the first is bounded by
+    /// something in the engine; and the total is not a bound on the aggregate, because nothing bounds
+    /// the number of views. The figures the module docs, the gauge docs and the PR body put on it are
+    /// asserted here, so changing one of them takes a decision and not a quiet edit.
+    #[test]
+    fn the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced() {
+        /// The most versions of one view that hold a cache at once: `Slot` has one `live` and at most
+        /// one `next` building (the `next` of at most `LAZYVIEW_BUILD_CONCURRENCY` views exists at a
+        /// time — the build semaphore of `Engine::start`, which is the process-wide bound on the
+        /// second factor).
+        const VERSIONS_PER_VIEW: u64 = 2;
+
+        for (total_mib, per_cache_mib) in [(1152u64, 128u64), (4224, 512)] {
+            let m = MemoryBudget::from_total(total_mib * MIB, BudgetSource::CgroupV2);
+            assert_eq!(
+                m.cascade_hold_bytes,
+                (per_cache_mib as usize) * MIB_US,
+                "{} MiB total: the ceiling of one version's cache is half the hold, `U / 8`",
+                total_mib
+            );
+            assert!(
+                m.cascade_hold_bytes < m.build_hold_bytes,
+                "it is a ceiling on one cache, not another `U / 4` claiming to be a process share"
+            );
+        }
+
+        // The project's own reliability workload on the fallback total: the 7 cascade views of
+        // `tests/common/soakwork.rs::soak_cascade_views`, one version each.
+        let m = MemoryBudget::fallback();
+        assert_eq!(
+            m.cascade_hold_bytes,
+            128 * MIB_US,
+            "the fallback's half-hold"
+        );
+        assert_eq!(
+            7 * m.cascade_hold_bytes as u64,
+            896 * MIB,
+            "the number the gauge docs ask an operator to expect"
+        );
+        assert!(
+            7 * m.cascade_hold_bytes as u64 > (3 * m.total) / 4,
+            "three quarters of the process, for a buffer the rule priced at half a hold"
+        );
+        assert_eq!(
+            7 * VERSIONS_PER_VIEW * m.cascade_hold_bytes as u64,
+            1792 * MIB,
+            "and more than the process was given, with a build in flight on each of the seven"
+        );
+
+        // The number the review asked for: `V = 64` cascade views, `N = 2` versions each, at the total
+        // that gives `U = 4 GiB`.
+        let m = MemoryBudget::from_total(4224 * MIB, BudgetSource::CgroupV2);
+        assert_eq!(
+            (m.total as usize) - m.reserve,
+            4096 * MIB_US,
+            "the total whose `U` is 4 GiB"
+        );
+        let aggregate = 64 * VERSIONS_PER_VIEW * m.cascade_hold_bytes as u64;
+        assert_eq!(
+            aggregate,
+            64 * 1024 * MIB,
+            "64 views × 2 versions × 512 MiB is 64 GiB of cache"
+        );
+        // And the same workload the project ships, at that total: the 7 cascade views of
+        // `soak_cascade_views` on one live version each, then with a build in flight on each. The
+        // figures the docs and the chaos scenario's comment put on it.
+        assert_eq!(
+            7 * m.cascade_hold_bytes as u64,
+            3584 * MIB,
+            "the reliability workload's 7 views at `U = 4 GiB` hold 3.5 GiB of cache, against a \
+             process total of 4224 MiB"
+        );
+        assert_eq!(
+            7 * VERSIONS_PER_VIEW * m.cascade_hold_bytes as u64,
+            7168 * MIB,
+            "and 7 GiB of it with a build in flight on each of the seven"
+        );
+        assert!(
+            aggregate > 12 * m.total,
+            "the aggregate is bounded by the per-version ceiling times the views, never by the \
+             process: {} GiB against {} MiB of total, which the module docs say in so many words and \
+             the body of #592 carries as the open question of a process-wide bound",
+            aggregate >> 30,
+            m.total >> 20,
+        );
+        // What does bound each cache is the bound itself — past the ceiling nothing further is kept,
+        // the route latches as a gap, and no kept entry is ever evicted, so a cache sits at the
+        // ceiling plus one entry's overshoot: pinned by
+        // `accumulate::tests::cascade_budget_counter_is_the_maps_own_bytes` (unit) and
+        // `chaos_cascade_budget_bounds_and_repairs` (integration), which is why the aggregate above is
+        // a reachable ceiling and not an unbounded leak.
     }
 
     /// The v2 `max` means no limit: the v1 file is consulted next, and the fallback after it.

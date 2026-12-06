@@ -119,6 +119,52 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
             }
         }
     }
+    // Every bounded buffer of the engine, one `kind` per buffer (`crate::metrics::HeldGauge`,
+    // review R-7.2 / issue #599): the bytes it holds, the decisions its byte budget made, and the
+    // budget it is held to. The first two are loaded from the counter the bound itself maintains,
+    // at the moment this text is built — never from a copy an earlier pass computed about itself,
+    // which is exactly the shape that let #599 report rows in flight on a provably idle engine.
+    // The reading of the `cascade` row, and what to compare it with, is the `HeldGauge` doc's
+    // operator section and `Config::mem.cascade_hold_bytes`.
+    let held = crate::metrics::held_gauges();
+    if !held.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP lazyview_bytes_held Estimated bytes one bounded buffer of the engine holds, by kind, loaded from the counter the bound itself maintains. The ceiling it is compared with is per live version (see Config's cascade_hold_bytes and the module docs of lazyview::mem for the aggregate), so a sum above one budget is the rule working, not a leak; read it with lazyview_budget_decisions_total.\n# TYPE lazyview_bytes_held gauge"
+        );
+        for g in &held {
+            let _ = writeln!(
+                out,
+                "lazyview_bytes_held{{kind=\"{}\"}} {}",
+                escape_label(g.kind()),
+                g.held()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP lazyview_budget_decisions_total Times a byte budget made a decision for one of the engine's bounded buffers, by kind: a keep it refused (the rows were never kept, the route latched as a gap) or a repair it cost (a parent change on such a route paying the bounded name read or the whole-view refresh rather than the map). One per decision, never per binlog event: a rate here is the bound doing its work, and it is the counter to read next to lazyview_bytes_held.\n# TYPE lazyview_budget_decisions_total counter"
+        );
+        for g in &held {
+            let _ = writeln!(
+                out,
+                "lazyview_budget_decisions_total{{kind=\"{}\"}} {}",
+                escape_label(g.kind()),
+                g.decisions()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP lazyview_bytes_budget_bytes The byte budget this kind is held to, as the engine's startup resolved it from the process's memory total (lazyview::mem): the number the gauge above is compared with per live version, not a ceiling on the sum.\n# TYPE lazyview_bytes_budget_bytes gauge"
+        );
+        for g in &held {
+            let _ = writeln!(
+                out,
+                "lazyview_bytes_budget_bytes{{kind=\"{}\"}} {}",
+                escape_label(g.kind()),
+                g.budget()
+            );
+        }
+    }
     // Per target the engine has reported down at least once (Part B, pg targets): 1 while none of
     // its writes land — the changes are buffered for it and retried at the connect backoff — and 0
     // once the owed set was written. The entry stays after the recovery so that "never down" and
@@ -239,6 +285,42 @@ mod tests {
         assert!(
             text.contains("lazyview_liveness_limit_seconds 900\n"),
             "{text}"
+        );
+    }
+
+    /// Every kind reaches the text an operator scrapes, and each on its own row (review R-7.2): a
+    /// kind that counts but never renders is decoration, so this asserts the rows and the numbers of
+    /// two kinds charged differently — and that the number is what the counter holds *now*, not a
+    /// copy some earlier pass remembered (the property #599 was filed for, visible in the text).
+    #[test]
+    fn held_kinds_render_their_own_rows() {
+        let m = Metrics::default();
+        let a = crate::metrics::held_gauge("render_cascade_like");
+        let b = crate::metrics::held_gauge("render_other_like");
+        a.charge(700);
+        a.decide_n(3);
+        a.set_budget(4096);
+        b.set_budget(8192);
+        let text = prometheus(&m, &healthy(), &Settings::default());
+        for want in [
+            "lazyview_bytes_held{kind=\"render_cascade_like\"} 700",
+            "lazyview_bytes_held{kind=\"render_other_like\"} 0",
+            "lazyview_budget_decisions_total{kind=\"render_cascade_like\"} 3",
+            "lazyview_budget_decisions_total{kind=\"render_other_like\"} 0",
+            "lazyview_bytes_budget_bytes{kind=\"render_cascade_like\"} 4096",
+            "lazyview_bytes_budget_bytes{kind=\"render_other_like\"} 8192",
+            "# TYPE lazyview_bytes_held gauge",
+        ] {
+            assert!(
+                text.lines().any(|l| l == want),
+                "missing {want:?} in\n{text}"
+            );
+        }
+        a.charge(100);
+        let text = prometheus(&m, &healthy(), &Settings::default());
+        assert!(
+            text.contains("lazyview_bytes_held{kind=\"render_cascade_like\"} 800"),
+            "the text follows the counter, not a remembered copy:\n{text}"
         );
     }
 }
