@@ -147,6 +147,8 @@ pub(super) struct BufferedCtx {
     stale_report: bool,
     fail_target: Option<String>,
     transient: bool,
+    /// The hold of the lookup phase, `LAZYVIEW_TEST_CATCHUP_DELAY` (see `prepare`).
+    delay: Option<Duration>,
 }
 
 /// The catch-up faults the tests still owe themselves (`Config::test_catchup_*`), held on the
@@ -163,6 +165,7 @@ pub(super) struct CatchupHooks {
     pub(super) fail_target: Option<(String, String)>,
     pub(super) transient: Option<String>,
     pub(super) shadow_window: Option<String>,
+    pub(super) delay: Option<(String, Duration)>,
 }
 
 impl CatchupHooks {
@@ -173,6 +176,7 @@ impl CatchupHooks {
             fail_target: cfg.test_catchup_fail_target.clone(),
             transient: cfg.test_catchup_transient.clone(),
             shadow_window: cfg.test_catchup_shadow_window.clone(),
+            delay: cfg.test_catchup_delay.clone(),
         }
     }
 
@@ -261,6 +265,12 @@ impl Engine {
         })
         .is_some();
         let shadow_in_window = in_window || self.replay_live(&shadow).is_some();
+        // The hold of the lookup phase (`LAZYVIEW_TEST_CATCHUP_DELAY`), spent here so it lands in
+        // the one run the test names.
+        let delay = CatchupHooks::fire(&mut self.catchup_hooks.delay, |(m, _)| {
+            view.contains(m.as_str())
+        })
+        .map(|(_, d)| d);
         let ctx = BufferedCtx {
             def_id,
             generation,
@@ -283,6 +293,7 @@ impl Engine {
             src: None,
             dial_failed,
             work: crate::stats::Work::default(),
+            delay,
             shadow_in_window,
             stale_report,
             fail_target,
@@ -456,6 +467,14 @@ impl BufferedCtx {
             // and only this one belongs to `Work` (see the field).
             let resolve = (dirty.units.len(), self.work.lookup_queries);
             derive_pending(self, &plan, &mut dirty).await?;
+            // The hold, AFTER the baseline above and before the lookups below: it holds THIS run
+            // in the window its own cost is measured over, so the engine's other lookups (the
+            // loop's, or another run's) are falling in it while the run reads its own tally back.
+            // Without it that overlap is a race, and a race a test cannot arrange cannot assert
+            // that the tally is the run's own.
+            if let Some(d) = self.delay {
+                tokio::time::sleep(d).await;
+            }
             p.rebuild |= dirty.rebuild;
             let mut units = dirty.units.clone();
             lookups(

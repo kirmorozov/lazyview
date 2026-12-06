@@ -2256,57 +2256,139 @@ fn reg_catchup_catches_up_under_an_open_replay_window() {
 }
 
 /// A catch-up's `Work` counts only its own statements. This is not a cosmetic number:
-/// `stats.rs` decides whether a refresh is a refresh at all from `source_queries` and
+/// `stats.rs:211` decides whether a refresh is a refresh at all from `source_queries` and
 /// `lookup_queries` being non-zero, so a run that reported another's reads would move
-/// `refreshes`, `updated` and `last_refresh_unix` for a view whose rows never moved.
+/// `refreshes`, `updated` and `last_refresh_unix` for a view whose rows never moved, and a run
+/// that reported nothing would drop its own refresh.
 ///
-/// The falsifiable part is the pair of bounds: while the catch-up of `r_c_work` was in flight,
-/// the loop was made to run hundreds of lookups of its own for a live view. The run's own line
-/// must stay inside the handful its own changes need — a delta of the engine-wide counter, which
-/// is what this code did first, would report the whole of the loop's work and break the bound.
+/// The pair of bounds is what makes this a test rather than a comment, and both sides of it carry
+/// weight:
+///
+/// * the run's own line stays the handful its two changes ask (`1..=64`), and
+/// * the instance's counter moves by more than ten times that over the same window, which is what
+///   makes the first bound one a borrowed counter cannot satisfy: `LAZYVIEW_TEST_CATCHUP_DELAY`
+///   holds the run inside the window its cost is measured over (the hook's whole purpose) while
+///   the binlog loop resolves the 4000 regions 2000 moved customers now belong to, one statement
+///   each (`LAZYVIEW_QUERY_CHUNK=1`). A `Work` read as a delta of the instance's counter reports
+///   loop's thousands and fails the first bound; `red_arm5` of `tmp/catchup-reds.sh` is the leg
+///   that shows this test is red without the per-task tally.
+///
+/// Both sides had to be forced, and that is worth recording: an earlier shape of this fixture
+/// projected a join (`SELECT c.name, COUNT(*) … GROUP BY c.name`) and changed only that joined
+/// table, so every unit was already named by the run's own row images — the run logged
+/// `lookups=0`, the instance's counter moved by 2, and no accounting could have failed the bounds.
+/// The chain below is the shape that does ask: a group key lives in a table the changed row is not
+/// in, so naming the units a change moves is a statement on the source. The run's side is a
+/// customer moving region and a region renamed; the loop's side is 1000 regions renamed at one key
+/// per statement.
 #[test]
 fn reg_catchup_work_counts_only_its_own_queries() {
     scenario("reg_catch_work", |ctx| async move {
         use std::collections::HashMap;
+        fn values(n: usize, f: impl Fn(usize) -> String) -> String {
+            (0..n).map(f).collect::<Vec<_>>().join(",")
+        }
+        // The chain of `reg_grouped_chain_long_catch_up_is_chunked`: the group key is the region's
+        // NAME, which the changed rows of `custs` and `pays` do not carry.
         let spec = ViewSpec::new(
             "r_c_work",
             Kind::Incremental,
-            "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c \
-             ON c.id = o.customer_id /*c_work*/",
+            "SELECT r.name, COUNT(*) AS n, SUM(p.amount) AS paid FROM pays p JOIN orders o \
+             ON o.id = p.order_id JOIN custs c ON c.id = o.customer_id JOIN regs r \
+             ON r.id = c.reg_id GROUP BY r.name /*c_work*/",
         )
         .with_targets("source,t1");
-        let hooks = [("LAZYVIEW_TEST_BUILD_DELAY", "/*c_work*/:9000")];
-        let (db, t1, mut eng, mut c) =
-            catch_up_fixture(&ctx, "reg_catch_work", &spec, &hooks).await?;
-        // A second, live view on the same tables: its refreshes are what fill the engine-wide
-        // counter while the run above is reading.
-        let busy = ViewSpec::new(
-            "r_c_busy",
-            Kind::Incremental,
-            "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c \
-             ON c.id = o.customer_id",
-        )
-        .with_targets("source,t1");
-        add_views(&mut c, std::slice::from_ref(&busy)).await?;
-        wait_ready(&mut c, &mut eng, &["r_c_busy"], t_ready()).await?;
-        let before = eng.snapshot();
-        // The change the catch-up owes, and the loop's own work beside it.
-        exec(
+        let hooks = [
+            // Long enough to cover the setup below (the loop's tables and its view are made while
+            // this build stands); the hold is what the run itself spends.
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*c_work*/:20000"),
+            // The build's hook matches the definition's text; the catch-up's hooks are held per
+            // view on the engine and match the view's NAME (`CatchupHooks::fire`).
+            ("LAZYVIEW_TEST_CATCHUP_DELAY", "r_c_work:1500"),
+            // One key per lookup statement: the loop's work below has to be many statements, not
+            // one chunked one.
+            ("LAZYVIEW_QUERY_CHUNK", "1"),
+        ];
+        // The fixture of `catch_up_fixture` with the tables made FIRST: the view cannot be added
+        // before the tables it reads exist, and its build is what the hold below keeps open.
+        let db = ctx.new_db("reg_catch_work").await?;
+        let t1 = ctx.new_db("reg_catch_work_t1").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, DDL).await?;
+        exec_all(&mut c, CHAIN_DDL).await?;
+        // The loop's own chain, over tables of its own, so its reads cannot be confused with the
+        // run's: 4000 regions with one customer, one order and one payment apiece.
+        exec_all(
             &mut c,
-            "INSERT INTO orders VALUES (60, 1, 'mine'), (61, 2, 'mine')",
+            &[
+                "CREATE TABLE regs2 (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+                "CREATE TABLE custs2 (id INT PRIMARY KEY, reg_id INT NULL, name VARCHAR(20) NOT NULL)",
+                "CREATE TABLE orders2 (id INT PRIMARY KEY, customer_id INT NULL, status VARCHAR(10) NOT NULL)",
+                "CREATE TABLE pays2 (id INT PRIMARY KEY, order_id INT NULL, amount DECIMAL(10,2) NOT NULL)",
+            ],
         )
         .await?;
-        for i in 0..200 {
-            exec(
-                &mut c,
-                &format!(
-                    "INSERT INTO orders VALUES ({}, {}, 'noise')",
-                    7000 + i,
-                    1 + (i % 3)
-                ),
-            )
-            .await?;
+        for chunk in 0..4 {
+            let at = |i: usize| chunk * 1000 + i;
+            exec(&mut c, &format!("INSERT INTO regs2 VALUES {}", values(1000, |i| format!("({}, CONCAT('r', {}))", at(i), at(i))))).await?;
+            exec(&mut c, &format!("INSERT INTO custs2 VALUES {}", values(1000, |i| format!("({0}, {0}, CONCAT('c', {0}))", at(i))))).await?;
+            exec(&mut c, &format!("INSERT INTO orders2 VALUES {}", values(1000, |i| format!("({}, {}, 'new')", at(i), at(i))))).await?;
+            exec(&mut c, &format!("INSERT INTO pays2 VALUES {}", values(1000, |i| format!("({}, {}, 1.00)", at(i), at(i))))).await?;
         }
+        ensure_lazyview_table(&mut c).await?;
+        let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+        ov.extend(hooks.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        let live = ViewSpec::new(
+            "r_c_live",
+            Kind::Incremental,
+            "SELECT r.name, COUNT(*) AS n, SUM(p.amount) AS paid FROM pays2 p JOIN orders2 o \
+             ON o.id = p.order_id JOIN custs2 c ON c.id = o.customer_id JOIN regs2 r \
+             ON r.id = c.reg_id GROUP BY r.name",
+        )
+        .with_targets("source,t1");
+        // The loop's view first and fully live: its refreshes are the foreign work, and a build of
+        // its own standing next to the measured one would spend the hold instead of being spendable
+        // during it.
+        add_views(&mut c, &[live.clone()]).await?;
+        wait_ready(&mut c, &mut eng, &["r_c_live"], t_ready()).await?;
+        add_views(&mut c, &[spec.clone()]).await?;
+        wait_state(&mut c, &mut eng, &spec.name, "building", t_ready()).await?;
+        // What the measured run owes, and the whole of its cost: a customer moved to another
+        // region (the new region's name is in `regs`, which this change's images do not carry) and
+        // a region renamed (the members of the old name are in `custs`, which the source alone can
+        // list). A few keys, so a few statements.
+        exec(&mut c, "UPDATE custs SET reg_id = 3 WHERE id = 1").await?;
+        exec(&mut c, "UPDATE regs SET name = 'north2' WHERE id = 1").await?;
+        let before = eng.snapshot();
+        // The foreign work only once the run has been handed over: the handoff line is the last
+        // point before the task takes the baseline of its tally, so the loop's statements fall
+        // inside the held window instead of beside it.
+        let t = std::time::Instant::now();
+        while logged_before(
+            &eng,
+            "the catch-up after the build runs off the binlog loop view=r_c_work",
+        )
+        .is_none()
+        {
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the build of the measured view never handed its changes to a catch-up, so there \
+                 was no run to count: {}",
+                fmt_snapshot(&eng.snapshot().since(&before))
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The handoff is the last thing logged before the task takes its baseline, so the moment
+        // this loop ends is the moment the hold starts to count.
+        let handed = std::time::Instant::now();
+        // Half of the loop's customers move to another region — 2000 changed rows, and every one
+        // of them names its unit by a row of ANOTHER table (`regs2`), which is what a lookup
+        // statement is. Renaming regions instead would ask nothing: the changed row is the group
+        // key's own row, so the images answer it (an earlier shape of this line did exactly that
+        // and left the counter where it was).
+        exec(&mut c, "UPDATE custs2 SET reg_id = (id + 1500) % 4000 WHERE id < 2000").await?;
         let t = std::time::Instant::now();
         let lookups = loop {
             if let Some(n) = logged_lookups(&eng, "r_c_work") {
@@ -2318,21 +2400,49 @@ fn reg_catchup_work_counts_only_its_own_queries() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        let d = eng.snapshot().since(&before);
-        // Two units, one chunk, one lookup per partner table: the handful a run of this size
-        // asks, and the bound a borrowed counter would blow through (the loop ran 200 refreshes
-        // of a join view in the same window, as the second clause here insists).
+        // The fixture's own self-check: the hold must have held. Everything the red leg of this
+        // test proves depends on the run standing in its window while the loop works, and a hook
+        // that stopped firing (a renamed marker, a hook spent by another view) would leave the
+        // test green while nothing could have failed it.
+        let held = handed.elapsed();
         ensure!(
-            (1..=24).contains(&lookups) && d.lookup_queries > 24,
-            "the run reported lookups={lookups} while the instance's own counter moved by {} \
+            held >= Duration::from_millis(1000),
+            "the catch-up's hold did not fire: its cost line came {held:?} after the handoff, and              LAZYVIEW_TEST_CATCHUP_DELAY promises 1500 ms. The foreign work has to fall inside              that window for the bound below to be a bound"
+        );
+        // The window's own work has to have ARRIVED before the bound can mean anything: the loop
+        // reads the binlog and prepares its refresh after the run was handed over, so waiting for
+        // its statements is part of the fixture, not a way of letting the assertion slide. A window
+        // in which nothing else asked a statement is a window that proves nothing, and the message
+        // below says so rather than passing.
+        let t = std::time::Instant::now();
+        let (lookups, foreign) = loop {
+            let f = eng.snapshot().since(&before).lookup_queries;
+            if f > 10 * lookups.max(1) {
+                break (lookups, f);
+            }
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the loop never asked a tenth of what the run did (the run's own line says \
+                 {lookups}, the instance's counter moved by {f} over the window): the foreign work \
+                 this test is measured against never happened, so no accounting could have failed \
+                 the bound below — fix the fixture, not the assertion"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        // The run asked a handful (two changed rows, a few keys) while the instance asked more than
+        // ten times as many over the same window. Read as a delta of the shared counter, the run's
+        // number would be the loop's whole and this line is where it fails.
+        ensure!(
+            (1..=64).contains(&lookups),
+            "the run reported lookups={lookups} while the instance's own counter moved by {foreign} \
              over the same window: a run's Work must be its own statements, not a delta of a \
              counter the loop and the other runs share (stats.rs counts a refresh by these very \
-             numbers)",
-            d.lookup_queries
+             numbers, which is why the run's number is capped and the window's work is required to \
+             be an order of magnitude above it)"
         );
-        wait_ready_tolerant(&mut c, &mut eng, &["r_c_work", "r_c_busy"], t_ready()).await?;
+        wait_ready_tolerant(&mut c, &mut eng, &["r_c_work", "r_c_live"], t_ready()).await?;
         let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
-        let specs = vec![spec, busy];
+        let specs = vec![spec, live];
         verify_targets(
             &ctx,
             &mut eng,

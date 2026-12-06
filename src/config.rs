@@ -285,6 +285,12 @@ pub struct Config {
     /// `io::Error` of the transient class, because `binlog::is_transient` is what the engine's arm
     /// reads: a hook that classified the fault itself would test the hook.
     pub test_catchup_transient: Option<String>,
+    /// Test hook `LAZYVIEW_TEST_CATCHUP_DELAY=<marker>:<ms>`: the catch-up of a definition whose
+    /// text contains `marker` sleeps that long inside its lookup phase, after the run has taken the
+    /// baseline of its own cost. A run's cost is only provable to be its OWN while something else
+    /// is reading at the same moment, and that is an interleaving no test can arrange by itself;
+    /// this holds the run in the phase so the engine's other lookups land beside it.
+    pub test_catchup_delay: Option<(String, Duration)>,
     /// Test hook `LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW=<marker>`: the catch-up of a view whose name
     /// contains `marker` is handed the answer `Engine::replay_live(shadow)` would give if a
     /// shadow table stood inside a resumed run's replay window (#393) — which it cannot, for the
@@ -709,6 +715,7 @@ impl Config {
                 .filter(|m| !m.is_empty()),
             test_catchup_shadow_window: get("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW")
                 .filter(|m| !m.is_empty()),
+            test_catchup_delay: marker_delay("LAZYVIEW_TEST_CATCHUP_DELAY")?,
             test_undecodable_rows: num("LAZYVIEW_TEST_UNDECODABLE_ROWS", 0)? as u32,
             test_binlog_dsn,
             test_query_dsn,
