@@ -1500,18 +1500,31 @@ impl Engine {
                 }
                 let own =
                     key.0 == self.schema && (key.1 == meta::STATUS || key.1 == mysql::table());
-                // The rows of a table no view reads are kept only while one prepared
-                // transaction's budget of them lasts (`Config::mem.xa_hold_bytes`, a share of
-                // the total of [`crate::mem`], 256 MiB where there is no container limit): past
-                // it they are dropped, and only a view defined while the transaction was
-                // prepared and reads such a table is then rebuilt. The rows of a table a view
-                // does read are always kept: they are the transaction's own changes, and
-                // dropping them would cost every live view a rebuild.
-                let keep_unrouted = !own
-                    && self
-                        .xa_current
-                        .as_ref()
-                        .is_some_and(|(_, xa)| xa.bytes <= self.cfg.mem.xa_hold_bytes);
+                // What the transaction being read grows its kept rows by if this event's images
+                // are kept: the event's own logged size, the same number the position advances by
+                // (`crate::binlog`: "The position advances by event size"). It is the honest proxy
+                // for the image bytes the kept rows occupy — the `rows.len() × KEY_BYTES` estimate
+                // it replaces counted wide images low (review R-01, fact 6). Cost: one header field
+                // read per rows event, no allocation, on a path that frames the event anyway; the
+                // XA hold is the only thing that reads it.
+                let xa_size = event.header().event_size() as usize;
+                // One budget for everything an unresolved XA transaction keeps (`Config::mem.xa_hold_bytes`,
+                // a share of the total of [`crate::mem`]): the rows of a table no view reads yet
+                // (kept only so a view defined while the transaction is prepared does not have to be
+                // rebuilt) and the rows of a table a view DOES read (its own changes, fed again at
+                // `XA COMMIT`). Until this bound existed only the first kind was limited at all, and
+                // the second was kept without any limit: giving them up used to cost every view that
+                // reads the table a rebuild, which the owner rule forbids. `Engine::xa_committed`
+                // now answers a shed table with ONE whole-view refresh, so the budget can apply — and
+                // the buffer can no longer pass the memory the process was given, whatever a stuck
+                // `XA PREPARE` does.
+                //
+                // The gate is asked ONCE per rows event, by the arm this event actually takes: this
+                // arm asks for an unrouted event, the routed arm below asks for a routed one, and an
+                // event takes exactly one of the two (`xa_keep_rows` is not a pure compare — at a
+                // full budget it gives up an aged prepared transaction's rows for good, so asking it
+                // twice would pay the prepared-set pass twice and could evict a victim whose rows
+                // the answer nobody used had already refused).
                 if route.is_none() && src.is_none() {
                     // No view reads it now; one defined while this transaction is prepared may.
                     // Keep its rows so `xa_committed` can feed that view instead of rebuilding it
@@ -1520,15 +1533,18 @@ impl Engine {
                     // positional and which columns that future view would read is not known yet,
                     // so it must not be fed compacted ones later: the table joins the rows-dropped
                     // path and `xa_committed` refreshes a view defined on it from the source.
-                    let short = keep_unrouted && !Self::image_full(&event);
+                    // This event's one ask of the budget (`own` tables keep nothing, so they do not
+                    // ask at all; with no unresolved transaction the ask is two emptiness checks).
+                    let keep_xa_rows = !own && self.xa_keep_rows(xa_size);
+                    let short = keep_xa_rows && !Self::image_full(&event);
                     if short {
                         let at = self.boundary.to_position();
                         Self::count_short_image(&self.metrics, &key, kind, &at);
                     }
                     if let Some((_, xa)) = self.xa_current.as_mut() {
-                        if keep_unrouted && !short {
+                        if keep_xa_rows && !short {
                             let rows = reader.rows(table_id, &event)?;
-                            xa.bytes += rows.len() * KEY_BYTES;
+                            xa.bytes += xa_size;
                             xa.rows
                                 .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
                         } else {
@@ -1645,9 +1661,27 @@ impl Engine {
                 if let Some(s) = &src {
                     self.feed_core(s, &rows, None, route.is_none());
                 }
-                if let Some((_, xa)) = self.xa_current.as_mut() {
-                    xa.rows
-                        .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
+                if self.xa_current.is_some() {
+                    // The bound that was missing (the review's table: "XA rows on tables that
+                    // views read | none"). Refusing here is what bounds the buffer — nothing above
+                    // the budget is ever kept, so an unresolved prepared transaction cannot push it
+                    // further than one rows event over it. This is the event's ONE ask of the gate
+                    // (the unrouted arm above asks for the events that never reach here). Cost on
+                    // the path that fits: two emptiness checks, one compare and the `bytes` add, no
+                    // pass and no allocation; the pass over the prepared set runs only while a
+                    // transaction is unresolved and once the budget is full (`xa_keep_rows`), and it
+                    // is this arm's rows that are refused then — they were decoded for the feeds
+                    // above anyway, so refusing them saves the retain alone.
+                    if self.xa_keep_rows(xa_size) {
+                        if let Some((_, xa)) = self.xa_current.as_mut() {
+                            xa.bytes += xa_size;
+                            xa.rows
+                                .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
+                        }
+                    } else {
+                        let dropped = rows.len() as u64;
+                        self.xa_shed_table(&key, dropped);
+                    }
                 }
             }
             Item::XaStart { xid } => {
@@ -1660,6 +1694,7 @@ impl Engine {
                         rows: Vec::new(),
                         bytes: 0,
                         other_tables: HashSet::new(),
+                        shed: HashSet::new(),
                         prepared_at: Instant::now(),
                         unpinned: false,
                         // The GTID of the prepared body belongs to the XA transaction, not to
@@ -2044,10 +2079,142 @@ impl Engine {
         }
     }
 
+    /// Everything the XA transactions read but not resolved keep in memory: the rows of the open
+    /// one plus every prepared one ([`XaTxn::bytes`], charged per kept rows event by the event's own
+    /// logged size). The number the `xa_bytes_held` gauge publishes and the two checks below act on.
+    /// Cost: one pass over the prepared set, which holds what a source logged prepared and has not
+    /// resolved (0 or 1 in a healthy run). Callers are [`Self::xa_keep_rows`] — which reaches it only
+    /// while some transaction is unresolved, once per rows event — and the housekeeping tick.
+    pub(super) fn xa_bytes_held(&self) -> usize {
+        self.xa_current.as_ref().map_or(0, |(_, xa)| xa.bytes)
+            + self.xa_pending.values().map(|xa| xa.bytes).sum::<usize>()
+    }
+
+    /// Whether one more rows event's images may be kept for the transaction being read: everything
+    /// the unresolved transactions keep plus this event's logged size, inside
+    /// `Config::mem.xa_hold_bytes`.
+    pub(super) fn xa_holds_more(&self, size: usize) -> bool {
+        self.xa_bytes_held().saturating_add(size) <= self.cfg.mem.xa_hold_bytes
+    }
+
+    /// The keep gate of the XA hold ([`Self::on_item`], once per rows event: the unrouted arm or the
+    /// routed one, never both). When the budget is full it asks for room the honest way first — a
+    /// prepared transaction past `Config::xa_hold_wait` gives its kept rows up — and only then
+    /// refuses, so a stuck `XA PREPARE` costs whole-view refreshes for its own tables and not for
+    /// every table written while it stays unresolved.
+    ///
+    /// Cost: with no unresolved transaction, two emptiness checks and a `true` — nothing is kept
+    /// then, so nothing can be over budget and there is nobody to shed, which is why the fast path
+    /// is correct rather than merely cheap (an event whose rows no transaction exists to keep them
+    /// for is refused by its caller, not by this gate). Once one is unresolved: one pass over the
+    /// prepared set per ask, and at most one transaction is given up per call (see
+    /// [`Self::shed_aged_xa_rows`], which the housekeeping tick asks the same way for the
+    /// source-gone-quiet case).
+    pub(super) fn xa_keep_rows(&mut self, size: usize) -> bool {
+        if self.xa_current.is_none() && self.xa_pending.is_empty() {
+            return true;
+        }
+        if self.xa_holds_more(size) {
+            return true;
+        }
+        if self.shed_aged_xa_rows(true) == 0 {
+            return false;
+        }
+        self.xa_holds_more(size)
+    }
+
+    /// The XA hold's release (review R-01): the prepared transaction that has waited longest gives
+    /// up its rows and the number of row images given up is returned, or `0` when nobody is given
+    /// up. `for_new_event` says who asks: the keep gate of a rows event (`true`, which has just found
+    /// there is no room and must be answered whether or not the hold reads as full — the gate stops
+    /// the hold *at* the budget, so waiting for it to read exactly full would never shed anything), or
+    /// the housekeeping tick (`false`, which acts only while at least half the budget is held, so a
+    /// two-phase commit that simply takes its time keeps its rows and pays nothing at the commit). This is what takes the buffer back down when a
+    /// transaction stays prepared: the keep gate stopped it growing, this empties the part of it
+    /// that a party which may never return owns, and `Config::xa_hold_wait` is the deadline that
+    /// makes the hold a bound and not a wait — the saved position still waits for the transaction
+    /// (`save_floor_of`), so a crash replays it and its rows are fed properly then.
+    ///
+    /// Why the binlog reader does NOT wait for a prepared transaction, which this PR's plan allowed
+    /// for up to `Config::xa_hold_wait`: pausing the reader cannot resolve one — its `XA COMMIT`
+    /// reaches this run over the very stream that was just paused — so such a wait is a stall whose
+    /// only end is its own timeout, and #265 made holding the shared reader for one party's backlog
+    /// illegal (`never wait for the lagging target`, lv-super ruling 2026-11-29). The bound needs
+    /// no stall to be a bound: nothing is kept past the budget at all, and what a stuck prepared
+    /// transaction pays after its deadline is the same either way — one whole-view refresh per view
+    /// that reads its tables. Cost: one pass over the prepared set per call, and it returns
+    /// immediately whenever there is room or nobody is old enough.
+    pub(super) fn shed_aged_xa_rows(&mut self, for_new_event: bool) -> u64 {
+        if self.xa_pending.is_empty()
+            || (!for_new_event
+                && self.xa_bytes_held().saturating_mul(2) < self.cfg.mem.xa_hold_bytes)
+            || self
+                .xa_pending
+                .values()
+                .all(|xa| xa.rows.is_empty() || xa.prepared_at.elapsed() < self.cfg.xa_hold_wait)
+        {
+            return 0;
+        }
+        let victim = self
+            .xa_pending
+            .iter()
+            .filter(|(_, xa)| {
+                !xa.rows.is_empty() && xa.prepared_at.elapsed() >= self.cfg.xa_hold_wait
+            })
+            .min_by_key(|(_, xa)| xa.prepared_at)
+            .map(|(xid, _)| xid.clone());
+        let Some(xid) = victim else {
+            return 0;
+        };
+        let Some(xa) = self.xa_pending.get_mut(&xid) else {
+            return 0;
+        };
+        Metrics::add(&self.metrics.xa_txn_shed, 1);
+        Self::shed_rows(&self.metrics, xa)
+    }
+
+    /// Gives up everything one XA transaction keeps, for good: its rows go, its bytes go, and every
+    /// table they came from is recorded in [`XaTxn::shed`] so [`Engine::xa_committed`] can answer it
+    /// with one whole-view refresh. Returns the row images given up, which is what `xa_rows_dropped`
+    /// counts. Cost: one pass over the transaction's rows and one `HashSet` insert per table, on the
+    /// path that drops them and nowhere else.
+    fn shed_rows(metrics: &Metrics, xa: &mut XaTxn) -> u64 {
+        let rows = xa.rows.len() as u64;
+        let tables: Vec<TableRef> = xa.rows.iter().map(|(t, ..)| t.clone()).collect();
+        for t in tables {
+            xa.shed.insert(t);
+        }
+        xa.rows.clear();
+        xa.bytes = 0;
+        Metrics::add(&metrics.xa_rows_dropped, rows);
+        rows
+    }
+
+    /// The rows of `key` were refused for the transaction being read: the XA hold had no room for
+    /// them ([`Self::xa_keep_rows`]). Records the table for [`Engine::xa_committed`] and counts the
+    /// images the bound cost. Cost: one counter add per refused rows event and one `HashSet` insert
+    /// per (transaction, table), on the refused path only; one WARN per (transaction, table), so a
+    /// transaction that keeps being refused for the same table says it once.
+    fn xa_shed_table(&mut self, key: &TableRef, rows: u64) {
+        let Some((xid, xa)) = self.xa_current.as_mut() else {
+            return;
+        };
+        Metrics::add(&self.metrics.xa_rows_dropped, rows);
+        if xa.shed.insert(key.clone()) {
+            warn!(%xid, schema = %key.0, table = %key.1, kept_bytes = xa.bytes,
+                budget = self.cfg.mem.xa_hold_bytes, wait = ?self.cfg.xa_hold_wait,
+                "the rows the unresolved XA transactions keep are at their budget; this transaction's \
+                 rows of the table are not kept, so every view that reads it takes one whole-view \
+                 refresh at the commit (never a rebuild)");
+        }
+    }
+
     /// Periodic one-line activity summary, the keepalives of the connections the loop owns, the
-    /// `lag_bytes_held` gauge, and the tick that gives a behind target's hold its END (see
-    /// [`lag_retry_due`]: the bound is asked on this tick, not only when a flush happens to run for
-    /// that view). Leadership is not checked here any more (review A-06): the lock's own task beats
+    /// `lag_bytes_held` and `xa_bytes_held` gauges, and the tick that gives a behind target's hold
+    /// its END (see [`lag_retry_due`]: the bound is asked on this tick, not only when a flush
+    /// happens to run for that view) and the same for a prepared transaction's kept XA rows (see
+    /// [`Engine::shed_aged_xa_rows`], which is also what the keep gate of a rows event asks).
+    /// Leadership is not checked here any more (review A-06): the lock's own task beats
     /// its own session and this reads, for free, what that task published.
     pub(super) async fn housekeeping(&mut self) -> Result<()> {
         if self.last_stats.0.elapsed() >= Duration::from_secs(60) {
@@ -2124,6 +2291,16 @@ impl Engine {
         // the whole view (`owed_whole_view`), which is the difference between "a retry driver stopped
         // driving it" and "the fill cannot land". Measured: the residual that cost a run to diagnose by
         // hand is one grep for this line.
+        // What the unresolved XA transactions keep is published here, and this is one of the two
+        // places that takes it back down: a prepared transaction past `Config::xa_hold_wait` with
+        // the budget full gives its rows up (`shed_aged_xa_rows`; the other place is the keep gate
+        // of a rows event). One pass over the prepared set per tick, never per binlog event (review
+        // R-01, the XA bound). The tick is also what ends the hold when the source goes quiet: with
+        // no rows events arriving there is no keep gate to ask, and a stuck `XA PREPARE` would
+        // otherwise sit on its rows for the rest of the run.
+        let xa_held = self.xa_bytes_held() as u64;
+        Metrics::set(&self.metrics.gauges.xa_bytes_held, xa_held);
+        self.shed_aged_xa_rows(false);
         let holders = self.lag_holder_rows();
         let held: usize = holders.iter().map(|h| h.bytes).sum();
         Metrics::set(&self.metrics.gauges.lag_bytes_held, held as u64);
