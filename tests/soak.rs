@@ -427,7 +427,7 @@ async fn soak_run(
             };
             eng = Some(next);
             // An event that stopped the engine handed back a new one, and `Snapshot::since`
-            // subtracts (`metrics.rs:40`): a window opened on the old engine's counters would
+            // subtracts (`metrics.rs:44`): a window opened on the old engine's counters would
             // underflow. Every counter table starts at the engine it measures.
             window = Window::now(eng.as_ref().expect("the event handed one back"));
             fold(report, &row, began);

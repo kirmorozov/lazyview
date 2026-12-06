@@ -93,7 +93,7 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
     let _ = writeln!(
         out,
         "# HELP lazyview_inflight_rows Rows read from the sources and not yet written to every target (concurrent refreshes).\n# TYPE lazyview_inflight_rows gauge\nlazyview_inflight_rows {}",
-        Metrics::get(&m.gauges.inflight_rows)
+        m.inflight_rows_value()
     );
     let _ = writeln!(
         out,
