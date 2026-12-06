@@ -781,6 +781,14 @@ impl Engine {
                 }
             };
             let mut first_err = first_err.map(|s| anyhow!(s));
+            // What the run's own statements cost, from the task's own tally. Not folded into the
+            // view's per-refresh statistics: this version does not serve yet, and `note_refresh`
+            // belongs to a live refresh's round with its lag and floor bookkeeping (the inline
+            // apply never reported the apply's work either). The line is where the number is.
+            debug!(view = %n.name, generation = n.generation,
+                lookups = b.work.lookup_queries, source_queries = b.work.source_queries,
+                ids_resolved = b.work.ids_resolved, rows = b.work.rows.updated,
+                "the catch-up of the changes buffered during the build reported its own cost");
             for (t, e) in std::mem::take(&mut b.failed) {
                 n.targets.retain(|x| *x != t);
                 let e = e.context("applying changes buffered during build");
@@ -895,18 +903,20 @@ impl Engine {
                     layout: layout.clone(),
                     first_err: first_err.map(|e| format!("{e:#}")),
                 });
-                n.task = self.start_buffered(
-                    i,
-                    n.plan.clone(),
-                    n.name.clone(),
-                    n.generation,
-                    &layout,
-                    dirty,
-                    since,
-                    recent,
-                    pending,
-                    shadow,
-                );
+                n.task = self
+                    .start_buffered(
+                        i,
+                        n.plan.clone(),
+                        n.name.clone(),
+                        n.generation,
+                        &layout,
+                        dirty,
+                        since,
+                        recent,
+                        pending,
+                        shadow,
+                    )
+                    .await;
                 self.slots[i].next = Some(n);
                 return;
             }

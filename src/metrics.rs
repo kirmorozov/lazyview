@@ -178,6 +178,13 @@ counters!(
     // flight can be named by such a report (#429). One count per report; `on_build_done` says it at
     // debug, and the soak's no-WARN oracle is what an operator compares this counter with.
     late_build_reports,
+    // Times the engine's own query session (the one the reads, the lookups and the state rows
+    // ride) was replaced by a fresh one after a fault: `Engine::heal_src`, which a transient
+    // source error in a refresh or in a catch-up earns. Rare by design: the binlog stream
+    // reconnects on its own (`stream_reconnect_*`), and this link is healed only where a batch
+    // found it gone. A rate here with no failover in the operator's log means the source endpoint
+    // is answering and dropping.
+    src_heals,
 );
 
 /// Point-in-time values (may go down), maintained by the engine.

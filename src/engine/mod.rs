@@ -772,12 +772,15 @@ struct Built {
 /// What the off-loop catch-up of the changes buffered during a build (N-03) brings back:
 /// the targets its run failed on, the buffer it did not apply (empty on success — it is
 /// merged back before a failed version rebuilds, so a catch-up drops nothing), its lookback
-/// (handed to the live version at the swap, as `Next::recent` always was), and the error
-/// that failed the whole apply, if one did.
+/// (handed to the live version at the swap, as `Next::recent` always was), what its own
+/// statements cost (see [`crate::stats::Work`]: a task counts only its own queries, never a
+/// delta of an engine-wide counter it shares with the loop and with the other tasks), and the
+/// error that failed the whole apply, if one did.
 struct Buffered {
     failed: Vec<(String, anyhow::Error)>,
     rest: ViewDirty,
     recent: Lookback,
+    work: crate::stats::Work,
     err: Option<anyhow::Error>,
 }
 

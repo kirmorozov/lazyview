@@ -1667,3 +1667,329 @@ fn reg_whole_view_sweep_memory_is_bounded_by_the_batch() {
 }
 
 // Helpers of the mv-level JSON unit tests (they drive `mv::apply` directly).
+
+// ---------------------------------------------------------------------------------------------
+// The off-loop catch-up of the changes buffered during a build (N-03): the three rounds of
+// `Engine::finish_next` that only a broken target or a broken source reaches, and the promise the
+// two paths of a refresh agree on.
+//
+// A catch-up run's failure shapes cannot be arranged from a test at the moment the run is in
+// flight: between the build's report and the task's there is nothing a test could break that would
+// fail the catch-up rather than the build, and a fault raised earlier fails the build instead. So
+// the fault is injected where the shape is PRODUCED — the run's own report, through the
+// `LAZYVIEW_TEST_CATCHUP_*` hooks (`Config`) — and what these tests assert is the round of
+// `finish_next` that answers it. Each of the three was shown red with its handling removed
+// (`tmp/out/lvs-fix/catchup/reds/`): the version is then promoted as if its run had succeeded, and
+// the changes that run held are gone, which is the one thing N-03 promised never to do.
+// ---------------------------------------------------------------------------------------------
+
+/// The fixture of the three rounds below: the tiny [`DDL`] schema, one target `t1`, an engine
+/// started with `hooks`, and `spec`'s definition added once the engine is reading — so its build,
+/// held open by `LAZYVIEW_TEST_BUILD_DELAY` on the marker in its text, is what buffers whatever
+/// the test changes next. The state row says `building` only after the build took its slot, which
+/// is the moment the hold begins.
+async fn catch_up_fixture(
+    ctx: &Ctx,
+    tag: &str,
+    spec: &ViewSpec,
+    hooks: &[(&str, &str)],
+) -> Result<(Db, Db, Engine, mysql_async::Conn)> {
+    let db = ctx.new_db(tag).await?;
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let mut c = db.conn().await?;
+    exec_all(&mut c, DDL).await?;
+    ensure_lazyview_table(&mut c).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.extend(hooks.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut eng = ctx.start_engine(&db, &ov)?;
+    add_views(&mut c, std::slice::from_ref(spec)).await?;
+    wait_state(&mut c, &mut eng, &spec.name, "building", t_ready()).await?;
+    Ok((db, t1, eng, c))
+}
+
+/// Occurrences of `needle` in the engine's log from byte `from` on (the reading
+/// [`reg_one_lag_retry_per_target_at_a_time`] uses). A round that never ran must fail its test, so
+/// these tests count their round's own line before they trust what follows.
+fn logged(eng: &Engine, from: usize, needle: &str) -> usize {
+    let text = std::fs::read(&eng.log_path).unwrap_or_default();
+    let tail = String::from_utf8_lossy(&text[from.min(text.len())..]).into_owned();
+    tail.lines().filter(|l| l.contains(needle)).count()
+}
+
+/// The version left waiting for two reports at once: a build-shaped one (`buffered: None`) for the
+/// generation whose catch-up is still running. `apply_build_report` matches a version by
+/// `generation` alone, and a version reuses its generation for its build, its catch-up and its
+/// swap, so such a report is reachable (a forged or misrouted one). The round that answers it
+/// abandons the version WITH its buffer: the changes are owed by the run that never reported, and a
+/// version promoted now would serve rows no one ever applied to it.
+#[test]
+fn reg_catchup_stale_report_abandons_the_version() {
+    scenario("reg_catch_stale", |ctx| async move {
+        use std::collections::HashMap;
+        let spec = ViewSpec::new(
+            "r_c_stale",
+            Kind::Incremental,
+            "SELECT id, customer_id, status FROM orders /*c_stale*/",
+        )
+        .with_targets("source,t1");
+        let hooks = [
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*c_stale*/:6000"),
+            ("LAZYVIEW_TEST_CATCHUP_STALE_REPORT", "r_c_stale"),
+        ];
+        let (db, t1, mut eng, mut c) =
+            catch_up_fixture(&ctx, "reg_catch_stale", &spec, &hooks).await?;
+        // Committed while the build sleeps: the catch-up is what owes these rows to the version.
+        exec(
+            &mut c,
+            "INSERT INTO orders VALUES (20, 2, 'late'), (21, 3, 'later')",
+        )
+        .await?;
+        // The forged report is this round's whole trigger: without its line, the round that ran
+        // was some other one and a green test here would have proven nothing.
+        let t = std::time::Instant::now();
+        while logged(
+            &eng,
+            0,
+            "the catch-up of the changes buffered during the build reported nothing",
+        ) == 0
+        {
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the round for a version waiting for two reports never ran (the injected report \
+                 never reached it)"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The version came back and serves everything — including what the abandoned run held,
+        // which its rebuild reads from the source: a catch-up that is given up on is allowed to
+        // cost a rebuild, never a row. Tolerant because the row does pass through `error` on the
+        // way, and the rebuild that replaces the abandoned version pays the same build hold.
+        wait_ready_tolerant(&mut c, &mut eng, &["r_c_stale"], t_ready()).await?;
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![spec];
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "after the catch-up that never reported",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
+/// A target the catch-up could not reach: the round that takes it down reports it — the state row
+/// carries the reason, and that report is what arms the retry which brings the target back — and
+/// goes on with the rest, the two promises the inline apply's failed-target round makes. Promoted
+/// with the unreachable target still in it, the version would swap onto a target that never got its
+/// shadow and readmit it as caught up on the build's rows.
+#[test]
+fn reg_catchup_failed_target_is_taken_down() {
+    scenario("reg_catch_target", |ctx| async move {
+        use std::collections::HashMap;
+        let spec = ViewSpec::new(
+            "r_c_target",
+            Kind::Incremental,
+            "SELECT id, customer_id, status FROM orders /*c_target*/",
+        )
+        .with_targets("source,t1");
+        let hooks = [
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*c_target*/:6000"),
+            ("LAZYVIEW_TEST_CATCHUP_FAIL_TARGET", "r_c_target:t1"),
+        ];
+        let (db, t1, mut eng, mut c) =
+            catch_up_fixture(&ctx, "reg_catch_target", &spec, &hooks).await?;
+        exec(
+            &mut c,
+            "INSERT INTO orders VALUES (22, 1, 'fresh'), (23, 2, 'fresher')",
+        )
+        .await?;
+        // The round named `t1` in its state row, with the run's own reason: the row is what arms
+        // the retry, so waiting for it is waiting for the round itself, not for a window.
+        let t = std::time::Instant::now();
+        let mut rows;
+        loop {
+            rows = view_state(&mut c, "r_c_target").await?;
+            if rows.iter().any(|r| {
+                r.target.as_deref() == Some("t1")
+                    && r.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("refused the catch-up's connection"))
+            }) {
+                break;
+            }
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the catch-up's unreachable target was never reported as taken down: {rows:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The other target served the whole view while `t1` was down, and at convergence `t1` is
+        // back and holds every row too — including the two the run held when it failed, which its
+        // own catch-up build owes it.
+        wait_ready_tolerant(&mut c, &mut eng, &["r_c_target"], t_ready()).await?;
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![spec];
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "after the unreachable target came back",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
+/// A catch-up that failed with a transient source fault: the round heals the query link (the fault
+/// says the session is gone, and `binlog::is_transient` is what decides — the hook raises a real
+/// `io::Error` so the engine classifies it, not the test), gives the version back the changes the
+/// run held, and lets it rebuild. Without the merge the changes are lost with the run; without the
+/// heal the next batch pays for a session the engine knows is dead.
+#[test]
+fn reg_catchup_transient_fault_heals_and_gives_the_buffer_back() {
+    scenario("reg_catch_transient", |ctx| async move {
+        use std::collections::HashMap;
+        let spec = ViewSpec::new(
+            "r_c_transient",
+            Kind::Incremental,
+            "SELECT id, customer_id, status FROM orders /*c_transient*/",
+        )
+        .with_targets("source,t1");
+        let hooks = [
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*c_transient*/:6000"),
+            ("LAZYVIEW_TEST_CATCHUP_TRANSIENT", "r_c_transient"),
+        ];
+        let (db, t1, mut eng, mut c) =
+            catch_up_fixture(&ctx, "reg_catch_transient", &spec, &hooks).await?;
+        let before = eng.snapshot();
+        exec(
+            &mut c,
+            "INSERT INTO orders VALUES (24, 1, 'gone'), (25, 2, 'kept')",
+        )
+        .await?;
+        // One heal per failed catch-up, counted where it happens (`Engine::heal_src`): the proof
+        // that the round read the fault as transient through `binlog::is_transient` and acted.
+        let t = std::time::Instant::now();
+        while eng.snapshot().since(&before).src_heals == 0 {
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the transient fault of the catch-up never healed the query link: {}",
+                fmt_snapshot(&eng.snapshot().since(&before))
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // And the version that rebuilt serves the rows the failed run held: a buffered change is
+        // never simply dropped, which is the whole reason the report carries `rest` back. The
+        // row passes through `error` for the same reason as above, with the same hold to pay.
+        wait_ready_tolerant(&mut c, &mut eng, &["r_c_transient"], t_ready()).await?;
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![spec];
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "after the catch-up that failed transiently",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
+/// The promise the two paths of a refresh make to each other: the same data, the same definition
+/// and the same targets, changed once while a build held the version (the off-loop catch-up
+/// applies it) and once with the version live (the loop's inline apply applies it), end up with the
+/// same rows on every target. The paths read through different sessions, from different buffers,
+/// onto different tables (a live version's table and a new version's shadow), which is exactly why
+/// they share their lookup code — the two copies of it drifted once over a target's write settings
+/// (#601), and a lookup that asked differently on the two paths would be a view whose rows depend
+/// on which path its change took.
+#[test]
+fn reg_catchup_and_the_inline_apply_agree() {
+    scenario("reg_catch_equiv", |ctx| async move {
+        use std::collections::HashMap;
+        let db = ctx.new_db("reg_catch_equiv").await?;
+        let t1 = ctx.new_db("reg_catch_equiv_t1").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, DDL).await?;
+        exec(
+            &mut c,
+            "INSERT INTO orders VALUES (30, 1, 'seed'), (31, 2, 'seed')",
+        )
+        .await?;
+        ensure_lazyview_table(&mut c).await?;
+        // Two views of one table, one definition: `r_c_live` is readied first, so the change below
+        // reaches it on the loop; `r_c_build` is added with its build held open, so the same
+        // change reaches it off the loop, from the build's hold.
+        let def = "SELECT id, customer_id, status FROM orders";
+        let live = ViewSpec::new("r_c_live", Kind::Incremental, def).with_targets("source,t1");
+        let build = ViewSpec::new(
+            "r_c_build",
+            Kind::Incremental,
+            &format!("{def} /*c_equiv*/"),
+        )
+        .with_targets("source,t1");
+        let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+        ov.push((
+            "LAZYVIEW_TEST_BUILD_DELAY".to_string(),
+            "/*c_equiv*/:6000".to_string(),
+        ));
+        let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        add_views(&mut c, std::slice::from_ref(&live)).await?;
+        wait_ready(&mut c, &mut eng, &["r_c_live"], t_ready()).await?;
+        add_views(&mut c, std::slice::from_ref(&build)).await?;
+        wait_state(&mut c, &mut eng, "r_c_build", "building", t_ready()).await?;
+        // One change, both paths: the live view reads it on the loop, the building one owes it to
+        // its catch-up.
+        exec_all(
+            &mut c,
+            &[
+                "INSERT INTO orders VALUES (32, 3, 'both'), (33, 1, 'both')",
+                "UPDATE orders SET status = 'moved' WHERE id = 30",
+            ],
+        )
+        .await?;
+        // The catch-up really ran (and asked its lookups): without this, the test below would have
+        // compared the inline path with itself.
+        let t = std::time::Instant::now();
+        while logged(
+            &eng,
+            0,
+            "the catch-up of the changes buffered during the build reported its own cost",
+        ) == 0
+        {
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the building view never ran a catch-up, so there was nothing to compare"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        wait_ready(&mut c, &mut eng, &["r_c_live", "r_c_build"], t_ready()).await?;
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![live, build];
+        // Both views against the oracle, on both targets: same rows, same counts, on the path that
+        // read them on the engine's session and on the path that read them on a task's own.
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "the same change through both paths",
+        )
+        .await?;
+        eng.stop().await
+    });
+}

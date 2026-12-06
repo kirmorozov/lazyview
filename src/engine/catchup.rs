@@ -12,25 +12,41 @@
 //! apply is through), and continues at the swap when the report comes back. The apply is the
 //! supervisor's chunked run — one read op per chunk of units on the source pool, one write op
 //! per chunk and target on its pool — so the task holds one chunk at a time, and `/livez`
-//! needs nothing from it: the loop keeps beating while the task runs, and the task beats at
-//! each of its own phases (the detached lag retry's rule, #214).
+//! needs nothing from it: the loop keeps beating while the task runs and the task never touches
+//! that gauge (`Metrics::beat` is the loop's liveness; a helper on its own session would keep
+//! `/livez` green over a loop that stopped). What watches a task is the supervisor's task
+//! commits, the same rule the detached lag retry follows (#214).
 //!
 //! The lookups are here rather than on the loop for the same reason they are the refresh's
 //! heaviest source-side work: `prepare_refresh`'s unit resolution runs one chunked statement
 //! per combination of an image chunk per alias, and it would hold the loop exactly as long as
-//! the writes did. The connection pattern is the build's: the task dials its own source
-//! session (`connect_source`) and its own session per pending target, and a connection that
-//! fails fails the apply, which `finish_next` handles as a failed refresh was handled:
-//! transient faults heal the source link and the version rebuilds, a target that does not
-//! answer is taken down, and nothing buffered is dropped (the buffer travels back in the
-//! report).
+//! the writes did. They are *not* a second copy of them: `derive_pending`, `lookups`,
+//! `presence_lookups`, `name_lookups`, `lineage_lookup` and `lookup` are one function each, in
+//! `crate::engine::read`, written against that module's `Reads` trait; this file supplies the
+//! other answer of that trait (`impl Reads for BufferedCtx`). What legitimately differs between
+//! the two implementations is three things and three only — whose session a statement runs on
+//! (the loop's, or the run's own; and a run's `source` counts its queries into its own
+//! `Work` as well, because a delta of an engine-wide counter shared by several runs is no
+//! run's cost), which table a materialized read asks (a live version's, inside the replay window
+//! where every target must be asked, or this version's shadow, where one answer is the truth),
+//! and where the rows to write came from (the flush's buffer, or the hold a build carried).
+//! Everything above that — the statements, the chunking, the odometer, what an answer means — is
+//! shared, because two copies of it drifted once over a target's write settings (#601).
+//!
+//! The connection pattern is the build's: the task dials its own source session
+//! (`connect_source`) and its own session per pending target, and a connection that fails fails
+//! the apply, which `finish_next` handles as a failed refresh was handled: transient faults heal
+//! the source link and the version rebuilds, a target that does not answer is taken down, and
+//! nothing buffered is dropped (the buffer travels back in the report).
 //!
 //! The read of the materialized rows is the lookup's own (#393), asked of the SHADOW table:
 //! a new version's shadow was filled by this run on every target, so its targets cannot have
 //! been left apart, and the replay window of a resumed run never speaks of a table that was
-//! never live — the engine's `replay_live(shadow)` is `None` by construction, which is why
-//! this path has no window to consult and answers from the first target that replies, the
-//! source first.
+//! never live — the engine's `replay_live(shadow)` is `None` because no view may be named like
+//! a shadow (`analyze::build`'s reserved names) and because `Next::parked()` keeps this
+//! version out of the live set until its report is read (`shadow_read` names both, and refuses
+//! the read if that ever stops holding). That is why this path has no window to consult and
+//! answers from the first target that replies, the source first.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,14 +54,16 @@ use mysql_async::{Conn, Opts, Row, Value};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::accumulate::{self, KeySet, UnitSet, ViewDirty};
-use crate::analyze::{self, Mode, ViewPlan};
+use crate::accumulate::{UnitSet, ViewDirty};
+use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
-use crate::datum::{Datum, Key};
 use crate::engine::connect::{connect_source, connect_target};
-use crate::engine::indexes::without_collate;
+use crate::engine::read::{
+    derive_pending, lineage_lookup, lookup, lookups, name_lookups, presence_lookups, MvFut, PosFut,
+    Reads, RowsFut,
+};
 use crate::engine::refresh::{finish_refresh, run_pending};
-use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
+use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::{Buffered, BuildDone, Built, Engine, PendingRefresh, Refreshed};
 use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
@@ -58,6 +76,13 @@ use anyhow::{anyhow, bail, Context, Result};
 
 /// One pending target of the catch-up: what it takes to dial its own session for the reads
 /// of the lookups (the materialized shadow rows), and what the supervisor's job needs.
+///
+/// `write` and `sql_mode` are not the task's to guess at: they are answers of the target's
+/// server, read by `Engine::target_conn` while it connects, so `start_buffered` dials the
+/// target on the engine's own connect path before it copies this out of `Engine::targets`
+/// (a copy taken from a target the engine never dialled has neither, and
+/// the run failed it with "has no write settings" — the twin's drift the inline apply could
+/// not have, because it read them itself, after connecting).
 struct BufferedTarget {
     name: String,
     kind: target::Kind,
@@ -66,7 +91,9 @@ struct BufferedTarget {
     write: Option<mv::WriteOpts>,
     sql_mode: Option<String>,
     /// The session, once dialed: the prepare dials the targets and fails the ones that do
-    /// not answer, as `prepare_refresh`'s `connect: true` did.
+    /// not answer, as `prepare_refresh`'s `connect: true` did. The engine's own write session
+    /// is not used here: the task's reads outlive any single round trip of the loop, and the
+    /// build's pattern is one session per task (see this module's header).
     conn: Option<target::Conn>,
 }
 
@@ -95,6 +122,30 @@ pub(super) struct BufferedCtx {
     boundary: Position,
     src_opts: Opts,
     src: Option<Conn>,
+    /// Targets the engine could not dial when the version was handed over (`start_buffered`):
+    /// the run reports each as a target it failed on, which is how `prepare_refresh`'s
+    /// `connect: true` reported a target that does not answer.
+    dial_failed: Vec<(String, anyhow::Error)>,
+    /// What this run's own statements cost, counted here and not read out of an engine-wide
+    /// counter: `Work`'s numbers describe one run, and the instance's counters have as many
+    /// writers as the engine has tasks (the rule `flush.rs`'s dedup core follows for the same
+    /// reason). Carried back in the report.
+    work: crate::stats::Work,
+    /// Whether a shadow table of this view stood inside a resumed run's replay window at the
+    /// handoff (see `shadow_read`, where the reason it cannot is named). `shadow_read` refuses to read
+    /// without the window's extra reads when it is set, instead of quietly answering from one
+    /// target.
+    shadow_in_window: bool,
+    /// The three fault injections of this module's tests (`Config::test_catchup_stale_report`,
+    /// `Config::test_catchup_fail_target`, `Config::test_catchup_transient`), already matched
+    /// against this view's name: `Some`/`true` means this run is the one to fail. Each stands
+    /// for the one shape of failure a healthy run reaches only through a broken target or a
+    /// broken source, which no test can arrange at the moment the catch-up is in flight; the
+    /// `finish_next` arm that answers that shape is what the test asserts, so the fault is
+    /// injected where the shape is produced (this run's report), never in the arm itself.
+    stale_report: bool,
+    fail_target: Option<String>,
+    transient: bool,
 }
 
 impl Engine {
@@ -104,7 +155,15 @@ impl Engine {
     /// report comes. `finish_next` holds the version while it calls this -- the slot has no
     /// version of its own to read here -- and parks it with the handle this returns, which is
     /// what a round that finds the task over without a report acts on.
-    pub(super) fn start_buffered(
+    ///
+    /// The pending targets are dialled here first, on [`Engine::target_conn`], before the task's
+    /// copy of them is taken: `Target::write` and `Target::sql_mode` come from the target's
+    /// server, and only the connect reads them. That is the one connect per target the inline
+    /// apply already paid inside `prepare_refresh(connect: true)` — and the engine's own write
+    /// session, so it stays dialled for every later refresh of that target: a catch-up never
+    /// pays it per event. A target this cannot dial goes to the run as one it failed on
+    /// ([`BufferedCtx::dial_failed`]), the way `prepare_refresh` failed an unreachable target.
+    pub(super) async fn start_buffered(
         &mut self,
         i: usize,
         plan: Arc<ViewPlan>,
@@ -118,21 +177,48 @@ impl Engine {
         shadow: String,
     ) -> tokio::task::JoinHandle<()> {
         let def_id = self.slots[i].def_id;
-        let targets = pending
-            .iter()
-            .filter_map(|t| {
-                let td = self.targets.get(t.as_str())?;
-                Some(BufferedTarget {
-                    name: t.clone(),
-                    kind: td.kind,
-                    schema: td.schema.clone(),
-                    opts: td.opts.clone(),
-                    write: td.write,
-                    sql_mode: td.sql_mode.clone(),
-                    conn: None,
-                })
-            })
-            .collect();
+        let mut targets = Vec::with_capacity(pending.len());
+        let mut dial_failed: Vec<(String, anyhow::Error)> = Vec::new();
+        for t in &pending {
+            // `target_conn` names the target the way every write path does; one the engine does
+            // not have at all is not this run's to dial, and is reported like an unreachable one.
+            let r = if self.targets.contains_key(t.as_str()) {
+                self.target_conn(t).await.map(|_| ())
+            } else {
+                Err(anyhow!("unknown target"))
+            };
+            if let Err(e) = r {
+                dial_failed.push((t.clone(), e));
+                continue;
+            }
+            let td = &self.targets[t.as_str()];
+            targets.push(BufferedTarget {
+                name: t.clone(),
+                kind: td.kind,
+                schema: td.schema.clone(),
+                opts: td.opts.clone(),
+                write: td.write,
+                sql_mode: td.sql_mode.clone(),
+                conn: None,
+            });
+        }
+        let (stale_report, fail_target, transient) = {
+            let hits = |m: &Option<String>| m.as_deref().is_some_and(|m| view.contains(m));
+            (
+                hits(&self.cfg.test_catchup_stale_report),
+                self.cfg
+                    .test_catchup_fail_target
+                    .as_ref()
+                    .filter(|(m, _)| view.contains(m.as_str()))
+                    .map(|(_, t)| t.clone()),
+                hits(&self.cfg.test_catchup_transient),
+            )
+        };
+        // Whether the shadow this run writes stands inside a resumed run's replay window
+        // (#393). Asked here, on the loop that owns the slots, because the task has no view of
+        // them; `Engine::replay_until` is opened only at the startup of a resumed run and only
+        // ever closed afterwards, so the answer cannot change while the run lasts.
+        let shadow_in_window = self.replay_live(&shadow).is_some();
         let ctx = BufferedCtx {
             def_id,
             generation,
@@ -153,6 +239,12 @@ impl Engine {
             boundary: self.boundary.to_position(),
             src_opts: self.query_opts.clone(),
             src: None,
+            dial_failed,
+            work: crate::stats::Work::default(),
+            shadow_in_window,
+            stale_report,
+            fail_target,
+            transient,
         };
         debug!(view = %view, def_id, generation,
             "the catch-up after the build runs off the binlog loop");
@@ -168,12 +260,39 @@ impl Engine {
 async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone>) {
     let (def_id, generation, view) = (ctx.def_id, ctx.generation, ctx.view.clone());
     let built_layout = ctx.layout.clone();
+    // The injected report of a version that is left waiting for two reports at once: a
+    // build-shaped one (`buffered: None`, so `finish_next`'s round for the apply's report is the
+    // one that reads it) for the generation this task owes its own report to. The task then
+    // waits to be aborted, which is what that arm does with the version's task: nothing here
+    // competes with the injected report, so the round sees exactly the shape the test is about.
+    if ctx.stale_report {
+        let done = BuildDone {
+            def_id,
+            generation,
+            result: Ok(Built {
+                layout: built_layout.clone(),
+                failed: Vec::new(),
+                swapped: Vec::new(),
+                lock_wait: Vec::new(),
+                cache: crate::cascade::Cache::default(),
+                refused: Vec::new(),
+                buffered: None,
+            }),
+        };
+        warn!(view = %view, def_id, generation,
+            "test hook: sending a build-shaped report for a version whose catch-up is in flight");
+        if tx.send(done).is_err() {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
     let report = match ctx.run().await {
         Ok(r) => r,
         Err(e) => Buffered {
             failed: Vec::new(),
             rest: std::mem::take(&mut ctx.dirty),
             recent: std::mem::take(&mut ctx.recent),
+            work: std::mem::take(&mut ctx.work),
             err: Some(e.context(format!(
                 "applying the changes buffered during the build of `{view}`"
             ))),
@@ -207,16 +326,25 @@ impl BufferedCtx {
         let metrics = self.metrics.clone();
         let (opts, wait) = (self.src_opts.clone(), self.lock_wait_s);
         self.src = Some(connect_source(&opts, wait, &metrics).await?);
-        self.metrics.beat();
+        if self.transient {
+            // The injected connection-class fault: a source session that goes away mid-run, the
+            // one shape of `Buffered::err` a healthy run reaches only through a real outage. A
+            // real `io::Error` of a transient kind, because `binlog::is_transient` is what the
+            // engine's arm reads, and the test is worthless if the injection classifies the
+            // fault instead of the engine doing it.
+            bail!(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "test hook: the catch-up's source session was reset"
+            ));
+        }
         let mut p = self.prepare().await?;
-        self.metrics.beat();
         let out = run_pending(&self.sup, &mut p).await;
-        self.metrics.beat();
         let r: Refreshed = finish_refresh(&mut self.dirty, p, out)?;
         Ok(Buffered {
             failed: r.failed,
             rest: std::mem::take(&mut self.dirty),
             recent: std::mem::take(&mut self.recent),
+            work: r.work,
             err: None,
         })
     }
@@ -230,6 +358,10 @@ impl BufferedCtx {
             .ok_or_else(|| anyhow!("no source session"))?;
         let rows = mv::exec_source(c, sql, params, fresh).await?;
         Metrics::add(&self.metrics.lookup_queries, 1);
+        // And the run's own tally, which is the only one its `Work` may be made of: the counter
+        // above is the instance's, and since N-03 more than one run reads through it at a time
+        // (the loop, and a catch-up per version).
+        self.work.lookup_queries += 1;
         Ok(rows)
     }
 
@@ -264,28 +396,90 @@ impl BufferedCtx {
             p.whole = true;
             Metrics::add(&self.metrics.units_refreshed, 1);
         } else {
-            let resolve = (
-                self.dirty.units.len(),
-                Metrics::get(&self.metrics.lookup_queries),
+            // The data the lookups read moves out of the context for the phase: the shared
+            // lookup functions take the context as their sessions (`&mut R` of `Reads`) and
+            // these as their arguments, and Rust rightly refuses to do both at once. A move, not
+            // a copy, and everything is back in place before the job is built.
+            let (plan, layout, metrics) =
+                (self.plan.clone(), self.layout.clone(), self.metrics.clone());
+            let (boundary, table, since) = (
+                self.boundary.clone(),
+                self.table.clone(),
+                self.since.clone(),
             );
-            self.derive_pending().await?;
-            p.rebuild |= self.dirty.rebuild;
-            let mut units = self.dirty.units.clone();
             let consult: Vec<String> = self.targets.iter().map(|t| t.name.clone()).collect();
-            self.lookups(&consult, &mut units).await?;
-            self.presence_lookups(&consult, &mut units).await?;
-            self.name_lookups(&consult, &mut units).await?;
+            let mut recent = std::mem::take(&mut self.recent);
+            let mut dirty = std::mem::take(&mut self.dirty);
+            // The run's own baseline, never the instance's counter: `Reads::source` adds to both,
+            // and only this one belongs to `Work` (see the field).
+            let resolve = (dirty.units.len(), self.work.lookup_queries);
+            derive_pending(self, &plan, &mut dirty).await?;
+            p.rebuild |= dirty.rebuild;
+            let mut units = dirty.units.clone();
+            lookups(
+                self,
+                &plan,
+                &layout,
+                &dirty.images,
+                &consult,
+                &table,
+                &mut recent,
+                since.as_ref(),
+                &mut units,
+                &boundary,
+            )
+            .await?;
+            presence_lookups(
+                self,
+                &plan,
+                &layout,
+                (&dirty.marks, &dirty.holds),
+                (&consult, &table),
+                &mut units,
+            )
+            .await?;
+            name_lookups(
+                self,
+                &metrics,
+                &plan,
+                &layout,
+                &dirty.name_pending,
+                (&consult, &table),
+                &mut units,
+            )
+            .await?;
             p.work.ids_resolved = (units.len() - resolve.0) as u64;
-            p.work.lookup_queries = Metrics::get(&self.metrics.lookup_queries) - resolve.1;
-            p.partial = self.dirty.partial.clone();
+            p.work.lookup_queries = self.work.lookup_queries - resolve.1;
+            p.partial = dirty.partial.clone();
             Metrics::add(
                 &self.metrics.units_refreshed,
                 (units.len() + p.partial.iter().map(UnitSet::len).sum::<usize>()) as u64,
             );
             p.units = Some(units);
+            self.recent = recent;
+            self.dirty = dirty;
+        }
+        // Targets the engine could not dial on its own connect path when the version was handed
+        // over: the run reports them as it reports a target that does not answer here, and
+        // `finish_next` takes each down and goes on with the rest.
+        for (t, e) in std::mem::take(&mut self.dial_failed) {
+            p.failed.push((t.clone(), e.context(format!("target {t}"))));
         }
         let mut jobs = Vec::new();
         for t in &mut self.targets {
+            // The injected target-dial refusal (`test_catchup_fail_target`): the one shape of a
+            // `Buffered::failed` entry a healthy run reaches only through a target that does not
+            // answer, which no test can arrange between the build's write and this dial.
+            if self.fail_target.as_deref() == Some(t.name.as_str()) {
+                p.failed.push((
+                    t.name.clone(),
+                    anyhow!(
+                        "test hook: target {} refused the catch-up's connection",
+                        t.name
+                    ),
+                ));
+                continue;
+            }
             if t.conn.is_none() {
                 let metrics = self.metrics.clone();
                 let (opts, kind, wait) = (t.opts.clone(), t.kind, self.lock_wait_s);
@@ -350,358 +544,45 @@ impl BufferedCtx {
         Ok(p)
     }
 
-    /// `Engine::derive_pending` on the task's source session.
-    async fn derive_pending(&mut self) -> Result<()> {
-        let plan = self.plan.clone();
-        for site in 0..self.dirty.derive.len() {
-            if self.dirty.derive[site].is_empty() {
-                continue;
-            }
-            let (t, targets, sink) = match accumulate::derive_site(&plan, site) {
-                Some(x) => x,
-                None => {
-                    bail!(
-                        "internal: view `{}` has no derivation site {site}",
-                        self.plan.name
-                    )
-                }
-            };
-            let d = match accumulate::Derivation::of(t, targets) {
-                Ok(d) => d,
-                Err(why) => {
-                    warn!(view = %self.plan.name, table = %t.name, reason = %why,
-                        "a row image left out a generated column the view reads, and it cannot \
-                         be computed from the base columns: rebuilding the view from the source \
-                         until it is planned again");
-                    self.dirty.derive[site].clear();
-                    self.dirty.rebuild = true;
-                    continue;
-                }
-            };
-            let per = (MAX_FILTER_PARAMS / d.cols.len().max(1)).clamp(1, self.query_chunk);
-            let mut rows: Vec<Key> = std::mem::take(&mut self.dirty.derive[site])
-                .into_iter()
-                .collect();
-            while !rows.is_empty() {
-                self.metrics.beat();
-                let from = rows.len() - rows.len().min(per);
-                let chunk = &rows[from..];
-                let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
-                let out = match self.sq(sql, params).await {
-                    Ok(out) => out,
-                    Err(e) => {
-                        self.dirty.derive[site].extend(rows);
-                        return Err(e.context(format!(
-                            "computing the generated values of `{}` for view `{}`",
-                            t.name, self.plan.name
-                        )));
-                    }
-                };
-                for r in out {
-                    let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
-                    match sink {
-                        accumulate::DeriveSink::Units => {
-                            self.dirty.units.insert(key);
-                        }
-                        accumulate::DeriveSink::Images(a) => {
-                            if self.dirty.images.len() <= a {
-                                self.dirty
-                                    .images
-                                    .resize(self.plan.aliases.len(), KeySet::default());
-                            }
-                            self.dirty.images[a].insert(key);
-                        }
-                    }
-                }
-                rows.truncate(from);
-            }
-        }
-        Ok(())
-    }
-
-    /// `Engine::lookups` on the task's sessions: the lineage lookups, then the combinations
-    /// of the plain aliases' images, then the lookback bookkeeping at the snapshot boundary.
-    /// The images and the lookback move out of the context for the phase (no copy of the
-    /// buffer, and the engine's `&mut self` lookups need no fields of theirs while they run).
-    async fn lookups(&mut self, consult: &[String], units: &mut UnitSet) -> Result<()> {
-        let plan = self.plan.clone();
-        let mut recent = std::mem::take(&mut self.recent);
-        let images: Vec<KeySet> = std::mem::take(&mut self.dirty.images);
-        let fresh = |a: usize| images.get(a).is_some_and(|s| !s.is_empty());
-        for a in (0..plan.aliases.len()).filter(|&a| fresh(a)) {
-            if plan.lineage_of(a).is_some() {
-                self.lineage_lookup(a, &images[a], consult, units).await?;
-            }
-        }
-        // (Unit, lineage and partial-unit aliases have no images to combine.)
-        let plain: Vec<usize> = (0..plan.aliases.len())
-            .filter(|&a| {
-                plan.aliases[a].direct_unit.is_none()
-                    && plan.lineage_of(a).is_none()
-                    && plan.partial_of(a).is_none()
-            })
-            .collect();
-        if plain.len() < 2 {
-            // The engine's shape exactly: one statement per fresh alias, and the single-alias
-            // path neither remembers nor prunes (it returns before the bookkeeping).
-            for &a in plain.iter().filter(|&&a| fresh(a)) {
-                self.lookup(&[(a, &images[a])], units).await?;
-            }
-            self.recent = recent;
-            self.dirty.images = images;
-            return Ok(());
-        }
-        let combos = recent.combinations(&plain, &images);
-        for set in combos.sets() {
-            let parts: Vec<(usize, &KeySet)> = match set.as_slice() {
-                [a] => vec![(*a, &images[*a])],
-                _ => set.iter().map(|&a| (a, &combos.all[a])).collect(),
-            };
-            self.lookup(&parts, units).await?;
-        }
-        if plain.iter().any(|&a| fresh(a)) {
-            // Every change visible to the lookups above is in the binlog before this position.
-            let until = self.current_position().await?;
-            let from = self.since.clone().unwrap_or_else(|| self.boundary.clone());
-            recent.remember(until, from, &plain, &images);
-        }
-        recent.prune(&self.boundary);
-        self.recent = recent;
-        self.dirty.images = images;
-        Ok(())
-    }
-
-    /// `Engine::presence_lookups` on the task's sessions.
-    async fn presence_lookups(&mut self, consult: &[String], units: &mut UnitSet) -> Result<()> {
-        let plan = self.plan.clone();
-        let marks: Vec<(usize, Datum)> = self.dirty.marks.to_vec();
-        let holds: Vec<(usize, Datum)> = self.dirty.holds.to_vec();
-        for (k, v) in &marks {
-            let rows = self
-                .mv_read(
-                    consult,
-                    target::MvFilter::Presence {
-                        p: &plan.presence[*k],
-                        value: v,
-                    },
-                )
-                .await?;
-            for r in rows {
-                units.insert(r.into_iter().map(Datum::from_value).collect());
-            }
-        }
-        for (k, v) in &holds {
-            let sql = plan.key_lookup_sql(&plan.presence[*k].holds(v));
-            let rows = self.sq(sql, Vec::new()).await?;
-            for r in rows {
-                units.insert(r.unwrap().into_iter().map(Datum::from_value).collect());
-            }
-        }
-        Ok(())
-    }
-
-    /// `Engine::name_lookups` on the task's sessions.
-    async fn name_lookups(&mut self, consult: &[String], units: &mut UnitSet) -> Result<()> {
-        let pending: Vec<(usize, Key)> = self.dirty.name_pending.to_vec();
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let plan = self.plan.clone();
-        // Group by route: one chunked read per route, not per key (the engine's rule).
-        let mut by_route: std::collections::BTreeMap<usize, UnitSet> =
-            std::collections::BTreeMap::new();
-        for (ci, old) in &pending {
-            by_route.entry(*ci).or_default().insert(old.clone());
-        }
-        for (ci, set) in by_route {
-            let Some(cols) = plan.cascades[ci].name_cols.as_ref() else {
-                continue;
-            };
-            let per = name_chunk_per(self.query_chunk, cols.len());
-            for chunk in set.chunks(per) {
-                self.metrics.beat();
-                let rows = self
-                    .mv_read(
-                        consult,
-                        target::MvFilter::Keys {
-                            chunk: &chunk,
-                            cols,
-                        },
-                    )
-                    .await?;
-                Metrics::add(&self.metrics.cascade_children_named, rows.len() as u64);
-                for r in rows {
-                    units.insert(r.into_iter().map(Datum::from_value).collect());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// `Engine::lineage_lookup` on the task's sessions: the materialized rows that hold the
-    /// old keys, and the current source rows that hold them.
-    async fn lineage_lookup(
-        &mut self,
-        alias: usize,
-        keys: &KeySet,
-        consult: &[String],
-        units: &mut UnitSet,
-    ) -> Result<()> {
-        let plan = self.plan.clone();
-        let k = plan
-            .lineage_of(alias)
-            .ok_or_else(|| anyhow!("internal: alias {alias} has no lineage key"))?;
-        let mut set = UnitSet::default();
-        for key in keys.iter() {
-            set.insert(key.clone());
-        }
-        let per = self
-            .query_chunk
-            .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
-            .max(1);
-        for chunk in set.chunks(per) {
-            self.metrics.beat();
-            let rows = self
-                .mv_read(
-                    consult,
-                    target::MvFilter::Keys {
-                        chunk: &chunk,
-                        cols: &k.cols,
-                    },
-                )
-                .await?;
-            for r in rows {
-                units.insert(r.into_iter().map(Datum::from_value).collect());
-            }
-            let (f, p) = chunk.filter(&k.exprs);
-            let rows = self.sq(plan.key_lookup_sql(&f), p).await?;
-            for r in rows {
-                units.insert(r.unwrap().into_iter().map(Datum::from_value).collect());
-            }
-        }
-        Ok(())
-    }
-
-    /// `Engine::lookup` on the task's source session: one statement per combination of one
-    /// chunk of images per alias (the odometer over the chunk indexes is the engine's).
-    async fn lookup(&mut self, parts: &[(usize, &KeySet)], units: &mut UnitSet) -> Result<()> {
-        struct Part<'a> {
-            alias: usize,
-            first: String,
-            rest: String,
-            keys: Vec<&'a Key>,
-            per: usize,
-            cols: Vec<&'a crate::catalog::Column>,
-        }
-        let plan = self.plan.clone();
-        let mut subs = Vec::new();
-        for &(alias, images) in parts {
-            let a = &plan.aliases[alias];
-            let cols: Vec<&crate::catalog::Column> =
-                a.image_cols.iter().map(|&c| &a.table.columns[c]).collect();
-            if cols.is_empty() {
-                // No membership column: every unit may be affected (e.g. a cross join).
-                bail!(
-                    "view `{}`: table `{}` contributes to every row; incremental lookup impossible",
-                    plan.name,
-                    a.table.name
-                );
-            }
-            // A bound string without the `COLLATE` the definition may carry: the lookup may
-            // over-match but never miss (the engine's rule, `without_collate`).
-            let bound: Vec<&str> = if plan.has_explicit_collate {
-                cols.iter().map(|c| without_collate(&c.param)).collect()
-            } else {
-                cols.iter().map(|c| c.param.as_str()).collect()
-            };
-            subs.push(Part {
-                alias,
-                first: cols
-                    .iter()
-                    .zip(&bound)
-                    .map(|(c, p)| format!("{p} AS {}", analyze::quote_ident(&c.name)))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                rest: bound.join(", "),
-                keys: images.iter().collect(),
-                per: (MAX_FILTER_PARAMS / (parts.len() * cols.len())).clamp(1, self.query_chunk),
-                cols,
-            });
-        }
-        let parts = subs;
-        let counts: Vec<usize> = parts.iter().map(|p| p.keys.len().div_ceil(p.per)).collect();
-        let mut at = vec![0usize; parts.len()];
-        loop {
-            let chunks: Vec<&[&Key]> = parts
-                .iter()
-                .zip(&at)
-                .map(|(p, &i)| &p.keys[i * p.per..((i + 1) * p.per).min(p.keys.len())])
-                .collect();
-            let subst: Vec<(usize, String)> = parts
-                .iter()
-                .zip(&chunks)
-                .map(|(p, chunk)| {
-                    let mut derived = format!("(SELECT {}", p.first);
-                    for _ in 1..chunk.len() {
-                        derived.push_str(" UNION ALL SELECT ");
-                        derived.push_str(&p.rest);
-                    }
-                    derived.push(')');
-                    (p.alias, derived)
-                })
-                .collect();
-            let (sql, order) = match subst.as_slice() {
-                [(a, derived)] => (plan.lookup_sql(*a, derived), vec![0]),
-                _ => plan.lookup_sql_multi(&subst)?,
-            };
-            // Each value as its column's placeholder takes it (bytes as hex text, #394).
-            let params: Vec<Value> = order
-                .iter()
-                .flat_map(|&k| {
-                    let cols = &parts[k].cols;
-                    chunks[k]
-                        .iter()
-                        .flat_map(move |key| key.iter().zip(cols).map(|(d, c)| c.bind(d)))
-                })
-                .collect();
-            let rows = self.sq(sql, params).await?;
-            for r in rows {
-                let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
-                units.insert(key);
-            }
-            let mut d = 0;
-            loop {
-                if d == at.len() {
-                    return Ok(());
-                }
-                at[d] += 1;
-                if at[d] < counts[d] {
-                    break;
-                }
-                at[d] = 0;
-                d += 1;
-            }
-        }
-    }
-
     /// The materialized read of a lookup (see `Engine::read_materialized`): the source first,
     /// then the targets of the run; the first session that answers holds the rows (this run
     /// filled the shadow on every target, so they cannot have been left apart), and a target
-    /// that does not answer is not tried again by this run. The replay window (#393) never
-    /// covers a table that was never live, so there is no window here to read all of them.
-    async fn mv_read(
-        &mut self,
-        consult: &[String],
-        filter: MvFilter<'_>,
-    ) -> Result<Vec<Vec<Value>>> {
+    /// that does not answer is not tried again by this run.
+    ///
+    /// The one thing that makes two targets disagree is a resumed run's replay window (#393),
+    /// and it cannot stand under this read, for two named reasons — `Engine::replay_live` of a
+    /// shadow is `None` because:
+    ///
+    /// * no live version carries a shadow's name: [`crate::target::shadow_name`] renders
+    ///   `<view>__lv_new`, and `analyze::build`'s reserved-name check refuses a view whose name
+    ///   ends that way (`view name … is reserved by lazyview`), so `replay_live`'s scan of the
+    ///   slots can never match on the name alone; and
+    /// * this version is not in that set either while the run lasts: [`Next::parked`] (what
+    ///   `buffering` sets with this task's handle) is what keeps a parked version out of
+    ///   `Slot::live`, and the promotion that could name the shadow happens in `finish_serving`,
+    ///   only after this task reported.
+    ///
+    /// Both are the engine's own rules, so the handoff records the answer once
+    /// ([`BufferedCtx::shadow_in_window`], asked on the loop that owns the slots) and a `Some`
+    /// here is an internal error: reading the shadow from the first target that answers would
+    /// then be a quiet wrong answer, which is the one outcome this function must not have.
+    async fn shadow_read(&mut self, filter: MvFilter<'_>) -> Result<Vec<Vec<Value>>> {
+        if self.shadow_in_window {
+            bail!(
+                "internal: the shadow table {} of the catch-up of `{}` is inside a resumed \
+                 run's replay window: its targets may hold different rows, and this read asks \
+                 only one of them",
+                self.table,
+                self.view
+            );
+        }
+        // Every target of the run, the source session first (the engine's read of the
+        // materialized table orders them the same way): this run filled the shadow on all of
+        // them, so the first that answers holds the rows.
         let mut order: Vec<usize> = (0..self.targets.len())
             .filter(|k| self.targets[*k].name == SOURCE_TARGET)
             .collect();
-        order.extend(
-            (0..self.targets.len())
-                .filter(|k| self.targets[*k].name != SOURCE_TARGET)
-                .filter(|k| consult.iter().any(|t| *t == self.targets[*k].name)),
-        );
+        order.extend((0..self.targets.len()).filter(|k| self.targets[*k].name != SOURCE_TARGET));
         let table = self.table.clone();
         let layout = self.layout.clone();
         let mut last: Option<anyhow::Error> = None;
@@ -744,5 +625,42 @@ impl BufferedCtx {
         Err(last
             .unwrap_or_else(|| anyhow!("no target"))
             .context("reading the materialized table: no target answered"))
+    }
+}
+
+/// The task's answers for the shared lookup code ([`Reads`]): its own sessions, its own
+/// counters, and the version's SHADOW table instead of a live one. This is the whole of what
+/// differs from the engine's implementation of the same trait — which is why the lookup
+/// algorithms themselves are shared (see `read::Reads` for the reason in #601's terms).
+impl Reads for BufferedCtx {
+    /// The shadow table, on this run's own target sessions: `target::shadow_name` makes a
+    /// shadow's name one no view may have, and `Next::parked()` keeps this version out of the
+    /// live set until its report is read, so no resumed run's replay window can stand under the
+    /// read (`shadow_read` refuses it if that ever stops holding). `layout` and `table` are the
+    /// engine's way of naming what this run already knows, and `targets` is this run's own list.
+    fn mv_read<'a>(
+        &'a mut self,
+        _layout: &'a Layout,
+        _targets: &'a [String],
+        _table: &'a str,
+        filter: MvFilter<'a>,
+    ) -> MvFut<'a> {
+        Box::pin(self.shadow_read(filter))
+    }
+
+    /// One statement on the run's source session: the instance's counter for the dashboard,
+    /// and the run's own tally for `Work`. No beat: `Metrics::beat` is the binlog loop's
+    /// liveness, and an off-loop task must not keep `/livez` green over a loop that stopped
+    /// (the supervisor's task commits are what watch a task).
+    fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_> {
+        Box::pin(self.sq(sql, params))
+    }
+
+    fn snapshot(&mut self) -> PosFut<'_> {
+        Box::pin(self.current_position())
+    }
+
+    fn query_chunk(&self) -> usize {
+        self.query_chunk
     }
 }

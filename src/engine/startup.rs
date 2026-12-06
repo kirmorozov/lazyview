@@ -1133,6 +1133,7 @@ impl Engine {
     pub(super) async fn heal_src(&mut self) {
         match connect_source(&self.query_opts, self.cfg.lock_wait_s, &self.metrics).await {
             Ok(c) => {
+                Metrics::add(&self.metrics.src_heals, 1);
                 self.src.replace(c);
                 // The new connection probes the commit order again (and re-creates a dropped
                 // fence table).
