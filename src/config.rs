@@ -337,7 +337,151 @@ pub struct Config {
     pub supervisor: SupervisorConfig,
 }
 
+/// One test override of a byte budget of [`Config::mem`], and the ONE shape all of them share
+/// (review R-7.1, #592): a variable named by the convention `LAZYVIEW_TEST_<KIND>_HOLD_BYTES`,
+/// holding a byte count, that replaces the one field of the derived budgets its entry names — so
+/// a test runs one buffer far below the size the memory total gave it (`LAZYVIEW_TEST_BUILD_HOLD_BYTES`
+/// and the build hold, `LAZYVIEW_TEST_CASCADE_HOLD_BYTES` and the cascade cache, …).
+///
+/// What is shared is the whole shape: the name convention ([`HOLD_HOOKS`], checked by
+/// `tests::every_hold_hook_follows_the_name_convention`), the parse with its "unset or 0 means the
+/// derived budget" rule ([`read_hold_hook`]), and the apply ([`apply_hold_hook`]). Before this
+/// each hook was its own copy of those two pieces of code, five of them, which is how a sixth
+/// bounded buffer would have got a sixth copy instead of a sixth entry. `Config` keeps one named
+/// `test_*_hold_bytes` field per hook, because a test reads those by name; what a new kind adds is
+/// one `HoldHook` and one `let`, not a copy.
+pub struct HoldHook {
+    /// The variable, written out in full so that a grep for the name an operator or a test sets
+    /// lands on the hook. Its shape is the convention, and the test named above is what makes
+    /// writing it out safe: `LAZYVIEW_TEST_<KIND>_HOLD_BYTES`.
+    env: &'static str,
+    /// Reads the field of [`Config::mem`] this hook overrides, and [`Self::set`] writes it: the
+    /// pair is what lets one table-driven test prove, for every kind, that the variable, the named
+    /// `test_*_hold_bytes` field and the derived budget all say the same thing.
+    get: fn(&crate::mem::MemoryBudget) -> usize,
+    /// The field of [`Config::mem`] this hook overrides — the one thing that differs per kind.
+    set: fn(&mut crate::mem::MemoryBudget, usize),
+}
+
+impl HoldHook {
+    /// The variable this hook reads (`LAZYVIEW_TEST_<KIND>_HOLD_BYTES`).
+    pub fn env(&self) -> &'static str {
+        self.env
+    }
+
+    /// The budget this hook overrides, as `mem` currently holds it: the read of the pair whose
+    /// write is [`Self::apply`], which is what lets one table-driven test check the variable, the
+    /// named `test_*_hold_bytes` field and this derived number against each other for every kind.
+    pub fn read(&self, mem: &crate::mem::MemoryBudget) -> usize {
+        (self.get)(mem)
+    }
+
+    /// The hook's whole effect: point the field it names at `bytes`. `Config::from_lookup` is the
+    /// only caller in the engine (through [`apply_hold_hook`], which is where the "unset means the
+    /// derived budget" rule lives), and a new kind of bounded buffer reaches its budget through
+    /// this and nothing else.
+    pub fn apply(&self, mem: &mut crate::mem::MemoryBudget, bytes: usize) {
+        (self.set)(mem, bytes);
+    }
+}
+
+/// `LAZYVIEW_TEST_BUILD_HOLD_BYTES`: changes buffered for building versions
+/// (`Engine::hold_for_builds`).
+const BUILD_HOLD_HOOK: HoldHook = HoldHook {
+    env: "LAZYVIEW_TEST_BUILD_HOLD_BYTES",
+    get: |m| m.build_hold_bytes,
+    set: |m, b| m.build_hold_bytes = b,
+};
+/// `LAZYVIEW_TEST_LAG_HOLD_BYTES`: the keys kept for behind targets, all together.
+const LAG_HOLD_HOOK: HoldHook = HoldHook {
+    env: "LAZYVIEW_TEST_LAG_HOLD_BYTES",
+    get: |m| m.lag_hold_bytes,
+    set: |m, b| m.lag_hold_bytes = b,
+};
+/// `LAZYVIEW_TEST_LAG_TARGET_BYTES`: the share of the lag hold ONE behind target may hold
+/// (`exec::Dedup::lag_overflow`). The odd name of the family — a target's share, not a hold — so
+/// the convention is stated on the field it breaks, in the test's message.
+const LAG_TARGET_HOOK: HoldHook = HoldHook {
+    env: "LAZYVIEW_TEST_LAG_TARGET_BYTES",
+    get: |m| m.lag_target_bytes,
+    set: |m, b| m.lag_target_bytes = b,
+};
+/// `LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES`: the whole-view catch-up builds of behind targets
+/// (`Engine::build_budget_action`). Also off-pattern (a build hold, not a hold of kept keys).
+const LAG_BUILD_HOLD_HOOK: HoldHook = HoldHook {
+    env: "LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES",
+    get: |m| m.lag_build_hold_bytes,
+    set: |m, b| m.lag_build_hold_bytes = b,
+};
+/// `LAZYVIEW_TEST_CASCADE_HOLD_BYTES`: the in-memory cascade cache (`crate::cascade`, the bound
+/// of `crate::accumulate`'s call sites).
+const CASCADE_HOLD_HOOK: HoldHook = HoldHook {
+    env: "LAZYVIEW_TEST_CASCADE_HOLD_BYTES",
+    get: |m| m.cascade_hold_bytes,
+    set: |m, b| m.cascade_hold_bytes = b,
+};
+
+/// Every byte budget a test may override, in one list: the single place that says which of the
+/// derived budgets has a hook, so the hooks cannot drift into five dialects of the same rule.
+const HOLD_HOOKS: &[&HoldHook] = &[
+    &BUILD_HOLD_HOOK,
+    &LAG_HOLD_HOOK,
+    &LAG_TARGET_HOOK,
+    &LAG_BUILD_HOLD_HOOK,
+    &CASCADE_HOLD_HOOK,
+];
+
+/// Reads one hook through `num`, the same way every hook is read: unset, or `0`, is `None` —
+/// "keep the budget the memory total gave" — and any other value is the byte count the test asked
+/// for. The parse and that rule exist once, so a new kind cannot get them slightly wrong.
+fn read_hold_hook(
+    num: &impl Fn(&str, u64) -> Result<u64>,
+    hook: &HoldHook,
+) -> Result<Option<usize>> {
+    Ok(Some(num(hook.env, 0)? as usize).filter(|&b| b > 0))
+}
+
+/// Applies one hook read by [`read_hold_hook`] to the field its entry names; `None` leaves the
+/// derived budget alone. Startup code only: `Config::from_lookup` resolves the budgets once.
+fn apply_hold_hook(mem: &mut crate::mem::MemoryBudget, hook: &HoldHook, value: Option<usize>) {
+    if let Some(b) = value {
+        hook.apply(mem, b);
+    }
+}
+
+/// Every hook of the table, for anything that has to walk them as a list — the tests that pin the
+/// name convention and the one-variable-one-field-one-budget identity for every kind rather than
+/// for the five someone remembered to write down.
+pub fn hold_hooks() -> &'static [&'static HoldHook] {
+    HOLD_HOOKS
+}
+
 impl Config {
+    /// The value of one hook of [`HOLD_HOOKS`] as this `Config` carries it — the ONE accessor
+    /// between the table and the named `test_*_hold_bytes` fields, so the two cannot become two
+    /// sources of truth: `Config::from_lookup` reads each variable once through
+    /// [`read_hold_hook`], hands the value to [`apply_hold_hook`] for the budget and to the field
+    /// of the same name, and `tests::every_hold_hook_is_one_variable_one_field_one_budget` walks
+    /// the table asking this for each entry (`None` means the hook is unset, not that the table
+    /// forgot it: the `debug_assert` says which).
+    pub fn hold_hook(&self, hook: &HoldHook) -> Option<usize> {
+        let v = if hook.env == BUILD_HOLD_HOOK.env {
+            self.test_build_hold_bytes
+        } else if hook.env == LAG_HOLD_HOOK.env {
+            self.test_lag_hold_bytes
+        } else if hook.env == LAG_TARGET_HOOK.env {
+            self.test_lag_target_bytes
+        } else if hook.env == LAG_BUILD_HOLD_HOOK.env {
+            self.test_lag_build_hold_bytes
+        } else if hook.env == CASCADE_HOLD_HOOK.env {
+            self.test_cascade_hold_bytes
+        } else {
+            debug_assert!(false, "no Config field for the hold hook {}", hook.env);
+            return None;
+        };
+        v
+    }
+
     pub fn from_env() -> Result<Config> {
         // Targets configured as LAZYVIEW_TARGET_<NAME>_{DSN,HOST} are discovered automatically.
         let discovered: Vec<String> = std::env::vars()
@@ -599,37 +743,26 @@ impl Config {
         if explicit_total == Some(0) {
             bail!("LAZYVIEW_MEMORY_BUDGET_BYTES must be > 0");
         }
-        let test_build_hold_bytes =
-            Some(num("LAZYVIEW_TEST_BUILD_HOLD_BYTES", 0)? as usize).filter(|&b| b > 0);
-        let test_lag_hold_bytes =
-            Some(num("LAZYVIEW_TEST_LAG_HOLD_BYTES", 0)? as usize).filter(|&b| b > 0);
-        let test_lag_target_bytes =
-            Some(num("LAZYVIEW_TEST_LAG_TARGET_BYTES", 0)? as usize).filter(|&n| n > 0);
-        let test_lag_build_hold_bytes =
-            Some(num("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", 0)? as usize).filter(|&b| b > 0);
-        let test_cascade_hold_bytes =
-            Some(num("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", 0)? as usize).filter(|&b| b > 0);
+        // The test overrides of the derived byte budgets: every one of them read and applied
+        // through the one pair of helpers over `HOLD_HOOKS` (the shape of a hook is the
+        // convention, not five copies of it — review R-7.1). The named fields are what a test
+        // reads back, and `Config::hold_hook` is the accessor that keeps table and field one fact.
+        let test_build_hold_bytes = read_hold_hook(&num, &BUILD_HOLD_HOOK)?;
+        let test_lag_hold_bytes = read_hold_hook(&num, &LAG_HOLD_HOOK)?;
+        let test_lag_target_bytes = read_hold_hook(&num, &LAG_TARGET_HOOK)?;
+        let test_lag_build_hold_bytes = read_hold_hook(&num, &LAG_BUILD_HOLD_HOOK)?;
+        let test_cascade_hold_bytes = read_hold_hook(&num, &CASCADE_HOLD_HOOK)?;
         let mut mem = crate::mem::MemoryBudget::resolve_with(
             explicit_total,
             &crate::mem::CgroupPaths::default(),
             read,
         );
         // A test that shrinks one buffer below what the total gives it still can (the hooks).
-        if let Some(b) = test_build_hold_bytes {
-            mem.build_hold_bytes = b;
-        }
-        if let Some(b) = test_cascade_hold_bytes {
-            mem.cascade_hold_bytes = b;
-        }
-        if let Some(b) = test_lag_hold_bytes {
-            mem.lag_hold_bytes = b;
-        }
-        if let Some(b) = test_lag_target_bytes {
-            mem.lag_target_bytes = b;
-        }
-        if let Some(b) = test_lag_build_hold_bytes {
-            mem.lag_build_hold_bytes = b;
-        }
+        apply_hold_hook(&mut mem, &BUILD_HOLD_HOOK, test_build_hold_bytes);
+        apply_hold_hook(&mut mem, &CASCADE_HOLD_HOOK, test_cascade_hold_bytes);
+        apply_hold_hook(&mut mem, &LAG_HOLD_HOOK, test_lag_hold_bytes);
+        apply_hold_hook(&mut mem, &LAG_TARGET_HOOK, test_lag_target_bytes);
+        apply_hold_hook(&mut mem, &LAG_BUILD_HOLD_HOOK, test_lag_build_hold_bytes);
         Ok(Config {
             dsn,
             source_family,
@@ -1232,10 +1365,12 @@ mod tests {
                 c.test_build_delay.clone(),
                 c.test_build_hold_bytes,
                 c.test_lag_hold_bytes,
+                c.test_lag_target_bytes,
                 c.test_lag_build_hold_bytes,
+                c.test_cascade_hold_bytes,
                 c.test_floor_stall_ms
             ),
-            (None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         );
         let c = cfg(&[
             ("LAZYVIEW_DSN", "x"),
@@ -1244,7 +1379,9 @@ mod tests {
             ("LAZYVIEW_TEST_BUILD_DELAY", "/*long_build*/:20000"),
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1700000"),
             ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "32"),
+            ("LAZYVIEW_TEST_LAG_TARGET_BYTES", "24"),
             ("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "4096"),
+            ("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "16384"),
             ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1500"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_SWAP_LOCK_WAIT_S", "3"),
@@ -1263,6 +1400,11 @@ mod tests {
         );
         assert_eq!(c.test_build_hold_bytes, Some(1_700_000));
         assert_eq!(c.test_lag_hold_bytes, Some(32));
+        // Every hook of the family, read through the one helper: a kind whose variable the shared
+        // reader did not reach would say `None` here.
+        assert_eq!(c.test_lag_target_bytes, Some(24));
+        assert_eq!(c.test_lag_build_hold_bytes, Some(4096));
+        assert_eq!(c.test_cascade_hold_bytes, Some(16384));
         // The stall bound, in ms, and `None` for a build that sets 0: the hook is there to
         // shorten a wait a test would rather not sit through (#511), not to disable the line.
         assert_eq!(c.test_floor_stall_ms, Some(1500));
@@ -1282,6 +1424,95 @@ mod tests {
                 cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_BUILD_DELAY", bad)]).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    /// The name convention every byte-budget hook follows is `LAZYVIEW_TEST_<KIND>_HOLD_BYTES`, and
+    /// it holds for every entry of [`HOLD_HOOKS`] that names a hold — the check that lets the entries
+    /// write their variable out in full (so a grep for the name an operator or a test sets lands on
+    /// the hook) without the names becoming a second source of truth about the family. Two entries
+    /// are named here as the exceptions, and not renamed, because suites of tests set them by name
+    /// today: `LAZYVIEW_TEST_LAG_TARGET_BYTES` is one behind target's SHARE of the lag hold rather
+    /// than a hold of its own, and `LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES` is a hold but of buffered
+    /// changes for builds, which is why its kind reads `LAG_BUILD`.
+    #[test]
+    fn every_hold_hook_follows_the_name_convention() {
+        const PREFIX: &str = "LAZYVIEW_TEST_";
+        const OFF_PATTERN: &[&str] = &["LAZYVIEW_TEST_LAG_TARGET_BYTES"];
+        for h in hold_hooks() {
+            assert!(
+                h.env.starts_with(PREFIX) && h.env.ends_with("_BYTES"),
+                "{} is not LAZYVIEW_TEST_<KIND>_BYTES, the shape the family shares",
+                h.env
+            );
+            let kind = &h.env[PREFIX.len()..h.env.len() - "_BYTES".len()];
+            assert!(!kind.is_empty(), "{} names no kind", h.env);
+            assert_eq!(
+                kind,
+                &kind.to_ascii_uppercase(),
+                "{}: the kind {kind} is not the upper-case kind the convention says",
+                h.env
+            );
+            if !OFF_PATTERN.contains(&h.env) {
+                assert!(
+                    kind.ends_with("_HOLD"),
+                    "{} names a budget but is not LAZYVIEW_TEST_<KIND>_HOLD_BYTES; if it is not a \
+                     hold of kept bytes, add it to OFF_PATTERN with the reason it is not",
+                    h.env
+                );
+            }
+            // One entry per budget: two entries for one field would be the two sources of truth
+            // this whole extraction exists to remove.
+            assert_eq!(
+                hold_hooks().iter().filter(|o| o.env == h.env).count(),
+                1,
+                "{} is in HOLD_HOOKS twice",
+                h.env
+            );
+        }
+    }
+
+    /// One variable, one `Config` field, one budget — for every kind at once (review R-7.1).
+    /// Setting a hook's variable has to reach the named field (through [`Config::hold_hook`], the
+    /// one accessor between the table and the fields) and the budget its entry names
+    /// ([`HoldHook::get`]), and reach nothing else: every other budget of the same `Config` still
+    /// carries what the memory total gave it. That last half is what the five copies left
+    /// unproven — a hook that wrote two fields, or the neighbouring one, passed every test on
+    /// main, and a shared table makes it worth checking for all of them at once.
+    #[test]
+    fn every_hold_hook_is_one_variable_one_field_one_budget() {
+        // The total pinned so the derived budgets this compares against are the same on a runner
+        // with another cgroup limit (`cfg` reads the machine's own files otherwise).
+        let base = [
+            ("LAZYVIEW_DSN", "x"),
+            ("LAZYVIEW_MEMORY_BUDGET_BYTES", "1152Mi"),
+        ];
+        let plain = cfg(&base).unwrap();
+        for h in HOLD_HOOKS {
+            let mut pairs: Vec<(&str, &str)> = base.to_vec();
+            pairs.push((h.env, "1234"));
+            let c = cfg(&pairs).unwrap();
+            assert_eq!(
+                c.hold_hook(h),
+                Some(1234),
+                "{} did not reach its Config field",
+                h.env
+            );
+            assert_eq!(
+                (h.get)(&c.mem),
+                1234,
+                "{} did not reach the budget its entry names",
+                h.env
+            );
+            for o in HOLD_HOOKS.iter().filter(|o| o.env != h.env) {
+                assert_eq!(c.hold_hook(o), None, "{} set another hook's field", h.env);
+                assert_eq!(
+                    (o.get)(&c.mem),
+                    (o.get)(&plain.mem),
+                    "{} moved a budget that is not its own",
+                    h.env
+                );
+            }
         }
     }
 
