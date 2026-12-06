@@ -26,7 +26,7 @@ use crate::metrics::Metrics;
 use crate::mv::{self, BuildTarget, Layout};
 use crate::otel;
 use crate::plan_swap;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::{self, mysql, Cursor, FenceState, SourceCaps, SourceItem};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
@@ -1154,8 +1154,9 @@ struct Engine {
     stmt_dml_last: HashMap<(String, String), (Option<Instant>, u64)>,
 }
 
-/// A binlog read result as the loop handles it (`Ok(None)`: the server closed the stream).
-type Read = Result<Option<Item>>;
+/// A stream read result as the loop handles it (`Ok(None)`: the server closed the stream). The
+/// item is the [`SourceItem`] of the reader this run chose at connect, never a driver's item.
+type Read = Result<Option<SourceItem>>;
 
 /// What the binlog reader knows about the **source's** clock: the two timestamps the freshness
 /// figure is computed from, plus how the engine came to know the source's clock (review O-01,
