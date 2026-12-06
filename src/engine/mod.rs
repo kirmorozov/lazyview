@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn, Level};
 
 mod build;
+mod catchup;
 mod connect;
 mod fence;
 mod flush;
@@ -318,11 +319,42 @@ struct Next {
     routine: bool,
     /// The swap runs in the background (`task`); the live version pauses until it is done.
     swapping: bool,
+    /// The changes buffered during the build are applied off the binlog loop (N-03): the
+    /// buffer, the lookback and the layout are with the task, `task` is its handle, and new
+    /// events keep arriving in `dirty` for the live version to owe at the swap. The version
+    /// goes live only when the apply reports and `finish_next` completes it. While this is
+    /// set the slot is parked exactly as it is for a swap: the live version keeps serving and
+    /// keeps buffering, and nothing else of the slot runs.
+    buffering: bool,
+    /// What the second round of `finish_next` needs back to finish the version: set with
+    /// `buffering`, taken by that round.
+    catch: Option<Catch>,
     /// When a round first saw this version's task over without its report (see
     /// [`Engine::lost_build_report`]). `None` while the report is still owed in good faith.
     lost: Option<Instant>,
     /// As [`Version::catalog_head`], for its plan.
     catalog_head: Option<Position>,
+}
+
+impl Next {
+    /// Whether an off-loop task owns this version: its swap is being renamed (`swapping`, N-02)
+    /// or the changes it buffered during its build are being applied (N-03). Either way the
+    /// slot waits, the live version keeps serving and buffering what arrives, and no other work
+    /// of the slot starts: one rule for both phases is what keeps a version's two background
+    /// steps from overlapping with anything that reads the version's buffer or its tables.
+    fn parked(&self) -> bool {
+        self.swapping || self.buffering
+    }
+}
+
+/// What the engine leaves behind while the catch-up task of a new version runs (N-03), so the
+/// round that reads its report can go on with the swap: the layout the shadow table was built
+/// with (the rename is described by it, and the report of the apply does not carry it), and the
+/// first error of the build's target failures, for the message of a version that ends up with
+/// nothing to swap in.
+struct Catch {
+    layout: Layout,
+    first_err: Option<String>,
 }
 
 struct Slot {
@@ -732,6 +764,21 @@ struct Built {
     cache: cascade::Cache,
     /// `(target, declaration)` the shadow tables refused (#278): the build goes on without them.
     refused: Vec<(String, target::decls::Refusal)>,
+    /// Some: this report is the catch-up task's (N-03), not a build's. The other fields carry
+    /// no meaning then (the task reports through `buffered` alone).
+    buffered: Option<Box<Buffered>>,
+}
+
+/// What the off-loop catch-up of the changes buffered during a build (N-03) brings back:
+/// the targets its run failed on, the buffer it did not apply (empty on success — it is
+/// merged back before a failed version rebuilds, so a catch-up drops nothing), its lookback
+/// (handed to the live version at the swap, as `Next::recent` always was), and the error
+/// that failed the whole apply, if one did.
+struct Buffered {
+    failed: Vec<(String, anyhow::Error)>,
+    rest: ViewDirty,
+    recent: Lookback,
+    err: Option<anyhow::Error>,
 }
 
 /// Why a build runs: what it does to the unchanged live version, and how it is counted. The reason
