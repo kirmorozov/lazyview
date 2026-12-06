@@ -127,9 +127,39 @@ impl IdSet {
         out
     }
 
-    /// Estimated heap bytes: 16 per integer, 32 plus 40 per part per tuple.
+    /// Estimated heap bytes: 16 per integer, 32 plus 40 per part per tuple. A walk of every tuple
+    /// id, so asked per taken chunk, never per event: the read loop's byte bound reads the sums
+    /// [`Buffer`] keeps instead.
     pub fn bytes(&self) -> usize {
+        #[cfg(test)]
+        work::visit(self.keys.len());
+        self.walk_bytes()
+    }
+
+    /// [`IdSet::bytes`], uncounted: the debug builds' check of the kept sums walks through this,
+    /// so the count of [`work`] is the walking the release code does.
+    pub(super) fn walk_bytes(&self) -> usize {
         16 * self.ints.len() as usize + self.keys.iter().map(|t| 32 + 40 * t.len()).sum::<usize>()
+    }
+}
+
+/// Test-only count of the tuple ids the byte estimate walks ([`IdSet::bytes`]): what pins the
+/// byte bound, asked once per read-loop item, at O(1) — counted, never timed.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn visit(ids: usize) {
+        VISITED.with(|v| v.set(v.get() + ids as u64));
+    }
+
+    /// The ids walked on this thread since the last call.
+    pub(crate) fn take() -> u64 {
+        VISITED.with(|v| v.replace(0))
     }
 }
 
@@ -517,11 +547,11 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
     pub fn bytes(&self) -> usize {
         debug_assert_eq!(
             self.pending_bytes,
-            self.pending.iter().map(IdSet::bytes).sum::<usize>()
+            self.pending.iter().map(IdSet::walk_bytes).sum::<usize>()
         );
         let mut b = self.pending_bytes + self.items.len() * 64;
         if let Some(g) = &self.flight {
-            debug_assert_eq!(g.bytes, g.sets.iter().map(IdSet::bytes).sum::<usize>());
+            debug_assert_eq!(g.bytes, g.sets.iter().map(IdSet::walk_bytes).sum::<usize>());
             b += g.bytes + g.items.len() * 64;
         }
         b
