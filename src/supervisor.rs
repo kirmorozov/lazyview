@@ -652,7 +652,14 @@ impl Endpoint {
 /// Rows read from the sources but not yet written to every target (admission budget).
 struct Budget {
     max: usize,
-    used: AtomicUsize,
+    /// Rows in flight — and the very atomic `lazyview_inflight_rows` publishes, handed to
+    /// `Supervisor::new` by [`Metrics::inflight_rows`] (#599). It used to be a private
+    /// `AtomicUsize` that `hold` and `Held::drop` mirrored into a second atomic with a plain
+    /// `store` of a value each of them had computed locally; nothing ordered one thread's mirror
+    /// store against another's, so the last store could be the value from before the last change
+    /// and the published gauge stuck at it forever. One atomic, read at publish time: there is no
+    /// second value to fall out of step with this one.
+    used: Arc<AtomicU64>,
     freed: Notify,
 }
 
@@ -660,13 +667,15 @@ struct Budget {
 struct Held {
     budget: Arc<Budget>,
     rows: usize,
-    metrics: Arc<Metrics>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let left = self.budget.used.fetch_sub(self.rows, Ordering::SeqCst) - self.rows;
-        Metrics::set(&self.metrics.gauges.inflight_rows, left as u64);
+        // Gives the rows back and nothing else: the published gauge reads `used`, so there is no
+        // mirror to update here and no order for it to lose (#599).
+        self.budget
+            .used
+            .fetch_sub(self.rows as u64, Ordering::SeqCst);
         self.budget.freed.notify_waiters();
     }
 }
@@ -678,20 +687,20 @@ impl Budget {
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            if self.used.load(Ordering::SeqCst) < self.max {
+            if self.used.load(Ordering::SeqCst) < self.max as u64 {
                 return;
             }
             freed.await;
         }
     }
 
-    fn hold(self: &Arc<Self>, rows: usize, metrics: &Arc<Metrics>) -> Held {
-        let now = self.used.fetch_add(rows, Ordering::SeqCst) + rows;
-        Metrics::set(&metrics.gauges.inflight_rows, now as u64);
+    fn hold(self: &Arc<Self>, rows: usize) -> Held {
+        // One `fetch_add` on the counter that is itself the published gauge (#599): no locally
+        // computed value is stored anywhere, so no interleaving can make a stale one the last word.
+        self.used.fetch_add(rows as u64, Ordering::SeqCst);
         Held {
             budget: self.clone(),
             rows,
-            metrics: metrics.clone(),
         }
     }
 }
@@ -829,7 +838,9 @@ impl Supervisor {
             sweeps: Arc::new(Semaphore::new(1)),
             budget: Arc::new(Budget {
                 max: cfg.max_inflight_rows.max(1),
-                used: AtomicUsize::new(0),
+                // The budget counts rows in the gauge's own atomic (#599), so `/metrics` needs no
+                // writer in this module at all.
+                used: metrics.inflight_rows().clone(),
                 freed: Notify::new(),
             }),
             metrics,
@@ -1513,7 +1524,7 @@ async fn read_chunk(
 async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Value>>) -> Result<()> {
     let job = &run.job;
     run.note_chunk_rows(rows.len());
-    let _held = run.budget.hold(rows.len(), &run.metrics);
+    let _held = run.budget.hold(rows.len());
     let prepared = if rows.len() >= OFFLOAD_ROWS {
         let layout = job.layout.clone();
         let _cpu = run.cpu.clone().acquire_owned().await;
@@ -2094,17 +2105,43 @@ mod tests {
         );
     }
 
+    // #599-red-proof-begin — the four helpers below are the ONLY difference, in this whole test
+    // module, between the build that runs against the fix and the build that runs against
+    // pre-fix `src/`: the red run (tmp/out/lv-worker-gauge-race/red/) rewrites this block and
+    // nothing else, so "same test, two builds" is checkable with `diff`. Pre-fix, `Budget::used`
+    // was a private `AtomicUsize` and the published gauge was a second `AtomicU64` that `hold` and
+    // `Held::drop` mirrored; post-fix they are one and the same atomic (`Metrics::inflight_rows`).
+    fn budget_for(metrics: &Metrics, max: usize) -> Arc<Budget> {
+        Arc::new(Budget {
+            max,
+            used: metrics.inflight_rows().clone(),
+            freed: Notify::new(),
+        })
+    }
+
+    fn hold_rows(budget: &Arc<Budget>, rows: usize, metrics: &Metrics) -> Held {
+        let _ = metrics;
+        budget.hold(rows)
+    }
+
+    /// What `/metrics` publishes for `lazyview_inflight_rows`.
+    fn published_rows(metrics: &Metrics) -> u64 {
+        metrics.inflight_rows_value()
+    }
+
+    /// What the admission budget actually holds.
+    fn used_rows(budget: &Budget) -> u64 {
+        budget.used.load(Ordering::Relaxed)
+    }
+    // #599-red-proof-end
+
     #[tokio::test]
     async fn budget_admits_below_the_limit() {
         let metrics = Arc::new(Metrics::default());
-        let b = Arc::new(Budget {
-            max: 10,
-            used: AtomicUsize::new(0),
-            freed: Notify::new(),
-        });
+        let b = budget_for(&metrics, 10);
         b.admit().await;
-        let held = b.hold(25, &metrics);
-        assert_eq!(Metrics::get(&metrics.gauges.inflight_rows), 25);
+        let held = hold_rows(&b, 25, &metrics);
+        assert_eq!(published_rows(&metrics), 25);
         let waiter = {
             let b = b.clone();
             tokio::spawn(async move { b.admit().await })
@@ -2116,7 +2153,78 @@ mod tests {
             .await
             .expect("admitted once rows are written")
             .unwrap();
-        assert_eq!(Metrics::get(&metrics.gauges.inflight_rows), 0);
+        assert_eq!(published_rows(&metrics), 0);
+    }
+
+    /// #599: the rows-in-flight gauge can never be left reporting rows the budget no longer holds.
+    ///
+    /// Pre-fix, the published value was a plain `store` of a number each thread had computed from
+    /// `used` itself — `fetch_add(..) + rows` in `hold`, `fetch_sub(..) - rows` in `Held::drop` —
+    /// and nothing ordered one thread's store against another's. So a release could store `0` and
+    /// an older hold could store `25` after it, and nothing would ever correct that: `/metrics`
+    /// reports rows in flight on a provably idle engine for the rest of the process's life, and
+    /// `KillPoint::Steady` (`tests/common/recovery.rs`), which waits for this gauge to reach 0,
+    /// hangs on it — the red of #597. `src/health/prometheus.rs:191` asserted the quiescent value
+    /// single-threaded, where the interleaving cannot happen, which is why it stayed green.
+    ///
+    /// The shape that reproduces it puts the two writers in the same few nanoseconds: every thread
+    /// holds its batch, all threads meet at a barrier so none is ahead of the others, and all of
+    /// them release at once. Quiescence is then a fact rather than a timeout — every `Held` is
+    /// dropped and every thread has passed the barrier after the drop, so every store the pre-fix
+    /// code makes has already happened and the value it left is the final one. Asserted after
+    /// EVERY round, because one interleaving is a coin toss and each round is a fresh draw. The
+    /// third barrier is what makes the read sound: without it a thread could start its next
+    /// round's holds while another is still reading this round's value.
+    ///
+    /// No sleeps, no clock, no raised constant: the only synchronization is the barrier.
+    #[test]
+    fn the_inflight_gauge_cannot_stick_when_holds_and_releases_race() {
+        // 8 threads × 4 holds: enough concurrent writers that a hold's store can land behind
+        // another thread's whole release, and unequal row counts per thread so a stuck value is
+        // never 0 by luck. The budget is never the subject here, so it is set never to block.
+        const THREADS: usize = 8;
+        const BATCH: usize = 4;
+        const ROUNDS: usize = 2_000;
+
+        let metrics = Arc::new(Metrics::default());
+        let budget = budget_for(&metrics, usize::MAX);
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let rows: Vec<usize> = (0..THREADS).map(|t| (t % 5) + 1).collect();
+        // A reference, not a clone: the threads share the one `Metrics` the way the engine's
+        // threads share theirs, and the `Arc` must stay alive for the join below.
+        let m: &Metrics = &metrics;
+
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (budget, barrier, rows) = (budget.clone(), barrier.clone(), rows.clone());
+                s.spawn(move || {
+                    for r in 0..ROUNDS {
+                        let held: Vec<Held> =
+                            (0..BATCH).map(|_| hold_rows(&budget, rows[t], m)).collect();
+                        barrier.wait(); // every thread holds its batch now
+                        drop(held); // the releases all race one another
+                        barrier.wait(); // ... and every one of them has happened
+                        let (used, published) = (used_rows(&budget), published_rows(m));
+                        assert_eq!(
+                            (used, published),
+                            (0, 0),
+                            "round {r}, thread {t}: every Held is dropped, so the budget holds no \
+                             rows and the gauge `/metrics` publishes must say the same — a \
+                             published value above `used` is #599: the last store was a value \
+                             computed before the last release"
+                        );
+                        barrier.wait(); // nobody starts the next round before all have read
+                    }
+                });
+            }
+        });
+
+        assert_eq!(used_rows(&budget), 0, "the budget gave every row back");
+        assert_eq!(
+            published_rows(&metrics),
+            0,
+            "after every thread has joined: what /metrics would report for an idle engine"
+        );
     }
 
     /// The gate of the tests below: it says whatever the case asks and counts the asks.
