@@ -1,6 +1,7 @@
 //! Service configuration from environment variables (see docs/configuration.md).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -285,12 +286,17 @@ pub struct Config {
     /// `io::Error` of the transient class, because `binlog::is_transient` is what the engine's arm
     /// reads: a hook that classified the fault itself would test the hook.
     pub test_catchup_transient: Option<String>,
-    /// Test hook `LAZYVIEW_TEST_CATCHUP_DELAY=<marker>:<ms>`: the catch-up of a definition whose
-    /// text contains `marker` sleeps that long inside its lookup phase, after the run has taken the
-    /// baseline of its own cost. A run's cost is only provable to be its OWN while something else
-    /// is reading at the same moment, and that is an interleaving no test can arrange by itself;
-    /// this holds the run in the phase so the engine's other lookups land beside it.
-    pub test_catchup_delay: Option<(String, Duration)>,
+    /// Test hook `LAZYVIEW_TEST_CATCHUP_PARK=<marker>`: the catch-up of a view whose name contains
+    /// `marker` stands still inside its lookup phase — after the run has taken the baseline of its
+    /// own cost, before the statements that fill it — until the test that armed it lets it go
+    /// (`Engine::release_catchup_park` in the harness). A GATE, not a delay: the test drives the
+    /// reads it wants the run to EXCLUDE while the run stands there and asserts that they happened,
+    /// so the overlap is arranged rather than raced, and no test waits on a clock for it.
+    pub test_catchup_park: Option<String>,
+    /// The gate `LAZYVIEW_TEST_CATCHUP_PARK` parks on: no permits, and the harness adds one.
+    /// `None` whenever the hook is unset, so an engine built without it has nothing to wait on and
+    /// carries no test-only handle.
+    pub catchup_park: Option<Arc<tokio::sync::Semaphore>>,
     /// Test hook `LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW=<marker>`: the catch-up of a view whose name
     /// contains `marker` is handed the answer `Engine::replay_live(shadow)` would give if a
     /// shadow table stood inside a resumed run's replay window (#393) — which it cannot, for the
@@ -551,6 +557,12 @@ impl Config {
                     .insert(name.to_ascii_lowercase(), (num(&k, 1)? as usize).max(1));
             }
         }
+        // The park's marker and its gate come from one setting, so they cannot disagree about
+        // whether the hook is armed: an armed marker always owns a gate to stand on.
+        let catchup_park_marker = get("LAZYVIEW_TEST_CATCHUP_PARK").filter(|m| !m.is_empty());
+        let catchup_park = catchup_park_marker
+            .as_ref()
+            .map(|_| Arc::new(tokio::sync::Semaphore::new(0)));
         let supervisor = SupervisorConfig {
             mode: supervisor_mode,
             max_source: (num("LAZYVIEW_MAX_SOURCE_CONCURRENCY", DEFAULT_MAX_SOURCE as u64)?
@@ -715,7 +727,8 @@ impl Config {
                 .filter(|m| !m.is_empty()),
             test_catchup_shadow_window: get("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW")
                 .filter(|m| !m.is_empty()),
-            test_catchup_delay: marker_delay("LAZYVIEW_TEST_CATCHUP_DELAY")?,
+            test_catchup_park: catchup_park_marker,
+            catchup_park,
             test_undecodable_rows: num("LAZYVIEW_TEST_UNDECODABLE_ROWS", 0)? as u32,
             test_binlog_dsn,
             test_query_dsn,

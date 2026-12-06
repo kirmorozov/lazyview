@@ -123,6 +123,24 @@ impl Engine {
         }
     }
 
+    /// Lets go a catch-up parked by `LAZYVIEW_TEST_CATCHUP_PARK` (`Config::catchup_park`). The gate
+    /// is the harness's, not the engine's: a test that measures what a run costs drives the reads it
+    /// wants the run to EXCLUDE while the run stands parked, asserts that they happened, and only
+    /// then releases. The overlap is arranged that way rather than raced, and no leg of the proof
+    /// waits on a clock.
+    pub fn release_catchup_park(&self) -> Result<()> {
+        match self.cfg.catchup_park.as_ref() {
+            Some(gate) => {
+                gate.add_permits(1);
+                Ok(())
+            }
+            None => bail!(
+                "release_catchup_park: LAZYVIEW_TEST_CATCHUP_PARK was not set for this engine, so \
+                 nothing is parked to release"
+            ),
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.metrics.snapshot()
     }

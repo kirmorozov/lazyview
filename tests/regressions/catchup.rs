@@ -2266,12 +2266,20 @@ fn reg_catchup_catches_up_under_an_open_replay_window() {
 ///
 /// * the run's own line stays the handful its two changes ask (`1..=64`), and
 /// * the instance's counter moves by more than ten times that over the same window, which is what
-///   makes the first bound one a borrowed counter cannot satisfy: `LAZYVIEW_TEST_CATCHUP_DELAY`
-///   holds the run inside the window its cost is measured over (the hook's whole purpose) while
-///   the binlog loop resolves the 4000 regions 2000 moved customers now belong to, one statement
-///   each (`LAZYVIEW_QUERY_CHUNK=1`). A `Work` read as a delta of the instance's counter reports
-///   loop's thousands and fails the first bound; `red_arm5` of `tmp/catchup-reds.sh` is the leg
-///   that shows this test is red without the per-task tally.
+///   makes the first bound one a borrowed counter cannot satisfy: a run that reported the
+///   engine-wide delta would report the loop's thousands here and fail it. `red_arm5` of
+///   `tmp/catchup-reds.sh` is the leg that shows this test is red without the per-task tally.
+///
+/// The window is a GATE, not a pause. `LAZYVIEW_TEST_CATCHUP_PARK=r_c_work` stops the run after it
+/// has taken the baseline of its own tally and before it asks a single statement of its own; this
+/// test then, in that order, puts the work it wants excluded around the run (2000 customers of
+/// another, live view moving region, one key per statement — `LAZYVIEW_QUERY_CHUNK=1`), proves that
+/// work actually arrived (the instance's counter moves by tens while the run stands there, so the
+/// statements the run must not count are real and they are in its window), and only then lets the
+/// run go (`Engine::release_catchup_park`). Nothing waits on a clock for an overlap: on a loaded or
+/// a slow host the same statements fall inside the window because the run is held open until they
+/// do. The earlier shape of this test slept 1500 ms and hoped; had the overlap missed the sleep, it
+/// would have passed having excluded nothing.
 ///
 /// Both sides had to be forced, and that is worth recording: an earlier shape of this fixture
 /// projected a join (`SELECT c.name, COUNT(*) … GROUP BY c.name`) and changed only that joined
@@ -2279,8 +2287,8 @@ fn reg_catchup_catches_up_under_an_open_replay_window() {
 /// `lookups=0`, the instance's counter moved by 2, and no accounting could have failed the bounds.
 /// The chain below is the shape that does ask: a group key lives in a table the changed row is not
 /// in, so naming the units a change moves is a statement on the source. The run's side is a
-/// customer moving region and a region renamed; the loop's side is 1000 regions renamed at one key
-/// per statement.
+/// customer moving region and a region renamed; the loop's side is 2000 customers of its own view
+/// moving region at one key per statement.
 #[test]
 fn reg_catchup_work_counts_only_its_own_queries() {
     scenario("reg_catch_work", |ctx| async move {
@@ -2302,9 +2310,11 @@ fn reg_catchup_work_counts_only_its_own_queries() {
             // Long enough to cover the setup below (the loop's tables and its view are made while
             // this build stands); the hold is what the run itself spends.
             ("LAZYVIEW_TEST_BUILD_DELAY", "/*c_work*/:20000"),
-            // The build's hook matches the definition's text; the catch-up's hooks are held per
-            // view on the engine and match the view's NAME (`CatchupHooks::fire`).
-            ("LAZYVIEW_TEST_CATCHUP_DELAY", "r_c_work:1500"),
+            // The catch-up's hooks are held per view on the engine and match the view's NAME
+            // (`CatchupHooks::fire`). This one is a gate rather than a pause: the run stands inside
+            // its lookup phase, after its baseline and before its own statements, until this test
+            // has arranged what it must exclude and lets it go (`release_catchup_park`).
+            ("LAZYVIEW_TEST_CATCHUP_PARK", "r_c_work"),
             // One key per lookup statement: the loop's work below has to be many statements, not
             // one chunked one.
             ("LAZYVIEW_QUERY_CHUNK", "1"),
@@ -2379,9 +2389,9 @@ fn reg_catchup_work_counts_only_its_own_queries() {
         // The loop's view first and fully live: its refreshes are the foreign work, and a build of
         // its own standing next to the measured one would spend the hold instead of being spendable
         // during it.
-        add_views(&mut c, &[live.clone()]).await?;
+        add_views(&mut c, std::slice::from_ref(&live)).await?;
         wait_ready(&mut c, &mut eng, &["r_c_live"], t_ready()).await?;
-        add_views(&mut c, &[spec.clone()]).await?;
+        add_views(&mut c, std::slice::from_ref(&spec)).await?;
         wait_state(&mut c, &mut eng, &spec.name, "building", t_ready()).await?;
         // What the measured run owes, and the whole of its cost: a customer moved to another
         // region (the new region's name is in `regs`, which this change's images do not carry) and
@@ -2408,9 +2418,15 @@ fn reg_catchup_work_counts_only_its_own_queries() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // The handoff is the last thing logged before the task takes its baseline, so the moment
-        // this loop ends is the moment the hold starts to count.
-        let handed = std::time::Instant::now();
+        // The handoff is the last thing logged before the task takes its baseline, and the next
+        // line it writes for this view is the run standing at the gate. Waiting for that line is
+        // what makes the overlap an arrangement instead of a race: whatever the host's load, every
+        // statement below is asked while the run is inside the window its cost is measured over.
+        eng.wait_log_line(
+            "the catch-up stands parked inside its lookup phase",
+            t_catchup(),
+        )
+        .await?;
         // Half of the loop's customers move to another region — 2000 changed rows, and every one
         // of them names its unit by a row of ANOTHER table (`regs2`), which is what a lookup
         // statement is. Renaming regions instead would ask nothing: the changed row is the group
@@ -2421,6 +2437,28 @@ fn reg_catchup_work_counts_only_its_own_queries() {
             "UPDATE custs2 SET reg_id = (id + 1500) % 4000 WHERE id < 2000",
         )
         .await?;
+        // The statements the run must NOT count have to have arrived while it stands at the gate.
+        // The floor is well above what the run itself could ask (its two changes are a handful of
+        // keys), so this is the loop's work and not the run's own; and it is asserted BEFORE the
+        // release, because a window that held no foreign statements is a window that excludes
+        // nothing — such a window must fail the fixture, not pass the test.
+        let t = std::time::Instant::now();
+        let foreign = loop {
+            let f = eng.snapshot().since(&before).lookup_queries;
+            if f >= 50 {
+                break f;
+            }
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the loop asked {f} statements while the run stood parked, which is the run's own \
+                 work and not the foreign kind: the loop never resolved the 2000 units of \
+                 r_c_live, so this run had nothing to exclude and its tally would prove nothing — \
+                 fix the fixture, not the assertion"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        // Proven inside the window. Let the run ask its own statements and report its cost.
+        eng.release_catchup_park()?;
         let t = std::time::Instant::now();
         let lookups = loop {
             if let Some(n) = logged_lookups(&eng, "r_c_work") {
@@ -2428,36 +2466,8 @@ fn reg_catchup_work_counts_only_its_own_queries() {
             }
             ensure!(
                 t.elapsed() < t_catchup(),
-                "the catch-up never reported its own cost, so its accounting cannot be read"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
-        // The fixture's own self-check: the hold must have held. Everything the red leg of this
-        // test proves depends on the run standing in its window while the loop works, and a hook
-        // that stopped firing (a renamed marker, a hook spent by another view) would leave the
-        // test green while nothing could have failed it.
-        let held = handed.elapsed();
-        ensure!(
-            held >= Duration::from_millis(1000),
-            "the catch-up's hold did not fire: its cost line came {held:?} after the handoff, and              LAZYVIEW_TEST_CATCHUP_DELAY promises 1500 ms. The foreign work has to fall inside              that window for the bound below to be a bound"
-        );
-        // The window's own work has to have ARRIVED before the bound can mean anything: the loop
-        // reads the binlog and prepares its refresh after the run was handed over, so waiting for
-        // its statements is part of the fixture, not a way of letting the assertion slide. A window
-        // in which nothing else asked a statement is a window that proves nothing, and the message
-        // below says so rather than passing.
-        let t = std::time::Instant::now();
-        let (lookups, foreign) = loop {
-            let f = eng.snapshot().since(&before).lookup_queries;
-            if f > 10 * lookups.max(1) {
-                break (lookups, f);
-            }
-            ensure!(
-                t.elapsed() < t_catchup(),
-                "the loop never asked a tenth of what the run did (the run's own line says \
-                 {lookups}, the instance's counter moved by {f} over the window): the foreign work \
-                 this test is measured against never happened, so no accounting could have failed \
-                 the bound below — fix the fixture, not the assertion"
+                "the catch-up never reported its own cost after being released from its gate \
+                 ({foreign} foreign statements went around it): its accounting cannot be read"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         };

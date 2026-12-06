@@ -147,8 +147,8 @@ pub(super) struct BufferedCtx {
     stale_report: bool,
     fail_target: Option<String>,
     transient: bool,
-    /// The hold of the lookup phase, `LAZYVIEW_TEST_CATCHUP_DELAY` (see `prepare`).
-    delay: Option<Duration>,
+    /// The gate of the lookup phase, `LAZYVIEW_TEST_CATCHUP_PARK` (see `prepare`).
+    park: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// The catch-up faults the tests still owe themselves (`Config::test_catchup_*`), held on the
@@ -165,7 +165,7 @@ pub(super) struct CatchupHooks {
     pub(super) fail_target: Option<(String, String)>,
     pub(super) transient: Option<String>,
     pub(super) shadow_window: Option<String>,
-    pub(super) delay: Option<(String, Duration)>,
+    pub(super) park: Option<String>,
 }
 
 impl CatchupHooks {
@@ -176,7 +176,7 @@ impl CatchupHooks {
             fail_target: cfg.test_catchup_fail_target.clone(),
             transient: cfg.test_catchup_transient.clone(),
             shadow_window: cfg.test_catchup_shadow_window.clone(),
-            delay: cfg.test_catchup_delay.clone(),
+            park: cfg.test_catchup_park.clone(),
         }
     }
 
@@ -265,12 +265,12 @@ impl Engine {
         })
         .is_some();
         let shadow_in_window = in_window || self.replay_live(&shadow).is_some();
-        // The hold of the lookup phase (`LAZYVIEW_TEST_CATCHUP_DELAY`), spent here so it lands in
-        // the one run the test names.
-        let delay = CatchupHooks::fire(&mut self.catchup_hooks.delay, |(m, _)| {
-            view.contains(m.as_str())
-        })
-        .map(|(_, d)| d);
+        // The gate of the lookup phase (`LAZYVIEW_TEST_CATCHUP_PARK`), spent here so it stands for
+        // the one run the test names. The permit-less semaphore is the harness's, handed over with
+        // the setting that armed it: the test drives what it wants excluded while the run is in the
+        // window and then lets it go, so no leg of that proof depends on how fast this host is.
+        let park = CatchupHooks::fire(&mut self.catchup_hooks.park, |m| view.contains(m.as_str()))
+            .and_then(|_| self.cfg.catchup_park.clone());
         let ctx = BufferedCtx {
             def_id,
             generation,
@@ -293,7 +293,7 @@ impl Engine {
             src: None,
             dial_failed,
             work: crate::stats::Work::default(),
-            delay,
+            park,
             shadow_in_window,
             stale_report,
             fail_target,
@@ -466,15 +466,18 @@ impl BufferedCtx {
             // The run's own baseline, never the instance's counter: `Reads::source` adds to both,
             // and only this one belongs to `Work` (see the field).
             let resolve = (dirty.units.len(), self.work.lookup_queries);
-            derive_pending(self, &plan, &mut dirty).await?;
-            // The hold, AFTER the baseline above and before the lookups below: it holds THIS run
-            // in the window its own cost is measured over, so the engine's other lookups (the
-            // loop's, or another run's) are falling in it while the run reads its own tally back.
-            // Without it that overlap is a race, and a race a test cannot arrange cannot assert
-            // that the tally is the run's own.
-            if let Some(d) = self.delay {
-                tokio::time::sleep(d).await;
+            // The gate, AFTER the baseline above and before the lookups below: the run stands in
+            // the window its own cost is measured over until the test that armed it lets it go, so
+            // the engine's other lookups (the loop's, or another run's) fall inside it by
+            // arrangement. A permit already taken before this point is not lost — `add_permits`
+            // leaves it standing — so there is no order for the test to race.
+            if let Some(park) = self.park.take() {
+                debug!(view = %self.view,
+                    "the catch-up stands parked inside its lookup phase, until the test that \
+                     armed it lets it go");
+                let _p = park.acquire().await;
             }
+            derive_pending(self, &plan, &mut dirty).await?;
             p.rebuild |= dirty.rebuild;
             let mut units = dirty.units.clone();
             lookups(
