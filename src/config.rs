@@ -267,6 +267,37 @@ pub struct Config {
     /// for a transient failure of the service's own state read there. That read decides whether a
     /// rebuild request is still pending, so it must never come out as an empty default.
     pub test_fail_state_read: Option<usize>,
+    /// Test hook `LAZYVIEW_TEST_CATCHUP_STALE_REPORT=<marker>`: the off-loop catch-up of a view
+    /// whose name contains `marker` sends a build-shaped report for its generation and then waits
+    /// to be aborted, leaving the version waiting for two reports at once. That is the one shape
+    /// the round in `Engine::finish_next` that reclaims a version whose apply reported while its
+    /// task was still running answers, and no test can arrange it between the build's report and
+    /// the task's own.
+    pub test_catchup_stale_report: Option<String>,
+    /// Test hook `LAZYVIEW_TEST_CATCHUP_FAIL_TARGET=<marker>:<target>`: the catch-up of a view
+    /// whose name contains `marker` reports `target` as one it could not reach, the way a target
+    /// that does not answer is reported. It is the stand-in for a target that goes away exactly
+    /// while its version's catch-up is in flight — the round in `Engine::finish_next` that takes
+    /// a failed target down and goes on with the rest is what the test asserts.
+    pub test_catchup_fail_target: Option<(String, String)>,
+    /// Test hook `LAZYVIEW_TEST_CATCHUP_TRANSIENT=<marker>`: the catch-up of a view whose name
+    /// contains `marker` fails with a connection reset once its source session opened. A real
+    /// `io::Error` of the transient class, because `binlog::is_transient` is what the engine's arm
+    /// reads: a hook that classified the fault itself would test the hook.
+    pub test_catchup_transient: Option<String>,
+    /// Test hook `LAZYVIEW_TEST_CATCHUP_DELAY=<marker>:<ms>`: the catch-up of a definition whose
+    /// text contains `marker` sleeps that long inside its lookup phase, after the run has taken the
+    /// baseline of its own cost. A run's cost is only provable to be its OWN while something else
+    /// is reading at the same moment, and that is an interleaving no test can arrange by itself;
+    /// this holds the run in the phase so the engine's other lookups land beside it.
+    pub test_catchup_delay: Option<(String, Duration)>,
+    /// Test hook `LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW=<marker>`: the catch-up of a view whose name
+    /// contains `marker` is handed the answer `Engine::replay_live(shadow)` would give if a
+    /// shadow table stood inside a resumed run's replay window (#393) — which it cannot, for the
+    /// two rules `catchup::shadow_read` names. It exists to drive that read's refusal: without a
+    /// hook the branch is unreachable, and an assertion no test can reach is an assertion nobody
+    /// checks. See `Engine::catchup_hooks` for why each of these fires once.
+    pub test_catchup_shadow_window: Option<String>,
     /// Test hook `LAZYVIEW_TEST_UNDECODABLE_ROWS=<n>`: the first `n` rows events the reader
     /// delivers are handled as undecodable (review A-02), the stand-in for an event this build
     /// cannot decode. See `Engine::test_undecodable`.
@@ -548,6 +579,18 @@ impl Config {
                 .with_context(|| format!("{k} must be <marker>:<ms>"))?;
             Ok(Some((marker.to_string(), Duration::from_millis(ms))))
         };
+        // `<marker>:<name>` of LAZYVIEW_TEST_CATCHUP_FAIL_TARGET (the same shape, a name instead
+        // of a duration).
+        let marker_name = |k: &str| -> Result<Option<(String, String)>> {
+            let Some(v) = get(k) else {
+                return Ok(None);
+            };
+            let (marker, name) = v
+                .rsplit_once(':')
+                .filter(|(m, n)| !m.is_empty() && !n.is_empty())
+                .with_context(|| format!("{k} must be <marker>:<target>"))?;
+            Ok(Some((marker.to_string(), name.to_string())))
+        };
         // The three source roles of the network tests (chaos plan F4): the binlog dump, the
         // reads and the metadata connection each take their own endpoint when the hook is set,
         // read through `connection` so `mariadb://`, the TLS modes and the encoding are exactly
@@ -665,6 +708,14 @@ impl Config {
                 .filter(|&n| n > 0),
             test_fail_state_read: Some(num("LAZYVIEW_TEST_FAIL_STATE_READ", 0)? as usize)
                 .filter(|&n| n > 0),
+            test_catchup_stale_report: get("LAZYVIEW_TEST_CATCHUP_STALE_REPORT")
+                .filter(|m| !m.is_empty()),
+            test_catchup_fail_target: marker_name("LAZYVIEW_TEST_CATCHUP_FAIL_TARGET")?,
+            test_catchup_transient: get("LAZYVIEW_TEST_CATCHUP_TRANSIENT")
+                .filter(|m| !m.is_empty()),
+            test_catchup_shadow_window: get("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW")
+                .filter(|m| !m.is_empty()),
+            test_catchup_delay: marker_delay("LAZYVIEW_TEST_CATCHUP_DELAY")?,
             test_undecodable_rows: num("LAZYVIEW_TEST_UNDECODABLE_ROWS", 0)? as u32,
             test_binlog_dsn,
             test_query_dsn,

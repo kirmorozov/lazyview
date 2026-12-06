@@ -419,11 +419,12 @@ impl Engine {
             return String::new();
         };
         let common = format!(
-            "error={} stale={} in_flight={} swapping={} catch_up={} build_targets=[{}] waiting={} replan={}",
+            "error={} stale={} in_flight={} swapping={} buffering={} catch_up={} build_targets=[{}] waiting={} replan={}",
             s.error.is_some(),
             s.stale_since.is_some(),
             s.next.is_some(),
             s.next.as_ref().is_some_and(|n| n.swapping),
+            s.next.as_ref().is_some_and(|n| n.buffering),
             s.next.as_ref().is_some_and(|n| n.catch_up),
             s.next
                 .as_ref()

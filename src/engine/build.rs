@@ -257,6 +257,8 @@ impl Engine {
             recent: Lookback::default(),
             routine,
             swapping: false,
+            buffering: false,
+            catch: None,
             lost: None,
             catalog_head,
         });
@@ -640,10 +642,9 @@ impl Engine {
             // keeps this free of #214's failure mode — a slot without a live version to return
             // to keeps its build, because a dropped change is never an option.
             let droppable = self.slots[*i].live.is_some()
-                && self.slots[*i]
-                    .next
-                    .as_ref()
-                    .is_some_and(|n| n.catch_up && !n.swapping && n.swapped.is_empty());
+                && self.slots[*i].next.as_ref().is_some_and(|n| {
+                    n.catch_up && !n.swapping && !n.buffering && n.swapped.is_empty()
+                });
             if !droppable {
                 continue;
             }
@@ -752,6 +753,79 @@ impl Engine {
     /// Applies changes buffered during the build to the shadow tables, swaps them in.
     pub(super) async fn finish_next(&mut self, i: usize) {
         let mut n = self.slots[i].next.take().unwrap();
+        // The second round of the off-loop catch-up (N-03): a flush reaches this version only
+        // once its report is applied, so the task's answer is in `done`. A target the run
+        // failed on goes down as one that failed the inline apply did; a failed apply heals
+        // the source link when the fault was transient and gives the buffer back to the
+        // version before it rebuilds (the same two arms the one call had, and the same
+        // promise: a buffered change is never simply dropped, because what the task held
+        // travels back in its report); otherwise this is the step that used to sit here,
+        // right before the swap dispatch, resumed with what the task brought back.
+        if let Some(c) = n.catch.take() {
+            n.buffering = false;
+            let Catch { layout, first_err } = c;
+            let mut b = match n.done.take() {
+                Some(Ok(Built {
+                    buffered: Some(b), ..
+                })) => *b,
+                // A build report can no longer be owed here: the round that started the apply
+                // consumed it. A version that is left with no report at all (its task aborted
+                // with the channel closed under it) is abandoned the way a lost build report
+                // abandons one, with its buffer.
+                Some(Ok(_)) | Some(Err(_)) | None => {
+                    let e = anyhow!(
+                        "the catch-up of the changes buffered during the build reported nothing"
+                    );
+                    self.next_failed(i, n, e).await;
+                    return;
+                }
+            };
+            let mut first_err = first_err.map(|s| anyhow!(s));
+            // What the run's own statements cost, from the task's own tally. Not folded into the
+            // view's per-refresh statistics: this version does not serve yet, and `note_refresh`
+            // belongs to a live refresh's round with its lag and floor bookkeeping (the inline
+            // apply never reported the apply's work either). The line is where the number is.
+            debug!(view = %n.name, generation = n.generation,
+                lookups = b.work.lookup_queries, source_queries = b.work.source_queries,
+                ids_resolved = b.work.ids_resolved, rows = b.work.rows.updated,
+                "the catch-up of the changes buffered during the build reported its own cost");
+            for (t, e) in std::mem::take(&mut b.failed) {
+                n.targets.retain(|x| *x != t);
+                let e = e.context("applying changes buffered during build");
+                let plan = n.plan.clone();
+                self.target_down(i, &n.name, &t, Some(&plan), &e).await;
+                first_err.get_or_insert(e);
+            }
+            if let Some(e) = b.err.take() {
+                if binlog::is_transient(&e) {
+                    self.heal_src().await;
+                }
+                n.dirty.merge(std::mem::take(&mut b.rest));
+                self.next_failed(i, n, e).await;
+                return;
+            }
+            let was_live_same_plan = self.slots[i]
+                .live
+                .as_ref()
+                .map(|l| Arc::ptr_eq(&l.plan, &n.plan))
+                .unwrap_or(false);
+            let since = n.since.take();
+            let recent = std::mem::take(&mut b.recent);
+            self.finish_serving(
+                i,
+                n,
+                layout,
+                std::mem::take(&mut b.rest),
+                since,
+                first_err,
+                was_live_same_plan,
+                false,
+                true,
+                Some(recent),
+            )
+            .await;
+            return;
+        }
         let Built {
             layout,
             failed,
@@ -759,7 +833,10 @@ impl Engine {
             lock_wait,
             cache,
             refused,
+            buffered: _,
         } = match n.done.take().unwrap() {
+            // `buffered` is named and discarded: a report that carries one belongs to the round
+            // above, and no version is ever left waiting for two reports at once.
             Ok(b) => b,
             Err(e) => {
                 self.next_failed(i, n, e).await;
@@ -804,8 +881,48 @@ impl Engine {
         // the next refused event of that table earns its own decision (see `live_begin`).
         self.image_refusals.release(&n.plan);
         let full_again = matches!(n.plan.mode, Mode::Full(_)) && dirty.all;
-        if !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty() {
+        // The apply of the buffered changes and the rename of the shadow are the two steps of
+        // this version's own: a full-mode view is written whole by its build, and a version
+        // whose targets were already renamed (a lag catch-up adds a target to a live table)
+        // owes neither.
+        let catch_up = !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty();
+        if catch_up {
             let pending: Vec<String> = n.targets.clone();
+            if self.sup.is_some() {
+                // N-03 (review work list #9): the apply goes to a task of its own, the way the
+                // build and the swap already did. It owns the buffer, the lookback and the
+                // layout, dials its own source and target sessions, and reports on the build
+                // channel; the loop takes binlog events meanwhile, so what this version's build
+                // buffered delays no other view's refresh. The version stays in its slot, so
+                // every change that arrives now is buffered for it and none of them goes live
+                // before the apply is through: the same two rules the one call kept.
+                let recent = std::mem::take(&mut n.recent);
+                n.since = since.clone();
+                n.buffering = true;
+                n.catch = Some(Catch {
+                    layout: layout.clone(),
+                    first_err: first_err.map(|e| format!("{e:#}")),
+                });
+                n.task = self
+                    .start_buffered(
+                        i,
+                        n.plan.clone(),
+                        n.name.clone(),
+                        n.generation,
+                        &layout,
+                        dirty,
+                        since,
+                        recent,
+                        pending,
+                        shadow,
+                    )
+                    .await;
+                self.slots[i].next = Some(n);
+                return;
+            }
+            // `LAZYVIEW_SUPERVISOR=off`: the sequential engine, on its own connections and on
+            // the loop as it always was. The chunked run this hands to a task is the
+            // supervisor's, and without one there is nothing for a task to run.
             match self
                 .refresh(
                     i,
@@ -839,6 +956,46 @@ impl Engine {
                     return;
                 }
             }
+        }
+        self.finish_serving(
+            i,
+            n,
+            layout,
+            dirty,
+            since,
+            first_err,
+            was_live_same_plan,
+            full_again,
+            catch_up,
+            None,
+        )
+        .await;
+    }
+
+    /// The two steps a new version takes once its shadow tables hold its rows: the rename
+    /// (the swap task's, off the loop, wherever one is owed, and the loop's own single short
+    /// try everywhere else) and what the swapped version owes the state rows, the metrics and
+    /// its slot once it serves. `finish_next` calls it for the versions that need no apply of
+    /// their own, and, from the round that reads that apply's report, for the versions that
+    /// had one (N-03). `dirty` and `since` are what the apply did not cover — nothing on the
+    /// paths that apply on the loop, the changes that arrived while the task ran on the one
+    /// that does not — and they go to the version that serves from now on, so a change is
+    /// never left behind by the swap. `dispatch_swap` is the rule of a version no target has
+    /// renamed yet; see the block it guards.
+    async fn finish_serving(
+        &mut self,
+        i: usize,
+        mut n: Next,
+        layout: Layout,
+        dirty: ViewDirty,
+        since: Option<Position>,
+        mut first_err: Option<anyhow::Error>,
+        was_live_same_plan: bool,
+        full_again: bool,
+        dispatch_swap: bool,
+        recent: Option<Lookback>,
+    ) {
+        if dispatch_swap {
             // EVERY swap is done off the binlog loop (N-02): the DDL takes seconds on some
             // servers, and a reader holding a table's metadata lock must never pause the shared
             // reader. Any target the swap task has not reported yet gets the task, whatever kind
@@ -1266,7 +1423,8 @@ impl Engine {
             (a, b) => a.or(b),
         };
         let replan_after = std::mem::take(&mut self.slots[i].replan_after);
-        let recent = std::mem::take(&mut n.recent);
+        // The version's lookback, or the one the apply task kept up to date while it ran (N-03).
+        let recent = recent.unwrap_or_else(|| std::mem::take(&mut n.recent));
         // Ids the live version's buffer receives from the build (and of those already pending).
         let mut carried = (pending_ids(&live_dirty, &n.plan), 0);
         match self.slots[i].live.as_mut().filter(|_| n.partial) {
@@ -1538,36 +1696,38 @@ impl Engine {
     /// `once` mode: waits for all builds and swaps them in.
     pub(super) async fn wait_builds(&mut self) -> Result<()> {
         let mut rx = self.build_rx.take().expect("wait_builds runs once");
-        while self
-            .slots
-            .iter()
-            .any(|s| s.next.as_ref().map(|n| n.done.is_none()).unwrap_or(false))
-        {
-            match rx.recv().await {
-                Some(done) => self.on_build_done(done),
-                None => break,
+        // A version reports on one channel for each of its off-loop phases: its build, the
+        // apply of what it buffered during the build (N-03), its swap. So this is rounds of
+        // the same two steps — read the channel until every version in flight holds its
+        // report, then let `finish_next` take each version one phase further — instead of one
+        // pass per phase named in advance. The bound is the number of phases a version can
+        // be through (build, apply, swap, serve), so a version whose task ends without a
+        // report cannot spin here: it is left, and the check at the end of this function is
+        // what answers for it.
+        for _ in 0..4 {
+            while self
+                .slots
+                .iter()
+                .any(|s| s.next.as_ref().map(|n| n.done.is_none()).unwrap_or(false))
+            {
+                match rx.recv().await {
+                    Some(done) => self.on_build_done(done),
+                    None => break,
+                }
             }
-        }
-        for i in 0..self.slots.len() {
-            if self.slots[i].next.is_some() {
-                self.finish_next(i).await;
+            let mut advanced = false;
+            for i in 0..self.slots.len() {
+                if self.slots[i]
+                    .next
+                    .as_ref()
+                    .is_some_and(|n| n.done.is_some())
+                {
+                    self.finish_next(i).await;
+                    advanced = true;
+                }
             }
-        }
-        // First builds swap in the background (see `finish_next`): wait for those swaps too.
-        let swapping = |s: &Slot| s.next.as_ref().is_some_and(|n| n.swapping);
-        while self
-            .slots
-            .iter()
-            .any(|s| swapping(s) && s.next.as_ref().is_some_and(|n| n.done.is_none()))
-        {
-            match rx.recv().await {
-                Some(done) => self.on_build_done(done),
-                None => break,
-            }
-        }
-        for i in 0..self.slots.len() {
-            if swapping(&self.slots[i]) {
-                self.finish_next(i).await;
+            if !advanced {
+                break;
             }
         }
         if self
@@ -1750,6 +1910,7 @@ pub(super) async fn swap_task(
             lock_wait,
             cache: cascade::Cache::default(),
             refused: Vec::new(),
+            buffered: None,
         }),
     });
 }
@@ -2192,6 +2353,7 @@ pub(super) async fn build_task(
             lock_wait,
             cache,
             refused,
+            buffered: None,
         })
     }
     .await;
@@ -2419,6 +2581,7 @@ pub(super) mod tests {
                     lock_wait: Vec::new(),
                     cache: cascade::Cache::default(),
                     refused: Vec::new(),
+                    buffered: None,
                 }),
             };
             tracing::subscriber::with_default(
