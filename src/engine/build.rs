@@ -895,7 +895,18 @@ impl Engine {
                     layout: layout.clone(),
                     first_err: first_err.map(|e| format!("{e:#}")),
                 });
-                self.start_buffered(i, &layout, dirty, since, recent, pending, shadow);
+                n.task = self.start_buffered(
+                    i,
+                    n.plan.clone(),
+                    n.name.clone(),
+                    n.generation,
+                    &layout,
+                    dirty,
+                    since,
+                    recent,
+                    pending,
+                    shadow,
+                );
                 self.slots[i].next = Some(n);
                 return;
             }

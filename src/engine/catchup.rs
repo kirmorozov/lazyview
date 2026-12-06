@@ -99,31 +99,25 @@ pub(super) struct BufferedCtx {
 
 impl Engine {
     /// Starts the off-loop catch-up of the version whose build report just arrived: the
-    /// buffer, the lookback and the layout go to `buffered_task`, and the version waits in
-    /// `slot.next` (still fed by the reader) until its report comes back on the build
-    /// channel. `finish_next` sets the phase flags and takes the buffer around this call.
+    /// buffer, the lookback and the layout go to `buffered_task`, which reports on the build
+    /// channel, and the version is parked in `slot.next` (still fed by the reader) until that
+    /// report comes. `finish_next` holds the version while it calls this -- the slot has no
+    /// version of its own to read here -- and parks it with the handle this returns, which is
+    /// what a round that finds the task over without a report acts on.
     pub(super) fn start_buffered(
         &mut self,
         i: usize,
+        plan: Arc<ViewPlan>,
+        view: String,
+        generation: u64,
         layout: &Layout,
         dirty: ViewDirty,
         since: Option<Position>,
         recent: Lookback,
         pending: Vec<String>,
         shadow: String,
-    ) {
-        let (def_id, generation, view, plan) = {
-            let n = self.slots[i]
-                .next
-                .as_ref()
-                .expect("the version is in flight");
-            (
-                self.slots[i].def_id,
-                n.generation,
-                n.name.clone(),
-                n.plan.clone(),
-            )
-        };
+    ) -> tokio::task::JoinHandle<()> {
+        let def_id = self.slots[i].def_id;
         let targets = pending
             .iter()
             .filter_map(|t| {
@@ -163,8 +157,7 @@ impl Engine {
         debug!(view = %view, def_id, generation,
             "the catch-up after the build runs off the binlog loop");
         let tx = self.build_tx.clone();
-        let h = tokio::spawn(buffered_task(ctx, tx));
-        self.slots[i].next.as_mut().expect("still in flight").task = h;
+        tokio::spawn(buffered_task(ctx, tx))
     }
 }
 
