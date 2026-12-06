@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
@@ -398,9 +399,11 @@ pub struct ViewDirty {
     /// key before removal). Kept with `cache` by `take`; not carried by `merge` (the `cache`
     /// rule). Cost: per kept row event, two hash lookups and one size walk over the row's datums
     /// — no allocation; per parent change, one pass over the moved FK bucket, which
-    /// `Cache::parent` pays anyway; per flush and process, nothing (the gauge is one read of
-    /// this integer).
-    pub cache_bytes: u64,
+    /// `Cache::parent` pays anyway; per flush and process, nothing: the shared `cascade` gauge
+    /// (`crate::metrics::HeldGauge`) is charged by [`KeptBytes`] at the moment the bytes are kept
+    /// and given back the moment they leave, so publishing them is one atomic load at scrape time
+    /// and no pass at all per flush (review R-7.2 / #599).
+    pub cache_bytes: KeptBytes,
     /// Per mapped cascade route: the byte budget stopped keeping its rows, so the map cannot
     /// vouch that it names every child under a parent key (rows skipped at keep time, and the
     /// build's seed read skipped rows too). A parent change on such a route does not trust the
@@ -413,9 +416,9 @@ pub struct ViewDirty {
     pub cascade_budget_gap: Vec<bool>,
     /// Times the byte budget made a decision on `cache` since the last report (a skipped keep,
     /// or a gap-forced name read / whole-view refresh at a parent change): a fact on the buffer
-    /// that the engine reports as the `cascade_budget_events` Metric in `publish_stats`, never
-    /// counted in accumulate itself (the `gap_mark_all` pattern). Kept with `tally` by `take`;
-    /// not carried by `merge`.
+    /// that the engine reports into the `decisions` of the `cascade` kind of the shared
+    /// `crate::metrics::HeldGauge` in `publish_stats`, never counted in accumulate itself (the
+    /// `gap_mark_all` pattern). Kept with `tally` by `take`; not carried by `merge`.
     pub cascade_budget_events: u64,
 }
 
@@ -543,6 +546,9 @@ impl ViewDirty {
         let n = self.images.len();
         // The byte-budget bookkeeping belongs to the cache, which this buffer keeps (below):
         // save the three fields, hand everything else to the flush, give the cache's record back.
+        // [`KeptBytes::absorb`] is what moves the count rather than copying it: the flush's buffer
+        // leaves with nothing charged, so the process's `cascade` gauge never sees these bytes
+        // twice (a plain move would have had the flush's copy release them at its drop).
         let (cache_bytes, budget_gap, budget_events) = (
             std::mem::take(&mut self.cache_bytes),
             std::mem::take(&mut self.cascade_budget_gap),
@@ -552,7 +558,7 @@ impl ViewDirty {
         self.images = vec![KeySet::default(); n];
         self.tally = std::mem::take(&mut out.tally);
         self.cache = std::mem::take(&mut out.cache);
-        self.cache_bytes = cache_bytes;
+        self.cache_bytes.absorb(cache_bytes);
         self.cascade_budget_gap = budget_gap;
         self.cascade_budget_events = budget_events;
         if out.images.len() < n {
@@ -1745,6 +1751,10 @@ static CASCADE_BUDGET: AtomicU64 = AtomicU64::new(0);
 /// per-instance field `exec::Dedup::new` takes.
 pub(crate) fn set_cascade_budget(bytes: u64) {
     let previous = CASCADE_BUDGET.swap(bytes, Ordering::Relaxed);
+    // The shared gauge publishes the budget beside the bytes held, from this one call: an operator
+    // reading `lazyview_bytes_held{kind="cascade"}` on `/metrics` sees the number the bound enforces
+    // next to it, and the two cannot disagree because only here either of them is written.
+    cascade_held_gauge().set_budget(bytes);
     if previous != 0 && bytes != 0 && previous != bytes {
         tracing::warn!(
             previous,
@@ -1756,6 +1766,165 @@ pub(crate) fn set_cascade_budget(bytes: u64) {
 
 pub(crate) fn cascade_budget() -> u64 {
     CASCADE_BUDGET.load(Ordering::Relaxed)
+}
+
+/// The label of this cache's kind in the shared held-bytes gauge ([`crate::metrics::HeldGauge`],
+/// review R-7.2): `/metrics` shows `lazyview_bytes_held{kind="cascade"}` and
+/// `lazyview_budget_decisions_total{kind="cascade"}`. A name, not a type — the XA rows of a
+/// prepared transaction register their own kind through the same function.
+pub(crate) const CASCADE_HELD_KIND: &str = "cascade";
+
+/// The process's `cascade` gauge, registered on first use and cached so the charge path takes no
+/// lock. Process-wide like [`CASCADE_BUDGET`] for the same reason: the bytes the caches of a process
+/// hold are one fact about that process's memory, resolved from one cgroup limit, and a test binary
+/// that runs several engines must render what the process holds rather than one engine's view of it.
+pub(crate) fn cascade_held_gauge() -> &'static crate::metrics::HeldGauge {
+    static GAUGE: OnceLock<&'static crate::metrics::HeldGauge> = OnceLock::new();
+    GAUGE.get_or_init(|| crate::metrics::held_gauge(CASCADE_HELD_KIND))
+}
+
+/// The per live version's record of the cascade cache's kept bytes: what the byte budget is compared
+/// against at the keep site, and the only thing that charges the shared `cascade` gauge.
+///
+/// Two rules make the shared reading honest, and both are why this is a type rather than the plain
+/// `u64` it was (review R-7.2, issue #599):
+///
+/// * Every change reaches the gauge as a **delta** ([`crate::metrics::HeldGauge::charge`] /
+///   [`crate::metrics::HeldGauge::release`]) — never as a total a caller computed about itself and
+///   stored, which is the shape #599 filed: a plain store of a locally computed value can land
+///   behind another thread's and publish bytes the real counter gave back.
+/// * [`Drop`] gives the remainder back, so the process's number follows the *cache's* lifetime and
+///   not the last time a flush happened to look. `ViewDirty::merge` drops a cache, a build replaces
+///   a version, a slot goes when its view does: none of those paths can be forgotten, because there
+///   is nothing to remember — the record itself is what owes the bytes.
+///
+/// What it holds is the same deterministic estimate as before ([`kept_entry_bytes`]), and the budget
+/// is compared against THIS number, not against the gauge: the bound is one version's cache, the
+/// gauge is the process's sum over the versions that have one.
+#[derive(Debug, Default)]
+pub struct KeptBytes {
+    value: u64,
+    /// The kind these bytes are charged to, in the shared registry
+    /// ([`crate::metrics::HeldGauge`]). `None` is the engine's own kind, [`CASCADE_HELD_KIND`],
+    /// resolved through the cached static so the charge path takes no lock; `Some` is a caller's
+    /// own kind, which is what lets a test of the mechanics below assert on an exact number on a
+    /// counter no other test of this binary is moving. Not a general facility: the bytes a view's
+    /// cache holds are the process's `cascade` number, and only a test has a reason to charge them
+    /// somewhere else.
+    kind: Option<&'static str>,
+}
+
+impl KeptBytes {
+    /// A record that charges `kind` instead of the engine's `cascade` kind: for the tests of the
+    /// mechanics below, whose assertions are exact and therefore must not race with every other
+    /// test of this binary that keeps rows. See [`Self::kind`].
+    #[cfg(test)]
+    pub fn in_kind(kind: &'static str) -> Self {
+        Self {
+            value: 0,
+            kind: Some(kind),
+        }
+    }
+
+    /// The counter these bytes are charged to.
+    #[inline]
+    pub(crate) fn gauge(&self) -> &'static crate::metrics::HeldGauge {
+        match self.kind {
+            None => cascade_held_gauge(),
+            Some(k) => crate::metrics::held_gauge(k),
+        }
+    }
+
+    /// The bytes this version's cache holds (the number the budget is compared against).
+    #[inline]
+    pub fn get(&self) -> u64 {
+        self.value
+    }
+
+    /// Keeps `bytes` more: charges the counter and the shared gauge by exactly that delta.
+    #[inline]
+    pub fn add(&mut self, bytes: u64) {
+        if bytes != 0 {
+            self.value += bytes;
+            self.gauge().charge(bytes);
+        }
+    }
+
+    /// Frees `bytes` the counter holds: the exact counterpart of [`Self::add`], for the case where
+    /// the caller already knows what the entry it is dropping was worth (`kept_entry_bytes` of the
+    /// entry looked up by key before removal, so the two cancel exactly). What goes back to the
+    /// process is what THIS record was holding and never more: a release larger than the record is
+    /// its owner's bug (a debug build says so), and the published number is not allowed to pay for
+    /// it by dropping below what the rest of the process really holds.
+    #[inline]
+    pub fn sub(&mut self, bytes: u64) {
+        let had = self.value;
+        let back = had.min(bytes);
+        if back != 0 {
+            self.value = had - back;
+            self.gauge().release(back);
+        }
+        debug_assert!(
+            back == bytes,
+            "released {bytes} bytes a cascade cache was not holding (it had {had}): the accounting \
+             of the call site is unbalanced",
+        );
+    }
+
+    /// Moves the record to `bytes` exactly, charging or releasing the difference: for the callers
+    /// that compute the new total from the map rather than from one entry — a build installing a
+    /// whole seeded cache, and a parent key update that re-prices a whole FK bucket by the
+    /// difference of its key sizes. Still one delta on the gauge, never an absolute store.
+    pub fn set(&mut self, bytes: u64) {
+        if bytes == self.value {
+            return;
+        }
+        if bytes > self.value {
+            self.gauge().charge(bytes - self.value);
+        } else {
+            self.gauge().release(self.value - bytes);
+        }
+        self.value = bytes;
+    }
+
+    /// Takes over the bytes `src` was holding (it comes away empty, so its own drop owes nothing):
+    /// the one way a count moves between two buffers without the process seeing them twice —
+    /// `ViewDirty::take` hands the record back from the flush's copy to the buffer that keeps the
+    /// cache, and installing a built version moves the new version's count into the live one. The
+    /// two records are of one kind in the engine (it has one); should a caller ever mix them, the
+    /// bytes leave the source's kind as they enter the target's, which the `debug_assert` below
+    /// makes a test failure rather than a silent skew of two operators' numbers.
+    pub fn absorb(&mut self, mut src: KeptBytes) {
+        let moved = std::mem::take(&mut src.value);
+        let from = src.kind;
+        if from == self.kind {
+            self.set(moved);
+            return;
+        }
+        // The count moves between kinds: what this record held goes back to the kind it was charged
+        // to and what `src` held is given up THERE and charged HERE, so no kind ends up counting
+        // bytes the other one holds. The engine has one kind, so this is the test seam's path; the
+        // one-kind path above is the hot one.
+        let mine = std::mem::take(&mut self.value);
+        self.gauge().release(mine);
+        src.gauge().release(moved);
+        self.kind = from;
+        self.value = 0;
+        self.set(moved);
+    }
+}
+
+impl Drop for KeptBytes {
+    fn drop(&mut self) {
+        // The lifecycle half of R-7.2: whatever this record still stands for goes back to the
+        // process's number here, so a cache that left with its buffer (merged away, replaced by a
+        // build, dropped with its view) cannot leave the gauge holding bytes nothing holds. The same
+        // delta path as every other change, never a stored total.
+        if self.value != 0 {
+            self.gauge().release(self.value);
+            self.value = 0;
+        }
+    }
 }
 
 /// Estimated bytes of one stored value: the same value always gives the same number, which is
@@ -1810,7 +1979,7 @@ pub(crate) fn note_cascade_over_budget(dirty: &mut ViewDirty, ci: usize) {
         tracing::warn!(
             route = ci,
             budget = cascade_budget(),
-            held = dirty.cache_bytes,
+            held = dirty.cache_bytes.get(),
             "the cascade cache reached its byte budget: this route stops keeping child rows, and a parent change on it costs a bounded name read or a whole-view refresh (the memory budget of the process, and so this budget, is set by LAZYVIEW_MEMORY_BUDGET_BYTES)"
         );
     }
@@ -1853,6 +2022,7 @@ fn cache_child(dirty: &mut ViewDirty, ci: usize, old: Option<Key>, new: Option<(
     }
     let after = dirty
         .cache_bytes
+        .get()
         .saturating_sub(removed)
         .saturating_sub(replaced)
         .saturating_add(add);
@@ -1868,12 +2038,12 @@ fn cache_child(dirty: &mut ViewDirty, ci: usize, old: Option<Key>, new: Option<(
         // binding while the gauge that reads this same counter still reports room
         // (`cascade_budget_counter_is_the_maps_own_bytes`).
         dirty.cache.child(ci, old, None);
-        dirty.cache_bytes = dirty.cache_bytes.saturating_sub(removed);
+        dirty.cache_bytes.sub(removed);
         note_cascade_over_budget(dirty, ci);
         return;
     }
     dirty.cache.child(ci, old, new);
-    dirty.cache_bytes = after;
+    dirty.cache_bytes.set(after);
 }
 
 /// `Cache::parent` with the accounting: the rows a delete / SET NULL drops free their bytes, and
@@ -1909,11 +2079,11 @@ fn cache_parent(
     let rows = dirty.cache.parent(ci, old, new);
     if rows.is_some() {
         if children_vanish(new) {
-            dirty.cache_bytes = dirty.cache_bytes.saturating_sub(bucket.1);
+            dirty.cache_bytes.sub(bucket.1);
         } else if let Some(nk) = new {
             let per = key_bytes(nk) as i64 - key_bytes(old) as i64;
-            let held = dirty.cache_bytes as i64 + per * bucket.0 as i64;
-            dirty.cache_bytes = held.max(0) as u64;
+            let held = dirty.cache_bytes.get() as i64 + per * bucket.0 as i64;
+            dirty.cache_bytes.set(held.max(0) as u64);
         }
     }
     rows
@@ -3585,6 +3755,113 @@ mod tests {
         );
     }
 
+    /// The counter a live version carries and the shared gauge it charges are one story from first
+    /// keep to last drop (review R-7.2, issue #599): every change is a delta, a buffer that goes
+    /// away gives its remainder back, and `take` hands the count over without the process ever
+    /// seeing it twice.
+    ///
+    /// The records are charged to a kind of the test's own, so every assertion below is exact: the
+    /// `cascade` kind is the process's sum over every cache in this binary, and a dozen other tests
+    /// here keep rows on their own threads. The production binding — the field `ViewDirty` carries
+    /// charges the engine's `cascade` kind — is the first assertion, and the integration half of the
+    /// same story is `chaos_cascade_budget_bounds_and_repairs`, which reads the gauge while three
+    /// real views hold bytes in it. A second kind lives alongside the first throughout: the
+    /// anti-vacuity partner of the extraction, proving the two count and are read independently
+    /// (`metrics::tests` proves the same of the type alone; this is the pair with the engine's
+    /// caller in it).
+    #[test]
+    fn the_shared_gauge_follows_the_counter_in_and_out() {
+        let kept = crate::metrics::held_gauge("test-kept-bytes");
+        let other = crate::metrics::held_gauge("test-other-buffer");
+        let (base, base_decided) = (kept.held(), kept.decisions());
+        let (other_base, other_decided) = (other.held(), other.decisions());
+
+        // The binding the engine depends on: the field a live version carries is charged to the
+        // kind `/metrics` renders as `cascade`, and it is the one gauge of that kind.
+        let production = ViewDirty::for_aliases(1);
+        assert!(
+            std::ptr::eq(production.cache_bytes.gauge(), cascade_held_gauge()),
+            "a live version's record charges the engine's kind, not another counter"
+        );
+        assert_eq!(cascade_held_gauge().kind(), CASCADE_HELD_KIND);
+        drop(production);
+
+        // A keep charges the kind through the type the call sites use.
+        let mut d = ViewDirty::for_aliases(1);
+        d.cache_bytes = KeptBytes::in_kind("test-kept-bytes");
+        d.cache_bytes.add(4096);
+        assert_eq!(
+            kept.held(),
+            base + 4096,
+            "a keep charges the process's number"
+        );
+        assert_eq!(other.held(), other_base, "and no other kind moves");
+
+        // The flush's copy: `take` hands the record back to the buffer that keeps the cache, so the
+        // count stands once and the flush carries nothing that owes bytes.
+        let flushed = d.take();
+        assert_eq!(kept.held(), base + 4096, "take does not double-charge");
+        assert_eq!(
+            flushed.cache_bytes.get(),
+            0,
+            "the flush's copy owns nothing"
+        );
+        assert_eq!(
+            d.cache_bytes.get(),
+            4096,
+            "the buffer that kept the cache owns the bytes"
+        );
+
+        // Re-pricing the whole record — a build installing a seeded cache, a parent key update that
+        // re-prices a whole FK bucket — is still one delta on the gauge, never a stored total.
+        d.cache_bytes.set(1024);
+        assert_eq!(kept.held(), base + 1024, "the difference, not the value");
+        d.cache_bytes.set(1024);
+        assert_eq!(
+            kept.held(),
+            base + 1024,
+            "a set that changes nothing charges nothing"
+        );
+
+        // The budget's decisions, reported per flush by `publish_stats`, are this kind's too.
+        kept.decide_n(2);
+        assert_eq!(kept.decisions(), base_decided + 2);
+        assert_eq!(other.decisions(), other_decided, "and not the other kind's");
+
+        // `merge` consumes the other buffer and drops its cache (the `cache` rule): its bytes come
+        // back with it, and the survivor keeps counting its own.
+        let mut keep = ViewDirty::for_aliases(1);
+        keep.cache_bytes = KeptBytes::in_kind("test-kept-bytes");
+        keep.cache_bytes.add(2048);
+        let mut loser = ViewDirty::for_aliases(1);
+        loser.cache_bytes = KeptBytes::in_kind("test-kept-bytes");
+        loser.cache_bytes.add(1024);
+        let held = kept.held();
+        keep.merge(loser);
+        assert_eq!(
+            kept.held(),
+            held - 1024,
+            "a merged-away cache pays its bytes back, not the flush that dropped it"
+        );
+        assert_eq!(
+            keep.cache_bytes.get(),
+            2048,
+            "the survivor keeps its own count"
+        );
+
+        // And the case #599 is about: a version replaced or a view dropped leaves no bytes behind
+        // on the number an operator reads, because there is nothing to remember to publish.
+        let owed = d.cache_bytes.get() + keep.cache_bytes.get();
+        drop(d);
+        drop(keep);
+        assert_eq!(
+            kept.held(),
+            base,
+            "the process is back to what it holds ({owed} bytes went with the two buffers)"
+        );
+        assert_eq!(other.held(), other_base, "the other kind never moved");
+    }
+
     /// The budget is one process-wide static (`set_cascade_budget`), so the tests that set it hold
     /// this and restore the value they found on the way out.
     static CASCADE_BUDGET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -3611,6 +3888,9 @@ mod tests {
             }
         }
 
+        /// Raises the process-wide budget for the test holding the guard. Tests that assert on the
+        /// shared `cascade` gauge do not need this: they assert on a kind of their own, see
+        /// `the_shared_gauge_follows_the_counter_in_and_out`.
         fn set(&self, bytes: u64) {
             set_cascade_budget(bytes);
         }
@@ -3632,7 +3912,8 @@ mod tests {
     /// map and must not leave the counter either. `feed_map_with_image` passes `old = None` for the
     /// ordinary case of an update that keeps the child's key (and for one that moves only the FK), so
     /// every such refusal used to lose that entry's bytes from the counter for good: the bound
-    /// stopped binding, and invisibly, because `cascade_bytes_held` reads this same counter. The
+    /// stopped binding, and invisibly, because the `cascade` kind of the shared held-bytes gauge
+    /// reads this same counter. The
     /// integration evidence is `chaos_cascade_budget_bounds_and_repairs`; this is the unit pin, and a
     /// red here is the proof that the counter drifted.
     #[test]
@@ -3741,7 +4022,7 @@ mod tests {
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         let check = |d: &ViewDirty, step: &str| {
             assert_eq!(
-                d.cache_bytes,
+                d.cache_bytes.get(),
                 cache_bytes(&d.cache),
                 "step `{step}`: the budget's counter is not the map's own bytes"
             );
@@ -3781,7 +4062,7 @@ mod tests {
             Fed::Skipped
         );
         check(&d, "keep that fits");
-        assert_eq!(d.cache_bytes, 2 * entry);
+        assert_eq!(d.cache_bytes.get(), 2 * entry);
 
         // 2. A third does not: the keep is refused and the route latched as a gap. The map keeps
         //    what it had (nothing is ever evicted), so the counter must too.
@@ -3799,7 +4080,7 @@ mod tests {
         );
         check(&d, "keep the budget refused");
         assert_eq!(
-            d.cache_bytes,
+            d.cache_bytes.get(),
             2 * entry,
             "a refused keep neither adds nor drops bytes"
         );
@@ -3884,9 +4165,9 @@ mod tests {
         );
         check(&d, "replacement that fits and shrinks");
         assert!(
-            d.cache_bytes < 2 * entry,
+            d.cache_bytes.get() < 2 * entry,
             "the smaller row is cheaper: {} < {}",
-            d.cache_bytes,
+            d.cache_bytes.get(),
             2 * entry
         );
 
@@ -3914,17 +4195,24 @@ mod tests {
         check(&d, "parent delete (the bucket vanishes)");
         feed_cascade_with_image(&p, to_leaf, &mut d, Some(&mid_row(&half, 1)), None, None);
         check(&d, "second parent delete (the rest of the map)");
-        assert_eq!(d.cache_bytes, 0, "the map is empty, so the counter is too");
+        assert_eq!(
+            d.cache_bytes.get(),
+            0,
+            "the map is empty, so the counter is too"
+        );
         assert!(d.cache.rows(to_leaf).unwrap().rows.is_empty());
 
         // 9. The level the view does not read, on its own route: a keep, then its parent's delete
         //    dropping it (`cache_parent` of a second route, the same invariant).
         feed_map_with_image(&p, to_mid, &mut d, None, Some(&mid_row(&fk, 2)), None);
         check(&d, "keep of the unread level");
-        assert!(d.cache_bytes > 0, "and it kept something to account for");
+        assert!(
+            d.cache_bytes.get() > 0,
+            "and it kept something to account for"
+        );
         feed_cascade_with_image(&p, to_mid, &mut d, Some(&grp_row(2)), None, None);
         check(&d, "grandparent delete drops the unread level's rows");
-        assert_eq!(d.cache_bytes, 0);
+        assert_eq!(d.cache_bytes.get(), 0);
     }
 
     #[test]

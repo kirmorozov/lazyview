@@ -772,7 +772,9 @@ impl Engine {
         // buffer accounts it with the one walk (R-01); `drain` below replays the seeding log
         // through the budget-checked child/parent call sites and adjusts from there. A route the
         // seed skipped keeps its gap (latched, warned once).
-        n.dirty.cache_bytes = accumulate::cache_bytes(&n.dirty.cache);
+        n.dirty
+            .cache_bytes
+            .set(accumulate::cache_bytes(&n.dirty.cache));
         for (ci, &skipped) in seed_gap.iter().enumerate() {
             if skipped {
                 accumulate::note_cascade_over_budget(&mut n.dirty, ci);
@@ -1269,7 +1271,9 @@ impl Engine {
         live_dirty.cache = std::mem::take(&mut n.dirty.cache);
         // The byte-budget bookkeeping belongs to the cache, so it moves with it (R-01);
         // `merge` below deliberately does not fold these (the `cache` rule).
-        live_dirty.cache_bytes = std::mem::take(&mut n.dirty.cache_bytes);
+        live_dirty
+            .cache_bytes
+            .absorb(std::mem::take(&mut n.dirty.cache_bytes));
         live_dirty.cascade_budget_gap = std::mem::take(&mut n.dirty.cascade_budget_gap);
         live_dirty.cascade_budget_events = std::mem::take(&mut n.dirty.cascade_budget_events);
         live_dirty.merge(n.dirty);

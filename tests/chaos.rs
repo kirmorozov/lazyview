@@ -7165,8 +7165,10 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
 /// and the budget-gap repair is the whole-view refresh. Under
 /// `LAZYVIEW_TEST_CASCADE_HOLD_BYTES` far below the size of the child table:
 ///
-/// 1. the keeps stay bounded (`cascade_bytes_held` ≤ the budget, `cascade_cached_rows` bounded,
-///    `cascade_budget_events` ≥ 1 — the bound acted, proven on the counter of decisions);
+/// 1. the keeps stay bounded (this view's `cascade_cached_bytes` ≤ the budget,
+///    `cascade_cached_rows` bounded, `cascade_budget_decisions` ≥ 1 — the bound acted, proven on the
+///    counter of decisions, with the shared `cascade` gauge of `/metrics` checked to report at
+///    least what one view holds);
 /// 2. the parent change the map exists for — a DELETE, whose FK action moves the children — meets
 ///    the budget gap: the gap arm of `feed_mapped_cascade` speaks up (its own counter) instead of
 ///    letting the map vouch for rows it never kept, the repair is the bounded naming read the plan
@@ -7270,11 +7272,15 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
         "after the bounded keeps",
     )
     .await?;
-    let held = lazyview::Metrics::get(&eng.metrics.gauges.cascade_bytes_held);
     let vs = eng.stats_of(&db, "w_items_ent")?;
+    // The bytes THIS view's cache holds, from the per-view stats (R-7.2): the number the bound
+    // itself is compared with, not the process-wide sum the gauge publishes — a chaos binary runs
+    // two scenarios at once, and the gauge is honestly the sum of everything in it. The gauge's
+    // own reading is checked from here too, one direction only: this view's bytes are part of it.
+    let held = vs.cascade_cached_bytes;
     let d = eng.snapshot().since(&before);
     ensure!(
-        d.cascade_budget_events >= 1,
+        vs.cascade_budget_decisions >= 1,
         "a child table of {} rows under a {BUDGET} B budget produced no cascade-budget decision \
          (the bound never acted): {}",
         PARENTS * PER_PARENT,
@@ -7284,6 +7290,11 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
         held > 0 && held <= BUDGET,
         "the cascade cache is not held at its budget: {held} bytes against {BUDGET} (nothing is \
          ever evicted, so the kept bytes stop at the budget)"
+    );
+    ensure!(
+        lazyview::metrics::held_gauge("cascade").held() >= held,
+        "the shared `cascade` gauge of /metrics reports less than one view holds ({})",
+        lazyview::metrics::held_gauge("cascade").held()
     );
     // Every kept row carries at least its (ent, seq) key and its FK: 24 B of Datum words.
     ensure!(
@@ -7297,6 +7308,9 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
     // which is what a repair is for.
     let base = eng.snapshot();
     let builds0 = vs.builds;
+    // The decisions this view had when the bounded keeps were proven: the two steps below each ask
+    // for one more, so every step is measured over its own window instead of against a magic total.
+    let dec1 = vs.cascade_budget_decisions;
     let mut c = db.conn().await?;
     exec(&mut c, "DELETE FROM entities WHERE id = 1").await?;
     eng.wait_caught_up(&mut c, t_catchup()).await?;
@@ -7317,7 +7331,7 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
     // refusing to vouch for what it never kept. What that costs is bounded by the route: the
     // naming read the plan permits (`cascade_children_named`), else one whole-view refresh.
     ensure!(
-        d.cascade_budget_events >= 1,
+        vs.cascade_budget_decisions > dec1,
         "the parent change over the budget-gapped route was answered by the map alone: the gap \
          latch never spoke up, so the view is exact only because the kept rows happened to cover \
          it: {}",
@@ -7335,6 +7349,7 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
     // marks coalesce, so repeated parent changes cost at most one refresh between them.
     let base = eng.snapshot();
     let wvr0 = vs.whole_view_refreshes;
+    let dec0 = vs.cascade_budget_decisions;
     let mut c = db.conn().await?;
     exec(&mut c, "DELETE FROM entities WHERE id IN (2, 3)").await?;
     eng.wait_caught_up(&mut c, t_catchup()).await?;
@@ -7350,12 +7365,14 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
     )
     .await?;
     let vs = eng.stats_of(&db, "w_items_ent")?;
-    let _d = eng.snapshot().since(&base);
+    // The window of THIS step (the two coalesced deletes), so the two assertions below measure the
+    // flush they describe rather than the previous step's.
+    let d = eng.snapshot().since(&base);
     // Both changes went through the gap arm (the map answered neither on its own), and the whole
     // flush cost at most ONE whole-view refresh: `all` coalesces, so the repair rate stays
     // bounded however many parent changes the budget meets in one flush.
     ensure!(
-        d.cascade_budget_events >= 1,
+        vs.cascade_budget_decisions > dec0,
         "two parent deletes of one flush, and the gap arm answered none of them: the map vouched \
          for rows the budget never let it keep: {}",
         fmt_snapshot(&d)
@@ -7392,12 +7409,18 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
         fmt_snapshot(&d)
     );
     ctx.log(format!(
-        "{tag}: budget={BUDGET} held={held} cached_rows={} budget_events+={} whole_view_refreshes+={} \
+        "{tag}: budget={BUDGET} held={held} cached_rows={} budget_decisions={} whole_view_refreshes+={} \
          — bounded keeps, refresh-only repair, one coalesced refresh for two parent changes",
         vs.cascade_cached_rows,
-        d.cascade_budget_events,
+        vs.cascade_budget_decisions,
         vs.whole_view_refreshes - wvr0
     ));
+    ensure!(
+        vs.cascade_cached_bytes <= BUDGET,
+        "after the deletes and the cascaded key move the view keeps {} bytes against a budget of \
+         {BUDGET}: the bound holds while rows arrive and lets go as they leave",
+        vs.cascade_cached_bytes
+    );
     eng.check_alive()?;
     eng.stop().await?;
     Ok(())

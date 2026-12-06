@@ -28,6 +28,7 @@ fn fold(view: &str, tally: Tally, flush: Flush, pending: u64) -> Fold {
         flush,
         pending,
         cascade_cached_rows: 0,
+        cascade_cached_bytes: 0,
         refresh_failures: 0,
         source_lag_seconds: 0,
         // The tests below count rows and flushes, not the index records of the view.
@@ -68,6 +69,7 @@ fn tally_counts_marks_and_absorbed() {
             cascade_gaps: 0,
             xa_unknown_commits: 0,
             cascade_short_images: 0,
+            cascade_budget_decisions: 0,
         }
     );
     assert_eq!(buf.len(), 3);
