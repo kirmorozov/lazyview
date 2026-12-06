@@ -17,7 +17,7 @@ use crate::lookback::Lookback;
 use crate::meta::{self, StateUpdate, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::{self, mysql, Cursor, FenceState, Reader, SourceCaps, SourceItem};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
 use mysql_async::prelude::*;
@@ -72,7 +72,7 @@ impl Engine {
     /// that arrive while no flush runs cost one pop of an empty queue and two `Option` tests.
     pub(super) async fn flush_draining(
         &mut self,
-        reader: &mut BinlogReader,
+        reader: &mut Reader,
         drained: &mut Drained,
         last_event: &mut Instant,
     ) -> Result<()> {
@@ -108,7 +108,7 @@ impl Engine {
         // view's own refresh span. Built only when telemetry is on; off, `otel_batch` stays `None`
         // and every span call below is one atomic load.
         let mut otel_flush = if otel::enabled() {
-            let parent = reader.read_batch_parent();
+            let parent = reader.mysql().read_batch_parent();
             let links = self.otel_links.remove(&OTEL_CORE).unwrap_or_default();
             let epoch = self.leader.epoch;
             Some(otel::span(otel::span::VIEW_FLUSH, |a| {
@@ -152,7 +152,7 @@ impl Engine {
                         // `read_any` (the overlap count) counts only a real item: a heartbeat
                         // carries no change and is dropped from the queue. Cost: one
                         // discriminant test on the item the push below matches on anyway.
-                        let real = !matches!(read, Ok(Some(Item::Heartbeat)));
+                        let real = !matches!(read, Ok(Some(SourceItem::Mysql(Item::Heartbeat))));
                         let b = drained.push(read, &file);
                         if owed {
                             owed_bytes += b;
@@ -202,14 +202,14 @@ impl Engine {
     /// `own_ids` is the table ids the table-map events of this flush named as ours: a map updates
     /// it (a table map always precedes the rows events it describes), and an id the server reused
     /// for another table leaves it. A table with no map entry in this flush counts, as before.
-    pub(super) fn owed_item(item: &Item, schema: &str, own_ids: &mut Vec<u64>) -> bool {
+    pub(super) fn owed_item(item: &SourceItem, schema: &str, own_ids: &mut Vec<u64>) -> bool {
         match item {
-            Item::TableMap {
+            SourceItem::Mysql(Item::TableMap {
                 table_id,
                 schema: s,
                 table,
                 ..
-            } => {
+            }) => {
                 if s.as_str() == schema
                     && (table.as_str() == meta::DEFS
                         || table.as_str() == meta::STATE
@@ -224,8 +224,8 @@ impl Engine {
                 }
                 false
             }
-            Item::Rows { table_id, .. } => !own_ids.contains(table_id),
-            Item::Statement { .. } => true,
+            SourceItem::Mysql(Item::Rows { table_id, .. }) => !own_ids.contains(table_id),
+            SourceItem::Mysql(Item::Statement { .. }) => true,
             _ => false,
         }
     }
@@ -295,7 +295,7 @@ impl Engine {
     /// shutdown was requested meanwhile.
     pub(super) async fn hold_for_builds(
         &mut self,
-        reader: &mut BinlogReader,
+        reader: &mut Reader,
         drained: &mut Drained,
         last_event: &mut Instant,
         build_rx: &mut mpsc::UnboundedReceiver<BuildDone>,
