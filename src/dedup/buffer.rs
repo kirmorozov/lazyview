@@ -133,6 +133,22 @@ impl IdSet {
     }
 }
 
+/// What one id adds to [`IdSet::bytes`]: the same estimate, for the one id ([`Buffer`] keeps the
+/// sum as ids come and go, so its `bytes` is O(1) instead of a walk of every pending tuple).
+fn tuple_bytes(t: &Tuple) -> usize {
+    match &**t {
+        [Datum::Int(_)] => 16,
+        parts => 32 + 40 * parts.len(),
+    }
+}
+
+fn key_bytes(k: &Key) -> usize {
+    match k {
+        Key::Int(_) => 16,
+        Key::Tuple(t) => tuple_bytes(t),
+    }
+}
+
 /// The merged facts of one id for its window (keymap §4.1): the op its first and last actions give,
 /// and whether a cascade reached it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,12 +250,17 @@ struct Generation<P, U> {
     high: P,
     /// Chunks taken and not completed yet.
     out: u32,
+    /// [`IdSet::bytes`] of `sets`, kept as chunks are taken.
+    bytes: usize,
 }
 
 /// One target's buffer.
 #[derive(Debug)]
 pub struct Buffer<P, U> {
     pending: Vec<IdSet>,
+    /// [`IdSet::bytes`] of `pending`, kept as ids come and go: [`Buffer::bytes`] is asked once per
+    /// read-loop item (the core's byte bound), so it must not walk every pending tuple.
+    pending_bytes: usize,
     facts: Option<Vec<Facts>>,
     items: HashSet<Item<U>, foldhash::fast::RandomState>,
     origin: Option<P>,
@@ -252,6 +273,7 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
     pub fn new(spaces: usize, facts: bool) -> Self {
         Self {
             pending: vec![IdSet::default(); spaces],
+            pending_bytes: 0,
             facts: facts.then(|| vec![Facts::default(); spaces]),
             items: HashSet::default(),
             origin: None,
@@ -269,6 +291,7 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
     /// [`Buffer::mark`] and [`Buffer::item`].
     pub fn mark_int(&mut self, s: SpaceId, v: u64, origin: &P) -> bool {
         let r = self.pending[s.index()].insert_int(v);
+        self.pending_bytes += 16 * usize::from(r);
         if self.origin.is_none() {
             self.origin = Some(origin.clone());
         }
@@ -276,7 +299,9 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
     }
 
     pub fn mark_tuple(&mut self, s: SpaceId, t: Tuple, origin: &P) -> bool {
+        let b = tuple_bytes(&t);
         let r = self.pending[s.index()].insert_tuple(t);
+        self.pending_bytes += b * usize::from(r);
         if self.origin.is_none() {
             // cost: one `P` per pending window, as in `mark_int`.
             self.origin = Some(origin.clone());
@@ -285,7 +310,9 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
     }
 
     pub fn mark(&mut self, s: SpaceId, k: Key, origin: &P) -> bool {
+        let b = key_bytes(&k);
         let r = self.pending[s.index()].insert(k);
+        self.pending_bytes += b * usize::from(r);
         if self.origin.is_none() {
             // cost: one `P` per pending window, as in `mark_int`.
             self.origin = Some(origin.clone());
@@ -350,6 +377,7 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
             origin,
             high,
             out: 0,
+            bytes: std::mem::take(&mut self.pending_bytes),
         });
         true
     }
@@ -365,6 +393,7 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
                 break;
             }
             let set = g.sets[s].take(left);
+            g.bytes -= set.bytes();
             let k = set.len();
             if !set.is_empty() {
                 out.push((SpaceId(s as u16), set));
@@ -414,6 +443,11 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
                 self.pending[s.index()].extend(set);
                 back = true;
             }
+        }
+        if back {
+            // A retried id may be pending again already (the union is smaller than the two sets):
+            // count the sets afresh. Once per failed chunk, never per event.
+            self.pending_bytes = self.pending.iter().map(IdSet::bytes).sum();
         }
         if !items.is_empty() {
             back = true;
@@ -478,12 +512,17 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
         self.flight.is_some()
     }
 
-    /// Estimated heap bytes of every id and item held (64 per item).
+    /// Estimated heap bytes of every id and item held (64 per item). O(1): the id bytes are kept
+    /// as ids come and go (checked against a full count in debug builds).
     pub fn bytes(&self) -> usize {
-        let mut b: usize = self.pending.iter().map(|s| s.bytes()).sum();
-        b += self.items.len() * 64;
+        debug_assert_eq!(
+            self.pending_bytes,
+            self.pending.iter().map(IdSet::bytes).sum::<usize>()
+        );
+        let mut b = self.pending_bytes + self.items.len() * 64;
         if let Some(g) = &self.flight {
-            b += g.sets.iter().map(|s| s.bytes()).sum::<usize>() + g.items.len() * 64;
+            debug_assert_eq!(g.bytes, g.sets.iter().map(IdSet::bytes).sum::<usize>());
+            b += g.bytes + g.items.len() * 64;
         }
         b
     }
@@ -534,6 +573,46 @@ mod tests {
         assert_eq!(b.flight_len(), 3);
         assert_eq!(b.pending_len(), 1);
         assert!(!b.begin());
+    }
+
+    /// `bytes` is kept as ids come and go (O(1) per call, asked once per read-loop item): it equals
+    /// a full count after new and repeated marks, a generation, ids marked meanwhile, a taken chunk
+    /// retried while one of its ids is pending again (the union is smaller than the two sets), and
+    /// a drain.
+    #[test]
+    fn bytes_is_kept_through_marks_takes_retries_and_drain() {
+        fn full(b: &Buffer<u64, NoItem>) -> usize {
+            let flight = b
+                .flight
+                .as_ref()
+                .map_or(0, |g| g.sets.iter().map(IdSet::bytes).sum());
+            b.pending.iter().map(IdSet::bytes).sum::<usize>() + flight
+        }
+        let s = SpaceId::FULL;
+        let mut b = Buffer::<u64, NoItem>::new(1, false);
+        for v in 1..=3u64 {
+            assert!(b.mark_int(s, v, &1));
+        }
+        assert!(!b.mark_int(s, 2, &1));
+        assert!(b.mark_tuple(s, Box::new([Datum::Int(-5)]), &1));
+        let pair: Tuple = Box::new([Datum::UInt(1), Datum::Int(2)]);
+        assert!(b.mark_tuple(s, pair.clone(), &1));
+        assert!(!b.mark(s, Key::Tuple(pair), &1));
+        assert!(b.mark(s, Key::Tuple(Box::new([Datum::UInt(2), Datum::Int(2)])), &1));
+        // four integers at 16, two 2-part tuples at 32 + 40 per part
+        assert_eq!(b.bytes(), 4 * 16 + 2 * (32 + 80));
+        assert_eq!(b.bytes(), full(&b));
+        assert!(b.begin());
+        assert!(b.mark_int(s, 9, &2));
+        assert_eq!(b.bytes(), full(&b));
+        let c = b.take(2, 0).expect("a chunk");
+        assert_eq!(b.bytes(), full(&b));
+        let again = c.ids[0].1.to_keys()[0].clone();
+        assert!(b.mark(s, again, &3));
+        b.done(c.ids, vec![]);
+        assert_eq!(b.bytes(), full(&b));
+        b.drain();
+        assert_eq!(b.bytes(), 0);
     }
 
     #[test]

@@ -151,6 +151,13 @@ struct Running<U> {
     ids: Vec<(SpaceId, IdSet)>,
     items: Vec<Item<U>>,
     facts: Option<Vec<(SpaceId, Key, Fact)>>,
+    /// Its share of [`Core::bytes`], counted once when the chunk is taken.
+    bytes: usize,
+}
+
+/// [`Core::bytes`] of a running chunk's copy.
+fn running_bytes<U>(ids: &[(SpaceId, IdSet)], items: &[Item<U>]) -> usize {
+    ids.iter().map(|(_, s)| s.bytes()).sum::<usize>() + items.len() * 64
 }
 
 struct Target<P, U, J> {
@@ -904,6 +911,7 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                         ids: t.ids.clone(),
                         items: t.items.clone(),
                         facts: t.facts.clone(),
+                        bytes: running_bytes(&t.ids, &t.items),
                     });
                     JobKind::Flush(Chunk {
                         ids: t.ids,
@@ -1126,7 +1134,8 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
             .sum();
         for tg in self.targets.iter().flatten() {
             if let Some(r) = &tg.running {
-                b += r.ids.iter().map(|(_, s)| s.bytes()).sum::<usize>() + r.items.len() * 64;
+                debug_assert_eq!(r.bytes, running_bytes(&r.ids, &r.items));
+                b += r.bytes;
             }
         }
         b + self.hops.bytes()
@@ -1237,6 +1246,7 @@ mod tests {
         tg.buffer.mark(SpaceId(0), Key::Int(3), &3u64);
         tg.running = Some(Running {
             id: JobId(7),
+            bytes: running_bytes::<NoItem>(&[(SpaceId(0), held.clone())], &[]),
             ids: vec![(SpaceId(0), held)],
             items: Vec::new(),
             facts: None,
