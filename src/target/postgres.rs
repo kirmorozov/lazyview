@@ -849,6 +849,60 @@ pub(crate) fn layout_matches(layout: &Layout, existing: &[(String, String)]) -> 
             .all(|(c, (n, t))| &c.name == n && pg_type(c).eq_ignore_ascii_case(t.trim()))
 }
 
+/// One index of one table as `pg_index` reports it, before it is bucketed by table
+/// ([`fold_index_rows`]).
+struct IndexRow {
+    table: String,
+    name: String,
+    unique: bool,
+    invalid: bool,
+    primary: bool,
+    cols: Vec<String>,
+}
+
+/// Buckets one `pg_index` read of several tables by the name as the CALLER asked for it: every
+/// requested name gets an entry, and an empty one means the server reported no index for it.
+///
+/// The match is EXACT, on purpose, and that is the whole of the difference from the MySQL family's
+/// [`crate::target::decls::mysql_index_sets`], which compares case-insensitively. A MySQL server
+/// reports a table under a spelling that may differ from ours (`lower_case_table_names`), so folding
+/// case there is what makes the caller's own key find its rows. PostgreSQL has no such folding for
+/// lazyview's tables: it writes every identifier it creates QUOTED (`quote_ident`), and a quoted
+/// identifier is stored character for character, so `relname` is exactly the name the engine asked
+/// for — and two views whose `AS` names differ only by case are two DIFFERENT tables there, where the
+/// MySQL family would see one. `orders` and `Orders` asked for in one read is exactly where the two
+/// rules part: case-folded bucketing (the first shape here matched each row against the requested
+/// names and took the first hit, over a `HashMap`) handed the rows of one table to whichever of the
+/// two spellings hash iteration happened to visit first and left the other an EMPTY list — which the
+/// reconcile of that view reads as "my table carries no indexes", so it tried to build indexes that
+/// were there all along and its drift witness saw every one of them vanish. Asking per requested name
+/// with `=` is both deterministic and right for a family whose names are case-sensitive; the read's
+/// own `t.relname = ANY($2)` is exact too, so nothing is lost by matching the same way.
+fn fold_index_rows(
+    tables: &[String],
+    rows: Vec<IndexRow>,
+) -> std::collections::HashMap<String, Vec<crate::target::decls::Actual>> {
+    let mut out: std::collections::HashMap<String, Vec<crate::target::decls::Actual>> =
+        Default::default();
+    for t in tables {
+        let mine: Vec<crate::target::decls::Actual> = rows
+            .iter()
+            .filter(|r| &r.table == t)
+            .map(|r| crate::target::decls::Actual {
+                name: r.name.clone(),
+                unique: r.unique,
+                invalid: r.invalid,
+                // PostgreSQL has no FULLTEXT index type; E9 refuses the kind.
+                fulltext: false,
+                cols: r.cols.clone(),
+                primary: r.primary,
+            })
+            .collect();
+        out.insert(t.clone(), mine);
+    }
+    out
+}
+
 impl PgConn {
     /// `BASE TABLE` / `VIEW` / `MATERIALIZED VIEW` / None from `relkind` (T3.3): `pg_catalog`
     /// only, never a name pattern (H3). A partitioned table (`p`) is a base table to lazyview.
@@ -947,14 +1001,92 @@ impl PgConn {
         schema: &str,
         table: &str,
     ) -> Result<Vec<crate::target::decls::Actual>> {
+        Ok(self
+            .index_sets(schema, std::slice::from_ref(&table.to_string()))
+            .await?
+            .remove(table)
+            .unwrap_or_default())
+    }
+
+    /// The index sets of SEVERAL tables of one schema in ONE `pg_index` read — the shape the
+    /// periodic reconcile of a target needs (owner, 2026-12-04: one catalog read per target per
+    /// cycle, whatever number of views it holds). Keyed by the name as the CALLER spells it, so every
+    /// requested name has an entry: an empty one means the server reported no index for that table
+    /// (no table, or a table with none), which is what the caller can act on.
+    pub(crate) async fn index_sets(
+        &self,
+        schema: &str,
+        tables: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<crate::target::decls::Actual>>> {
+        if tables.is_empty() {
+            return Ok(Default::default());
+        }
+        Ok(fold_index_rows(
+            tables,
+            self.index_rows(schema, tables).await?,
+        ))
+    }
+
+    /// The indexes of `tables` as `pg_index` reports them, one row per index (see
+    /// [`fold_index_rows`] for how they are bucketed; kept apart so the bucketing is testable with
+    /// no server).
+    async fn index_rows(&self, schema: &str, tables: &[String]) -> Result<Vec<IndexRow>> {
         let rows = self
             .client
             .query(
-                "SELECT c.relname::text, i.indisunique, i.indisvalid, am.amname::text, \
+                "SELECT t.relname::text, c.relname::text, i.indisunique, i.indisvalid, am.amname::text, \
                         (SELECT array_agg(a.attname::text ORDER BY x.ord) \
                            FROM unnest(i.indkey) WITH ORDINALITY x(attnum, ord) \
                            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum), \
                         i.indisprimary \
+                 FROM pg_index i \
+                 JOIN pg_class c ON c.oid = i.indexrelid \
+                 JOIN pg_class t ON t.oid = i.indrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 JOIN pg_am am ON am.oid = c.relam \
+                 WHERE n.nspname = $1 AND t.relname = ANY($2) \
+                 ORDER BY t.relname, c.relname",
+                &[&schema.to_string(), &tables.to_vec()],
+            )
+            .await
+            .with_context(|| format!("reading the indexes of {schema}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| IndexRow {
+                table: r.get(0),
+                name: r.get(1),
+                unique: r.get(2),
+                invalid: !r.get::<_, bool>(3),
+                primary: r.get(6),
+                cols: r.get::<_, Option<Vec<String>>>(5).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// The **hand-made** indexes (kind 3) of one of our tables, for the rebuild that carries them
+    /// onto the shadow (see [`crate::target::decls::HandMade`]). Same rule as the MySQL family's
+    /// [`crate::target::decls::mysql_hand_made`]: everything the table carries that is neither an
+    /// engine key nor one lazyview built from a declaration (`built`) is the operator's.
+    ///
+    /// An index lazyview cannot render back as itself comes with `why` set — a non-`btree` access
+    /// method (GIN, GiST, HASH, SPATIAL), a partial index (`indpred`), an index over an expression
+    /// (`indkey` carries a 0), one invalidated by a failed `CREATE INDEX CONCURRENTLY`, or a column
+    /// the new layout does not have.
+    pub(crate) async fn hand_made(
+        &self,
+        schema: &str,
+        table: &str,
+        built: &[String],
+        cols: &[String],
+    ) -> Result<Vec<crate::target::decls::HandMade>> {
+        let stats = self
+            .client
+            .query(
+                "SELECT c.relname::text, i.indisunique, i.indisvalid, am.amname::text, \
+                        i.indpred IS NOT NULL, i.indisprimary, i.indkey::text, \
+                        (SELECT array_agg(a.attname::text ORDER BY x.ord) \
+                           FROM unnest(i.indkey) WITH ORDINALITY x(attnum, ord) \
+                           JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum) \
                  FROM pg_index i \
                  JOIN pg_class c ON c.oid = i.indexrelid \
                  JOIN pg_class t ON t.oid = i.indrelid \
@@ -966,20 +1098,50 @@ impl PgConn {
             )
             .await
             .with_context(|| format!("reading the indexes of {schema}.{table}"))?;
-        Ok(rows
-            .iter()
-            .map(|r| crate::target::decls::Actual {
-                name: r.get::<_, String>(0),
-                unique: r.get::<_, bool>(1),
-                invalid: !r.get::<_, bool>(2),
-                fulltext: false, // PostgreSQL has no FULLTEXT index type; E9 refuses the kind.
-                cols: r.get::<_, Option<Vec<String>>>(4).unwrap_or_default(),
-                // The table's own key is read from `pg_index`, never from its name: this family
-                // names it `{table}_pkey`, and after a swap it carries the renamed engine name
-                // (`{view}_lv_new_pkey`), which no name test could tell from a user's index.
-                primary: r.get::<_, bool>(5),
-            })
-            .collect())
+        let mut rows: Vec<crate::target::decls::CarryRow> = Vec::new();
+        for r in stats {
+            let name: String = r.get(0);
+            if crate::target::decls::is_engine_key(table, &name)
+                || built.iter().any(|b| b.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let valid: bool = r.get(2);
+            let am: String = r.get(3);
+            let partial: bool = r.get(4);
+            let primary: bool = r.get(5);
+            let key: String = r.get::<_, Option<String>>(6).unwrap_or_default();
+            let cols_of: Vec<String> = r.get::<_, Option<Vec<String>>>(7).unwrap_or_default();
+            if primary {
+                // A key the catalog calls primary is the table's own key whatever name it carries
+                // (after a swap it may hold the renamed engine name): never carried, never an error.
+                continue;
+            }
+            // `indkey` carries a `0` for every part that is an expression rather than a column.
+            let expr = key.split_whitespace().any(|p| p == "0");
+            let why = if !valid {
+                Some("it is INVALID, the aftermath of a failed build".to_string())
+            } else if partial {
+                Some("a partial index (`WHERE …`), which lazyview does not render".to_string())
+            } else if expr {
+                Some("an index over an expression, not a column".to_string())
+            } else {
+                // A non-`btree` access method is answered by `fold_hand_made`, from `kind`.
+                None
+            };
+            rows.push(crate::target::decls::CarryRow {
+                name,
+                cols: cols_of,
+                parts: Vec::new(),
+                expr,
+                unique: r.get(1),
+                btree: am == "btree",
+                fulltext: false,
+                kind: am,
+                why,
+            });
+        }
+        Ok(crate::target::decls::fold_hand_made(rows, cols))
     }
 
     /// Converges the index set of one of our tables to the declared set (#278). Every statement
@@ -2499,6 +2661,102 @@ mod tests {
         let sql = create_table_sql(&l, "s", "t", None);
         assert!(!sql.contains("_lv_"), "{sql}");
         assert!(!sql.contains("(4000)"), "{sql}");
+    }
+
+    /// One `pg_index` row of `table`, for the bucketing tests. `primary` is what the catalog's
+    /// `indisprimary` says, so a test that cares about it says so rather than letting a name decide.
+    fn row(table: &str, name: &str, cols: &[&str]) -> IndexRow {
+        IndexRow {
+            table: table.into(),
+            name: name.into(),
+            unique: false,
+            invalid: false,
+            primary: false,
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// The same for a row the catalog reports as the table's key.
+    fn prow(table: &str, name: &str, cols: &[&str]) -> IndexRow {
+        IndexRow {
+            primary: true,
+            ..row(table, name, cols)
+        }
+    }
+
+    /// Two views of one target whose `AS` names differ only by ASCII case ask for their tables in
+    /// ONE read. The read itself is exact (`t.relname = ANY($2)`), so both tables come back; how the
+    /// fold buckets them decides what each view's reconcile believes. Bucketing case-insensitively
+    /// (the first shape of this code) picked the bucket by `HashMap` iteration order, so one of the
+    /// two views got the OTHER table's indexes and its own list stayed empty — and an empty list is
+    /// read as "my table carries no indexes", which sends the pass to build indexes that are there
+    /// already and makes the drift witness see every one of them gone. `orders` and `Orders` are two
+    /// DIFFERENT tables in this family, which quotes every identifier it creates: each list must hold
+    /// exactly its own.
+    #[test]
+    fn names_differing_only_by_case_are_two_tables() {
+        let rows = vec![
+            prow("orders", "orders_pkey", &["id"]),
+            row("orders", "hm_total", &["total"]),
+            prow("Orders", "Orders_pkey", &["id"]),
+            row("Orders", "hm_n", &["n"]),
+        ];
+        let got = fold_index_rows(&["orders".to_string(), "Orders".to_string()], rows);
+        let mut keys: Vec<&str> = got.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["Orders", "orders"],
+            "every name the caller asked for has an entry"
+        );
+        for (spelling, own, other) in [
+            ("orders", vec!["orders_pkey", "hm_total"], "hm_n"),
+            ("Orders", vec!["Orders_pkey", "hm_n"], "hm_total"),
+        ] {
+            let mine = &got[spelling];
+            assert_eq!(
+                mine.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                own,
+                "{spelling} must carry its OWN indexes and nobody else's"
+            );
+            assert!(
+                !mine.iter().any(|a| a.name == other),
+                "{spelling} was given the index {other} of the table that differs from it by case \
+                 alone: {mine:?}"
+            );
+        }
+        // The key of the mixed-case table is its own, read from `pg_index` and not from a name test:
+        // `{table}_pkey` of a table named `Orders` is exactly the shape an operator's index could
+        // have, and this family has to tell them apart by the catalog's `indisprimary`.
+        assert!(
+            got["Orders"]
+                .iter()
+                .any(|a| a.name == "Orders_pkey" && a.primary),
+            "{:?}",
+            got["Orders"]
+        );
+    }
+
+    /// A table nobody asked for contributes nothing, and a requested table the server does not report
+    /// keeps an EMPTY entry — the caller reads that as "no indexes there" and converges it, which is
+    /// what the periodic pass of a whole target depends on.
+    #[test]
+    fn the_fold_answers_only_what_was_asked_for() {
+        let got = fold_index_rows(
+            &["a".to_string(), "b".to_string()],
+            vec![row("a", "a_pkey", &["id"]), row("c", "hm_x", &["x"])],
+        );
+        assert_eq!(got["a"].len(), 1);
+        assert!(
+            got["b"].is_empty(),
+            "a requested table the server does not report has an entry, and it is empty: {:?}",
+            got["b"]
+        );
+        assert_eq!(
+            got.keys().collect::<Vec<_>>().len(),
+            2,
+            "the table nobody asked for brings no bucket: {got:?}"
+        );
     }
 
     /// The map's spelling is `format_type`'s for every kind the planner sizes (T3.3): a pair that

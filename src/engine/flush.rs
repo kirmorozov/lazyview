@@ -621,6 +621,16 @@ impl Engine {
         // server's costs one empty-set check, nothing else.
         for i in 0..self.slots.len() {
             self.save_owed_records(i).await;
+            // The same for the built record of the index model: a record the pass could not write
+            // (the leadership gate held it, or the statement failed) is owed to the flush, which is
+            // the one place a `_lazyview_state` write is known to return. Without it a restart would
+            // not know which of the table's indexes the engine built, and that is the difference
+            // between dropping a dropped declaration's index and touching the operator's.
+            self.save_built_records(i).await;
+            // And the deferred carry of a rebuild the online pass still owes (kind 3). A carry whose
+            // record never landed is an operator's index that went with the old table if this process
+            // dies before that pass, which is the one failure of the index model no log line undoes.
+            self.save_carry_records(i).await;
         }
         self.publish_stats();
         Metrics::add(&self.metrics.flushes, 1);

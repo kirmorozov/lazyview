@@ -133,6 +133,9 @@ impl Engine {
                             .unwrap_or(false),
                     check_table: !(self.owned.contains_key(&key) || live_has),
                     naming: self.decl_naming(t.as_str(), &name),
+                    // What the engine built here from a declaration: the read that decides what the
+                    // operator made by hand must not count its own indexes as the operator's.
+                    built: self.slots[idx].built_names(t),
                 }
             })
             .collect();
@@ -250,6 +253,7 @@ impl Engine {
             hash,
             decl_hash,
             refused: Vec::new(),
+            carry: Vec::new(),
             swapped: HashSet::new(),
             lock_wait: HashSet::new(),
             started: self.boundary.to_position(),
@@ -477,6 +481,23 @@ impl Engine {
                 let view = n.name.clone();
                 let swapping = n.swapping;
                 let moved = slots[i].def_id != def_id;
+                // The carry is the build's own reading of the table this version replaces, and the
+                // report that names the swap may be a DIFFERENT report: a build that leaves its swap
+                // to `swap_task` is finished twice — the build's own report (carry set, nothing
+                // swapped yet) and the swap task's (`carry: Vec::new()`, which knows only the rename)
+                // — and this function writes the later one over the earlier. So the set is folded onto
+                // the VERSION here, where both reports pass, and the run that really renames is the one
+                // that hands it to the online pass. Measured on a PostgreSQL target, where the deferred
+                // carry is an operator's only path onto the new table: the build reported
+                // `carry=[("pg", ["hm_n"])] swapped=[]`, the swap task reported `carry=[]
+                // swapped=["pg"]`, and the pass after the swap was handed nothing.
+                if let Ok(b) = done.result.as_ref() {
+                    for (t, hand) in &b.carry {
+                        if !n.carry.iter().any(|(x, _)| x == t) {
+                            n.carry.push((t.clone(), hand.clone()));
+                        }
+                    }
+                }
                 n.done = Some(done.result);
                 n.lost = None;
                 debug!(
@@ -759,6 +780,9 @@ impl Engine {
             lock_wait,
             cache,
             refused,
+            // Already folded onto `n.carry` by `apply_build_report`, which every report of this
+            // generation passes through — including the swap task's, which brings none of its own.
+            carry: _,
         } = match n.done.take().unwrap() {
             Ok(b) => b,
             Err(e) => {
@@ -767,6 +791,10 @@ impl Engine {
             }
         };
         let log = n.dirty.cache.install(cache);
+        // Everything this version's build read off the table it replaces, gathered by
+        // `apply_build_report` from every report of this generation (the build's own and, when the
+        // swap was left to `swap_task`, the swap task's too).
+        let carry = n.carry.clone();
         accumulate::drain(&n.plan, &mut n.dirty, log);
         n.refused.extend(refused);
         n.swapped.extend(swapped);
@@ -1073,6 +1101,36 @@ impl Engine {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
             self.next_failed(i, n, e).await;
             return;
+        }
+        // A swap put a NEW table where the old one's indexes stood, so whatever the engine remembers
+        // of that table's index set describes a table that no longer exists: the pass that runs next
+        // has to read the one the view now serves. (The memory is what the bound on the periodic read
+        // is made of — forgetting it here is what stops that bound from answering a fresh table out of
+        // the set of the table that used to hold this name.)
+        //
+        // This is deliberately AFTER the swaps above, not beside the report's own `swapped` set: the
+        // swap of a target the loop itself performs (the tail a swap task left, N-01/N-02) is recorded
+        // only here, and reading `n.swapped` before it asked whether a table that had not been swapped
+        // yet had been swapped, and answered no — measured on a PostgreSQL target, where the answer
+        // was `swapped={} contained=false` while the rename had just run, and the operator's carried
+        // index went with the old table in silence.
+        let swapped_view = n.name.clone();
+        for t in &n.swapped {
+            self.forget_index_set(t, &swapped_view);
+        }
+        // The hand-made indexes of the tables this build replaced, remembered for the online pass
+        // (owner, 2026-12-04: a rebuild carries them, "automagically"). The MySQL family created them
+        // on the shadow table and the pass finds them there and forgets the entry; PostgreSQL could
+        // not (its index names are schema-wide while the live table is still in the schema), so the
+        // pass creates them from here. Only a target that really swapped owes them, and the pass is
+        // armed at once rather than at the next recheck.
+        for (t, hand) in carry {
+            if n.swapped.contains(&t) {
+                self.set_carry(i, &t, &hand).await;
+            }
+        }
+        if !self.slots[i].carry.is_empty() {
+            self.slots[i].decl_due = Some(Instant::now());
         }
         let def_id = self.slots[i].def_id;
         // #278 (E4): a build that was already under way when the user appended a declaration made
@@ -1750,6 +1808,8 @@ pub(super) async fn swap_task(
             lock_wait,
             cache: cascade::Cache::default(),
             refused: Vec::new(),
+            // Nothing to carry: this path swaps a table the caller already prepared.
+            carry: Vec::new(),
         }),
     });
 }
@@ -2032,6 +2092,9 @@ pub(super) async fn build_task(
                 Err(e) => failed.push((spec.target.clone(), e)),
             }
         }
+        // What each swapped target's OLD table was holding that lazyview never built (kind 3),
+        // hoisted out of the fill block so the report can carry it even when nothing was filled.
+        let mut carry_all: Vec<(String, Vec<target::decls::HandMade>)> = Vec::new();
         if !conns.is_empty() {
             let mut bt: Vec<BuildTarget> = Vec::new();
             for (c, s, w, spec, _) in conns.iter_mut() {
@@ -2069,6 +2132,7 @@ pub(super) async fn build_task(
             // statements read THIS connection's product answer, not the DSN's claim (#332).
             let mut gone = Vec::new();
             let shadow = target::shadow_name(&name);
+            let new_cols: Vec<String> = layout.cols.iter().map(|c| c.name.clone()).collect();
             for (k, (c, ts, _, spec, srv)) in conns.iter_mut().enumerate() {
                 if filled.failed.iter().any(|(f, _)| *f == k) {
                     continue;
@@ -2076,6 +2140,55 @@ pub(super) async fn build_task(
                 // An index statement takes longer the more rows there are: it runs while the target
                 // answers (#379).
                 let (opts, kind, m) = (&spec.opts, spec.kind, &*metrics);
+                // The read is of the table this shadow REPLACES: after the swap it is gone, and an
+                // index the operator put on it would have gone with it. `spec.built` keeps the
+                // indexes lazyview created from a declaration out of the set — those the definition
+                // decides, not the operator.
+                let hand = match target::while_answering(
+                    opts,
+                    kind,
+                    target_timeout,
+                    m,
+                    target::decls::hand_made(c, ts, &name, &spec.built, &new_cols),
+                )
+                .await
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        gone.push((
+                            k,
+                            e.context(format!(
+                                "reading the indexes of `{name}` on target {}",
+                                spec.target
+                            )),
+                        ));
+                        continue;
+                    }
+                };
+                // The ONE ERROR line per index that cannot come back (owner, 2026-12-04): it names
+                // the index and why — a column the new definition no longer has, a kind lazyview
+                // does not render. The view is built and swapped, the other indexes are carried, and
+                // nothing is retried: the line is the whole of what the engine says about it.
+                for h in hand.iter().filter(|h| h.why.is_some()) {
+                    error!(view = %name, target = %spec.target, index = %h.name,
+                           "rebuild cannot carry the index `{}` of `{name}` on target {}: {}; the \
+                            view is swapped in without it",
+                           h.name,
+                           spec.target,
+                           h.why.as_deref().unwrap_or("it cannot be re-created"));
+                }
+                let carry: Vec<target::decls::HandMade> =
+                    hand.into_iter().filter(|h| h.why.is_none()).collect();
+                if !carry.is_empty() {
+                    debug!(
+                        view = %name,
+                        target = %spec.target,
+                        "the rebuild carries {} hand-made index(es) of `{name}` onto the shadow: {}",
+                        carry.len(),
+                        carry.iter().map(|h| format!("`{}`", h.name)).collect::<Vec<_>>().join(", ")
+                    );
+                    carry_all.push((spec.target.clone(), carry.clone()));
+                }
                 let declared = target::decls::apply_shadow(
                     c,
                     srv,
@@ -2086,6 +2199,7 @@ pub(super) async fn build_task(
                     &spec.decls,
                     &metrics,
                     &spec.naming,
+                    &carry,
                 );
                 match target::while_answering(opts, kind, target_timeout, m, declared).await {
                     Ok(r) => refused.extend(r.into_iter().map(|r| (spec.target.clone(), r))),
@@ -2192,6 +2306,7 @@ pub(super) async fn build_task(
             lock_wait,
             cache,
             refused,
+            carry: carry_all,
         })
     }
     .await;
@@ -2419,6 +2534,7 @@ pub(super) mod tests {
                     lock_wait: Vec::new(),
                     cache: cascade::Cache::default(),
                     refused: Vec::new(),
+                    carry: Vec::new(),
                 }),
             };
             tracing::subscriber::with_default(
@@ -2599,6 +2715,72 @@ pub(super) mod tests {
             save_floor_of(&boundary, &[s], |_| None, None),
             since,
             "the live version's own debt, not the routine build's read"
+        );
+    }
+
+    /// The carry is what the BUILD read off the table its swap replaces, so the report that only
+    /// names the swap must not drop it. A build that leaves its swap to `swap_task` is finished by two
+    /// reports — the build's (carry set, nothing swapped yet) and the swap task's (renamed, `carry`
+    /// empty by that path's construction) — and `apply_build_report` writes the later over the
+    /// earlier. Measured on a PostgreSQL target, where the deferred carry is an operator's index's only
+    /// path onto the new table: `carry=[("pg", ["hm_n"])] swapped=[]` then `carry=[] swapped=["pg"]`,
+    /// and the online pass after the rename was handed nothing, so the index went with the old table
+    /// without one line about it.
+    #[test]
+    fn the_carry_of_a_build_survives_the_report_that_only_names_the_swap() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut n = next(&p, pos("binlog.000004", 90), None);
+        n.generation = 41;
+        let mut slots = [slot(None, Some(n))];
+        let m = Metrics::default();
+        let report =
+            |swapped: Vec<&str>, carry: Vec<(String, Vec<target::decls::HandMade>)>| BuildDone {
+                def_id: 7,
+                generation: 41,
+                result: Ok(Built {
+                    layout: layout(),
+                    failed: Vec::new(),
+                    swapped: swapped.into_iter().map(str::to_string).collect(),
+                    lock_wait: Vec::new(),
+                    cache: cascade::Cache::default(),
+                    refused: Vec::new(),
+                    carry,
+                }),
+            };
+        let hand = vec![(
+            "t1".to_string(),
+            vec![target::decls::HandMade {
+                name: "hm_n".into(),
+                cols: vec!["n".into()],
+                parts: vec![None],
+                unique: false,
+                fulltext: false,
+                why: None,
+            }],
+        )];
+        // The build's own report: the shadow is ready, the swap is still owed.
+        assert!(Engine::apply_build_report(
+            &mut slots,
+            &m,
+            report(Vec::new(), hand)
+        ));
+        // The swap task's report, which names the rename and knows nothing about indexes.
+        assert!(Engine::apply_build_report(
+            &mut slots,
+            &m,
+            report(vec!["t1"], Vec::new())
+        ));
+        let n = slots[0].next.as_ref().unwrap();
+        assert_eq!(
+            n.carry
+                .iter()
+                .map(|(t, h)| (
+                    t.as_str(),
+                    h.iter().map(|x| x.name.as_str()).collect::<Vec<_>>()
+                ))
+                .collect::<Vec<_>>(),
+            vec![("t1", vec!["hm_n"])],
+            "the version that swapped still owes the operator's index to the online pass"
         );
     }
 }
