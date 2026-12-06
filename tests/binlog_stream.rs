@@ -279,10 +279,11 @@ async fn collect(
             // session's FLUSH BINARY LOGS push the sample out of the one-rotation promise).
             if let Some(sm) = seen.sample.take() {
                 let late = reader
-                    .rows(sm.table_id, &sm.event)
+                    .decoded_rows(sm.table_id, &sm.event)
                     .with_context(|| {
                         format!("table map of {} lost across the rotation", sm.table_id)
                     })?
+                    .rows
                     .into_iter()
                     .map(|(b, a)| Ok((image(&sm.table, b)?, image(&sm.table, a)?)))
                     .collect::<Result<Vec<_>>>()?;
@@ -358,7 +359,8 @@ async fn collect(
                     continue;
                 }
                 let rows = reader
-                    .rows(table_id, &event)?
+                    .decoded_rows(table_id, &event)?
+                    .rows
                     .into_iter()
                     .map(|(b, a)| Ok((image(table, b)?, image(table, a)?)))
                     .collect::<Result<Vec<_>>>()?;
@@ -1311,7 +1313,7 @@ async fn stream_resume_by_gtid() {
                             }
                         }
                     }
-                    for (_, after) in reader.rows(table_id, &event)? {
+                    for (_, after) in reader.decoded_rows(table_id, &event)?.rows {
                         let vals = image("items", after)?
                             .ok_or_else(|| anyhow!("insert without an after image"))?;
                         let id = match vals.first() {

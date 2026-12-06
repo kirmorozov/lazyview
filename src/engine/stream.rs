@@ -1535,7 +1535,7 @@ impl Engine {
                     }
                     if let Some((_, xa)) = self.xa_current.as_mut() {
                         if keep_unrouted && !short {
-                            let rows = reader.rows(table_id, &event)?;
+                            let rows = reader.decoded_rows(table_id, &event)?.rows;
                             xa.bytes += rows.len() * KEY_BYTES;
                             xa.rows
                                 .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
@@ -1626,7 +1626,7 @@ impl Engine {
                         return Ok(());
                     }
                 }
-                let rows = reader.rows(table_id, &event)?;
+                let rows = reader.decoded_rows(table_id, &event)?.rows;
                 // C-01 (#7): resolve the image layout once per rows event; an image of a
                 // width no layout the server can log has is never read by guessed positions
                 // — by either executor, since both would be wrong — and the views that read
@@ -2534,7 +2534,7 @@ impl Engine {
                 };
                 if unitwise && plan.is_incremental() {
                     if rows.is_none() {
-                        rows = Some(reader.rows(table_id, event)?);
+                        rows = Some(reader.decoded_rows(table_id, event)?.rows);
                     }
                     for (b, a) in rows.as_ref().expect("decoded once") {
                         for (ai, cols) in &al {
