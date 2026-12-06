@@ -7891,7 +7891,24 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
          LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'",
     )
     .with_targets("source,t1");
-    let specs = vec![spec];
+    // Two more views of the same shape over the same child table (R-8's multi-view leg below): the
+    // projections differ so the plans are different views, and every one of them has its OWN
+    // mapped cascade route and therefore its OWN cache with its OWN budget.
+    let spec_b = ViewSpec::new(
+        "w_items_ent_b",
+        Kind::Incremental,
+        "SELECT i.seq * 2 AS doubled, UPPER(i.tag) AS tag_up, e.name FROM items i \
+         LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'",
+    )
+    .with_targets("source,t1");
+    let spec_c = ViewSpec::new(
+        "w_items_ent_c",
+        Kind::Incremental,
+        "SELECT i.qty, i.seq, CONCAT(e.name, '/', i.tag) AS who FROM items i \
+         LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'",
+    )
+    .with_targets("source,t1");
+    let specs = vec![spec, spec_b, spec_c];
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
     let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
     let before = eng.snapshot();
@@ -7964,6 +7981,57 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
         vs.cascade_cached_rows > 0 && vs.cascade_cached_rows <= BUDGET / 24,
         "the kept-row count does not show a bounded cache: {} rows for {held} bytes",
         vs.cascade_cached_rows
+    );
+    // (1b) The AGGREGATE leg of the sizing rule (review R-8, lv-super-deputy 2026-12-05): three
+    //      views over the same child table, each with its own mapped cascade route and so its own
+    //      cache held to its own cap. What `/metrics` publishes for the `cascade` kind is the SUM of
+    //      them — `lazyview_bytes_held{kind="cascade"}` is "the sum over live versions" or the doc
+    //      sentence on the gauge is a lie, and an operator comparing it with one cache's budget is
+    //      the 3 a.m. mistake this asserts against. The live-version factor here is N = 1 (every
+    //      view converged above, nothing is building), so the sum to expect is V × cap;
+    //      `src/mem.rs`'s `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` prices
+    //      the same product for the budgets an operator actually gets, where the project's own
+    //      reliability workload — the 7 cascade views of `tests/common/soakwork.rs` — holds
+    //      7 × 128 MiB = **896 MiB** at the fallback total and 7 × 512 MiB = **3.5 GiB** at
+    //      `U = 4 GiB` (with a build in flight on each of the seven: twice that), on processes whose
+    //      totals were 1152 MiB and 4224 MiB. The per-version cap is a cap; nothing bounds the
+    //      number of views, which is the sentence the module docs, the gauge and the PR body say.
+    const VIEWS: [&str; 3] = ["w_items_ent", "w_items_ent_b", "w_items_ent_c"];
+    let mut per_view = Vec::with_capacity(VIEWS.len());
+    for name in VIEWS {
+        let v = eng.stats_of(&db, name)?;
+        ensure!(
+            v.cascade_cached_bytes > 0 && v.cascade_cached_bytes <= BUDGET,
+            "{name} is not held at its own budget: {} bytes against {BUDGET} (nothing is ever \
+             evicted, so a cache stops at the budget plus the one entry that did not fit)",
+            v.cascade_cached_bytes
+        );
+        ensure!(
+            v.cascade_budget_decisions >= 1,
+            "{name} produced no cascade-budget decision, so the bound never acted for this view: \
+             it kept rows for free and its share of the sum is not the bound's doing",
+        );
+        per_view.push(v.cascade_cached_bytes);
+    }
+    let views = VIEWS.len() as u64;
+    let sum: u64 = per_view.iter().sum();
+    ensure!(
+        sum > BUDGET,
+        "the {views} views hold {sum} B between them, which is no more than ONE cache's budget of \
+         {BUDGET}: the published number is one view's total, not the sum over the versions \
+         (per view: {per_view:?})"
+    );
+    ensure!(
+        sum <= views * BUDGET,
+        "the {views} views hold {sum} B, past {views} × the budget of {BUDGET} B: the per-version \
+         cap is not a cap (per view: {per_view:?})"
+    );
+    let published = lazyview::metrics::held_gauge("cascade").held();
+    ensure!(
+        published >= sum,
+        "lazyview_bytes_held{{kind=\"cascade\"}} reads {published} while these {views} views hold \
+         {sum} B at N = 1 live version each (per view: {per_view:?}): what an operator reads is not \
+         what the caches hold"
     );
     // (2) The parent change the cascade map exists for: a DELETE, whose FK action moves (here:
     // removes) the children under the parent's key. The route is latched as a budget gap, so the
