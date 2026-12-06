@@ -3365,8 +3365,10 @@ async fn unique_built(
 /// /stats and its gauge); the view stays `ready`, keeps its rows and its previous index set and is
 /// not rebuilt. The declaration is FORGOTTEN: once the data would allow it, neither the passes, nor
 /// a reload, nor a restart build it — no retry, no repair (a re-attempt would succeed now, so the
-/// index staying absent is the proof that none was made). A CHANGED declaration gets its one new
-/// attempt, and is built.
+/// index staying absent is the proof that none was made). The record it leaves is what the next
+/// start reads back, and that start says the refusal AGAIN — exactly one line per recorded
+/// declaration per target (owner, 2026-12-04) — while the periodic recheck adds none. A CHANGED
+/// declaration gets its one new attempt, and is built.
 #[test]
 fn idx_unique_violated_reports_and_survives() {
     scenario(
@@ -3382,6 +3384,10 @@ fn idx_unique_violated_reports_and_survives() {
                 // A restart: the record is read back, and the resume's converge skips it.
                 eng.stop().await?;
                 eng = ctx.start_engine(&db, &[])?;
+                // The counter the two waits below measure the start's index pass against: the pass
+                // that judges the record the start read back is the pass that asks this target for
+                // its indexes, so its read is the witness that the line was written (or never was).
+                let reads_at_start = eng.snapshot().index_catalog_reads;
                 settle(
                     &mut eng,
                     &mut sc,
@@ -3417,11 +3423,57 @@ fn idx_unique_violated_reports_and_survives() {
                         .any(|f| f.index == "u_status_grp"),
                     "E12 (c) round {round}: the record did not survive the restart",
                 );
+                // (c) the owner's ruling of 2026-12-04: a broken declaration is said AGAIN at every
+                // START — one line per recorded declaration per target, in the same words the pass
+                // used when the declaration was refused — and NEVER on the periodic recheck, which
+                // the record deduplicates. The start's line is waited for as the start's own work
+                // (`start_engine` returns while the engine is still connecting, and counting the
+                // lines before its first read counts an empty file: engine-1.log held 0 lines).
+                let deadline = std::time::Instant::now() + t_ready();
+                loop {
+                    eng.check_alive()?;
+                    if eng.snapshot().index_catalog_reads > reads_at_start {
+                        break;
+                    }
+                    ensure!(
+                        std::time::Instant::now() <= deadline,
+                        "E12 (c) round {round}: the restarted engine never asked this target for \
+                         its indexes, so the record the start read back was never judged",
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
                 let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
                 ensure!(
-                    n == 0,
-                    "E12 (c) round {round}: the restarted engine logged the forgotten failure again \
-                     ({n} ERROR lines)",
+                    n == 1,
+                    "E12 (c) round {round}: a start says the forgotten failure exactly once (owner \
+                     2026-12-04: at every start, in the words the pass used); it said it {n} times: \
+                     {:?}",
+                    reported_lines(&eng.log_path, "u_status_grp")?,
+                );
+                // (c) and ZERO lines from a further recheck period: two more reads of the target is
+                // the period coming round again (the read window is half of it, `IDX_READ_TTL`), not
+                // time having passed. The declaration stays forgotten, so nothing here re-arms a
+                // pass with work to do: what the pass asks, it only asks.
+                let reads_after_start = eng.snapshot().index_catalog_reads;
+                let deadline = std::time::Instant::now() + t_ready();
+                loop {
+                    eng.check_alive()?;
+                    if eng.snapshot().index_catalog_reads >= reads_after_start + 2 {
+                        break;
+                    }
+                    ensure!(
+                        std::time::Instant::now() <= deadline,
+                        "E12 (c) round {round}: no recheck period ran after the start, so the pass \
+                         that must stay silent was never measured",
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
+                ensure!(
+                    n == 1,
+                    "E12 (c) round {round}: the periodic recheck added to the forgotten failure's \
+                     ERROR ({n} lines, the start owes one): {:?}",
+                    reported_lines(&eng.log_path, "u_status_grp")?,
                 );
                 let rebuilt = eng.snapshot().full_rebuilds;
                 ensure!(
