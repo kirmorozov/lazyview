@@ -616,8 +616,14 @@ Workflows in `.github/workflows/`:
   shard), each cell downloading the test binaries, starting its group's servers with one
   `docker compose up` and executing its shard against all of them. `scripts/ci-cells.sh` is the
   one definition of the cells: a pull request runs the cells of its units (`--cells UNIT...`, the
-  latest-LTS group's 5 for the `lts` unit alone) and the comprehensive set is 33 (18 group cells
-  including the advisory and the `LAZYVIEW_SUPERVISOR=off` legs, plus one chaos cell per flavor).
+  latest-LTS group's 5 for the `lts` unit alone — and those same 5 in the comprehensive set too
+  since #606: lv-super's ruling of 2026-12-06, main and the nightly run the latest-lts tier) and
+  the comprehensive set is 38: 23 group cells (5 + 5 + 5 + 4 + 4 — the latest-LTS group next to
+  the mysql, mariadb, advisory and `LAZYVIEW_SUPERVISOR=off` legs, the last two with no shard E)
+  plus one chaos cell per flavor (15). Rule 10 of the script's own `--self-test` keeps it that
+  way: it fails when a comprehensive run stops including the latest-LTS cells, when a pull
+  request's paths start running cells they did not before, or when `ci.yml`'s header states a
+  count other than what `--cells full` gives.
   `integration-multi` runs the multi-server scenarios against `mysql84`, `percona97` and
   `mariadb130` together (`LAZYVIEW_TEST_REQUIRE_MULTI=1`). Failures are gated by
   `scripts/chaos-gate.sh`: an unlisted FAILED test fails the step; a test listed in
