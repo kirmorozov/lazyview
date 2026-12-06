@@ -929,6 +929,9 @@ impl Dedup {
             xa_unknown_commits: 0,
             // The core does not report a short image yet (`cascade-gap-core`'s host-side half).
             cascade_short_images: 0,
+            // Nor the byte budget's decisions: those are the host's, counted per view where the
+            // cache is kept and reported with the flush (`src/engine/state.rs`).
+            cascade_budget_decisions: 0,
         }
     }
 

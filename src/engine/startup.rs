@@ -1839,7 +1839,9 @@ impl Engine {
         // account the resumed version's cache with the one walk and latch the gap on every route
         // the seed had to skip (warned once per route by the note).
         if let Some(l) = self.slots[idx].live.as_mut() {
-            l.dirty.cache_bytes = crate::accumulate::cache_bytes(&l.dirty.cache);
+            l.dirty
+                .cache_bytes
+                .set(crate::accumulate::cache_bytes(&l.dirty.cache));
             for (ci, &skipped) in seed_gap.iter().enumerate() {
                 if skipped {
                     crate::accumulate::note_cascade_over_budget(&mut l.dirty, ci);

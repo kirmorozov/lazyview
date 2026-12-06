@@ -77,6 +77,15 @@ pub struct Tally {
     /// per flush, because every unreadable image of a flush costs that view one streamed answer
     /// (the cascade feed's rebuild, or the engine reader guard's #167 whole-view refresh).
     pub cascade_short_images: u64,
+    /// Times this view's cascade cache byte budget made a decision on it: a keep it refused (the
+    /// rows were never kept, the route latched as a gap) or a repair it cost (a parent change on a
+    /// gapped route paying the bounded naming read or the whole-view refresh instead of the map).
+    /// One per decision, never per binlog event, and counted per VIEW on purpose: the same events
+    /// are the `decisions` of the `cascade` kind of the shared held-bytes gauge
+    /// ([`crate::metrics::HeldGauge`], `lazyview_budget_decisions_total{kind="cascade"}`), which
+    /// says how much the bound did across the process while this says which view it did it to —
+    /// the number an operator raises `LAZYVIEW_MEMORY_BUDGET_BYTES` for.
+    pub cascade_budget_decisions: u64,
 }
 
 impl Tally {
@@ -111,6 +120,7 @@ impl Tally {
         self.cascade_gaps += o.cascade_gaps;
         self.xa_unknown_commits += o.xa_unknown_commits;
         self.cascade_short_images += o.cascade_short_images;
+        self.cascade_budget_decisions += o.cascade_budget_decisions;
     }
 
     /// Folds the tally of a whole round that is being merged back into the buffer it was taken from
@@ -420,6 +430,14 @@ pub struct Fold {
     pub pending: u64,
     /// Rows kept in the live version's in-memory cascade cache.
     pub cascade_cached_rows: u64,
+    /// Estimated bytes those rows occupy (`crate::accumulate::KeptBytes`), the per-VIEW counterpart
+    /// of `lazyview_bytes_held{kind="cascade"}`: that gauge is the sum the process holds over every
+    /// live version, this is the number that is compared with the budget when the cache keeps a row
+    /// (`Config::mem::cascade_hold_bytes`, a ceiling for ONE version's cache). A gauge, so the last
+    /// batch wins, like [`Self::cascade_cached_rows`] — and, like it, of the LIVE version only: the
+    /// cache of a version being built is accounted by the build and appears when that version goes
+    /// live.
+    pub cascade_cached_bytes: u64,
     /// Consecutive failed refreshes of the view at the moment of hand-over (the engine's
     /// `Slot::refresh_failures`: a counter of the attempt streak, not a tally — every flush
     /// carries the current value, and the next success carries 0).
@@ -452,6 +470,7 @@ struct ViewStats {
     updated: u64,
     pending: u64,
     cascade_cached_rows: u64,
+    cascade_cached_bytes: u64,
     refreshes: u64,
     work: Work,
     builds: u64,
@@ -482,6 +501,7 @@ impl ViewStats {
             flush,
             pending,
             cascade_cached_rows,
+            cascade_cached_bytes,
             refresh_failures,
             source_lag_seconds,
             failed_indexes,
@@ -504,6 +524,8 @@ impl ViewStats {
         self.updated += flush.updated;
         self.pending = pending;
         self.cascade_cached_rows = cascade_cached_rows;
+        // A gauge, like the rows beside it: the live version's cache as the engine last held it.
+        self.cascade_cached_bytes = cascade_cached_bytes;
         self.refreshes += flush.refreshes;
         self.work.add(&flush.work);
         self.builds += flush.builds;
@@ -538,6 +560,8 @@ impl ViewStats {
             xa_unknown_commits: self.tally.xa_unknown_commits,
             cascade_short_images: self.tally.cascade_short_images,
             cascade_cached_rows: self.cascade_cached_rows,
+            cascade_cached_bytes: self.cascade_cached_bytes,
+            cascade_budget_decisions: self.tally.cascade_budget_decisions,
             entities_updated: self.updated,
             rows_inserted: r.inserted,
             rows_updated: r.updated,
@@ -609,6 +633,13 @@ macro_rules! view_snapshot_fields {
             /// Rows kept in the live version's in-memory cascade cache.
             cascade_cached_rows: u64, json "cascade_cached_rows",
                 series ("cascade_cached_rows", "Rows kept in the live version's in-memory cascade cache.", false);
+            /// Estimated bytes those rows occupy: this view's number of
+            /// `lazyview_bytes_held{kind="cascade"}`, which sums them over the process.
+            cascade_cached_bytes: u64, json "cascade_cached_bytes",
+                series ("cascade_cached_bytes", "Estimated bytes the live version's cascade cache holds (the budget compares this with cascade_hold_bytes).", false);
+            /// Times this view's cascade byte budget refused a keep or cost a repair.
+            cascade_budget_decisions: u64, json "cascade_budget_decisions",
+                series ("cascade_budget_decisions", "Times this view's cascade byte budget refused a keep or cost a repair (the per-view form of lazyview_budget_decisions_total{kind=\"cascade\"}).", true);
             /// Target ids refreshed, after deduplication (each id once per flush).
             entities_updated: u64, json "entities_updated",
                 series ("entities_updated", "Target ids refreshed after deduplication, summed over flushes.", true);
