@@ -251,6 +251,32 @@ pub(crate) fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -
     }
 }
 
+/// The consumed set in the shape the flavor's **timed wait** parses. Not [`render_set`]: the
+/// cursor's `[g=…]` text and the argument of `MASTER_GTID_WAIT` /
+/// `WAIT_FOR_EXECUTED_GTID_SET` are different grammars, and only the MySQL family's two agree.
+/// MariaDB's function reads one high-water mark per `domain-server` pair and refuses the
+/// interval form outright (`ERROR 1941 Could not parse GTID list`), so handing it the cursor's
+/// text made every read-endpoint wait fail without ever asking the reader anything.
+pub(crate) fn render_wait(flavor: Flavor, set: &mysql::GtidSet) -> String {
+    match flavor {
+        Flavor::MySql | Flavor::Percona => mysql::render_set(set),
+        Flavor::MariaDb => maria::wait_list(set),
+    }
+}
+
+/// The set this server has written to its binlog, in the field the flavor fills:
+/// `@@GLOBAL.gtid_executed` for the MySQL family, `@@GLOBAL.gtid_binlog_state` for MariaDB, where
+/// the former is NULL. Every question of the form "what does this server have" — the seed of the
+/// consumed set, the adoption check's `saved ⊆ executed` — has to ask the one its flavor answers:
+/// asking only the MySQL one left MariaDB runs claiming they had consumed nothing, and a run that
+/// has consumed nothing asks its reader no wait at all.
+pub(crate) fn consumed_state(flavor: Flavor, st: &GtidState) -> Option<&str> {
+    match flavor {
+        Flavor::MySql | Flavor::Percona => st.executed.as_deref(),
+        Flavor::MariaDb => st.binlog_state.as_deref(),
+    }
+}
+
 /// The consumed set in the flavor's own set grammar — the `[g=…]` text a cursor carries.
 pub(crate) fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     match flavor {
@@ -290,19 +316,24 @@ pub enum Flavor {
 }
 
 /// The read-endpoint pre-flight (read-endpoint plan PR G §6), on the read connection, asked
-/// only when `LAZYVIEW_READ_DSN` is set. Refuses (never warns) a reader that cannot be fenced
-/// exactly: GTIDs plus the flavor's own timed GTID wait, the Galera extras where the node runs
-/// Galera, the group membership where it runs Group Replication. The rules are the flavor's;
+/// only when the host turned the read endpoint on. Refuses (never warns) a reader that cannot be
+/// fenced exactly: GTIDs plus the flavor's own timed GTID wait, the Galera extras where the node
+/// runs Galera, the group membership where it runs Group Replication. The rules are the flavor's;
 /// the engine asks this once at connect, never on the event path.
+///
+/// `setting` is the operator's setting that turns the read endpoint on, named in every refusal so
+/// the text tells the operator what to unset. The copied flavor files never name a setting of
+/// their own: the host hands the name in, so a copy of these files names its own setting.
 pub(crate) async fn read_preflight(
     conn: &mut mysql_async::Conn,
     flavor: Flavor,
     ceil_s: u64,
+    setting: &str,
 ) -> anyhow::Result<()> {
     match flavor {
-        Flavor::MySql => mysql::read_preflight(conn, ceil_s).await,
-        Flavor::Percona => percona::read_preflight(conn, ceil_s).await,
-        Flavor::MariaDb => maria::read_preflight(conn, ceil_s).await,
+        Flavor::MySql => mysql::read_preflight(conn, ceil_s, setting).await,
+        Flavor::Percona => percona::read_preflight(conn, ceil_s, setting).await,
+        Flavor::MariaDb => maria::read_preflight(conn, ceil_s, setting).await,
     }
 }
 
@@ -1206,6 +1237,78 @@ mod tests {
         ));
         // empty saved set
         assert!(mysql::gtid_subset(&s(""), &s("0-1-100")));
+    }
+
+    /// The read endpoint's wait asks in the shape `MASTER_GTID_WAIT` parses, and that shape is not
+    /// the cursor's: a set the engine consumed as a window (`0-1-40-60`) goes out as one
+    /// high-water mark, and no token of it may carry four fields — the server's parser answers
+    /// `ERROR 1941 Could not parse GTID list` for those, which is what #556's MariaDB lanes
+    /// measured. The MySQL family's wait keeps the set grammar (its function reads intervals).
+    #[test]
+    fn the_read_wait_asks_in_the_shape_the_server_parses() {
+        use super::{parse_set, render_wait};
+        let maria = |t: &str| render_wait(Flavor::MariaDb, &parse_set(Flavor::MariaDb, t));
+        assert_eq!(maria("0-1-100"), "0-1-100");
+        assert_eq!(
+            maria("0-1-40-60"),
+            "0-1-60",
+            "a window asks its high-water mark"
+        );
+        assert_eq!(maria("0-1-3,0-1-10-12"), "0-1-12");
+        assert_eq!(maria("1-2-5,0-7-9,0-10-1"), "0-10-1,0-7-9,1-2-5");
+        for token in maria("0-33414-109,0-33414-110-121").split(',') {
+            assert_eq!(
+                token.split('-').count(),
+                3,
+                "{token:?} is the cursor's shape, which MASTER_GTID_WAIT refuses (1941)"
+            );
+        }
+        // The empty set asks for nothing (the caller asks nothing); never a four-field token.
+        assert_eq!(maria(""), "");
+        // The MySQL family's wait is its set grammar, intervals and all.
+        assert_eq!(
+            render_wait(Flavor::MySql, &parse_set(Flavor::MySql, "u:1-5,u:9")),
+            "u:1-5,u:9"
+        );
+    }
+
+    /// The set a run consumes is the field the flavor fills. `@@GLOBAL.gtid_executed` is MySQL's
+    /// — on MariaDB it is NULL and the written set is `@@GLOBAL.gtid_binlog_state` — so a seed
+    /// that read only the MySQL field left MariaDB runs with an empty consumed set, and an empty
+    /// set asks no wait at all: the first build of a run read the reader's rows before its
+    /// applier had them (#556's MariaDB lanes: `mv_rows_inserted` 36 of the source's 40, the four
+    /// missing transactions already consumed from the stream, no wait asked, no refusal given).
+    #[test]
+    fn the_consumed_set_is_the_field_the_flavor_fills() {
+        let st = |executed: Option<&str>, binlog: Option<&str>| super::GtidState {
+            mode: None,
+            executed: executed.map(str::to_string),
+            purged: None,
+            binlog_state: binlog.map(str::to_string),
+        };
+        assert_eq!(
+            super::consumed_state(Flavor::MariaDb, &st(None, Some("0-1-40"))),
+            Some("0-1-40"),
+            "MariaDB's written set is gtid_binlog_state"
+        );
+        assert_eq!(
+            super::consumed_state(Flavor::MariaDb, &st(Some("u:1-9"), Some("0-1-40"))),
+            Some("0-1-40"),
+            "a gtid_executed a server happens to report is not MariaDB's answer"
+        );
+        assert_eq!(
+            super::consumed_state(Flavor::MySql, &st(Some("u:1-9"), None)),
+            Some("u:1-9")
+        );
+        // The MySQL family has no second field to fall back to: binlog_state is MariaDB's.
+        assert_eq!(
+            super::consumed_state(Flavor::MySql, &st(None, Some("0-1-40"))),
+            None
+        );
+        assert_eq!(
+            super::consumed_state(Flavor::Percona, &st(None, None)),
+            None
+        );
     }
 
     /// PR C: the `[g=…]` text → the list `SET @slave_connect_state` takes. One high-water mark

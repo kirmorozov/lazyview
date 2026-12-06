@@ -514,8 +514,26 @@ pub(crate) fn render_list(set: &mysql::GtidSet) -> String {
 /// event path gains no byte, no allocation, no branch. std only — the copy set must not need a
 /// GTID crate for one render.
 pub(crate) fn dump_gtid_list(text: &str) -> Result<String> {
+    let out = high_water(&parse_gtid_set(text));
+    if out.is_empty() {
+        bail!("the saved GTID list {text:?} leaves no transaction to resume after");
+    }
+    Ok(out)
+}
+
+/// One `domain-server-hi` line per pair of `set`, the shape MariaDB's own list syntax is
+/// (`@@GLOBAL.gtid_binlog_state` prints exactly this). [`render_list`'s`]-interval form
+/// (`domain-server-lo-hi`) is what a cursor's `[g=…]` text carries, and it is **not** what a
+/// server-side function reads: `MASTER_GTID_WAIT` answers `ERROR 1941 (HY000): Could not parse
+/// GTID list` for it, so a wait handed that text never learns anything about the reader. Both
+/// the dump's `SET @slave_connect_state` and the timed wait want this shape; the cursor keeps the
+/// intervals because a resume must be able to say which transactions it consumed.
+///
+/// Collapsing a pair to its highest seq is the safe direction for a wait: waiting for the high
+/// water mark waits for everything below it, so it can over-wait, never under-wait.
+pub(crate) fn high_water(set: &mysql::GtidSet) -> String {
     let mut out = String::new();
-    for (pair, ranges) in parse_gtid_set(text) {
+    for (pair, ranges) in set {
         // The key is the `domain-server` of a well-formed entry (see [`parse_gtid_set`]), so the
         // rendered line is digits and dashes only — safe to put in the statement below.
         let hi = ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
@@ -525,14 +543,16 @@ pub(crate) fn dump_gtid_list(text: &str) -> Result<String> {
         if !out.is_empty() {
             out.push(',');
         }
-        out.push_str(&pair);
+        out.push_str(pair);
         out.push('-');
         out.push_str(&hi.to_string());
     }
-    if out.is_empty() {
-        bail!("the saved GTID list {text:?} leaves no transaction to resume after");
-    }
-    Ok(out)
+    out
+}
+
+/// The GTID list of the batch wait (see [`high_water`]): what `MASTER_GTID_WAIT` can parse.
+pub(crate) fn wait_list(set: &mysql::GtidSet) -> String {
+    high_water(set)
 }
 
 /// Whether MariaDB can locate a binlog dump on this cursor's set at all.
@@ -626,9 +646,9 @@ pub(crate) async fn gtid_wait(
 }
 
 /// The read-endpoint pre-flight of MariaDB (PR G §6), on the read connection, asked only when
-/// `LAZYVIEW_READ_DSN` is set. Refuses, never warns: an unfenceable reader would serve stale
-/// rows with no signal.
-pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> {
+/// the host's read-endpoint setting is set (`setting` below). Refuses, never warns: an
+/// unfenceable reader would serve stale rows with no signal.
+pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str) -> Result<()> {
     // The wait itself, with timeout 0 (§6.3): function existence, grants and the GTID state all
     // answer through it in the server's own words. `0-0-0` in the node's own domain id is
     // trivially executed, so a healthy node answers 0.
@@ -638,24 +658,26 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> 
             (),
         )
         .await
-        .context("the read endpoint cannot run MASTER_GTID_WAIT (grants? GTIDs?)")?;
+        .with_context(|| {
+            format!(
+                "the read endpoint cannot run MASTER_GTID_WAIT (grants? GTIDs? gtid_strict_mode?) \
+                 — a reader whose wait does not run cannot be fenced exactly; unset {setting}"
+            )
+        })?;
     match r {
         Some(Some(0)) => {}
         Some(Some(n)) => bail!(
             "the read endpoint is refused: MASTER_GTID_WAIT answered {n} for a position it \
-             should already have — unset LAZYVIEW_READ_DSN"
+             should already have — unset {setting}"
         ),
         Some(None) | None => bail!(
             "the read endpoint is refused: MASTER_GTID_WAIT answered NULL (GTID state unreadable) \
-             — a replica without GTIDs cannot be fenced exactly; unset LAZYVIEW_READ_DSN"
+             — a replica without GTIDs cannot be fenced exactly; unset {setting}"
         ),
     }
     // Galera (§6.4): the session-causal guard must exist; `init_read_session` sets it per read
     // connection below.
-    if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_on AS CHAR)")
-        .await?
-        .as_deref()
-        == Some("1")
+    if mysql::is_wsrep_node(conn).await?
         && mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
             .await?
             .is_none()
@@ -665,6 +687,12 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> 
                    give session-causal reads"
         );
     }
+    // Deliberately no `wsrep_gtid_mode` check here, whatever the MySQL family's pre-flight asks:
+    // the Galera lane runs the mode ON on every member (docker-compose.test.yml sets it with
+    // `wsrep_gtid_domain_id`, and the lane asserts it per member), so a member's set *is*
+    // cluster-continuous and a refusal on that variable would turn away the configuration the
+    // plan supports. What looked like an unanswerable wait here was the build's barrier asking
+    // in the cursor's grammar (see [`Engine::executed_wait_text`]'s use in the build).
     Ok(())
 }
 
@@ -676,11 +704,7 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64) -> Result<()> 
 /// provider default stays (the batch's GTID wait above remains the freshness bound — a stalled
 /// applier hangs the read, it never answers stale).
 pub(crate) async fn init_read_session(conn: &mut Conn, ceil_s: u64) -> Result<()> {
-    if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_on AS CHAR)")
-        .await?
-        .as_deref()
-        == Some("1")
-    {
+    if mysql::is_wsrep_node(conn).await? {
         conn.query_drop("SET SESSION wsrep_sync_wait = 1").await?;
         // The bound is asked, not demanded: an older provider without the variable keeps its
         // own default (see the doc line above).

@@ -804,6 +804,11 @@ struct ReadRole {
     endpoint: String,
     /// The operator's bound for one batch wait, ms (`LAZYVIEW_READ_MAX_LAG_MS`).
     bound_ms: u64,
+    /// The `src` connection's server-side id, as the last batch wait saw it (see
+    /// [`Engine::read_wait_on`]): the statement bound of §4 cancels *that* session, so the cancel
+    /// needs the id without asking the blocked connection for it. `None` until a wait has run on
+    /// the current connection (a reconnect clears it).
+    read_id: Option<u32>,
     /// The writer-side connection: the probe view (DDL) and the writer checks that a read-only
     /// replica refuses stay here (PR G §2: the read connection carries read-only statements
     /// only; a replica without GTIDs never got this far — §6 refused it at connect).
@@ -1002,6 +1007,12 @@ struct Engine {
     /// the text in a flush (the position save, the fence), never on the event path.
     executed_text: Option<String>,
     executed_dirty: bool,
+    /// The read endpoint's wait that failed last, and until when the same position is not asked
+    /// again (one batch window: see [`Engine::read_wait_on`]).
+    read_hold: Option<(String, Instant)>,
+    /// Whether the last [`Engine::read_wait_on`] sent a statement (WARN) or held its answer
+    /// (DEBUG): the caller of the batch wait logs with this.
+    read_asked: bool,
     /// High-water mark of the seeding read (see the seeding block of `run`): the stream must
     /// consume through this position before the set may be persisted or anchor a dump. A set
     /// seeded from the server's executed state also claims transactions committed after the
