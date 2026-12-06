@@ -1,8 +1,8 @@
 //! The MySQL-family side of a replication source: what the server must be set to
 //! ([`preflight`]), how to ask it for the binlog status ([`status_statements`]), its GTID text
 //! ([`mysql_gtid`]), compressed transactions ([`Payload`]), the QUERY-event and XA
-//! classifications ([`classify_query`], [`xa_prepare_event`]) and the TIME(1)/(2) decode twin
-//! ([`Time2Twin`]). Percona shares every line (it runs the same server); MariaDB reaches the
+//! classifications ([`classify_query`], [`xa_prepare_event`]) and the rows decode twin
+//! ([`DecodeTwin`]). Percona shares every line (it runs the same server); MariaDB reaches the
 //! parts it shares through this module (`xid_string`), never by copy.
 //!
 //! The commit-order fence lives in [`crate::fence`], reached through these lines; per issue #57
@@ -563,21 +563,32 @@ impl Payload {
     }
 }
 
-/// Decode twin of a table map with TIME(1) / TIME(2) columns. mysql_common 0.37 decodes their
-/// negative values with a fraction wrongly (`frac -= 0x100` on a `u32` in
-/// `my_time_packed_from_binary`: an overflow panic in debug builds, garbage in release builds).
-/// In the twin those columns are 4-byte BIT columns (same width; like TIME2 neither numeric nor
-/// character, so the optional metadata still lines up), whose raw bytes [`Time2Twin::fix`]
-/// decodes as the server does. Applies to both flavors; the bug is in the decoder, not the
-/// server, so this is shared code, not a flavor branch.
+/// Decode twin of a table map: the layout every rows event of the table is decoded with, built
+/// once per TABLE_MAP.
+///
+/// Names: mysql_common builds a whole `Column` for every column of every row it decodes, copying
+/// the schema name twice, the table name three times and the column name (measured: 71
+/// allocations per row of 8 INT columns). Nothing reads a decoded row's schema or table (they come
+/// from the table map itself), so in the twin both are empty and those five copies per column
+/// allocate nothing. Everything else is the table map's, the optional metadata included: the values
+/// decode exactly as from it, and every column keeps its name (`@<ordinal>` where the server logs
+/// none), which embedders pair image columns by.
+///
+/// TIME(1) / TIME(2): mysql_common 0.37 decodes their negative values with a fraction wrongly
+/// (`frac -= 0x100` on a `u32` in `my_time_packed_from_binary`: an overflow panic in debug builds,
+/// garbage in release builds). In the twin those columns are 4-byte BIT columns (same width; like
+/// TIME2 neither numeric nor character, so the optional metadata still lines up), whose raw bytes
+/// [`DecodeTwin::fix`] decodes as the server does. Applies to both flavors; the bug is in the
+/// decoder, not the server, so this is shared code, not a flavor branch.
 #[derive(Debug, Clone)]
-pub(crate) struct Time2Twin {
+pub(crate) struct DecodeTwin {
     tme: TableMapEvent<'static>,
     cols: Vec<usize>,
 }
 
-impl Time2Twin {
-    /// The twin table map to decode rows with: same widths, the TIME(1)/(2) columns typed BIT.
+impl DecodeTwin {
+    /// The twin table map to decode rows with: same widths, empty schema and table names, the
+    /// TIME(1)/(2) columns typed BIT.
     pub(crate) fn tme(&self) -> &TableMapEvent<'static> {
         &self.tme
     }
@@ -596,11 +607,12 @@ impl Time2Twin {
     }
 }
 
-/// The twin (see [`Time2Twin`]) of `tme` from event `ev`, if the table has TIME2 columns with 1
-/// or 2 fractional digits. A table that has them but whose event body does not line up with the
-/// parsed layout is an error rather than a missing twin: reading it without one misreads negative
-/// values with a fraction, silently.
-pub(crate) fn time2_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<Time2Twin>> {
+/// The twin (see [`DecodeTwin`]) of `tme` from event `ev`. `None`: its body does not line up with
+/// the parsed layout and no column needs the TIME(1)/(2) fix, so the rows decode with `tme` itself
+/// (the same rows, at the cost of the name copies). A table with such TIME columns whose body does not
+/// line up is an error rather than a missing twin: reading it without one misreads negative values
+/// with a fraction, silently.
+pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
     let Ok(n) = usize::try_from(tme.columns_count()) else {
         bail!(
             "the column count of {} does not fit this platform; its TIME(1)/TIME(2) columns \
@@ -616,20 +628,18 @@ pub(crate) fn time2_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<T
             ) && matches!(tme.get_column_metadata(i), Some([1 | 2]))
         })
         .collect();
-    if cols.is_empty() {
-        return Ok(None);
-    }
-    let Some(twin) = time2_twin_body(ev, tme, &cols) else {
-        bail!(
+    match decode_twin_body(ev, tme, &cols) {
+        Some(twin) => Ok(Some(DecodeTwin { tme: twin, cols })),
+        None if cols.is_empty() => Ok(None),
+        None => bail!(
             "cannot build the TIME(1)/TIME(2) decode twin of {}; negative values with a fraction \
              would be misread",
             tme_name(tme)
-        );
-    };
-    Ok(Some(Time2Twin { tme: twin, cols }))
+        ),
+    }
 }
 
-fn time2_twin_body(
+fn decode_twin_body(
     ev: &Event,
     tme: &TableMapEvent<'_>,
     cols: &[usize],
@@ -676,7 +686,8 @@ fn time2_twin_body(
                                                  // The default format description expects a 6-byte table id.
     twin.extend_from_slice(&tme.table_id().to_le_bytes()[..6]);
     twin.extend_from_slice(body.get(post - 2..post)?);
-    twin.extend_from_slice(&body[post..types_at]);
+    twin.extend_from_slice(&[0, 0, 0, 0]); // empty schema and table names, each NUL-terminated
+    twin.extend_from_slice(&body[p..types_at]); // column count
     twin.extend(
         body[types_at..types_at + n]
             .iter()

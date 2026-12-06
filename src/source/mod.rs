@@ -18,7 +18,7 @@
 
 /// The MySQL-family side (MySQL and Percona run the same server): preflight, the status
 /// statement spelling, GTID text, transaction payloads, the QUERY/XA classifications and the
-/// TIME(1)/(2) decode twin. MariaDB reaches what it shares through it, never by copy, and
+/// rows decode twin. MariaDB reaches what it shares through it, never by copy, and
 /// Percona reaches all of it through `percona.rs`.
 pub mod mysql;
 
