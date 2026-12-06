@@ -1078,6 +1078,11 @@ struct Engine {
     /// Cleared by the save that passes it ([`Self::persist_position`]); `None` on a fresh start
     /// and a rebuild, where no table is resumed.
     replay_until: Option<Position>,
+    /// The catch-up faults the tests still owe themselves, each spent by the first catch-up of the
+    /// view it names ([`crate::engine::catchup::CatchupHooks`]). On the engine, not read from
+    /// `Config` at each handoff, so that the rebuild a failed catch-up earns cannot fire the same
+    /// fault again and leave the view in a loop that never serves.
+    catchup_hooks: catchup::CatchupHooks,
     /// `(view table, target)`: targets whose materialized rows did not answer a read inside the
     /// replay window. Only that target's own rows could name what the replay owes it, so it is
     /// not written by that refresh and is owed the whole view ([`Self::note_refresh`]).

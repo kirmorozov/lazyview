@@ -1993,3 +1993,356 @@ fn reg_catchup_and_the_inline_apply_agree() {
         eng.stop().await
     });
 }
+
+/// The `lookups=` of one view's own catch-up cost line (`Engine::finish_next`), or `None` while
+/// no such line exists. Read by hand rather than with a regex: the line is `key=value` pairs of a
+/// `debug!`, and a whole dependency for one number is not worth it.
+fn logged_lookups(eng: &Engine, view: &str) -> Option<u64> {
+    let text = std::fs::read(&eng.log_path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text).into_owned();
+    let mut found = None;
+    for line in text
+        .lines()
+        .filter(|l| l.contains("reported its own cost") && l.contains(&format!("view={view}")))
+    {
+        found = line
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("lookups="))
+            .and_then(|v| v.parse().ok());
+    }
+    found
+}
+
+/// The byte offset of the last line containing `needle`, or `None` — the way these tests put one
+/// log line before another, which is how a test proves that two things happened in an order it did
+/// not itself arrange.
+fn logged_before(eng: &Engine, needle: &str) -> Option<usize> {
+    let text = std::fs::read(&eng.log_path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text).into_owned();
+    let mut off = 0usize;
+    let mut found = None;
+    for line in text.lines() {
+        if line.contains(needle) {
+            found = Some(off);
+        }
+        off += line.len() + 1;
+    }
+    found
+}
+
+/// A catch-up whose shadow table stood inside a resumed run's replay window must REFUSE its
+/// materialized read, not answer it from the one target that replies: inside the window
+/// (#393) the targets of one view may hold different rows, and the run filled the shadow on all
+/// of them, so an answer from one of them is a quiet wrong answer.
+///
+/// The state cannot be reached for real — `Engine::replay_live` of a shadow is `None` because no
+/// live version can carry a shadow's name (`analyze::build`'s reserved names) and because
+/// [`Next::parked`] keeps this version out of the live set until its task reports (both named at
+/// `catchup::shadow_read`) — so `LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW` hands the run the same
+/// answer the real check would, which is the only way the refusal branch is reachable at all. What
+/// the test then holds the engine to is the rest of the promise: the version was NOT promoted on
+/// a shadow read (the run failed, `next_failed` abandoned it with its buffer), and the rows the
+/// run held are served by the version that replaced it.
+#[test]
+fn reg_catchup_refuses_a_shadow_inside_the_replay_window() {
+    scenario("reg_catch_window", |ctx| async move {
+        use std::collections::HashMap;
+        let spec = ViewSpec::new(
+            "r_c_window",
+            Kind::Incremental,
+            "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c \
+             ON c.id = o.customer_id /*c_window*/",
+        )
+        .with_targets("source,t1");
+        let hooks = [
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*c_window*/:6000"),
+            ("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW", "r_c_window"),
+        ];
+        let (db, t1, mut eng, mut c) =
+            catch_up_fixture(&ctx, "reg_catch_window", &spec, &hooks).await?;
+        let before = eng.snapshot();
+        // A change to the JOINED table: its units are resolved by a lookup, and a lookup is what
+        // reads the materialized rows — without one the read below is never asked and the refusal
+        // never runs, which is why this fixture is a join and not the plain projection the other
+        // three use.
+        exec(&mut c, "UPDATE customers SET name = 'renamed' WHERE id = 1").await?;
+        exec(
+            &mut c,
+            "INSERT INTO orders VALUES (40, 1, 'joined'), (41, 2, 'joined')",
+        )
+        .await?;
+        // The refusal happened: counted where it is raised, and named in the state row the
+        // abandoned version leaves behind.
+        let t = std::time::Instant::now();
+        let mut rows;
+        loop {
+            rows = view_state(&mut c, "r_c_window").await?;
+            if rows.iter().any(|r| {
+                r.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("is inside a resumed run's replay window"))
+            }) {
+                break;
+            }
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the catch-up read its shadow inside the window instead of refusing it: {:?} \
+                 ({} refusals counted)",
+                rows,
+                eng.snapshot().since(&before).shadow_reads_in_window
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        ensure!(
+            eng.snapshot().since(&before).shadow_reads_in_window >= 1,
+            "the state row names the window but the counter that makes it observable does not: a \
+             refusal nobody can count is a refusal nobody notices"
+        );
+        // And nothing was lost: the version that replaced the refused one serves every row.
+        wait_ready_tolerant(&mut c, &mut eng, &["r_c_window"], t_ready()).await?;
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![spec];
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "after the shadow read that refused itself",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
+/// The same read under a window that is REALLY open: a resumed run (`replay_until` set at its
+/// start, #393) replaying a backlog while a first build of another view is held open and then
+/// catches up. Two things are asserted, and both are the deputy's item:
+///
+/// * the catch-up's handoff is logged BETWEEN the window's open line and its close line, so the
+///   run really did live inside the window rather than next to one; and
+/// * its shadow read answered normally — the refusal counter stayed 0 — because the two rules at
+///   `catchup::shadow_read` hold: no live version can be named like a shadow
+///   (`analyze::build`'s reserved names), and [`Next::parked`] keeps the version this task owns
+///   out of the live set until it reports. A `Some` there would be an engine that promoted a
+///   version whose shadow is still being written, and the read would have refused.
+#[test]
+fn reg_catchup_catches_up_under_an_open_replay_window() {
+    scenario("reg_catch_resumed", |ctx| async move {
+        use std::collections::HashMap;
+        let db = ctx.new_db("reg_catch_resumed").await?;
+        let t1 = ctx.new_db("reg_catch_resumed_t1").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, DDL).await?;
+        ensure_lazyview_table(&mut c).await?;
+        let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+        ov.push((
+            "LAZYVIEW_TEST_BUILD_DELAY".to_string(),
+            "/*c_resumed*/:1500".to_string(),
+        ));
+        // Every transaction its own flush, one key per batch: the backlog committed below is then
+        // replayed over many flushes, which is what keeps the window open long enough for the
+        // build's catch-up to land inside it.
+        ov.push(("LAZYVIEW_BATCH_WINDOW_MS".to_string(), "0".to_string()));
+        ov.push(("LAZYVIEW_BATCH_MAX_KEYS".to_string(), "1".to_string()));
+        let ovv: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        // A first run that saves a position and stops: the next one is a resumed run, and what is
+        // committed while it is down is what it replays.
+        let eng = ctx.start_engine(&db, &ovv)?;
+        eng.stop().await?;
+        let backlog: Vec<String> = (0..400)
+            .map(|i| {
+                format!(
+                    "INSERT INTO orders VALUES ({}, {}, 'replayed')",
+                    1000 + i,
+                    1 + (i % 3)
+                )
+            })
+            .collect();
+        for s in &backlog {
+            exec(&mut c, s).await?;
+        }
+        // The definition comes AFTER that backlog: the resumed run has never seen this view, so it
+        // builds it, and the build is what the hold below keeps open.
+        let spec = ViewSpec::new(
+            "r_c_resumed",
+            Kind::Incremental,
+            "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c \
+             ON c.id = o.customer_id /*c_resumed*/",
+        )
+        .with_targets("source,t1");
+        add_views(&mut c, std::slice::from_ref(&spec)).await?;
+        let mut eng = ctx.start_engine(&db, &ovv)?;
+        // Changes while that build reads: they are what its catch-up will owe the shadow, and the
+        // lookups of that catch-up are the reads this test is about.
+        for i in 0..12 {
+            exec(
+                &mut c,
+                &format!("INSERT INTO orders VALUES ({}, 1, 'during')", 5000 + i),
+            )
+            .await?;
+        }
+        // The window opened (a resumed run says so once, at its start).
+        let t = std::time::Instant::now();
+        while logged_before(&eng, "replay window of a resumed run open").is_none() {
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "a resumed run never opened its replay window: the backlog of {} transactions \
+                 was nothing to replay",
+                backlog.len()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The catch-up's handoff, and the window's close: the handoff must sit before the close,
+        // which is the only way this test can show the run lived inside the window.
+        let t = std::time::Instant::now();
+        let handoff = loop {
+            if let Some(h) = logged_before(
+                &eng,
+                "the catch-up after the build runs off the binlog loop",
+            ) {
+                break h;
+            }
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the held-open build never handed its changes to a catch-up, so there was no run \
+                 to place inside the window"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let t = std::time::Instant::now();
+        let closed = loop {
+            if let Some(x) = logged_before(&eng, "replay window closed") {
+                break x;
+            }
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the replay window never closed: the backlog is still being applied (raise the \
+                 hold or lower the batch keys), so this leg cannot say anything about the run"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        ensure!(
+            handoff < closed,
+            "the catch-up was handed after the replay window had already closed ({handoff} vs \
+             {closed}): the backlog was replayed faster than the {} transactions of one flush \
+             each can go, so the leg proved nothing — raise the backlog",
+            1
+        );
+        // And the shadow read answered instead of refusing: the rules hold, and nothing was
+        // refused on the way.
+        wait_ready(&mut c, &mut eng, &["r_c_resumed"], t_ready()).await?;
+        ensure!(
+            eng.snapshot().shadow_reads_in_window == 0,
+            "a catch-up under an open replay window refused its shadow read: a live version \
+             stands named like a shadow table, which `analyze::build`'s reserved names and \
+             `Next::parked` are supposed to make impossible"
+        );
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![spec];
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "the catch-up of a run that was replaying",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
+/// A catch-up's `Work` counts only its own statements. This is not a cosmetic number:
+/// `stats.rs` decides whether a refresh is a refresh at all from `source_queries` and
+/// `lookup_queries` being non-zero, so a run that reported another's reads would move
+/// `refreshes`, `updated` and `last_refresh_unix` for a view whose rows never moved.
+///
+/// The falsifiable part is the pair of bounds: while the catch-up of `r_c_work` was in flight,
+/// the loop was made to run hundreds of lookups of its own for a live view. The run's own line
+/// must stay inside the handful its own changes need — a delta of the engine-wide counter, which
+/// is what this code did first, would report the whole of the loop's work and break the bound.
+#[test]
+fn reg_catchup_work_counts_only_its_own_queries() {
+    scenario("reg_catch_work", |ctx| async move {
+        use std::collections::HashMap;
+        let spec = ViewSpec::new(
+            "r_c_work",
+            Kind::Incremental,
+            "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c \
+             ON c.id = o.customer_id /*c_work*/",
+        )
+        .with_targets("source,t1");
+        let hooks = [("LAZYVIEW_TEST_BUILD_DELAY", "/*c_work*/:9000")];
+        let (db, t1, mut eng, mut c) =
+            catch_up_fixture(&ctx, "reg_catch_work", &spec, &hooks).await?;
+        // A second, live view on the same tables: its refreshes are what fill the engine-wide
+        // counter while the run above is reading.
+        let busy = ViewSpec::new(
+            "r_c_busy",
+            Kind::Incremental,
+            "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c \
+             ON c.id = o.customer_id",
+        )
+        .with_targets("source,t1");
+        add_views(&mut c, std::slice::from_ref(&busy)).await?;
+        wait_ready(&mut c, &mut eng, &["r_c_busy"], t_ready()).await?;
+        let before = eng.snapshot();
+        // The change the catch-up owes, and the loop's own work beside it.
+        exec(
+            &mut c,
+            "INSERT INTO orders VALUES (60, 1, 'mine'), (61, 2, 'mine')",
+        )
+        .await?;
+        for i in 0..200 {
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO orders VALUES ({}, {}, 'noise')",
+                    7000 + i,
+                    1 + (i % 3)
+                ),
+            )
+            .await?;
+        }
+        let t = std::time::Instant::now();
+        let lookups = loop {
+            if let Some(n) = logged_lookups(&eng, "r_c_work") {
+                break n;
+            }
+            ensure!(
+                t.elapsed() < t_catchup(),
+                "the catch-up never reported its own cost, so its accounting cannot be read"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let d = eng.snapshot().since(&before);
+        // Two units, one chunk, one lookup per partner table: the handful a run of this size
+        // asks, and the bound a borrowed counter would blow through (the loop ran 200 refreshes
+        // of a join view in the same window, as the second clause here insists).
+        ensure!(
+            (1..=24).contains(&lookups) && d.lookup_queries > 24,
+            "the run reported lookups={lookups} while the instance's own counter moved by {} \
+             over the same window: a run's Work must be its own statements, not a delta of a \
+             counter the loop and the other runs share (stats.rs counts a refresh by these very \
+             numbers)",
+            d.lookup_queries
+        );
+        wait_ready_tolerant(&mut c, &mut eng, &["r_c_work", "r_c_busy"], t_ready()).await?;
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![spec, busy];
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "both views after the run that counted itself",
+        )
+        .await?;
+        eng.stop().await
+    });
+}

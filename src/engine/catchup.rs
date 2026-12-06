@@ -132,9 +132,10 @@ pub(super) struct BufferedCtx {
     /// reason). Carried back in the report.
     work: crate::stats::Work,
     /// Whether a shadow table of this view stood inside a resumed run's replay window at the
-    /// handoff (see `shadow_read`, where the reason it cannot is named). `shadow_read` refuses to read
-    /// without the window's extra reads when it is set, instead of quietly answering from one
-    /// target.
+    /// handoff (see `shadow_read`, where the two rules that make this unreachable are named).
+    /// `shadow_read` refuses to read without the window's extra reads when it is set, instead of
+    /// quietly answering from one target. `LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW` sets the same
+    /// answer, which is the only way that refusal can be reached by a test.
     shadow_in_window: bool,
     /// The three fault injections of this module's tests (`Config::test_catchup_stale_report`,
     /// `Config::test_catchup_fail_target`, `Config::test_catchup_transient`), already matched
@@ -146,6 +147,43 @@ pub(super) struct BufferedCtx {
     stale_report: bool,
     fail_target: Option<String>,
     transient: bool,
+}
+
+/// The catch-up faults the tests still owe themselves (`Config::test_catchup_*`), held on the
+/// engine and spent by the first catch-up of the view each of them names.
+///
+/// One-shot by design: every one of these shapes is a fault of ONE run, and a hook that fired on
+/// every catch-up of the view would leave it in a loop that never serves — the test would then
+/// assert nothing about the round it names, because the round would run again and again. The
+/// engine holds them rather than reading `Config` each time so a second catch-up (the rebuild a
+/// failed one earns) cannot re-fire the same fault.
+#[derive(Default)]
+pub(super) struct CatchupHooks {
+    pub(super) stale_report: Option<String>,
+    pub(super) fail_target: Option<(String, String)>,
+    pub(super) transient: Option<String>,
+    pub(super) shadow_window: Option<String>,
+}
+
+impl CatchupHooks {
+    /// The hooks a fresh engine still has to fire.
+    pub(super) fn from_cfg(cfg: &crate::config::Config) -> Self {
+        CatchupHooks {
+            stale_report: cfg.test_catchup_stale_report.clone(),
+            fail_target: cfg.test_catchup_fail_target.clone(),
+            transient: cfg.test_catchup_transient.clone(),
+            shadow_window: cfg.test_catchup_shadow_window.clone(),
+        }
+    }
+
+    /// The hook in `slot`, if it names this view — and asking spends it.
+    pub(super) fn fire<T>(slot: &mut Option<T>, names: impl Fn(&T) -> bool) -> Option<T> {
+        if slot.as_ref().is_some_and(names) {
+            slot.take()
+        } else {
+            None
+        }
+    }
 }
 
 impl Engine {
@@ -202,23 +240,27 @@ impl Engine {
                 conn: None,
             });
         }
-        let (stale_report, fail_target, transient) = {
-            let hits = |m: &Option<String>| m.as_deref().is_some_and(|m| view.contains(m));
-            (
-                hits(&self.cfg.test_catchup_stale_report),
-                self.cfg
-                    .test_catchup_fail_target
-                    .as_ref()
-                    .filter(|(m, _)| view.contains(m.as_str()))
-                    .map(|(_, t)| t.clone()),
-                hits(&self.cfg.test_catchup_transient),
-            )
-        };
+        let stale_report =
+            CatchupHooks::fire(&mut self.catchup_hooks.stale_report, |m| view.contains(m))
+                .is_some();
+        let fail_target = CatchupHooks::fire(&mut self.catchup_hooks.fail_target, |(m, _)| {
+            view.contains(m.as_str())
+        })
+        .map(|(_, t)| t);
+        let transient =
+            CatchupHooks::fire(&mut self.catchup_hooks.transient, |m| view.contains(m)).is_some();
         // Whether the shadow this run writes stands inside a resumed run's replay window
         // (#393). Asked here, on the loop that owns the slots, because the task has no view of
         // them; `Engine::replay_until` is opened only at the startup of a resumed run and only
-        // ever closed afterwards, so the answer cannot change while the run lasts.
-        let shadow_in_window = self.replay_live(&shadow).is_some();
+        // ever closed afterwards, so the answer cannot change while the run lasts. The test hook
+        // stands for the state that reach is unreachable in (see `shadow_read` for the two rules
+        // that make it so) — it sets the same answer the check does, so the read below takes the
+        // same branch a real one would.
+        let in_window = CatchupHooks::fire(&mut self.catchup_hooks.shadow_window, |m| {
+            view.contains(m.as_str())
+        })
+        .is_some();
+        let shadow_in_window = in_window || self.replay_live(&shadow).is_some();
         let ctx = BufferedCtx {
             def_id,
             generation,
@@ -246,7 +288,7 @@ impl Engine {
             fail_target,
             transient,
         };
-        debug!(view = %view, def_id, generation,
+        debug!(view = %view, def_id, generation, in_window = shadow_in_window,
             "the catch-up after the build runs off the binlog loop");
         let tx = self.build_tx.clone();
         tokio::spawn(buffered_task(ctx, tx))
@@ -568,6 +610,7 @@ impl BufferedCtx {
     /// then be a quiet wrong answer, which is the one outcome this function must not have.
     async fn shadow_read(&mut self, filter: MvFilter<'_>) -> Result<Vec<Vec<Value>>> {
         if self.shadow_in_window {
+            Metrics::add(&self.metrics.shadow_reads_in_window, 1);
             bail!(
                 "internal: the shadow table {} of the catch-up of `{}` is inside a resumed \
                  run's replay window: its targets may hold different rows, and this read asks \

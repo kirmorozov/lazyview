@@ -699,6 +699,7 @@ impl Engine {
         // Detached: the task ends when the engine, owner of its only sender, is dropped.
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
+        let catchup_hooks = crate::engine::catchup::CatchupHooks::from_cfg(&cfg);
         let mut e = Engine {
             cfg,
             metrics,
@@ -776,6 +777,7 @@ impl Engine {
             gtid_seed_hiw: None,
             gtid_seed_unproven: false,
             replay_until: None,
+            catchup_hooks,
             replay_unread: Vec::new(),
             read_node: None,
             stream_by_gtid: false,
@@ -1009,11 +1011,16 @@ impl Engine {
         // targets of one view may stand at different points of the replay (`replay_until`). One
         // read per start; a rebuild resumes no table and has nothing to reconcile.
         if !rebuild_all {
-            e.replay_until = Some(
-                e.src
-                    .run(async |c| binlog::current_position(c).await)
-                    .await?,
-            );
+            let until = e
+                .src
+                .run(async |c| binlog::current_position(c).await)
+                .await?;
+            // Named in the log, once per start: a reader of an engine's log (and the test that
+            // proves a catch-up ran inside the window) must be able to tell where #393's window
+            // opened, the same way the save that passes its mark says where it closed.
+            debug!(until = %until, "replay window of a resumed run open: the targets of one view \
+                   may hold different rows until the saved position passes this mark");
+            e.replay_until = Some(until);
         }
         if !identity.is_empty() {
             e.meta

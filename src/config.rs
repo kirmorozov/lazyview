@@ -285,6 +285,13 @@ pub struct Config {
     /// `io::Error` of the transient class, because `binlog::is_transient` is what the engine's arm
     /// reads: a hook that classified the fault itself would test the hook.
     pub test_catchup_transient: Option<String>,
+    /// Test hook `LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW=<marker>`: the catch-up of a view whose name
+    /// contains `marker` is handed the answer `Engine::replay_live(shadow)` would give if a
+    /// shadow table stood inside a resumed run's replay window (#393) — which it cannot, for the
+    /// two rules `catchup::shadow_read` names. It exists to drive that read's refusal: without a
+    /// hook the branch is unreachable, and an assertion no test can reach is an assertion nobody
+    /// checks. See `Engine::catchup_hooks` for why each of these fires once.
+    pub test_catchup_shadow_window: Option<String>,
     /// Test hook `LAZYVIEW_TEST_UNDECODABLE_ROWS=<n>`: the first `n` rows events the reader
     /// delivers are handled as undecodable (review A-02), the stand-in for an event this build
     /// cannot decode. See `Engine::test_undecodable`.
@@ -699,6 +706,8 @@ impl Config {
                 .filter(|m| !m.is_empty()),
             test_catchup_fail_target: marker_name("LAZYVIEW_TEST_CATCHUP_FAIL_TARGET")?,
             test_catchup_transient: get("LAZYVIEW_TEST_CATCHUP_TRANSIENT")
+                .filter(|m| !m.is_empty()),
+            test_catchup_shadow_window: get("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW")
                 .filter(|m| !m.is_empty()),
             test_undecodable_rows: num("LAZYVIEW_TEST_UNDECODABLE_ROWS", 0)? as u32,
             test_binlog_dsn,

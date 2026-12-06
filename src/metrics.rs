@@ -185,6 +185,14 @@ counters!(
     // found it gone. A rate here with no failover in the operator's log means the source endpoint
     // is answering and dropping.
     src_heals,
+    // Times the catch-up of a version asked its own SHADOW table of one target while that table
+    // stood inside a resumed run's replay window (#393), where the targets of one view may hold
+    // different rows: `catchup::shadow_read` refuses such a read as an internal error rather than
+    // answer from the first session that replies. Zero by construction — a shadow's name can never
+    // be a live version's (`analyze::build`'s reserved names, and `Next::parked` keeps the parked
+    // version out of the live set until its task reports) — so a non-zero value here means the
+    // promotion rules changed under that read, not that a target answered badly.
+    shadow_reads_in_window,
 );
 
 /// Point-in-time values (may go down), maintained by the engine.
