@@ -1533,6 +1533,14 @@ impl Engine {
     /// the slot, and `target_down` and `rebuild_routes` need `self` to itself.
     pub(super) async fn lag_end(&mut self, mut retry: LagRetry, r: Result<Refreshed>) {
         let i = retry.i;
+        // The gap-window fallback this retry's feed decided, charged as `live_end` charges it for
+        // the flush's rounds (the process counter only: this buffer is a lag group's, not the
+        // live version's, and its `merge` deliberately does not carry the fact — it is not the
+        // live view's tally to fold, and charging it twice is exactly what taking it here stops).
+        let gap_mark_all = std::mem::take(&mut retry.dirty.gap_mark_all);
+        if gap_mark_all != 0 {
+            crate::metrics::Metrics::add(&self.metrics.cascade_gap_mark_all, gap_mark_all);
+        }
         let (t, name, plan) = (retry.t.clone(), retry.name.clone(), retry.plan.clone());
         let s = &mut self.slots[i];
         let Some(l) = s.live.as_mut() else {

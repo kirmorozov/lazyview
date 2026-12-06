@@ -512,6 +512,23 @@ impl Engine {
                         // of the shared gauge, which is the process's number on `/metrics`.
                         let budget_events = std::mem::take(&mut l.dirty.cascade_budget_events);
                         t.cascade_budget_decisions += budget_events;
+                        // The same buffer-to-tally take for the gap windows this flush ended in
+                        // the whole-view refresh (review, lv-super-deputy: what the budget's
+                        // permanent latch COSTS must be pin-able per view — `all` coalesces, so
+                        // however many parent changes a flush met on gapped routes, this rises by
+                        // at most one, which is the number the chaos scenario asserts). The
+                        // rounds that already ran charged and took their facts in `live_end` /
+                        // `lag_end`; what is left on the buffer is the decisions made after the
+                        // last refresh of this flush — a refresh that never ran (an idle flush
+                        // whose feed still met a gapped route) is answered at the NEXT flush, and
+                        // its fact rides here. Charged as those sites charge it: the process
+                        // counter and this view's tally, one decision once.
+                        let gap_mark_all = std::mem::take(&mut l.dirty.gap_mark_all);
+                        t.cascade_gap_mark_all += gap_mark_all;
+                        crate::metrics::Metrics::add(
+                            &self.metrics.cascade_gap_mark_all,
+                            gap_mark_all,
+                        );
                         // Rows the core's consumer skipped are not counted by `feed_rows`
                         // (that is executor (b)'s path): lift them into the engine's counter
                         // as this tally takes them.

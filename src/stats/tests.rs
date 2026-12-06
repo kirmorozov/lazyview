@@ -57,6 +57,10 @@ fn tally_counts_marks_and_absorbed() {
     t.row(true);
     t.image(true);
     t.image(false);
+    // The gap window's whole-view fallback is a fact the feed records directly (there is no
+    // tally method for it: `ViewDirty::mark_all_gap` counts it where the cache lives), so it is
+    // set here the same way and the assertion below is that `add` carries it like the rest.
+    t.cascade_gap_mark_all += 2;
     assert_eq!(
         t,
         Tally {
@@ -71,6 +75,7 @@ fn tally_counts_marks_and_absorbed() {
             xa_unknown_commits: 0,
             cascade_short_images: 0,
             cascade_budget_decisions: 0,
+            cascade_gap_mark_all: 2,
         }
     );
     assert_eq!(buf.len(), 3);
@@ -79,6 +84,10 @@ fn tally_counts_marks_and_absorbed() {
     sum.add(&t);
     assert_eq!(sum.ids_marked, 12);
     assert_eq!(sum.ids_absorbed, 6);
+    assert_eq!(
+        sum.cascade_gap_mark_all, 4,
+        "`add` sums the gap fallbacks too"
+    );
 }
 
 #[test]
@@ -286,6 +295,11 @@ fn sweeps_account_once_and_keep_their_bound() {
     let mut f = Flush::default();
     f.swept(3, 12); // one sweep: 3 chunks, the widest held 12 rows
     f.swept(2, 5); // another, narrower: the peak stays 12
+                   // The two answered whole-view asks, charged once each at their completion (R-02 keeps the
+                   // CHUNKS separate: `sweep_chunks` is 5, `whole_view_reads` is the number of views' worth of
+                   // reading, which is what a bounded repair is priced in).
+    f.whole_read();
+    f.whole_read();
     agg.apply(vec![fold("s.v", Tally::default(), f, 0)]);
     let s = agg.view("s.v");
     assert_eq!(
@@ -293,11 +307,16 @@ fn sweeps_account_once_and_keep_their_bound() {
         (2, 5, 12)
     );
     assert_eq!(s.whole_view_refreshes, 0);
+    assert_eq!(
+        s.whole_view_reads, 2,
+        "the reads the sweep answered are counted, once per sweep, not per chunk"
+    );
     assert!(s.balanced(), "{s:?}");
     let j = agg.snapshot().to_json();
     assert_eq!(j["views"]["s.v"]["whole_view_sweeps"], 2);
     assert_eq!(j["views"]["s.v"]["sweep_chunks"], 5);
     assert_eq!(j["views"]["s.v"]["sweep_max_chunk_rows"], 12);
+    assert_eq!(j["views"]["s.v"]["whole_view_reads"], 2);
     let mut out = String::new();
     agg.snapshot()
         .write_prometheus(&mut out, |v| v.replace('"', "\\\""));
@@ -305,6 +324,7 @@ fn sweeps_account_once_and_keep_their_bound() {
     assert!(out.contains("lazyview_view_sweep_chunks_total{view=\"s.v\"} 5\n"));
     assert!(out.contains("# TYPE lazyview_view_sweep_max_chunk_rows gauge\n"));
     assert!(out.contains("lazyview_view_sweep_max_chunk_rows{view=\"s.v\"} 12\n"));
+    assert!(out.contains("lazyview_view_whole_view_reads_total{view=\"s.v\"} 2\n"));
 }
 
 /// A view whose refresh keeps failing while it stays `ready` (O-02): the engine's streak
