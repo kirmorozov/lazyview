@@ -513,6 +513,17 @@ async fn myf_create_time(c: &mut Conn, t: &str) -> Result<Option<String>> {
     Ok(r.first().and_then(|x| x.first().cloned().flatten()))
 }
 
+/// Whether the server behind `c` is MariaDB, by its own `VERSION()`: the product answer a per-product
+/// gate takes from the server rather than from the flavor label (#480).
+async fn myf_is_mariadb(c: &mut Conn) -> Result<bool> {
+    let v = rows(c, "SELECT VERSION()").await?;
+    Ok(v.first()
+        .and_then(|r| r.first().cloned().flatten())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("mariadb"))
+}
+
 /// Where the server is writing its binlog right now: `(file, position)`. A case notes this before
 /// it provokes a DDL, so [`myf_binlog_statements`] reads its own statements — `--test-threads=2`
 /// shares one server, and several cases call their view `item_totals`.
@@ -6969,7 +6980,8 @@ fn idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once() {
 /// Folding only the `STATISTICS` rows that have a column would re-create the operator's index as
 /// `(total)` — its name kept, its key narrowed, nothing said. `fold_hand_made` refuses a mixed index
 /// as it refuses a pure expression one (which is also what PostgreSQL's `indkey` read already did, so
-/// the families agree), and the rebuild's whole report is then one ERROR line. `edge · MYF`
+/// the families agree), and the rebuild's whole report is then one ERROR line.
+/// `edge · MYF (mysql, percona) · MariaDB: n/a, no functional key parts (its server answers 1064)`
 /// (a) H1's script, then by hand `CREATE INDEX hm_mix ON item_totals ((n * 2), total)`; (b) corpus
 /// `B`; (c) a rebuild — a source column's type changes, so the definition and the operator's index
 /// are untouched — swaps in a table that carries `i_total` and NOT `hm_mix`, under any key.
@@ -6982,11 +6994,24 @@ fn idx_a_rebuild_refuses_to_carry_a_mixed_expression_index_narrower() {
             let (_db, mut eng, mut sc) =
                 open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
             check_myf(&mut eng, &mut sc, case, "source").await?;
-            exec(
-                &mut sc,
-                "CREATE INDEX hm_mix ON item_totals ((n * 2), total)",
-            )
-            .await?;
+            // The product gate (#480's rule: a kind is decided per product, by the server): MariaDB
+            // has no functional key parts, so the operator's index this case carries cannot exist
+            // there — its server refuses the statement with 1064. Decided from that answer and the
+            // server's own VERSION(), so a MariaDB that learns functional key parts runs the case
+            // for real, and any other refusal is still this case's failure.
+            const HM_MIX: &str = "CREATE INDEX hm_mix ON item_totals ((n * 2), total)";
+            if let Err(e) = exec(&mut sc, HM_MIX).await {
+                if server_code(&e) == Some(1064) && myf_is_mariadb(&mut sc).await? {
+                    ctx.log(
+                        "the mixed expression index does not apply here: MariaDB has no \
+                         functional key parts (`CREATE INDEX hm_mix ON item_totals ((n * 2), \
+                         total)` is ERROR 1064), so no operator can hand-make the index this case \
+                         carries; it runs for real on MySQL and Percona",
+                    );
+                    return eng.stop().await;
+                }
+                return Err(e);
+            }
             // The witness is the swap the engine announced after it renamed the new table under the
             // live name ([`myf_swaps`]), never `Metrics::full_rebuilds`, which moves when a build
             // STARTS (src/engine/build.rs:209) while the old table is still the one being served.
