@@ -676,6 +676,52 @@ impl Engine {
         }
     }
 
+    /// A dedup job's hop lookups, one statement at a time on the read connection, each bounded by
+    /// that connection's cancel (see [`Engine::read_statement`]): the answers per hop and the number
+    /// of statements.
+    ///
+    /// The statements come from [`crate::exec::Dedup::hop_statements`] and their rows go back to
+    /// [`crate::exec::HopStatement::rows`] rather than being run inside `exec` on a connection the
+    /// engine hands over, because the bound and the `KILL QUERY` belong to the read session, not to
+    /// the SQL: the statement a lock on the reader holds cannot cancel itself, and only the engine
+    /// holds the id of the session it runs on. A hop whose statements answer nothing keeps its
+    /// empty entry — that is the dedup cache's verdict that the link has no partners.
+    async fn hop_lookups(
+        &mut self,
+        links: &[(crate::dedup::HopId, crate::datum::Key)],
+        chunk: usize,
+    ) -> Result<(
+        Vec<(
+            crate::dedup::HopId,
+            Vec<(crate::datum::Key, crate::dedup::Key)>,
+        )>,
+        u64,
+    )> {
+        let fresh = self.caps.fresh_snapshot;
+        let statements = self.dedup.hop_statements(links, chunk)?;
+        let mut by_hop: BTreeMap<crate::dedup::HopId, Vec<(crate::datum::Key, crate::dedup::Key)>> =
+            links.iter().map(|(h, _)| (*h, Vec::new())).collect();
+        let mut stmts = 0u64;
+        for st in statements {
+            let crate::exec::HopStatement {
+                hop,
+                links,
+                sql,
+                params,
+                n,
+            } = st;
+            let rows = self
+                .read_statement(async |c| crate::mv::exec_source(c, sql, params, fresh).await)
+                .await?;
+            by_hop
+                .entry(hop)
+                .or_default()
+                .extend(crate::exec::HopStatement::rows(&links, n, rows));
+            stmts += 1;
+        }
+        Ok((by_hop.into_iter().collect(), stmts))
+    }
+
     /// One job: its hop items answered on the source (the flush's fence covers `Chunk::high`),
     /// then its ids refreshed on every target database of the version through `refresh`, as
     /// executor (b) refreshes units.
@@ -742,12 +788,7 @@ impl Engine {
         let (mut dirty, links) = crate::exec::Dedup::to_dirty(&eplan, chunk);
         let (mut answers, mut queries, mut resolved) = (Vec::new(), 0u64, 0u64);
         if !links.is_empty() {
-            let (chunk, maria) = (self.cfg.query_chunk, self.flavor == Flavor::MariaDb);
-            match self
-                .src
-                .run(async |c| self.dedup.hop_answers(c, &links, chunk, maria).await)
-                .await
-            {
+            match self.hop_lookups(&links, self.cfg.query_chunk).await {
                 Ok((a, q)) => {
                     resolved = self.dedup.add_answers(&mut dirty, &a);
                     queries = q;
@@ -758,8 +799,28 @@ impl Engine {
                     if binlog::is_transient(&e) {
                         self.heal_src().await;
                     }
-                    warn!(view = %name, "hop queries failed: {e:#}");
+                    // Counted as the failed batch attempt it is, exactly as the `refresh` arm below
+                    // counts one: to an operator (`/stats`, `lazyview_refresh_errors_total`, the
+                    // state row) a batch whose hop lookup the read endpoint never answered is the
+                    // same event as a refresh that failed — the view is stale meanwhile and the core
+                    // is retrying with backoff. Before the read endpoint's cancel existed this arm
+                    // could only be reached by a connection fault, which heals and retries invisibly;
+                    // now it is also where a held lock on the reader surfaces, and a counter that
+                    // stays at zero there hides the stall.
                     let delay = self.dedup.backoff(def_id, true);
+                    let s = &mut self.slots[i];
+                    s.refresh_failures += 1;
+                    let n = s.refresh_failures;
+                    Metrics::add(&self.metrics.refresh_errors, 1);
+                    warn!(view = %name, attempt = n, "hop queries failed: {e:#}; retrying in {delay:?}");
+                    if n == REFRESH_ERROR_SHOWN_AFTER {
+                        let msg = format!(
+                            "hop queries failed {n} times in a row, retrying with backoff (the \
+                             table is stale meanwhile; rebuild = 1 in _lazyview re-plans the view): \
+                             {e:#}"
+                        );
+                        self.show_refresh_error(i, Some(&msg)).await;
+                    }
                     self.dedup.core.complete(
                         job.id,
                         crate::dedup::JobResult::failed(Some(Instant::now() + delay)),

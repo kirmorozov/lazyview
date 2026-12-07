@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use mysql_async::Conn;
 
 use crate::access::{self, AccessPlan, Hop, Occurrence, Path, Route, Via};
 use crate::accumulate::{UnitChunk, UnitSet, ViewDirty};
@@ -110,6 +109,62 @@ pub struct LagPolicy {
     /// replica, wrong credentials or a target DB down for hours must not be able to hold the
     /// instance's memory and its saved position for longer than this.
     pub hold_max: Duration,
+}
+
+/// One hop lookup statement of a batch, built by [`Dedup::hop_statements`] and run by the engine.
+///
+/// It carries what its rows look like as well as the SQL, so the engine runs the statement on the
+/// read connection under that connection's cancel (`Engine::read_statement`) and hands the rows back
+/// here to be read: a lookup the reader's lock holds cannot be ended from inside — the blocked
+/// session cannot run the `KILL QUERY` that would free it — so the bound has to sit with whoever
+/// holds the session's id.
+pub(crate) struct HopStatement {
+    /// The hop this statement resolves.
+    pub(crate) hop: HopId,
+    /// The links in the statement's chunk, in the order it was built from them: a labeled statement
+    /// names the index into this list in each of its rows (see [`Dedup::hop_sql`]).
+    pub(crate) links: Vec<Tuple>,
+    /// `hop.select` with the chunk's key filter.
+    pub(crate) sql: String,
+    /// The filter's parameters.
+    pub(crate) params: Vec<mysql_async::Value>,
+    /// The partner's column count: a row is `[link index,] partner columns, unit columns`.
+    pub(crate) n: usize,
+}
+
+impl HopStatement {
+    /// The (link, id) pairs of the rows one statement answered, in the statement's own order: the
+    /// chunk's links and the partner's column count, which is what the statement's shape was built
+    /// from. A row that does not have that shape is not an answer to the statement: it is dropped.
+    pub(crate) fn rows(c: &[Tuple], n: usize, rows: Vec<mysql_async::Row>) -> Vec<(Tuple, Key)> {
+        // A labeled statement (any non-integer link in the chunk) puts the link's index in the chunk
+        // first: the pair carries the item's own link bytes (`complete` groups by those).
+        let labeled = c
+            .iter()
+            .any(|l| !l.iter().all(|d| matches!(d, Datum::Int(_))));
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let vals: Vec<Datum> = row.unwrap().into_iter().map(Datum::from_value).collect();
+            let (link, rest): (Tuple, &[Datum]) = if labeled {
+                let i = match vals.first() {
+                    Some(Datum::Int(i)) if (0..c.len()).contains(&(*i as usize)) => *i as usize,
+                    _ => continue,
+                };
+                if vals.len() < 1 + n {
+                    continue;
+                }
+                (c[i].clone(), &vals[1 + n..])
+            } else {
+                if vals.len() < n {
+                    continue;
+                }
+                let (a, b) = vals.split_at(n);
+                (a.to_vec().into_boxed_slice(), b)
+            };
+            out.push((link, Key::from_parts(rest.to_vec().into_boxed_slice())));
+        }
+        out
+    }
 }
 
 /// The core and its targets, by definition id.
@@ -1008,64 +1063,40 @@ impl Dedup {
         (sql, params)
     }
 
-    /// Runs the hop statements for `links` on `conn`, at most `chunk` links per statement: the answers
-    /// (per hop, (link, id) pairs) and the number of statements.
-    pub async fn hop_answers(
+    /// The statements that resolve `links`: at most `chunk` links per statement, one statement per
+    /// chunk of one hop, in hop order.
+    ///
+    /// Building them here and running them in the engine (rather than running them here, on a
+    /// connection the caller hands in) is what lets a hop lookup carry the read endpoint's cancel:
+    /// the statement that a lock on the reader holds cannot speak for itself, so the bound and the
+    /// `KILL QUERY` live with the read session's owner, not with the SQL — see
+    /// [`crate::engine::Engine::read_statement`].
+    pub(crate) fn hop_statements(
         &self,
-        conn: &mut Conn,
         links: &[(HopId, Tuple)],
         chunk: usize,
-        fresh: bool,
-    ) -> Result<(Vec<(HopId, Vec<(Tuple, Key)>)>, u64)> {
+    ) -> Result<Vec<HopStatement>> {
         let mut by_hop: std::collections::BTreeMap<HopId, Vec<Tuple>> = Default::default();
         for (h, l) in links {
             by_hop.entry(*h).or_default().push(l.clone());
         }
         let mut out = Vec::with_capacity(by_hop.len());
-        let mut stmts = 0u64;
         for (h, ls) in by_hop {
             let (_, hop) = self
                 .hop(h)
                 .ok_or_else(|| anyhow::anyhow!("hop {:?} is gone", h))?;
-            let n = hop.partner.len();
-            let mut answers = Vec::new();
             for c in ls.chunks(chunk.max(1)) {
                 let (sql, params) = Self::hop_sql(hop, c);
-                let labeled = c
-                    .iter()
-                    .any(|l| !l.iter().all(|d| matches!(d, Datum::Int(_))));
-                for row in
-                    crate::mv::exec_source::<mysql_async::Row>(conn, sql, params, fresh).await?
-                {
-                    let vals: Vec<Datum> =
-                        row.unwrap().into_iter().map(Datum::from_value).collect();
-                    // A labeled statement puts the link's index in the chunk first: the pair
-                    // carries the item's own link bytes (`complete` groups by those).
-                    let (link, rest): (Tuple, &[Datum]) = if labeled {
-                        let i = match vals.first() {
-                            Some(Datum::Int(i)) if (0..c.len()).contains(&(*i as usize)) => {
-                                *i as usize
-                            }
-                            _ => continue,
-                        };
-                        if vals.len() < 1 + n {
-                            continue;
-                        }
-                        (c[i].clone(), &vals[1 + n..])
-                    } else {
-                        if vals.len() < n {
-                            continue;
-                        }
-                        let (a, b) = vals.split_at(n);
-                        (a.to_vec().into_boxed_slice(), b)
-                    };
-                    answers.push((link, Key::from_parts(rest.to_vec().into_boxed_slice())));
-                }
-                stmts += 1;
+                out.push(HopStatement {
+                    hop: h,
+                    links: c.to_vec(),
+                    sql,
+                    params,
+                    n: hop.partner.len(),
+                });
             }
-            out.push((h, answers));
         }
-        Ok((out, stmts))
+        Ok(out)
     }
 
     /// Adds the answers' ids to `dirty` (the full id → units, a partial set's positions → its partial

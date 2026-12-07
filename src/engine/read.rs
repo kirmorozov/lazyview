@@ -256,46 +256,42 @@ impl Engine {
         }
     }
 
-    /// One lookup statement of a flush, on the read connection, bounded by a cancel.
+    /// One statement of a batch on the read connection, bounded by a cancel.
     ///
     /// The guard the read session carries (`group_replication_consistency = 'BEFORE'`,
     /// `wsrep_sync_wait = 1`) has **no server-side timeout of its own** (read-plan ruling 2): a
     /// statement that blocks there — the secondary's applier stalled behind a lock, a row held by
-    /// a DDL — blocks the flush forever. The batch's GTID wait is timed by the server; the
-    /// statements that run *after* it are bounded here: the operator's lag bound plus
+    /// a DDL — blocks the flush forever. The batch's GTID wait is timed by the server; every
+    /// statement that runs *after* it is bounded here: the operator's lag bound plus
     /// [`READ_KILL_ALLOWANCE_MS`] for the cancel itself, then `KILL QUERY` on the read server and
     /// the §5 error back (endpoint, the bound, the operator's path). The view keeps serving its
     /// current state; never a stale answer, never a rebuild.
     ///
+    /// The bound is on the *statement*, so it covers whatever the statement is: a lookup of the
+    /// rows a changed key touches ([`Self::read_lookup`]) and a hop lookup the dedup cache
+    /// resolves ([`crate::exec::Dedup::hop_statements`], whose SQL this runs on the connection that
+    /// owns the session id). Both were once separate shapes, the hop read going straight to
+    /// `mv::exec_source` with no bound at all: on a reader whose table a lock held, that statement
+    /// never answered, the batch never failed, and the flush stood there with the whole instance
+    /// behind it (the read endpoint's own cancel test, red on both async lanes at first).
+    ///
     /// Without a read endpoint this is exactly `mv::exec_source` as before: the writer's own
     /// timing fallbacks stand and no timer is built (the owner's rule — no cost where nothing was
-    /// asked for). On the read endpoint the cost is one `tokio::time::timeout` per lookup
-    /// statement, a path that already builds the statement and its parameters; nothing per
-    /// binlog event.
-    pub(super) async fn read_lookup(
+    /// asked for). On the read endpoint the cost is one `tokio::time::timeout` per statement, a
+    /// path that already builds the statement and its parameters; nothing per binlog event.
+    pub(super) async fn read_statement<T>(
         &mut self,
-        sql: String,
-        params: Vec<Value>,
-    ) -> Result<Vec<mysql_async::Row>> {
-        let fresh = self.caps.fresh_snapshot;
+        what: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+    ) -> Result<T> {
         let Some(rr) = self.read_role.as_ref() else {
             // The writer, exactly as before this PR: one round trip, no timer built, nothing
             // allocated (the owner's rule — no cost where nothing was asked for).
-            return self
-                .src
-                .run(async |c| mv::exec_source(c, sql, params, fresh).await)
-                .await;
+            return self.src.run(what).await;
         };
         let (endpoint, id) = (rr.endpoint.clone(), rr.read_id);
         let deadline =
             std::time::Duration::from_millis(rr.bound_ms.saturating_add(READ_KILL_ALLOWANCE_MS));
-        match tokio::time::timeout(
-            deadline,
-            self.src
-                .run(async |c| mv::exec_source(c, sql, params, fresh).await),
-        )
-        .await
-        {
+        match tokio::time::timeout(deadline, self.src.run(what)).await {
             Ok(r) => r,
             Err(_) => {
                 // Two things the blocked statement leaves behind: the statement itself, still
@@ -321,6 +317,18 @@ impl Engine {
                 ))
             }
         }
+    }
+
+    /// One lookup statement of a flush, on the read connection, bounded by a cancel (see
+    /// [`Self::read_statement`] for the bound and what a timeout costs).
+    pub(super) async fn read_lookup(
+        &mut self,
+        sql: String,
+        params: Vec<Value>,
+    ) -> Result<Vec<mysql_async::Row>> {
+        let fresh = self.caps.fresh_snapshot;
+        self.read_statement(async |c| mv::exec_source(c, sql, params, fresh).await)
+            .await
     }
 
     /// Resolves the buffered row images to units.
