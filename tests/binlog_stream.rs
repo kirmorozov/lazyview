@@ -2027,11 +2027,14 @@ fn check_image(
     Ok(())
 }
 
-/// C-01 (#7), the guard #612 left: `decoded_rows()` reports, per value, the TABLE column ordinal it
-/// came from, and the MariaDB releases measured base-only (`source::MEASURED_BASE_ONLY`: 11.4.13
-/// and 13.0.2) are exactly where only those ordinals say what a value is — their FULL UPDATE images
-/// leave every generated column out. Until now that short image was pinned for a real server only
-/// on its BEFORE side; this asserts the AFTER one, per value, against the server's own catalog:
+/// C-01 (#7), the guard #612 left: `decoded_rows()` reports, per value, the TABLE column ordinal
+/// it came from, and the MariaDB releases measured base-only (`source::MEASURED_BASE_ONLY`:
+/// 11.4.13 and 13.0.2) are exactly where only those ordinals say what a value is — their FULL
+/// UPDATE images leave every generated column out, so a value's index within the image names
+/// nothing. The fact suite that measures those releases stops at `position=unknown(subset image)`
+/// for exactly that reason, and the only place a short image's per-value ordinals were asserted at
+/// all was the synthetic before-image event of `src/binlog/tests.rs`. This pins the AFTER image of
+/// a real server, per value, against the server's own catalog:
 /// on such a release the after image of `UPDATE … SET a = 7, t = 'upd'` carries the four real
 /// columns at table ordinals `[0, 1, 3, 5]` — `v` VIRTUAL and `s` STORED gone, and every value
 /// still the catalog's own for its ordinal — while the full-image case for contrast holds on the
@@ -2133,7 +2136,7 @@ async fn stream_update_after_image_of_a_generated_table_skips_them_by_ordinal() 
                             "timed out waiting for the marker of {s} (insert {got_insert}, \
                              update {got_update})"
                         )
-                    })?
+                    })??
                     .ok_or_else(|| anyhow!("the stream closed before the marker of {s}"))?;
                 match item {
                     Item::TableMap {
