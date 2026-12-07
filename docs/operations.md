@@ -307,7 +307,10 @@ the materialized table — the latter is the fallback that costs a whole-view re
 Per connection pool of concurrent refreshes, labelled
 `{pool="read|write", endpoint="source|<target>"}`: `lazyview_supervisor_limit`, `_max` (pool
 size), `_inflight`, `_peak_inflight` and `_queued` (ops waiting for a permit).
-`lazyview_inflight_rows`: rows read from the sources and not yet written to every target.
+`lazyview_inflight_rows`: rows read from the sources and not yet written to every target. It is the
+refresh supervisor's admission-budget counter itself, read when `/metrics` is scraped, so it is
+zero whenever no refresh holds rows (#599: it used to be a second value, mirrored from the budget
+by a plain store, and a lost race could leave it stuck above zero on an idle engine).
 
 Gauges:
 
