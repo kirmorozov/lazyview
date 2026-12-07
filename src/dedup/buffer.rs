@@ -349,11 +349,14 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
 
     /// A transaction that marked ids here ended at `end` (the newest release).
     pub fn released(&mut self, end: &P) {
-        if self.high.as_ref().is_none_or(|h| end > h) {
-            // cost: a `P` per target with pending ids at a boundary (`Core::ended` calls this once
-            // per touched target per event); at lazyview's instantiation that is the log-file
-            // name. The buffer owns its newest release, so it cannot borrow it.
-            self.high = Some(end.clone());
+        match &mut self.high {
+            // cost: `clone_from`, which reuses the held `P`'s buffers where `P` implements it
+            // (lazyview's `binlog::Position` does): a touched target's later boundaries in the same
+            // window allocate nothing.
+            Some(h) if end > h => h.clone_from(end),
+            Some(_) => {}
+            // the first release of a window: one `P`
+            None => self.high = Some(end.clone()),
         }
     }
 

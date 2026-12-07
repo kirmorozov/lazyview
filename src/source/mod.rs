@@ -41,10 +41,27 @@ pub use maria::{dump_state_covers, dump_state_unnamed};
 /// the engine and the metadata tables hold is [`Cursor`], which says nothing about files.
 ///
 /// Embedder seam: the fields, `Ord` and `Display` are read from outside this crate.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Position {
     pub file: String,
     pub pos: u64,
+}
+
+/// `clone_from` reuses the file name's buffer: the boundaries a reader and the dedup core move
+/// forward once per transaction then allocate nothing (a derived `Clone` would allocate a new
+/// `String` every time).
+impl Clone for Position {
+    fn clone(&self) -> Self {
+        Position {
+            file: self.file.clone(),
+            pos: self.pos,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.file.clone_from(&source.file);
+        self.pos = source.pos;
+    }
 }
 
 impl PartialOrd for Position {

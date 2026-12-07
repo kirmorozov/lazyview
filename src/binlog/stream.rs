@@ -1104,7 +1104,8 @@ impl Tracker {
     /// could point into the middle of an event.
     fn boundary_here(&mut self) -> Position {
         if self.pos_exact {
-            self.boundary = self.pos.clone();
+            // reuses the boundary's file-name buffer: one allocation per boundary, the item's
+            self.boundary.clone_from(&self.pos);
         }
         self.boundary.clone()
     }

@@ -885,16 +885,18 @@ impl Dedup {
     }
 
     /// A transaction boundary at `at`: the core's, and the restart gaps that end there.
-    pub fn boundary(&mut self, at: &Position, now: Instant) {
-        self.core.commit(at.clone(), true, now);
+    /// Takes the boundary by value: the core keeps it (it becomes the stage's boundary), so the
+    /// caller's position is moved in rather than copied once per transaction.
+    pub fn boundary(&mut self, at: Position, now: Instant) {
         for (id, until) in &self.gaps {
             if let Some(t) = self.entries.get(id).map(|e| e.target) {
                 if let Some(c) = self.core.cache_mut(t, 0) {
-                    c.gap = at < until;
+                    c.gap = &at < until;
                 }
             }
         }
-        self.gaps.retain(|_, until| at < until);
+        self.gaps.retain(|_, until| &at < until);
+        self.core.commit(at, true, now);
     }
 
     pub fn pinned(&self, def_id: u64) -> Option<Position> {
@@ -1413,7 +1415,7 @@ mod tests {
     /// (everything done).
     fn drain(d: &mut Dedup, t: TargetId) {
         for _ in 0..64 {
-            d.boundary(&pos(9), Instant::now());
+            d.boundary(pos(9), Instant::now());
             let jobs = d.core.due(Instant::now());
             if jobs.is_empty() {
                 assert_eq!(d.core.pending(t), 0, "still queued");

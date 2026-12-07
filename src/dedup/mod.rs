@@ -850,18 +850,25 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                 tg.touched = false;
             }
         }
-        let boundary = self.stage.boundary().clone();
-        let (start, keep): (Vec<usize>, Vec<usize>) = self.starting.drain(..).partition(|&s| {
-            self.targets[s]
-                .as_ref()
-                .is_some_and(|tg| tg.spec.start <= boundary)
-        });
-        for s in start {
-            if let Some(tg) = self.targets[s].as_mut() {
-                tg.started = true;
-            }
+        // Targets waiting for their start position: none, once every target started — then this
+        // costs one emptiness test, and the boundary is never copied (disjoint field borrows).
+        if !self.starting.is_empty() {
+            let Self {
+                stage,
+                starting,
+                targets,
+                ..
+            } = self;
+            let boundary = stage.boundary();
+            starting.retain(|&s| match targets[s].as_mut() {
+                Some(tg) if tg.spec.start <= *boundary => {
+                    tg.started = true;
+                    false
+                }
+                // not there yet, or gone (remove_target drops it from the list): kept, as before
+                _ => true,
+            });
         }
-        self.starting = keep;
         for (xid, origin) in self.stage.unpin_older(now, self.cfg.max_prepared_age) {
             self.events.push(CoreEvent::PrepareTooOld { xid, origin });
         }

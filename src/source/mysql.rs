@@ -344,24 +344,40 @@ pub(crate) fn status_statements(major: u16, minor: u16) -> [&'static str; 2] {
     }
 }
 
+/// The canonical text of a 16-byte server uuid. The stream's GTID text writes it in place
+/// ([`mysql_gtid`]); this standalone form is what the tests pin it with.
+#[cfg(test)]
 pub(crate) fn format_uuid(b: &[u8; 16]) -> String {
     let mut s = String::with_capacity(36);
+    push_uuid(&mut s, b);
+    s
+}
+
+/// Appends the canonical text of `b` (`8-4-4-4-12` lowercase hex) to `s`.
+fn push_uuid(s: &mut String, b: &[u8; 16]) {
     for (i, x) in b.iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) {
             s.push('-');
         }
         let _ = write!(s, "{x:02x}");
     }
-    s
 }
 
 /// The GTID text of a MySQL/Percona `GtidEvent`: `uuid:gno` (`uuid:tag:gno` for tagged GTIDs).
+/// One allocation per transaction: the text is written into one buffer sized for it.
 pub(crate) fn mysql_gtid(ge: &GtidEvent) -> String {
-    let uuid = format_uuid(&ge.sid());
+    // uuid (36), two colons, a u64 (at most 20 digits) and a tag (at most 32 characters)
+    let mut s = String::with_capacity(36 + 2 + 20 + 32);
+    push_uuid(&mut s, &ge.sid());
     match ge.tag() {
-        Some(tag) => format!("{uuid}:{tag}:{}", ge.gno()),
-        None => format!("{uuid}:{}", ge.gno()),
+        Some(tag) => {
+            let _ = write!(s, ":{tag}:{}", ge.gno());
+        }
+        None => {
+            let _ = write!(s, ":{}", ge.gno());
+        }
     }
+    s
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,31 +396,42 @@ pub(crate) enum QueryKind {
 /// Classify the MySQL-family QUERY-event statement text (XA in the stream is MySQL-shaped;
 /// MariaDB marks XA on its GTID event instead).
 pub(crate) fn classify_query(q: &str) -> QueryKind {
+    // Keywords are compared in place, case-insensitively: a `BEGIN` opens every transaction, so
+    // this runs once per transaction and must not copy the words to upper-case them.
+    let is = |w: &str, k: &str| w.eq_ignore_ascii_case(k);
     let t = q.trim_start();
     let (first, rest) = split_word(t);
-    let first = first.to_ascii_uppercase();
     let (second, rest2) = split_word(rest);
-    let second = second.to_ascii_uppercase();
-    match (first.as_str(), second.as_str()) {
-        ("BEGIN", _) | ("SAVEPOINT", _) | ("ROLLBACK", "TO") => QueryKind::InTxn,
-        ("COMMIT", _) | ("ROLLBACK", _) => QueryKind::TxnEnd,
-        ("XA", "START" | "BEGIN") => QueryKind::XaStart(xid_from_sql(rest2).0),
-        ("XA", "END") => QueryKind::InTxn,
-        ("XA", "PREPARE") => QueryKind::XaPrepare(xid_from_sql(rest2).0),
-        ("XA", "COMMIT") => {
-            let (xid, tail) = xid_from_sql(rest2);
-            let tail = tail
-                .split_ascii_whitespace()
-                .map(str::to_ascii_uppercase)
-                .collect::<Vec<_>>();
-            if tail.first().map(String::as_str) == Some("ONE") {
-                QueryKind::TxnEnd
-            } else {
-                QueryKind::XaEnd(xid, true)
-            }
+    if is(first, "BEGIN") || is(first, "SAVEPOINT") || (is(first, "ROLLBACK") && is(second, "TO")) {
+        return QueryKind::InTxn;
+    }
+    if is(first, "COMMIT") || is(first, "ROLLBACK") {
+        return QueryKind::TxnEnd;
+    }
+    if !is(first, "XA") {
+        return QueryKind::Statement;
+    }
+    if is(second, "START") || is(second, "BEGIN") {
+        QueryKind::XaStart(xid_from_sql(rest2).0)
+    } else if is(second, "END") {
+        QueryKind::InTxn
+    } else if is(second, "PREPARE") {
+        QueryKind::XaPrepare(xid_from_sql(rest2).0)
+    } else if is(second, "COMMIT") {
+        let (xid, tail) = xid_from_sql(rest2);
+        if tail
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|w| is(w, "ONE"))
+        {
+            QueryKind::TxnEnd
+        } else {
+            QueryKind::XaEnd(xid, true)
         }
-        ("XA", "ROLLBACK") => QueryKind::XaEnd(xid_from_sql(rest2).0, false),
-        _ => QueryKind::Statement,
+    } else if is(second, "ROLLBACK") {
+        QueryKind::XaEnd(xid_from_sql(rest2).0, false)
+    } else {
+        QueryKind::Statement
     }
 }
 

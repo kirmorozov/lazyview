@@ -1716,7 +1716,7 @@ impl Engine {
                         self.end_txn(pos);
                     }
                     None if commit => {
-                        let before = self.end_txn(pos);
+                        let before = self.end_txn(pos).to_position();
                         // Its prepared body is one the consumed set cannot name (this run never
                         // read it): the stream anchors on file and position from here (a GTID
                         // dump on that set would re-send the body on every connect).
@@ -1790,7 +1790,7 @@ impl Engine {
             }
             Item::Statement { schema, query, pos } => {
                 self.note_statement_dml(&schema, &query, &pos);
-                let before = self.end_txn(pos);
+                let before = self.end_txn(pos).to_position();
                 self.txn_foreign = false;
                 self.persist_needed = true;
                 let effects = crate::ddl::statement_effects(&query, &schema);
@@ -1842,7 +1842,7 @@ impl Engine {
                     && Cursor::from_position(self.flavor, p) > self.boundary
                 {
                     self.boundary = Cursor::from_position(self.flavor, p);
-                    self.dedup.boundary(p, Instant::now());
+                    self.dedup.boundary(p.clone(), Instant::now());
                     self.persist_needed = true;
                     self.after_boundary();
                 }
@@ -1906,9 +1906,10 @@ impl Engine {
         );
     }
 
-    /// A transaction boundary at `pos`; returns the previous one. TABLE_MAP ids are re-sent
-    /// for every transaction, so they are forgotten here.
-    pub(super) fn end_txn(&mut self, pos: Position) -> Position {
+    /// A transaction boundary at `pos`; returns the previous one (a cursor: the commit arm drops
+    /// it, so no position is copied out for nothing). TABLE_MAP ids are re-sent for every
+    /// transaction, so they are forgotten here.
+    pub(super) fn end_txn(&mut self, pos: Position) -> Cursor {
         self.in_txn = false;
         // The commit arrived: the whole transaction was read (the stream is sequential), so
         // its number joins the consumed set — once per transaction, the in-place fast path of
@@ -1927,9 +1928,9 @@ impl Engine {
         }
         self.in_xa_txn = false;
         self.table_ids.clear();
-        self.dedup.boundary(&pos, Instant::now());
-        std::mem::replace(&mut self.boundary, Cursor::from_position(self.flavor, &pos))
-            .to_position()
+        let next = Cursor::from_position(self.flavor, &pos);
+        self.dedup.boundary(pos, Instant::now());
+        std::mem::replace(&mut self.boundary, next)
     }
 
     /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
