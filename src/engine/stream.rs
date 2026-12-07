@@ -1197,6 +1197,10 @@ impl Engine {
                     self.executed_dirty = true;
                     self.gtid_seed_hiw = Some(hiw);
                 }
+                // The row still names the purged cursor and the set that went with it: owed until a
+                // save writes the re-anchored pair (`persist_position` no longer reopens for a set
+                // that merely changed, #587), and this arms the save's deadline as well.
+                self.set_pending = true;
                 let ids: Vec<u64> = self.slots.iter().map(|s| s.def_id).collect();
                 for id in ids {
                     self.schedule_replan(id, false, false);
