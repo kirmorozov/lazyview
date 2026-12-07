@@ -8,7 +8,7 @@ use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Posit
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
-    hand_kept_keys, hand_rebuild_to_build, holds_at_read, kept_after_no_target_round,
+    hand_kept_keys, hand_rebuild_to_build, holds_at_read, kept_after_no_target_round, lower_since,
     owe_excluded_target, since_after_round, stale_from,
 };
 use crate::engine::startup::run;
@@ -128,7 +128,25 @@ impl Engine {
     /// A build or swap of `next` failed: keep the live version serving and maintained, and
     /// retry the build with backoff (so a short target/DB outage never freezes a view forever).
     /// The retry is the re-plan: nothing else may start a rebuild of this view before it.
-    pub(super) async fn next_failed(&mut self, i: usize, n: Next, e: anyhow::Error) {
+    pub(super) async fn next_failed(&mut self, i: usize, mut n: Next, e: anyhow::Error) {
+        // A version whose apply task holds its buffer (N-03) cannot hand that buffer back from
+        // here: the task owns it until it reports, and it is not the engine's to wait for. What
+        // keeps the rule "a buffered change is never simply dropped" is the build that replaces
+        // this version: it reads the view from the source at a position at or after every change
+        // that buffer held, which is the argument `apply_build_report` makes for an abandoned
+        // build's buffer, asked here as an explicit rebuild. The task goes with the version:
+        // its handle is aborted (a report that comes anyway finds no version, and the
+        // `late_build_reports` counter is where that is seen), and the shadow it was writing is
+        // dropped with the rest.
+        // The position of what the task held comes back with the rebuild that stands for it
+        // (`Catch::since`): `n.since` is only the position of what arrived while it ran.
+        if n.buffering {
+            n.task.abort();
+            n.dirty.rebuild = true;
+            if let Some(c) = n.catch.take() {
+                lower_since(&mut n.since, c.since);
+            }
+        }
         for t in &n.targets {
             if !n.swapped.contains(t) {
                 self.drop_shadow(t, &n.name).await;
@@ -192,7 +210,7 @@ impl Engine {
         // so its lagging targets are retried here, ahead of the healthy writes. The supervised
         // flush runs the same retries beside those writes instead (`refresh_all_live`). A swap
         // in progress keeps its changes (see `live_begin`), and with them its retries.
-        if !self.slots[i].next.as_ref().is_some_and(|n| n.swapping) {
+        if !self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
             self.retry_lag(i).await;
         }
         let Some(mut st) = self.live_begin(i).await else {
@@ -228,7 +246,7 @@ impl Engine {
     /// None: nothing to refresh now.
     pub(super) async fn live_begin(&mut self, i: usize) -> Option<LiveRefresh> {
         // A routine rebuild is being swapped in: changes wait for it (see `finish_next`).
-        if self.slots[i].next.as_ref().is_some_and(|n| n.swapping) {
+        if self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
             return None;
         }
         let def_id = self.slots[i].def_id;

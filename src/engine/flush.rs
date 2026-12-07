@@ -723,7 +723,7 @@ impl Engine {
         // The version must still be live and not mid-swap (executor (a) never re-plans, F9 b).
         if !taken
             && (!self.slots[i].live.as_ref().is_some_and(|l| !l.frozen)
-                || self.slots[i].next.as_ref().is_some_and(|n| n.swapping))
+                || self.slots[i].next.as_ref().is_some_and(|n| n.parked()))
         {
             fail_early(self, job.id);
             return;

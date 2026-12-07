@@ -182,6 +182,21 @@ counters!(
     // flight can be named by such a report (#429). One count per report; `on_build_done` says it at
     // debug, and the soak's no-WARN oracle is what an operator compares this counter with.
     late_build_reports,
+    // Times the engine's own query session (the one the reads, the lookups and the state rows
+    // ride) was replaced by a fresh one after a fault: `Engine::heal_src`, which a transient
+    // source error in a refresh or in a catch-up earns. Rare by design: the binlog stream
+    // reconnects on its own (`stream_reconnect_*`), and this link is healed only where a batch
+    // found it gone. A rate here with no failover in the operator's log means the source endpoint
+    // is answering and dropping.
+    src_heals,
+    // Times the catch-up of a version asked its own SHADOW table of one target while that table
+    // stood inside a resumed run's replay window (#393), where the targets of one view may hold
+    // different rows: `catchup::shadow_read` refuses such a read as an internal error rather than
+    // answer from the first session that replies. Zero by construction — a shadow's name can never
+    // be a live version's (`analyze::build`'s reserved names, and `Next::parked` keeps the parked
+    // version out of the live set until its task reports) — so a non-zero value here means the
+    // promotion rules changed under that read, not that a target answered badly.
+    shadow_reads_in_window,
     // Reads of a TARGET's whole index set by the periodic reconcile of declared indexes (owner
     // ruling of 2026-12-04: the pass asks a target once per recheck period, whatever number of views
     // it holds, so this is one per target per period and NOT one per view). The counter is what the

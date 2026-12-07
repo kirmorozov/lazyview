@@ -114,6 +114,16 @@ pub(super) fn lower_pos(floor: &mut Position, p: Option<&Position>) {
     }
 }
 
+/// Lowers a buffer's oldest position `at` to `p`, or sets it when it has none: the position of a
+/// buffer merged into another one, which must never raise the position the other already holds.
+pub(super) fn lower_since(at: &mut Option<Position>, p: Option<Position>) {
+    if let Some(p) = p {
+        if at.as_ref().is_none_or(|s| p < *s) {
+            *at = Some(p);
+        }
+    }
+}
+
 /// The slots whose per-target lag bound must be asked on this housekeeping tick: one of their
 /// targets is owed keys whose retry time has come (or a `behind` flag whose retry time has come and
 /// has no entry yet — `retry_lag` turns those into entries). A version that is frozen (a source
@@ -138,7 +148,7 @@ pub(super) fn lag_retry_due(now: Instant, slots: &[Slot]) -> Vec<usize> {
             }
             // The same guard `live_begin` puts in front of its own call: a routine rebuild is being
             // swapped in, and its changes (including a behind target's kept keys) wait for it.
-            if s.next.as_ref().is_some_and(|n| n.swapping) {
+            if s.next.as_ref().is_some_and(|n| n.parked()) {
                 return None;
             }
             let due = l.lag.values().any(|g| !g.shed && g.retry_at <= now)
@@ -625,11 +635,7 @@ pub(super) fn a_build_is_coming(slots: &[Slot], def_id: u64) -> bool {
 /// ([`Engine::finish_next`]): that is the one kind of build that shows the change. Cost: one
 /// position compare per hand-off, never per binlog event.
 pub(super) fn stale_from(stale: &mut Option<Position>, since: Option<Position>) {
-    if let Some(p) = since {
-        if stale.as_ref().is_none_or(|s| p < *s) {
-            *stale = Some(p);
-        }
-    }
+    lower_since(stale, since);
 }
 
 /// [`Engine::live_end`]'s hand-off of a change the live version could not apply (its round asked
@@ -1182,7 +1188,7 @@ impl Engine {
     pub(super) fn lag_due(&mut self, i: usize, take: bool) -> Vec<LagRetry> {
         // A routine rebuild is being swapped in: its changes wait for it (see `finish_next`),
         // and with them its retries (as in `live_begin`).
-        if self.slots[i].next.as_ref().is_some_and(|n| n.swapping) {
+        if self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
             return Vec::new();
         }
         let now = Instant::now();
@@ -1817,7 +1823,7 @@ impl Engine {
             if self.slots[self.lag_held[at].0]
                 .next
                 .as_ref()
-                .is_some_and(|n| n.swapping)
+                .is_some_and(|n| n.parked())
             {
                 // A routine rebuild is swapping into that slot: its changes, and the folding
                 // of its retries, wait for it (`lag_due` holds the target for the same
@@ -1957,7 +1963,7 @@ impl Engine {
             w = now + Duration::from_millis(250);
         }
         for (si, s) in self.slots.iter().enumerate() {
-            if s.next.as_ref().is_some_and(|n| n.swapping) {
+            if s.next.as_ref().is_some_and(|n| n.parked()) {
                 continue;
             }
             if let Some(l) = s.live.as_ref().filter(|l| !l.frozen) {
@@ -2647,6 +2653,7 @@ pub(super) mod tests {
             .expect("a runtime for a build that is still running");
         let running = || rt.spawn(async { std::future::pending::<()>().await });
         let report = || Built {
+            buffered: None,
             layout: layout(),
             failed: Vec::new(),
             swapped: vec!["t1".to_string()],
