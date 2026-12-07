@@ -261,8 +261,11 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// The nightly's one test: every case of `cases()`, `ROUNDS` rounds each, one `SCALE_CORE` line
 /// per case.
 ///
-/// That line is the workflow's contract: `scripts/ci-scale-check.sh` parses it (one `key=value` per
+/// That line is the workflow's contract: `scripts/scale-check.sh` parses it (one `key=value` per
 /// token) and groups it by the shape's `key` / `n` / `views`, so those three tokens keep their names.
+/// The nightly's run step selects this test by its full name with `--exact`, and the script fails a
+/// report that is missing a shape of `all_cases()`, so a rename here fails the nightly instead of
+/// passing it with nothing measured.
 #[test]
 fn core_scale() {
     let cs = cases();
