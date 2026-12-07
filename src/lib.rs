@@ -47,3 +47,7 @@ pub(crate) mod tls;
 // keep the system allocator (src/alloc_measure.rs).
 #[cfg(test)]
 mod alloc_measure;
+// The nightly per-unique-id scaling check of the dedup core, on that same counting allocator:
+// `cfg(test)` only, and run by name by .github/workflows/nightly.yml's `scale` job.
+#[cfg(test)]
+mod scale_check;

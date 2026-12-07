@@ -56,8 +56,9 @@ unsafe impl GlobalAlloc for Counting {
 static COUNTING: Counting = Counting;
 
 /// Runs `f` on this thread, returning its value and the number of allocations this thread made
-/// while it ran (allocations of other threads are not counted).
-fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
+/// while it ran (allocations of other threads are not counted). `pub(crate)` for the one other
+/// consumer of the counter, the nightly scaling check (`src/scale_check.rs`).
+pub(crate) fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
     ALLOCS.with(|c| c.set(0));
     ON.with(|on| on.set(true));
     let out = f();
