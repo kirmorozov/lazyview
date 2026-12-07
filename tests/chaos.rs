@@ -6376,6 +6376,15 @@ fn unix_ms() -> u64 {
 /// toward `lag_bytes_held`; a version building shows in `views_building`) carry the same proof the
 /// gauge carries on-mode. The rule #581 wrote stands either way: a scrape without write pools is
 /// unmeasured, never zero, and the two arms never substitute for each other.
+///
+/// #587, its second cause: the floor claim is "the engine owes no save for anything up to the head"
+/// ([`floor_claim`]), not "the saved row reached the head". The save is itself a binlog write that
+/// lands after the position it stores, and the engine's own metadata writes arm no further save, so
+/// a holder at full rest stands one own save below the head for good; the old claim held only for a
+/// head read before that last save, which is the race the frozen scenario lost on CI. The binlog
+/// between the two is read instead: the engine's own metadata writes there leave the head covered,
+/// and any other change — another schema's too, which the engine saves past as well — is still
+/// owed until the next save reaches it.
 async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
     wait_at_rest_arm(db, a, supervisor_off_leg(), what).await
 }
@@ -6414,13 +6423,13 @@ async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) ->
         };
         // The floor claim, read fresh every step on the off arm; the on arm is #581's predicate
         // exactly and ignores it.
-        let saved_reached_head = if off_leg {
+        let floor_covers_head = if off_leg {
             let p = saved_row(db).await?.0;
             let claim = floor_claim(db, &p, &head).await?;
-            let reached = p >= head;
+            let covers = claim.covers();
             last_saved = Some(p);
             last_claim = Some(claim);
-            reached
+            covers
         } else {
             true
         };
@@ -6428,7 +6437,7 @@ async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) ->
             off_leg,
             inflight,
             now == last,
-            saved_reached_head,
+            floor_covers_head,
             s.gauge("lag_bytes_held").max(0.0).round() as u64,
             s.gauge("views_building").max(0.0).round() as u64,
         ) {
@@ -6449,7 +6458,7 @@ async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) ->
                             off_leg,
                             &s,
                             &head,
-                            last_saved.as_ref(),
+                            last_saved.as_ref().zip(last_claim.as_ref()),
                             inflight,
                             rest_rows
                         )
@@ -6469,9 +6478,9 @@ async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) ->
         ensure!(
             Instant::now() < deadline,
             "the holder came to rest {what} within {BOUND:?}: its row counters last read {now} \
-             and {why} (supervisor {}, write ops in flight on a target: {last_inflight}, saved \
-             position reached the source position: {saved_reached_head}; saved row {}, source \
-             position {head}, between them: {}); log tail:\n{}",
+             and {why} (supervisor {}, write ops in flight on a target: {last_inflight}, the \
+             saved position covers the source position: {floor_covers_head}; saved row {}, \
+             source position {head}, between them: {}); log tail:\n{}",
             if off_leg { "off" } else { "on" },
             last_saved
                 .as_ref()
@@ -6496,7 +6505,7 @@ fn rest_evidence_line(
     off_leg: bool,
     s: &Scraped,
     head: &lazyview::binlog::Position,
-    saved: Option<&lazyview::binlog::Position>,
+    floor: Option<(&lazyview::binlog::Position, &FloorClaim)>,
     inflight: Option<u64>,
     rows: u64,
 ) -> String {
@@ -6520,10 +6529,12 @@ fn rest_evidence_line(
         (
             "off",
             format!(
-                "the floor claim: saved row {} >= head {} (read fresh every poll), and the holders \
-                 of the floor read lag_bytes_held={held}, views_building={building}",
-                saved.map_or_else(|| "<unread>".to_string(), pos),
+                "the floor claim: saved row {}, head {}, between them {} (read fresh every poll), \
+                 and the holders of the floor read lag_bytes_held={held}, \
+                 views_building={building}",
+                floor.map_or_else(|| "<unread>".to_string(), |(p, _)| pos(p)),
                 pos(head),
+                floor.map_or_else(|| "<unread>".to_string(), |(_, c)| c.to_string()),
             ),
         )
     } else {
@@ -6588,12 +6599,14 @@ enum RestStep {
 /// only reads (`src/engine/sweep.rs:141`). The one window invisible to *both* arms is a routine
 /// full-mode rebuild: `build_task` holds no write permit even when the supervisor runs
 /// (`src/engine/build.rs:175`), so the gauge is blind to it too — equal strength, and none of the
-/// scenario's `CHAOS_VIEWS` is a full-mode view.
+/// scenario's `CHAOS_VIEWS` is a full-mode view. `floor_covers_head` is [`FloorClaim::covers`]:
+/// the floor covers the head when the saved row reached it or every change between the two is one
+/// of the engine's own metadata writes, which by design arm no save of their own (#587).
 fn rest_step(
     off_leg: bool,
     inflight: Option<u64>,
     rows_still: bool,
-    saved_reached_head: bool,
+    floor_covers_head: bool,
     lag_bytes_held: u64,
     views_building: u64,
 ) -> RestStep {
@@ -6606,10 +6619,10 @@ fn rest_step(
         }
         if !rows_still {
             RestStep::Waiting("its row counters moved")
-        } else if !saved_reached_head {
+        } else if !floor_covers_head {
             RestStep::Waiting(
-                "the saved position (the delivery floor) has not reached the source position, so \
-                 the engine still owes a write of this run",
+                "the saved position (the delivery floor) is below a change the source logged \
+                 before the source position, so the engine still owes a write of this run",
             )
         } else if lag_bytes_held > 0 {
             RestStep::Waiting(

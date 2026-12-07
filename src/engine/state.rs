@@ -668,12 +668,23 @@ impl Engine {
         // Nothing has anything to store: the position the row holds did not move since the last time
         // the reader was allowed to claim it (`persist_needed`, so a run that read nothing of its own
         // writes nothing), the cursor column already carries the set this run has (`set_pending`,
-        // cleared by the save that wrote it), and the consumed set has not grown since
-        // (`executed_dirty`, the one thing that can make the row's cursor wrong without moving the
-        // position). Look again one interval later (the flush deadline is `last_persist` + interval;
-        // leaving it in the past would spin the loop).
+        // cleared by the save that wrote it, and armed by the re-anchor that replaces the set), and
+        // no seed waits for the stream to pass its high-water mark (`gtid_seed_hiw`: the save that
+        // passes it is the one that attaches the set). Look again one interval later (the flush
+        // deadline is `last_persist` + interval; leaving it in the past would spin the loop).
+        //
+        // The set growing is not on this list (#587). Every transaction the reader consumes grows
+        // it, this engine's own saves included — on a GTID source the save is itself a transaction —
+        // and every other transaction already arms `persist_needed` (`txn_foreign`). Asked here, the
+        // own save's number reopened the gate at the next flush, so the row was written again to
+        // record the save before it: on an idle source one `_lazyview_status` write per flush,
+        // forever, which `txn_foreign` exists to prevent — and the recheck of declared indexes wakes
+        // the flush of every live view each period (#585). The row such a save leaves is the pair it
+        // stored, a position and the set that belongs to it; a resume from it re-reads the own save
+        // and nothing else. `executed_dirty` stays what it is everywhere else: the render cache's
+        // flag, so the next save that goes renders the whole set.
         let position_moved = self.persist_needed && pos != self.persisted_at;
-        if !force && !position_moved && !self.set_pending && !self.executed_dirty {
+        if !force && !position_moved && !self.set_pending && self.gtid_seed_hiw.is_none() {
             self.last_persist = Instant::now();
             return Ok(());
         }
