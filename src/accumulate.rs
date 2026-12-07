@@ -1728,7 +1728,7 @@ fn feed_mapped_cascade(
     // is the pin: it is what the chaos scenario's fifth view caught, the view's rows missing after
     // `UPDATE entities SET id = 40`.)
     if let Some(old) = old_for_gap {
-        if c.name_cols.is_some() && new.is_none() {
+        if budget_gap_can_name(c, new.as_ref()) {
             dirty.name_cascade(ci, old);
         } else {
             dirty.mark_all_gap(plan);
@@ -2131,6 +2131,16 @@ fn cache_child(dirty: &mut ViewDirty, ci: usize, old: Option<Key>, new: Option<(
 /// The bucket is sized before the call because `Cache::parent` returns the old images and consumes
 /// the bucket; one O(bucket) pass beside the one `Cache::parent` itself pays.
 ///
+/// Under R-8 this site is deliberately NOT pot-gated, and the reason is that it never brings a row
+/// INTO the map: it re-prices rows [`cache_child`] already admitted (a key update changes their FK)
+/// or lets their bytes go (the delete branch). The record has to stay equal to what the map holds,
+/// and a refusal here would leave rows in the map that the counter does not count — the one failure
+/// that makes the bound stop binding (`cascade_budget_counter_is_the_maps_own_bytes`), while the
+/// gauge every later keep is measured against went on reporting room. Growth therefore has exactly
+/// one door, the keep in [`cache_child`], and the parent side cannot widen it: a bucket exists only
+/// for a parent the kept children point at, so what it can hold is bounded by the keeps the pot
+/// already gates.
+///
 /// What this step is NOT allowed to do is pay for what happens LATER. A SET NULL's rows do leave
 /// the map, one step later and by another door: [`expand`] replays the change as the child's own
 /// row event, `feed_map_with_image` drops a row whose FK became NULL (a row no parent change can
@@ -2203,6 +2213,29 @@ fn cache_parent(
 /// sit under a real `new`, and [`kept_under_new`] reads them from there.
 fn children_vanish(new: Option<&Key>) -> bool {
     new.is_none_or(|n| n.iter().all(Datum::is_null))
+}
+
+/// The budget-gap arm's ONE question, asked identically by the two sites that answer it: the live
+/// parent change in [`feed_mapped_cascade`] and the seeding-log replay in [`drain`], whose comment
+/// says it copies that arm and which had drifted from it (a replayed key move paid the naming read
+/// the live arm refuses, and refused to refresh). Is the bounded read of the materialized table the
+/// COMPLETE answer for this parent change?
+///
+/// Only a CASCADE delete is (`new` is `None`, the only way it is): the children are then gone from
+/// the source (the server deleted them) and from the materialized table (which is behind), so the
+/// target's own rows under `old` are exactly the set the refresh must drop, and there is no other
+/// side to name. Whatever else reaches this arm — a CASCADE key update, or a SET NULL / SET DEFAULT
+/// that re-keys the children under NULL — MOVES them onto units the target has never seen, and a
+/// read of the target under the OLD key cannot name a row that is not in it yet; the map is what
+/// normally answers the new side, and a budget-latched route is precisely the map that has been
+/// stopped from vouching for its rows. Those pay the whole-view refresh, which reads both sides.
+///
+/// Deliberately NARROWER than [`children_vanish`], which the marks arms ask instead: that one wants
+/// to know whether a lookup can still NAME the children (a SET NULL's all-NULL `new` qualifies,
+/// since no parent change will ever name them by it), while this one wants to know whether a read of
+/// the TARGET suffices — and a SET NULL's new side is rows the target has never had.
+fn budget_gap_can_name(c: &CascadeRoute, new: Option<&Key>) -> bool {
+    c.name_cols.is_some() && new.is_none()
 }
 
 /// The kept rows of route `ci` under the parent's NEW key `new`, as [`expand`] wants them: clones
@@ -2508,16 +2541,21 @@ pub fn drain(plan: &ViewPlan, dirty: &mut ViewDirty, log: Vec<cascade::Logged>) 
                 if !moved.is_empty() {
                     expand(plan, route, moved, new.as_ref(), dirty);
                 }
-                // The budget-gap answer, as in `feed_mapped_cascade`: a route whose kept rows the
-                // byte budget stopped cannot name every child this parent change moved, so the
-                // units the map is missing stand for the name read or the whole-view refresh.
+                // The budget-gap answer, the SAME question as `feed_mapped_cascade`'s arm (one
+                // predicate, [`budget_gap_can_name`], so the two cannot drift again): a route whose
+                // kept rows the byte budget stopped cannot name every child this parent change
+                // moved, so the units the map is missing stand for the name read or the whole-view
+                // refresh — and only a delete may take the name read, because a replayed key move or
+                // SET NULL moves the children onto units the target has never seen. This is the arm
+                // a refused install (`src/engine/build.rs`) leaves every route in, just before the
+                // seeding log is replayed here.
                 if dirty
                     .cascade_budget_gap
                     .get(route)
                     .copied()
                     .unwrap_or(false)
                 {
-                    if c.name_cols.is_some() {
+                    if budget_gap_can_name(c, new.as_ref()) {
                         dirty.name_cascade(route, old.clone());
                     } else {
                         dirty.mark_all_gap(plan);
@@ -5917,6 +5955,98 @@ mod tests {
             "and the expensive arm stayed out of it: {d:?}"
         );
         assert!(!d.all, "no whole-view read for a delete: {d:?}");
+    }
+
+    /// The replay path's copy of that arm, which the review found had drifted from it: it asked
+    /// `name_cols.is_some()` alone, so a REPLAYED key move or SET NULL paid the naming read the live
+    /// arm refuses and left the view short of the moved rows. Same three shapes, driven through
+    /// [`drain`] on a route latched as a budget gap. This arm is the one a version answers every key
+    /// move in its seeding log with, and R-8 made it the common case: a refused install latches
+    /// EVERY route immediately before this replay (`src/engine/build.rs`). The cache is left empty on
+    /// purpose — with no bucket under `old`, `cache_parent` returns `None`, the marks arms stay out
+    /// of it, and what is observed is this arm's decision alone.
+    #[test]
+    fn drain_replays_a_parent_change_on_a_budget_gapped_nameable_route_the_same_way() {
+        let p = name_plan();
+        let ci = name_route(&p);
+        assert!(
+            p.cascades[ci].name_cols.is_some(),
+            "the route is nameable: this is the arm that would otherwise name it"
+        );
+        let _guard = CascadeBudgetGuard::unbounded();
+
+        // A CASCADE key update (the log's `new` is the parent's new key) and a SET NULL / SET
+        // DEFAULT (its `new` is all NULLs): both MOVE the children onto units the target has never
+        // seen, so the bounded read cannot be the whole answer and the refresh must stand.
+        let moves: [(&str, Option<Key>); 2] = [
+            ("a CASCADE key update", Some(vec![Datum::Int(11)].into())),
+            ("a SET NULL", Some(vec![Datum::Null].into())),
+        ];
+        for (what, new) in moves {
+            let mut d = ViewDirty::for_aliases(p.aliases.len());
+            note_cascade_over_budget(&mut d, ci);
+            let ev = d.cascade_budget_events;
+            drain(
+                &p,
+                &mut d,
+                vec![cascade::Logged::Parent {
+                    route: ci,
+                    old: vec![Datum::Int(10)].into(),
+                    new,
+                }],
+            );
+            assert!(
+                d.name_pending.is_empty(),
+                "drain, {what}: naming a MOVE reads the target for rows it cannot have: {d:?}"
+            );
+            assert!(
+                d.all && !d.rebuild,
+                "drain, {what}: the in-place whole-view refresh answers it — a refresh, never a \
+                 rebuild (the owner rule): {d:?}"
+            );
+            assert_eq!(
+                d.gap_mark_all, 1,
+                "drain, {what}: exactly one whole-view read stood for the window: {d:?}"
+            );
+            assert_eq!(
+                d.cascade_budget_events,
+                ev + 1,
+                "drain, {what}: the decision is counted, whichever arm answered it"
+            );
+        }
+
+        // A CASCADE delete: the children are gone from the source (the server deleted them) and from
+        // the target, so the target's own rows under the old key ARE the whole answer, and the cheap
+        // arm still runs where it is complete.
+        let mut d = ViewDirty::for_aliases(p.aliases.len());
+        note_cascade_over_budget(&mut d, ci);
+        let ev = d.cascade_budget_events;
+        drain(
+            &p,
+            &mut d,
+            vec![cascade::Logged::Parent {
+                route: ci,
+                old: vec![Datum::Int(10)].into(),
+                new: None,
+            }],
+        );
+        assert_eq!(
+            d.name_pending.len(),
+            1,
+            "drain, a delete: the vanished children are named by the bounded read: {d:?}"
+        );
+        let (route, old) = &d.name_pending[0];
+        assert_eq!(*route, ci, "the latched route answers for itself: {d:?}");
+        assert_eq!(old.len(), 1, "one FK column: {d:?}");
+        assert!(
+            !d.all,
+            "drain, a delete: no whole-view read where the bounded one is complete: {d:?}"
+        );
+        assert_eq!(
+            d.cascade_budget_events,
+            ev + 1,
+            "drain, a delete: the decision is counted, as the live arm counts it"
+        );
     }
 
     /// A cascade child grouped BY its FK (the `wc_notes_by_set` shape: `sets_notes` under a

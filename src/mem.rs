@@ -219,7 +219,7 @@ pub struct MemoryBudget {
     /// once it is full, and `lazyview_budget_decisions_total{kind="cascade"}` rises as views are
     /// turned away). The arithmetic — one pot, and why no view count scales it — is pinned by
     /// `the_committed_shares_fit_the_total` and
-    /// `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` below, and the bound itself by
+    /// `the_cascade_budget_is_one_process_wide_pot_and_is_priced` below, and the bound itself by
     /// `accumulate::tests` and `chaos_cascade_budget_bounds_and_repairs`, so a change to any factor is
     /// a decision and not a drift.
     pub cascade_hold_bytes: usize,
@@ -256,7 +256,7 @@ impl MemoryBudget {
         // hold (no hold's owner spends these bytes, which is what makes `lag_build_hold_bytes` a
         // sub-share rather than an extra term). The module docs price the one pot and say what bounds
         // it and what bounds none of the view counts drawing on it;
-        // `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` is the test of it.
+        // `the_cascade_budget_is_one_process_wide_pot_and_is_priced` is the test of it.
         let cascade = (hold / 2).max(MIN_BYTES);
         let as_usize = |b: u64| b.min(usize::MAX as u64) as usize;
         Self {
@@ -550,7 +550,7 @@ mod tests {
     /// rule `accumulate::cache_child` uses), so restoring the per-version multiplier, or letting the
     /// gauge drift above the pot, fails here rather than in an operator's OOM.
     #[test]
-    fn the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced() {
+    fn the_cascade_budget_is_one_process_wide_pot_and_is_priced() {
         // The pot is half a hold (`U / 8`) on every total, and less than a hold's `U / 4`: one shared
         // pot, not a fifth process hold.
         for (total_mib, pot_mib) in [(1152u64, 128u64), (4224, 512)] {

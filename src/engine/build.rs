@@ -3031,6 +3031,9 @@ pub(super) mod tests {
                     swapped: swapped.into_iter().map(str::to_string).collect(),
                     lock_wait: Vec::new(),
                     cache: cascade::Cache::default(),
+                    // The cache is empty here, so no cascade route had to skip a row for the byte
+                    // budget: nothing for the install site to latch.
+                    seed_gap: Vec::new(),
                     refused: Vec::new(),
                     buffered: None,
                     carry,
