@@ -23,7 +23,7 @@
 # current digests for a manual refresh.
 
 # ---- toolchain: identical for every target platform (built once, shared) -----
-FROM --platform=$BUILDPLATFORM rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS toolchain
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS toolchain
 
 ARG ZIG_VERSION=0.17.0
 ARG CARGO_ZIGBUILD_VERSION=0.23.4

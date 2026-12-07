@@ -1441,7 +1441,7 @@ async fn wait_flushed(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<()> 
 }
 
 /// Waits until the engine is connected to the binlog stream again (`streaming == 1`,
-/// `src/metrics.rs:97`).
+/// `src/metrics.rs:101`).
 pub async fn wait_streaming(eng: &mut Engine) -> Result<()> {
     let m = eng.metrics.clone();
     wait_until("the engine streaming again", t_catchup(), || async {

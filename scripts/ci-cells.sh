@@ -24,9 +24,12 @@
 # THE UNITS (what a path selects; a run is the union over its paths):
 #   none    prose only: lint and `unit tests` report, nothing is built
 #   base    build test binaries, unit tests, lint, helm, deny, features (every code change)
-#   lts     the latest-LTS group cells A-E (mysql97 percona97 mariadb123), fast tier
+#   lts     the latest-LTS group cells A-E (mysql97 percona97 mariadb123), fast tier. A PR's tier, and
+#           part of `full` too: main, the nightly and a ci:full run run it (lv-super 2026-12-06)
 #   slow    the slow tier (tests/slow-tier.txt) in the lts cells
-#   groups  every blocking flavor: the mysql and mariadb group cells A-E, slow tier included (replaces lts)
+#   groups  every blocking flavor: the mysql and mariadb group cells A-E, slow tier included (replaces
+#           lts, whose three flavors these cells cover with every test). ONLY groups replaces it: full
+#           keeps the latest-LTS cells, which is why the groups side asks has_unit and not has
 #   supoff  the supervisor-off cells A-D (mariadb1011, LAZYVIEW_SUPERVISOR=off) + its chaos cell
 #   chaos2  the chaos binary on mysql84 and mariadb1011 (one cell per family)
 #   chaos   the chaos binary on every blocking flavor (12 cells)
@@ -39,7 +42,10 @@
 #   multi   the multi-server job (mysql84 + percona97 + mariadb130)
 #   e2e     the image smoke + end-to-end + the image scan
 #   cluster the four contractual cluster lanes (async pair, Galera, PXC, group replication)
-#   full    everything above plus the advisory (pre-release) group and its chaos cells
+#   full    everything above plus the advisory (pre-release) group and its chaos cells: the union of
+#           every unit, so the latest-LTS cells A-E are in it too (lv-super 2026-12-06: main and the
+#           nightly run the latest-lts tier; self_test rule 10 keeps them there and keeps what a pull
+#           request runs exactly as it is)
 # Events: a DRAFT pull request runs base (or none) UNLESS it is labelled `ci:full`, which runs the full
 # set on EVERY pull_request event, draft included (lv-super 2026-12-03: the author gets the full proof
 # from the PR's own run, with no separate workflow_dispatch for the same commit); a READY one runs what
@@ -371,13 +377,26 @@ select_units() { # paths as args, else stdin
   normalize "${got[@]}"
 }
 
+# Does this set of units run <unit>? `full` is the union of every unit, so it answers every question
+# yes. That is right for a question that only ADDS jobs (--jobs, the cells of one unit), and wrong for
+# a question asked to EXCLUDE something -- which is why the groups side of the latest-LTS test below
+# asks has_unit instead.
 has() { case " $1 " in *" $2 "*|*" full "*) return 0;; esac; return 1; }  # <units> <unit>
+# The same question, literal: only a unit named in the set counts, `full` does not answer it. The
+# latest-LTS cells need it (lv-super's ruling 2026-12-06, the owner's maximum-coverage and green-main
+# rules: main and the nightly MUST run the latest-lts tier). `groups` replaces lts -- the mysql and
+# mariadb group cells already cover mysql97, percona97 and mariadb123 with every test -- so a set that
+# names groups gets no latest-LTS cells of its own. With `has` on that side, a `full` set answered yes
+# to groups too and the `! groups` cancelled the tier: every push to main, every nightly, every ci:full
+# run and every PR whose paths select full ran the group cells and no latest-LTS cell at all. Rule 10
+# pins both halves.
+has_unit() { case " $1 " in *" $2 "*) return 0;; esac; return 1; }  # <units> <unit>, literal only
 
 cells_json() { # units...
   local u=" $* " f=false
   case $u in *" full "*) f=true;; esac
   jq -nc --argjson full "$f" \
-    --argjson lts "$(has "$*" lts && ! has "$*" groups && echo true || echo false)" \
+    --argjson lts "$(has "$*" lts && ! has_unit "$*" groups && echo true || echo false)" \
     --argjson slow "$(has "$*" slow && echo true || echo false)" \
     --argjson groups "$(has "$*" groups && echo true || echo false)" \
     --argjson supoff "$(has "$*" supoff && echo true || echo false)" \
@@ -851,11 +870,120 @@ PINS
   [ -n "$s30" ] || err "--soak30-names prints nothing: ci-cover could not require the 30-minute smoke of a manual run"
   [ "$(wc -l <<<"$s30")" = "$(wc -w <<<"$SOAK_FLAVORS")" ] \
     || err "--soak30-names prints $(wc -l <<<"$s30") lines for $(wc -w <<<"$SOAK_FLAVORS") flavors ($SOAK_FLAVORS)"
+  local full_jobs; full_jobs=$(jobs_of full)   # rules 9 and 10 both read it (each --jobs call re-reads ci.yml)
   while read -r n; do
     if grep -qxF "$n" <<<"$s30"; then
       err "--jobs full names the 30-minute smoke ('$n'): rule 6, and scripts/ci-cover.sh lets a pull request cover a manual run only when no PR can run that check"
     fi
-  done <<<"$(jobs_of full)"
+  done <<<"$full_jobs"
+  # 10. the latest-LTS tier runs on main and on the nightly (lv-super's ruling of 2026-12-06, the
+  #     owner's maximum-coverage and green-main rules). It used not to: `has` answers yes to EVERY
+  #     unit for the literal `full`, so cells_json's `has lts && ! has groups` read a full set as
+  #     "groups too" and cancelled the tier -- every push to main, every nightly, every manual run and
+  #     every ci:full run got the mysql, mariadb, advisory and supervisor-off groups and no
+  #     latest-LTS cell. The groups side asks has_unit now; this rule keeps both halves of the ruling:
+  #       (a) every run that takes the comprehensive set gets the five latest-LTS cells -- shards A-E
+  #           over the three LTS flavors, with the slow tier, because main runs every test and the
+  #           fast tier is a pull request's -- in `--jobs full` (the names `ci ok` and
+  #           scripts/ci-cover.sh read) and through the scope job for each event that runs full;
+  #       (b) what a pull_request runs is the pinned table below: the units and the cells each path set
+  #           ran BEFORE the fix. So the one thing the fix may change anywhere is the latest-LTS family
+  #           in a set whose units are literally `full` (the `-` rows: their expectation is FULL_PRE,
+  #           the comprehensive set as it was, plus that family). A row that fails is a pull request
+  #           whose CI cost moved -- PR CI time is the owner's, so widening one of these sets is
+  #           lv-super's and the owner's decision, made in its own PR and recorded in the row, never a
+  #           side effect of editing the map (rule 7 says the same about the map's own routes);
+  #       (c) ci.yml's header states the size of the comprehensive set, and it must be the number this
+  #           script gives: that line is how a reviewer reads the cost of a push to main.
+  #    The nightly (nightly.yml calling ci.yml on the schedule) has no row here on purpose: the schedule
+  #    skips the scope job and every regular job with it, so it runs only the 30-minute soak, and the
+  #    same main commit was proven by the push that landed it -- the push row is what makes the
+  #    latest-LTS tier part of what main and the nightly run.
+  local lts_shard lts_got lts_srv lts_tier ev e_dft e_lab e_files
+  local pr_paths pr_u pr_c pr_u_want pr_c_want pr_want pr_sc pr_cells y_line y_n n_full
+  local FULL_PRE PRCELLS
+  norm() { tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd' ' -; }
+  trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+  # a full run's cells BEFORE the fix: the four group tiers, and no latest-LTS cell (rule 10b)
+  FULL_PRE='advisory:A advisory:B advisory:C advisory:CHAOS-mariadb132-pre advisory:D mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D'
+  for lts_shard in A B C D E; do
+    grep -qxF "integration (latest-lts group, shard $lts_shard)" <<<"$full_jobs" \
+      || err "--jobs full does not name 'integration (latest-lts group, shard $lts_shard)': main, the nightly and a ci:full run would run no latest-LTS cell $lts_shard (lv-super's ruling of 2026-12-06)"
+  done
+  # each row: event | draft | labels | paths (space separated). The two pull_request rows carry the
+  # ci:full label, which is how an author asks for the comprehensive set from the PR's own run.
+  while IFS='|' read -r ev e_dft e_lab e_files; do
+    ev=$(trim <<<"$ev"); e_files=$(trim <<<"$e_files")
+    [ -n "$ev" ] || continue
+    pr_sc=$(EVENT="$ev" DRAFT="$e_dft" LABELS="$e_lab" scope <<<"$(tr ' ' '\n' <<<"$e_files")" 2>/dev/null) \
+      || die "--scope failed inside the self-test (rule 10a: event=$ev draft=$e_dft labels=$e_lab)"
+    pr_cells=$(sed -n 's/^cells=//p' <<<"$pr_sc")
+    lts_got=$(jq -r '[.[] | select(.group == "latest-lts") | .shard] | sort | join(",")' <<<"$pr_cells")
+    lts_srv=$(jq -r '[.[] | select(.group == "latest-lts") | .servers] | unique | join("|")' <<<"$pr_cells")
+    lts_tier=$(jq -r '[.[] | select(.group == "latest-lts") | .tier] | unique | join(",")' <<<"$pr_cells")
+    [ "$lts_got" = "A,B,C,D,E" ] \
+      || err "$ev (draft=$e_dft labels=$e_lab paths='$e_files') runs the latest-LTS cells [$lts_got], expected A,B,C,D,E: the comprehensive set runs the latest-LTS tier (lv-super's ruling of 2026-12-06)"
+    [ "$lts_srv" = "$LTS" ] \
+      || err "$ev (draft=$e_dft labels=$e_lab) runs the latest-LTS cells on [$lts_srv], expected the LTS flavors [$LTS]"
+    [ "$lts_tier" = all ] \
+      || err "$ev (draft=$e_dft labels=$e_lab) runs the latest-LTS cells at tier [$lts_tier]: the comprehensive set runs every test (the fast tier is the pull request's lts unit without slow)"
+  done <<'LTSRUNS'
+push|||src/engine.rs
+workflow_dispatch|||
+pull_request|true|["ci:full"]|src/engine.rs
+pull_request|false|["ci:full"]|README.md
+LTSRUNS
+  # each row: paths (space separated) | the units the map gives them | their cells before the fix
+  # (`none` = no cell, `-` = FULL_PRE plus the latest-LTS family, which is `full`)
+  PRCELLS='
+README.md docs/configuration.md           | none                                         | none
+Makefile                                  | base                                         | none
+src/stats.rs                              | base lts slow                                | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
+src/otel/config.rs                        | base lts                                     | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
+src/dedup/mod.rs src/intset.rs            | base lts slow pg                             | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
+src/analyze/build.rs src/dialect/mysql.rs | base groups pg multi                         | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E
+tests/common/mod.rs                       | base groups chaos2 soak pg multi             | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql84 mysql:D mysql:E
+src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E mariadb:CHAOS-mariadb1011 mysql:CHAOS-mysql84 supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D
+src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E
+tests/soak.rs                             | base lts slow soak soak30                    | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
+tests/pgsrc_slot.rs                       | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
+deploy/k8s/base/deployment.yaml           | base lts slow                                | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
+Cargo.toml                                | full                                         | -
+scripts/ci-cells.sh                       | full                                         | -
+src/totally_new_module.rs                 | full                                         | -
+'
+  while IFS='|' read -r pr_paths pr_u_want pr_c_want; do
+    [ -n "${pr_paths// /}" ] || continue
+    pr_paths=$(trim <<<"$pr_paths")
+    pr_u_want=$(norm <<<"$pr_u_want")
+    pr_c_want=$(norm <<<"$pr_c_want")
+    pr_sc=$(EVENT=pull_request DRAFT=false LABELS='[]' scope <<<"$(tr ' ' '\n' <<<"$pr_paths")" 2>/dev/null) \
+      || die "--scope failed inside the self-test (rule 10b: '$pr_paths')"
+    pr_u=$(norm <<<"$(sed -n 's/^units=//p' <<<"$pr_sc")")
+    [ "$pr_u" = "$pr_u_want" ] \
+      || err "a ready pull_request of [$pr_paths] selects units [$pr_u]; the row above records [$pr_u_want]: the map and its row move together, and a wider PR scope is lv-super's and the owner's call"
+    case $pr_c_want in
+      none) pr_want=;;
+      -)    pr_want="$FULL_PRE";;
+      *)    pr_want="$pr_c_want";;
+    esac
+    case " $pr_u " in
+      *" full "*) pr_want="$pr_want $(for lts_shard in A B C D E; do printf 'latest-lts:%s ' "$lts_shard"; done)";;
+    esac
+    pr_c=$(sed -n 's/^cells=//p' <<<"$pr_sc" | jq -r '.[] | "\(.group):\(.shard)"' | norm)
+    pr_want=$(norm <<<"$pr_want")
+    [ "$pr_c" = "$pr_want" ] \
+      || err "a ready pull_request of [$pr_paths] runs cells [$pr_c]; the row above records [$pr_want] (what these paths ran before the latest-LTS fix, plus the latest-LTS family for a full set): PR CI time is the owner's, so change a row in its own PR, with the reason"
+  done <<<"$PRCELLS"
+  y_line=$(grep -E 'the comprehensive set is [0-9]+ cells' "$CI_YML" | head -1)
+  if [ "$(grep -cE 'the comprehensive set is [0-9]+ cells' "$CI_YML")" != 1 ]; then
+    err "ci.yml must state the size of the comprehensive set in exactly one line ('the comprehensive set is N cells'): rule 10c pins it to what --cells full gives"
+  else
+    y_n=$(grep -oE 'comprehensive set is [0-9]+ cells' <<<"$y_line" | grep -oE '[0-9]+')
+    n_full=$(cells_json full | jq length)
+    [ "$y_n" = "$n_full" ] \
+      || err "ci.yml says the comprehensive set is $y_n cells; --cells full gives $n_full (a push to main, a manual run and a ci:full pull request run exactly that): fix the line in ci.yml's header"
+  fi
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }

@@ -953,8 +953,9 @@ impl Engine {
     /// per target, on that target's own share (`Config::mem.lag_target_bytes`) and the hold's
     /// deadline (`Config::lag_hold_max`), decided by the executor hook
     /// `exec::Dedup::lag_overflow` at the site that consumes its keys. The arm
-    /// `Config::lag_over_budget` names which bound that is; `drop_refresh` is refused at config
-    /// time until M2b lands the bounded sweep it ends in.
+    /// `Config::lag_over_budget` names which bound that is; `drop_refresh` (M2b) skips the
+    /// per-target share and the deadline for the key sets — its target is answered by the
+    /// streamed fill, not by this report alone.
     pub(super) fn lag_over_budget(&self) -> Option<usize> {
         let held = self.lag_held_bytes();
         (held > self.cfg.mem.lag_hold_bytes).then_some(held)
@@ -1668,7 +1669,7 @@ impl Engine {
                             self.record_idx_failures(i, &t, vec![refusal]).await;
                         }
                         // The pass that drops the index retries it at once
-                        // (`reconcile_declarations`, `Outcome::Changed`); the connect backoff is
+                        // (`Engine::idx_fold_view`, `Outcome::Changed`); the connect backoff is
                         // only the bound for a pass that finds nothing to drop. Retried before the
                         // pass, the write would only meet the index again.
                         let at = Instant::now() + connect_retry_delay(1);
@@ -2659,6 +2660,7 @@ pub(super) mod tests {
             lock_wait: Vec::new(),
             cache: crate::cascade::Cache::default(),
             refused: Vec::new(),
+            carry: Vec::new(),
         };
 
         // A build of a version that is not live yet, still running: the position stops at its

@@ -174,9 +174,10 @@ pub async fn wait_kill_point(
         //   * supervisor on (`adaptive`/`fixed`): the write goes through the refresh supervisor's
         //     admission budget, which publishes `inflight_rows` > 0 for the rows being written;
         //   * supervisor `off`: the flush is sequential on the binlog loop (`SupervisorMode::Off`,
-        //     `src/config.rs`) and the `inflight_rows` gauge is **never written** — only the
-        //     supervisor's `Budget` sets it (`src/supervisor.rs`) — so the blocked write instead
-        //     parks the loop on the flush future and the loop's own heartbeat stops advancing.
+        //     `src/config.rs`) and the `inflight_rows` gauge is **never moved** — only the
+        //     supervisor's `Budget` counts rows in it (`src/supervisor.rs`; #599 made that counter
+        //     the gauge itself) — so the blocked write instead parks the loop on the flush future
+        //     and the loop's own heartbeat stops advancing.
         // `WEDGE_AGE` sits far above the healthy beat (the suite runs a 1 s binlog and lock beat)
         // and far below the 120 s liveness stall, so a streaming engine's beat only ages that far
         // when the loop is stuck inside the flush. Requiring the applied position still short of the
@@ -475,7 +476,7 @@ pub fn neutral_ddl() -> Vec<String> {
 
 /// Every view is one the engine maintains incrementally — a filter/projection, an SPJ join, a
 /// grouped aggregate. No full-mode view is in this set on purpose: `full_rebuilds` is a *global*
-/// counter (`src/metrics.rs:61`), so a whole-refreshing view sharing the schema would make "an
+/// counter (`src/metrics.rs:65`), so a whole-refreshing view sharing the schema would make "an
 /// incremental view never fell back to a rebuild" unreadable (the same reason `tests/efficiency.rs`
 /// gives each scenario its own minimal view set).
 pub fn neutral_views() -> Vec<View> {

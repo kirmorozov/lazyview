@@ -22,7 +22,7 @@ use crate::engine::{
 };
 use crate::meta::{self, StateUpdate, SOURCE_TARGET};
 use crate::metrics::Metrics;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::{self, mysql, Cursor, FenceState, Reader, SourceCaps, SourceItem};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
@@ -484,8 +484,8 @@ impl Drained {
     /// behind it (see `Engine::on_item`); the next one read while idle does that instead.
     pub(super) fn push(&mut self, r: Read, file: &str) -> usize {
         let b = match &r {
-            Ok(Some(Item::Rows { event, .. })) => 64 + event.data().len(),
-            Ok(Some(Item::Heartbeat)) => return 0,
+            Ok(Some(SourceItem::Mysql(Item::Rows { event, .. }))) => 64 + event.data().len(),
+            Ok(Some(SourceItem::Mysql(Item::Heartbeat))) => return 0,
             _ => 64,
         };
         if self.queue.is_empty() {
@@ -533,13 +533,13 @@ impl Engine {
     /// the `events_undecodable` counter itself. Only the rows of tables a view reads count: the
     /// engine's own writes (state, definitions, the fence, the materialized views) come back on
     /// the same stream and would otherwise spend the budget at arbitrary points.
-    pub(super) fn test_undecodable(&self, item: &Item) -> bool {
+    pub(super) fn test_undecodable(&self, item: &SourceItem) -> bool {
         let n = self.cfg.test_undecodable_rows;
         if n == 0 {
             return false;
         }
         match item {
-            Item::Rows { table_id, .. } => {
+            SourceItem::Mysql(Item::Rows { table_id, .. }) => {
                 let read = self
                     .table_ids
                     .get(table_id)
@@ -668,7 +668,8 @@ impl Engine {
             );
             // A connect is a repeat (the reader resumes from `boundary`, and delete-before-
             // insert tolerates re-applied events): the one helper with Policy::CONNECT, and no
-            // nested retry inside BinlogReader::connect.
+            // nested retry inside `Reader::connect` — which is also where this run's reader is
+            // chosen, once, from the source's family (`Config::source_family`).
             let connected = supervisor::retrying(
                 &self.metrics,
                 "connecting the binlog stream",
@@ -676,7 +677,8 @@ impl Engine {
                 || async {
                     tokio::time::timeout(
                         BINLOG_CONNECT_TIMEOUT,
-                        BinlogReader::connect_gtid(
+                        Reader::connect(
+                            self.cfg.source_family,
                             self.binlog_opts.clone(),
                             self.cfg.server_id,
                             self.flavor,
@@ -773,10 +775,17 @@ impl Engine {
                 // the re-read would wait for a binlog event that may never come. Ask the trigger
                 // itself, which is what the deadline was built from.
                 let defs_due = self.defs_dirty.then(Instant::now);
-                let wake = [deadline, self.lag_any().then(|| self.lag_wake()), defs_due]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                // A reconcile turn out on a target is looked at on its own poll step (the turn runs
+                // off this loop; only its report is folded here).
+                let wake = [
+                    deadline,
+                    self.lag_any().then(|| self.lag_wake()),
+                    defs_due,
+                    self.idx_wake(),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
                 let mut idle = false;
                 // Freshness (#522): what the queue still holds is the socket's read-ahead, decided
                 // where it is handed over, in order (`on_item`): a routed change takes the stream
@@ -944,6 +953,11 @@ impl Engine {
                         // Claims and folds at their scheduled time (see `lag_wake`), even
                         // when no slot is due; when one is, the flush already did this.
                         self.lag_service().await;
+                    }
+                    if self.idx_busy() {
+                        // The reconcile turns' reports and the jobs that waited for a target's
+                        // turn: folded and sent on the poll step, never waited for.
+                        self.idx_tick().await;
                     }
                     self.housekeeping().await?;
                 }
@@ -1192,14 +1206,20 @@ impl Engine {
         }
     }
 
-    /// Handles one item the reader produced.
+    /// Handles one item the reader produced. The item is the [`SourceItem`] of the [`Reader`] this
+    /// run chose at connect: the one match per item is the first line below, and everything after
+    /// it is that arm's own handling.
     ///
     /// `&mut reader` (#492): the TABLE_MAP and DDL arms reconcile and drop the reader's image
     /// memo, and they are its only writers. Each asks the catalog first and applies the answer,
     /// so no borrow of the reader spans an `await` and this future stays `Send` for an embedder
     /// that spawns it; the reads a rows event makes (`rows`, `image_map`, `image_map_shape`) are
     /// still `&self`, so nothing on that path gained a borrow flag or an atomic.
-    pub(super) async fn on_item(&mut self, reader: &mut BinlogReader, item: Item) -> Result<()> {
+    pub(super) async fn on_item(&mut self, reader: &mut Reader, item: SourceItem) -> Result<()> {
+        // The one match per item: the reader was chosen at connect from the source's family, so
+        // this only opens the arm the run is on — no trait object, no per-item dispatch beyond a
+        // tag read, and an item of another family cannot be handed to this reader at all.
+        let SourceItem::Mysql(item) = item;
         // Freshness (review O-01): the head moves only on rows of a table a view reads (stamped
         // in the `Rows` arm below, where the routing lookup already happened): the views chase
         // changes to the tables they read, so everything else — the engine's own pen (its meta
@@ -1557,7 +1577,7 @@ impl Engine {
                 // the event path does not do — so their transactions are linked by the batch, from
                 // the flush span (`CORE_SLOT`). Off, `tx_parent()` is `None` and this is the whole
                 // cost: no map entry, no `Vec`, nothing per entry (`tests/otel_off_free.rs`).
-                if let Some(p) = reader.tx_parent() {
+                if let Some(p) = reader.mysql().tx_parent() {
                     if let Some(route) = &route {
                         for r in route.iter() {
                             self.otel_note_link(r.slot, p);
@@ -1708,7 +1728,7 @@ impl Engine {
                         self.end_txn(pos);
                     }
                     None if commit => {
-                        let before = self.end_txn(pos);
+                        let before = self.end_txn(pos).to_position();
                         // Its prepared body is one the consumed set cannot name (this run never
                         // read it): the stream anchors on file and position from here (a GTID
                         // dump on that set would re-send the body on every connect).
@@ -1782,7 +1802,7 @@ impl Engine {
             }
             Item::Statement { schema, query, pos } => {
                 self.note_statement_dml(&schema, &query, &pos);
-                let before = self.end_txn(pos);
+                let before = self.end_txn(pos).to_position();
                 self.txn_foreign = false;
                 self.persist_needed = true;
                 let effects = crate::ddl::statement_effects(&query, &schema);
@@ -1834,7 +1854,7 @@ impl Engine {
                     && Cursor::from_position(self.flavor, p) > self.boundary
                 {
                     self.boundary = Cursor::from_position(self.flavor, p);
-                    self.dedup.boundary(p, Instant::now());
+                    self.dedup.boundary(p.clone(), Instant::now());
                     self.persist_needed = true;
                     self.after_boundary();
                 }
@@ -1898,9 +1918,10 @@ impl Engine {
         );
     }
 
-    /// A transaction boundary at `pos`; returns the previous one. TABLE_MAP ids are re-sent
-    /// for every transaction, so they are forgotten here.
-    pub(super) fn end_txn(&mut self, pos: Position) -> Position {
+    /// A transaction boundary at `pos`; returns the previous one (a cursor: the commit arm drops
+    /// it, so no position is copied out for nothing). TABLE_MAP ids are re-sent for every
+    /// transaction, so they are forgotten here.
+    pub(super) fn end_txn(&mut self, pos: Position) -> Cursor {
         self.in_txn = false;
         // The commit arrived: the whole transaction was read (the stream is sequential), so
         // its number joins the consumed set — once per transaction, the in-place fast path of
@@ -1919,9 +1940,9 @@ impl Engine {
         }
         self.in_xa_txn = false;
         self.table_ids.clear();
-        self.dedup.boundary(&pos, Instant::now());
-        std::mem::replace(&mut self.boundary, Cursor::from_position(self.flavor, &pos))
-            .to_position()
+        let next = Cursor::from_position(self.flavor, &pos);
+        self.dedup.boundary(pos, Instant::now());
+        std::mem::replace(&mut self.boundary, next)
     }
 
     /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
@@ -1966,7 +1987,7 @@ impl Engine {
     /// table would otherwise pay a WARN and a marking for each of them.
     pub(super) fn drop_unreadable(
         &mut self,
-        reader: &BinlogReader,
+        reader: &Reader,
         key: &TableRef,
         why: &str,
         level: Level,
@@ -1992,7 +2013,7 @@ impl Engine {
     /// image included; a map is handed out only for an image the server compacted. An error —
     /// never a guess — when the width matches no layout a compacting server logs.
     pub(super) fn rows_image(
-        reader: &BinlogReader,
+        reader: &Reader,
         key: &TableRef,
         rows: &[(Option<BinlogRow>, Option<BinlogRow>)],
     ) -> Result<Option<ImageMap>> {
@@ -2376,7 +2397,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn note_short_image(
         &mut self,
-        reader: &BinlogReader,
+        reader: &Reader,
         table_id: u64,
         event: &Event,
         kind: binlog::RowsKind,
@@ -2785,20 +2806,26 @@ pub(super) mod tests {
     pub(crate) fn drained_queue_accounting() {
         let mut d = Drained::new(crate::mem::MemoryBudget::fallback().drain_max_bytes);
         assert!(d.open() && !d.full() && d.file.is_none() && d.pop().is_none());
-        d.push(Ok(Some(Item::Heartbeat)), "binlog.000001");
+        d.push(
+            Ok(Some(SourceItem::Mysql(Item::Heartbeat))),
+            "binlog.000001",
+        );
         assert!(
             d.file.is_none() && d.bytes == 0 && d.pop().is_none(),
             "heartbeats are not queued"
         );
-        d.push(Ok(Some(Item::Other)), "binlog.000001");
-        d.push(Ok(Some(Item::Other)), "binlog.000002");
+        d.push(Ok(Some(SourceItem::Mysql(Item::Other))), "binlog.000001");
+        d.push(Ok(Some(SourceItem::Mysql(Item::Other))), "binlog.000002");
         assert_eq!(
             d.file.as_deref(),
             Some("binlog.000001"),
             "the oldest event's file"
         );
         assert_eq!(d.bytes, 128);
-        assert!(matches!(d.pop(), Some(Ok(Some(Item::Other)))));
+        assert!(matches!(
+            d.pop(),
+            Some(Ok(Some(SourceItem::Mysql(Item::Other))))
+        ));
         assert_eq!((d.bytes, d.file.as_deref()), (64, Some("binlog.000001")));
         assert!(d.pop().is_some());
         assert_eq!((d.bytes, d.file.as_deref()), (0, None));
@@ -2806,7 +2833,7 @@ pub(super) mod tests {
         assert!(!d.open(), "nothing is read past the end of the stream");
         d.pop();
         for _ in 0..DRAIN_MAX_EVENTS {
-            d.push(Ok(Some(Item::Other)), "binlog.000003");
+            d.push(Ok(Some(SourceItem::Mysql(Item::Other))), "binlog.000003");
         }
         assert!(d.full() && !d.open());
         while d.pop().is_some() {}
@@ -2815,10 +2842,10 @@ pub(super) mod tests {
         // 200 bytes this queue is full with four events (a test makes a budget any size).
         let mut d = Drained::new(200);
         for _ in 0..3 {
-            d.push(Ok(Some(Item::Other)), "binlog.000004");
+            d.push(Ok(Some(SourceItem::Mysql(Item::Other))), "binlog.000004");
         }
         assert!(d.open() && !d.full(), "192 of 200 bytes");
-        d.push(Ok(Some(Item::Other)), "binlog.000004");
+        d.push(Ok(Some(SourceItem::Mysql(Item::Other))), "binlog.000004");
         assert!(d.full() && !d.open(), "256 bytes is over the budget");
     }
 

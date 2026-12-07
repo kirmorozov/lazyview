@@ -41,11 +41,17 @@ pub enum LagOverBudget {
     Pause,
     /// The key set of a target behind is dropped at once (without waiting for its share of the
     /// budget or the hold's deadline) and the target gets a bounded whole-view refresh when it is
-    /// back (the owner's choice (b) for R-01) — which is what makes dropping it safe, and what
-    /// `pause` does not have: it reports a shed target for an operator instead. It ends in a
-    /// whole-view refresh, so it waits for the bounded sweep of 03-stream-refresh (PR D
-    /// `engine-sweep` + PR E `sup-sweep`): refused at config time until M2b adds the arm, rather
-    /// than accepted and silently doing something else.
+    /// back (R-01's bounded-repair arm: lv-super's `decisions.md` ruling 3 of 2026-11-16,
+    /// "M2b adds the drop_refresh arm, after both sweeps" — both landed as #555 and #573 —
+    /// implementing the memory plan's recommendation (b), which stands as the default until the
+    /// owner answers) — which is what makes dropping it safe, and what
+    /// `pause` does not have: it reports a shed target for an operator instead. The refresh is
+    /// the streamed whole-view fill of 03-stream-refresh (PR D `engine-sweep` + PR E
+    /// `sup-sweep`), landed; the arm asks at the target's own failed catch-up, so the guard S4
+    /// grace stays — the bound never acts before that target's own attempt did. Its whole-view
+    /// debt keeps the `pause` arm's two bounds: the fill is what pays it, and a fill that has
+    /// not landed by the deadline ends the wait the same way (a release at the FIRST ask would
+    /// answer a coming-back replica with a report instead of the refresh).
     DropRefresh,
 }
 
@@ -245,9 +251,10 @@ pub struct Config {
     /// everything else the engine reads for a byte budget is this.
     pub mem: crate::mem::MemoryBudget,
     /// `LAZYVIEW_LAG_OVER_BUDGET=pause|drop_refresh` (default `pause`): the bound that acts on the
-    /// keys kept for a target that is behind once it passes its own share of the lag budget — the
-    /// keys are held to the hold's deadline and then shed and reported, or (not yet) shed at once
-    /// and answered by a bounded whole-view refresh. See [`LagOverBudget`].
+    /// keys kept for a target that is behind — `pause` holds them to the target's own share of the
+    /// lag budget and the hold's deadline and then sheds and reports, `drop_refresh` sheds them
+    /// at once and answers the target with a bounded whole-view refresh (the streamed fill).
+    /// See [`LagOverBudget`].
     pub lag_over_budget: LagOverBudget,
     /// `LAZYVIEW_LAG_HOLD_MAX_MS=<ms>` (default 3 600 000, one hour): how long the keys kept for
     /// ONE target that is behind are held before the executor hook sheds them and reports that
@@ -469,24 +476,18 @@ impl Config {
                     _ => bail!("LAZYVIEW_ON_MISSING_BINLOG must be fail|rebuild"),
                 },
             };
-        // The bound that acts on the keys kept for a target that is behind (review R-01). The
-        // drop arm ends in a whole-view refresh and so waits for the bounded sweep of
-        // 03-stream-refresh: it is refused here, at config time, with what is missing and what to
-        // use meanwhile — a setting that is accepted and then does something else is worse than a
-        // refused start.
+        // The bound that acts on the keys kept for a target that is behind (review R-01). Both
+        // arms exist now (M2b): the drop arm ends in the bounded whole-view refresh that
+        // 03-stream-refresh landed (PR D engine-sweep + PR E sup-sweep), so the value is no
+        // longer refused at config time — lv-super's `decisions.md` ruling 3 of 2026-11-16
+        // ("M2b adds the drop_refresh arm, after both sweeps") makes it the default-recommended
+        // repair arm, with `pause` (ruling 4's memory-safe interim default) the other arm.
         let lag_over_budget =
             match get("LAZYVIEW_LAG_OVER_BUDGET").map(|v| v.trim().to_ascii_lowercase()) {
                 None => LagOverBudget::default(),
                 Some(v) => match v.as_str() {
                     "" | "pause" => LagOverBudget::Pause,
-                    "drop_refresh" => bail!(
-                        "LAZYVIEW_LAG_OVER_BUDGET=drop_refresh is not yet: dropping the keys kept \
-                         for a target that is behind costs that target a whole-view refresh, which \
-                         needs the bounded sweep of 03-stream-refresh (PR D engine-sweep and PR E \
-                         sup-sweep) landed; until M2b adds it use pause (the default), which keeps \
-                         the keys to LAZYVIEW_LAG_HOLD_MAX_MS and then sheds and reports that \
-                         target, leaving its rows to an operator (`_lazyview.rebuild = 1`)"
-                    ),
+                    "drop_refresh" => LagOverBudget::DropRefresh,
                     _ => bail!("LAZYVIEW_LAG_OVER_BUDGET must be pause|drop_refresh"),
                 },
             };
@@ -1445,8 +1446,8 @@ mod tests {
     }
 
     /// The bound that acts on the keys kept for a target that is behind (review R-01): `pause` is
-    /// the default and the only arm that exists today, `drop_refresh` is refused at config time
-    /// with what it waits for, and any other word is refused like any other setting.
+    /// the default, `drop_refresh` (M2b) parses to the arm that sheds at once and answers the
+    /// target with the streamed fill, and any other word is refused like any other setting.
     #[test]
     fn lag_over_budget_policy() {
         let c = cfg(&[("LAZYVIEW_DSN", "x")]).unwrap();
@@ -1455,15 +1456,17 @@ mod tests {
             let c = cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_LAG_OVER_BUDGET", v)]).unwrap();
             assert_eq!(c.lag_over_budget, LagOverBudget::Pause, "{v}");
         }
+        for v in ["drop_refresh", "DROP_REFRESH", " drop_refresh "] {
+            let c = cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_LAG_OVER_BUDGET", v)]).unwrap();
+            assert_eq!(c.lag_over_budget, LagOverBudget::DropRefresh, "{v}");
+        }
         let e = cfg(&[
             ("LAZYVIEW_DSN", "x"),
-            ("LAZYVIEW_LAG_OVER_BUDGET", "drop_refresh"),
+            ("LAZYVIEW_LAG_OVER_BUDGET", "rebuild"),
         ])
         .unwrap_err()
         .to_string();
-        assert!(e.contains("not yet"), "{e}");
-        assert!(e.contains("whole-view refresh"), "{e}");
-        assert!(e.contains("pause"), "{e}: must say what to use meanwhile");
+        assert!(e.contains("pause|drop_refresh"), "{e}");
         // The bound's own two numbers (review R-01): how long a behind target's keys are held, and
         // the share of the lag buffer one target may hold — both are what the executor hook reads.
         assert_eq!(

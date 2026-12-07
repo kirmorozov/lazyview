@@ -336,6 +336,7 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone
                 cache: crate::cascade::Cache::default(),
                 refused: Vec::new(),
                 buffered: None,
+                carry: Vec::new(),
             }),
         };
         warn!(view = %view, def_id, generation,
@@ -368,6 +369,9 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone
             cache: crate::cascade::Cache::default(),
             refused: Vec::new(),
             buffered: Some(Box::new(report)),
+            // A catch-up swaps nothing: the indexes of the tables it replaces travel with the
+            // build's report, and `apply_build_report` folds this empty list onto nothing.
+            carry: Vec::new(),
         }),
     };
     debug!(view = %view, def_id, generation, "catch-up report: sending");

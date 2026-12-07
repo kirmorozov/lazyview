@@ -3528,9 +3528,10 @@ fn chaos_tgt_blackhole_mid_swap_incremental() {
 }
 
 /// #530: a target that stops answering while the declared-index pass has a statement in flight on
-/// it must cost that target's turn of the pass alone. The pass runs inside the binlog loop's flush
-/// (`Engine::reconcile_declarations`), on its own connection to each target, so a statement there
-/// that never returns holds every view and every target, not only the silent one.
+/// it must cost that target's turn of the pass alone. Main ran the pass inside the binlog loop's
+/// flush, on its own connection to each target, so a statement there that never returned held every
+/// view and every target, not only the silent one; each target's turn now runs off the loop
+/// (`src/engine/reconcile.rs`), and this case pins that it stays its own.
 ///
 /// The gate is the statement's own wait. An open transaction on `t1`, opened directly and not
 /// through the proxy, reads the view's live table and so holds its metadata lock. A declaration is
@@ -5083,64 +5084,272 @@ fn chaos_tgt_lag_never_returns_sheds_one_target() {
     });
 }
 
-/// R-01 / M2, the other arm: `LAZYVIEW_LAG_OVER_BUDGET=drop_refresh` is refused **at config
-/// time** (lv-super ruling 3): the arm drops the key set and ends in a whole-view refresh, which
-/// waits for the bounded sweep of 03-stream-refresh (PR D `engine-sweep` + PR E `sup-sweep`), and
-/// M2b adds it. A setting that is accepted and then silently does something else is worse than a
-/// refused start, so the refusal must name what is missing and what to use meanwhile — and the
-/// same schema with `pause` (the default) starts and serves its views, so what failed is the value
-/// and not the setup.
+/// R-01 / M2b: `LAZYVIEW_LAG_OVER_BUDGET=drop_refresh` is accepted (the bounded sweep it ends in
+/// landed with 03-stream-refresh, PR D `engine-sweep` + PR E `sup-sweep`) and decides at once
+/// where `pause` waits: on the SAME numbers that keep everything under `pause` — a per-target
+/// share of [`LAG_KEEP_TARGET_BUDGET`] and the hold's default hour, the shape
+/// [`chaos_tgt_lag_bound_keeps_healthy_targets`] proves keeps — this arm sheds the behind
+/// target's key sets at its first failed catch-up (the guard S4 grace stays: the bound never
+/// asks before that target's own attempt did), and the streamed whole-view fill
+/// (`Engine::lag_build`, the bounded sweep) answers for it when the link returns. The target
+/// ends exact with no release and no rebuild: its whole-view debt keeps the pause arm's
+/// deadline, so `lag_targets_released` stays 0 — releasing at the first ask would answer a
+/// coming-back replica with a report instead of the refresh that makes the drop safe.
 #[test]
-fn chaos_tgt_lag_drop_refresh_refused() {
+fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
+    let _one = toxi::exclusive();
     scenario("chaos_tgt_lag_drop", |ctx| async move {
-        let tag = "chaos_tgt_lag_drop";
-        let db = ctx.new_db(tag).await?;
-        setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
-        let e = match ctx.start_engine(&db, &[("LAZYVIEW_LAG_OVER_BUDGET", "drop_refresh")]) {
-            Ok(eng) => {
-                eng.stop().await?;
-                anyhow::bail!(
-                    "LAZYVIEW_LAG_OVER_BUDGET=drop_refresh started: M2b has not landed, so the \
-                     arm that drops the keys kept for a behind target does not exist"
-                );
-            }
-            // The whole chain: `Ctx::start_engine` wraps the config error in its own context, and
-            // `to_string` alone would show only that wrapper.
-            Err(e) => format!("{e:#}"),
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
         };
-        ctx.log(format!("{tag}: refused at config time — {e}"));
-        ensure!(
-            e.contains("not yet"),
-            "the refusal must say it is not yet: {e}"
-        );
-        ensure!(
-            e.contains("whole-view refresh"),
-            "the refusal must say what the arm costs: {e}"
-        );
-        ensure!(
-            e.contains("pause"),
-            "the refusal must say what to use meanwhile: {e}"
-        );
-        // The control: the same schema under the default arm starts and serves every view.
-        let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
-        let specs = chaos_specs("source,t1");
-        let ov = target_env(&[("t1", &t1.dsn)]);
-        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov_refs(&ov)).await?;
-        let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
-        verify_targets(
-            &ctx,
-            &mut eng,
-            &db,
-            &tmysql,
-            &HashMap::new(),
-            &specs,
-            "pause",
-        )
-        .await?;
-        eng.check_alive()?;
-        eng.stop().await?;
-        Ok(())
+        tgt_lag_drop_refresh_sheds(&ctx, &toxi).await
     });
+}
+
+async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    let tag = "chaos_tgt_lag_drop";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
+    let specs = chaos_specs("source,t1,t2");
+    let p1 = toxi
+        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov =
+        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    for (k, v) in [
+        ("LAZYVIEW_HEARTBEAT_MS", "200"),
+        ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
+    ] {
+        ov.push((k.to_string(), v.to_string()));
+    }
+    // The arm itself, and the KEEP scenario's own numbers beside it: the aggregate reports only
+    // (see [`LAG_AGGREGATE_ABOVE_ALL`]) and one target's share is a headroom no scenario of this
+    // size can pass. Under `pause` these keep every key for the hold's hour — that is what
+    // `chaos_tgt_lag_bound_keeps_healthy_targets` asserts on the same values; this scenario is
+    // red the day the drop arm starts waiting for either bound.
+    ov.push((
+        "LAZYVIEW_LAG_OVER_BUDGET".to_string(),
+        "drop_refresh".to_string(),
+    ));
+    ov.push((
+        "LAZYVIEW_TEST_LAG_HOLD_BYTES".to_string(),
+        LAG_AGGREGATE_ABOVE_ALL.to_string(),
+    ));
+    ov.push((
+        "LAZYVIEW_TEST_LAG_TARGET_BYTES".to_string(),
+        LAG_KEEP_TARGET_BUDGET.to_string(),
+    ));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [
+        ("t1".to_string(), t1.clone()),
+        ("t2".to_string(), t2.clone()),
+    ]
+    .into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build on both targets",
+    )
+    .await?;
+    let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_w"), 400);
+    let mut c = db.conn().await?;
+    let pos0 = server_position(&mut c).await?;
+    drop(c);
+    wait_until(
+        "the engine to keep up with the writers on both links before the fault (the pressure \
+         must be running before the cut, not start with it)",
+        FAULT_BUDGET,
+        || {
+            let a = eng.applied();
+            let p = pos0.clone();
+            async move { Ok(a.as_ref().is_some_and(|a| a >= &p)) }
+        },
+    )
+    .await?;
+    let before = eng.snapshot();
+    // Cut, and this time the scenario REPAIRS it: the drop arm is the arm that answers with a
+    // refresh, so it is proven to its end — the target comes back and is found exact.
+    toxi.arm(&p1, &Toxic::reset_peer(300).on(Dir::Upstream).named("drop"))
+        .await?;
+    // The drop arm acts at once: the key sets go at the target's first failed catch-up although
+    // neither its share (a headroom of 1 GiB) nor the hold's default hour was ever passed.
+    // `lag_keys_dropped >= 1` is exactly the difference from `pause` on these same numbers.
+    wait_until(
+        "the behind target's keys to be dropped at once, past neither share nor deadline (the \
+         drop arm waits for neither — if this hangs, it has started waiting)",
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            async move { Ok(m.snapshot().lag_keys_dropped >= 1) }
+        },
+    )
+    .await?;
+    // The engine named whom it dropped and what it freed (a bound acting silently is not a
+    // bound), and the bytes it freed were many times the 16 B integer-key estimate — the plan's
+    // "a view many times larger than its budget", measured off the engine's own line.
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    ensure!(
+        log.lines().any(|l| {
+            l.contains("the keys kept for this behind target passed its own budget")
+                && l.contains("target=t1")
+        }),
+        "{tag}: {} key set(s) were dropped with no line naming the target they were dropped for",
+        eng.snapshot().since(&before).lag_keys_dropped
+    );
+    let freed: u64 = log
+        .lines()
+        .filter(|l| l.contains("the keys kept for this behind target passed its own budget"))
+        .filter_map(|l| {
+            l.split_whitespace()
+                .find_map(|w| w.strip_prefix("freed_bytes="))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .sum();
+    ensure!(
+        freed >= 8 * LAG_PROOF_BUDGET,
+        "{tag}: the drop freed {freed} B — under eight integer unit keys, so the kept keys never \
+         grew many times past the bound they were dropped for (the fault did not land, or the \
+         workload is too small to prove the bound)"
+    );
+    ctx.log(format!(
+        "{tag}: t1 dropped at once past neither bound — {} key set(s) shed, {freed} B freed, \
+         {} B still held, held by: {}, per-target share {} B, hold_max {:?}, decisions: {}",
+        eng.snapshot().since(&before).lag_keys_dropped,
+        lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
+        lag_holders(&eng),
+        eng.cfg.mem.lag_target_bytes,
+        eng.cfg.lag_hold_max,
+        lag_decisions(&eng),
+    ));
+    // The stream runs beside the drop: one target behind never holds the shared reader (guard
+    // S4) — events and flushes keep advancing while t1 is owed its fill.
+    let base = eng.snapshot();
+    wait_until(
+        "the reader and the pipeline to keep working while t1 is dropped and behind (one target \
+         behind may not stop the shared binlog reader)",
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            let from = base.clone();
+            async move {
+                let d = m.snapshot().since(&from);
+                Ok(d.events > 0 && d.flushes > 0)
+            }
+        },
+    )
+    .await?;
+    stop_writers(ctx, tx, writers).await?;
+    let mut c = db.conn().await?;
+    let pos = server_position(&mut c).await?;
+    drop(c);
+    // The fill is the debt now, and failed fills report like any other never-landing write: with
+    // `t1` cut, the engine says so ("the whole view never reached the target"), and from there
+    // nothing new accrues for it. The gauge then settles at what a whole-view debt IS — one
+    // integer key per view (priced at `INT_KEY_BYTES`, see [`Engine::lag_build`]) plus the marks
+    // re-fed since the last claim — so the drop leaves a BOUNDED buffer, not an emptied one:
+    // the target is owed the view, and the fill (bounded, the sweep) is what pays it.
+    wait_until(
+        "the streamed fill's failed attempts to report t1 down (the endgame that stops new bytes \
+         accruing for the cut target)",
+        FAULT_BUDGET,
+        || {
+            let eng_log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+            async move {
+                Ok(eng_log.lines().any(|l| {
+                    l.contains("the whole view never reached the target") && l.contains("target=t1")
+                }))
+            }
+        },
+    )
+    .await?;
+    let cap = specs.len() as u64 * LAG_PROOF_BUDGET * 8;
+    wait_until(
+        &format!(
+            "the behind-target buffer to settle at its whole-view debts (<= {cap} B across {} \
+             views): the drop bounded it",
+            specs.len()
+        ),
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            async move { Ok(lazyview::Metrics::get(&m.gauges.lag_bytes_held) <= cap) }
+        },
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "held at settle by: {} | decisions: {}",
+            lag_holders(&eng),
+            lag_decisions(&eng)
+        )
+    })?;
+    // The link returns: the fill lands, and the drop's promise is kept — the target is answered
+    // by the refresh, not by a report. No release happened on the way (the arm's whole-view
+    // debt waited for its fill like pause's does), and no incremental view was rebuilt.
+    toxi.remove_toxic(&p1, "drop").await?;
+    wait_until(
+        "t1 to be answered by the streamed whole-view fill after its link was repaired",
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            async move { Ok(m.snapshot().target_catchups > before.target_catchups) }
+        },
+    )
+    .await?;
+    eng.wait_applied(&pos, t_catchup())
+        .await
+        .with_context(|| format!("{tag}: the fill landed but the reported position stayed pinned at the dropped target's since (the debt did not clear)"))?;
+    wait_until(
+        "the behind-target buffer to drain to zero after t1 was answered",
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            async move { Ok(lazyview::Metrics::get(&m.gauges.lag_bytes_held) == 0) }
+        },
+    )
+    .await?;
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    ensure!(
+        log.lines()
+            .any(|l| l.contains("target caught up") && l.contains("target=t1")),
+        "{tag}: the fill drained the debt with no 'target caught up' line for t1: where did the \
+         whole view go?"
+    );
+    ensure!(
+        !log.lines()
+            .any(|l| l.contains("its catch-up build never landed") && l.contains("target=t1")),
+        "{tag}: t1 was released before its fill was given a chance: the drop arm must keep the \
+         pause arm's deadline for the whole-view debt, or a coming-back replica is answered by \
+         a report instead of the refresh"
+    );
+    let d = eng.snapshot().since(&before);
+    ensure!(
+        d.lag_keys_dropped >= 1 && d.lag_targets_released == 0 && d.target_catchups >= 1,
+        "{tag}: the drop-and-refresh arm was not observed end to end: {}",
+        fmt_snapshot(&d)
+    );
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "both targets exact after the dropped target's fill",
+    )
+    .await?;
+    assert_no_rebuilds(&eng, &db, &specs, &before, "chaos_tgt_lag_drop")?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
 }
 
 /// #9 (§3): both sides fragmented at once — `slicer{average_size:1,size_variation:0,delay:2000µs}`
