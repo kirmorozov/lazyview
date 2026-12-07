@@ -1,0 +1,935 @@
+name: nightly coverage
+
+# NIGHTLY production line coverage of src/ measured by the INTEGRATION suites (owner 2026-12-06: "ok add one
+# nightly coverage from integration tests only", and the same day: "publishing 3 is ok").
+#
+# WHAT IT PUBLISHES, every night, from ONE instrumented build (all three numbers are the same method as
+# scripts/coverage.sh and scripts/coverage-summary.py locally -- one exclusion rule, not a second one):
+#   integration-only  the HEADLINE, the first number of the summary: production lines of src/ that the
+#                     integration suites (every tests/*.rs binary against real servers) executed. No lib or
+#                     unit test is in it.
+#   unit-only         the lib + bin unit tests only (the `unit tests` shape, run once with LLVM_PROFILE_FILE).
+#   combined          both sets -- the shape the owner's 90 % bar of 2026-11-05 was measured on, so the
+#                     below-bar ::warning:: guards THIS number and only this one. The two halves are shown
+#                     with their night-to-night deltas instead, when the previous night's artifact is there.
+# Each category keeps its OWN .profraw set and its own llvm-profdata file; the report job merges and reports
+# them separately. The lcov, the HTML and the three summary.json files go to the `coverage-report` artifact
+# (30 days), which is also what next night reads for its deltas.
+#
+# ADVISORY BY CONSTRUCTION, which is the whole reason it is a workflow of its own:
+#   * NOT `on: pull_request`, and no required check or branch-protection context reads it (PR CI time is
+#     critical -- owner 2026-12-01 and 2026-12-03; the green-main gate reads scripts/ci-cells.sh --required,
+#     which names ci.yml's checks only, and scripts/ci-cover.sh, which knows only ci.yml's runs).
+#   * a suite going red here prints its result and a ::warning:: and STILL contributes the lines it executed
+#     (the .profraw set is packed and uploaded under `if: always()`). A run job only turns red when the
+#     workflow itself is broken: the servers never came up, or the instrumented binaries wrote no profile at
+#     all (that is what scripts/coverage.sh's count_prof enforces), because those two make the number a lie
+#     rather than a measurement.
+#   * it runs ci.yml's suites, never a matrix of its own: the cells come from `scripts/ci-cells.sh --cells`,
+#     each cell's suites from `--binaries`, the other jobs' filters from `--skips`, the servers from
+#     docker-compose.test.yml (its `ports:` lines), every suite through scripts/ci-run-binaries.sh, and the
+#     known-red verdicts through scripts/chaos-gate.sh. Adding a suite to CI adds it to coverage with no edit
+#     here; that is the test for "reuse, not a second matrix".
+#
+# WHAT RUNS: the MySQL-family group cells (mysql, mariadb, supervisor-off: shards A-E, the slow tier INCLUDED,
+# because coverage wants every test), the chaos binary on one flavor per family (mysql84 + mariadb1011, plus
+# the supervisor-off leg) and on the toxiproxy daemon, the PostgreSQL target matrix on every major with the
+# pg16-tls verify-full leg of #521 and the chaos_tgt_pg_ scenarios, the mysql-family-source x pg16 grid, the
+# pg17 + pg18 + pg19 source job with the S2a-tls walsender-over-TLS leg, the multi-server job, and the unit
+# tests. It skips what cannot add a line of src/: the soaks (timed, not behavioural), the image/e2e/scan jobs,
+# and the cluster lanes (three of the four are gated off behind #568/#569/#570 anyway). One chaos cell per
+# family is enough because the fault paths in src/ are flavor-independent: the same argument that keeps the
+# chaos binary out of the plain shards. `full_matrix` on a manual run switches to `scripts/ci-cells.sh --cells
+# full`, every flavor's chaos cell and the advisory pre-release group included, for anyone who wants the
+# every-flavor number.
+#
+# COST (measured on main run 47672629370, the same jobs UNINSTRUMENTED -- every figure below is that run's own
+# job wall time, checkout and server boot included, so it is what a runner bills and not a guess):
+#   the 10 MySQL/MariaDB group shard cells            10,357 s
+#   the 4 supervisor-off shard cells                    3,312 s
+#   the 3 chaos cells this workflow keeps (mysql84, mariadb1011, supervisor-off) 2,094 s
+#   the 4 single-job legs (pg-target, pg-multi, pgsrc, multi-server)  1,126 s
+#   unit tests                                             81 s
+#                                                       ------
+#   replayed test time                                16,970 s = 4.7 runner-hours
+# On top: the instrumented build (470 s for the plain one; 8 min on a `coverage` cache hit, 20-30 on a miss) and
+# the report job's three llvm-cov passes (~10 min). `-C instrument-coverage` slows the tests themselves, by
+# roughly 1.3-2x on this crate (the local method's observation), so the honest nightly budget is 5-9 runner-
+# hours over ~25 jobs, and `full_matrix` adds the other 12 chaos cells (10,835 - 2,094 = 8,741 s) plus the
+# advisory group's 4 cells (3,438 s): about 8.1 runner-hours of test time uninstrumented, so budget ~9-13 for
+# a full dispatch. For scale: one push to main already costs 9.1 runner-hours over 56 jobs. This workflow runs
+# once a night, on the default branch, and never beside a pull request.
+#
+# The schedule sits 80 minutes after nightly.yml's 02:17 UTC so the two never compete for runners, and a
+# schedule only ever fires on the default branch (main); `workflow_dispatch` runs from any ref, which is how a
+# branch proves this file before it merges -- the one workflow where a dispatch is the proof, because a
+# scheduled-only workflow has no PR run to point at.
+on:
+  schedule:
+    - cron: "37 3 * * *"   # nightly, 03:37 UTC (nightly.yml owns 02:17)
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: 'every flavor gets its own chaos cell and the advisory pre-release group runs too (scripts/ci-cells.sh --cells full)'
+        required: false
+        type: boolean
+        default: false
+
+# Nightly runs never cancel each other, and two of the same night would only race for the same artifact name.
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The toolchain ci.yml pins (RUST_TOOLCHAIN there, and the rust image in the Dockerfile): the instrumented
+  # build and the llvm-profdata / llvm-cov that read its profiles come from the SAME toolchain, or the profile
+  # format and the coverage mapping could disagree.
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # scripts/ci-run-binaries.sh tees every suite here as well as where the step's greps read it.
+  LV_TEST_LOGS: tmp/out/ci-test-logs
+
+jobs:
+  plan:
+    # Asks scripts/ci-cells.sh -- the ONE definition of what CI runs -- for the cells this run replays. No
+    # second cell table exists in this file: what the script says, runs.
+    name: plan the coverage run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      cells: ${{ steps.cells.outputs.cells }}
+      set: ${{ steps.cells.outputs.set }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the cells (scripts/ci-cells.sh)
+        id: cells
+        env:
+          FULL: ${{ inputs.full_matrix }}
+        run: |
+          set -euo pipefail
+          # A schedule has no inputs, so anything but an explicit true is the lean set.
+          if [ "${FULL:-false}" = true ]; then set_units="full"; else set_units="groups supoff chaos2"; fi
+          cells=$(scripts/ci-cells.sh --cells $set_units)
+          n=$(jq 'length' <<<"$cells")
+          [ "$n" -gt 0 ] || { echo "::error::scripts/ci-cells.sh --cells $set_units returned no cell" >&2; exit 1; }
+          echo "cells=$cells" >> "$GITHUB_OUTPUT"
+          echo "set=$set_units" >> "$GITHUB_OUTPUT"
+          {
+            echo "### coverage run plan"
+            echo
+            echo "- unit set: \`$set_units\` ($n cells). \`full_matrix\` was ${FULL:-false}."
+            echo "- cells: $(jq -r '[.[] | "\(.group)/\(.shard)"] | join(", ")' <<<"$cells")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    # ONE instrumented build for the whole nightly (the shape build-tests of ci.yml established in #500: build
+    # once, fan out the runs). The layout is ci-bins' -- ci-manifest.tsv + deps/ + lazyview, packed as one
+    # zstd tar -- so every run job below runs these binaries with scripts/ci-run-binaries.sh, unchanged.
+    name: build instrumented test binaries
+    needs: plan
+    runs-on: ubuntu-24.04
+    # A cold instrumented build of the whole dependency tree (the instrumented tree is a cache of its own, see
+    # the shared-key note below) plus the pack step, at the reduced job count instrumented compiles need. A cache
+    # hit is ~10 min; the bound is a hang guard, and it is above ci.yml's build-tests 40 min because an
+    # instrumented compile is slower per crate and runs with fewer parallel jobs (mode_build).
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cov-target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # A key of its own, NOT `integration`: an instrumented compile and a plain one are different
+          # artifacts, and sharing the entry would make build-tests recompile the world on every push (the
+          # shared key is the ONE writer ci.yml's comment protects). Nightly main builds are the only writer,
+          # so the second night onward pays for the lazyview crate, not for the dependency tree.
+          shared-key: coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: instrumented build of the engine, the lib tests and every integration suite
+        # -C instrument-coverage and no debug info, at 2 parallel jobs: the flags scripts/coverage.sh has always
+        # used locally, so the nightly and a developer measure the same thing (mode_build says why 2 and not the
+        # runner's 4 vCPU: instrumented rustc peaks far higher, and 4 had our lib's rustc OOM-killed while this
+        # was being written). The engine binary is instrumented too: it is where the production code the harness
+        # spawns lives.
+        run: scripts/coverage.sh --build cov-build
+      - name: pack the instrumented binaries (one tar.zst)
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null || { echo "::error::zstd missing on the runner" >&2; exit 1; }
+          t0=$SECONDS
+          tar -cf - -C cov-build cov-bins | zstd -3 -T0 -q -o cov-bins.tar.zst
+          echo "packed $(du -sb cov-build/cov-bins | cut -f1) B -> $(stat -c %s cov-bins.tar.zst) B in $((SECONDS - t0)) s"
+      - name: upload the instrumented binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-bins
+          path: cov-bins.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+
+  integration:
+    # The group cells of ci.yml, replayed against the instrumented binaries with LLVM_PROFILE_FILE set. Every
+    # step that decides WHAT runs asks scripts/ci-cells.sh; the scripts/coverage.sh --cell step holds the
+    # per-suite invocations, and this job carries only servers, env and artifacts.
+    name: coverage (${{ matrix.group }} group, shard ${{ matrix.shard }}${{ matrix.supervisor && format(', supervisor {0}', matrix.supervisor) || '' }}${{ matrix.advisory && ', advisory' || '' }})
+    needs: [plan, build]
+    if: needs.plan.outputs.cells != '[]'
+    runs-on: ubuntu-24.04
+    # The servers' boot, the artifact download, and the shard (the slowest measured cell on main is mariadb
+    # shard D at 1528 s). The instrumentation costs the test steps something and this bound has to stay above
+    # it: 120 min, where ci.yml's cell has 90.
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.cells) }}
+    env:
+      COMPOSE_FILE: docker-compose.test.yml
+      # `prerelease` unlocks the advisory flavor, `chaos` the toxiproxy daemon the chaos cells start by name.
+      COMPOSE_PROFILES: prerelease,chaos
+      SERVERS: ${{ matrix.servers }}
+      # every test, the slow tier included: coverage wants every line, and a skipped test is a line never seen.
+      CI_TIER: ${{ matrix.tier }}
+      # The instrumented artifact, and where this cell's .profraw set goes (the category is in the name of
+      # every artifact this job uploads, and the report job merges by it).
+      LAZYVIEW_TEST_ENGINE_BIN: cov-bins/lazyview
+      COV_PROF: ${{ github.workspace }}/cov-prof/integration
+      COV_TAG: ${{ matrix.group }}-${{ matrix.shard }}
+      # The same harness env as ci.yml's cell: engines run as the least-privilege account of
+      # docs/server-setup.md, the health endpoint stays off, and the suites that need a GLOBAL change are
+      # the ones running one binary at a time here, so the opt-ins are the job's.
+      LAZYVIEW_HEALTH_ADDR: "off"
+      LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+      LAZYVIEW_TEST_STRICT: "targets_,visibility_"
+      LAZYVIEW_TEST_REQUIRE_MULTI: "1"
+      LAZYVIEW_TEST_GLOBAL_TZ: "1"
+      LAZYVIEW_TEST_GLOBAL_BINLOG_COMPRESS: "1"
+      LAZYVIEW_TEST_GLOBAL_BINLOG_COMMIT: "1"
+      LAZYVIEW_TEST_GLOBAL_SQL_MODE: "1"
+      LAZYVIEW_TEST_PURGE_BINLOGS: "1"
+      LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
+      # A chaos cell arms ONE flavor through the daemon; the groups with no shard E loop `exclusive` in D.
+      CHAOS_SERVER: ${{ matrix.chaos_server }}
+      EXCLUSIVE: ${{ matrix.exclusive && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: get the instrumented binaries (built once by build)
+        # The pair ci.yml tuned in #448/#532: ONE bounded retry, with the bound below the job's own timeout so
+        # a stall reaches the retry instead of the job.
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: get the instrumented binaries (built once by build) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: check the instrumented binaries artifact
+        # #448's discipline: prove the artifact BEFORE any server boots, so a truncated download dies as one
+        # clear ::error:: instead of a confusing suite failure (or, here, as a silently low percentage).
+        run: |
+          set -eu
+          [ -f cov-bins-tar/cov-bins.tar.zst ] || { echo "::error::cov-bins-tar/cov-bins.tar.zst missing: the cov-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf cov-bins-tar/cov-bins.tar.zst   # -> cov-bins/ (the archive carries the prefix)
+          [ -d cov-bins/deps ] || { echo "::error::cov-bins/deps missing: the cov-bins artifact never unpacked" >&2; exit 1; }
+          [ -f cov-bins/lazyview ] || { echo "::error::cov-bins/lazyview missing: LAZYVIEW_TEST_ENGINE_BIN would point at nothing" >&2; exit 1; }
+          chmod +x cov-bins/deps/* cov-bins/lazyview
+          m=cov-bins/ci-manifest.tsv
+          [ -s "$m" ] || { echo "::error::$m missing or empty" >&2; exit 1; }
+          while IFS=$'\t' read -r n p; do
+            [ -n "$n" ] || continue
+            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n) is not a present, executable file" >&2; exit 1; }
+          done < "$m"
+          echo "cov-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: narrow the cell to the server it arms (chaos cells run one flavor)
+        # scripts/coverage.sh builds the harness's label=dsn list from SERVERS (group_dsns), so this job carries
+        # the SERVERS string of the matrix and nothing else. A chaos cell arms ONE upstream through the daemon
+        # (tests/common/toxi.rs), so it starts -- and names -- exactly one server, like ci.yml's chaos cell.
+        run: |
+          if [ "${{ matrix.run }}" = chaos ]; then
+            echo "SERVERS=${{ matrix.chaos_server }}" >> "$GITHUB_ENV"
+          fi
+      - name: pull the ${{ matrix.group }} group images${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (one bounded retry)
+        # #489's rule, unchanged: the images come from the registry exactly once, through the script that
+        # retries a transient EOF once and then names the image.
+        timeout-minutes: 15
+        run: |
+          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
+          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
+          scripts/ci-compose-pull.sh "${services[@]}"
+      - name: start the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (in the background)
+        run: |
+          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
+          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
+          docker compose up -d --quiet-pull "${services[@]}"
+      - name: wait for the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }}
+        run: |
+          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
+          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
+          docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} is up before any test
+        # Never measure against a server that never came up (run 46880663529 is the lesson, quoted in ci.yml):
+        # every test step below is gated on this step's outcome.
+        timeout-minutes: 10
+        id: servers-up
+        run: |
+          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
+          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
+          scripts/ci-compose-require-up.sh "${services[@]}"
+      - name: integration suites, instrumented (shard ${{ matrix.shard }})
+        if: steps.servers-up.outcome == 'success'
+        timeout-minutes: 90
+        # One binary at a time through scripts/ci-run-binaries.sh, the shard's suites from
+        # `scripts/ci-cells.sh --binaries`, the other jobs' filters from `--skips`, the chaos filters and the
+        # known-red files exactly as ci.yml's cell uses them. LLVM_PROFILE_FILE is set inside the script, where
+        # the category is decided: %p keeps one .profraw per process, so an engine a crash test SIGKILLs loses
+        # only its own counters, never another's.
+        run: scripts/coverage.sh --cell "${{ matrix.run }}"
+      - name: pack this cell's .profraw set
+        # `if: always()` on purpose: a suite that went red wrote coverage right up to the moment it failed, and
+        # that is exactly the code the number should credit. The count check is the workflow's own red: no
+        # profile at all means the run measured nothing, and publishing that as a percentage would lie.
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          [ -d "$COV_PROF" ] || { echo "::error::$COV_PROF never appeared: the cell ran no suite"; exit 1; }
+          n=$(find "$COV_PROF" -name '*.profraw' -type f | wc -l)
+          echo "$COV_PROF: $n .profraw file(s), $(du -sh "$COV_PROF" | cut -f1) on disk" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] || { echo "::error::no .profraw under $COV_PROF: the instrumented binaries wrote no profile" >&2; exit 1; }
+          command -v zstd >/dev/null || { echo "::error::zstd missing on the runner" >&2; exit 1; }
+          tar -cf - -C "$COV_PROF" . | zstd -3 -T0 -q -o profraw-integration-${{ matrix.group }}-${{ matrix.shard }}.tar.zst
+      - name: upload this cell's .profraw set
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-integration-${{ matrix.group }}-${{ matrix.shard }}
+          path: profraw-integration-${{ matrix.group }}-${{ matrix.shard }}.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+
+  unit:
+    # The unit category: the lib + bin unit tests, once, with LLVM_PROFILE_FILE. No server, no container. This
+    # is what the number is split FOR: without a separate profile set there is no way to say "the integration
+    # suites alone reach X %", which is the figure the owner asked for.
+    name: coverage (unit tests, instrumented)
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LAZYVIEW_TEST_ENGINE_BIN: cov-bins/lazyview
+      COV_PROF: ${{ github.workspace }}/cov-prof/unit
+      COV_TAG: unit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: get the instrumented binaries (built once by build)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: get the instrumented binaries (built once by build) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: check the instrumented binaries artifact
+        run: |
+          set -eu
+          [ -f cov-bins-tar/cov-bins.tar.zst ] || { echo "::error::the cov-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf cov-bins-tar/cov-bins.tar.zst
+          chmod +x cov-bins/deps/* cov-bins/lazyview
+          [ -s cov-bins/ci-manifest.tsv ] || { echo "::error::cov-bins/ci-manifest.tsv missing or empty" >&2; exit 1; }
+      - name: lib and bin unit tests, instrumented
+        # The three steps of ci.yml's `unit tests` job, same subjects: the whole lib + bin run with the two
+        # named-by-hand tests after it (the full-scale dedup burst and the asserting plan renderings test), so
+        # the unit number is measured over everything `unit tests` proves.
+        run: scripts/coverage.sh --unit
+      - name: pack the unit .profraw set
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          [ -d "$COV_PROF" ] || { echo "::error::$COV_PROF never appeared: the unit job ran no suite"; exit 1; }
+          n=$(find "$COV_PROF" -name '*.profraw' -type f | wc -l)
+          echo "$COV_PROF: $n .profraw file(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] || { echo "::error::no .profraw under $COV_PROF" >&2; exit 1; }
+          tar -cf - -C "$COV_PROF" . | zstd -3 -T0 -q -o profraw-unit.tar.zst
+      - name: upload the unit .profraw set
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-unit
+          path: profraw-unit.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+
+  pg-target:
+    # The PostgreSQL TARGET matrix (integration-pg's shape, the full tier): every major against the baseline
+    # source mysql84, the #521 verify-full leg against pg16-tls, the chaos_tgt_pg_ scenarios and the
+    # two-family kill against pg16 through the daemon, and the index suite. Same services, same order.
+    name: coverage (postgres target, mysql84 + pg14-pg19)
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      COMPOSE_FILE: docker-compose.test.yml
+      COMPOSE_PROFILES: chaos
+      SERVICES: mysql84 pg14 pg15 pg16 pg16-tls pg17 pg18 pg19 toxiproxy
+      LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
+      LAZYVIEW_TEST_ENGINE_BIN: cov-bins/lazyview
+      COV_PROF: ${{ github.workspace }}/cov-prof/integration
+      COV_TAG: pg-target
+      LAZYVIEW_HEALTH_ADDR: "off"
+      LAZYVIEW_TEST_REQUIRE_MULTI: "1"
+      LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: get the instrumented binaries (built once by build)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: get the instrumented binaries (built once by build) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: unpack the instrumented binaries
+        run: |
+          set -eu
+          [ -f cov-bins-tar/cov-bins.tar.zst ] || { echo "::error::the cov-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf cov-bins-tar/cov-bins.tar.zst
+          chmod +x cov-bins/deps/* cov-bins/lazyview
+          [ -s cov-bins/ci-manifest.tsv ] || { echo "::error::cov-bins/ci-manifest.tsv missing or empty" >&2; exit 1; }
+      - name: pull the servers' images (one bounded retry)
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
+      - name: generate the pg16-tls certificate (verify-full leg, #521)
+        # Before the servers boot: ssl=on reads the pair at start. scripts/pg-tls-cert.sh is the ONE place that
+        # makes this material, the same script a local run of the same leg uses.
+        run: scripts/pg-tls-cert.sh
+      - name: start the servers (in the background)
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --quiet-pull "${services[@]}"
+      - name: wait for the servers
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the servers are up before any test
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
+      - name: PostgreSQL target suites, instrumented
+        if: steps.servers-up.outcome == 'success'
+        timeout-minutes: 60
+        run: scripts/coverage.sh --legs pg-target
+      - name: the #521 verify-full TLS leg, instrumented
+        # The two lib tests that connect to pg16-tls with LAZYVIEW_TLS=verify-full. They live in
+        # src/target/postgres/connect.rs, so their counts come from the `lib` binary and go to the UNIT
+        # category's set: the same binaries decide a category, here and in ci.yml, where this step runs the
+        # manifest's `lib` entry too. scripts/coverage.sh --legs pg-tls carries ci.yml's gate for it (both
+        # names required by hand, a SKIP refused), so the rule lives in one place.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        timeout-minutes: 15
+        env:
+          COV_PROF: ${{ github.workspace }}/cov-prof/unit
+          COV_TAG: pg-target-tls
+          # The certificate names only `localhost`, so that is the connecting leg and 127.0.0.1 the refused one.
+          LAZYVIEW_TEST_PG_TLS_DSN: postgres://lv:lv@localhost:35442/lvtest
+          LAZYVIEW_TEST_PG_TLS_CA: ${{ github.workspace }}/tmp/ci-pg-tls/ca.crt
+          # Strict: the server is here, so a missing DSN or CA must panic, never print a SKIP the gate reads as
+          # green (tests/common/pg.rs).
+          LAZYVIEW_TEST_REQUIRE_PG_TLS: "1"
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: scripts/coverage.sh --legs pg-tls
+      - name: pack the TLS leg's .profraw set (unit category)
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        env:
+          COV_PROF: ${{ github.workspace }}/cov-prof/unit
+        run: |
+          set -euo pipefail
+          n=$(find "$COV_PROF" -name '*.profraw' -type f | wc -l)
+          echo "$COV_PROF: $n .profraw file(s) from the TLS leg" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] || { echo "::error::the TLS leg's lib run wrote no .profraw" >&2; exit 1; }
+          tar -cf - -C "$COV_PROF" . | zstd -3 -T0 -q -o profraw-unit-pg-tls.tar.zst
+      - name: upload the TLS leg's .profraw set
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-unit-pg-tls
+          path: profraw-unit-pg-tls.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+      - name: pack this leg's .profraw set
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          [ -d "$COV_PROF" ] || { echo "::error::$COV_PROF never appeared: the leg ran no suite"; exit 1; }
+          n=$(find "$COV_PROF" -name '*.profraw' -type f | wc -l)
+          echo "$COV_PROF: $n .profraw file(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] || { echo "::error::no .profraw under $COV_PROF" >&2; exit 1; }
+          tar -cf - -C "$COV_PROF" . | zstd -3 -T0 -q -o profraw-integration-pg-target.tar.zst
+      - name: upload this leg's .profraw set
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-integration-pg-target
+          path: profraw-integration-pg-target.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+      - name: stop the servers
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  pg-multi:
+    # The same target pinned at pg16 with the MySQL-family SOURCE rotated (integration-pg-multi's shape), the
+    # advisory sources included: the type map into PostgreSQL is per-flavor code, so their legs are coverage.
+    name: coverage (postgres target, mysql-family sources + pg16)
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      COMPOSE_FILE: docker-compose.test.yml
+      # `prerelease` unlocks mariadb132-pre, the advisory source leg of ci.yml's integration-pg-multi.
+      COMPOSE_PROFILES: prerelease
+      SERVICES: mysql80 mysql84 mysql97 mysql2610 percona84 percona97 mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb130 mariadb131 mariadb132-pre pg16
+      PG_SOURCES: mysql80 mysql84 mysql97 mysql2610 percona84 percona97 mariadb106 mariadb1011 mariadb114 mariadb118 mariadb123 mariadb130 mariadb131 mariadb132-pre
+      LAZYVIEW_TEST_ENGINE_BIN: cov-bins/lazyview
+      COV_PROF: ${{ github.workspace }}/cov-prof/integration
+      COV_TAG: pg-multi
+      LAZYVIEW_HEALTH_ADDR: "off"
+      LAZYVIEW_TEST_REQUIRE_MULTI: "1"
+      LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: get the instrumented binaries (built once by build)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: get the instrumented binaries (built once by build) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: unpack the instrumented binaries
+        run: |
+          set -eu
+          [ -f cov-bins-tar/cov-bins.tar.zst ] || { echo "::error::the cov-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf cov-bins-tar/cov-bins.tar.zst
+          chmod +x cov-bins/deps/* cov-bins/lazyview
+          [ -s cov-bins/ci-manifest.tsv ] || { echo "::error::cov-bins/ci-manifest.tsv missing or empty" >&2; exit 1; }
+      - name: pull the servers' images (one bounded retry)
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
+      - name: start the servers (in the background)
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --quiet-pull "${services[@]}"
+      - name: wait for the servers
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the servers are up before any test
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
+      - name: mysql-family sources into pg16, instrumented
+        if: steps.servers-up.outcome == 'success'
+        timeout-minutes: 45
+        run: scripts/coverage.sh --legs pg-multi
+      - name: pack this leg's .profraw set
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          [ -d "$COV_PROF" ] || { echo "::error::$COV_PROF never appeared: the leg ran no suite"; exit 1; }
+          n=$(find "$COV_PROF" -name '*.profraw' -type f | wc -l)
+          echo "$COV_PROF: $n .profraw file(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] || { echo "::error::no .profraw under $COV_PROF" >&2; exit 1; }
+          tar -cf - -C "$COV_PROF" . | zstd -3 -T0 -q -o profraw-integration-pg-multi.tar.zst
+      - name: upload this leg's .profraw set
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-integration-pg-multi
+          path: profraw-integration-pg-multi.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+      - name: stop the servers
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  pg-source:
+    # PostgreSQL as a SOURCE (integration-pgsrc's shape): pg17 + pg18 + pg19, the majors the owner's floor
+    # keeps, and the S2a-tls walsender over pg17-tls -- the grid's only ssl=on source, so the TLS legs the
+    # brief asks for are this job and the verify-full step of pg-target.
+    name: coverage (postgres source, pg17 + pg18 + pg19)
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      COMPOSE_FILE: docker-compose.test.yml
+      SERVICES: pg17 pg18 pg19 pg17-tls
+      LAZYVIEW_TEST_ENGINE_BIN: cov-bins/lazyview
+      COV_PROF: ${{ github.workspace }}/cov-prof/integration
+      COV_TAG: pg-source
+      LAZYVIEW_HEALTH_ADDR: "off"
+      LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: get the instrumented binaries (built once by build)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: get the instrumented binaries (built once by build) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: unpack the instrumented binaries
+        run: |
+          set -eu
+          [ -f cov-bins-tar/cov-bins.tar.zst ] || { echo "::error::the cov-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf cov-bins-tar/cov-bins.tar.zst
+          chmod +x cov-bins/deps/* cov-bins/lazyview
+          [ -s cov-bins/ci-manifest.tsv ] || { echo "::error::cov-bins/ci-manifest.tsv missing or empty" >&2; exit 1; }
+      - name: pull the servers' images (one bounded retry)
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
+      - name: generate the pg17-tls certificate (walsender TLS leg, S2a-tls)
+        run: scripts/pg-tls-cert.sh
+      - name: start the servers (in the background)
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --quiet-pull "${services[@]}"
+      - name: wait for the servers
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the servers are up before any test
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
+      - name: PostgreSQL source suites, instrumented
+        if: steps.servers-up.outcome == 'success'
+        timeout-minutes: 45
+        run: scripts/coverage.sh --legs pg-source
+      - name: pack this leg's .profraw set
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          [ -d "$COV_PROF" ] || { echo "::error::$COV_PROF never appeared: the leg ran no suite"; exit 1; }
+          n=$(find "$COV_PROF" -name '*.profraw' -type f | wc -l)
+          echo "$COV_PROF: $n .profraw file(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] || { echo "::error::no .profraw under $COV_PROF" >&2; exit 1; }
+          tar -cf - -C "$COV_PROF" . | zstd -3 -T0 -q -o profraw-integration-pg-source.tar.zst
+      - name: upload this leg's .profraw set
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-integration-pg-source
+          path: profraw-integration-pg-source.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+      - name: stop the servers
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  multi:
+    # The multi-server job (integration-multi's shape): three products at once, the cross-product scenario that
+    # only exists when a second target is down beside the first.
+    name: coverage (multi-server, mysql84 + percona97 + mariadb130)
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMPOSE_FILE: docker-compose.test.yml
+      SERVICES: mysql84 percona97 mariadb130
+      SERVERS: mysql84:33084 percona97:33197 mariadb130:33130
+      LAZYVIEW_TEST_ENGINE_BIN: cov-bins/lazyview
+      COV_PROF: ${{ github.workspace }}/cov-prof/integration
+      COV_TAG: multi
+      LAZYVIEW_HEALTH_ADDR: "off"
+      LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: get the instrumented binaries (built once by build)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: get the instrumented binaries (built once by build) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: unpack the instrumented binaries
+        run: |
+          set -eu
+          [ -f cov-bins-tar/cov-bins.tar.zst ] || { echo "::error::the cov-bins artifact never arrived (both download attempts)" >&2; exit 1; }
+          tar -I zstd -xf cov-bins-tar/cov-bins.tar.zst
+          chmod +x cov-bins/deps/* cov-bins/lazyview
+          [ -s cov-bins/ci-manifest.tsv ] || { echo "::error::cov-bins/ci-manifest.tsv missing or empty" >&2; exit 1; }
+      - name: pull the servers' images (one bounded retry)
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
+      - name: start the servers (in the background)
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --quiet-pull "${services[@]}"
+      - name: wait for the servers
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the servers are up before any test
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
+      - name: multi-server suites, instrumented
+        if: steps.servers-up.outcome == 'success'
+        timeout-minutes: 30
+        run: scripts/coverage.sh --legs multi
+      - name: pack this leg's .profraw set
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          [ -d "$COV_PROF" ] || { echo "::error::$COV_PROF never appeared: the leg ran no suite"; exit 1; }
+          n=$(find "$COV_PROF" -name '*.profraw' -type f | wc -l)
+          echo "$COV_PROF: $n .profraw file(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] || { echo "::error::no .profraw under $COV_PROF" >&2; exit 1; }
+          tar -cf - -C "$COV_PROF" . | zstd -3 -T0 -q -o profraw-integration-multi.tar.zst
+      - name: upload this leg's .profraw set
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cov-integration-multi
+          path: profraw-integration-multi.tar.zst
+          retention-days: 3
+          if-no-files-found: error
+      - name: stop the servers
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  report:
+    # Merges and reports each category from its own .profraw set (owner 2026-12-06: separate profdata per
+    # category, three numbers), publishes them in the job summary, and keeps the lcov + HTML + the three
+    # summary.json files for 30 days -- which is also next night's baseline.
+    name: coverage report
+    # `always()`: a red cell is exactly when the number matters most, and its profile still arrived. But no
+    # build, no measurement at all -- then there is nothing to say, and saying 0 % would be a lie.
+    if: always() && needs.build.result == 'success'
+    needs: [build, integration, unit, pg-target, pg-multi, pg-source, multi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read      # to read the PREVIOUS run's coverage-report artifact for the deltas
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: rust ${{ env.RUST_TOOLCHAIN }} + llvm-tools
+        # llvm-profdata and llvm-cov from the SAME pinned toolchain that built the profiles.
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component llvm-tools
+          rustup default "$RUST_TOOLCHAIN"
+          "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata" --version
+      - name: get the instrumented binaries (the objects the profiles belong to)
+        # llvm-cov resolves a profile through the binaries that produced it: the same cov-bins artifact every
+        # run job executed, so the coverage mappings and the counts cannot disagree.
+        timeout-minutes: 10
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cov-bins
+          path: cov-bins-tar
+      - name: unpack the instrumented binaries
+        run: |
+          set -eu
+          [ -f cov-bins-tar/cov-bins.tar.zst ] || { echo "::error::the cov-bins artifact never arrived" >&2; exit 1; }
+          tar -I zstd -xf cov-bins-tar/cov-bins.tar.zst
+          chmod +x cov-bins/deps/* cov-bins/lazyview
+      - name: collect the .profraw sets, one directory per category
+        # continue-on-error on purpose: with no matching artifact this step fails, and the report job would die
+        # with "No artifacts match" instead of the sentence that says what actually happened ("the run jobs
+        # written no profile at all"). The count below is the load-bearing guard.
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: |
+            cov-integration-*
+            cov-unit*
+          path: cov-artifacts
+          merge-multiple: false
+      - name: unpack each category
+        run: |
+          set -euo pipefail
+          mkdir -p prof/integration prof/unit cov/out
+          : > cov/out/suite-summary.txt
+          for a in cov-artifacts/*/; do
+            name=$(basename "$a")
+            case $name in
+              cov-unit*) cat=unit;;
+              cov-integration-*) cat=integration;;
+              *) echo "skipping artifact $name (not a profile set)"; continue;;
+            esac
+            # One subdirectory per artifact, NOT one flat pile: a .profraw file is named <pid>-<hash>_<seq>, and
+            # two cells on two runners reuse pids and hashes freely -- unpacked into the same directory, the
+            # second cell's file would silently overwrite the first's counters. merge_prof finds them either way
+            # (it walks the tree), so nesting costs nothing.
+            mkdir -p "prof/$cat/$name"
+            for f in "$a"*.tar.zst; do
+              [ -e "$f" ] || continue
+              tar -I zstd -xf "$f" -C "prof/$cat/$name"
+              echo "unpacked $f -> prof/$cat/$name"
+            done
+          done
+          # The cells' own suite lines, in one place: what ran, its exit, and its libtest summary line.
+          find prof -name 'suite-summary-*.txt' -exec cat {} + >> cov/out/suite-summary.txt || true
+          {
+            echo "### .profraw sets"
+            echo
+            echo "| category | .profraw files |"
+            echo "|---|---:|"
+            for c in integration unit; do echo "| $c | $(find prof/$c -name '*.profraw' -type f | wc -l) |"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: the previous night (for the deltas)
+        # Deltas come from the previous SUCCESSFUL run of THIS workflow's coverage-report artifact, not from a
+        # table someone has to keep: when it is gone (first nightly, or past the 30-day retention) the summary
+        # says there was nothing to compare with. The current run is excluded by its own id.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          mkdir -p cov/prev
+          prev=$(gh run list --workflow coverage.yml --branch "$GITHUB_REF_NAME" --limit 15 \
+                   --json databaseId,conclusion \
+                   --jq '[.[] | select(.conclusion=="success")] | map(.databaseId) | map(select(. != '${{ github.run_id }}')) | first // empty')
+          [ -n "${prev:-}" ] || { echo "no earlier successful nightly to compare with"; exit 0; }
+          if gh run download "$prev" -n coverage-report -D cov/prev >/dev/null 2>&1; then
+            # The artifact keeps the tree it was uploaded from, and upload-artifact drops the paths' common
+            # parent: the three summary-<category>.json files live under out/ -- or at the root, on an artifact
+            # uploaded before that layout. Both are looked for, and which one it was is printed.
+            # (out/ is where the step below gathers them before printing the numbers, so a published artifact
+            # always carries them; the bare-root case is only for an artifact of an older layout.)
+            found=
+            for d in cov/prev/out cov/prev; do
+              if [ -f "$d/summary-combined.json" ]; then
+                found=$d
+                echo "PREV_DIR=$d" >> "$GITHUB_ENV"
+                echo "deltas compare against run $prev ($(gh run view "$prev" --json createdAt --jq .createdAt)), summaries from $d" \
+                  | tee -a "$GITHUB_STEP_SUMMARY"
+                break
+              fi
+            done
+            # $GITHUB_ENV only reaches the NEXT step, so the verdict here has to come from the local variable:
+            # reading PREV_DIR back would print this sentence even on the run that just found the artifact.
+            [ -n "$found" ] || echo "run $prev's coverage-report artifact holds no summary-combined.json: the deltas will say so"
+          else
+            echo "run $prev holds no coverage-report artifact: the deltas will say so"
+          fi
+      - name: merge and report each category
+        # Three merges, three llvm-cov runs, ONE exclusion rule (scripts/coverage.sh's IGN plus the cfg(test)
+        # line ranges of scripts/coverage-summary.py): in every one of them the instrumented denominator and the
+        # covered numerator are production lines of src/. `combined` names BOTH profile directories, so its
+        # profdata is merged in one pass over the two sets rather than by merging twice and re-merging.
+        run: |
+          set -euo pipefail
+          scripts/coverage.sh --merge-report integration cov-bins cov/integration cov/out/suite-summary.txt prof/integration
+          scripts/coverage.sh --merge-report unit      cov-bins cov/unit      cov/out/suite-summary.txt prof/unit
+          scripts/coverage.sh --merge-report combined  cov-bins cov/combined  cov/out/suite-summary.txt prof/integration prof/unit
+      - name: publish the three numbers
+        env:
+          COV_WARN_BELOW: "90"   # the owner's bar of 2026-11-05, measured on the combined figure
+        run: |
+          set -euo pipefail
+          # --summary reads the three summary-<category>.json files out of ONE directory, so the categories'
+          # reports are gathered next to the suite list before the numbers are printed.
+          for c in integration unit combined; do
+            [ -f "cov/$c/summary-$c.json" ] && cp "cov/$c/summary-$c.json" cov/out/ || echo "$c produced no summary (its profile set never arrived)"
+          done
+          prev=()
+          [ -n "${PREV_DIR:-}" ] && prev=("$PREV_DIR")
+          scripts/coverage.sh --summary cov/out ${prev[@]+"${prev[@]}"} | tee cov/out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: publish the report (lcov + HTML + the three summary.json)
+        # if-no-files-found: warn, not error -- a category whose run job died before writing any profile has no
+        # lcov, and failing the upload then would throw away the two numbers that DID measure, and with them
+        # next night's baseline. The step above prints which category produced nothing.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: |
+            cov/out/summary.md
+            cov/out/suite-summary.txt
+            cov/integration/cov.lcov
+            cov/integration/summary-integration.json
+            cov/integration/report-integration.md
+            cov/integration/html
+            cov/unit/cov.lcov
+            cov/unit/summary-unit.json
+            cov/unit/report-unit.md
+            cov/unit/html
+            cov/combined/cov.lcov
+            cov/combined/summary-combined.json
+            cov/combined/report-combined.md
+            cov/combined/html
+          retention-days: 30
+          if-no-files-found: warn

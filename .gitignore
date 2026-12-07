@@ -19,6 +19,11 @@ target
 # rustc will dump stack traces when hitting an internal compiler error to PWD
 rustc-ice-*.txt
 
+# The engine the test harness spawns gets no environment (tests/common/engineproc.rs .env_clear()), so its
+# coverage runtime cannot see LLVM_PROFILE_FILE and writes default_<hash>_<n>_<m>.profraw to the inherited cwd.
+# scripts/coverage.sh gathers them into the category's profile set; a run that died mid-way leaves the rest here.
+default_*.profraw
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

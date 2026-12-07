@@ -1339,6 +1339,14 @@ jobs:
         # soak, ci:full on a draft, and a docs-only run. It also fails if a ci.yml job can still start
         # on a covered run: every job must gate on a scope output or carry the covered clause.
         run: scripts/ci-cover.sh --self-test
+      - name: nightly coverage self-test
+        # scripts/coverage.sh decides what .github/workflows/coverage.yml publishes, so the two halves of it
+        # that cannot fail loudly are checked here: which binaries each CATEGORY counts (a swapped category
+        # would print the unit number as the integration one and nothing else would notice), that an empty
+        # .profraw set is an error rather than a silent 0 %, the three numbers with their night-to-night
+        # deltas, and that the below-bar ::warning:: guards the COMBINED figure alone (the owner's 90 % bar of
+        # 2026-11-05 was measured on that shape). Fixtures only: no cargo, no llvm, no servers.
+        run: scripts/coverage.sh --self-test
 
   helm:
     name: helm chart (lint + render)
