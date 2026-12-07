@@ -23,7 +23,11 @@
 #
 # THE UNITS (what a path selects; a run is the union over its paths):
 #   none    prose only: lint and `unit tests` report, nothing is built
-#   base    build test binaries, unit tests, lint, helm, deny, features (every code change)
+#   base    build test binaries, unit tests, lint, helm, deny, features, library shape (every code
+#           change). `library shape` is the same cargo runs with --no-default-features, the shape
+#           lazy-wire-fire builds when it takes this crate as a git dependency (Cargo.toml's
+#           `default = ["service"]`): every job above passes the default features, so it is the one
+#           place a shared module reaching into a service module fails
 #   lts     the latest-LTS group cells A-E (mysql97 percona97 mariadb123), fast tier. A PR's tier, and
 #           part of `full` too: main, the nightly and a ci:full run run it (lv-super 2026-12-06)
 #   slow    the slow tier (tests/slow-tier.txt) in the lts cells
@@ -261,6 +265,18 @@ src/lib.rs                               base lts
 # steps are gated off with `if: false` while their issues block them (#568 galera, #569 pxc,
 # #570 gr; the promote leg awaits the owner ruling on #576) -- blocked legs, recorded as such in
 # ci.yml, not passing ones; one line each re-arms them when the issues land.
+#
+# public_surface (the crates plan, 2026-12-07) is the compile-and-call pin on the API lazy-wire-fire
+# builds against: the seven items that were `pub(crate)` when lwf's host code was measured by rustc
+# (source::{parse_set,render_set,merge_gtid}, source::mysql::{GtidSet,gtid_missing},
+# catalog::HEX_PARAM, Undecodable::tag) plus the trait impls that code builds on (Display/Ord of
+# Position, Ord of SpaceId, Clone/Debug/Default of IdSet, the P/U bounds of Buffer<Position,String>).
+# tests/ is a separate crate, so a pub(crate) slip is a compile error there and nowhere else -- inside
+# src/ the two spellings compile alike, and a trait impl compiles whether or not anyone outside can
+# call it. Both jobs that run it are `base` units and name every test of it by name (unit from the
+# build-tests artifact, five tests; nodefault in the shape lwf really builds --no-default-features plus
+# roaring,testkit -- six, the sixth being the testkit seam, which is pub only under that feature), and
+# it needs no server, so no cell shard runs it a third time.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -297,6 +313,7 @@ failover_source     failover_pxc_                    cluster
 failover_source     failover_gr_                    cluster
 failover_source     *                                               cells cluster
 otel_off_free       *                                               base cells
+public_surface      *                                               base
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 '
 
@@ -329,7 +346,7 @@ UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc 
 # under the embedder's serde_json features, #315); unit tests and the feature builds are the others.
 unit_job_ids() {
   case $1 in
-    base) echo "unit features lint";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
+    base) echo "unit features nodefault lint";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
     multi) echo integration-multi;; pg) echo integration-pg;; pgall) echo "integration-pg integration-pg-multi";;
     pgsrc) echo integration-pgsrc;; soak) echo soak-pr;; soak30) echo soak-smoke;;
     cluster) echo "failover-async galera114 pxc84 gr84 gr84-mp galera114-rsu";; *) echo "";;
@@ -446,7 +463,7 @@ jobs_of() { # units... -> check names, one per line (advisory ones included, mar
   if [ "$u" = none ] || [ -z "$u" ]; then
     printf '%s\n' "$(job_name scope)" "$(job_name lint)" "$(job_name unit)" "$(job_name ci-ok)"; return
   fi
-  for j in scope lint helm unit deny build-tests ci-ok; do job_name "$j"; done
+  for j in scope lint helm unit deny nodefault build-tests ci-ok; do job_name "$j"; done
   for f in $(features_of); do echo "optional features ($f)"; done
   cells_json $u | jq -r '.[] | "integration (\(.group) group, shard \(.shard)\(if .supervisor then ", supervisor \(.supervisor)" else "" end)\(if .advisory then ", advisory" else "" end))"'
   has "$u" multi && job_name integration-multi
@@ -692,7 +709,7 @@ self_test() {
     case " ${r#* } " in *" lts "*|*" groups "*|*" full "*) ;; *) err "a test reads $p, but its rule (${r:-none: full}) selects no integration cell";; esac
   done < <(grep -rhoE '"/(deploy|docker|scripts|examples|docs|src|\.github)/[^" ]+"' tests | tr -d '"' | sed 's|^/||' | sort -u)
   # 4. the names --required prints are ci.yml's: every job id named here exists, the matrix templates match
-  for j in scope lint helm unit deny build-tests ci-ok integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84; do
+  for j in scope lint helm unit deny nodefault build-tests ci-ok integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84; do
     [ -n "$(job_name "$j")" ] || err "ci.yml has no job '$j' with a name: (--required would print an empty name)"
   done
   local want

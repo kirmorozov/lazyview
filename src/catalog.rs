@@ -245,7 +245,7 @@ impl Column {
 /// with nothing left to owe it. Hex text is ASCII, the same bytes in every character set and on
 /// every server, so the server sizes it by its bytes. It costs twice the value's length in the
 /// statement, and nothing per binlog event: a lookup binds its images once per refresh.
-pub(crate) const HEX_PARAM: &str = "UNHEX(?)";
+pub const HEX_PARAM: &str = "UNHEX(?)";
 
 /// The start of a bound string's placeholder ([`text_param`]'s shape). The collation probes of the
 /// flavors (`crate::source::mysql::default_collation`, `crate::source::maria::default_collation`)
@@ -481,6 +481,9 @@ fn parse_labels(column_type: &str) -> Vec<String> {
 
 // The loaders' MySQL-shaped helpers moved to `source::mysql` with the loaders (F6); the tests
 // keep reaching them by these names.
+// The loaders' helpers the module's own tests reach through `use super::*` — so `cfg(test)`
+// alone: `test_catalog` builds fixtures without them, and a dependent that turns `testkit` on has
+// no use for them.
 #[cfg(test)]
 use crate::source::mysql::{generated_deps, keys_from, unescape_generation_expression};
 
@@ -492,14 +495,14 @@ mod tests;
 /// plan against, `wide_catalog` adds the columns a plan has to see by type (typed, opaque,
 /// generated) and the view, `linked_catalog` is the small star schema `access` plans its
 /// routes over, and `VIEW_CORPUS` holds the view statements both planners are checked against.
-#[cfg(test)]
-pub(crate) mod test_catalog {
+#[cfg(any(test, feature = "testkit"))]
+pub mod test_catalog {
     use super::{Column, TableInfo, TableRef};
     use std::collections::HashMap;
     use std::sync::Arc;
 
     /// A table of hand-built columns, keyed by its `(schema, name)` reference.
-    pub(crate) fn typed(name: &str, cols: Vec<Column>, pk: &[usize]) -> (TableRef, Arc<TableInfo>) {
+    pub fn typed(name: &str, cols: Vec<Column>, pk: &[usize]) -> (TableRef, Arc<TableInfo>) {
         let t = TableInfo {
             schema: "db".into(),
             name: name.into(),
@@ -514,11 +517,7 @@ pub(crate) mod test_catalog {
     }
 
     /// A table of `(name, data type)` columns; use `typed` where the type itself matters.
-    pub(crate) fn table(
-        name: &str,
-        cols: &[(&str, &str)],
-        pk: &[usize],
-    ) -> (TableRef, Arc<TableInfo>) {
+    pub fn table(name: &str, cols: &[(&str, &str)], pk: &[usize]) -> (TableRef, Arc<TableInfo>) {
         typed(
             name,
             cols.iter().map(|(n, ty)| Column::simple(n, ty)).collect(),
@@ -527,7 +526,7 @@ pub(crate) mod test_catalog {
     }
 
     /// The tables the block planner's tests plan against.
-    pub(crate) fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    pub fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
         [
             table(
                 "orders",
@@ -565,7 +564,7 @@ pub(crate) mod test_catalog {
     /// `catalog` plus the tables whose columns only a typed catalog can describe (opaque
     /// types, a collated `varchar`, JSON and BIT), a name with a backtick in it, and a view over
     /// `orders`: the union of what the analyzer's tests need.
-    pub(crate) fn wide_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    pub fn wide_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
         let opaque = |n: &str, ty: &str| Column::new(n, ty, ty, None, None, Some(16), true);
         let mut cat: HashMap<TableRef, Arc<TableInfo>> = [
             typed(
@@ -636,7 +635,7 @@ pub(crate) mod test_catalog {
     }
 
     /// The star schema `access` derives its routes from.
-    pub(crate) fn linked_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    pub fn linked_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
         [
             table(
                 "items",
@@ -663,7 +662,7 @@ pub(crate) mod test_catalog {
     /// The view statements of the planner tests, planned identically by both planners except for
     /// what the analyzer's differential test lists as improved. Both test modules iterate it, so
     /// a statement that moves stays in the corpus instead of silently leaving it.
-    pub(crate) const VIEW_CORPUS: &[&str] = &[
+    pub const VIEW_CORPUS: &[&str] = &[
     "CREATE VIEW v AS {sql}",
     "CREATE OR REPLACE ALGORITHM=MERGE DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW `db`.`v1` (a, b) AS SELECT id, status FROM orders WITH CASCADED CHECK OPTION;",
     "CREATE VIEW `v` AS ",

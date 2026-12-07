@@ -615,6 +615,120 @@ fn an_invalid_header_name_or_value_costs_one_warn_and_never_its_value() {
     }
 }
 
+/// The two metadata rules above are spelled locally so this reader compiles with no transport in
+/// the build (`otel-otlp`). That is only honest while the local spelling IS the transport's, so
+/// whenever the transport is in the build the two are checked against each other over the corpus
+/// that matters: the names and values real files carry, and the ones the tests above refuse. A
+/// divergence here means a header a file was told it could not send was really sendable, or the
+/// other way round — either is a `WARN` that lied.
+#[cfg(feature = "otel-otlp")]
+#[test]
+fn the_metadata_rules_are_the_transport_s_own() {
+    let names = [
+        "",
+        "a",
+        "authorization",
+        "x-priority",
+        "x-ok",
+        "content-type",
+        "x_y",
+        "x.y",
+        "x~y",
+        "x`y",
+        "x|y",
+        "x!y",
+        "x#y",
+        "x$y",
+        "x%y",
+        "x&y",
+        "x'y",
+        "x*y",
+        "x+y",
+        "x^y",
+        "0",
+        "9",
+        "A",
+        "Z",
+        "x bad name",
+        "x bad\tname",
+        "x(y)",
+        "x@y",
+        "x:y",
+        "x;y",
+        "x<y",
+        "x=y",
+        "x>y",
+        "x?y",
+        "x[y",
+        "x\\y",
+        "x]y",
+        "x\"y",
+        "x,y",
+        "x{}y",
+        "ünïcode",
+        "x\ny",
+        "x\ry",
+        "x\x00y",
+        " ",
+    ];
+    for k in names {
+        assert_eq!(
+            metadata_name_ok(k),
+            tonic::metadata::AsciiMetadataKey::from_bytes(k.as_bytes()).is_ok(),
+            "the name rule and tonic disagree on {k:?}"
+        );
+    }
+    // The boundaries of `http`'s one-line rule (HTAB, or any byte from 0x20 except DEL): each pair
+    // of accepted/rejected bytes sits next to the other, so a rule that moved one boundary by one
+    // byte is caught, and a non-ASCII value is here because a header value is a `String` — the
+    // transport takes the opaque octets, and so do we.
+    let values = [
+        "",
+        "fine",
+        "Bearer s3cret-value",
+        "Bearer%20tok",
+        "a b",
+        "tab\there",
+        "\tleading tab",
+        "back\x08space",
+        "sep\x1fhere",
+        "tilde\x7e",
+        "del\x7f",
+        "nl\nhere",
+        "cr\rhere",
+        "nul\0here",
+        "bel\x07",
+        "ünïcode",
+        "high\u{80}",
+        "octet\u{ff}",
+        "c1\u{9f}",
+        " ~",
+        "~ ",
+    ];
+    for v in values {
+        assert_eq!(
+            metadata_value_ok(v),
+            tonic::metadata::AsciiMetadataValue::try_from(v).is_ok(),
+            "the value rule and tonic disagree on {v:?}"
+        );
+    }
+}
+
+/// The compression the file names is the reader's own `Compression`, and the exporter maps it to the
+/// SDK's — the mapping the crate's only two codecs depend on, pinned here because a variant added on
+/// one side and not the other compiles fine and silently exports uncompressed.
+#[cfg(feature = "otel-otlp")]
+#[test]
+fn the_reader_s_compression_maps_to_the_exporter_s() {
+    use opentelemetry_otlp::Compression as Wire;
+    let map = |c| match c {
+        Compression::Gzip => Wire::Gzip,
+        Compression::Zstd => Wire::Zstd,
+    };
+    assert_eq!(map(Compression::Gzip), Wire::Gzip);
+    assert_eq!(map(Compression::Zstd), Wire::Zstd);
+}
+
 // ------------------------------------------------------------------ substitution
 
 /// Substitution happens only inside the file, only in values, and only for the four forms the

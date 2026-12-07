@@ -200,7 +200,7 @@ pub(crate) fn position_rule(header: BinlogEventHeader) -> Step {
 // DELETE row images (and STORED ones too on the releases in [`crate::source::MEASURED_BASE_ONLY`]),
 // and this family used to find columns by table position, so a REAL column after a VIRTUAL one
 // was read from the wrong place and such plans were refused. They are not refused any more: the
-// row reader maps an image of any logged width by name ([`crate::binlog::ImageMap`], C-01), and
+// row reader maps an image of any logged width by name (`binlog::ImageMap`, C-01), and
 // the planner inlines a VIRTUAL column to the exact CAST/CONVERT/COLLATE form of its declared
 // type (`crate::analyze::columns::virtual_conversion`), so the inlined expression and the value
 // the server itself reports agree. What is still refused is only what no image of any layout this

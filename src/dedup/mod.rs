@@ -24,8 +24,8 @@ pub mod hop;
 pub mod key;
 pub mod lane;
 pub mod stage;
-#[cfg(test)]
-pub(crate) mod testkit;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 
 use std::fmt::Debug;
 use std::hash::Hash;

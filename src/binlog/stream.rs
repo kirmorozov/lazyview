@@ -340,6 +340,116 @@ impl ColumnMap {
     }
 }
 
+/// The `testkit` seam of [`ColumnMap`] (the `testkit` feature, so the semver surface a shipping
+/// dependency promises has no fixture builder in it): a map of a table the caller invents, with no
+/// server and no dump behind it.
+///
+/// It exists because `ColumnMap::new` is private and takes the server's own bytes: a dependent that
+/// wants to hand the row path a `DecodedRows` of its own (lazy-wire-fire's row tests, its issue #612) could
+/// name the type but not build one. Together with [`ImageColumns::from_ordinals`] it is the whole
+/// seam — with those two, `DecodedRows`' three fields, which are `pub`, say everything.
+///
+/// Nothing on the engine's path goes through here: the reader builds every map the engine sees, from
+/// the TABLE_MAP the server sent (`Tracker::on_table_map`), and this function only borrows the
+/// same parser (`Event::read_event`) to keep the two shapes identical. A map built here is a map
+/// whose TABLE_MAP the caller wrote: same columns, same names, one type.
+#[cfg(any(test, feature = "testkit"))]
+impl ColumnMap {
+    /// The map of `table_id`.`schema`.`table`, whose columns are `columns` — every one of them
+    /// nullable and `LONG`, which is all the row path needs from a type (a test that decodes values
+    /// asks the map for [`ColumnMap::table_map`] and decodes with it, as the reader does).
+    ///
+    /// The names are the server's: they reach the map through the TABLE_MAP's `COLUMN_NAME` optional
+    /// metadata, the same field a server with `binlog_row_metadata=FULL` writes, so
+    /// [`ColumnMap::name`] answers from the same code path a live table map does. Refuses what a
+    /// TABLE_MAP cannot hold: no columns, or a name longer than the 250 bytes one length byte can
+    /// carry.
+    pub fn for_test_table(
+        table_id: u64,
+        schema: &str,
+        table: &str,
+        columns: &[&str],
+    ) -> Result<Arc<ColumnMap>> {
+        use mysql_async::binlog::events::FormatDescriptionEvent;
+        use mysql_async::binlog::BinlogVersion;
+
+        const LONG: u8 = 0x03; // MYSQL_TYPE_LONG, the one type this shape declares
+        const COLUMN_NAME: u8 = 4; // OptionalMetadataField::ColumnName
+        /// MySQL's packed integer, the form every count and length in an event body travels in.
+        fn packed(v: usize, out: &mut Vec<u8>) {
+            match v {
+                0..=250 => out.push(v as u8),
+                251..=0xffff => {
+                    out.push(0xfc);
+                    out.extend_from_slice(&(v as u16).to_le_bytes());
+                }
+                0x1_0000..=0xff_ffff => {
+                    out.push(0xfd);
+                    out.extend_from_slice(&(v as u32).to_le_bytes()[..3]);
+                }
+                _ => {
+                    out.push(0xfe);
+                    out.extend_from_slice(&(v as u32).to_le_bytes());
+                }
+            }
+        }
+
+        let n = columns.len();
+        if n == 0 {
+            anyhow::bail!("a table map of no columns maps no table");
+        }
+        for name in std::iter::once(schema)
+            .chain(std::iter::once(table))
+            .chain(columns.iter().copied())
+        {
+            if name.len() > 250 {
+                anyhow::bail!("{name:?} is longer than one length byte can carry");
+            }
+        }
+        // The post-header and body, field by field, as the server writes them (the module's own
+        // tests build the same bytes; see `tests::table_map_named`).
+        let mut body = Vec::new();
+        body.extend_from_slice(&table_id.to_le_bytes()[..6]);
+        body.extend_from_slice(&0u16.to_le_bytes()); // flags
+        for name in [schema, table] {
+            body.push(name.len() as u8);
+            body.extend_from_slice(name.as_bytes());
+            body.push(0); // the NUL that terminates each of the two names
+        }
+        packed(n, &mut body); // columns_count
+        body.extend_from_slice(&vec![LONG; n]); // columns_type
+        packed(0, &mut body); // columns_metadata: LONG declares none
+        body.extend_from_slice(&vec![0xff; n.div_ceil(8)]); // null_bitmask: every column nullable
+        let mut names = Vec::new();
+        for name in columns {
+            packed(name.len(), &mut names);
+            names.extend_from_slice(name.as_bytes());
+        }
+        body.push(COLUMN_NAME);
+        packed(names.len(), &mut body); // the field's size, then the field itself
+        body.extend_from_slice(&names);
+        // And the 19-byte common header, so this is an event the same parser reads.
+        let mut packet = Vec::with_capacity(19 + body.len());
+        packet.extend_from_slice(&0u32.to_le_bytes()); // timestamp: never read here
+        packet.push(ty::TABLE_MAP);
+        packet.extend_from_slice(&0u32.to_le_bytes()); // server id
+        packet.extend_from_slice(&((19 + body.len()) as u32).to_le_bytes());
+        packet.extend_from_slice(&((19 + body.len()) as u32).to_le_bytes()); // log_pos
+        packet.extend_from_slice(&0u16.to_le_bytes()); // flags
+        packet.extend_from_slice(&body);
+        let ev = Event::read(
+            &FormatDescriptionEvent::new(BinlogVersion::Version4),
+            &packet[..],
+        )
+        .context("the test table map the caller asked for is not a TABLE_MAP")?;
+        let tme: TableMapEvent<'_> = ev
+            .read_event()
+            .context("the test table map the caller asked for does not parse")?;
+        let tme = tme.into_owned();
+        Ok(Arc::new(ColumnMap::new(tme, &body)?))
+    }
+}
+
 /// The table columns one image of a rows event carries, read from the event's own
 /// present-columns bitmap: value `j` of every row's image is table column `ordinal(j)`.
 ///
@@ -404,6 +514,57 @@ impl ImageColumns {
     /// The name of the column the image's value `value` belongs to.
     pub fn name(&self, value: usize) -> Option<&str> {
         self.map.name(self.ordinal(value)?)
+    }
+}
+
+/// The `testkit` seam of [`ImageColumns`], the partner of [`ColumnMap::for_test_table`] — see that
+/// block for why the seam exists and why it is behind the feature.
+#[cfg(any(test, feature = "testkit"))]
+impl ImageColumns {
+    /// The image of a rows event the caller holds, whose values are the table's columns `ordinals`,
+    /// in the image's order: what the event's present-columns bitmap says, said by hand.
+    ///
+    /// `ordinals` must be strictly ascending (the bitmap's ones are: a value's position in the image
+    /// is its rank among the present columns) and each must be a column of `map`, or the image would
+    /// read one value as another column — which is the failure mode the whole type exists to prevent
+    /// (`ImageColumns::ordinal` is the only thing standing between an index into the image and an
+    /// index into the table). `0..map.len()` is the full image and shares the map's own run of
+    /// ordinals, exactly as [`ImageColumns::new`] does.
+    pub fn from_ordinals(
+        map: &Arc<ColumnMap>,
+        ordinals: impl IntoIterator<Item = usize>,
+    ) -> Result<ImageColumns> {
+        let mut seen: Vec<u16> = Vec::new();
+        let mut last: Option<usize> = None;
+        for o in ordinals {
+            if o >= map.len() {
+                anyhow::bail!("an image of a {}-column table names column {o}", map.len());
+            }
+            if let Some(p) = last {
+                if o <= p {
+                    anyhow::bail!(
+                        "an image's ordinals ascend ({p} then {o}): the present-columns bitmap's \
+                         ones are the rank of each value, not a set"
+                    );
+                }
+            }
+            last = Some(o);
+            seen.push(
+                u16::try_from(o)
+                    .map_err(|_| anyhow!("column {o} is past the last column an image can name"))?,
+            );
+        }
+        // Strictly ascending, every one a column of the map, and as many as the table has: that is
+        // exactly `0..len`, the image every full row carries — which the map hands out shared.
+        let ordinals: Arc<[u16]> = if seen.len() == map.len() {
+            map.full.clone()
+        } else {
+            seen.into()
+        };
+        Ok(ImageColumns {
+            ordinals,
+            map: map.clone(),
+        })
     }
 }
 
@@ -516,7 +677,7 @@ impl Tracker {
         }
     }
 
-    pub(super) fn table_map(&self, table_id: u64) -> Option<&TableMapEvent<'static>> {
+    pub fn table_map(&self, table_id: u64) -> Option<&TableMapEvent<'static>> {
         self.tables.get(&table_id).map(|e| &e.map.tme)
     }
 

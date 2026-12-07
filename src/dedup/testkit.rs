@@ -37,7 +37,7 @@ fn column(name: &str, ty: &str) -> Column {
 
 /// `db.<name>` with `cols` (name, declared type; `"bigint unsigned"` gives an unsigned column)
 /// and primary key `pk`.
-pub(crate) fn table(name: &str, cols: &[(&str, &str)], pk: &[usize]) -> (TableRef, Arc<TableInfo>) {
+pub fn table(name: &str, cols: &[(&str, &str)], pk: &[usize]) -> (TableRef, Arc<TableInfo>) {
     let t = TableInfo {
         schema: "db".into(),
         name: name.into(),
@@ -55,7 +55,7 @@ pub(crate) fn table(name: &str, cols: &[(&str, &str)], pk: &[usize]) -> (TableRe
 /// key_id, scope_id, val, note; PK the first three), item_links (child_id, parent_id; PK both),
 /// slugs (slug, kind_id; PK the VARCHAR slug), counters (id, kind_id; PK the UNSIGNED BIGINT id),
 /// tags (code, kind_id; PK the SMALLINT code).
-pub(crate) fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+pub fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
     [
         table(
             "items",
@@ -95,7 +95,7 @@ pub(crate) fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
 /// [`catalog`] with `items`.`owner_id` referencing `owners`.`id`: deletes cascade with
 /// `on_delete` (and key updates with Cascade), the `Via::Direct` shape where the parent's
 /// key gives the unit.
-pub(crate) fn catalog_fk(on_delete: FkAction) -> HashMap<TableRef, Arc<TableInfo>> {
+pub fn catalog_fk(on_delete: FkAction) -> HashMap<TableRef, Arc<TableInfo>> {
     let mut cat = catalog();
     let mut t = (*cat[&("db".into(), "items".into())]).clone();
     t.cascades = vec![ForeignKey {
@@ -110,7 +110,7 @@ pub(crate) fn catalog_fk(on_delete: FkAction) -> HashMap<TableRef, Arc<TableInfo
 }
 
 /// The plan of `CREATE VIEW v AS <sql>` over `tables`, through the analyzer's front end.
-pub(crate) fn plan_in(sql: &str, tables: &HashMap<TableRef, Arc<TableInfo>>) -> Arc<ViewPlan> {
+pub fn plan_in(sql: &str, tables: &HashMap<TableRef, Arc<TableInfo>>) -> Arc<ViewPlan> {
     Arc::new(
         crate::analyzer::plan(
             &parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap(),
@@ -122,12 +122,12 @@ pub(crate) fn plan_in(sql: &str, tables: &HashMap<TableRef, Arc<TableInfo>>) -> 
 }
 
 /// [`plan_in`] over [`catalog`].
-pub(crate) fn plan(sql: &str) -> Arc<ViewPlan> {
+pub fn plan(sql: &str) -> Arc<ViewPlan> {
     plan_in(sql, &catalog())
 }
 
 /// A full image of integer columns (`None`: SQL NULL).
-pub(crate) fn row(vals: &[Option<i64>]) -> BinlogRow {
+pub fn row(vals: &[Option<i64>]) -> BinlogRow {
     row_typed(
         &vals
             .iter()
@@ -137,7 +137,9 @@ pub(crate) fn row(vals: &[Option<i64>]) -> BinlogRow {
 }
 
 /// One cell of a row image: its value and the column type its binlog column declares.
-pub(crate) enum Cell<'a> {
+///
+/// `pub` because [`row_typed`] takes it: a dependent that turns `testkit` on builds rows this way.
+pub enum Cell<'a> {
     Int(i64),
     /// An unsigned binlog value: its column carries `UNSIGNED_FLAG`, the way a wide UNSIGNED
     /// column's does.
@@ -149,7 +151,7 @@ pub(crate) enum Cell<'a> {
 
 /// A full image whose columns are declared from the cells' types, the way a TABLE_MAP declares
 /// the table's columns.
-pub(crate) fn row_typed(cells: &[Cell<'_>]) -> BinlogRow {
+pub fn row_typed(cells: &[Cell<'_>]) -> BinlogRow {
     let cols: Arc<[mysql_async::Column]> = cells
         .iter()
         .map(|c| {
