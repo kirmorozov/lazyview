@@ -649,6 +649,50 @@ pub(crate) async fn gtid_wait(
 /// the host's read-endpoint setting is set (`setting` below). Refuses, never warns: an
 /// unfenceable reader would serve stale rows with no signal.
 pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str) -> Result<()> {
+    // Galera first, because its member is fenced by something else entirely (§6.4): a member has no
+    // replica applier, so the wait below is a question it cannot answer for a position its own
+    // history holds. Asking it here would refuse the one configuration the plan supports (the lane
+    // runs `wsrep_gtid_mode=ON` on every member), and asking it per batch refused 152 reads of a
+    // position the member reported in `gtid_binlog_state`. What a member IS fenced by is the
+    // provider's session-causal guard plus a coverage check of its own state, so those two are what
+    // the pre-flight proves.
+    if mysql::is_wsrep_node(conn).await? {
+        if mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
+            .await?
+            .is_none()
+        {
+            bail!(
+                "the read endpoint is refused: a Galera node without wsrep_sync_wait cannot \
+                 give session-causal reads — unset {setting}"
+            );
+        }
+        // The statement the fence asks per batch, proven here with the wait proven for a replica:
+        // grants and the GTID state answer in the server's own words. `wsrep_gtid_mode` is not
+        // asked, whatever the MySQL family's pre-flight asks, for the reason in the note below.
+        let state: Option<Option<String>> = conn
+            .exec_first("SELECT CAST(@@GLOBAL.gtid_binlog_state AS CHAR)", ())
+            .await
+            .with_context(|| {
+                format!(
+                    "the read endpoint cannot read @@GLOBAL.gtid_binlog_state (GTIDs? grants?) — \
+                     a member whose own GTID state cannot be read cannot be fenced exactly; \
+                     unset {setting}"
+                )
+            })?;
+        if state.flatten().is_none() {
+            bail!(
+                "the read endpoint is refused: @@GLOBAL.gtid_binlog_state answered NULL (GTIDs \
+                 off?) — a member that keeps no GTID state cannot be checked for the position a \
+                 read needs; unset {setting}"
+            );
+        }
+        // Deliberately no `wsrep_gtid_mode` check, whatever the MySQL family's pre-flight asks: the
+        // Galera lane runs the mode ON on every member (docker-compose.test.yml sets it with
+        // `wsrep_gtid_domain_id`, and the lane asserts it per member), so a member's set *is*
+        // cluster-continuous and a refusal on that variable would turn away the configuration the
+        // plan supports.
+        return Ok(());
+    }
     // The wait itself, with timeout 0 (§6.3): function existence, grants and the GTID state all
     // answer through it in the server's own words. `0-0-0` in the node's own domain id is
     // trivially executed, so a healthy node answers 0.
@@ -675,24 +719,6 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
              — a replica without GTIDs cannot be fenced exactly; unset {setting}"
         ),
     }
-    // Galera (§6.4): the session-causal guard must exist; `init_read_session` sets it per read
-    // connection below.
-    if mysql::is_wsrep_node(conn).await?
-        && mysql::var_opt(conn, "SELECT CAST(@@GLOBAL.wsrep_sync_wait AS CHAR)")
-            .await?
-            .is_none()
-    {
-        bail!(
-            "the read endpoint is refused: a Galera node without wsrep_sync_wait cannot \
-                   give session-causal reads"
-        );
-    }
-    // Deliberately no `wsrep_gtid_mode` check here, whatever the MySQL family's pre-flight asks:
-    // the Galera lane runs the mode ON on every member (docker-compose.test.yml sets it with
-    // `wsrep_gtid_domain_id`, and the lane asserts it per member), so a member's set *is*
-    // cluster-continuous and a refusal on that variable would turn away the configuration the
-    // plan supports. What looked like an unanswerable wait here was the build's barrier asking
-    // in the cursor's grammar (see [`Engine::executed_wait_text`]'s use in the build).
     Ok(())
 }
 
@@ -703,8 +729,14 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
 /// bound is asked of `wsrep_sync_wait_timeout`; where the server does not know that variable the
 /// provider default stays (the batch's GTID wait above remains the freshness bound — a stalled
 /// applier hangs the read, it never answers stale).
-pub(crate) async fn init_read_session(conn: &mut Conn, ceil_s: u64) -> Result<()> {
-    if mysql::is_wsrep_node(conn).await? {
+///
+/// Answers whether this is a wsrep node, which is what the engine remembers on the read role to
+/// decide how a batch fences (see [`crate::engine::Engine::read_wait_on`]): a member has no applier
+/// to wait for, so it is fenced by this guard plus a coverage check of its own GTID state, not by
+/// `MASTER_GTID_WAIT`.
+pub(crate) async fn init_read_session(conn: &mut Conn, ceil_s: u64) -> Result<bool> {
+    let wsrep = mysql::is_wsrep_node(conn).await?;
+    if wsrep {
         conn.query_drop("SET SESSION wsrep_sync_wait = 1").await?;
         // The bound is asked, not demanded: an older provider without the variable keeps its
         // own default (see the doc line above).
@@ -712,7 +744,7 @@ pub(crate) async fn init_read_session(conn: &mut Conn, ceil_s: u64) -> Result<()
             .query_drop(format!("SET SESSION wsrep_sync_wait_timeout = {ceil_s}"))
             .await;
     }
-    Ok(())
+    Ok(wsrep)
 }
 
 pub(crate) async fn gtid_covers(conn: &mut Conn, saved: Option<&str>) -> Result<bool> {

@@ -100,14 +100,38 @@ pub(super) fn lag_error(endpoint: &str, target: &str, bound_ms: u64) -> anyhow::
 /// client loop) capped at the operator's bound. Any answer but "executed" is the §5 error,
 /// with the server's own words when it spoke. One round trip per batch on a connection that
 /// issues the batch's SELECTs anyway; nothing per binlog event.
+///
+/// A wsrep (Galera) member is the exception, and `wsrep` says so: `MASTER_GTID_WAIT` asks a
+/// *replica's* applier to reach a position, and a member has none — every committed writeset reaches
+/// it through the provider, and the transactions land in its own `gtid_binlog_state`. Asked about a
+/// position a member demonstrably holds, the function answers "no" and keeps answering it: the
+/// galera lane refused the same position 152 times, wrote 76 refresh errors and never built the
+/// target, while writer and reader reported the identical `gtid_binlog_state`. So on a member the
+/// fence is the two things that do mean something there: the provider's session-causal guard, which
+/// [`crate::source::init_read_session`] put on this connection, and one coverage question against
+/// the member's own state — the same one statement the refused wait cost. A member that does not
+/// have the position yet is refused with the §5 error like any lagging reader: never a stale read,
+/// and the batch retries after its window.
 pub(super) async fn wait_for_read_position(
     conn: &mut Conn,
     flavor: Flavor,
+    wsrep: bool,
     target: &str,
     ceil_s: u64,
     endpoint: &str,
     bound_ms: u64,
 ) -> Result<()> {
+    if wsrep {
+        return match source::maria::gtid_covers(conn, Some(target)).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(lag_error(endpoint, target, bound_ms).context(
+                "the member's own gtid_binlog_state does not hold the position yet (a wsrep node \
+                 is caught up by its provider, not by a replica applier: check the member with \
+                 `SHOW STATUS LIKE 'wsrep_last_committed'` and the writer's own binlog)",
+            )),
+            Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
+        };
+    }
     let r = match flavor {
         Flavor::MySql => mysql::gtid_wait_timeout(conn, target, ceil_s).await,
         Flavor::Percona => source::percona::gtid_wait(conn, target, ceil_s).await,
@@ -180,12 +204,12 @@ impl Engine {
                 }
             }
         }
-        let (endpoint, ceil_s, bound_ms) = {
+        let (endpoint, ceil_s, bound_ms, wsrep) = {
             let rr = self
                 .read_role
                 .as_ref()
                 .expect("read barrier asked without a read endpoint");
-            (rr.endpoint.clone(), rr.ceil_s(), rr.bound_ms)
+            (rr.endpoint.clone(), rr.ceil_s(), rr.bound_ms, rr.wsrep)
         };
         self.metrics.beat();
         let flavor = self.flavor;
@@ -193,7 +217,8 @@ impl Engine {
         let r = self
             .src
             .run(async |c| {
-                wait_for_read_position(c, flavor, target, ceil_s, &endpoint, bound_ms).await?;
+                wait_for_read_position(c, flavor, wsrep, target, ceil_s, &endpoint, bound_ms)
+                    .await?;
                 Ok(c.id())
             })
             .await;

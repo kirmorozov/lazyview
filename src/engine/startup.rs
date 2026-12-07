@@ -443,12 +443,12 @@ impl Engine {
                 );
             }
             let ceil_s = cfg.read_max_lag_ms.div_ceil(1000).max(1);
-            let read_id = src
+            let (wsrep, read_id) = src
                 .run(async |c| {
                     source::read_preflight(c, info.flavor, ceil_s, super::read::READ_SETTING)
                         .await?;
-                    source::init_read_session(c, info.flavor, ceil_s).await?;
-                    Ok(c.id())
+                    let wsrep = source::init_read_session(c, info.flavor, ceil_s).await?;
+                    Ok((wsrep, c.id()))
                 })
                 .await?;
             let endpoint = read_label;
@@ -460,6 +460,7 @@ impl Engine {
             read_role = Some(ReadRole {
                 endpoint,
                 bound_ms: cfg.read_max_lag_ms,
+                wsrep,
                 read_id: Some(read_id),
                 ctrl,
                 ctrl_opts,
@@ -1211,12 +1212,17 @@ impl Engine {
                     match self
                         .src
                         .run(async |c| {
-                            source::init_read_session(c, flavor, ceil_s).await?;
-                            Ok(c.id())
+                            let wsrep = source::init_read_session(c, flavor, ceil_s).await?;
+                            Ok((wsrep, c.id()))
                         })
                         .await
                     {
-                        Ok(id) => rr.read_id = Some(id),
+                        // The wsrep verdict is re-read with the guard: a heal may connect to
+                        // another node of the endpoint, and the fence's shape follows it.
+                        Ok((wsrep, id)) => {
+                            rr.wsrep = wsrep;
+                            rr.read_id = Some(id);
+                        }
                         Err(e) => {
                             // No id without a live session: a lookup that passes its bound on this
                             // connection reports the bound and drops the connection rather than

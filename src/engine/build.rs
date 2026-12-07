@@ -179,6 +179,7 @@ impl Engine {
             ceil_s: rr.ceil_s(),
             bound_ms: rr.bound_ms,
             endpoint: rr.endpoint.clone(),
+            wsrep: rr.wsrep,
             ctrl_opts: rr.ctrl_opts.clone(),
             flavor: self.flavor,
         });
@@ -2059,9 +2060,16 @@ pub(super) async fn build_task(
         // (the supervisor retries it) — never stale rows, never a silent source fallback.
         if let Some(rb) = &read_barrier {
             if let Some(t) = rb.target.as_deref() {
-                let (flavor, ceil_s, bound_ms) = (rb.flavor, rb.ceil_s, rb.bound_ms);
-                let wait =
-                    wait_for_read_position(&mut src, flavor, t, ceil_s, &rb.endpoint, bound_ms);
+                let (flavor, ceil_s, bound_ms, wsrep) = (rb.flavor, rb.ceil_s, rb.bound_ms, rb.wsrep);
+                let wait = wait_for_read_position(
+                    &mut src,
+                    flavor,
+                    wsrep,
+                    t,
+                    ceil_s,
+                    &rb.endpoint,
+                    bound_ms,
+                );
                 on_source(&src_peer, every, m, wait)
                     .await
                     .with_context(|| format!("the build of `{name}` cannot read its source"))?;

@@ -853,6 +853,12 @@ struct ReadRole {
     endpoint: String,
     /// The operator's bound for one batch wait, ms (`LAZYVIEW_READ_MAX_LAG_MS`).
     bound_ms: u64,
+    /// The read endpoint is a wsrep (Galera) member, as [`crate::source::init_read_session`] found
+    /// it on this connection: a member has no applier, so the batch fences on the provider's
+    /// session-causal guard plus a coverage check of the member's own GTID state instead of asking
+    /// it `MASTER_GTID_WAIT` — a question a member answers as "no" for a set it holds (see
+    /// [`Engine::read_wait_on`]). Re-read on every heal, because a heal may connect elsewhere.
+    wsrep: bool,
     /// The `src` connection's server-side id, as the last batch wait saw it (see
     /// [`Engine::read_wait_on`]): the statement bound of §4 cancels *that* session, so the cancel
     /// needs the id without asking the blocked connection for it. `None` until a wait has run on
@@ -876,6 +882,8 @@ struct ReadBarrier {
     ceil_s: u64,
     bound_ms: u64,
     endpoint: String,
+    /// As [`ReadRole::wsrep`]: the build's one wait fences the same way the batch's does.
+    wsrep: bool,
     ctrl_opts: Opts,
     flavor: Flavor,
 }
