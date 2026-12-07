@@ -8,7 +8,7 @@ use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Posit
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
-    hand_kept_keys, hand_rebuild_to_build, holds_at_read, kept_after_no_target_round,
+    hand_kept_keys, hand_rebuild_to_build, holds_at_read, kept_after_no_target_round, lower_since,
     owe_excluded_target, since_after_round, stale_from,
 };
 use crate::engine::startup::run;
@@ -138,9 +138,14 @@ impl Engine {
         // its handle is aborted (a report that comes anyway finds no version, and the
         // `late_build_reports` counter is where that is seen), and the shadow it was writing is
         // dropped with the rest.
+        // The position of what the task held comes back with the rebuild that stands for it
+        // (`Catch::since`): `n.since` is only the position of what arrived while it ran.
         if n.buffering {
             n.task.abort();
             n.dirty.rebuild = true;
+            if let Some(c) = n.catch.take() {
+                lower_since(&mut n.since, c.since);
+            }
         }
         for t in &n.targets {
             if !n.swapped.contains(t) {

@@ -13,7 +13,9 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{lag_entry_held, save_floor_of, stale_from, LAG_MAX_FAILURES};
+use crate::engine::lag::{
+    lag_entry_held, lower_since, save_floor_of, stale_from, LAG_MAX_FAILURES,
+};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
@@ -761,17 +763,25 @@ impl Engine {
         // promise: a buffered change is never simply dropped, because what the task held
         // travels back in its report); otherwise this is the step that used to sit here,
         // right before the swap dispatch, resumed with what the task brought back.
-        if let Some(c) = n.catch.take() {
-            n.buffering = false;
-            let Catch { layout, first_err } = c;
+        //
+        // The position of what the task holds travels with it (`Catch::since`), and `n.since`
+        // is the position of what arrived for the version while the task ran (`n.dirty`). Folding
+        // the two into one before the swap is what let the second one go: the swap round took
+        // `n.since` away, a successful run handed back an empty `rest`, so nothing put it back,
+        // and the live version the swap made carried those changes with no position — its first
+        // refresh then pinned a target that failed it at the reader's position instead of theirs,
+        // and `applied()` and the saved position passed changes no target had written.
+        if n.catch.is_some() {
             let mut b = match n.done.take() {
                 Some(Ok(Built {
                     buffered: Some(b), ..
                 })) => *b,
                 // A build report can no longer be owed here: the round that started the apply
-                // consumed it. A version that is left with no report at all (its task aborted
-                // with the channel closed under it) is abandoned the way a lost build report
-                // abandons one, with its buffer.
+                // consumed it. A version that is left with no report of its own (its task
+                // aborted with the channel closed under it, or a build-shaped report for its
+                // generation) is abandoned the way a lost build report abandons one — and as a
+                // version whose task may still hold the buffer: `buffering` stays set, so
+                // `next_failed` aborts that task and asks the rebuild that covers what it held.
                 Some(Ok(_)) | Some(Err(_)) | None => {
                     let e = anyhow!(
                         "the catch-up of the changes buffered during the build reported nothing"
@@ -779,6 +789,15 @@ impl Engine {
                     self.next_failed(i, n, e).await;
                     return;
                 }
+            };
+            n.buffering = false;
+            let Some(Catch {
+                layout,
+                first_err,
+                since: handed,
+            }) = n.catch.take()
+            else {
+                unreachable!("checked above")
             };
             let mut first_err = first_err.map(|s| anyhow!(s));
             // What the run's own statements cost, from the task's own tally. Not folded into the
@@ -796,11 +815,17 @@ impl Engine {
                 self.target_down(i, &n.name, &t, Some(&plan), &e).await;
                 first_err.get_or_insert(e);
             }
+            // What the run did not apply, with the position it is the oldest change of: the
+            // buffer the task was handed, so `handed` (the rule of `Version::take_back`, where a
+            // buffer that holds nothing brings no position back).
+            let rest = std::mem::take(&mut b.rest);
+            let rest_since = if rest.is_empty() { None } else { handed };
             if let Some(e) = b.err.take() {
                 if binlog::is_transient(&e) {
                     self.heal_src().await;
                 }
-                n.dirty.merge(std::mem::take(&mut b.rest));
+                n.dirty.merge(rest);
+                lower_since(&mut n.since, rest_since);
                 self.next_failed(i, n, e).await;
                 return;
             }
@@ -809,14 +834,15 @@ impl Engine {
                 .as_ref()
                 .map(|l| Arc::ptr_eq(&l.plan, &n.plan))
                 .unwrap_or(false);
-            let since = n.since.take();
             let recent = std::mem::take(&mut b.recent);
+            // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
+            // replaces it.
             self.finish_serving(
                 i,
                 n,
                 layout,
-                std::mem::take(&mut b.rest),
-                since,
+                rest,
+                rest_since,
                 first_err,
                 was_live_same_plan,
                 false,
@@ -896,12 +922,16 @@ impl Engine {
                 // buffered delays no other view's refresh. The version stays in its slot, so
                 // every change that arrives now is buffered for it and none of them goes live
                 // before the apply is through: the same two rules the one call kept.
+                //
+                // The buffer goes with its position (`Catch::since`); `n.since` starts empty, so
+                // it is the position of what arrives for the version while the task runs, and
+                // the two are only ever lowered into one another (see the round above).
                 let recent = std::mem::take(&mut n.recent);
-                n.since = since.clone();
                 n.buffering = true;
                 n.catch = Some(Catch {
                     layout: layout.clone(),
                     first_err: first_err.map(|e| format!("{e:#}")),
+                    since: since.clone(),
                 });
                 n.task = self
                     .start_buffered(
@@ -1044,8 +1074,10 @@ impl Engine {
                     self.leader_state.clone(),
                 ));
                 n.swapping = true;
+                // Lowered, not replaced: `n.dirty` may already hold changes of its own (the ones
+                // that arrived while an off-loop catch-up ran, N-03), and `n.since` is theirs.
                 if !dirty.is_empty() {
-                    n.since = since;
+                    lower_since(&mut n.since, since);
                 }
                 n.dirty.merge(dirty);
                 self.slots[i].next = Some(n);

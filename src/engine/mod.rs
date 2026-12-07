@@ -349,12 +349,17 @@ impl Next {
 
 /// What the engine leaves behind while the catch-up task of a new version runs (N-03), so the
 /// round that reads its report can go on with the swap: the layout the shadow table was built
-/// with (the rename is described by it, and the report of the apply does not carry it), and the
+/// with (the rename is described by it, and the report of the apply does not carry it), the
 /// first error of the build's target failures, for the message of a version that ends up with
-/// nothing to swap in.
+/// nothing to swap in, and the position of the buffer the task holds.
 struct Catch {
     layout: Layout,
     first_err: Option<String>,
+    /// The position of the oldest change in the buffer the task was handed: it travels with
+    /// that buffer, and comes back with the part of it the run did not apply (`Buffered::rest`).
+    /// `Next::since` meanwhile is the position of what arrives for the version while the task
+    /// runs, so neither can hide the other.
+    since: Option<Position>,
 }
 
 struct Slot {

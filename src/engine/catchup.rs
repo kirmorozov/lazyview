@@ -90,11 +90,16 @@ struct BufferedTarget {
     opts: target::Opts,
     write: Option<mv::WriteOpts>,
     sql_mode: Option<String>,
-    /// The session, once dialed: the prepare dials the targets and fails the ones that do
-    /// not answer, as `prepare_refresh`'s `connect: true` did. The engine's own write session
-    /// is not used here: the task's reads outlive any single round trip of the loop, and the
-    /// build's pattern is one session per task (see this module's header).
+    /// The session, once dialled ([`BufferedCtx::dial`]): by the first materialized read that
+    /// asks this target, or by the job's own dial when no read asked it. The engine's own write
+    /// session is not used here: the task's reads outlive any single round trip of the loop, and
+    /// the build's pattern is one session per task (see this module's header).
     conn: Option<target::Conn>,
+    /// The target did not answer a materialized read of this run (its dial or its read failed):
+    /// the lookups ask the next target and do not try this one again, as
+    /// `Engine::read_materialized` moves on. The job still dials it, and a target that does not
+    /// answer there either is one the run failed on.
+    unread: bool,
 }
 
 /// Everything the catch-up task owns for its one run: the buffer as `finish_next` handed it,
@@ -242,6 +247,7 @@ impl Engine {
                 write: td.write,
                 sql_mode: td.sql_mode.clone(),
                 conn: None,
+                unread: false,
             });
         }
         let stale_report =
@@ -452,15 +458,11 @@ impl BufferedCtx {
             // The data the lookups read moves out of the context for the phase: the shared
             // lookup functions take the context as their sessions (`&mut R` of `Reads`) and
             // these as their arguments, and Rust rightly refuses to do both at once. A move, not
-            // a copy, and everything is back in place before the job is built.
-            let (plan, layout, metrics) =
-                (self.plan.clone(), self.layout.clone(), self.metrics.clone());
-            let (boundary, table, since) = (
-                self.boundary.clone(),
-                self.table.clone(),
-                self.since.clone(),
-            );
-            let consult: Vec<String> = self.targets.iter().map(|t| t.name.clone()).collect();
+            // a copy, and it is put back BEFORE the phase's result is looked at: a lookup that
+            // fails must leave the buffer where `buffered_task` takes it from for the report's
+            // `rest`, or the changes it held go nowhere (`finish_next` merges `rest` back into
+            // the version before it rebuilds, which is the whole of the promise that a failed
+            // catch-up drops nothing).
             let mut recent = std::mem::take(&mut self.recent);
             let mut dirty = std::mem::take(&mut self.dirty);
             // The run's own baseline, never the instance's counter: `Reads::source` adds to both,
@@ -477,51 +479,19 @@ impl BufferedCtx {
                      armed it lets it go");
                 let _p = park.acquire().await;
             }
-            derive_pending(self, &plan, &mut dirty).await?;
-            p.rebuild |= dirty.rebuild;
-            let mut units = dirty.units.clone();
-            lookups(
-                self,
-                &plan,
-                &layout,
-                &dirty.images,
-                &consult,
-                &table,
-                &mut recent,
-                since.as_ref(),
-                &mut units,
-                &boundary,
-            )
-            .await?;
-            presence_lookups(
-                self,
-                &plan,
-                &layout,
-                (&dirty.marks, &dirty.holds),
-                (&consult, &table),
-                &mut units,
-            )
-            .await?;
-            name_lookups(
-                self,
-                &metrics,
-                &plan,
-                &layout,
-                &dirty.name_pending,
-                (&consult, &table),
-                &mut units,
-            )
-            .await?;
+            let resolved = self.resolve(&mut dirty, &mut recent).await;
+            self.recent = recent;
+            self.dirty = dirty;
+            let units = resolved?;
+            p.rebuild |= self.dirty.rebuild;
             p.work.ids_resolved = (units.len() - resolve.0) as u64;
             p.work.lookup_queries = self.work.lookup_queries - resolve.1;
-            p.partial = dirty.partial.clone();
+            p.partial = self.dirty.partial.clone();
             Metrics::add(
                 &self.metrics.units_refreshed,
                 (units.len() + p.partial.iter().map(UnitSet::len).sum::<usize>()) as u64,
             );
             p.units = Some(units);
-            self.recent = recent;
-            self.dirty = dirty;
         }
         // Targets the engine could not dial on its own connect path when the version was handed
         // over: the run reports them as it reports a target that does not answer here, and
@@ -530,48 +500,12 @@ impl BufferedCtx {
             p.failed.push((t.clone(), e.context(format!("target {t}"))));
         }
         let mut jobs = Vec::new();
-        for t in &mut self.targets {
-            // The injected target-dial refusal (`test_catchup_fail_target`): the one shape of a
-            // `Buffered::failed` entry a healthy run reaches only through a target that does not
-            // answer, which no test can arrange between the build's write and this dial.
-            if self.fail_target.as_deref() == Some(t.name.as_str()) {
-                p.failed.push((
-                    t.name.clone(),
-                    anyhow!(
-                        "test hook: target {} refused the catch-up's connection",
-                        t.name
-                    ),
-                ));
+        for k in 0..self.targets.len() {
+            if let Err(e) = self.dial(k).await {
+                p.failed.push((self.targets[k].name.clone(), e));
                 continue;
             }
-            if t.conn.is_none() {
-                let metrics = self.metrics.clone();
-                let (opts, kind, wait) = (t.opts.clone(), t.kind, self.lock_wait_s);
-                let dialed = tokio::time::timeout(
-                    self.target_timeout,
-                    connect_target(&opts, kind, wait, &metrics),
-                )
-                .await;
-                match dialed {
-                    Ok(Ok(c)) => t.conn = Some(c),
-                    Ok(Err(e)) => {
-                        p.failed
-                            .push((t.name.clone(), e.context(format!("target {}", t.name))));
-                        continue;
-                    }
-                    Err(_) => {
-                        p.failed.push((
-                            t.name.clone(),
-                            anyhow!(
-                                "connecting to target {}: timed out after {:?}",
-                                t.name,
-                                self.target_timeout
-                            ),
-                        ));
-                        continue;
-                    }
-                }
-            }
+            let t = &self.targets[k];
             let (Some(write), Some(mode)) = (t.write, t.sql_mode.clone()) else {
                 p.failed.push((
                     t.name.clone(),
@@ -608,10 +542,100 @@ impl BufferedCtx {
         Ok(p)
     }
 
+    /// The lookup phase proper: the values the feed could not read, then the buffered keys
+    /// resolved to units, all on this run's own sessions. `dirty` and `recent` are the run's,
+    /// moved out for the phase by `prepare`, which puts them back whatever this returns.
+    async fn resolve(&mut self, dirty: &mut ViewDirty, recent: &mut Lookback) -> Result<UnitSet> {
+        let (plan, layout, metrics) =
+            (self.plan.clone(), self.layout.clone(), self.metrics.clone());
+        let (boundary, table, since) = (
+            self.boundary.clone(),
+            self.table.clone(),
+            self.since.clone(),
+        );
+        let consult: Vec<String> = self.targets.iter().map(|t| t.name.clone()).collect();
+        derive_pending(self, &plan, dirty).await?;
+        let mut units = dirty.units.clone();
+        lookups(
+            self,
+            &plan,
+            &layout,
+            &dirty.images,
+            &consult,
+            &table,
+            recent,
+            since.as_ref(),
+            &mut units,
+            &boundary,
+        )
+        .await?;
+        presence_lookups(
+            self,
+            &plan,
+            &layout,
+            (&dirty.marks, &dirty.holds),
+            (&consult, &table),
+            &mut units,
+        )
+        .await?;
+        name_lookups(
+            self,
+            &metrics,
+            &plan,
+            &layout,
+            &dirty.name_pending,
+            (&consult, &table),
+            &mut units,
+        )
+        .await?;
+        Ok(units)
+    }
+
+    /// Dials the run's own session to target `k` unless it holds one already: the one dial path
+    /// of the run, taken by the first materialized read that asks the target and by the job.
+    ///
+    /// The lookups come before the job, so a dial the job alone made left every read of the
+    /// shadow with no session to ask — "reading the materialized table: no target answered" on
+    /// every catch-up that resolved a unit through the materialized rows (a lineage alias, a
+    /// presence column, a mapped child), and under writes the view rebuilt into the same failure
+    /// for good (#601: `migration_definition_changes_online` timed out, the rename and the
+    /// ALTER of `ddl_alter_columns_keeps_views_correct` left the view in `error`). The engine's
+    /// own read dials the same way, on demand (`Engine::read_materialized` through
+    /// `target_conn`).
+    ///
+    /// The injected refusal of `LAZYVIEW_TEST_CATCHUP_FAIL_TARGET` is answered here, so the
+    /// read and the job see the one target that does not answer alike.
+    async fn dial(&mut self, k: usize) -> Result<()> {
+        if self.targets[k].conn.is_some() {
+            return Ok(());
+        }
+        let name = self.targets[k].name.clone();
+        if self.fail_target.as_deref() == Some(name.as_str()) {
+            bail!("test hook: target {name} refused the catch-up's connection");
+        }
+        let (opts, kind) = (self.targets[k].opts.clone(), self.targets[k].kind);
+        let dialed = tokio::time::timeout(
+            self.target_timeout,
+            connect_target(&opts, kind, self.lock_wait_s, &self.metrics),
+        )
+        .await;
+        match dialed {
+            Ok(Ok(c)) => {
+                self.targets[k].conn = Some(c);
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e.context(format!("target {name}"))),
+            Err(_) => Err(anyhow!(
+                "connecting to target {name}: timed out after {:?}",
+                self.target_timeout
+            )),
+        }
+    }
+
     /// The materialized read of a lookup (see `Engine::read_materialized`): the source first,
-    /// then the targets of the run; the first session that answers holds the rows (this run
-    /// filled the shadow on every target, so they cannot have been left apart), and a target
-    /// that does not answer is not tried again by this run.
+    /// then the targets of the run, each dialled when the read first asks it; the first session
+    /// that answers holds the rows (this run filled the shadow on every target, so they cannot
+    /// have been left apart), and a target that does not answer is not tried again by this run.
     ///
     /// The one thing that makes two targets disagree is a resumed run's replay window (#393),
     /// and it cannot stand under this read, for two named reasons — `Engine::replay_live` of a
@@ -652,8 +676,13 @@ impl BufferedCtx {
         let layout = self.layout.clone();
         let mut last: Option<anyhow::Error> = None;
         for k in order {
-            if self.targets[k].conn.is_none() {
-                continue; // already failed this run
+            if self.targets[k].unread {
+                continue; // already failed a read of this run
+            }
+            if let Err(e) = self.dial(k).await {
+                self.targets[k].unread = true;
+                last = Some(e);
+                continue;
             }
             let timeout = self.target_timeout;
             let ts = self.targets[k].schema.clone();
@@ -678,6 +707,7 @@ impl BufferedCtx {
                 Err(e) => {
                     if binlog::is_transient(&e) || binlog::is_duplicate_server_id(&e) {
                         self.targets[k].conn = None;
+                        self.targets[k].unread = true;
                         last = Some(e);
                     } else {
                         return Err(
