@@ -253,18 +253,21 @@ pub struct Gauges {
 /// # The `cascade` kind, as an operator reads it
 ///
 /// `lazyview_bytes_held{kind="cascade"}` is the estimated bytes of the child rows the cascade cache
-/// keeps, summed over every live version of every view that has a mapped cascade route. What it is
-/// NOT is the reading of one budget: `Config::mem.cascade_hold_bytes` bounds ONE live version's
-/// cache, so the number is expected to sit above that field as soon as two views keep rows at all,
-/// and the figure to compare it with is the aggregate the module docs of [`crate::mem`] derive and
-/// test — `views × live versions × cascade_hold_bytes`, which is bounded per version and per view
-/// and unbounded in the number of views the instance maintains. A value above the one-cache budget
-/// is the rule working, not a leak. Read the pair: a sum pinned at the per-cache budget together
-/// with a growing `lazyview_budget_decisions_total{kind="cascade"}` says which views stopped
-/// keeping rows and are paying the bounded name read or the whole-view refresh instead, and the
-/// answer is more memory to the process (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold and so this
-/// budget follow) or fewer cascade views. Bounding this buffer for the PROCESS rather than per view
-/// is the open question written up in the body of #592, not a behaviour of this gauge.
+/// keeps, summed over every live version of every view that has a mapped cascade route — and that
+/// sum IS the budget's pot (review R-8): `Config::mem.cascade_hold_bytes` is ONE process-wide bound
+/// every version draws from, so this number sits at `lazyview_bytes_budget_bytes{kind="cascade"}`
+/// (plus one entry's overshoot, since nothing is evicted) and is held there however many views keep
+/// rows. It is NOT `views × live versions × cascade_hold_bytes` any more — the per-version ceiling
+/// that let the sum grow past the process (64 views reached 64 GiB of a 4.2 GiB one) is gone; the
+/// process-wide bound the body of #592 carried as an open question is now this gauge's behaviour.
+///
+/// Read it with the decisions counter: `held` pinned at `budget` together with a growing
+/// `lazyview_budget_decisions_total{kind="cascade"}` says the pot is full and some views are being
+/// turned away from keeping rows — paying the bounded name read or the whole-view refresh instead.
+/// The pot is first-come and has no fairness beyond that: a big view that fills it leaves the room
+/// gone for the views that arrive after. The remedy is more memory to the process
+/// (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold and so this budget follow) or fewer cascade
+/// views; a held far below budget with no decisions rising says the caches simply are not full.
 ///
 /// # Why its value is never a stored copy
 ///

@@ -130,7 +130,7 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
     if !held.is_empty() {
         let _ = writeln!(
             out,
-            "# HELP lazyview_bytes_held Estimated bytes one bounded buffer of the engine holds, by kind, loaded from the counter the bound itself maintains. The ceiling it is compared with is per live version (see Config's cascade_hold_bytes and the module docs of lazyview::mem for the aggregate), so a sum above one budget is the rule working, not a leak; read it with lazyview_budget_decisions_total.\n# TYPE lazyview_bytes_held gauge"
+            "# HELP lazyview_bytes_held Estimated bytes one bounded buffer of the engine holds, by kind, loaded from the counter the bound itself maintains. For cascade the ceiling is ONE process-wide pot every view and live version draws from (Config's cascade_hold_bytes and the module docs of lazyview::mem), so this sum sits at that budget, not above it; a sum pinned at the budget while lazyview_budget_decisions_total rises means views are being turned away from keeping rows.\n# TYPE lazyview_bytes_held gauge"
         );
         for g in &held {
             let _ = writeln!(

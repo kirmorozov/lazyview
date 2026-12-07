@@ -894,16 +894,40 @@ impl Engine {
                 return;
             }
         };
-        let log = n.dirty.cache.install(cache);
+        // R-8: the pot, re-checked at the one instant this build's cache becomes live. `seed_cache`
+        // reserved its rows against the room the shared `cascade` gauge had when the seed read ran;
+        // other views may have taken that room while this build was still reading the source. Installing
+        // anyway would put a whole seeded cache on the gauge past the pot, and nothing is ever evicted,
+        // so the overshoot would sit there for the version's whole life. So the install is refused as a
+        // unit: the version goes live with an EMPTY cache and every cascade route latched as a budget
+        // gap — the same state a refused keep produces, so the view is correct and merely pays the
+        // bounded name read or the whole-view refresh on a parent change, never a rebuild and never a
+        // wrongly-trusted map. `drain` below then replays the seeding log through the budget-checked
+        // call sites, which refuse it for the same reason.
+        let budget = accumulate::cascade_budget();
+        let others = n
+            .dirty
+            .cache_bytes
+            .gauge()
+            .held()
+            .saturating_sub(n.dirty.cache_bytes.get());
+        let install_refused =
+            budget > 0 && others.saturating_add(accumulate::cache_bytes(&cache)) > budget;
+        let log = n.dirty.cache.install(if install_refused {
+            cascade::Cache::default()
+        } else {
+            cache
+        });
         // The seeded cache arrived whole and its read already enforced the byte budget, so the
         // buffer accounts it with the one walk (R-01); `drain` below replays the seeding log
         // through the budget-checked child/parent call sites and adjusts from there. A route the
-        // seed skipped keeps its gap (latched, warned once).
+        // seed skipped keeps its gap (latched, warned once) — and a refused install latches all of
+        // them, because it kept none.
         n.dirty
             .cache_bytes
             .set(accumulate::cache_bytes(&n.dirty.cache));
         for (ci, &skipped) in seed_gap.iter().enumerate() {
-            if skipped {
+            if skipped || install_refused {
                 accumulate::note_cascade_over_budget(&mut n.dirty, ci);
             }
         }
@@ -2141,6 +2165,16 @@ pub(super) async fn seed_cache(
     // install site latches its gap (`ViewDirty::cascade_budget_gap`); the rows a skip drops are
     // the rows a later parent change names or refreshes for, bounded work, never a rebuild.
     let budget = crate::accumulate::cascade_budget();
+    // R-8: the budget is ONE process-wide pot, not a per-build ceiling. The seed fills this build's
+    // cache only up to the room the shared `cascade` gauge leaves — `budget - gauge.held()`, where
+    // the gauge's bytes are every OTHER live version's (this build's `next` version holds none of
+    // the pot yet) — so `V` builds of `V` views together stay inside the one pot instead of each
+    // topping it up on its own. `held` still counts this build's rows cumulatively over the routes.
+    // First-come and no fairness beyond that: the builds that run first take the room, later ones
+    // seed less and their routes latch as a gap (correct, repaired on a parent change). The read is a
+    // relaxed load on the build task; the authoritative per-event gate is `cache_child` on the engine
+    // task, which checks the same pot whenever a kept row actually moves the counter.
+    let room = budget.saturating_sub(crate::accumulate::cascade_held_gauge().held());
     let mut held: u64 = 0;
     for (ci, c) in plan.cascades.iter().enumerate() {
         let Some(sql) = cascade::seed_sql(c) else {
@@ -2154,7 +2188,7 @@ pub(super) async fn seed_cache(
             let vals = row.unwrap();
             let (key, kept) = cascade::seed_row(c, vals);
             let e = crate::accumulate::kept_entry_bytes(&key, &kept) as u64;
-            if budget > 0 && held + e > budget {
+            if budget > 0 && held + e > room {
                 if skipped.len() <= ci {
                     skipped.resize(ci + 1, false);
                 }

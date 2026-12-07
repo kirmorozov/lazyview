@@ -1746,7 +1746,10 @@ fn feed_mapped_cascade(
 // once at engine startup (`set_cascade_budget`, beside the other budgets resolved from
 // `Config::mem`): what the hot path pays per event that touches a cached route is one relaxed
 // atomic load and one deterministic size estimate — no allocation, and nothing at all for the
-// events that touch no cached route (these wrappers run only where the cache ran before). Past
+// events that touch no cached route (these wrappers run only where the cache ran before). The
+// budget is ONE process-wide pot (review R-8), not a per-version ceiling: the keep site reads the
+// shared `cascade` gauge beside its own counter, so the bound is the aggregate over every view and
+// version — one extra relaxed load on a keep with a budget set, and nothing more. Past
 // the budget nothing more is kept (the `put` is skipped) and the route is latched as a gap;
 // parent changes on a gapped route pay the bounded name read or one whole-view refresh (see
 // `feed_mapped_cascade`), a refresh and never a rebuild. No kept entry is ever evicted (a
@@ -1767,9 +1770,12 @@ static CASCADE_BUDGET: AtomicU64 = AtomicU64::new(0);
 /// that could otherwise take the shortcut, because 0 here means the whole bound is off. Every unit
 /// test that sets it goes through `CascadeBudgetGuard`, which restores what it found.
 ///
-/// One static for the process, while the counter it bounds is per live version: what it shares with
-/// the total it was derived from is the *process* (the cgroup limit, or `LAZYVIEW_MEMORY_BUDGET_BYTES`,
-/// and `LAZYVIEW_TEST_CASCADE_HOLD_BYTES`, which is process env too), so every engine in a process
+/// One static for the process, and it IS the pot every live version shares (review R-8): the
+/// counter each version carries (`KeptBytes`) charges the shared `cascade` gauge, and the keep site
+/// ([`cache_child`]) compares the gauge's aggregate — every version's bytes at once — against this
+/// number, not one version's own total. What it shares with the total it was derived from is the
+/// *process* (the cgroup limit, or `LAZYVIEW_MEMORY_BUDGET_BYTES`, and
+/// `LAZYVIEW_TEST_CASCADE_HOLD_BYTES`, which is process env too), so every engine in a process
 /// resolves the same number and the last startup is a no-op for the others. Where that is not true —
 /// a fixture with two engines and two configs — the last startup wins for every engine, so it says
 /// so once here instead of leaving it silent. See the body of #592 for why a static and not the
@@ -1823,9 +1829,12 @@ pub(crate) fn cascade_held_gauge() -> &'static crate::metrics::HeldGauge {
 ///   a version, a slot goes when its view does: none of those paths can be forgotten, because there
 ///   is nothing to remember — the record itself is what owes the bytes.
 ///
-/// What it holds is the same deterministic estimate as before ([`kept_entry_bytes`]), and the budget
-/// is compared against THIS number, not against the gauge: the bound is one version's cache, the
-/// gauge is the process's sum over the versions that have one.
+/// What it holds is the same deterministic estimate as before ([`kept_entry_bytes`]), and it is this
+/// version's contribution to the one pot: the budget is compared against the shared gauge's
+/// aggregate — every live version's bytes at once, `gauge().held()` — and this record's `value` is
+/// what `cache_child` subtracts back out of that aggregate so a version is charged only for the room
+/// IT would take (review R-8). The per-version `value` is still the number a live view publishes
+/// (`/stats`, and the counter the map is checked against); the pot it lives in is the gauge.
 #[derive(Debug, Default)]
 pub struct KeptBytes {
     value: u64,
@@ -1923,7 +1932,17 @@ impl KeptBytes {
         let moved = std::mem::take(&mut src.value);
         let from = src.kind;
         if from == self.kind {
-            self.set(moved);
+            // Same kind — the engine's one path (the process has a single `cascade` kind). `src`'s
+            // `moved` bytes are ALREADY on the shared gauge: `src` charged them on the way in, and it
+            // comes away empty (`value` taken above) so its `Drop` gives nothing back. Fold them into
+            // this record's value WITHOUT charging again — the gauge already holds them. The old code
+            // called `self.set(moved)`, which charges `moved - self.value` and counted those bytes a
+            // second time; a per-version reader never saw it (it reads THIS record's `value`, right
+            // either way), but the aggregate bound (review R-8) measures the shared gauge, so every
+            // flush `take` and every build swap would have inflated the one pot by the version's whole
+            // cache and pushed it past the budget the pot exists to enforce. Additive (`+=`), so a
+            // caller that ever absorbs into a non-empty record keeps its own bytes on the books too.
+            self.value += moved;
             return;
         }
         // The count moves between kinds: what this record held goes back to the kind it was charged
@@ -2064,20 +2083,35 @@ fn cache_child(dirty: &mut ViewDirty, ci: usize, old: Option<Key>, new: Option<(
         .saturating_sub(replaced)
         .saturating_add(add);
     let budget = cascade_budget();
-    if add > 0 && budget > 0 && after > budget {
-        // Stop keeping: apply the removals only, and make the route a gap. No eviction of kept
-        // rows, and no silently stale view: a parent change on the route takes the name read or
-        // the whole-view refresh (`feed_mapped_cascade`), and a build seeds the route again. The
-        // counter pays `removed` and nothing else — the entry under the new key is still in the map
-        // (the image the refused put would have replaced it with never arrived, and the route's gap
-        // latch is what keeps that kept row from being trusted for a parent change), so its bytes
-        // leaving the counter would have the counter understate the map for good: the bound stops
-        // binding while the gauge that reads this same counter still reports room
-        // (`cascade_budget_counter_is_the_maps_own_bytes`).
-        dirty.cache.child(ci, old, None);
-        dirty.cache_bytes.sub(removed);
-        note_cascade_over_budget(dirty, ci);
-        return;
+    // R-8: ONE process-wide pot, shared by every view and every live version. The bound to respect
+    // is not this version's own `after` but the aggregate the shared `cascade` gauge carries once
+    // THIS version's bytes are taken back out of it: `others + after <= budget`, where `others` is
+    // every other version's charge on the same gauge. The read is one relaxed load, and it happens
+    // only on a keep (`add > 0`) with a budget set (`budget > 0`) — a pure removal, or a view under
+    // the library's unbounded default, pays nothing extra. First-come and no fairness beyond that:
+    // whichever views keep first take the room, the rest are refused here and run gap-repaired
+    // (correct, slower), which is what `crate::mem`'s module docs promise.
+    if add > 0 && budget > 0 {
+        let others = dirty
+            .cache_bytes
+            .gauge()
+            .held()
+            .saturating_sub(dirty.cache_bytes.get());
+        if others.saturating_add(after) > budget {
+            // Stop keeping: apply the removals only, and make the route a gap. No eviction of kept
+            // rows, and no silently stale view: a parent change on the route takes the name read or
+            // the whole-view refresh (`feed_mapped_cascade`), and a build seeds the route again. The
+            // counter pays `removed` and nothing else — the entry under the new key is still in the map
+            // (the image the refused put would have replaced it with never arrived, and the route's gap
+            // latch is what keeps that kept row from being trusted for a parent change), so its bytes
+            // leaving the counter would have the counter understate the map for good: the bound stops
+            // binding while the gauge that reads this same counter still reports room
+            // (`cascade_budget_counter_is_the_maps_own_bytes`).
+            dirty.cache.child(ci, old, None);
+            dirty.cache_bytes.sub(removed);
+            note_cascade_over_budget(dirty, ci);
+            return;
+        }
     }
     dirty.cache.child(ci, old, new);
     dirty.cache_bytes.set(after);
@@ -3935,6 +3969,148 @@ mod tests {
         assert_eq!(other.held(), other_base, "the other kind never moved");
     }
 
+    /// R-8's accounting-exactness requirement, and the bug the aggregate bound would trip. The
+    /// engine's `ViewDirty::take` (every live refresh round) and its build swap both `absorb` a whole
+    /// record into a freshly-empty record of the SAME kind (the process has one `cascade` kind). The
+    /// same-kind arm used to call `set(moved)`, which re-charged the shared gauge for bytes the source
+    /// had already charged on the way in and would not give back (the source leaves empty). A
+    /// per-version reader never saw the double — it reads the record's own `value`, right either way
+    /// — but the aggregate bound (R-8) measures the shared gauge, so every `take` and swap inflated
+    /// the one pot by the version's whole cache and pushed it past the budget the pot exists to
+    /// enforce. That is exactly the `held_gauge("cascade").held() <= budget` the chaos bound now
+    /// asserts. The engine's records are all one kind; this pins that arm on an isolated kind so the
+    /// number is exact and no other test of this binary can perturb it.
+    #[test]
+    fn absorb_into_the_same_kind_does_not_double_charge_the_gauge() {
+        let g = crate::metrics::held_gauge("test-absorb-same-kind");
+        let base = g.held();
+        let mut a = KeptBytes::in_kind("test-absorb-same-kind");
+        let mut b = KeptBytes::in_kind("test-absorb-same-kind");
+        a.add(3000);
+        b.add(2000);
+        assert_eq!(g.held(), base + 5000, "both records charge the shared kind");
+
+        // The `take`/swap shape: a whole record moves into a freshly-empty one of the same kind.
+        let mut dst = KeptBytes::in_kind("test-absorb-same-kind");
+        dst.absorb(b);
+        assert_eq!(dst.get(), 2000, "the target owns the moved bytes");
+        assert_eq!(
+            g.held(),
+            base + 5000,
+            "absorb must NOT re-charge the gauge for bytes the source already charged"
+        );
+
+        // And the general same-kind fold into a NON-empty target: the target keeps its own bytes too,
+        // and the shared gauge still counts both records exactly once (no double, no drop).
+        dst.absorb(a);
+        assert_eq!(dst.get(), 5000, "the target now stands for both records");
+        assert_eq!(
+            g.held(),
+            base + 5000,
+            "still no double charge after folding both in"
+        );
+        drop(dst);
+        assert_eq!(
+            g.held(),
+            base,
+            "the whole pot is given back exactly when the record dies (Drop, not a stored total)"
+        );
+    }
+
+    /// R-8's cost question, measured (review ruling 2026-12-06): the shared-pot keep check adds ONE
+    /// relaxed atomic load (the `cascade` gauge's `held()`) over the per-version check it replaced,
+    /// and no allocation. Both checks are a handful of `saturating_*` ops on values already in hand;
+    /// the only new memory traffic is that single load. So the honest measure is (a) the added op
+    /// priced against the load the check already made and a bare load of the same gauge, and (b) the
+    /// decision's allocation count. Timings are the median of 5 reps on this (shared) host; the
+    /// asserts are RELATIVE — the added cost bounded by a small multiple of one measured atomic,
+    /// never absolute ns — so a loaded neighbour cannot flake them, while a regression that walked
+    /// the map, took a lock or allocated on the keep would blow the bound. The end-to-end keep is the
+    /// same `Cache::child` + `KeptBytes::set` as before (one delta on the gauge); the new branch is
+    /// the compare below, and this pins that it costs an atomic, not more.
+    #[test]
+    fn shared_pot_check_adds_one_atomic_and_no_allocation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const REPS: usize = 5;
+        const N: u64 = 2_000_000;
+        // The median of `reps` timings of `f`, as ns per iteration (median, not mean: one scheduling
+        // blip on this shared host must not set the number).
+        fn median_ns(reps: usize, n: u64, mut f: impl FnMut()) -> u128 {
+            let mut runs = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let t = Instant::now();
+                for _ in 0..n {
+                    f();
+                }
+                runs.push(t.elapsed().as_nanos());
+            }
+            runs.sort_unstable();
+            runs[reps / 2] / n as u128
+        }
+
+        let g = crate::metrics::held_gauge("bench-pot-add");
+        let mut mine = KeptBytes::in_kind("bench-pot-add");
+        mine.add(4096);
+        let budget: u64 = 16 * 4096;
+
+        // (a) The op the per-version check made: read this record's own total and compare.
+        let per_version_ns = median_ns(REPS, N, || {
+            let m = black_box(mine.get());
+            let after = m.saturating_add(128);
+            black_box(after > budget);
+        });
+        // The op the pot check adds on top: the shared gauge's `held()`, folded into the same
+        // compare. Every other line is identical to the one above, so the delta IS that load.
+        let pot_ns = median_ns(REPS, N, || {
+            let m = black_box(mine.get());
+            let after = m.saturating_add(128);
+            let others = black_box(g.held()).saturating_sub(m);
+            black_box(others.saturating_add(after) > budget);
+        });
+        // A bare load of the same gauge, to price one atomic on this host right now.
+        let one_load_ns = median_ns(REPS, N, || {
+            black_box(g.held());
+        });
+
+        println!(
+            "cascade pot cost: per-version check {per_version_ns} ns/keep, shared-pot check \
+             {pot_ns} ns/keep, one gauge load {one_load_ns} ns (median of {REPS} reps of {N} keeps)"
+        );
+
+        // The added cost is at most a small number of atomic loads over the version-local check.
+        let added = pot_ns.saturating_sub(per_version_ns);
+        let load = one_load_ns.max(1);
+        assert!(
+            added <= 8 * load,
+            "the shared-pot check cost {added} ns over the per-version check — more than ~8 relaxed \
+             atomic loads ({one_load_ns} ns each). The bound is meant to add ONE load (the gauge \
+             `held()`) plus a few `saturating_*` ops and nothing else. medians/keep: per-version \
+             {per_version_ns} ns, pot {pot_ns} ns, one load {one_load_ns} ns"
+        );
+
+        // (b) The decision allocates nothing: the refusal branch is a compare and the accept path is
+        // the same charge it was, so the new code adds no heap traffic. Counted on this thread only,
+        // so no other test's keeps perturb the number.
+        let ((), allocs) = crate::alloc_measure::count(|| {
+            for _ in 0..N {
+                let m = black_box(mine.get());
+                let after = m.saturating_add(128);
+                let others = black_box(g.held()).saturating_sub(m);
+                if others.saturating_add(after) > budget {
+                    // Refused: the real site calls `Cache::child(..None)` + `KeptBytes::sub` (a
+                    // release), no allocation. Nothing to do in this arithmetic-only probe.
+                }
+            }
+        });
+        assert_eq!(
+            allocs, 0,
+            "the shared-pot decision allocated {allocs} times over {N} keeps: the keep path must \
+             stay allocation-free (the budget is a relaxed load, not a heap op)"
+        );
+    }
+
     /// The budget is one process-wide static (`set_cascade_budget`), so the tests that set it hold
     /// this and restore the value they found on the way out.
     static CASCADE_BUDGET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4093,6 +4269,15 @@ mod tests {
         let fk_of = |len: usize| -> String { "a".repeat(len) };
         let guard = CascadeBudgetGuard::unbounded();
         let mut d = ViewDirty::for_aliases(p.aliases.len());
+        // The pot read (`cache_child`'s `gauge().held()`) must be this test's alone: this is the one
+        // cascade-budget unit test that sets a TIGHT budget and so depends on accept/refuse being
+        // exact, and the lib test binary runs its tests in parallel on the shared `cascade` gauge.
+        // Charging an isolated kind makes `others` (the aggregate minus this record) exactly zero, so
+        // the pot check reduces to `after <= budget` and stays deterministic against every other
+        // test's keeps. The shared-pot behaviour itself is pinned by
+        // `the_shared_gauge_follows_the_counter_in_and_out` and, end to end, by
+        // `chaos_cascade_budget_bounds_and_repairs`.
+        d.cache_bytes = KeptBytes::in_kind("cascade-budget-counter-map-bytes");
         let check = |d: &ViewDirty, step: &str| {
             assert_eq!(
                 d.cache_bytes.get(),

@@ -7892,8 +7892,9 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
     )
     .with_targets("source,t1");
     // Two more views of the same shape over the same child table (R-8's multi-view leg below): the
-    // projections differ so the plans are different views, and every one of them has its OWN
-    // mapped cascade route and therefore its OWN cache with its OWN budget.
+    // projections differ so the plans are different views, and every one of them has its OWN mapped
+    // cascade route and so its OWN cache — but all of them draw on the ONE process-wide pot
+    // (`BUDGET`), which is what leg (1b) below measures.
     let spec_b = ViewSpec::new(
         "w_items_ent_b",
         Kind::Incremental,
@@ -7990,10 +7991,12 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
     )
     .await?;
     let vs = eng.stats_of(&db, "w_items_ent")?;
-    // The bytes THIS view's cache holds, from the per-view stats (R-7.2): the number the bound
-    // itself is compared with, not the process-wide sum the gauge publishes — a chaos binary runs
-    // two scenarios at once, and the gauge is honestly the sum of everything in it. The gauge's
-    // own reading is checked from here too, one direction only: this view's bytes are part of it.
+    // The bytes THIS view's cache holds, from the per-view stats (R-7.2). It is the room this one
+    // version occupies in the shared pot: `cache_child` reads the process-wide `cascade` gauge, takes
+    // this version's own bytes back out of it and admits a keep only while the rest plus the new row
+    // fit `BUDGET` (review R-8). So the per-view number is at most the budget and the AGGREGATE over
+    // the five views is what the gauge enforces against it — the gauge's own reading is asserted
+    // directly at the aggregate leg (1b) below, where the shared pot is the point.
     let held = vs.cascade_cached_bytes;
     let d = eng.snapshot().since(&before);
     ensure!(
@@ -8019,22 +8022,19 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
         "the kept-row count does not show a bounded cache: {} rows for {held} bytes",
         vs.cascade_cached_rows
     );
-    // (1b) The AGGREGATE leg of the sizing rule (review R-8, lv-super-deputy 2026-12-05): five
-    //      views over the same child table, each with its own mapped cascade route and so its own
-    //      cache held to its own cap (the fifth, `w_items_only`, is also the NAMEABLE route the
-    //      recovery-cost leg (3b) needs). What `/metrics` publishes for the `cascade` kind is the
-    //      SUM of them — `lazyview_bytes_held{kind="cascade"}` is "the sum over live versions" or
-    //      the doc sentence on the gauge is a lie, and an operator comparing it with one cache's
-    //      budget is the 3 a.m. mistake this asserts against. The live-version factor here is
-    //      N = 1 (every view converged above, nothing is building), so the sum to expect is
-    //      V × cap;
-    //      `src/mem.rs`'s `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` prices
-    //      the same product for the budgets an operator actually gets, where the project's own
-    //      reliability workload — the 7 cascade views of `tests/common/soakwork.rs` — holds
-    //      7 × 128 MiB = **896 MiB** at the fallback total and 7 × 512 MiB = **3.5 GiB** at
-    //      `U = 4 GiB` (with a build in flight on each of the seven: twice that), on processes whose
-    //      totals were 1152 MiB and 4224 MiB. The per-version cap is a cap; nothing bounds the
-    //      number of views, which is the sentence the module docs, the gauge and the PR body say.
+    // (1b) The AGGREGATE leg (review R-8, lv-super-deputy 2026-12-05, rewritten for the shared pot):
+    //      five views over the same child table, each with its own mapped cascade route and so its own
+    //      cache (the fifth, `w_items_only`, is also the NAMEABLE route the recovery-cost leg (3b)
+    //      needs). Under R-8 the five caches draw from ONE process-wide pot of `BUDGET`: the shared
+    //      `cascade` gauge is the sum over every live version, and `cache_child` refuses a child row
+    //      the moment that sum would pass the budget. So the bytes the FIVE views hold between them
+    //      never exceed ONE budget — `lazyview_bytes_held{kind="cascade"}` sits at or below `BUDGET`,
+    //      not at `V × BUDGET`. (Before R-8 this leg asserted the opposite: the per-version cap let the
+    //      five hold `sum > BUDGET`, and the module docs priced `views × live versions × cap` unbounded
+    //      — the 7 `soakwork` views reaching 896 MiB of a 1152 MiB process, 64 views reaching 64 GiB.)
+    //      The pot is first-come with no fairness beyond that: whichever views keep first take the
+    //      room, the rest stop keeping and are gap-repaired — which is what the per-view `decisions`
+    //      floor and the repair legs below pin. N = 1 here (every view converged, nothing building).
     const VIEWS: [&str; 5] = [
         "w_items_ent",
         "w_items_ent_b",
@@ -8053,40 +8053,58 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
     let mut base_dec = Vec::with_capacity(VIEWS.len());
     let mut base_proc_mark_all = 0;
     let mut per_view = Vec::with_capacity(VIEWS.len());
+    // Under the shared pot a view that arrives after the room is gone keeps NOTHING new — correct,
+    // gap-repaired — so `> 0` is not a per-view guarantee any more and is not asserted here. What is
+    // asserted per view is the ceiling (its own bytes are a room in the one pot) and that the bound
+    // actually spoke to it: a view that attempted keeps and was refused has a decision, and a view
+    // that kept its share of a pot it helped fill also crossed the budget at least once. The leg as
+    // a whole demands the pot was really spent (below), which is what makes the ceiling meaningful.
     for name in VIEWS {
         let v = eng.stats_of(&db, name)?;
         ensure!(
-            v.cascade_cached_bytes > 0 && v.cascade_cached_bytes <= BUDGET,
-            "{name} is not held at its own budget: {} bytes against {BUDGET} (nothing is ever \
-             evicted, so a cache stops at the budget plus the one entry that did not fit)",
+            v.cascade_cached_bytes <= BUDGET,
+            "{name} holds {} bytes in a shared pot of {BUDGET}: nothing is ever evicted, so no view \
+             may hold past the pot, alone or with the others",
             v.cascade_cached_bytes
         );
         ensure!(
             v.cascade_budget_decisions >= 1,
-            "{name} produced no cascade-budget decision, so the bound never acted for this view: \
-             it kept rows for free and its share of the sum is not the bound's doing",
+            "{name} produced no cascade-budget decision, so the bound never spoke to this view \
+             (it neither filled the pot nor was turned away from it): its share of the sum below is \
+             not the bound's doing",
         );
         per_view.push(v.cascade_cached_bytes);
     }
     let views = VIEWS.len() as u64;
     let sum: u64 = per_view.iter().sum();
+    // The heart of R-8: the FIVE views together never exceed ONE pot. The per-version model let this
+    // sum pass a single budget; the shared pot holds the aggregate at it.
     ensure!(
-        sum > BUDGET,
-        "the {views} views hold {sum} B between them, which is no more than ONE cache's budget of \
-         {BUDGET}: the published number is one view's total, not the sum over the versions \
-         (per view: {per_view:?})"
+        sum <= BUDGET,
+        "the {views} views hold {sum} B between them, past the ONE shared pot of {BUDGET}: the \
+         process-wide bound is not holding the aggregate (per view: {per_view:?})",
     );
+    // And the pot was actually drawn on, so the ceiling above is not vacuous: the views between them
+    // spent most of it (whatever the first-come split, the fills stop at the budget, so a real load
+    // drives the aggregate to it).
     ensure!(
-        sum <= views * BUDGET,
-        "the {views} views hold {sum} B, past {views} × the budget of {BUDGET} B: the per-version \
-         cap is not a cap (per view: {per_view:?})"
+        sum > BUDGET / 2,
+        "the {views} views hold only {sum} B of a {BUDGET} B pot on a {rows}-row child table: the \
+         pot was never filled, so `sum <= BUDGET` above proves nothing about the bound (per view: \
+         {per_view:?})",
+        rows = PARENTS * PER_PARENT,
     );
+    // `/metrics` renders the same pot: the `cascade` gauge is the sum over these live versions, and
+    // at this convergence instant (caught up, nothing building, no parent change yet) it sits at or
+    // below the budget — the reading an operator compares with `cascade_hold_bytes`. It is >= the sum
+    // of the five (it counts them) and <= the budget (the pot), which together say what it holds is
+    // what the caches hold and the bound is enforcing it.
     let published = lazyview::metrics::held_gauge("cascade").held();
     ensure!(
-        published >= sum,
-        "lazyview_bytes_held{{kind=\"cascade\"}} reads {published} while these {views} views hold \
-         {sum} B at N = 1 live version each (per view: {per_view:?}): what an operator reads is not \
-         what the caches hold"
+        published >= sum && published <= BUDGET,
+        "lazyview_bytes_held{{kind=\"cascade\"}} reads {published}, which is not between the {views} \
+         views' {sum} B and the one shared pot of {BUDGET} (per view: {per_view:?}): either the gauge \
+         does not count these versions, or the shared bound leaked past the budget",
     );
     // (2) The parent change the cascade map exists for: a DELETE, whose FK action moves (here:
     // removes) the children under the parent's key. The route is latched as a budget gap, so the
@@ -8343,6 +8361,17 @@ async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
         "after the deletes and the cascaded key move the view keeps {} bytes against a budget of \
          {BUDGET}: the bound holds while rows arrive and lets go as they leave",
         vs.cascade_cached_bytes
+    );
+    // The shared pot, re-read at this last convergence — after the parent deletes AND the cascaded
+    // key move (the two moves that could grow the aggregate: the key update re-prices a bucket). The
+    // five views together stayed inside ONE budget, never one each: this is the "at every sampled
+    // instant" side of the R-8 bound, over the window the repair legs just exercised.
+    let published = lazyview::metrics::held_gauge("cascade").held();
+    ensure!(
+        published <= BUDGET,
+        "after the deletes and the cascaded key move the {views} views hold {published} B in the \
+         shared `cascade` gauge, past the ONE pot of {BUDGET}: the aggregate bound slipped on a repair \
+         (the per-version model this PR replaces would let it reach {views} × the budget)",
     );
     eng.check_alive()?;
     eng.stop().await?;

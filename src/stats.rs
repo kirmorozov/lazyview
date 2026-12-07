@@ -458,9 +458,11 @@ pub struct Fold {
     /// Rows kept in the live version's in-memory cascade cache.
     pub cascade_cached_rows: u64,
     /// Estimated bytes those rows occupy (`crate::accumulate::KeptBytes`), the per-VIEW counterpart
-    /// of `lazyview_bytes_held{kind="cascade"}`: that gauge is the sum the process holds over every
-    /// live version, this is the number that is compared with the budget when the cache keeps a row
-    /// (`Config::mem::cascade_hold_bytes`, a ceiling for ONE version's cache). A gauge, so the last
+    /// of `lazyview_bytes_held{kind="cascade"}`: that gauge is the ONE pot the process holds over every
+    /// live version, and this is the room this version occupies inside it — what `cache_child` takes
+    /// back out of the gauge's aggregate before comparing the rest with the budget
+    /// (`Config::mem::cascade_hold_bytes`, one process-wide pot; review R-8). So it is at most the
+    /// budget, and the sum over views of this number is what the pot holds there. A gauge, so the last
     /// batch wins, like [`Self::cascade_cached_rows`] — and, like it, of the LIVE version only: the
     /// cache of a version being built is accounted by the build and appears when that version goes
     /// live.
@@ -669,7 +671,7 @@ macro_rules! view_snapshot_fields {
             /// Estimated bytes those rows occupy: this view's number of
             /// `lazyview_bytes_held{kind="cascade"}`, which sums them over the process.
             cascade_cached_bytes: u64, json "cascade_cached_bytes",
-                series ("cascade_cached_bytes", "Estimated bytes the live version's cascade cache holds (the budget compares this with cascade_hold_bytes).", false);
+                series ("cascade_cached_bytes", "Estimated bytes the live version's cascade cache holds (its room in the one process-wide cascade_hold_bytes pot).", false);
             /// Times this view's cascade byte budget refused a keep or cost a repair.
             cascade_budget_decisions: u64, json "cascade_budget_decisions",
                 series ("cascade_budget_decisions", "Times this view's cascade byte budget refused a keep or cost a repair (the per-view form of lazyview_budget_decisions_total{kind=\"cascade\"}).", true);

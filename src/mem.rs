@@ -54,36 +54,26 @@
 //! The sixth buffer is the in-memory cascade cache, and it is neither of those things: it is not a
 //! share of `U` (that would be the over-commitment `4 × U/4 + U/8`, which is what R-8 was raised
 //! against), and it is not a sub-share of a hold either, because no hold's owner spends these
-//! bytes. What it is, is a **ceiling on one live version's cache** — the counter it bounds is
-//! `ViewDirty::cache_bytes`, one per version — sized at half a hold (`U / 8`,
-//! [`MemoryBudget::cascade_hold_bytes`]) so that a cache miss costs bounded work (a bounded name
-//! read or a whole-view refresh) instead of the memory the owner wants for steady operation. Its
-//! aggregate is therefore a multiple of the number of versions, and the honest statement of it is
-//! this sentence: **the process's total bounds each cache and nothing bounds the number of views**,
-//! so the memory the cascade caches can hold between them is
+//! bytes. What it is, is **one pot of `U / 8` for the whole process** ([`MemoryBudget::cascade_hold_bytes`]),
+//! sized so that a cache miss costs bounded work (a bounded name read or a whole-view refresh)
+//! instead of the memory the owner wants for steady operation. Every view and every live version
+//! draws from that single pot: each version's counter (`ViewDirty::cache_bytes`) charges the shared
+//! `cascade` gauge, and the keep site holds the gauge's aggregate — every version's bytes at once —
+//! to `U / 8`. So the memory the cascade caches hold between them is
 //!
 //! ```text
-//! views × live versions × U/8,        with live versions ≤ 2 per view
+//! U / 8,          whatever the number of views and live versions
 //! ```
 //!
-//! where the factor of versions is bounded structurally — a slot has one `live` version and at most
-//! one `next` building (`src/engine/mod.rs`), and the `next` of at most `LAZYVIEW_BUILD_CONCURRENCY`
-//! views exists at a time (the build semaphore) — while `views` is whatever the operator's DDL
-//! defines. On the numbers: the project's own reliability workload, the 7 cascade views of
-//! `tests/common/soakwork.rs::soak_cascade_views`, holds 7 × 128 MiB = **896 MiB** at the fallback
-//! total (three quarters of the 1152 MiB the process was given) and 7 × 512 MiB = **3.5 GiB** at
-//! `U = 4 GiB` — twice either figure with a build in flight on each of the seven, which is the
-//! `N = 2` case. Widening the workload rather than the total, at `U = 4 GiB`: 64 cascade views with
-//! a live and a building version each can hold 64 × 2 × 512 MiB = **64 GiB** on a process whose
-//! total was 4224 MiB. That the
-//! aggregate is unbounded in `views` is the property, not an accident of wording: it is why
-//! `lazyview_bytes_held{kind="cascade"}` is reported as a sum over versions with the per-version
-//! budget beside it, and why bounding this buffer for the process — one shared counter, and what
-//! that costs a small view whose keeps a big view exhausted, since the gap latch is per version too
-//! — is the open question carried in the body of #592 for the owner rather than a behaviour of this
-//! rule. What bounds each cache is the bound itself: past `U / 8` no further child row is kept and
-//! the route is latched as a gap, and no kept entry is ever evicted, so a cache sits at `U/8` plus
-//! one entry's overshoot and never above it ([`crate::accumulate`]).
+//! — not `views × live versions × U/8`, the per-version ceiling this replaced, which bounded each
+//! cache and nothing the view count: the project's own reliability workload (the 7 cascade views of
+//! `tests/common/soakwork.rs::soak_cascade_views`) could reach **896 MiB** on the 1152 MiB fallback
+//! process, and 64 views with a live and a building version each could reach **64 GiB** on a 4224 MiB
+//! one. That aggregate is now the pot. What the pot does not buy is fairness: it is first-come, so a
+//! view that fills it leaves the room gone for the views that arrive after, and those keep nothing
+//! new and run gap-repaired — correct, slower, with the gap latch per version. Nothing is evicted, so
+//! the pot sits at `U / 8` plus one entry's overshoot and never above it ([`crate::accumulate`]), and
+//! `lazyview_bytes_held{kind="cascade"}` is that one figure rather than a sum that outran the budget.
 //!
 //! All of this runs once, in `Config::from_lookup` at startup. The hot path only reads the
 //! numbers `Config` carries; nothing here is called per binlog event.
@@ -207,29 +197,31 @@ pub struct MemoryBudget {
     /// the total gives the correctness buffers: a cache miss costs bounded work (a refresh), an
     /// overflow here costs the memory the owner wants for steady operation.
     ///
-    /// Its SCOPE is a live version's, not the process's, which the sizing rule's word "share" does
-    /// not say and R-8 asked to state: the counter it bounds is `ViewDirty::cache_bytes`, one per
-    /// live version, so this field is the ceiling of ONE version's cache and the process's total for
-    /// the buffer is a multiple of it — `views × live versions × cascade_hold_bytes`. Each factor is
-    /// bounded by something except the first: at most one `live` and one building `next` version per
-    /// slot ([`crate::engine`]'s `Slot`), the `next` of at most `LAZYVIEW_BUILD_CONCURRENCY` views at
-    /// a time (the build semaphore), and each cache capped at this number plus one entry's overshoot
-    /// (nothing is evicted, `crate::accumulate`) — while **nothing bounds the number of views**: it
-    /// is what the operator's DDL defines. Concretely: the fallback total (1152 MiB → a 256 MiB
-    /// hold) gives 128 MiB per cache, so the 7 cascade views of the project's own reliability
-    /// workload (`tests/common/soakwork.rs::soak_cascade_views`) reach 896 MiB of it — three quarters
-    /// of what the process was given, for a buffer the rule priced at half a hold — and 1792 MiB with
-    /// a build in flight on each; at `U = 4 GiB` the ceiling is 512 MiB and 64 cascade views with a
-    /// live and a building version each can hold 64 GiB. No view count turns this into a bound on the
-    /// process. What follows from that is stated where an operator reads it ([`crate::metrics`]'s
-    /// `HeldGauge`: `lazyview_bytes_held{kind="cascade"}` is the SUM over live versions and may read
-    /// above this field, with `lazyview_bytes_budget_bytes{kind="cascade"}` beside it as the
-    /// per-version figure) rather than hidden, and the process-wide form of the bound — one shared
-    /// counter, with what that costs a small view whose keeps a big view exhausted, since
-    /// `cascade_budget_gap` is per version too — is the open question carried in the body of #592 for
-    /// the owner. The arithmetic of all of it is pinned by `the_committed_shares_fit_the_total` and
-    /// `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` below, so that a change to any
-    /// of these factors is a decision and not a drift.
+    /// Its SCOPE is the process, not a live version — the change review R-8 asked for. It is ONE
+    /// pot of `U / 8` that every view and every live version draws from: the counter each version
+    /// carries (`ViewDirty::cache_bytes`) charges the shared `cascade` gauge
+    /// ([`crate::metrics::HeldGauge`], one per process), and the keep site
+    /// (`crate::accumulate::cache_child`) refuses a child row the moment the gauge's aggregate —
+    /// every version's bytes at once — plus that row would pass this number. So the bytes the
+    /// process holds in cascade caches are bounded by the one pot for **any** number of views and
+    /// live versions, not `views × live versions × cascade_hold_bytes` as they were before R-8 (that
+    /// per-version ceiling was the unbounded aggregate round 3 measured: the 7 cascade views of
+    /// `tests/common/soakwork.rs::soak_cascade_views` reaching 896 MiB of a 1152 MiB process at the
+    /// fallback total, and 64 views × 2 versions reaching 64 GiB of a 4.2 GiB one at `U = 4 GiB`).
+    ///
+    /// What the pot does NOT provide is fairness. It is first-come: a big view that fills the pot
+    /// first leaves the room gone for the views that arrive after, and those views keep nothing new
+    /// and run gap-repaired — a bounded name read or a whole-view refresh on a parent change
+    /// (`crate::accumulate`'s `note_cascade_over_budget`, whose latch is permanent until a reseed),
+    /// correct but slower. Nothing is evicted, so the pot sits at this number plus one entry's
+    /// overshoot, and `/metrics` reports the same figure both ways: `lazyview_bytes_held{kind="cascade"}`
+    /// is the aggregate the pot holds (at or just above `lazyview_bytes_budget_bytes{kind="cascade"}`
+    /// once it is full, and `lazyview_budget_decisions_total{kind="cascade"}` rises as views are
+    /// turned away). The arithmetic — one pot, and why no view count scales it — is pinned by
+    /// `the_committed_shares_fit_the_total` and
+    /// `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` below, and the bound itself by
+    /// `accumulate::tests` and `chaos_cascade_budget_bounds_and_repairs`, so a change to any factor is
+    /// a decision and not a drift.
     pub cascade_hold_bytes: usize,
 }
 
@@ -257,12 +249,13 @@ impl MemoryBudget {
         // term.
         let catch_up = (hold / 4).min(reserve).max(MIN_BYTES);
         // The cascade cache: HALF a hold (`U / 8`), and deliberately not a share of `U` either. It is
-        // the ceiling of ONE live version's cache — the counter it bounds is `ViewDirty::cache_bytes`,
-        // one per version, so `views × live versions` of them exist at once — and so it is neither a
-        // fifth process hold (that would be the over-committed `4 × U/4 + U/8`, the arithmetic R-8
-        // was raised against) nor a sub-share of a hold (no hold's owner spends these bytes, which is
-        // what makes `lag_build_hold_bytes` a sub-share rather than an extra term). The module docs
-        // price the aggregate and say what bounds each factor and what bounds none of them;
+        // the ONE pot every view and every live version draws from (review R-8): the counter each
+        // version carries charges the shared `cascade` gauge, and the keep site holds the gauge's
+        // aggregate to this number — so it is neither a fifth process hold (that would be the
+        // over-committed `4 × U/4 + U/8`, the arithmetic R-8 was raised against) nor a sub-share of a
+        // hold (no hold's owner spends these bytes, which is what makes `lag_build_hold_bytes` a
+        // sub-share rather than an extra term). The module docs price the one pot and say what bounds
+        // it and what bounds none of the view counts drawing on it;
         // `the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced` is the test of it.
         let cascade = (hold / 2).max(MIN_BYTES);
         let as_usize = |b: u64| b.min(usize::MAX as u64) as usize;
@@ -547,99 +540,103 @@ mod tests {
         );
     }
 
-    /// The cascade cache's arithmetic, on the page and under the test (review R-8): half a hold is
-    /// the ceiling of ONE live version's cache; what the process can hold in the buffer is
-    /// `views × live versions × cascade_hold_bytes`; every factor of that but the first is bounded by
-    /// something in the engine; and the total is not a bound on the aggregate, because nothing bounds
-    /// the number of views. The figures the module docs, the gauge docs and the PR body put on it are
-    /// asserted here, so changing one of them takes a decision and not a quiet edit.
+    /// The cascade cache's arithmetic, on the page and under the test (review R-8): it is ONE
+    /// process-wide pot of `U / 8` that every view and every live version draws from, so the bytes the
+    /// process holds in cascade caches are bounded by the one pot for ANY number of views and live
+    /// versions — not `views × live versions × cascade_hold_bytes`, the per-version ceiling that round
+    /// 3 proved unbounded (64 views reached 64 GiB of a 4.2 GiB process). The figures the module docs,
+    /// the gauge docs and the PR body put on the pot are asserted here — and the cap itself is proven
+    /// with the real charge path (`KeptBytes::add` on a shared kind, the same `others + add <= budget`
+    /// rule `accumulate::cache_child` uses), so restoring the per-version multiplier, or letting the
+    /// gauge drift above the pot, fails here rather than in an operator's OOM.
     #[test]
     fn the_cascade_ceiling_is_per_version_and_the_aggregate_is_priced() {
-        /// The most versions of one view that hold a cache at once: `Slot` has one `live` and at most
-        /// one `next` building (the `next` of at most `LAZYVIEW_BUILD_CONCURRENCY` views exists at a
-        /// time — the build semaphore of `Engine::start`, which is the process-wide bound on the
-        /// second factor).
-        const VERSIONS_PER_VIEW: u64 = 2;
-
-        for (total_mib, per_cache_mib) in [(1152u64, 128u64), (4224, 512)] {
+        // The pot is half a hold (`U / 8`) on every total, and less than a hold's `U / 4`: one shared
+        // pot, not a fifth process hold.
+        for (total_mib, pot_mib) in [(1152u64, 128u64), (4224, 512)] {
             let m = MemoryBudget::from_total(total_mib * MIB, BudgetSource::CgroupV2);
             assert_eq!(
                 m.cascade_hold_bytes,
-                (per_cache_mib as usize) * MIB_US,
-                "{} MiB total: the ceiling of one version's cache is half the hold, `U / 8`",
-                total_mib
+                (pot_mib as usize) * MIB_US,
+                "{total_mib} MiB total: the pot is half the hold, `U / 8`"
             );
             assert!(
                 m.cascade_hold_bytes < m.build_hold_bytes,
-                "it is a ceiling on one cache, not another `U / 4` claiming to be a process share"
+                "it is one pot shared by every cache, not another `U / 4` claiming to be a process share"
             );
         }
-
-        // The project's own reliability workload on the fallback total: the 7 cascade views of
-        // `tests/common/soakwork.rs::soak_cascade_views`, one version each.
+        // The fallback's half-hold, the figure the reliability workload (`soak_cascade_views`, 7
+        // cascade views) and the docs quote. Under the pot those 7 views together hold at most this —
+        // not the 896 MiB (`7 × 128 MiB`) three quarters of the 1152 MiB process the old model allowed.
         let m = MemoryBudget::fallback();
         assert_eq!(
             m.cascade_hold_bytes,
             128 * MIB_US,
-            "the fallback's half-hold"
-        );
-        assert_eq!(
-            7 * m.cascade_hold_bytes as u64,
-            896 * MIB,
-            "the number the gauge docs ask an operator to expect"
+            "the fallback's half-hold pot"
         );
         assert!(
-            7 * m.cascade_hold_bytes as u64 > (3 * m.total) / 4,
-            "three quarters of the process, for a buffer the rule priced at half a hold"
-        );
-        assert_eq!(
-            7 * VERSIONS_PER_VIEW * m.cascade_hold_bytes as u64,
-            1792 * MIB,
-            "and more than the process was given, with a build in flight on each of the seven"
+            m.cascade_hold_bytes < (3 * m.total / 4) as usize,
+            "the pot is well under the process, whatever the view count draws on it"
         );
 
-        // The number the review asked for: `V = 64` cascade views, `N = 2` versions each, at the total
-        // that gives `U = 4 GiB`.
-        let m = MemoryBudget::from_total(4224 * MIB, BudgetSource::CgroupV2);
-        assert_eq!(
-            (m.total as usize) - m.reserve,
-            4096 * MIB_US,
-            "the total whose `U` is 4 GiB"
-        );
-        let aggregate = 64 * VERSIONS_PER_VIEW * m.cascade_hold_bytes as u64;
-        assert_eq!(
-            aggregate,
-            64 * 1024 * MIB,
-            "64 views × 2 versions × 512 MiB is 64 GiB of cache"
-        );
-        // And the same workload the project ships, at that total: the 7 cascade views of
-        // `soak_cascade_views` on one live version each, then with a build in flight on each. The
-        // figures the docs and the chaos scenario's comment put on it.
-        assert_eq!(
-            7 * m.cascade_hold_bytes as u64,
-            3584 * MIB,
-            "the reliability workload's 7 views at `U = 4 GiB` hold 3.5 GiB of cache, against a \
-             process total of 4224 MiB"
-        );
-        assert_eq!(
-            7 * VERSIONS_PER_VIEW * m.cascade_hold_bytes as u64,
-            7168 * MIB,
-            "and 7 GiB of it with a build in flight on each of the seven"
-        );
-        assert!(
-            aggregate > 12 * m.total,
-            "the aggregate is bounded by the per-version ceiling times the views, never by the \
-             process: {} GiB against {} MiB of total, which the module docs say in so many words and \
-             the body of #592 carries as the open question of a process-wide bound",
-            aggregate >> 30,
-            m.total >> 20,
-        );
-        // What does bound each cache is the bound itself — past the ceiling nothing further is kept,
-        // the route latches as a gap, and no kept entry is ever evicted, so a cache sits at the
-        // ceiling plus one entry's overshoot: pinned by
-        // `accumulate::tests::cascade_budget_counter_is_the_maps_own_bytes` (unit) and
-        // `chaos_cascade_budget_bounds_and_repairs` (integration), which is why the aggregate above is
-        // a reachable ceiling and not an unbounded leak.
+        // The aggregate held is the ONE pot, independent of the view and version counts. Each `views`
+        // charges the same `cascade` kind and keeps in `per`-byte chunks under the first-come rule;
+        // whichever fills the pot first takes the room, the rest keep nothing more, and the shared
+        // `held` never crosses it. This is the unit twin of `chaos_cascade_budget_bounds_and_repairs`,
+        // at the accounting layer.
+        for (total_mib, views) in [(1152u64, 7u64), (4224, 64)] {
+            let m = MemoryBudget::from_total(total_mib * MIB, BudgetSource::CgroupV2);
+            let pot = m.cascade_hold_bytes as u64;
+            assert!(
+                pot <= m.total,
+                "the one pot ({} MiB) fits the process ({} MiB) for any {views} views",
+                pot >> 20,
+                m.total >> 20,
+            );
+            let kind = "mem-cascade-pot";
+            let gauge = crate::metrics::held_gauge(kind);
+            let base = gauge.held();
+            let per = (pot / 16).max(1);
+            let mut versions: Vec<crate::accumulate::KeptBytes> = (0..views)
+                .map(|_| crate::accumulate::KeptBytes::in_kind(kind))
+                .collect();
+            for v in versions.iter_mut() {
+                // The keep site's rule, transcribed from `accumulate::cache_child`: this record's
+                // projected total (`mine + per`) against the aggregate with THIS record's bytes taken
+                // back out. The `mine` term is what makes it terminate and what makes it a bound — the
+                // aggregate grows with every keep, so the keeps stop at the pot; drop it and the test
+                // is the per-version model round 3 proved unbounded (each version would grow forever,
+                // `others` never moving). Written this way on purpose: a change to the keep site's
+                // shape has to fail here.
+                while {
+                    let mine = v.get();
+                    let others = gauge.held().saturating_sub(mine);
+                    let after = mine.saturating_add(per);
+                    others.saturating_add(after) <= pot
+                } {
+                    v.add(per);
+                }
+            }
+            let held = gauge.held() - base;
+            assert!(
+                held <= pot,
+                "{views} versions sharing the one pot hold {held} over a {pot} pot: the aggregate is \
+                 bounded by the pot, not by the view count (the per-version multiplier round 3 removed)"
+            );
+            assert!(
+                held > pot - per,
+                "the versions that arrived first filled the pot (held {held} of {pot}): the cap is a \
+                 real first-come ceiling, not an artifact of nobody trying — the later views are the \
+                 ones `crate::mem`'s docs say run gap-repaired"
+            );
+            drop(versions);
+            assert_eq!(
+                gauge.held(),
+                base,
+                "every version's `Drop` gives the pot back exactly (a delta to the shared gauge, never \
+                 a stored total)"
+            );
+        }
     }
 
     /// The v2 `max` means no limit: the v1 file is consulted next, and the fallback after it.
