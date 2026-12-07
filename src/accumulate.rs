@@ -1798,8 +1798,8 @@ pub(crate) fn cascade_held_gauge() -> &'static crate::metrics::HeldGauge {
     GAUGE.get_or_init(|| crate::metrics::held_gauge(CASCADE_HELD_KIND))
 }
 
-/// The per live version's record of the cascade cache's kept bytes: what the byte budget is compared
-/// against at the keep site, and the only thing that charges the shared `cascade` gauge.
+/// One live version's record of the cascade cache's kept bytes: its share of the one process-wide
+/// pot (review R-8), and the only thing that charges the shared `cascade` gauge the pot is held on.
 ///
 /// Two rules make the shared reading honest, and both are why this is a type rather than the plain
 /// `u64` it was (review R-7.2, issue #599):

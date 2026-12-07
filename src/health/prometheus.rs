@@ -154,7 +154,7 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
         }
         let _ = writeln!(
             out,
-            "# HELP lazyview_bytes_budget_bytes The byte budget this kind is held to, as the engine's startup resolved it from the process's memory total (lazyview::mem): the number the gauge above is compared with per live version, not a ceiling on the sum.\n# TYPE lazyview_bytes_budget_bytes gauge"
+            "# HELP lazyview_bytes_budget_bytes The byte budget this kind is held to, as the engine's startup resolved it from the process's memory total (lazyview::mem). For cascade it is ONE process-wide pot (U/8: the memory total less its reserve, over 8) that every view and live version draws from: lazyview_bytes_held for the same kind is the sum of them all and sits at this number (plus one entry, nothing is evicted) once the pot is full, never at a multiple of it.\n# TYPE lazyview_bytes_budget_bytes gauge"
         );
         for g in &held {
             let _ = writeln!(
