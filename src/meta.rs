@@ -75,6 +75,17 @@ const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
 /// The per-view, per-target state, upserted by the service. `rebuild_served` holds the
 /// `_lazyview.rebuild` value this view and target were last built from: any value above it is a
 /// rebuild request, and this table is the only one the service writes (see `serve_rebuild`).
+///
+/// `last_error` is `MEDIUMTEXT`, the width `binlog_cursor` carries too (#347's lesson, see
+/// [`MAX_CURSOR_BYTES`]): the message of a stopped view quotes the saved cursor — `file:pos[g=…]` —
+/// and that set is the server's whole history once the consumed set seeds from the server's own GTID
+/// state ([`crate::source::consumed_state`]). A `TEXT` column kept the first 65,535 bytes and said
+/// nothing, so on a source whose history is large the sentence lost its end: the operator read
+/// `stale: lazyview stopped: saved binlog position mariadb-bin.000011:…` with no verdict after it,
+/// which is the half-sentence that tells them what to do. Nothing here can overflow the new width
+/// either: a cursor above [`MAX_CURSOR_BYTES`] is refused by [`save_position`] rather than stored, so
+/// what the message quotes — one saved cursor, plus the prose around it — is under the 16 MiB the
+/// column holds by the same headroom that keeps a save sendable.
 const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   `target` VARCHAR(64) NOT NULL,
@@ -85,7 +96,7 @@ const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `state` VARCHAR(16) NOT NULL,
   `managed` TINYINT(1) NOT NULL DEFAULT 0,
   `rebuild_served` BIGINT UNSIGNED NOT NULL DEFAULT 0,
-  `last_error` TEXT NULL,
+  `last_error` MEDIUMTEXT NULL,
   `failed_indexes` TEXT NULL,
   `pending_indexes` TEXT NULL,
   `built_indexes` TEXT NULL,
@@ -458,6 +469,25 @@ pub async fn verify(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<
             ));
         }
     }
+    // The error column's width is the same rule, on the same grounds: a `TEXT` column is the #347
+    // truncation of a message that quotes the saved cursor, and only `ensure` (the setup run) widens
+    // it. Naming it here is what tells the operator to run `lazyview setup` before the operations
+    // run reports a stopped view without the reason it stopped.
+    if table_present(conn, schema, STATE).await? {
+        let err_type: Option<Option<String>> = conn
+            .exec_first(
+                "SELECT CAST(DATA_TYPE AS CHAR) FROM information_schema.COLUMNS WHERE \
+                 TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = 'last_error'",
+                (schema, STATE),
+            )
+            .await?;
+        let err_type = err_type.flatten();
+        if err_type.as_deref() != Some("mediumtext") {
+            missing.push(format!(
+                "`{STATE}`.last_error is {err_type:?}, not mediumtext"
+            ));
+        }
+    }
     if !missing.is_empty() {
         return Err(SetupRequired(missing).into());
     }
@@ -549,6 +579,25 @@ pub async fn ensure(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<
         .await?;
     if cursor_type.flatten().as_deref() != Some("mediumtext") {
         conn.query_drop("ALTER TABLE `_lazyview_status` MODIFY `binlog_cursor` MEDIUMTEXT NULL")
+            .await?;
+    }
+    // `_lazyview_state.last_error`, widened the same way and for the same reason: the state row's
+    // error quotes the saved cursor (`mark_unusable`'s "saved binlog position {start} is no longer
+    // available", `slot_error`'s whole error chain), and since the consumed set seeds from the
+    // server's own GTID state ([`crate::source::consumed_state`]) that cursor carries the source's
+    // whole history — tens of kilobytes on a source that has seen many writers. The `TEXT` column of
+    // the day kept the first 65,535 bytes and said nothing, so the sentence lost exactly the end an
+    // operator reads ("… is no longer available on the server"). Idempotent as the one above: the
+    // ALTER runs only while the column is not already MEDIUMTEXT, so an install this created does no
+    // DDL per start, and an old one is brought to this shape by the same setup path.
+    let err_type: Option<Option<String>> = conn
+        .exec_first(
+            "SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = '_lazyview_state' AND COLUMN_NAME = 'last_error'",
+            (schema,),
+        )
+        .await?;
+    if err_type.flatten().as_deref() != Some("mediumtext") {
+        conn.query_drop("ALTER TABLE `_lazyview_state` MODIFY `last_error` MEDIUMTEXT NULL")
             .await?;
     }
     // State rows are keyed by the view's table name, which the server compares case-sensitively

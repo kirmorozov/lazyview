@@ -1835,6 +1835,18 @@ async fn cursor_column_type(c: &mut mysql_async::Conn) -> Result<String> {
     .unwrap_or_default())
 }
 
+/// The width `ensure` gave `_lazyview_state.last_error`, the column an operator reads: the same
+/// question as [`cursor_column_type`], asked of the column whose message quotes that cursor.
+async fn error_column_type(c: &mut mysql_async::Conn) -> Result<String> {
+    Ok(scalar(
+        c,
+        "SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+         AND TABLE_NAME = '_lazyview_state' AND COLUMN_NAME = 'last_error'",
+    )
+    .await?
+    .unwrap_or_default())
+}
+
 /// The row of one instance, as `meta::save_position` left it: its text and the length the *server*
 /// says it holds. Both come from the server, so a value the server shortened is caught here rather
 /// than in the text the caller asked for; a row that was claimed and never saved reads as empty.
@@ -2520,6 +2532,115 @@ fn lifecycle_setup_widens_an_old_cursor_column() {
         lazyview::meta::verify(&mut c, &db.name, &db.name)
             .await
             .context("the operations run still refuses after the migration")?;
+        c.disconnect().await.ok();
+        Ok(())
+    });
+}
+
+/// The same widening for the column an operator reads. `_lazyview_state.last_error` was a `TEXT`
+/// until the read endpoint began seeding the consumed set from the source's own GTID state
+/// ([`lazyview::source`]'s `consumed_state`, PR G): the stop message of a purged position quotes the
+/// saved cursor — `file:pos[g=…]`, and that set is the source's whole history — so on a source that
+/// has seen many writers the row read `stale: lazyview stopped: saved binlog position
+/// mariadb-bin.000011:…` and the server kept the first 65,535 bytes without saying so. Gone was the
+/// end of the sentence, the only part that says *why*: `is no longer available on the server`. Same
+/// column family, same silent truncation, same fix as #347's cursor column.
+///
+/// Provenance, stated as the cursor column's tests state it: the refusal leg (the pre-flight naming
+/// the column and `lazyview setup`) is newly covered; the new-install width and the whole-message
+/// legs are the reproduced failure — at this commit's parent both are red, because `CREATE_STATE`
+/// made the column `TEXT` and `mark_all_error`'s message came back cut.
+#[test]
+fn lifecycle_setup_widens_an_old_error_column() {
+    scenario("lc_error_widen", |ctx| async move {
+        use lazyview::source::{Cursor, Flavor};
+        use mysql_async::prelude::Queryable;
+        let db = ctx.new_db("lc_error_widen").await?;
+        let mut c = db.conn().await?;
+        let flavor = if ctx.flavor().starts_with("mariadb") {
+            Flavor::MariaDb
+        } else {
+            Flavor::MySql
+        };
+        // A new install gets the wide column from `CREATE TABLE`.
+        setup_run(&db).await?;
+        ensure!(
+            error_column_type(&mut c).await? == "mediumtext",
+            "a new install did not get a MEDIUMTEXT error column"
+        );
+        // The old install: the width the column had, with a state row under it. Cleared first —
+        // strict mode rightly refuses to shrink a column under a value it cannot hold, and this leg
+        // is about the width, not that refusal.
+        exec(&mut c, "UPDATE _lazyview_state SET last_error = NULL").await?;
+        exec(
+            &mut c,
+            "ALTER TABLE `_lazyview_state` MODIFY `last_error` TEXT NULL",
+        )
+        .await?;
+        ensure!(
+            error_column_type(&mut c).await? == "text",
+            "the simulated old install is not a TEXT column"
+        );
+        exec(
+            &mut c,
+            "INSERT INTO _lazyview_state (name, target, definition_id, definition_hash, mode, state) \
+             VALUES ('lc_error_widen', 'source', 1, '0123456789abcdef', 'incremental', 'ready')",
+        )
+        .await?;
+        // The operations run says so at startup, naming the column and the fix, instead of starting
+        // and reporting a stop without its reason.
+        let err = lazyview::meta::verify(&mut c, &db.name, &db.name)
+            .await
+            .expect_err("the operations run must not accept a narrow error column");
+        let msg = format!("{err:#}");
+        ensure!(
+            msg.contains("last_error") && msg.contains("lazyview setup"),
+            "the pre-flight says {msg:?}, which names neither the column nor the fix"
+        );
+        // `lazyview setup` migrates it, and does it twice without minding: idempotent, like every
+        // other column change on this path.
+        setup_run(&db).await?;
+        ensure!(
+            error_column_type(&mut c).await? == "mediumtext",
+            "`lazyview setup` left an old TEXT error column narrow"
+        );
+        setup_run(&db).await?;
+        ensure!(
+            error_column_type(&mut c).await? == "mediumtext",
+            "the second setup run narrowed the error column"
+        );
+        lazyview::meta::verify(&mut c, &db.name, &db.name)
+            .await
+            .context("the operations run still refuses after the migration")?;
+        // The point of the width: the message that quotes a saved cursor of the size a seeded
+        // consumed set reaches now, whole — and with the verdict the row exists to carry.
+        let saved = Cursor::from_parts(flavor, "mariadb-bin.000011".into(), 4242)
+            .with_gtid(Some(fragmented_set_of(flavor, 70_000)));
+        let reason = format!(
+            "stale: lazyview stopped: saved binlog position {saved} is no longer available on \
+             the server"
+        );
+        lazyview::meta::mark_all_error(&mut c, &reason).await?;
+        let (stored, text): (u64, String) = c
+            .query_first(
+                "SELECT LENGTH(last_error), CAST(last_error AS CHAR) FROM _lazyview_state \
+                 WHERE `name` = 'lc_error_widen'",
+            )
+            .await?
+            .context("the state row this scenario inserted is gone")?;
+        ensure!(
+            stored as usize == reason.len() && text == reason,
+            "the row holds {stored} bytes of the {} the stop wrote; it ends {:?}, not {:?}",
+            reason.len(),
+            text.chars()
+                .rev()
+                .take(48)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>(),
+            &reason[reason.len() - 48..],
+        );
         c.disconnect().await.ok();
         Ok(())
     });
