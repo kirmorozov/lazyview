@@ -2728,6 +2728,104 @@ fn reg_catchup_changes_during_the_run_hold_the_floor() {
     });
 }
 
+/// N-03, the claim the off-loop catch-up exists for: while one view's catch-up runs, the binlog
+/// loop keeps reading and flushing every other view. Before #601, `finish_next` applied the buffer
+/// a build collected in one refresh inside the flush, so every other view's refresh waited for it,
+/// for as long as that apply took.
+///
+/// View A's run stands at its park (`LAZYVIEW_TEST_CATCHUP_PARK`) for as long as the test wants,
+/// so "while A's catch-up runs" is a fact, not a race:
+/// - B's source changes (insert, update, delete) are committed, and B must become exact.
+/// - A's own tables change too (an order and a joined customer). They are buffered for A's version
+///   behind the run.
+/// - A must still not be serving (its table does not exist).
+/// - Then the gate opens and both views must be exact, A with every change of the park included.
+///
+/// B's rows on the source are the loop's witness, because each one is a flush the loop ran.
+/// `applied()` cannot be that witness. It is the instance's, and a version that is not live yet
+/// holds it at its build's read (`lag::holds_at_read`) until that version swaps, whichever path
+/// applies its buffer.
+///
+/// Red on the inline apply (the sequential engine's `finish_next`, main's code unchanged). That
+/// proof gated the inline apply the same way, and B timed out: the gated run held the loop. Kept
+/// as a diff in `tmp/out/lv-worker-fix-catchup/red-inline/` with its run.
+#[test]
+fn reg_catchup_the_loop_flushes_other_views_while_a_run_stands() {
+    scenario("reg_catch_offloop", |ctx| async move {
+        let db = ctx.new_db("reg_catch_offloop").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, DDL).await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE b_side (id INT PRIMARY KEY, v INT NOT NULL)",
+                "INSERT INTO b_side VALUES (1, 1), (2, 2)",
+            ],
+        )
+        .await?;
+        ensure_lazyview_table(&mut c).await?;
+        let ov = [SUPERVISED, ("LAZYVIEW_TEST_CATCHUP_PARK", "r_c_offloop")];
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        let b = ViewSpec::new("r_b_side", Kind::Incremental, "SELECT id, v FROM b_side");
+        add_views(&mut c, std::slice::from_ref(&b)).await?;
+        wait_ready(&mut c, &mut eng, &["r_b_side"], t_ready()).await?;
+        let a = ViewSpec::new(
+            "r_c_offloop",
+            Kind::Incremental,
+            "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c ON c.id = o.customer_id",
+        );
+        add_views(&mut c, std::slice::from_ref(&a)).await?;
+        eng.wait_log_line(
+            "the catch-up stands parked inside its lookup phase",
+            t_catchup(),
+        )
+        .await?;
+        // A's run stands at its gate from here until `release_catchup_park` below.
+        exec_all(
+            &mut c,
+            &[
+                "INSERT INTO orders VALUES (70, 2, 'parked')",
+                "INSERT INTO b_side VALUES (3, 3)",
+                "UPDATE customers SET name = 'cyd' WHERE id = 3",
+                "UPDATE b_side SET v = 20 WHERE id = 2",
+                "DELETE FROM b_side WHERE id = 1",
+                "INSERT INTO orders VALUES (71, 3, 'parked')",
+            ],
+        )
+        .await?;
+        let dsn = db.dsn.clone();
+        wait_until(
+            "view B to be exact while A's catch-up stands at its gate (a catch-up that holds the \
+             binlog loop keeps every other view from refreshing: N-03)",
+            t_catchup(),
+            || {
+                let dsn = dsn.clone();
+                async move {
+                    let mut c = connect(&dsn).await?;
+                    let same = scalar_i64(
+                        &mut c,
+                        "SELECT (SELECT COUNT(*) FROM b_side) = (SELECT COUNT(*) FROM r_b_side) \
+                         AND NOT EXISTS (SELECT 1 FROM b_side s LEFT JOIN r_b_side r \
+                         ON r.id = s.id AND r.v = s.v WHERE r.id IS NULL)",
+                    )
+                    .await?;
+                    c.disconnect().await.ok();
+                    Ok(same == 1)
+                }
+            },
+        )
+        .await?;
+        ensure!(
+            !table_exists(&mut c, "r_c_offloop").await?,
+            "A serves although its catch-up never got past its gate"
+        );
+        eng.release_catchup_park()?;
+        wait_ready(&mut c, &mut eng, &["r_c_offloop"], t_ready()).await?;
+        verify(&ctx, &mut eng, &db, &[b, a], "after A's gate opened").await?;
+        eng.stop().await
+    });
+}
+
 /// A definition change that renames the view while the catch-up of its next version stands in
 /// flight: the run is abandoned with its version, and what follows is exactly what the inline apply
 /// gave — the live version, parked behind the run, serves and buffers on and is maintained again
