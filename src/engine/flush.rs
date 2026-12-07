@@ -374,10 +374,17 @@ impl Engine {
             let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
                 continue;
             };
-            // #278 (P7): a live view that declares indexes wakes the loop for the pass that
-            // converges them (E4 drift, E5 a declaration added while the view is live), and one
-            // whose statements the parse refused for the pass that records them.
-            if !s.decls.is_empty() || !s.decl_refused.is_empty() {
+            // #278 (P7): every live view wakes the loop for its index round (E4 drift, E5 a
+            // declaration added while the view is live, the recheck period — whatever the view
+            // declares, an empty set included: on an idle source nothing else would bring the
+            // recheck round). Not while its round is out, and not while a build, a replan or an
+            // upstream owns the view: the round could not start, and its past due would spin the
+            // loop until it can.
+            if s.decl_round.is_none()
+                && s.next.is_none()
+                && s.waiting.is_none()
+                && !self.replan.contains_key(&s.def_id)
+            {
                 due.extend(s.decl_due);
             }
             // Stale full-mode views (and rebuilds for unknown units) wake the loop when their
@@ -597,10 +604,11 @@ impl Engine {
             }
             slow.push((t1.elapsed(), "refresh (dedup core)", 0));
         }
-        // #278 (P7): the declared-index converge runs here, on the engine's own clock, after the
-        // refreshes have been applied: a view whose declarations changed (or whose indexes drifted)
-        // is brought to the shape its definition asks for before the position is saved.
-        self.reconcile_declarations().await;
+        // #278 (P7): the declared-index rounds start here, on the engine's own clock, after the
+        // refreshes have been applied. Started, never waited for: each target's turn runs off the
+        // binlog loop under the one liveness rule (`crate::engine::reconcile`), so a target that
+        // stops answering costs its own turn and never this flush.
+        self.idx_service().await;
         if let Err(e) = self.persist_position(false).await {
             self.meta_failed(e, "saving the binlog position").await?;
         }

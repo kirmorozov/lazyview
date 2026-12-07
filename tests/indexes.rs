@@ -950,7 +950,7 @@ async fn expect_recorded(
 /// `E ∪ declared`, as `SHOW CREATE TABLE` renders it, and returns that final read.
 ///
 /// The converged set is an ASYNC promise of the engine: `reload_definitions` only marks the pass
-/// due, and it is the flush's `reconcile_declarations` that puts a declaration on the table (E4,
+/// due, and it is the reconcile round the flush starts that puts a declaration on the table (E4,
 /// E5, H5). A test that reads the set once after `settle` therefore races that pass and usually
 /// loses — measured: the read happened 1.6 s after the declaration was appended
 /// (`lvt_idx_h5_*`) while the pass still ran on the engine's clock. `settle` cannot cover it: the
@@ -5037,7 +5037,7 @@ async fn lpr_read(
     })
 }
 
-/// #278 (PR-4) — the LIVE index pass (`reconcile_declarations`) records what the view runs without in
+/// #278 (PR-4) — the LIVE index pass (`src/engine/reconcile.rs`) records what the view runs without in
 /// all three of its readouts at once: the persisted `_lazyview_state.pending_indexes`, the `GET /stats`
 /// document (`pending_indexes` / `pending_index_count`), and the per-view Prometheus series
 /// `lazyview_view_pending_indexes`. `edge · MYF` (mysql, percona, mariadb).
@@ -5066,10 +5066,11 @@ async fn lpr_read(
 /// * **(d)** releasing the lock lets the pass converge, the index lands on the table, and all three
 ///   readouts go empty/`0` with it (the pass's `Outcome::Changed` clears the record).
 /// * **(e)** the discriminating half: re-declare a second never-built index so its `ALTER` parks and
-///   the pass records it owed, then change the declaration to drop it. `reconcile_declarations`
-///   early-continues on the now-empty set, so no pass can clear the record — only `forget_decl_owed`
-///   (reload) plus the flush's `save_owed_records` can — and the idle reader is still parked, so a
-///   stale entry could not have converged away either. The clear proves the forget path.
+///   the pass records it owed, then change the declaration to drop it. The reload forgets the record
+///   (`forget_decl_owed`, written by the flush's `save_owed_records`), and the next round, which owes
+///   the emptied set nothing, writes the same empty answer; the idle reader is still parked, so a
+///   stale entry could not have converged away. The clear proves no index is kept owed once its
+///   declaration is gone.
 #[test]
 fn idx_live_pending_record_in_state_stats_and_gauge() {
     scenario(
@@ -5240,12 +5241,10 @@ fn idx_live_pending_record_in_state_stats_and_gauge() {
             )
             .await?;
             // ...then change the declaration so i_amt is no longer declared, by rewriting the row back to
-            // the bare `CREATE VIEW` (the view's own statement, so a reconcile, never a rebuild). With the
-            // set now empty, `reconcile_declarations` early-continues (src/engine/indexes.rs:587:
-            // `if s.decls.is_empty() || … { continue }`) and never re-derives the record, so only
-            // `forget_decl_owed` (reload) and
-            // the flush's `save_owed_records` can clear it — and the idle reader is still parked, so a
-            // stale i_amt could not have converged away either. The clear is the forget path and nothing else.
+            // the bare `CREATE VIEW` (the view's own statement, so a reconcile, never a rebuild). The
+            // reload forgets the record (`forget_decl_owed`, written by the flush's `save_owed_records`)
+            // and the next round owes the emptied set nothing — and the idle reader is still parked, so a
+            // stale i_amt could not have converged away. A record still naming i_amt is the failure.
             let id = def_id(&mut sc, VIEW).await?;
             exec(
                 &mut sc,

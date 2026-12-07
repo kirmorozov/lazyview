@@ -634,6 +634,7 @@ impl Engine {
             .collect();
         let (build_tx, build_rx) = mpsc::unbounded_channel();
         let (lag_tx, lag_rx) = mpsc::unbounded_channel();
+        let (idx_tx, idx_rx) = mpsc::unbounded_channel();
         let cfg_build_concurrency = cfg.build_concurrency;
         match cfg.supervisor.mode {
             crate::config::SupervisorMode::Off => {
@@ -731,6 +732,14 @@ impl Engine {
             readahead: HashMap::new(),
             idx_read: HashMap::new(),
             idx_epoch: Instant::now(),
+            idx_tx,
+            idx_rx,
+            idx_queue: BTreeMap::new(),
+            idx_tasks: HashMap::new(),
+            idx_seq: 0,
+            idx_gen: 0,
+            idx_forgot: HashMap::new(),
+            idx_poll_at: Instant::now(),
             image_refusals: ImageRefusals::default(),
             catalog_failures: CatalogFailures::default(),
             xa_current: None,
@@ -1437,6 +1446,7 @@ impl Engine {
             decls,
             decl_hash,
             decl_due: Some(Instant::now()),
+            decl_round: None,
             decl_fails: 0,
             // A fresh build creates its declarations on the shadow table (`apply_shadow`), so the
             // table that is swapped in already carries them: nothing is owed yet.
@@ -1742,11 +1752,11 @@ impl Engine {
                 }
             };
             let r = self.reconcile_target(idx, t, &name, &layout, &have).await;
-            let r = r.map(|rec| {
-                if !rec.refused.is_empty() {
-                    refused.push((t.clone(), rec.refused));
+            let r = r.map(|(outcome, no)| {
+                if !no.is_empty() {
+                    refused.push((t.clone(), no));
                 }
-                rec.outcome
+                outcome
             });
             match r {
                 Ok(target::decls::Outcome::Changed) | Ok(target::decls::Outcome::Current) => {

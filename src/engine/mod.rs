@@ -52,6 +52,7 @@ mod indexes;
 mod lag;
 mod plan;
 mod read;
+mod reconcile;
 mod refresh;
 mod routes;
 mod slots;
@@ -403,11 +404,15 @@ struct Slot {
     /// The hash the declarations were read at ([`analyze::decls_hash`]): a definition whose
     /// body did not change but whose declarations did is reconciled, never rebuilt (D6).
     decl_hash: String,
-    /// When the next index-reconcile pass of this view runs ([`Engine::reconcile_declarations`]):
-    /// armed when the declarations change, when the view becomes live, and on the periodic
-    /// re-check that catches an operator's hand edits and an interrupted pass (E5, E6). `None`:
-    /// the view declares nothing, so there is nothing to converge.
+    /// When the next index-reconcile round of this view starts ([`Engine::idx_service`]): armed
+    /// when the declarations change, when the view becomes live, and on the periodic re-check that
+    /// catches an operator's hand edits and an interrupted pass (E5, E6) — for every live view,
+    /// whatever it declares. `None` while the view's round is in flight ([`Slot::decl_round`]), which
+    /// re-arms it when it ends, and for a view that is not live.
     decl_due: Option<Instant>,
+    /// The view's reconcile round in flight: its targets' turns run off the binlog loop
+    /// ([`crate::engine::reconcile`]), and this is what they have answered so far.
+    decl_round: Option<Box<reconcile::IdxRound>>,
     /// Consecutive failed reconcile passes: the bounded backoff of the next attempt (E12 (c):
     /// a refused declaration retries on a schedule, it does not put the view in a rebuild loop).
     decl_fails: u32,
@@ -988,6 +993,21 @@ struct Engine {
     /// The origin of the recheck grid [`Engine::idx_next_due`] arms converged passes on: one Instant
     /// for the run, so every view of every target comes round on the same tick.
     idx_epoch: Instant,
+    /// The reconcile's turns, off the binlog loop ([`crate::engine::reconcile`]): what they report…
+    idx_tx: mpsc::UnboundedSender<reconcile::IdxMsg>,
+    idx_rx: mpsc::UnboundedReceiver<reconcile::IdxMsg>,
+    /// …the jobs that wait for their target's turn (one turn per target at a time)…
+    idx_queue: BTreeMap<String, Vec<reconcile::IdxJob>>,
+    /// …and the turn each target runs now, with the (definition, round) of every job it holds.
+    idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>)>,
+    /// The id of the last round started.
+    idx_seq: u64,
+    /// Counts [`Engine::forget_index_set`] calls made while a turn was out, and `idx_forgot` says
+    /// which table each was for: a turn's read older than the forget is not cached.
+    idx_gen: u64,
+    idx_forgot: HashMap<(String, String), u64>,
+    /// The loop's next look at the turns ([`Engine::idx_tick`]).
+    idx_poll_at: Instant,
     /// Definitions to re-plan and rebuild: def_id → (due, freeze the live version).
     replan: HashMap<u64, (Instant, bool)>,
     /// Consecutive failures per definition (exponential retry backoff).

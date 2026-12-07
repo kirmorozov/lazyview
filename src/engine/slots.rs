@@ -88,7 +88,7 @@ impl Engine {
                     // `plan`/`targets` are deliberately not taken here: the only consumer they had
                     // was the `building` write of an owed declaration pass, and #278 PR-4 removed it
                     // — an index pass writes no view state at all, so the reload needs nothing from
-                    // the plan (see `reconcile_declarations`).
+                    // the plan (see `crate::engine::reconcile`).
                     // #471: "the same view" is the same own statement (`analyze::same_body`),
                     // not the same hash: a one-statement definition hashes whole, its `;`
                     // included, and the statement alone once a declaration follows it.
@@ -136,7 +136,7 @@ impl Engine {
                                 // H5, E5: the table is now knowingly behind its definition. The
                                 // flag says so to the pass; the row does not. What the table lacks
                                 // is the pending record, which the pass writes from the table itself
-                                // (#278 PR-4 — see the note in `reconcile_declarations`).
+                                // (#278 PR-4 — see `crate::engine::reconcile`).
                                 s.decl_pending = true;
                             }
                             // The record the pass left behind describes the declaration set this
@@ -460,6 +460,7 @@ pub(super) mod tests {
             decls: Vec::new(),
             decl_hash: "h".to_string(),
             decl_due: None,
+            decl_round: None,
             decl_fails: 0,
             decl_pending: false,
             decl_refused: Vec::new(),

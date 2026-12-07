@@ -1662,7 +1662,7 @@ impl Engine {
                             self.record_idx_failures(i, &t, vec![refusal]).await;
                         }
                         // The pass that drops the index retries it at once
-                        // (`reconcile_declarations`, `Outcome::Changed`); the connect backoff is
+                        // (`Engine::idx_fold_view`, `Outcome::Changed`); the connect backoff is
                         // only the bound for a pass that finds nothing to drop. Retried before the
                         // pass, the write would only meet the index again.
                         let at = Instant::now() + connect_retry_delay(1);

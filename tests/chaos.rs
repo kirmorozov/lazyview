@@ -3223,9 +3223,10 @@ fn chaos_tgt_blackhole_mid_swap_incremental() {
 }
 
 /// #530: a target that stops answering while the declared-index pass has a statement in flight on
-/// it must cost that target's turn of the pass alone. The pass runs inside the binlog loop's flush
-/// (`Engine::reconcile_declarations`), on its own connection to each target, so a statement there
-/// that never returns holds every view and every target, not only the silent one.
+/// it must cost that target's turn of the pass alone. Main ran the pass inside the binlog loop's
+/// flush, on its own connection to each target, so a statement there that never returned held every
+/// view and every target, not only the silent one; each target's turn now runs off the loop
+/// (`src/engine/reconcile.rs`), and this case pins that it stays its own.
 ///
 /// The gate is the statement's own wait. An open transaction on `t1`, opened directly and not
 /// through the proxy, reads the view's live table and so holds its metadata lock. A declaration is

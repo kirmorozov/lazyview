@@ -773,10 +773,17 @@ impl Engine {
                 // the re-read would wait for a binlog event that may never come. Ask the trigger
                 // itself, which is what the deadline was built from.
                 let defs_due = self.defs_dirty.then(Instant::now);
-                let wake = [deadline, self.lag_any().then(|| self.lag_wake()), defs_due]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                // A reconcile turn out on a target is looked at on its own poll step (the turn runs
+                // off this loop; only its report is folded here).
+                let wake = [
+                    deadline,
+                    self.lag_any().then(|| self.lag_wake()),
+                    defs_due,
+                    self.idx_wake(),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
                 let mut idle = false;
                 // Freshness (#522): what the queue still holds is the socket's read-ahead, decided
                 // where it is handed over, in order (`on_item`): a routed change takes the stream
@@ -944,6 +951,11 @@ impl Engine {
                         // Claims and folds at their scheduled time (see `lag_wake`), even
                         // when no slot is due; when one is, the flush already did this.
                         self.lag_service().await;
+                    }
+                    if self.idx_busy() {
+                        // The reconcile turns' reports and the jobs that waited for a target's
+                        // turn: folded and sent on the poll step, never waited for.
+                        self.idx_tick().await;
                     }
                     self.housekeeping().await?;
                 }
