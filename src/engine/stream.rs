@@ -765,27 +765,6 @@ impl Engine {
                     &self.metrics.gauges.heartbeat_unix,
                     crate::metrics::unix_now(),
                 );
-                let deadline = self.flush_deadline();
-                // A lag entry's `retry_at` also wakes the loop: the claim and the folding of
-                // a finished detached retry run at their scheduled time, not at the slot's
-                // next due flush (#214 — an entry armed by a just-failed swap would else
-                // wait a whole interval and its target's catch-up could miss a verify).
-                // A definitions change can arrive *during* this round, after `deadline` was
-                // computed above; the sleep branch below is then disabled for the whole round and
-                // the re-read would wait for a binlog event that may never come. Ask the trigger
-                // itself, which is what the deadline was built from.
-                let defs_due = self.defs_dirty.then(Instant::now);
-                // A reconcile turn out on a target is looked at on its own poll step (the turn runs
-                // off this loop; only its report is folded here).
-                let wake = [
-                    deadline,
-                    self.lag_any().then(|| self.lag_wake()),
-                    defs_due,
-                    self.idx_wake(),
-                ]
-                .into_iter()
-                .flatten()
-                .min();
                 let mut idle = false;
                 // Freshness (#522): what the queue still holds is the socket's read-ahead, decided
                 // where it is handed over, in order (`on_item`): a routed change takes the stream
@@ -795,6 +774,34 @@ impl Engine {
                     break 'reconnect;
                 }
                 if read.is_none() {
+                    // The wake is asked here, where it is used: it arms the idle sleep below, which
+                    // an open transaction disables, so an item read inside a transaction or taken
+                    // from the queue asks nothing of the slots (it used to cost a pass over every
+                    // slot, `flush_deadline`, per item).
+                    // A lag entry's `retry_at` also wakes the loop: the claim and the folding of
+                    // a finished detached retry run at their scheduled time, not at the slot's
+                    // next due flush (#214 — an entry armed by a just-failed swap would else
+                    // wait a whole interval and its target's catch-up could miss a verify).
+                    // A definitions change can arrive *during* this round, after the deadline was
+                    // computed; the sleep branch below is then disabled for the whole round and
+                    // the re-read would wait for a binlog event that may never come. Ask the
+                    // trigger itself, which is what the deadline was built from.
+                    let wake = if self.in_txn {
+                        None
+                    } else {
+                        // A reconcile turn out on a target is looked at on its own poll step (the
+                        // turn runs off this loop; only its report is folded here).
+                        let defs_due = self.defs_dirty.then(Instant::now);
+                        [
+                            self.flush_deadline(),
+                            self.lag_any().then(|| self.lag_wake()),
+                            defs_due,
+                            self.idx_wake(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                    };
                     let sleep_fut = tokio::time::sleep_until(
                         wake.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
                             .into(),
@@ -812,7 +819,7 @@ impl Engine {
                             read = Some(item);
                         }
                         // Polled last: fires only while the stream has nothing to deliver.
-                        _ = sleep_fut, if wake.is_some() && !self.in_txn => idle = true,
+                        _ = sleep_fut, if wake.is_some() => idle = true,
                         _ = tokio::time::sleep_until((last_event + silence).into()) => {
                             // The gauge goes to 0 BEFORE the line (#437): this line is the witness
                             // the chaos scenario waits on, and `/metrics` must already agree with it
@@ -905,9 +912,13 @@ impl Engine {
                 // (catch-up), it runs only every CATCH_UP_BATCH past its deadline (or at
                 // LAZYVIEW_BATCH_MAX_KEYS), so a backlog is applied in batches rather than one
                 // flush per transaction.
-                let flush = if idle {
-                    self.flush_due()
-                } else {
+                // Asked only between transactions, where a flush can run: inside one, the answer
+                // was computed and dropped (two passes over the slots and the core's byte count per
+                // item).
+                let flush = !self.in_txn
+                    && if idle {
+                        self.flush_due()
+                    } else {
                     // `defs_dirty` is asked directly, not through the window. `flush_deadline`
                     // re-arms the definitions trigger at `now` on every call, so the windowed
                     // question below — "is the deadline at least CATCH_UP_BATCH in the past?" — is
@@ -916,9 +927,9 @@ impl Engine {
                     // long as it keeps delivering: a declaration appended to a live view went
                     // unnoticed forever (H5, E4, E6, E1). The other triggers keep the window, so a
                     // backlog is still applied in batches.
-                    self.defs_dirty || self.flush_due_within(CATCH_UP_BATCH)
-                };
-                if !self.in_txn && flush {
+                        self.defs_dirty || self.flush_due_within(CATCH_UP_BATCH)
+                    };
+                if flush {
                     self.flush_draining(&mut reader, &mut drained, &mut last_event)
                         .await?;
                     // Once per flush, never per event: the builds a view will be served from, over

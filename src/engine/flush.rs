@@ -340,12 +340,15 @@ impl Engine {
 
     pub(super) fn flush_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
-        let mut due: Vec<Instant> = Vec::new();
+        // The earliest deadline, folded as it is found: no list is built (this runs on the read
+        // loop's idle step, and the value is only ever reduced to its minimum).
+        let mut urgent: Option<Instant> = None;
+        let mut due = |t: Instant| urgent = Some(urgent.map_or(t, |u| u.min(t)));
         if self.defs_dirty {
-            due.push(now);
+            due(now);
         }
-        due.extend(self.replan.values().map(|(t, _)| *t));
-        due.extend(self.defs_recheck);
+        self.replan.values().for_each(|(t, _)| due(*t));
+        self.defs_recheck.into_iter().for_each(&mut due);
         for s in &self.slots {
             // A whole-view sweep in flight wakes the loop (R-02): its chunks are applied one round
             // per flush, and while the cursors run nothing else about the slot may be due — the
@@ -353,23 +356,21 @@ impl Engine {
             // (chunks, wall clock, and a bounded wait for the cursor's next chunk), so this is a
             // wake-up and not a spin: a sweep that gets nothing done returns instead of holding.
             if s.sweep.is_some() {
-                due.push(now);
+                due(now);
             }
             if let Some(n) = &s.next {
                 if n.done.is_some() {
-                    due.push(now);
+                    due(now);
                 }
             } else if s.live.as_ref().is_some_and(|l| !l.frozen)
                 && s.waiting.is_none()
                 && !self.replan.contains_key(&s.def_id)
             {
                 // Targets the view could not be built on (retried as in `retry_down`).
-                due.extend(
-                    s.down
-                        .iter()
-                        .filter(|(t, _)| s.targets.contains(t))
-                        .map(|(_, d)| d.retry_at),
-                );
+                s.down
+                    .iter()
+                    .filter(|(t, _)| s.targets.contains(t))
+                    .for_each(|(_, d)| due(d.retry_at));
             }
             let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
                 continue;
@@ -385,20 +386,20 @@ impl Engine {
                 && s.waiting.is_none()
                 && !self.replan.contains_key(&s.def_id)
             {
-                due.extend(s.decl_due);
+                s.decl_due.into_iter().for_each(&mut due);
             }
             // Stale full-mode views (and rebuilds for unknown units) wake the loop when their
             // next refresh slot opens.
             let rebuild = l.dirty.rebuild || (l.dirty.all && matches!(l.plan.mode, Mode::Full(_)));
             if rebuild && s.next.is_none() && !self.replan.contains_key(&s.def_id) {
-                due.push(self.full_due(s).unwrap_or(now));
+                due(self.full_due(s).unwrap_or(now));
             }
             // Failed refreshes and lagging targets are retried after their backoff.
             if let Some(t) = s.retry_at.filter(|_| !l.dirty.is_empty()) {
-                due.push(t);
+                due(t);
             }
-            due.extend(l.lag.values().map(|g| g.retry_at));
-            due.extend(l.behind.values().copied());
+            l.lag.values().for_each(|g| due(g.retry_at));
+            l.behind.values().for_each(|t| due(*t));
         }
         // Core targets (guard R3, lead 2026-11-13): the flush trigger is the running row count
         // in exec::Dedup that `feed_core` bumps, plus the retry hold `drained` cached at the
@@ -406,12 +407,11 @@ impl Engine {
         // ride the batch deadline below (`feed_core` marks the version dirty); only rows left
         // by an interrupted flush, with no batch window armed, wake the flush themselves.
         if self.dedup.rows_pending() && self.first_dirty.is_none() {
-            due.push(now);
+            due(now);
         }
         if let Some(t) = self.dedup.trigger(now) {
-            due.push(t);
+            due(t);
         }
-        let urgent = due.into_iter().min();
         let batch = self.first_dirty.map(|t| t + self.cfg.batch_window);
         let persist = (self.persist_needed || self.set_pending)
             .then(|| self.last_persist + self.cfg.position_persist_interval);
