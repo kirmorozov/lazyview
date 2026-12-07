@@ -1141,7 +1141,10 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
             .sum();
         for tg in self.targets.iter().flatten() {
             if let Some(r) = &tg.running {
-                debug_assert_eq!(r.bytes, running_bytes(&r.ids, &r.items));
+                debug_assert_eq!(
+                    r.bytes,
+                    r.ids.iter().map(|(_, s)| s.walk_bytes()).sum::<usize>() + r.items.len() * 64
+                );
                 b += r.bytes;
             }
         }
@@ -2129,6 +2132,46 @@ mod tests {
         assert!(core.pending_any(), "the ids sit in the buffer");
         assert_eq!(core.pending(t), 100);
         assert!(core.over_bound(), "100 integer ids exceed the bound");
+    }
+
+    /// #607: the byte bound is asked once per read-loop item, so it must not walk the ids it
+    /// estimates. Counted, not timed: at 1k and at 100k tuple ids — a chunk running, the rest of
+    /// its generation in flight, as many again pending behind it — asking `over_bound` walks no
+    /// id at all, so its work per call is the same at both sizes.
+    #[test]
+    fn over_bound_walks_no_id() {
+        use std::hint::black_box;
+        for n in [1_000usize, 100_000] {
+            let mut core = Core::<u64, NoItem, NoJob>::new(0, CoreConfig::direct(1 << 40));
+            let t = core
+                .add_target(spec(vec![testkit::plan("SELECT slug, kind_id FROM slugs")]))
+                .unwrap();
+            let src = core.source(&("db".into(), "slugs".into()), None).unwrap();
+            let mark = |core: &mut Core<u64>, from: usize| {
+                for i in from..from + n {
+                    let slug = format!("s{i:09}");
+                    let row =
+                        testkit::row_typed(&[testkit::Cell::Text(&slug), testkit::Cell::Int(1)]);
+                    core.row(&src, None, Some(RowImage::Binlog(&row)));
+                }
+            };
+            mark(&mut core, 0);
+            core.commit(1, true, Instant::now());
+            assert_eq!(core.due(Instant::now()).len(), 1, "a chunk runs");
+            mark(&mut core, n);
+            core.commit(2, true, Instant::now());
+            assert!(core.pending(t) >= n);
+            assert!(core.bytes() >= 2 * n * 72, "the estimate holds every id");
+            buffer::work::take();
+            for _ in 0..10 {
+                black_box(core.over_bound());
+            }
+            assert_eq!(
+                buffer::work::take(),
+                0,
+                "over_bound walked ids at {n} pending"
+            );
+        }
     }
 
     #[test]
