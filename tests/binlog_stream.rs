@@ -1860,3 +1860,398 @@ async fn stream_mariadb_partial_rows_reassembled() {
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// C-01 (#7): the table ordinals a row image's values carry (the #612 guard)
+
+/// The MariaDB releases `source::MEASURED_BASE_ONLY` measures to write their FULL UPDATE and
+/// DELETE row images base-only — every generated column left out, STORED included, and the
+/// present-bits of those columns cleared. Pinned here as its own copy, so this test does not
+/// trust the table whose behaviour it checks (the same second copy `tests/virtual_image_map.rs`
+/// keeps). Every other server — the MySQL family, and the MariaDB releases that table says write
+/// the full catalog — is the contrast case the test below asserts on the very same table.
+fn measured_base_only(flavor: Flavor, version: &str) -> bool {
+    if flavor != Flavor::MariaDb {
+        return false;
+    }
+    let v = version.strip_prefix("5.5.5-").unwrap_or(version);
+    let mut parts = v
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    matches!(
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0)
+        ),
+        (11, 4, 13) | (13, 0, 2)
+    )
+}
+
+/// One column of the test table, as the server's own catalog declares it.
+#[derive(Debug)]
+struct GenCol {
+    name: String,
+    /// VIRTUAL or STORED generated: the columns a base-only image leaves out.
+    generated: bool,
+}
+
+/// The columns of `schema`.`table` in DDL order, read from `information_schema`: the catalog the
+/// images' ordinals index into, from the server rather than from this file's `CREATE TABLE`.
+async fn catalog(w: &mut Conn, schema: &str, table: &str) -> Result<Vec<GenCol>> {
+    let rows = w
+        .query::<Row, String>(format!(
+            "SELECT COLUMN_NAME, EXTRA FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}' ORDER BY ORDINAL_POSITION"
+        ))
+        .await
+        .with_context(|| format!("reading the catalog of {schema}.{table}"))?;
+    ensure!(!rows.is_empty(), "{schema}.{table} has no columns");
+    rows.iter()
+        .map(|r| {
+            let name: String = r
+                .get::<String, usize>(0)
+                .ok_or_else(|| anyhow!("{table}: no COLUMN_NAME"))?;
+            let extra: String = r.get::<String, usize>(1).unwrap_or_default();
+            Ok(GenCol {
+                name,
+                generated: extra.contains("GENERATED"),
+            })
+        })
+        .collect()
+}
+
+/// One decoded image with each of its values tagged by the table column `decoded_rows()` says it
+/// came from. For a short image the value's index within the image says nothing on its own — only
+/// these ordinals say which catalog column each value is, which is exactly what
+/// `lazy-wire-fire`'s `decoded_rows()` path pairs UPDATE images by.
+struct Tagged {
+    /// The table map's width: the full catalog these values are, perhaps, a subset of.
+    map_len: usize,
+    /// Whether the table map carries the server's column names (`binlog_row_metadata=FULL`) or
+    /// synthesizes `@<ordinal>` (`MINIMAL`). Asked of column 0, a real column of our table, so the
+    /// answer cannot depend on the ordinals this test checks.
+    named: bool,
+    /// What [`ImageColumns::is_full`] answered for this image.
+    full: bool,
+    /// `(table ordinal, value, the map's name at that ordinal)`, in image order.
+    vals: Vec<(usize, Value, String)>,
+}
+
+fn tag(what: &str, cols: &ImageColumns, row: BinlogRow) -> Result<Tagged> {
+    let values =
+        image("gen", Some(row))?.ok_or_else(|| anyhow!("{what}: the row carries no image"))?;
+    ensure!(
+        values.len() == cols.len(),
+        "{what}: the row holds {} values for {} present columns",
+        values.len(),
+        cols.len()
+    );
+    let vals = (0..cols.len())
+        .map(|i| {
+            let ordinal = cols
+                .ordinal(i)
+                .ok_or_else(|| anyhow!("{what}: value {i} has no table ordinal"))?;
+            let name = cols.name(i).unwrap_or_default().to_string();
+            Ok((ordinal, values[i].clone(), name))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Tagged {
+        map_len: cols.map().len(),
+        named: cols.map().name(0).is_some_and(|n| n != "@0"),
+        full: cols.is_full(),
+        vals,
+    })
+}
+
+/// The values of a full catalog row, kept only at the ordinals an image is expected to carry.
+fn keep(row: &[Value], want: &[usize]) -> Vec<Value> {
+    want.iter().map(|&o| row[o].clone()).collect()
+}
+
+/// Asserts one image of our rows event: its values carry exactly the table ordinals `want`, they
+/// hold the expected catalog values at those ordinals, the table map still describes the whole
+/// catalog, and the names the ordinals point at are the catalog's (or the `@<ordinal>` a `MINIMAL`
+/// table map synthesizes). An image read by position instead of by its present-bits would name
+/// every value after the first generated column the wrong column, and this says so.
+fn check_image(
+    what: &str,
+    got: &Tagged,
+    cols: &[GenCol],
+    want: &[usize],
+    want_values: &[Value],
+) -> Result<()> {
+    ensure!(
+        got.map_len == cols.len(),
+        "{what}: its table map is {} columns wide, the catalog is {}",
+        got.map_len,
+        cols.len()
+    );
+    let shape = cols
+        .iter()
+        .map(|c| format!("{}:{}", c.name, if c.generated { "gen" } else { "real" }))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ordinals: Vec<usize> = got.vals.iter().map(|(o, _, _)| *o).collect();
+    ensure!(
+        ordinals == want,
+        "{what}: its {} values carry table ordinals {ordinals:?}, want {want:?} (the catalog: {shape})",
+        got.vals.len()
+    );
+    ensure!(
+        got.full == (want.len() == got.map_len),
+        "{what}: is_full() answers {} for {}/{} columns",
+        got.full,
+        want.len(),
+        got.map_len
+    );
+    for (i, (ordinal, value, name)) in got.vals.iter().enumerate() {
+        let column = &cols[*ordinal];
+        ensure!(
+            value == &want_values[i],
+            "{what}: value {i} is {value:?}, want {:?} (table column {ordinal}, `{}`)",
+            want_values[i],
+            column.name
+        );
+        let want_name = if got.named {
+            column.name.clone()
+        } else {
+            format!("@{ordinal}")
+        };
+        ensure!(
+            *name == want_name,
+            "{what}: value {i} is named {name:?}, want {want_name:?} (table column {ordinal})"
+        );
+    }
+    Ok(())
+}
+
+/// C-01 (#7), the guard #612 left: `decoded_rows()` reports, per value, the TABLE column ordinal it
+/// came from, and the MariaDB releases measured base-only (`source::MEASURED_BASE_ONLY`: 11.4.13
+/// and 13.0.2) are exactly where only those ordinals say what a value is — their FULL UPDATE images
+/// leave every generated column out. Until now that short image was pinned for a real server only
+/// on its BEFORE side; this asserts the AFTER one, per value, against the server's own catalog:
+/// on such a release the after image of `UPDATE … SET a = 7, t = 'upd'` carries the four real
+/// columns at table ordinals `[0, 1, 3, 5]` — `v` VIRTUAL and `s` STORED gone, and every value
+/// still the catalog's own for its ordinal — while the full-image case for contrast holds on the
+/// same table and server: the INSERT's after image keeps all six columns there (the measured fact
+/// behind `Skip::Base`: those releases omit generated columns from UPDATE and DELETE images only),
+/// and on a server the table does not measure base-only the UPDATE images keep them too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_update_after_image_of_a_generated_table_skips_them_by_ordinal() {
+    on_all_servers(
+        "stream_update_after_image_of_a_generated_table_skips_them_by_ordinal",
+        |_name, dsn| async move {
+            let mut w = connect(&dsn).await?;
+            let info = server_info(&mut w).await?;
+            // Which of the two cases this server is decides what its images must carry; both are
+            // asserted, so neither spelling can pass by being the one the test never reaches.
+            let base_only = measured_base_only(info.flavor, &info.version);
+            let s = unique_schema("gen");
+            w.query_drop(format!("CREATE DATABASE `{s}`")).await?;
+            // The generated columns sit BETWEEN and AFTER the real ones, so neither a truncated
+            // prefix nor a trailing gap explains the image: only the present-bits do.
+            w.query_drop(format!(
+                "CREATE TABLE `{s}`.gen (id INT NOT NULL PRIMARY KEY, a INT NOT NULL, \
+                 v INT AS (a * 2) VIRTUAL, b INT NOT NULL, s INT AS (a + 1000) STORED, \
+                 t VARCHAR(16) NOT NULL) ENGINE=InnoDB"
+            ))
+            .await?;
+            let cols = catalog(&mut w, &s, "gen").await?;
+            let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+            ensure!(
+                names == ["id", "a", "v", "b", "s", "t"],
+                "{s}.gen's shape is {names:?}, the expectations below name these columns"
+            );
+            let all: Vec<usize> = (0..cols.len()).collect();
+            let base: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&o| !cols[o].generated)
+                .collect();
+            ensure!(
+                base == [0, 1, 3, 5] && cols[2].generated && cols[4].generated,
+                "{s}.gen: the generated columns are not the ones this test pins: {cols:?}"
+            );
+            // The whole catalog row of each state, as the DDL and the two statements define it.
+            let row_ins = || -> Vec<Value> {
+                vec![
+                    Value::Int(1),
+                    Value::Int(3),
+                    Value::Int(6),
+                    Value::Int(20),
+                    Value::Int(1003),
+                    b("ins"),
+                ]
+            };
+            let row_upd = || -> Vec<Value> {
+                vec![
+                    Value::Int(1),
+                    Value::Int(7),
+                    Value::Int(14),
+                    Value::Int(20),
+                    Value::Int(1007),
+                    b("upd"),
+                ]
+            };
+
+            let start = current_position(&mut w).await?;
+            w.query_drop(format!(
+                "INSERT INTO `{s}`.gen (id, a, b, t) VALUES (1, 3, 20, 'ins')"
+            ))
+            .await?;
+            w.query_drop(format!(
+                "UPDATE `{s}`.gen SET a = 7, t = 'upd' WHERE id = 1"
+            ))
+            .await?;
+            let mt = marker_table(&s);
+            w.query_drop(format!("CREATE TABLE `{s}`.`{mt}` (id INT)"))
+                .await?;
+
+            let mut reader = BinlogReader::connect(
+                replica_opts(&dsn)?,
+                server_id(),
+                info.flavor,
+                &start,
+                Duration::from_secs(1),
+            )
+            .await?;
+            let mut ours: HashMap<u64, String> = HashMap::new();
+            let (mut got_insert, mut got_update, mut saw_marker) = (false, false, false);
+            // The marker is the workload's last statement, so reading up to it is what proves both
+            // rows events of our table arrived and none is still coming. Its name is ours alone:
+            // another session's marker on this shared server must not end the run (#272).
+            let quoted = format!("`{s}`");
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while !saw_marker {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let item = tokio::time::timeout(left, reader.next())
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "timed out waiting for the marker of {s} (insert {got_insert}, \
+                             update {got_update})"
+                        )
+                    })?
+                    .ok_or_else(|| anyhow!("the stream closed before the marker of {s}"))?;
+                match item {
+                    Item::TableMap {
+                        table_id,
+                        schema,
+                        table,
+                        ..
+                    } if schema == s && table == "gen" => {
+                        ours.insert(table_id, table);
+                    }
+                    Item::Rows {
+                        table_id,
+                        kind,
+                        event,
+                    } if ours.contains_key(&table_id) => {
+                        let d = reader.decoded_rows(table_id, &event)?;
+                        match kind {
+                            RowsKind::Insert => {
+                                ensure!(
+                                    d.before.is_none(),
+                                    "an INSERT logged a before image of {s}.gen"
+                                );
+                                let after = d
+                                    .after
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("an INSERT without an after image"))?;
+                                let mut rows = d.rows.into_iter();
+                                let (_, after_row) = rows
+                                    .next()
+                                    .ok_or_else(|| anyhow!("an INSERT with no row"))?;
+                                ensure!(
+                                    rows.next().is_none(),
+                                    "one INSERT of one row logged more than one row"
+                                );
+                                let tagged = tag(
+                                    "INSERT after image",
+                                    after,
+                                    after_row
+                                        .ok_or_else(|| anyhow!("an INSERT row without a value"))?,
+                                )?;
+                                // The full-image case for contrast, on this server whatever its
+                                // release: an INSERT image keeps the whole catalog measured here.
+                                check_image(
+                                    "INSERT after image",
+                                    &tagged,
+                                    &cols,
+                                    &all,
+                                    &row_ins(),
+                                )?;
+                                got_insert = true;
+                            }
+                            RowsKind::Update => {
+                                let before = d
+                                    .before
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("an UPDATE without a before image"))?;
+                                let after = d
+                                    .after
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("an UPDATE without an after image"))?;
+                                let mut rows = d.rows.into_iter();
+                                let (before_row, after_row) = rows
+                                    .next()
+                                    .ok_or_else(|| anyhow!("an UPDATE with no row"))?;
+                                ensure!(
+                                    rows.next().is_none(),
+                                    "one UPDATE of one row logged more than one row"
+                                );
+                                let tb = tag(
+                                    "UPDATE before image",
+                                    before,
+                                    before_row.ok_or_else(|| {
+                                        anyhow!("an UPDATE row without its old row")
+                                    })?,
+                                )?;
+                                let ta = tag(
+                                    "UPDATE after image",
+                                    after,
+                                    after_row.ok_or_else(|| {
+                                        anyhow!("an UPDATE row without its new row")
+                                    })?,
+                                )?;
+                                let want = if base_only { &base } else { &all };
+                                check_image(
+                                    "UPDATE before image",
+                                    &tb,
+                                    &cols,
+                                    want,
+                                    &keep(&row_ins(), want),
+                                )?;
+                                check_image(
+                                    "UPDATE after image",
+                                    &ta,
+                                    &cols,
+                                    want,
+                                    &keep(&row_upd(), want),
+                                )?;
+                                got_update = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Item::Statement { query, .. } => {
+                        saw_marker |= query.contains(&quoted) && query.contains(&mt);
+                    }
+                    _ => {}
+                }
+            }
+            ensure!(
+                got_insert && got_update,
+                "the marker of {s} arrived with {} of our two rows events (insert {got_insert}, \
+                 update {got_update})",
+                usize::from(got_insert) + usize::from(got_update)
+            );
+            reader.close().await?;
+            w.query_drop(format!("DROP DATABASE `{s}`")).await?;
+            Ok(())
+        },
+    )
+    .await;
+}
