@@ -423,7 +423,7 @@ pub(super) type PosFut<'a> =
 pub(super) trait Reads {
     /// The layout's unit rows of `table`, read from the targets of `targets` under `filter`. All
     /// of them share one lifetime: the answer is a future over the read's own arguments, and the
-    /// caller awaits it before any of them is gone.
+    /// caller awaits it before any of them is gone. Beat by the loop, as [`Reads::source`] is.
     fn mv_read<'a>(
         &'a mut self,
         layout: &'a Layout,
@@ -441,6 +441,10 @@ pub(super) trait Reads {
 }
 
 impl Reads for Engine {
+    /// The engine's materialized read, beat once per statement as [`Self::source`] is: every
+    /// lookup that reads the view's own rows calls this once per chunk (`name_lookups` reads
+    /// nothing else), so a flush with many of them against a slow target keeps the loop's gauge
+    /// moving. `catchup::BufferedCtx`'s read does not beat, by the same rule.
     fn mv_read<'a>(
         &'a mut self,
         layout: &'a Layout,
@@ -448,6 +452,7 @@ impl Reads for Engine {
         table: &'a str,
         filter: target::MvFilter<'a>,
     ) -> MvFut<'a> {
+        self.metrics.beat();
         Box::pin(self.read_materialized(targets, table, layout, filter))
     }
 
