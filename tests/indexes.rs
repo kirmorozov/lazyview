@@ -4249,7 +4249,12 @@ fn idx_fulltext_declared_later_never_blocks_writes() {
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            // (c) and the index ends up there, whichever path ran.
+            // (c) and the index ends up there, whichever path ran. The row is no witness of that: an
+            // index pass never moves it out of `ready`, and the one rebuild this declaration owes is
+            // planned by the pass's round, which runs off the binlog loop — the write above can reach
+            // the view before the rebuild is even planned (measured on mariadb114: `flow-1` applied at
+            // .785, the rebuild planned at .787, the row `ready` throughout). So the wait is for the
+            // index itself, and the set it ends with is asserted exactly as before.
             settle(
                 &mut eng,
                 &mut sc,
@@ -4260,7 +4265,15 @@ fn idx_fulltext_declared_later_never_blocks_writes() {
                 Duration::from_secs(120),
             )
             .await?;
-            let got = myf_idx(&mut sc, "entity_names").await?;
+            let got = myf_wait_idx(
+                &mut eng,
+                &mut sc,
+                "FT-live",
+                "entity_names",
+                &["ft_name"],
+                Duration::from_secs(120),
+            )
+            .await?;
             expect_idx("FT-live", "entity_names", &got, CASE_FT_LIVE.declared)?;
             // (c) the 1846 failure mode is designed for, not surfaced.
             let row = settle(
