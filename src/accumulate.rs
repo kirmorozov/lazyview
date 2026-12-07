@@ -1709,31 +1709,15 @@ fn feed_mapped_cascade(
         dirty.rebuild = true;
         return Fed::Recorded;
     }
-    // The budget-gap answer of the note above: name the units from the materialized table where
-    // the route can (one bounded read per route per flush, deduplicated in `name_pending`), else
-    // pay one in-place whole-view refresh — a refresh, never a rebuild (owner rule), and `all`
-    // and the pending names coalesce, so consecutive parent deletes of one flush cost one
-    // refresh (the acceptance the review asks: bounded repair rate, `all` not `rebuild`).
-    //
-    // The naming read is the complete answer for ONE shape: the children are GONE (a CASCADE
-    // delete — `new` is `None`, the only way it is). They are then absent from the source (the
-    // server deleted them) and from the materialized table (which is behind), so the target's own
-    // rows under `old` are exactly the set the refresh must drop, and it is the only side there is
-    // to name. Whatever else this arm is reached with — a CASCADE key update, or a SET NULL /
-    // SET DEFAULT that re-keys them under NULL — MOVES the children onto units the target has
-    // never seen, and a read of the target under the OLD key cannot name a row that is not in it
-    // yet: the map is what normally answers the new side, and this is precisely the route the map
-    // has been stopped from vouching for. Those pay the whole-view refresh, which reads both
-    // sides. (`a_key_move_on_a_budget_gapped_nameable_route_pays_the_refresh_not_the_naming_read`
-    // is the pin: it is what the chaos scenario's fifth view caught, the view's rows missing after
-    // `UPDATE entities SET id = 40`.)
+    // The budget-gap answer of the note above, in the one routine `drain`'s replay runs too
+    // ([`answer_budget_gap`]): the bounded naming read for a delete on a route that can name, else
+    // one in-place whole-view refresh — a refresh, never a rebuild (owner rule); `all` and the
+    // pending names coalesce, so the parent changes of one flush cost one refresh.
+    // (`a_key_move_on_a_budget_gapped_nameable_route_pays_the_refresh_not_the_naming_read` is the
+    // pin of the key move: it is what the chaos scenario's fifth view caught, the view's rows
+    // missing after `UPDATE entities SET id = 40`.)
     if let Some(old) = old_for_gap {
-        if budget_gap_can_name(c, new.as_ref()) {
-            dirty.name_cascade(ci, old);
-        } else {
-            dirty.mark_all_gap(plan);
-        }
-        dirty.cascade_budget_events += 1;
+        answer_budget_gap(plan, c, ci, old, new.as_ref(), dirty);
         return Fed::Recorded;
     }
     fed
@@ -2215,27 +2199,42 @@ fn children_vanish(new: Option<&Key>) -> bool {
     new.is_none_or(|n| n.iter().all(Datum::is_null))
 }
 
-/// The budget-gap arm's ONE question, asked identically by the two sites that answer it: the live
-/// parent change in [`feed_mapped_cascade`] and the seeding-log replay in [`drain`], whose comment
-/// says it copies that arm and which had drifted from it (a replayed key move paid the naming read
-/// the live arm refuses, and refused to refresh). Is the bounded read of the materialized table the
-/// COMPLETE answer for this parent change?
+/// The budget-gap answer to a parent change on route `ci` (see [`ViewDirty::cascade_budget_gap`]):
+/// the ONE routine both sites run, the live parent change in [`feed_mapped_cascade`] and the
+/// seeding-log replay in [`drain`] (a refused install leaves every route in this arm just before
+/// that replay, `src/engine/build.rs`), so the two cannot drift apart again (they once did: the
+/// replay asked `name_cols` alone and paid the naming read for a key move). Counts the decision.
 ///
-/// Only a CASCADE delete is (`new` is `None`, the only way it is): the children are then gone from
-/// the source (the server deleted them) and from the materialized table (which is behind), so the
-/// target's own rows under `old` are exactly the set the refresh must drop, and there is no other
-/// side to name. Whatever else reaches this arm — a CASCADE key update, or a SET NULL / SET DEFAULT
-/// that re-keys the children under NULL — MOVES them onto units the target has never seen, and a
-/// read of the target under the OLD key cannot name a row that is not in it yet; the map is what
-/// normally answers the new side, and a budget-latched route is precisely the map that has been
-/// stopped from vouching for its rows. Those pay the whole-view refresh, which reads both sides.
+/// The bounded read of the materialized table is the COMPLETE answer for one shape only: a CASCADE
+/// delete (`new` is `None`, the only way it is). The children are then gone from the source (the
+/// server deleted them) and from the materialized table (which is behind), so the target's own rows
+/// under `old` are exactly the set the refresh must drop, and there is no other side to name.
+/// Whatever else reaches this arm — a CASCADE key update, or a SET NULL / SET DEFAULT that re-keys
+/// the children under NULL — MOVES them onto units the target has never seen: a read of the target
+/// under the OLD key cannot name a row that is not in it yet, and the map, which normally answers
+/// the new side, is precisely what a budget-latched route has stopped vouching for. Those take the
+/// in-place whole-view refresh ([`ViewDirty::mark_all_gap`]), which reads the source for both sides,
+/// so the moved rows reach the target; a route without `name_cols` takes it for a delete too. Never
+/// a rebuild (owner rule), and `all` coalesces: N parent changes of one flush cost one refresh.
 ///
 /// Deliberately NARROWER than [`children_vanish`], which the marks arms ask instead: that one wants
 /// to know whether a lookup can still NAME the children (a SET NULL's all-NULL `new` qualifies,
 /// since no parent change will ever name them by it), while this one wants to know whether a read of
 /// the TARGET suffices — and a SET NULL's new side is rows the target has never had.
-fn budget_gap_can_name(c: &CascadeRoute, new: Option<&Key>) -> bool {
-    c.name_cols.is_some() && new.is_none()
+fn answer_budget_gap(
+    plan: &ViewPlan,
+    c: &CascadeRoute,
+    ci: usize,
+    old: Key,
+    new: Option<&Key>,
+    dirty: &mut ViewDirty,
+) {
+    if c.name_cols.is_some() && new.is_none() {
+        dirty.name_cascade(ci, old);
+    } else {
+        dirty.mark_all_gap(plan);
+    }
+    dirty.cascade_budget_events += 1;
 }
 
 /// The kept rows of route `ci` under the parent's NEW key `new`, as [`expand`] wants them: clones
@@ -2541,26 +2540,19 @@ pub fn drain(plan: &ViewPlan, dirty: &mut ViewDirty, log: Vec<cascade::Logged>) 
                 if !moved.is_empty() {
                     expand(plan, route, moved, new.as_ref(), dirty);
                 }
-                // The budget-gap answer, the SAME question as `feed_mapped_cascade`'s arm (one
-                // predicate, [`budget_gap_can_name`], so the two cannot drift again): a route whose
-                // kept rows the byte budget stopped cannot name every child this parent change
-                // moved, so the units the map is missing stand for the name read or the whole-view
-                // refresh — and only a delete may take the name read, because a replayed key move or
-                // SET NULL moves the children onto units the target has never seen. This is the arm
-                // a refused install (`src/engine/build.rs`) leaves every route in, just before the
-                // seeding log is replayed here.
+                // The budget-gap answer, the same routine as `feed_mapped_cascade`'s arm: a route
+                // whose kept rows the byte budget stopped cannot name every child this parent change
+                // moved, so the units the map is missing stand for the name read (a delete) or the
+                // whole-view refresh (a key move or SET NULL: it reads the moved rows from the
+                // source). This is the arm a refused install (`src/engine/build.rs`) leaves every
+                // route in, just before the seeding log is replayed here.
                 if dirty
                     .cascade_budget_gap
                     .get(route)
                     .copied()
                     .unwrap_or(false)
                 {
-                    if budget_gap_can_name(c, new.as_ref()) {
-                        dirty.name_cascade(route, old.clone());
-                    } else {
-                        dirty.mark_all_gap(plan);
-                    }
-                    dirty.cascade_budget_events += 1;
+                    answer_budget_gap(plan, c, route, old, new.as_ref(), dirty);
                 }
             }
         }
