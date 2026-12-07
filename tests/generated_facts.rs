@@ -543,9 +543,9 @@ async fn capture(
                 };
                 let what = format!("{}.{} {kind:?}", schema, table);
                 let rows = reader
-                    .rows(table_id, &event)
+                    .decoded_rows(table_id, &event)
                     .with_context(|| format!("decoding the rows of {what}"))?;
-                for (i, (b, a)) in rows.iter().enumerate() {
+                for (i, (b, a)) in rows.rows.iter().enumerate() {
                     for (side, r) in [("B", b), ("A", a)] {
                         let Some(r) = r else { continue };
                         let vals = decode(r, &what)?;
