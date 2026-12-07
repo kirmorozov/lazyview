@@ -634,6 +634,7 @@ impl Engine {
             .collect();
         let (build_tx, build_rx) = mpsc::unbounded_channel();
         let (lag_tx, lag_rx) = mpsc::unbounded_channel();
+        let (idx_tx, idx_rx) = mpsc::unbounded_channel();
         let cfg_build_concurrency = cfg.build_concurrency;
         match cfg.supervisor.mode {
             crate::config::SupervisorMode::Off => {
@@ -729,6 +730,16 @@ impl Engine {
             table_ids: HashMap::new(),
             shapes: HashMap::new(),
             readahead: HashMap::new(),
+            idx_read: HashMap::new(),
+            idx_epoch: Instant::now(),
+            idx_tx,
+            idx_rx,
+            idx_queue: BTreeMap::new(),
+            idx_tasks: HashMap::new(),
+            idx_seq: 0,
+            idx_gen: 0,
+            idx_forgot: HashMap::new(),
+            idx_poll_at: Instant::now(),
             image_refusals: ImageRefusals::default(),
             catalog_failures: CatalogFailures::default(),
             xa_current: None,
@@ -1435,6 +1446,7 @@ impl Engine {
             decls,
             decl_hash,
             decl_due: Some(Instant::now()),
+            decl_round: None,
             decl_fails: 0,
             // A fresh build creates its declarations on the shadow table (`apply_shadow`), so the
             // table that is swapped in already carries them: nothing is owed yet.
@@ -1451,6 +1463,16 @@ impl Engine {
             // run left recorded (`try_resume`); a built one starts empty and the pass fills it.
             decl_owed: Arc::default(),
             decl_owed_unsaved: HashSet::default(),
+            // The same for the record of what lazyview built itself: read back by
+            // `load_idx_records` at startup, before the first resume or build, because it is what
+            // lets the first pass tell its own indexes from the operator's.
+            built: Arc::default(),
+            built_unsaved: HashSet::default(),
+            // Only a rebuild fills this: what it found hand-made on the table it replaced and left
+            // for the online pass to create (PostgreSQL). Loaded from `_lazyview_state.carry_indexes`
+            // at startup, so an engine that died between the swap and that pass does not lose them.
+            carry: BTreeMap::new(),
+            carry_unsaved: HashSet::default(),
             // The key the script declares, read above with the rest of it; nothing is satisfied by
             // the table's own key until the pass has asked the table (owner ruling of 2026-12-03).
             pk_decl,
@@ -1566,6 +1588,9 @@ impl Engine {
             let kind = self.targets[&t].kind;
             // #278 (E7 (c) PG): the physical names this view's declarations take on this target.
             let naming = self.decl_naming(&t, &name);
+            // The names lazyview built here from a declaration (kind 2), computed before the
+            // connection closure borrows the engine.
+            let built = self.slots[idx].built_names(&t);
             // Columns as the layout's, and the unique index rows are upserted by (tables
             // built before upserts lack `_lv_row`: rebuilt once). The reads run while the target
             // answers (#542): a silent target fails its own check alone.
@@ -1574,11 +1599,14 @@ impl Engine {
                     Ok(match conn.table_columns(&ts, &name).await {
                         Ok(c) if target::layout_matches(kind, &layout, &c) => {
                             conn.has_row_index(&ts, &name, &layout).await.unwrap_or(false)
-                                // #278 (E6): a table carrying an index lazyview never created is
-                                // not the table this definition describes. It is rebuilt, not
-                                // resumed — the only honest way to serve a hand-made index, and
-                                // the reason the view goes through `building` (so a test can watch
-                                // it converge).
+                                // The three-kind model of 2026-12-04: a table carrying an index
+                                // lazyview never created is STILL the table this definition
+                                // describes — a hand-made index is normal, and rebuilding the view
+                                // to erase the operator's own index is not an answer. What sends a
+                                // view to the build path here is the two things the online pass
+                                // cannot do: a key that is not the declared one, and a declared
+                                // index this family will not create online. `built` is what it reads
+                                // to tell the engine's own indexes from the operator's.
                                 && target::decls::shape_matches(
                                     conn,
                                     &srv,
@@ -1588,6 +1616,7 @@ impl Engine {
                                     &layout,
                                     &slot_decls,
                                     &naming,
+                                    &built,
                                 )
                                 .await
                                 .unwrap_or(false)
@@ -1709,13 +1738,25 @@ impl Engine {
             }
             // The same turn the live pass takes, on the pass's own connection
             // (`Engine::reconcile_target`): a target that goes silent here ends its own turn, never
-            // the resume (#530).
-            let r = self.reconcile_target(idx, t, &name, &layout).await;
-            let r = r.map(|rec| {
-                if !rec.refused.is_empty() {
-                    refused.push((t.clone(), rec.refused));
+            // the resume (#530). The table's index set comes from the same read the live pass uses —
+            // one round trip, asked before any statement goes out. The periodic pass batches it per
+            // target; a start is one pass per view, and the pass that runs every `RECHECK` after it
+            // is the one the owner's bound about reads names.
+            let have = match self.target_index_sets(t, std::slice::from_ref(&name)).await {
+                Ok(m) => m.get(name.as_str()).cloned().unwrap_or_default(),
+                Err(e) => {
+                    self.drop_decl_conn_on(t, &e);
+                    warn!(view = %name, target = %t, "reading the index set at resume got no answer; the online pass retries it: {t}: {e:#}");
+                    retry = true;
+                    continue;
                 }
-                rec.outcome
+            };
+            let r = self.reconcile_target(idx, t, &name, &layout, &have).await;
+            let r = r.map(|(outcome, no)| {
+                if !no.is_empty() {
+                    refused.push((t.clone(), no));
+                }
+                outcome
             });
             match r {
                 Ok(target::decls::Outcome::Changed) | Ok(target::decls::Outcome::Current) => {

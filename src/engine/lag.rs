@@ -1663,7 +1663,7 @@ impl Engine {
                             self.record_idx_failures(i, &t, vec![refusal]).await;
                         }
                         // The pass that drops the index retries it at once
-                        // (`reconcile_declarations`, `Outcome::Changed`); the connect backoff is
+                        // (`Engine::idx_fold_view`, `Outcome::Changed`); the connect backoff is
                         // only the bound for a pass that finds nothing to drop. Retried before the
                         // pass, the write would only meet the index again.
                         let at = Instant::now() + connect_retry_delay(1);
@@ -2653,6 +2653,7 @@ pub(super) mod tests {
             lock_wait: Vec::new(),
             cache: crate::cascade::Cache::default(),
             refused: Vec::new(),
+            carry: Vec::new(),
         };
 
         // A build of a version that is not live yet, still running: the position stops at its

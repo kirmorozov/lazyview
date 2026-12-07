@@ -52,6 +52,7 @@ mod indexes;
 mod lag;
 mod plan;
 mod read;
+mod reconcile;
 mod refresh;
 mod routes;
 mod slots;
@@ -302,6 +303,13 @@ struct Next {
     /// table they belong to is swapped in, not before (a build that is never swapped in recorded
     /// nothing, and the next one tries again).
     refused: Vec<(String, target::decls::Refusal)>,
+    /// The hand-made indexes the table this version replaces was carrying, read off it by the build
+    /// ([`Built::carry`]) and kept HERE rather than on the report: a build that leaves its swap to
+    /// `swap_task` is finished by TWO reports — the build's own, which carries them and says
+    /// nothing was swapped, and the swap task's, which says what swapped and knows nothing about
+    /// indexes — and [`Engine::apply_build_report`] writes the later one over the earlier. Only the
+    /// run that really swapped owes the set, and only the version is there for both runs.
+    carry: Vec<(String, Vec<target::decls::HandMade>)>,
     /// Targets already swapped (a swap interrupted on one target is resumed on the rest).
     swapped: HashSet<String>,
     /// Targets whose swap gave up on its own bounded lock wait (`swap_lock_wait_s`, a reader
@@ -396,11 +404,15 @@ struct Slot {
     /// The hash the declarations were read at ([`analyze::decls_hash`]): a definition whose
     /// body did not change but whose declarations did is reconciled, never rebuilt (D6).
     decl_hash: String,
-    /// When the next index-reconcile pass of this view runs ([`Engine::reconcile_declarations`]):
-    /// armed when the declarations change, when the view becomes live, and on the periodic
-    /// re-check that catches an operator's hand edits and an interrupted pass (E5, E6). `None`:
-    /// the view declares nothing, so there is nothing to converge.
+    /// When the next index-reconcile round of this view starts ([`Engine::idx_service`]): armed
+    /// when the declarations change, when the view becomes live, and on the periodic re-check that
+    /// catches an operator's hand edits and an interrupted pass (E5, E6) — for every live view,
+    /// whatever it declares. `None` while the view's round is in flight ([`Slot::decl_round`]), which
+    /// re-arms it when it ends, and for a view that is not live.
     decl_due: Option<Instant>,
+    /// The view's reconcile round in flight: its targets' turns run off the binlog loop
+    /// ([`crate::engine::reconcile`]), and this is what they have answered so far.
+    decl_round: Option<Box<reconcile::IdxRound>>,
     /// Consecutive failed reconcile passes: the bounded backoff of the next attempt (E12 (c):
     /// a refused declaration retries on a schedule, it does not put the view in a rebuild loop).
     decl_fails: u32,
@@ -451,6 +463,37 @@ struct Slot {
     /// Targets of this view whose persisted `pending_indexes` record is behind [`Slot::decl_owed`]:
     /// a write that did not land (or was held by the leadership gate) is owed to the next pass.
     decl_owed_unsaved: HashSet<String>,
+    /// The **physical** names of the indexes lazyview created on this view's tables FROM a
+    /// declaration: its record of kind 2, and the line between an index the engine owes the view and
+    /// an index the operator made. Read back from `_lazyview_state.built_indexes` at startup, written
+    /// by the pass that creates or drops one. Anything a table carries that is neither one of the
+    /// engine's own keys nor a name here is a **hand-made** index (kind 3): left exactly as it is, and
+    /// carried across a rebuild ([`Slot::carry`]).
+    ///
+    /// Names, never shapes: an index lazyview built stays its own whatever the definition's
+    /// fingerprint became, because an unrelated change to the view would otherwise turn the index the
+    /// engine itself made into the operator's and leak it on the table.
+    built: Arc<Vec<crate::stats::BuiltIndex>>,
+    /// Targets of this view whose persisted `built_indexes` record is behind [`Slot::built`] (a write
+    /// that has not landed yet).
+    built_unsaved: HashSet<String>,
+    /// The hand-made indexes the last rebuild of this view found on the table it replaced, per target
+    /// ([`target::decls::HandMade`]). The MySQL family creates them on the shadow table before the
+    /// swap and needs nothing of this; PostgreSQL cannot (its index names are schema-wide while the
+    /// live table is still in the schema), so its rebuild defers every index to the online pass, and
+    /// that pass creates these beside the declarations. Cleared per target as soon as the table
+    /// carries them, which is also what stops the engine re-creating one the operator has dropped.
+    ///
+    /// Persisted, as `_lazyview_state.carry_indexes` ([`crate::meta::set_carry_indexes`]), which is
+    /// the only difference from [`Slot::built`] and the reason for it: a built index's key comes from
+    /// a declaration the definition still holds, while a carried index has no declaration anywhere —
+    /// the catalog read of the table the swap dropped was the only copy of its columns. A PostgreSQL
+    /// rebuild defers its operator's indexes by design, so "the engine died before the pass" is the
+    /// ordinary path, not an edge: without this record the index left with the old table and nothing
+    /// anywhere said so.
+    carry: BTreeMap<String, Vec<target::decls::HandMade>>,
+    /// Targets of this view whose persisted `carry_indexes` record is behind [`Slot::carry`].
+    carry_unsaved: HashSet<String>,
     /// The PRIMARY KEY the definition declares, if it declares one (owner ruling of 2026-12-03):
     /// `ALTER TABLE <view> ADD [CONSTRAINT <name>] PRIMARY KEY (cols)`, at most one per view, as the
     /// grammar read it ([`analyze::PkDecl`]). The slot only carries what the definition said:
@@ -732,6 +775,12 @@ struct Built {
     cache: cascade::Cache,
     /// `(target, declaration)` the shadow tables refused (#278): the build goes on without them.
     refused: Vec<(String, target::decls::Refusal)>,
+    /// The **hand-made** indexes (kind 3) each swapped target's old table was holding, as far as
+    /// they can be re-created ([`target::decls::HandMade`]). The MySQL family already created them on
+    /// the shadow table and the online pass finds them there; PostgreSQL cannot, so its online pass
+    /// creates them after the swap from this list. Kept in memory only, and dropped by the pass that
+    /// creates them — an index the operator deletes after the rebuild stays deleted.
+    carry: Vec<(String, Vec<target::decls::HandMade>)>,
 }
 
 /// Why a build runs: what it does to the unchanged live version, and how it is counted. The reason
@@ -928,6 +977,37 @@ struct Engine {
     state_check: bool,
     /// Last state written per (name, target), to write a row deleted by hand back.
     shown: HashMap<(String, String), ShownState>,
+    /// (target, table) → (when it was read, its index set as the catalog reported it). The engine's
+    /// side of the owner's bound on the reconcile of 2026-12-04 — **one catalog read per target per
+    /// RECHECK period, whatever number of views that target holds**: a table whose entry is younger
+    /// than [`IDX_READ_TTL`](crate::engine::indexes::Engine::IDX_READ_TTL) — half the period, so a
+    /// pass can never be answered forever out of one read — is answered from here, and
+    /// only the tables without a young entry go into the one batched read
+    /// ([`Engine::target_index_sets`]) owes. N views of one target come round on one tick of the grid
+    /// below, so they cost that target one read per period and not N, and the N passes a start runs
+    /// cost it one. A table's entry is dropped the moment the engine changes that table's index set or
+    /// swaps the table, so a pass never judges a table it just made against the set it had before; a
+    /// change made by someone else is seen within one period. Pruned to the live views on every
+    /// round, so it holds nothing for a view that no longer exists.
+    idx_read: HashMap<(String, String), (Instant, Vec<target::decls::Actual>)>,
+    /// The origin of the recheck grid [`Engine::idx_next_due`] arms converged passes on: one Instant
+    /// for the run, so every view of every target comes round on the same tick.
+    idx_epoch: Instant,
+    /// The reconcile's turns, off the binlog loop ([`crate::engine::reconcile`]): what they report…
+    idx_tx: mpsc::UnboundedSender<reconcile::IdxMsg>,
+    idx_rx: mpsc::UnboundedReceiver<reconcile::IdxMsg>,
+    /// …the jobs that wait for their target's turn (one turn per target at a time)…
+    idx_queue: BTreeMap<String, Vec<reconcile::IdxJob>>,
+    /// …and the turn each target runs now, with the (definition, round) of every job it holds.
+    idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>)>,
+    /// The id of the last round started.
+    idx_seq: u64,
+    /// Counts [`Engine::forget_index_set`] calls made while a turn was out, and `idx_forgot` says
+    /// which table each was for: a turn's read older than the forget is not cached.
+    idx_gen: u64,
+    idx_forgot: HashMap<(String, String), u64>,
+    /// The loop's next look at the turns ([`Engine::idx_tick`]).
+    idx_poll_at: Instant,
     /// Definitions to re-plan and rebuild: def_id → (due, freeze the live version).
     replan: HashMap<u64, (Instant, bool)>,
     /// Consecutive failures per definition (exponential retry backoff).
@@ -1416,6 +1496,18 @@ impl Slot {
             .collect()
     }
 
+    /// The names lazyview BUILT on `target` from a declaration (its record of kind 2,
+    /// [`Slot::built`]): the only thing that tells an index the engine owes the view from one the
+    /// operator made. Both index passes ask the table with this list, and `plan_changes` drops
+    /// nothing that is not either named here or declared.
+    fn built_names(&self, target: &str) -> Vec<String> {
+        self.built
+            .iter()
+            .filter(|b| b.target == target)
+            .map(|b| b.index.clone())
+            .collect()
+    }
+
     /// The key this view declares, resolved against `layout` (owner ruling of 2026-12-03): what
     /// [`crate::target::unit_index`] renders as the table's PRIMARY KEY, beside the refusal to
     /// record when the declaration is not the key the view has. A key recorded failed on ANY of the
@@ -1602,4 +1694,9 @@ struct BuildSpec {
     /// `build_task` is the one that resolves it — it holds the layout the rule ([`target::decls::plan_pk`])
     /// needs, and the build thread cannot read the engine's records.
     pk: Option<analyze::PkDecl>,
+    /// The indexes lazyview BUILT on this target from a declaration (`Slot::built_names`, the record
+    /// of kind 2). A rebuild needs it to read the table it is about to replace: everything that table
+    /// carries that is neither one of the engine's keys nor a name here is the operator's own
+    /// hand-made index, and the swap would bury it ([`target::decls::HandMade`]).
+    built: Vec<String>,
 }
