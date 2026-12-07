@@ -111,7 +111,7 @@ fn kind_label(et: u8) -> String {
 /// that reconciled it and every `accumulate` consumer that applies it; the only
 /// per-value cost is one array index (issue #7 / C-01).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ImageMap {
+pub struct ImageMap {
     column_of_slot: Arc<[u16]>,
     /// The inverse, built once with the map: `slot_of_column[c]` is the slot holding
     /// catalog column `c`, `None` for a column this layout leaves out (and for one
@@ -137,22 +137,37 @@ impl ImageMap {
         }
     }
 
+    /// The layout of a rows event whose image carries the table's columns `ordinals`, in the
+    /// image's order: slot `s` holds catalog column `ordinals[s]`, which is what the event's
+    /// present-columns bitmap says, said by hand. A column the server leaves out (a generated
+    /// value it does not log) is simply not in `ordinals`, so it gets no slot and its
+    /// [`ImageMap::slot_of`] is `None`. This is the constructor a dependent that holds a rows
+    /// event's own column ordinals builds the layout with — lazy-wire-fire's #612 migration builds
+    /// one host-side through exactly this — and `of(&[])` is the empty layout (nothing held).
+    /// The per-value cost is still one array index: building is per table layout, reading is
+    /// [`ImageMap::slot_of`] / [`ImageMap::column_of`].
+    pub fn of(ordinals: &[u16]) -> Self {
+        Self::new(ordinals.to_vec())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.column_of_slot.len()
     }
 
     /// The catalog column whose value sits at image slot `slot`, or `None` past
-    /// the end of the map: the direction the map is built in, read by the tests
-    /// that assert a layout (`slot_of` is what the row readers use).
-    #[cfg(test)]
-    pub(crate) fn column_of(&self, slot: usize) -> Option<usize> {
+    /// the end of the map: the direction the map is built in. A dependent that built the
+    /// map from `ordinals` with [`ImageMap::of`] reads those ordinals back through here, and
+    /// the tests assert a layout through it (`slot_of` is what the row readers use).
+    pub fn column_of(&self, slot: usize) -> Option<usize> {
         self.column_of_slot.get(slot).map(|&c| c as usize)
     }
 
     /// The image slot holding catalog column `column`, or `None` when this layout
     /// leaves the column out (a generated value the server does not log): the
-    /// caller then reads it as "no value", never as its neighbour's.
-    pub(crate) fn slot_of(&self, column: usize) -> Option<usize> {
+    /// caller then reads it as "no value", never as its neighbour's. This is the
+    /// direction the row readers use it in, and it is public so a dependent that built
+    /// the map with [`ImageMap::of`] reads it back the same way the applier does.
+    pub fn slot_of(&self, column: usize) -> Option<usize> {
         self.slot_of_column
             .get(column)
             .copied()

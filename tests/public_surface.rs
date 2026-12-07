@@ -30,6 +30,13 @@
 //! `Undecodable::tag` is the one of the seven that is not `testkit`-only: the crate's own reader
 //! calls it (`src/binlog/stream.rs`) on every event it cannot decode, so it is product code with a
 //! test caller, not a test helper.
+//!
+//! A ninth item joined them on lv-super's ruling of 2026-12-07, after lwf-super reported that
+//! lazy-wire-fire's #612 migration calls `binlog::ImageMap::of(&[u16] ordinals)` from the host:
+//! [`the_image_map_a_dependent_builds_reads_back_both_ways`] pins the slot map a dependent builds
+//! itself. `ImageMap` lives in a shared module, so it — its `of` constructor and the two readers it
+//! reads back through (`slot_of`, `column_of`) — is `pub` and ungated, present in the library shape
+//! and not only under `service`. See that test for what the host asserts of it.
 
 use lazyview::catalog::HEX_PARAM;
 use lazyview::dedup::buffer::{Buffer, IdSet};
@@ -203,6 +210,57 @@ fn the_testkit_seam_hands_a_short_image_to_a_dependent() {
         rows.before.is_none(),
         "an insert has no before image, and none was given"
     );
+}
+
+/// The slot map a dependent builds itself (`binlog::ImageMap`), the ninth surface item — added on
+/// lv-super's ruling of 2026-12-07 after lwf-super reported that its #612 migration calls
+/// `ImageMap::of(&[u16] ordinals)` from the host. `ImageMap` lives in a shared module
+/// (`src/binlog/stream.rs`), so it is `pub` and ungated: reachable from the library shape lazy-wire-fire
+/// really builds, not only when `service` is on. This is the compile-and-call pin on that: it builds a
+/// layout from the columns a rows event carries (`ImageMap::of`) and reads it back BOTH ways — the
+/// catalog column at each image slot (`column_of`, the direction it is built in, which echoes the
+/// ordinals handed in) and the slot that holds each catalog column (`slot_of`, what the row readers
+/// use). A column the image leaves out (a generated value the server does not log) reads back as
+/// `None`, never as its neighbour's — the whole reason this type exists.
+#[test]
+fn the_image_map_a_dependent_builds_reads_back_both_ways() {
+    use lazyview::binlog::ImageMap;
+
+    // The image carries the table's columns 0, 2 and 4 (1 and 3 left out): slot `s` holds
+    // `ordinals[s]`, the layout the server logs for a table with two generated columns.
+    let map = ImageMap::of(&[0, 2, 4]);
+
+    // Read it back the way it was built: the catalog column at each slot, then `None` past the map.
+    assert_eq!(map.column_of(0), Some(0), "slot 0 holds column 0");
+    assert_eq!(
+        map.column_of(1),
+        Some(2),
+        "slot 1 holds column 2 (column 1 is left out)"
+    );
+    assert_eq!(
+        map.column_of(2),
+        Some(4),
+        "slot 2 holds column 4 (column 3 is left out)"
+    );
+    assert_eq!(
+        map.column_of(3),
+        None,
+        "three slots, so slot 3 is past the map"
+    );
+
+    // Read it back the way a row reader does: the slot that holds each column, and `None` for a
+    // column the image left out — read as no value, never its neighbour's.
+    assert_eq!(map.slot_of(0), Some(0));
+    assert_eq!(map.slot_of(1), None, "column 1 is left out of the image");
+    assert_eq!(map.slot_of(2), Some(1));
+    assert_eq!(map.slot_of(3), None, "column 3 is left out of the image");
+    assert_eq!(map.slot_of(4), Some(2));
+
+    // The degenerate case a host can hand in: no present columns, so nothing is held and every
+    // column reads as absent (an image narrower than this is not this map's to answer).
+    let empty = ImageMap::of(&[]);
+    assert_eq!(empty.column_of(0), None, "an empty map names no slot");
+    assert_eq!(empty.slot_of(0), None, "an empty map holds no column");
 }
 
 /// The trait impls lazywf builds on (named in the PR body so nobody removes them as internal):

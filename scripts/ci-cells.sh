@@ -270,12 +270,16 @@ src/lib.rs                               base lts
 # builds against: the seven items that were `pub(crate)` when lwf's host code was measured by rustc
 # (source::{parse_set,render_set,merge_gtid}, source::mysql::{GtidSet,gtid_missing},
 # catalog::HEX_PARAM, Undecodable::tag) plus the trait impls that code builds on (Display/Ord of
-# Position, Ord of SpaceId, Clone/Debug/Default of IdSet, the P/U bounds of Buffer<Position,String>).
+# Position, Ord of SpaceId, Clone/Debug/Default of IdSet, the P/U bounds of Buffer<Position,String>),
+# plus `binlog::ImageMap` with its `of` / `slot_of` / `column_of` — the ninth item, `pub` and ungated
+# for lwf's #612 migration (it builds a slot map host-side, and a shared module's item must be public
+# with `service` off).
 # tests/ is a separate crate, so a pub(crate) slip is a compile error there and nowhere else -- inside
 # src/ the two spellings compile alike, and a trait impl compiles whether or not anyone outside can
 # call it. Both jobs that run it are `base` units and name every test of it by name (unit from the
-# build-tests artifact, five tests; nodefault in the shape lwf really builds --no-default-features plus
-# roaring,testkit -- six, the sixth being the testkit seam, which is pub only under that feature), and
+# build-tests artifact, six tests; nodefault in the shape lwf really builds --no-default-features plus
+# roaring,testkit -- seven, the sixth the testkit seam, which is pub only under that feature, and the
+# seventh the ungated ImageMap pin, which runs in both shapes), and
 # it needs no server, so no cell shard runs it a third time.
 LEGS='
 lib                 *                                               base

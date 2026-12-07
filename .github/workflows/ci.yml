@@ -1551,7 +1551,8 @@ jobs:
                  the_resumed_gtid_set_round_trips_through_the_three_calls
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
-                 the_impls_the_host_builds_on_are_the_ones_it_calls)
+                 the_impls_the_host_builds_on_are_the_ones_it_calls
+                 the_image_map_a_dependent_builds_reads_back_both_ways)
           for t in "${tests[@]}"; do
             grep -q "^test ${t} \.\.\. ok$" "$log" \
               || { echo "::error::public_surface::${t} did not run and pass: the surface lazy-wire-fire builds against must run here"; exit 1; }
@@ -1714,14 +1715,18 @@ jobs:
             | tee "$LV_TEST_LOGS/nodefault-lib.log"
       - name: cargo test --test public_surface (the surface, in the library shape)
         # The same suite the `unit tests` job runs from the artifact, built and run HERE with the
-        # default features off. That is the one place the seven items lazy-wire-fire reaches and the
-        # trait impls it builds on are checked as public *to a dependent*: `tests/` is a separate
+        # default features off. That is the one place the items lazy-wire-fire reaches — the seven
+        # that were `pub(crate)` when its host code was measured, plus `binlog::ImageMap` with its
+        # `of` / `slot_of` / `column_of` (the ninth, for its #612 migration) — and the trait impls
+        # it builds on are checked as public *to a dependent*: `tests/` is a separate
         # crate, so a `pub(crate)` slip is a compile error here instead of a green run. The two
         # features are the ones lazy-wire-fire builds with — `roaring` is the only `cfg(feature)` it
         # names (lv-super's note of 2026-12-07: keep that name) and `testkit` publishes the shared
         # modules' test helpers — so this is its build, not an approximation of it. And it is the
         # only run where the sixth test exists at all: the `testkit` seam is `pub` under that
-        # feature, which the default shape (the unit job's copy of this suite) does not have.
+        # feature, which the default shape (the unit job's copy of this suite) does not have. The
+        # seventh (the `ImageMap` pin) is ungated and runs in both shapes — a shared module's item
+        # must be public with `service` off, which is exactly what `ImageMap` being ungated gives.
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
@@ -1733,7 +1738,8 @@ jobs:
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
-                 the_testkit_seam_hands_a_short_image_to_a_dependent)
+                 the_testkit_seam_hands_a_short_image_to_a_dependent
+                 the_image_map_a_dependent_builds_reads_back_both_ways)
           for t in "${tests[@]}"; do
             grep -q "^test ${t} \\.\\.\\. ok$" "$log" \
               || { echo "::error::public_surface::${t} did not run and pass: this is the shape lazy-wire-fire builds, where the surface and the testkit seam must both be public"; exit 1; }
