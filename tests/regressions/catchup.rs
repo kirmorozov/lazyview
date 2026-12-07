@@ -1683,6 +1683,14 @@ fn reg_whole_view_sweep_memory_is_bounded_by_the_batch() {
 // the changes that run held are gone, which is the one thing N-03 promised never to do.
 // ---------------------------------------------------------------------------------------------
 
+/// The engine every test of the off-loop catch-up runs: the supervised one. The catch-up task is
+/// the supervisor's chunked run (`catchup::buffered_task`), and `LAZYVIEW_SUPERVISOR=off` keeps the
+/// sequential engine's inline apply (`Engine::finish_next`), so under the `supervisor-off` CI leg's
+/// environment these tests would wait for a run that cannot exist there ("never ran a catch-up",
+/// #601's red on that leg). Each test names the engine it describes, the way the unsupervised cases
+/// of this file pin `off`.
+const SUPERVISED: (&str, &str) = ("LAZYVIEW_SUPERVISOR", "adaptive");
+
 /// The fixture of the three rounds below: the tiny [`DDL`] schema, one target `t1`, an engine
 /// started with `hooks`, and `spec`'s definition added once the engine is reading — so its build,
 /// held open by `LAZYVIEW_TEST_BUILD_DELAY` on the marker in its text, is what buffers whatever
@@ -1700,6 +1708,7 @@ async fn catch_up_fixture(
     exec_all(&mut c, DDL).await?;
     ensure_lazyview_table(&mut c).await?;
     let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((SUPERVISED.0.to_string(), SUPERVISED.1.to_string()));
     ov.extend(hooks.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut eng = ctx.start_engine(&db, &ov)?;
@@ -1914,6 +1923,15 @@ fn reg_catchup_transient_fault_heals_and_gives_the_buffer_back() {
 /// they share their lookup code — the two copies of it drifted once over a target's write settings
 /// (#601), and a lookup that asked differently on the two paths would be a view whose rows depend
 /// on which path its change took.
+///
+/// The definition is a join, and one change is to the JOINED table: its units are named by a
+/// lineage lookup, which reads the materialized rows — the live table on the loop's path, the
+/// shadow on the run's own sessions. That read is the half of the lookups the two paths do NOT
+/// share (`Reads::mv_read`), and #601 shipped it broken: the run dialled its targets only for the
+/// job, after the lookups, so every shadow read found no session ("reading the materialized table:
+/// no target answered"), the version failed, and the rebuild that replaced it caught up an empty
+/// buffer and came out right anyway. So the run is held to having applied the change ITSELF: its
+/// cost line names the units the lookup resolved, and no catch-up of the view failed.
 #[test]
 fn reg_catchup_and_the_inline_apply_agree() {
     scenario("reg_catch_equiv", |ctx| async move {
@@ -1928,10 +1946,11 @@ fn reg_catchup_and_the_inline_apply_agree() {
         )
         .await?;
         ensure_lazyview_table(&mut c).await?;
-        // Two views of one table, one definition: `r_c_live` is readied first, so the change below
+        // Two views of one join, one definition: `r_c_live` is readied first, so the change below
         // reaches it on the loop; `r_c_build` is added with its build held open, so the same
         // change reaches it off the loop, from the build's hold.
-        let def = "SELECT id, customer_id, status FROM orders";
+        let def = "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c \
+                   ON c.id = o.customer_id";
         let live = ViewSpec::new("r_c_live", Kind::Incremental, def).with_targets("source,t1");
         let build = ViewSpec::new(
             "r_c_build",
@@ -1940,6 +1959,7 @@ fn reg_catchup_and_the_inline_apply_agree() {
         )
         .with_targets("source,t1");
         let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+        ov.push((SUPERVISED.0.to_string(), SUPERVISED.1.to_string()));
         ov.push((
             "LAZYVIEW_TEST_BUILD_DELAY".to_string(),
             "/*c_equiv*/:6000".to_string(),
@@ -1951,12 +1971,14 @@ fn reg_catchup_and_the_inline_apply_agree() {
         add_views(&mut c, std::slice::from_ref(&build)).await?;
         wait_state(&mut c, &mut eng, "r_c_build", "building", t_ready()).await?;
         // One change, both paths: the live view reads it on the loop, the building one owes it to
-        // its catch-up.
+        // its catch-up. Customer 2's orders (12 and 31) change nowhere else, so only the lineage
+        // lookup through the materialized rows can name them.
         exec_all(
             &mut c,
             &[
                 "INSERT INTO orders VALUES (32, 3, 'both'), (33, 1, 'both')",
                 "UPDATE orders SET status = 'moved' WHERE id = 30",
+                "UPDATE customers SET name = 'bobby' WHERE id = 2",
             ],
         )
         .await?;
@@ -1976,6 +1998,28 @@ fn reg_catchup_and_the_inline_apply_agree() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         wait_ready(&mut c, &mut eng, &["r_c_live", "r_c_build"], t_ready()).await?;
+        // The run applied the change itself: it read its shadow (the lineage lookup named the
+        // orders of customer 2) and it never failed — a failed run is replaced by a rebuild whose
+        // own catch-up has nothing to do, and the oracle below could not tell the two apart.
+        ensure!(
+            logged(
+                &eng,
+                0,
+                "applying the changes buffered during the build of `r_c_build`"
+            ) == 0,
+            "the catch-up of r_c_build failed and the version was rebuilt instead: {}",
+            logged_line(
+                &eng,
+                "applying the changes buffered during the build of `r_c_build`"
+            )
+        );
+        let resolved = logged_cost(&eng, "r_c_build", "ids_resolved").unwrap_or(0);
+        ensure!(
+            resolved >= 2,
+            "the catch-up of r_c_build resolved {resolved} units through its lookups: the orders \
+             of customer 2 are named only by the lineage lookup of the shadow, so the run never \
+             asked its materialized rows"
+        );
         let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
         let specs = vec![live, build];
         // Both views against the oracle, on both targets: same rows, same counts, on the path that
@@ -1998,19 +2042,35 @@ fn reg_catchup_and_the_inline_apply_agree() {
 /// no such line exists. Read by hand rather than with a regex: the line is `key=value` pairs of a
 /// `debug!`, and a whole dependency for one number is not worth it.
 fn logged_lookups(eng: &Engine, view: &str) -> Option<u64> {
+    logged_cost(eng, view, "lookups")
+}
+
+/// The `<key>=` of one view's last catch-up cost line (see [`logged_lookups`]).
+fn logged_cost(eng: &Engine, view: &str, key: &str) -> Option<u64> {
     let text = std::fs::read(&eng.log_path).unwrap_or_default();
     let text = String::from_utf8_lossy(&text).into_owned();
+    let prefix = format!("{key}=");
     let mut found = None;
     for line in text
         .lines()
-        .filter(|l| l.contains("reported its own cost") && l.contains(&format!("view={view}")))
+        .filter(|l| l.contains("reported its own cost") && l.contains(&format!("view={view} ")))
     {
         found = line
             .split_whitespace()
-            .find_map(|w| w.strip_prefix("lookups="))
+            .find_map(|w| w.strip_prefix(prefix.as_str()))
             .and_then(|v| v.parse().ok());
     }
     found
+}
+
+/// The first line of the engine's log containing `needle`, for a failure message.
+fn logged_line(eng: &Engine, needle: &str) -> String {
+    let text = std::fs::read(&eng.log_path).unwrap_or_default();
+    String::from_utf8_lossy(&text)
+        .lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or("")
+        .to_string()
 }
 
 /// The byte offset of the last line containing `needle`, or `None` — the way these tests put one
@@ -2137,6 +2197,7 @@ fn reg_catchup_catches_up_under_an_open_replay_window() {
         exec_all(&mut c, DDL).await?;
         ensure_lazyview_table(&mut c).await?;
         let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+        ov.push((SUPERVISED.0.to_string(), SUPERVISED.1.to_string()));
         ov.push((
             "LAZYVIEW_TEST_BUILD_DELAY".to_string(),
             "/*c_resumed*/:1500".to_string(),
@@ -2307,6 +2368,7 @@ fn reg_catchup_work_counts_only_its_own_queries() {
         )
         .with_targets("source,t1");
         let hooks = [
+            SUPERVISED,
             // Long enough to cover the setup below (the loop's tables and its view are made while
             // this build stands); the hold is what the run itself spends.
             ("LAZYVIEW_TEST_BUILD_DELAY", "/*c_work*/:20000"),
@@ -2496,6 +2558,307 @@ fn reg_catchup_work_counts_only_its_own_queries() {
             &HashMap::new(),
             &specs,
             "both views after the run that counted itself",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
+/// What arrives for a version WHILE its catch-up runs is held by the version's own position, through
+/// the swap and into the live version the swap makes, so `applied()` and the saved position never
+/// pass such a change before every target has written it.
+///
+/// The run is handed the build's buffer with that buffer's position; the version keeps buffering
+/// what comes next, and `n.since` is the position of THAT. #601 folded the two into one before the
+/// swap (the swap round took `n.since`, a successful run's empty `rest` put nothing back), so the
+/// live version the swap made held the later changes with no position at all. Its first refresh
+/// then pinned a target that failed them at the reader's position instead of theirs — `live_end`'s
+/// `l.since.unwrap_or(boundary)` — and the floor ran past a change that target never got: a restart
+/// in that window resumes after the change and the target misses it for good.
+///
+/// Every step is a gate, none is a clock. The catch-up stands at its park
+/// (`LAZYVIEW_TEST_CATCHUP_PARK`) while the change `C` is committed and read (a row of another live
+/// view, committed after `C`, is applied first — the stream is read in order); `t1` refuses `C`'s
+/// row by a trigger the test puts on the shadow before the swap renames it (it travels with the
+/// table), so the first refresh of the swapped version fails on `t1` and on `t1` only; and two more
+/// witness rows, each applied before the next is written, put a whole flush — its `after_boundary`
+/// included — after that failure before `applied()` is read. Then the gate opens and both targets
+/// must be exact.
+#[test]
+fn reg_catchup_changes_during_the_run_hold_the_floor() {
+    scenario("reg_catch_floor", |ctx| async move {
+        use std::collections::HashMap;
+        let db = ctx.new_db("reg_catch_floor").await?;
+        let t1 = ctx.new_db("reg_catch_floor_t1").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, DDL).await?;
+        exec(
+            &mut c,
+            "CREATE TABLE floor_witness (id INT PRIMARY KEY, v INT NOT NULL)",
+        )
+        .await?;
+        ensure_lazyview_table(&mut c).await?;
+        let mut tc = t1.conn().await?;
+        exec_all(
+            &mut tc,
+            &[
+                "CREATE TABLE lv_gate_floor (id INT PRIMARY KEY, v TINYINT NOT NULL)",
+                "INSERT INTO lv_gate_floor VALUES (1, 0)",
+            ],
+        )
+        .await?;
+        let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+        ov.push((SUPERVISED.0.to_string(), SUPERVISED.1.to_string()));
+        ov.push((
+            "LAZYVIEW_TEST_CATCHUP_PARK".to_string(),
+            "r_c_floor".to_string(),
+        ));
+        let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        // The witness: a live view of its own (its name does not carry the park's marker), whose
+        // rows say how far the engine has read and applied.
+        let witness = ViewSpec::new(
+            "r_witness",
+            Kind::Incremental,
+            "SELECT id, v FROM floor_witness",
+        );
+        add_views(&mut c, std::slice::from_ref(&witness)).await?;
+        wait_ready(&mut c, &mut eng, &["r_witness"], t_ready()).await?;
+        let applied_witness = |id: i64| {
+            let dsn = db.dsn.clone();
+            async move {
+                let mut c = connect(&dsn).await?;
+                let n = scalar_i64(
+                    &mut c,
+                    &format!("SELECT COUNT(*) FROM r_witness WHERE id = {id}"),
+                )
+                .await?;
+                c.disconnect().await.ok();
+                Ok(n == 1)
+            }
+        };
+        let spec = ViewSpec::new(
+            "r_c_floor",
+            Kind::Incremental,
+            "SELECT id, customer_id, status FROM orders",
+        )
+        .with_targets("source,t1");
+        add_views(&mut c, std::slice::from_ref(&spec)).await?;
+        eng.wait_log_line(
+            "the catch-up stands parked inside its lookup phase",
+            t_catchup(),
+        )
+        .await?;
+        // The build is over (its shadow is on `t1`) and its run stands at the gate. `t1` refuses
+        // `C`'s row from here on, wherever the table is renamed to.
+        ensure!(
+            table_exists(&mut tc, "r_c_floor__lv_new").await?,
+            "the parked catch-up has no shadow table on t1 to gate"
+        );
+        exec(
+            &mut tc,
+            "CREATE TRIGGER lv_gate_floor BEFORE INSERT ON r_c_floor__lv_new FOR EACH ROW BEGIN \
+             DECLARE gv TINYINT; \
+             IF NEW.status = 'held' THEN \
+             SELECT v INTO gv FROM lv_gate_floor WHERE id = 1; \
+             IF gv = 0 THEN \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lazyview test: the gate is closed'; \
+             END IF; \
+             END IF; \
+             END",
+        )
+        .await?;
+        exec(&mut c, "INSERT INTO orders VALUES (50, 1, 'held')").await?;
+        let past_c = server_position(&mut c).await?;
+        exec(&mut c, "INSERT INTO floor_witness VALUES (1, 1)").await?;
+        wait_until("the witness row after C to be applied", t_catchup(), || {
+            applied_witness(1)
+        })
+        .await?;
+        // `C` is in the version's buffer, behind the run. Let the run go: it applies the build's
+        // buffer, the swap renames the shadow, and the swapped version's first refresh writes `C`.
+        eng.release_catchup_park()?;
+        let log = eng.log_path.clone();
+        wait_until(
+            "t1 to refuse C's row (the swapped version's first refresh writing it)",
+            t_catchup(),
+            || {
+                let text = std::fs::read(&log).unwrap_or_default();
+                let refused = String::from_utf8_lossy(&text).lines().any(|l| {
+                    l.contains("lazyview test: the gate is closed") && l.contains("view=r_c_floor")
+                });
+                async move { Ok(refused) }
+            },
+        )
+        .await?;
+        for id in [2, 3] {
+            exec(
+                &mut c,
+                &format!("INSERT INTO floor_witness VALUES ({id}, {id})"),
+            )
+            .await?;
+            wait_until("a witness row to be applied", t_catchup(), || {
+                applied_witness(id)
+            })
+            .await?;
+        }
+        let applied = eng.metrics.applied();
+        ensure!(
+            applied.as_ref().is_none_or(|a| *a < past_c),
+            "applied() is {} while t1 has not written C (which ends at or before {past_c}): the \
+             position of what arrived during the catch-up was lost at the swap, so the target \
+             that failed it was pinned at the reader's position instead of C's",
+            applied.map(|a| a.to_string()).unwrap_or_default()
+        );
+        // The gate opens: the kept change lands on t1, and both targets are exact.
+        exec(&mut tc, "UPDATE lv_gate_floor SET v = 1 WHERE id = 1").await?;
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![witness, spec];
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "after the gate opened",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
+
+/// A definition change that renames the view while the catch-up of its next version stands in
+/// flight: the run is abandoned with its version, and what follows is exactly what the inline apply
+/// gave — the live version, parked behind the run, serves and buffers on and is maintained again
+/// once the run is gone; the newest definition is built and caught up under its own name; the
+/// abandoned shadow and the retired table are gone from every target; and every change (the ones
+/// the abandoned run held, the ones the parked live version buffered, the ones after the change)
+/// is in the table that serves at the end.
+///
+/// The ordering is the engine's, not the test's luck: the run stands at its park
+/// (`LAZYVIEW_TEST_CATCHUP_PARK`) while the definition changes, so the change is guaranteed to land
+/// mid-run. `start_next` aborts the parked task (its supervisor run goes with it) before the new
+/// build drops and re-creates the shadow, and a change of name drops the old shadow outright. The
+/// definitions are joins whose catch-ups must read their own shadow (changes to the joined table).
+#[test]
+fn reg_catchup_definition_change_mid_run_replaces_the_run() {
+    scenario("reg_catch_redef", |ctx| async move {
+        use std::collections::HashMap;
+        let db = ctx.new_db("reg_catch_redef").await?;
+        let t1 = ctx.new_db("reg_catch_redef_t1").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, DDL).await?;
+        ensure_lazyview_table(&mut c).await?;
+        let join = "SELECT o.id, o.status, c.name AS customer FROM orders o JOIN customers c \
+                    ON c.id = o.customer_id";
+        // The version that serves throughout: its name does not carry the park's marker.
+        let first = ViewSpec::new("r_c_first", Kind::Incremental, join).with_targets("source,t1");
+        let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+        ov.push((SUPERVISED.0.to_string(), SUPERVISED.1.to_string()));
+        ov.push((
+            "LAZYVIEW_TEST_BUILD_DELAY".to_string(),
+            "/*c_redef*/:6000".to_string(),
+        ));
+        ov.push((
+            "LAZYVIEW_TEST_CATCHUP_PARK".to_string(),
+            "r_c_redef".to_string(),
+        ));
+        let ov: Vec<(&str, &str)> = ov.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        let ids = add_views(&mut c, std::slice::from_ref(&first)).await?;
+        wait_ready(&mut c, &mut eng, &["r_c_first"], t_ready()).await?;
+        let id = ids["r_c_first"];
+        // The second definition, renamed and with its build held open: what it buffers is what
+        // its run will hold when it is abandoned.
+        let parked = ViewSpec::new(
+            "r_c_redef",
+            Kind::Incremental,
+            &format!("{join} /*c_redef*/"),
+        )
+        .with_targets("source,t1");
+        exec(
+            &mut c,
+            &format!(
+                "UPDATE _lazyview SET definition = {} WHERE id = {id}",
+                q(&parked.definition)
+            ),
+        )
+        .await?;
+        wait_state(&mut c, &mut eng, "r_c_redef", "building", t_ready()).await?;
+        exec_all(
+            &mut c,
+            &[
+                "INSERT INTO orders VALUES (60, 2, 'held')",
+                "UPDATE customers SET name = 'carl' WHERE id = 3",
+            ],
+        )
+        .await?;
+        eng.wait_log_line(
+            "the catch-up stands parked inside its lookup phase",
+            t_catchup(),
+        )
+        .await?;
+        // While the run stands: a change the parked live version buffers, then the third
+        // definition, renamed again — this is the change that lands mid-run.
+        exec(&mut c, "UPDATE orders SET status = 'parked' WHERE id = 10").await?;
+        let renamed = ViewSpec::new(
+            "r_c_renamed",
+            Kind::Incremental,
+            "SELECT o.id, o.status, c.name AS customer, c.note FROM orders o JOIN customers c \
+             ON c.id = o.customer_id",
+        )
+        .with_targets("source,t1");
+        exec(
+            &mut c,
+            &format!(
+                "UPDATE _lazyview SET definition = {} WHERE id = {id}",
+                q(&renamed.definition)
+            ),
+        )
+        .await?;
+        // After the change: the newest version buffers these during its own build, and its
+        // catch-up applies them, a lineage lookup of its shadow among them.
+        exec_all(
+            &mut c,
+            &[
+                "INSERT INTO orders VALUES (61, 1, 'after')",
+                "UPDATE customers SET name = 'bea' WHERE id = 2",
+            ],
+        )
+        .await?;
+        wait_ready_tolerant(&mut c, &mut eng, &["r_c_renamed"], t_ready()).await?;
+        ensure!(
+            logged(&eng, 0, "applying the changes buffered during the build") == 0,
+            "a catch-up failed: {}",
+            logged_line(&eng, "applying the changes buffered during the build")
+        );
+        // The retired names are gone everywhere: the table that served, and the shadow the
+        // abandoned run wrote (its version never served, so no table carries its name).
+        for (dsn, at) in [(db.dsn.clone(), "source"), (t1.dsn.clone(), "t1")] {
+            for table in ["r_c_first", "r_c_redef__lv_new", "r_c_redef"] {
+                wait_until(&format!("{table} gone from {at}"), t_ready(), || {
+                    let dsn = dsn.clone();
+                    async move {
+                        let mut c = connect(&dsn).await?;
+                        let gone = !table_exists(&mut c, table).await?;
+                        c.disconnect().await.ok();
+                        Ok(gone)
+                    }
+                })
+                .await?;
+            }
+        }
+        let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+        let specs = vec![renamed];
+        verify_targets(
+            &ctx,
+            &mut eng,
+            &db,
+            &targets,
+            &HashMap::new(),
+            &specs,
+            "after the definition changed mid-run",
         )
         .await?;
         eng.stop().await
