@@ -215,16 +215,22 @@ impl Dedup {
     /// ([`LagAction::Release`]) instead of pinning the reported position for the life of the
     /// process. An unreachable replica can then neither grow its own buffer without end nor, through
     /// the position that waits for it, outlive the source's binlog retention and force the full
-    /// rebuild of every incremental view the hold used to risk. `drop_refresh` (refused at config
-    /// time until M2b's bounded sweep lands) decides at once, because there its target is answered
-    /// by a refresh, not by a report.
+    /// rebuild of every incremental view the hold used to risk. `drop_refresh` (M2b) decides the
+    /// KEY sets at once, because there its target is answered by the streamed fill, not by a
+    /// report; its whole-view debt keeps the two bounds above, since the fill is what pays it and
+    /// only a fill that has not landed by the deadline ends the wait.
     pub fn lag_overflow(&self, kept: usize, behind_for: Duration, debt: LagDebt) -> LagAction {
         let over = kept > self.lag.target_bytes || behind_for >= self.lag.hold_max;
         match (self.lag.arm, debt, over) {
+            // The drop arm answers a KEY debt with the refresh at once: waiting for the byte
+            // share or the deadline would only hold the memory the fill is about to free
+            // (R-01's bounded-repair arm: decisions.md ruling 3, lv-super 2026-11-16, M2b).
+            // A WHOLE-VIEW debt is NOT decided earlier there
+            // than here: the fill is what pays it, and cutting it off at the first ask would
+            // release a target whose refresh was about to land — so it keeps the same two
+            // bounds and the same release-by-deadline end as `pause`, which is what keeps the
+            // never-returns freeze bounded under this arm too.
             (crate::config::LagOverBudget::DropRefresh, LagDebt::Keys, _) => LagAction::ShedToBuild,
-            (crate::config::LagOverBudget::DropRefresh, LagDebt::WholeView, _) => {
-                LagAction::Release
-            }
             (_, _, false) => LagAction::Keep,
             (_, LagDebt::Keys, true) => LagAction::ShedToBuild,
             (_, LagDebt::WholeView, true) => LagAction::Release,
@@ -879,16 +885,18 @@ impl Dedup {
     }
 
     /// A transaction boundary at `at`: the core's, and the restart gaps that end there.
-    pub fn boundary(&mut self, at: &Position, now: Instant) {
-        self.core.commit(at.clone(), true, now);
+    /// Takes the boundary by value: the core keeps it (it becomes the stage's boundary), so the
+    /// caller's position is moved in rather than copied once per transaction.
+    pub fn boundary(&mut self, at: Position, now: Instant) {
         for (id, until) in &self.gaps {
             if let Some(t) = self.entries.get(id).map(|e| e.target) {
                 if let Some(c) = self.core.cache_mut(t, 0) {
-                    c.gap = at < until;
+                    c.gap = &at < until;
                 }
             }
         }
-        self.gaps.retain(|_, until| at < until);
+        self.gaps.retain(|_, until| &at < until);
+        self.core.commit(at, true, now);
     }
 
     pub fn pinned(&self, def_id: u64) -> Option<Position> {
@@ -1185,8 +1193,8 @@ mod tests {
     /// held while they fit its own share of the buffer AND it is inside the hold's deadline, and
     /// shed past either. The byte half is what one replica behind may not exceed; the deadline is
     /// what stops a target that never comes back from holding keys, and the saved position that
-    /// waits for them, for hours. `drop_refresh` sheds at once: its target is answered by a
-    /// refresh, which is the half M2b has to land.
+    /// waits for them, for hours. `drop_refresh` (M2b) sheds the key sets at once — its target is
+    /// answered by the streamed fill — and keeps the same deadline for the fill itself.
     #[test]
     fn lag_overflow_keeps_inside_both_bounds_and_sheds_past_either() {
         let mut d = dedup();
@@ -1252,9 +1260,27 @@ mod tests {
             "the refresh arm sheds at once: the refresh, not the kept keys, answers for it"
         );
         assert_eq!(
-            d.lag_overflow(1, s(0), D::WholeView),
+            d.lag_overflow(1 << 20, s(0), D::WholeView),
+            LagAction::Keep,
+            "its whole-view debt is what the fill is paying: no share and no deadline passed can \
+             end a wait whose answer is already on its way — releasing it at the first ask would \
+             answer a coming-back replica with a report, not the refresh that makes the drop safe"
+        );
+        d.set_lag_policy(LagPolicy {
+            arm: crate::config::LagOverBudget::DropRefresh,
+            target_bytes: 4096,
+            hold_max: std::time::Duration::from_secs(60),
+        });
+        assert_eq!(
+            d.lag_overflow(1, s(0), D::Keys),
+            LagAction::ShedToBuild,
+            "and inside those same bounds the key debt still goes at once"
+        );
+        assert_eq!(
+            d.lag_overflow(1, s(60), D::WholeView),
             LagAction::Release,
-            "and the same arm releases a whole-view debt at once"
+            "a fill that never lands still ends the wait at the deadline under this arm too — \
+             the never-returns freeze stays bounded exactly as it does under pause"
         );
     }
 
@@ -1389,7 +1415,7 @@ mod tests {
     /// (everything done).
     fn drain(d: &mut Dedup, t: TargetId) {
         for _ in 0..64 {
-            d.boundary(&pos(9), Instant::now());
+            d.boundary(pos(9), Instant::now());
             let jobs = d.core.due(Instant::now());
             if jobs.is_empty() {
                 assert_eq!(d.core.pending(t), 0, "still queued");

@@ -14,6 +14,10 @@ macro_rules! counters {
             pub gauges: Gauges,
             /// Per-pool supervisor gauges (one entry per connection pool).
             pub pools: Mutex<Vec<Arc<PoolGauges>>>,
+            /// The rows-in-flight count `lazyview_inflight_rows` publishes, and the admission
+            /// budget's own counter: [`crate::supervisor::Budget`] counts rows in THIS atomic
+            /// (#599, see [`Metrics::inflight_rows`] for why it is not a mirror of one).
+            pub inflight_rows: Arc<AtomicU64>,
             /// Per-target down state, by target name (Part B, pg target down-observability):
             /// the `lazyview_target_down` gauge. Entries are kept after a target answers again
             /// (then 0), so the endpoint distinguishes "never down" from "was down".
@@ -178,6 +182,12 @@ counters!(
     // flight can be named by such a report (#429). One count per report; `on_build_done` says it at
     // debug, and the soak's no-WARN oracle is what an operator compares this counter with.
     late_build_reports,
+    // Reads of a TARGET's whole index set by the periodic reconcile of declared indexes (owner
+    // ruling of 2026-12-04: the pass asks a target once per recheck period, whatever number of views
+    // it holds, so this is one per target per period and NOT one per view). The counter is what the
+    // oracle of `tests/indexes.rs` reads to prove the bound: a view added to the same target must
+    // not move it. Counted per round trip, never per view and never per index.
+    index_catalog_reads,
 );
 
 /// Point-in-time values (may go down), maintained by the engine.
@@ -200,8 +210,6 @@ pub struct Gauges {
     pub leader_last_beat_ok: AtomicU64,
     /// 1 from process start until the binlog stream is first connected.
     pub starting: AtomicU64,
-    /// Rows read from the sources and not yet written to every target.
-    pub inflight_rows: AtomicU64,
     /// Estimated bytes of the keys kept for targets that are behind, all targets together
     /// (`Engine::lag_held_bytes`), published at the housekeeping tick — never per binlog event.
     /// Compare with `Config::mem.lag_hold_bytes`; the bound that acts is per target
@@ -360,6 +368,30 @@ impl Metrics {
     }
     pub fn get(g: &AtomicU64) -> u64 {
         g.load(Ordering::Relaxed)
+    }
+
+    /// The one atomic that owns the rows-in-flight count: the admission budget's `used`
+    /// (`crate::supervisor::Budget`) and `lazyview_inflight_rows` are the SAME counter (#599).
+    ///
+    /// It used to be two: `used` was a private `AtomicUsize`, and `hold` and `Held::drop` each
+    /// plain-stored a locally computed value (`fetch_add(..) + rows`, `fetch_sub(..) - rows`) into
+    /// a second atomic. Nothing ordered one thread's store against another's, so the last store
+    /// could be the value computed *before* the last change — after which nothing stores again and
+    /// `/metrics` reports rows in flight on a provably idle engine, for the rest of the process's
+    /// life. A mirror of a number one thread computed is the bug, so there is no mirror here:
+    /// whoever counts the rows owns the atomic, and whoever publishes it reads it.
+    ///
+    /// `Budget::hold`/`Held::drop` are the only writers; [`Self::inflight_rows_value`] is the only
+    /// way to read it, so `/metrics`, the soak's quiescence wait and the tests below all ask the
+    /// budget's own counter the same question and can no longer be told apart by a stale mirror.
+    pub fn inflight_rows(&self) -> &Arc<AtomicU64> {
+        &self.inflight_rows
+    }
+
+    /// `lazyview_inflight_rows` right now: the budget's rows in flight, as its own atomic says at
+    /// this instant. Zero whenever no `Held` is alive, whatever order the releases happened in.
+    pub fn inflight_rows_value(&self) -> u64 {
+        self.inflight_rows.load(Ordering::Relaxed)
     }
 
     pub fn set_f64(g: &AtomicU64, v: f64) {

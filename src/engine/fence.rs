@@ -8,7 +8,7 @@ use crate::engine::*;
 use crate::engine::{Beat, LeaderState, LeaderWriteGate, LockSessionBeat, Writes, XaTxn};
 use crate::metrics::Metrics;
 use crate::mv::{self, BuildTarget, Layout};
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::{self, mysql, Cursor, FenceState, Reader, SourceCaps};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
 use mysql_async::binlog::row::BinlogRow;
@@ -435,12 +435,7 @@ impl Engine {
     }
 
     /// XA COMMIT of a transaction read in this run: its rows become visible now.
-    pub(super) fn xa_committed(
-        &mut self,
-        reader: &BinlogReader,
-        xid: &str,
-        xa: XaTxn,
-    ) -> Result<()> {
+    pub(super) fn xa_committed(&mut self, reader: &Reader, xid: &str, xa: XaTxn) -> Result<()> {
         let mut by_table: Vec<(
             TableRef,
             binlog::RowsKind,

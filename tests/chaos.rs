@@ -3528,9 +3528,10 @@ fn chaos_tgt_blackhole_mid_swap_incremental() {
 }
 
 /// #530: a target that stops answering while the declared-index pass has a statement in flight on
-/// it must cost that target's turn of the pass alone. The pass runs inside the binlog loop's flush
-/// (`Engine::reconcile_declarations`), on its own connection to each target, so a statement there
-/// that never returns holds every view and every target, not only the silent one.
+/// it must cost that target's turn of the pass alone. Main ran the pass inside the binlog loop's
+/// flush, on its own connection to each target, so a statement there that never returned held every
+/// view and every target, not only the silent one; each target's turn now runs off the loop
+/// (`src/engine/reconcile.rs`), and this case pins that it stays its own.
 ///
 /// The gate is the statement's own wait. An open transaction on `t1`, opened directly and not
 /// through the proxy, reads the view's live table and so holds its metadata lock. A declaration is
@@ -5083,64 +5084,272 @@ fn chaos_tgt_lag_never_returns_sheds_one_target() {
     });
 }
 
-/// R-01 / M2, the other arm: `LAZYVIEW_LAG_OVER_BUDGET=drop_refresh` is refused **at config
-/// time** (lv-super ruling 3): the arm drops the key set and ends in a whole-view refresh, which
-/// waits for the bounded sweep of 03-stream-refresh (PR D `engine-sweep` + PR E `sup-sweep`), and
-/// M2b adds it. A setting that is accepted and then silently does something else is worse than a
-/// refused start, so the refusal must name what is missing and what to use meanwhile — and the
-/// same schema with `pause` (the default) starts and serves its views, so what failed is the value
-/// and not the setup.
+/// R-01 / M2b: `LAZYVIEW_LAG_OVER_BUDGET=drop_refresh` is accepted (the bounded sweep it ends in
+/// landed with 03-stream-refresh, PR D `engine-sweep` + PR E `sup-sweep`) and decides at once
+/// where `pause` waits: on the SAME numbers that keep everything under `pause` — a per-target
+/// share of [`LAG_KEEP_TARGET_BUDGET`] and the hold's default hour, the shape
+/// [`chaos_tgt_lag_bound_keeps_healthy_targets`] proves keeps — this arm sheds the behind
+/// target's key sets at its first failed catch-up (the guard S4 grace stays: the bound never
+/// asks before that target's own attempt did), and the streamed whole-view fill
+/// (`Engine::lag_build`, the bounded sweep) answers for it when the link returns. The target
+/// ends exact with no release and no rebuild: its whole-view debt keeps the pause arm's
+/// deadline, so `lag_targets_released` stays 0 — releasing at the first ask would answer a
+/// coming-back replica with a report instead of the refresh that makes the drop safe.
 #[test]
-fn chaos_tgt_lag_drop_refresh_refused() {
+fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
+    let _one = toxi::exclusive();
     scenario("chaos_tgt_lag_drop", |ctx| async move {
-        let tag = "chaos_tgt_lag_drop";
-        let db = ctx.new_db(tag).await?;
-        setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
-        let e = match ctx.start_engine(&db, &[("LAZYVIEW_LAG_OVER_BUDGET", "drop_refresh")]) {
-            Ok(eng) => {
-                eng.stop().await?;
-                anyhow::bail!(
-                    "LAZYVIEW_LAG_OVER_BUDGET=drop_refresh started: M2b has not landed, so the \
-                     arm that drops the keys kept for a behind target does not exist"
-                );
-            }
-            // The whole chain: `Ctx::start_engine` wraps the config error in its own context, and
-            // `to_string` alone would show only that wrapper.
-            Err(e) => format!("{e:#}"),
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
         };
-        ctx.log(format!("{tag}: refused at config time — {e}"));
-        ensure!(
-            e.contains("not yet"),
-            "the refusal must say it is not yet: {e}"
-        );
-        ensure!(
-            e.contains("whole-view refresh"),
-            "the refusal must say what the arm costs: {e}"
-        );
-        ensure!(
-            e.contains("pause"),
-            "the refusal must say what to use meanwhile: {e}"
-        );
-        // The control: the same schema under the default arm starts and serves every view.
-        let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
-        let specs = chaos_specs("source,t1");
-        let ov = target_env(&[("t1", &t1.dsn)]);
-        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov_refs(&ov)).await?;
-        let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
-        verify_targets(
-            &ctx,
-            &mut eng,
-            &db,
-            &tmysql,
-            &HashMap::new(),
-            &specs,
-            "pause",
-        )
-        .await?;
-        eng.check_alive()?;
-        eng.stop().await?;
-        Ok(())
+        tgt_lag_drop_refresh_sheds(&ctx, &toxi).await
     });
+}
+
+async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    let tag = "chaos_tgt_lag_drop";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
+    let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
+    let specs = chaos_specs("source,t1,t2");
+    let p1 = toxi
+        .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov =
+        toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1)), ("t2", &t2.dsn, None)])?;
+    for (k, v) in [
+        ("LAZYVIEW_HEARTBEAT_MS", "200"),
+        ("LAZYVIEW_TARGET_TIMEOUT_MS", "2000"),
+    ] {
+        ov.push((k.to_string(), v.to_string()));
+    }
+    // The arm itself, and the KEEP scenario's own numbers beside it: the aggregate reports only
+    // (see [`LAG_AGGREGATE_ABOVE_ALL`]) and one target's share is a headroom no scenario of this
+    // size can pass. Under `pause` these keep every key for the hold's hour — that is what
+    // `chaos_tgt_lag_bound_keeps_healthy_targets` asserts on the same values; this scenario is
+    // red the day the drop arm starts waiting for either bound.
+    ov.push((
+        "LAZYVIEW_LAG_OVER_BUDGET".to_string(),
+        "drop_refresh".to_string(),
+    ));
+    ov.push((
+        "LAZYVIEW_TEST_LAG_HOLD_BYTES".to_string(),
+        LAG_AGGREGATE_ABOVE_ALL.to_string(),
+    ));
+    ov.push((
+        "LAZYVIEW_TEST_LAG_TARGET_BYTES".to_string(),
+        LAG_KEEP_TARGET_BUDGET.to_string(),
+    ));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [
+        ("t1".to_string(), t1.clone()),
+        ("t2".to_string(), t2.clone()),
+    ]
+    .into();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "initial build on both targets",
+    )
+    .await?;
+    let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_w"), 400);
+    let mut c = db.conn().await?;
+    let pos0 = server_position(&mut c).await?;
+    drop(c);
+    wait_until(
+        "the engine to keep up with the writers on both links before the fault (the pressure \
+         must be running before the cut, not start with it)",
+        FAULT_BUDGET,
+        || {
+            let a = eng.applied();
+            let p = pos0.clone();
+            async move { Ok(a.as_ref().is_some_and(|a| a >= &p)) }
+        },
+    )
+    .await?;
+    let before = eng.snapshot();
+    // Cut, and this time the scenario REPAIRS it: the drop arm is the arm that answers with a
+    // refresh, so it is proven to its end — the target comes back and is found exact.
+    toxi.arm(&p1, &Toxic::reset_peer(300).on(Dir::Upstream).named("drop"))
+        .await?;
+    // The drop arm acts at once: the key sets go at the target's first failed catch-up although
+    // neither its share (a headroom of 1 GiB) nor the hold's default hour was ever passed.
+    // `lag_keys_dropped >= 1` is exactly the difference from `pause` on these same numbers.
+    wait_until(
+        "the behind target's keys to be dropped at once, past neither share nor deadline (the \
+         drop arm waits for neither — if this hangs, it has started waiting)",
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            async move { Ok(m.snapshot().lag_keys_dropped >= 1) }
+        },
+    )
+    .await?;
+    // The engine named whom it dropped and what it freed (a bound acting silently is not a
+    // bound), and the bytes it freed were many times the 16 B integer-key estimate — the plan's
+    // "a view many times larger than its budget", measured off the engine's own line.
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    ensure!(
+        log.lines().any(|l| {
+            l.contains("the keys kept for this behind target passed its own budget")
+                && l.contains("target=t1")
+        }),
+        "{tag}: {} key set(s) were dropped with no line naming the target they were dropped for",
+        eng.snapshot().since(&before).lag_keys_dropped
+    );
+    let freed: u64 = log
+        .lines()
+        .filter(|l| l.contains("the keys kept for this behind target passed its own budget"))
+        .filter_map(|l| {
+            l.split_whitespace()
+                .find_map(|w| w.strip_prefix("freed_bytes="))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .sum();
+    ensure!(
+        freed >= 8 * LAG_PROOF_BUDGET,
+        "{tag}: the drop freed {freed} B — under eight integer unit keys, so the kept keys never \
+         grew many times past the bound they were dropped for (the fault did not land, or the \
+         workload is too small to prove the bound)"
+    );
+    ctx.log(format!(
+        "{tag}: t1 dropped at once past neither bound — {} key set(s) shed, {freed} B freed, \
+         {} B still held, held by: {}, per-target share {} B, hold_max {:?}, decisions: {}",
+        eng.snapshot().since(&before).lag_keys_dropped,
+        lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
+        lag_holders(&eng),
+        eng.cfg.mem.lag_target_bytes,
+        eng.cfg.lag_hold_max,
+        lag_decisions(&eng),
+    ));
+    // The stream runs beside the drop: one target behind never holds the shared reader (guard
+    // S4) — events and flushes keep advancing while t1 is owed its fill.
+    let base = eng.snapshot();
+    wait_until(
+        "the reader and the pipeline to keep working while t1 is dropped and behind (one target \
+         behind may not stop the shared binlog reader)",
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            let from = base.clone();
+            async move {
+                let d = m.snapshot().since(&from);
+                Ok(d.events > 0 && d.flushes > 0)
+            }
+        },
+    )
+    .await?;
+    stop_writers(ctx, tx, writers).await?;
+    let mut c = db.conn().await?;
+    let pos = server_position(&mut c).await?;
+    drop(c);
+    // The fill is the debt now, and failed fills report like any other never-landing write: with
+    // `t1` cut, the engine says so ("the whole view never reached the target"), and from there
+    // nothing new accrues for it. The gauge then settles at what a whole-view debt IS — one
+    // integer key per view (priced at `INT_KEY_BYTES`, see [`Engine::lag_build`]) plus the marks
+    // re-fed since the last claim — so the drop leaves a BOUNDED buffer, not an emptied one:
+    // the target is owed the view, and the fill (bounded, the sweep) is what pays it.
+    wait_until(
+        "the streamed fill's failed attempts to report t1 down (the endgame that stops new bytes \
+         accruing for the cut target)",
+        FAULT_BUDGET,
+        || {
+            let eng_log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+            async move {
+                Ok(eng_log.lines().any(|l| {
+                    l.contains("the whole view never reached the target") && l.contains("target=t1")
+                }))
+            }
+        },
+    )
+    .await?;
+    let cap = specs.len() as u64 * LAG_PROOF_BUDGET * 8;
+    wait_until(
+        &format!(
+            "the behind-target buffer to settle at its whole-view debts (<= {cap} B across {} \
+             views): the drop bounded it",
+            specs.len()
+        ),
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            async move { Ok(lazyview::Metrics::get(&m.gauges.lag_bytes_held) <= cap) }
+        },
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "held at settle by: {} | decisions: {}",
+            lag_holders(&eng),
+            lag_decisions(&eng)
+        )
+    })?;
+    // The link returns: the fill lands, and the drop's promise is kept — the target is answered
+    // by the refresh, not by a report. No release happened on the way (the arm's whole-view
+    // debt waited for its fill like pause's does), and no incremental view was rebuilt.
+    toxi.remove_toxic(&p1, "drop").await?;
+    wait_until(
+        "t1 to be answered by the streamed whole-view fill after its link was repaired",
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            async move { Ok(m.snapshot().target_catchups > before.target_catchups) }
+        },
+    )
+    .await?;
+    eng.wait_applied(&pos, t_catchup())
+        .await
+        .with_context(|| format!("{tag}: the fill landed but the reported position stayed pinned at the dropped target's since (the debt did not clear)"))?;
+    wait_until(
+        "the behind-target buffer to drain to zero after t1 was answered",
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            async move { Ok(lazyview::Metrics::get(&m.gauges.lag_bytes_held) == 0) }
+        },
+    )
+    .await?;
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    ensure!(
+        log.lines()
+            .any(|l| l.contains("target caught up") && l.contains("target=t1")),
+        "{tag}: the fill drained the debt with no 'target caught up' line for t1: where did the \
+         whole view go?"
+    );
+    ensure!(
+        !log.lines()
+            .any(|l| l.contains("its catch-up build never landed") && l.contains("target=t1")),
+        "{tag}: t1 was released before its fill was given a chance: the drop arm must keep the \
+         pause arm's deadline for the whole-view debt, or a coming-back replica is answered by \
+         a report instead of the refresh"
+    );
+    let d = eng.snapshot().since(&before);
+    ensure!(
+        d.lag_keys_dropped >= 1 && d.lag_targets_released == 0 && d.target_catchups >= 1,
+        "{tag}: the drop-and-refresh arm was not observed end to end: {}",
+        fmt_snapshot(&d)
+    );
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "both targets exact after the dropped target's fill",
+    )
+    .await?;
+    assert_no_rebuilds(&eng, &db, &specs, &before, "chaos_tgt_lag_drop")?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
 }
 
 /// #9 (§3): both sides fragmented at once — `slicer{average_size:1,size_variation:0,delay:2000µs}`
@@ -5373,6 +5582,207 @@ async fn saved_row(db: &Db) -> Result<(lazyview::binlog::Position, u64)> {
         },
         epoch,
     ))
+}
+
+/// What lies between the saved row (the delivery floor) and a source position (#587). The saved
+/// row can never reach the head of an idle source written to by its own engine: the save is itself
+/// a binlog write (`meta::save_position`, an `UPDATE _lazyview_status` on the control store, which
+/// is the source here), so it lands *after* the position it stores. And the engine does not save
+/// again for it — a transaction that touched only its own metadata does not arm `persist_needed`
+/// (`txn_foreign`, `src/engine/stream.rs`), or every save would order the next one, forever, on an
+/// idle source. A holder at full rest therefore stands with its saved row exactly one own save
+/// below the head, and "saved >= head" is true only for a head read before that last save. This
+/// reads the binlog between the two and says whether anything else is there.
+///
+/// "Anything else" is the engine's own rule, word for word: every transaction that is not a write
+/// to its own metadata arms a save — a change of another schema too, so a test running beside this
+/// one logs changes the holder will still save past. Those stay owed here, and the holder's next
+/// save makes the claim [`FloorClaim::Reached`]; only the state the engine itself calls finished
+/// is covered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FloorClaim {
+    /// The saved row is at or past the position.
+    Reached,
+    /// The saved row is below the position, and every change between them is a write to one of
+    /// the engine's own metadata tables (`own` of them, on `tables`): a change no save follows.
+    Covered {
+        own: usize,
+        tables: std::collections::BTreeSet<String>,
+    },
+    /// The first event between them that arms a save of the engine, or that this reader cannot
+    /// attribute: the floor does not cover the position yet.
+    Owed(String),
+}
+
+impl FloorClaim {
+    /// Whether the engine owes no save for anything up to the position.
+    fn covers(&self) -> bool {
+        !matches!(self, FloorClaim::Owed(_))
+    }
+}
+
+impl std::fmt::Display for FloorClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FloorClaim::Reached => write!(f, "nothing (the saved row reached it)"),
+            FloorClaim::Covered { own, tables } => write!(
+                f,
+                "only the engine's own metadata writes ({own} on {})",
+                tables.iter().cloned().collect::<Vec<_>>().join(", ")
+            ),
+            FloorClaim::Owed(e) => write!(f, "a change the floor does not cover yet: {e}"),
+        }
+    }
+}
+
+/// One binlog event between the floor and the head, as [`floor_claim`] judges it.
+#[derive(Debug, PartialEq, Eq)]
+enum TailEvent<'a> {
+    /// Framing, and the row events of a group whose `Table_map` is judged instead.
+    Neutral,
+    /// A `Table_map` of one of the engine's own metadata tables (`schema.table`).
+    Own(&'a str),
+    /// A change the engine saves past (any other table, of any schema, or a statement), or an
+    /// event this reader cannot attribute.
+    Owed,
+}
+
+/// The engine's own metadata tables as `SHOW BINLOG EVENTS` names them (`schema.table`): the
+/// tables whose writes do not arm a save (`src/engine/stream.rs:1257-1266`) — the saved row, the
+/// state table, the commit fence and the definitions table. Every harness engine keeps the
+/// definitions in its own schema (`LAZYVIEW_DEFINITIONS_DATABASE` unset), so one schema names all
+/// four.
+fn own_metadata_tables(schema: &str) -> [String; 4] {
+    [
+        lazyview::meta::STATUS,
+        lazyview::meta::STATE,
+        lazyview::fence::table(),
+        lazyview::meta::DEFS,
+    ]
+    .map(|t| format!("{schema}.{t}"))
+}
+
+/// One row of `SHOW BINLOG EVENTS` (`Event_type`, `Info`), judged for [`floor_claim`]: a
+/// `Table_map` names the table its group changes, so it alone says whose change a group is (the
+/// engine's own metadata of `schema`, or any other table, which arms a save); a
+/// `Query` other than a transaction's own `BEGIN`/`COMMIT`/`ROLLBACK` is a statement (DDL, or a
+/// statement-logged change) and is owed; a row event, a GTID, an XID and the file framing are
+/// neutral. Anything else — a compressed `Transaction_payload` hides its tables — is owed, so an
+/// event this reader cannot attribute is never read as covered.
+fn tail_event<'a>(kind: &str, info: &'a str, own: &[String]) -> TailEvent<'a> {
+    match kind {
+        "Table_map" => {
+            // `table_id: 108 (schema.table)`.
+            let name = info
+                .rsplit_once('(')
+                .and_then(|(_, r)| r.strip_suffix(')'))
+                .unwrap_or("");
+            if own.iter().any(|o| o == name) {
+                TailEvent::Own(name)
+            } else {
+                TailEvent::Owed
+            }
+        }
+        "Query" => {
+            let q = info.trim();
+            if ["BEGIN", "COMMIT", "ROLLBACK"]
+                .iter()
+                .any(|k| q.eq_ignore_ascii_case(k))
+            {
+                TailEvent::Neutral
+            } else {
+                TailEvent::Owed
+            }
+        }
+        "Binlog_checkpoint" | "Xid" | "Rotate" | "Format_desc" | "Stop" | "Start_encryption" => {
+            TailEvent::Neutral
+        }
+        // Every GTID event by whatever name its server gives it (`Gtid`, `Anonymous_Gtid`,
+        // `Previous_gtids`, MariaDB's `Gtid_list`, the tagged GTIDs of newer MySQL): a number,
+        // never a change.
+        k if k.to_ascii_lowercase().contains("gtid") => TailEvent::Neutral,
+        // Row events (`Write_rows`, `Update_rows_v1`, `Delete_rows_compressed_v1`,
+        // `Partial_update_rows`, ...) and the statement text a server annotates them with
+        // (`Annotate_rows`, `Rows_query`): the group's `Table_map` is what is judged.
+        k if k.ends_with("_rows") || k.contains("_rows_") || k == "Rows_query" => {
+            TailEvent::Neutral
+        }
+        _ => TailEvent::Owed,
+    }
+}
+
+/// [`FloorClaim`] for the saved row `saved` and the source position `head`, read from the binlog
+/// itself (`SHOW BINLOG EVENTS` from the saved row up to the head, every file in between). The
+/// scan stops at the first owed event, so a floor far behind costs one short page.
+async fn floor_claim(
+    db: &Db,
+    saved: &lazyview::binlog::Position,
+    head: &lazyview::binlog::Position,
+) -> Result<FloorClaim> {
+    const PAGE: usize = 256;
+    if saved >= head {
+        return Ok(FloorClaim::Reached);
+    }
+    let own_names = own_metadata_tables(&db.name);
+    let mut c = db.conn().await?;
+    let files: Vec<String> = if saved.file == head.file {
+        vec![saved.file.clone()]
+    } else {
+        let at = |f: &str| lazyview::binlog::Position {
+            file: f.to_string(),
+            pos: 0,
+        };
+        let (lo, hi) = (at(&saved.file), at(&head.file));
+        rows(&mut c, "SHOW BINARY LOGS")
+            .await?
+            .into_iter()
+            .filter_map(|r| r.first().cloned().flatten())
+            .filter(|f| at(f) >= lo && at(f) <= hi)
+            .collect()
+    };
+    let mut own = 0usize;
+    let mut tables = std::collections::BTreeSet::new();
+    for file in &files {
+        let mut from = if *file == saved.file { saved.pos } else { 4 };
+        loop {
+            let start = from;
+            let page = rows(
+                &mut c,
+                &format!("SHOW BINLOG EVENTS IN {} FROM {from} LIMIT {PAGE}", q(file)),
+            )
+            .await
+            .with_context(|| format!("the binlog between the saved row {saved} and {head}"))?;
+            for e in &page {
+                let col = |i: usize| e.get(i).cloned().flatten().unwrap_or_default();
+                let at: u64 = col(1).parse().unwrap_or(0);
+                if *file == head.file && at >= head.pos {
+                    c.disconnect().await.ok();
+                    return Ok(FloorClaim::Covered { own, tables });
+                }
+                let (kind, info) = (col(2), col(5));
+                match tail_event(&kind, &info, &own_names) {
+                    TailEvent::Neutral => {}
+                    TailEvent::Own(t) => {
+                        own += 1;
+                        tables.insert(t.rsplit_once('.').map_or(t, |(_, n)| n).to_string());
+                    }
+                    TailEvent::Owed => {
+                        c.disconnect().await.ok();
+                        let info: String = info.chars().take(120).collect();
+                        return Ok(FloorClaim::Owed(format!("{kind} `{info}` at {file}:{at}")));
+                    }
+                }
+                from = col(4).parse().unwrap_or(from);
+            }
+            // A short page ends the file; so does a full one that did not move the cursor (it
+            // would read the same page again).
+            if page.len() < PAGE || from <= start {
+                break;
+            }
+        }
+    }
+    c.disconnect().await.ok();
+    Ok(FloorClaim::Covered { own, tables })
 }
 
 /// Both halves of the connection black-holed: `timeout{timeout:0}` on `downstream` alone still lets
@@ -5966,8 +6376,23 @@ fn unix_ms() -> u64 {
 /// toward `lag_bytes_held`; a version building shows in `views_building`) carry the same proof the
 /// gauge carries on-mode. The rule #581 wrote stands either way: a scrape without write pools is
 /// unmeasured, never zero, and the two arms never substitute for each other.
+///
+/// #587, its second cause: the floor claim is "the engine owes no save for anything up to the head"
+/// ([`floor_claim`]), not "the saved row reached the head". The save is itself a binlog write that
+/// lands after the position it stores, and the engine's own metadata writes arm no further save, so
+/// a holder at full rest stands one own save below the head for good; the old claim held only for a
+/// head read before that last save, which is the race the frozen scenario lost on CI. The binlog
+/// between the two is read instead: the engine's own metadata writes there leave the head covered,
+/// and any other change — another schema's too, which the engine saves past as well — is still
+/// owed until the next save reaches it.
 async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
-    let off_leg = supervisor_off_leg();
+    wait_at_rest_arm(db, a, supervisor_off_leg(), what).await
+}
+
+/// [`wait_at_rest`] with the arm named by the caller: `off_leg` must be the mode `a` really runs
+/// (a scrape that says otherwise is a [`RestStep::Mismatch`]), so a scenario that starts its holder
+/// with `LAZYVIEW_SUPERVISOR=off` itself proves the off arm in every leg.
+async fn wait_at_rest_arm(db: &Db, a: &EngineProc, off_leg: bool, what: &str) -> Result<Scraped> {
     let head = {
         let mut c = db.conn().await?;
         let p = server_position(&mut c).await?;
@@ -5985,6 +6410,7 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
     let mut why = "its row counters moved";
     let mut last_inflight;
     let mut last_saved: Option<lazyview::binlog::Position> = None;
+    let mut last_claim: Option<FloorClaim> = None;
     let mut rest_rows;
     loop {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5997,11 +6423,13 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
         };
         // The floor claim, read fresh every step on the off arm; the on arm is #581's predicate
         // exactly and ignores it.
-        let saved_reached_head = if off_leg {
+        let floor_covers_head = if off_leg {
             let p = saved_row(db).await?.0;
-            let reached = p >= head;
+            let claim = floor_claim(db, &p, &head).await?;
+            let covers = claim.covers();
             last_saved = Some(p);
-            reached
+            last_claim = Some(claim);
+            covers
         } else {
             true
         };
@@ -6009,7 +6437,7 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
             off_leg,
             inflight,
             now == last,
-            saved_reached_head,
+            floor_covers_head,
             s.gauge("lag_bytes_held").max(0.0).round() as u64,
             s.gauge("views_building").max(0.0).round() as u64,
         ) {
@@ -6030,7 +6458,7 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
                             off_leg,
                             &s,
                             &head,
-                            last_saved.as_ref(),
+                            last_saved.as_ref().zip(last_claim.as_ref()),
                             inflight,
                             rest_rows
                         )
@@ -6050,9 +6478,16 @@ async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
         ensure!(
             Instant::now() < deadline,
             "the holder came to rest {what} within {BOUND:?}: its row counters last read {now} \
-             and {why} (supervisor {}, write ops in flight on a target: {last_inflight}, saved \
-             position reached the source position: {saved_reached_head}); log tail:\n{}",
+             and {why} (supervisor {}, write ops in flight on a target: {last_inflight}, the \
+             saved position covers the source position: {floor_covers_head}; saved row {}, \
+             source position {head}, between them: {}); log tail:\n{}",
             if off_leg { "off" } else { "on" },
+            last_saved
+                .as_ref()
+                .map_or_else(|| "<unread>".to_string(), ToString::to_string),
+            last_claim
+                .as_ref()
+                .map_or_else(|| "<not read on this arm>".to_string(), ToString::to_string),
             a.log_tail(15)
         );
     }
@@ -6070,7 +6505,7 @@ fn rest_evidence_line(
     off_leg: bool,
     s: &Scraped,
     head: &lazyview::binlog::Position,
-    saved: Option<&lazyview::binlog::Position>,
+    floor: Option<(&lazyview::binlog::Position, &FloorClaim)>,
     inflight: Option<u64>,
     rows: u64,
 ) -> String {
@@ -6094,10 +6529,12 @@ fn rest_evidence_line(
         (
             "off",
             format!(
-                "the floor claim: saved row {} >= head {} (read fresh every poll), and the holders \
-                 of the floor read lag_bytes_held={held}, views_building={building}",
-                saved.map_or_else(|| "<unread>".to_string(), pos),
+                "the floor claim: saved row {}, head {}, between them {} (read fresh every poll), \
+                 and the holders of the floor read lag_bytes_held={held}, \
+                 views_building={building}",
+                floor.map_or_else(|| "<unread>".to_string(), |(p, _)| pos(p)),
                 pos(head),
+                floor.map_or_else(|| "<unread>".to_string(), |(_, c)| c.to_string()),
             ),
         )
     } else {
@@ -6162,12 +6599,14 @@ enum RestStep {
 /// only reads (`src/engine/sweep.rs:141`). The one window invisible to *both* arms is a routine
 /// full-mode rebuild: `build_task` holds no write permit even when the supervisor runs
 /// (`src/engine/build.rs:175`), so the gauge is blind to it too — equal strength, and none of the
-/// scenario's `CHAOS_VIEWS` is a full-mode view.
+/// scenario's `CHAOS_VIEWS` is a full-mode view. `floor_covers_head` is [`FloorClaim::covers`]:
+/// the floor covers the head when the saved row reached it or every change between the two is one
+/// of the engine's own metadata writes, which by design arm no save of their own (#587).
 fn rest_step(
     off_leg: bool,
     inflight: Option<u64>,
     rows_still: bool,
-    saved_reached_head: bool,
+    floor_covers_head: bool,
     lag_bytes_held: u64,
     views_building: u64,
 ) -> RestStep {
@@ -6180,10 +6619,10 @@ fn rest_step(
         }
         if !rows_still {
             RestStep::Waiting("its row counters moved")
-        } else if !saved_reached_head {
+        } else if !floor_covers_head {
             RestStep::Waiting(
-                "the saved position (the delivery floor) has not reached the source position, so \
-                 the engine still owes a write of this run",
+                "the saved position (the delivery floor) is below a change the source logged \
+                 before the source position, so the engine still owes a write of this run",
             )
         } else if lag_bytes_held > 0 {
             RestStep::Waiting(
@@ -6280,6 +6719,230 @@ fn chaos_selftest_rest_step_arms_never_substitute() {
         rest_step(false, None, true, true, 0, 0),
         RestStep::Mismatch(_)
     ));
+}
+
+/// #587 (the second cause): [`tail_event`] reads as covered only what the engine itself never saves
+/// past — a `Table_map` of its own metadata tables in its own schema (`txn_foreign`'s rule) — and
+/// everything else, another schema's tables included, or anything that cannot be attributed, as
+/// owed. The rows are the `Event_type`/`Info` pairs MySQL and MariaDB print for them.
+#[test]
+fn chaos_selftest_floor_tail_owes_every_change_but_the_engines_own() {
+    let own = own_metadata_tables("lvt_s");
+    let tail = |k: &str, i: &'static str| tail_event(k, i, &own);
+    // The save the engine makes at rest, as both families log it: covered.
+    assert_eq!(
+        tail("Table_map", "table_id: 92 (lvt_s._lazyview_status)"),
+        TailEvent::Own("lvt_s._lazyview_status")
+    );
+    for info in [
+        "table_id: 7 (lvt_s._lazyview_state)",
+        "table_id: 7 (lvt_s._lazyview_fence)",
+        "table_id: 7 (lvt_s._lazyview)",
+    ] {
+        assert!(
+            matches!(tail("Table_map", info), TailEvent::Own(_)),
+            "{info} is the engine's own and arms no save"
+        );
+    }
+    // A view's table (the engine's own target write, which a chained view reads), a source table,
+    // a table whose name only starts like an own one, another schema's tables — a test running
+    // beside this one, one of them sharing the engine's metadata name, one the schema's name as a
+    // prefix; the engine saves past all of them — and a map this reader cannot name: owed.
+    for info in [
+        "table_id: 93 (lvt_s.w_items_direct)",
+        "table_id: 94 (lvt_s.items)",
+        "table_id: 96 (lvt_s._lazyview_status_x)",
+        "table_id: 95 (other._lazyview_status)",
+        "table_id: 99 (lvt_s2.items)",
+        "table_id: 97",
+        "table_id: 98 (garbled)",
+    ] {
+        assert_eq!(tail("Table_map", info), TailEvent::Owed, "{info}");
+    }
+    // Statements: only a transaction's own framing is neutral.
+    for q in ["BEGIN", "COMMIT", "rollback"] {
+        assert_eq!(tail("Query", q), TailEvent::Neutral, "{q}");
+    }
+    for q in [
+        "use `lvt_s`; ALTER TABLE `w_items_direct` ADD INDEX i (a)",
+        "XA END X'01',X'',1",
+        "UPDATE items SET n = 1",
+    ] {
+        assert_eq!(tail("Query", q), TailEvent::Owed, "{q}");
+    }
+    // Row events and their annotations are judged by their group's `Table_map`; GTIDs, XIDs and
+    // the file framing carry no change.
+    for k in [
+        "Write_rows",
+        "Update_rows",
+        "Delete_rows",
+        "Update_rows_v1",
+        "Write_rows_compressed_v1",
+        "Partial_update_rows",
+        "Annotate_rows",
+        "Rows_query",
+        "Gtid",
+        "Anonymous_Gtid",
+        "Previous_gtids",
+        "Gtid_list",
+        "Gtid_tagged",
+        "Binlog_checkpoint",
+        "Xid",
+        "Rotate",
+        "Format_desc",
+        "Stop",
+    ] {
+        assert_eq!(tail(k, "anything"), TailEvent::Neutral, "{k}");
+    }
+    // What hides its tables, or what this reader does not know, is never read as covered.
+    for k in ["Transaction_payload", "Intvar", "Incident", "Something_new"] {
+        assert_eq!(tail(k, ""), TailEvent::Owed, "{k}");
+    }
+    assert!(FloorClaim::Reached.covers());
+    assert!(FloorClaim::Covered {
+        own: 1,
+        tables: ["_lazyview_status".to_string()].into()
+    }
+    .covers());
+    assert!(!FloorClaim::Owed("Table_map".into()).covers());
+}
+
+/// #587, pinned on the state that broke it — and on the write that hid it on main. The off arm of
+/// [`wait_at_rest`] asked the saved row to reach the source position read when the wait began. A
+/// holder at full rest stands one own save below the head ([`FloorClaim`] says why), so that claim
+/// held only for a head read *before* the engine's last save — a race the frozen scenario lost on
+/// CI (`chaos_lock_frozen_old_instance_writes_nothing`, mariadb1011, supervisor off: main
+/// `0572031`, #603's `c6b640b` seed 270119308853, lock-only #605). Here the holder is brought to
+/// exactly that state on purpose — the writers quiet, everything applied, and the newest change on
+/// the source its own save — and only then asked for rest, so the arm is judged on the state that
+/// broke it rather than on the side of the race a run happens to land.
+///
+/// The state is a fixed point only if the engine keeps its own rule: nothing to deliver, nothing
+/// written. On a GTID source main broke it, and that is what hid the red there once #585 landed:
+/// the position save reopened for the set growing by the engine's own save
+/// (`persist_position`'s gate), so the next flush wrote the row again, and the recheck of declared
+/// indexes wakes a flush of every live view each period — one `_lazyview_status` write per period
+/// on an idle source, forever, each moving the saved row up to the head the arm had read. So the
+/// scenario first holds the trap through three recheck passes of the idle holder
+/// (`index_catalog_reads`, one read per target per pass; a pass starts in a flush, and the loop
+/// flushes one at a time, so the third ends after a whole flush that began after the trap) and
+/// requires the saved row to be where the trap found it; then it asks for rest.
+///
+/// The holder runs with the supervisor off whatever the leg says ([`wait_at_rest_arm`] refuses a
+/// scrape that disagrees), so the off arm is proved in every leg, and it takes the scenarios' lock
+/// ([`toxi::exclusive`]) like every chaos scenario: a change logged beside it is one the holder
+/// saves past, which would move the row for a reason of its own. That is refused by name rather
+/// than read as either verdict.
+#[test]
+fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_rest_off_arm_holds_past_the_engines_own_save",
+        |ctx| async move {
+            let Some(_toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            let db = ctx.new_db("chaos_rest_own").await?;
+            let ids = setup_soak(&db, ctx.sub_seed("chaos_rest_own"), small_sizes()).await?;
+            let specs = chaos_views()?;
+            let mut c = db.conn().await?;
+            ensure_lazyview_table(&mut c).await?;
+            add_views(&mut c, &specs).await?;
+            c.disconnect().await.ok();
+            // The frozen scenario's holder, with the supervisor off and a shorter save interval:
+            // the state below is a fixed point whatever the interval, which only says how soon the
+            // engine's last save forms it.
+            let env = [
+                LOCK_ENV[0],
+                LOCK_ENV[1],
+                ("LAZYVIEW_SUPERVISOR", "off"),
+                ("LAZYVIEW_POSITION_PERSIST_MS", "1000"),
+            ];
+            let mut a = EngineProc::start(&ctx, &db, &env).await?;
+            a.wait_startup(t_ready()).await?;
+            a.wait_streaming(t_catchup()).await?;
+            let mut w = spawn_writers(&db, &ids, ctx.sub_seed("chaos_rest_own-writers"));
+            a.wait_scrape(BOUND, "the holder applying rows of its own", |s| {
+                s.counter("mv_rows_inserted") > 0
+            })
+            .await?;
+            let batches = quiesce_writers(&mut w).await?;
+            // The trap: everything applied, the saved row below the head, and between them nothing
+            // but the engine's own save — with the recheck passes counted so far.
+            type Trap = (
+                lazyview::binlog::Position,
+                lazyview::binlog::Position,
+                FloorClaim,
+                u64,
+            );
+            let seen: std::sync::Mutex<Option<Trap>> = std::sync::Mutex::new(None);
+            let (ar, dr, sr) = (&a, &db, &seen);
+            wait_until(
+                "the holder's own last save to be the newest change on the source",
+                t_catchup(),
+                || async move {
+                    let mut c = dr.conn().await?;
+                    let head = server_position(&mut c).await?;
+                    c.disconnect().await.ok();
+                    let s = ar.scrape().await?;
+                    if !s.applied_position().is_some_and(|p| p >= head) {
+                        return Ok(false);
+                    }
+                    let (saved, _) = saved_row(dr).await?;
+                    let tail = floor_claim(dr, &saved, &head).await?;
+                    let trapped =
+                        saved < head && matches!(tail, FloorClaim::Covered { own, .. } if own > 0);
+                    if trapped {
+                        let passes = s.counter("index_catalog_reads");
+                        *sr.lock().unwrap() = Some((saved, head, tail, passes));
+                    }
+                    Ok(trapped)
+                },
+            )
+            .await?;
+            let (trap_saved, trap_head, tail, passes) = seen
+                .lock()
+                .unwrap()
+                .take()
+                .context("the trap was reached but not recorded")?;
+            ctx.log(format!(
+                "the holder at full rest after {batches} writer batch(es): saved row {trap_saved}, \
+                 source position {trap_head}, between them {tail}; {passes} recheck pass(es) so far"
+            ));
+            // Idle: nothing to deliver, so nothing written — through three recheck passes.
+            a.wait_scrape(
+                FAULT,
+                "three recheck passes of the idle holder after the trap",
+                |s| s.counter("index_catalog_reads") >= passes + 3,
+            )
+            .await?;
+            let head = {
+                let mut c = db.conn().await?;
+                let p = server_position(&mut c).await?;
+                c.disconnect().await.ok();
+                p
+            };
+            let (saved, _) = saved_row(&db).await?;
+            let since = floor_claim(&db, &trap_head, &head).await?;
+            ensure!(
+                since.covers(),
+                "a change the holder saves past was logged after the trap ({since}): the scenario \
+                 needs the server to itself, as CI's chaos step runs it; log tail:\n{}",
+                a.log_tail(15)
+            );
+            ensure!(
+                saved == trap_saved,
+                "the idle holder saved its position again with nothing to deliver: the saved row \
+                 moved from {trap_saved} to {saved} over three recheck passes, and after the \
+                 trap's source position {trap_head} the binlog holds {since} — one write of its \
+                 own per flush on an idle source, forever (#587); log tail:\n{}",
+                a.log_tail(15)
+            );
+            wait_at_rest_arm(&db, &a, true, "after its own last save").await?;
+            a.stop()?;
+            Ok(())
+        },
+    );
 }
 
 /// Every MV table of `specs` on the `source` target, read the way the oracle reads one

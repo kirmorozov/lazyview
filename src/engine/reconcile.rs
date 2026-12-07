@@ -1,0 +1,880 @@
+//! The declared-index pass while the engine runs, OFF the binlog loop.
+//!
+//! #278 (P7) is the online half of the index feature: it converges the index set of every live
+//! view to *what the engine owns ∪ what the definition declares ∪ what the engine built from a
+//! declaration*, with the family's online DDL, and it runs on four triggers (owner, 2026-12-04: one
+//! routine) — a declaration change (armed by the reload), a rebuild (armed by the swap), every start
+//! (the resume's own turn, [`Engine::reconcile_target`]) and the `RECHECK` period, which is what
+//! brings back an index the operator dropped by hand and drops one the definition stopped
+//! declaring. An index the table carries that is neither one of the engine's keys nor named by the
+//! view's built record is the OPERATOR'S and is left exactly where it is.
+//!
+//! Where it runs is the owner's rule, not a detail (#585 r3): **the reconcile never delays the
+//! stream, every target round trip runs under the one liveness rule, and a silent target fails its
+//! own work only.** Run inline on the flush, as it was, one black-holed target cost the binlog loop
+//! a probe connect per pass (`LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound, 12 s a pass on
+//! the chaos settings) and the healthy targets stopped receiving rows (`chaos_tgt_blackhole_during_
+//! flush`: 8 views of the direct target frozen for 90 s). So each target's turn — the bounded connect
+//! of the pass's own connection, ONE catalog read for every view queued for it, and the online DDL
+//! — runs on a task of its own ([`idx_turn`]) under [`target::while_answering`], and reports through
+//! a channel. The loop only starts rounds and folds their reports; it never waits for a target.
+//!
+//! One round per view ([`IdxRound`]): [`Engine::idx_start`] does the view's own bookkeeping (the
+//! statements the parse refused, the declared key) and queues one job per target. A target runs one
+//! turn at a time over every job queued for it, and the view's round ends when each of its targets
+//! has answered for it ([`Engine::idx_finish`]), with the verdicts the in-loop pass reached: a
+//! declaration the target refuses is recorded failed and forgotten (one ERROR, the view stays
+//! `ready`); a turn that got no answer is retried on a backoff and says nothing on the row; a
+//! metadata lock parks the view's next round briefly; a key or a FULLTEXT the family cannot serve
+//! online plans the one rebuild that does. What the table lacks is reported by the turn BEFORE its
+//! statement goes out ([`IdxMsg::Owed`]), and a turn that is about to add an index waits for the
+//! loop to have recorded it: the pending record names an index before the `ALTER` that adds it is on
+//! the server, as it did when the pass ran in line (#484, #530 — a target that goes silent under
+//! that statement leaves the record saying what the view runs without there).
+use crate::analyze::{self, ViewPlan};
+use crate::engine::connect::{connect_retry_delay, server_code};
+use crate::engine::indexes::{covered_keys, decl_connect, RECHECK};
+use crate::engine::*;
+use crate::metrics::Metrics;
+use crate::supervisor;
+use crate::target;
+use crate::target::decls::{Actual, HandMade, Outcome, Refusal};
+use anyhow::Result;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, info, warn};
+
+/// How often the loop looks for a turn's report while one runs or waits: the step the lag retries
+/// use (`Engine::lag_wake`). Off the event path: the loop asks only while a turn is out.
+const IDX_POLL: Duration = Duration::from_millis(250);
+
+/// A metadata-lock wait is retried promptly: the writes must not wait behind it, and the reader
+/// that holds it is about to finish.
+const MDL_PARK: Duration = Duration::from_secs(2);
+
+/// One view's share of one target's turn, taken from the slot when the view's round starts
+/// ([`Engine::idx_job`]): the task reads nothing of the engine, and the fold gets it back with the
+/// answer, so the record it writes is the one the pass was given.
+pub(super) struct IdxJob {
+    /// The round this job belongs to ([`IdxRound::id`]): a report is folded only into that round.
+    pub(super) round: u64,
+    pub(super) def_id: u64,
+    /// The view's table on the target.
+    pub(super) name: String,
+    /// The view's layout, the declared key resolved against it.
+    pub(super) layout: crate::mv::Layout,
+    pub(super) decls: Vec<analyze::IndexDecl>,
+    pub(super) naming: target::decls::Naming,
+    pub(super) built: Vec<String>,
+    pub(super) carry: Vec<HandMade>,
+    /// Whether the view has anything to converge here: nothing declared, no key, nothing refused,
+    /// nothing built and nothing carried is a view the turn asks (the read is the witness that it
+    /// looked) and sends nothing for.
+    pub(super) converge: bool,
+}
+
+impl IdxJob {
+    /// The carried hand-made indexes as the family renders them; one that cannot be re-created is
+    /// not sent (its ERROR line was the rebuild's).
+    pub(super) fn carry_wanted(&self, kind: target::Kind) -> Vec<target::decls::Wanted> {
+        self.carry.iter().filter_map(|h| h.wanted(kind)).collect()
+    }
+}
+
+/// What a turn reports, in order on one channel.
+pub(super) enum IdxMsg {
+    /// What one view's table lacks, read before its statement goes out: the pending record and the
+    /// `/stats` covered keys. `ack` is answered once the loop has written them; the turn waits for it
+    /// before it adds anything, and a dropped `ack` (the view's round is gone) cancels that view's
+    /// statement.
+    Owed {
+        t: String,
+        round: u64,
+        def_id: u64,
+        names: Vec<String>,
+        covered: Vec<crate::stats::CoveredKey>,
+        ack: Option<oneshot::Sender<()>>,
+    },
+    /// The turn is over (boxed: it carries every job of the turn back, and the channel holds the
+    /// small `Owed` reports too).
+    Done(Box<IdxTurn>),
+}
+
+/// One target's finished turn.
+pub(super) struct IdxTurn {
+    t: String,
+    /// The pass's connection, back to its target; `None` when the turn gave it up (a link that did
+    /// not answer is not reused).
+    conn: Option<target::Conn>,
+    /// The product answer of the connection the turn used.
+    srv: target::ServerInfo,
+    /// `Some` when the turn had to connect: whether that connect got through.
+    connected: Option<bool>,
+    /// The tables the turn read, as the catalog answered, and when.
+    read: Vec<(String, Vec<Actual>)>,
+    read_at: Instant,
+    /// [`Engine::idx_gen`] when the turn was sent: a table forgotten after it is not cached from it.
+    gen: u64,
+    views: Vec<(IdxJob, IdxResult)>,
+}
+
+/// What a turn did for one view.
+pub(super) enum IdxResult {
+    /// The table answered and there was nothing to converge.
+    Asked,
+    /// No answer for this view: the connect, the read, or a statement of the same turn before it.
+    NoAnswer(String),
+    /// The converge ran: whether the table owed its KEY (read before the statement), and the verdict.
+    Converged {
+        key_owed: bool,
+        r: Result<(Outcome, Vec<Refusal>)>,
+    },
+}
+
+/// One view's pass in flight ([`Slot::decl_round`]): what its targets have answered so far.
+pub(super) struct IdxRound {
+    id: u64,
+    /// The view's targets the round asks.
+    targets: Vec<String>,
+    /// Those that have not answered yet.
+    waiting: BTreeSet<String>,
+    /// The round's start recorded a verdict that was new (a refused statement or key).
+    recorded: bool,
+    converge: bool,
+    hash: String,
+    plan: Arc<ViewPlan>,
+    errs: Vec<(String, String)>,
+    refused: Vec<(String, Vec<Refusal>)>,
+    waits: Vec<String>,
+    shadow: bool,
+    pk_rebuild: bool,
+    fulltext_shadow: bool,
+    changed: bool,
+}
+
+/// What a turn is given.
+struct TurnIn {
+    t: String,
+    kind: target::Kind,
+    opts: target::Opts,
+    schema: String,
+    srv: target::ServerInfo,
+    lock_wait_s: u64,
+    every: Duration,
+    metrics: Arc<Metrics>,
+    conn: Option<target::Conn>,
+    /// Index sets the engine still holds young answers for (`Engine::IDX_READ_TTL`).
+    cached: HashMap<String, Vec<Actual>>,
+    /// The tables the turn reads, in ONE round trip.
+    want: Vec<String>,
+    gen: u64,
+    jobs: Vec<IdxJob>,
+}
+
+/// One target's turn, on its own task: connect if the pass has no connection (bounded), ONE catalog
+/// read for every queued view, then each view's converge — every round trip while the target
+/// answers ([`target::while_answering`]). A link that stops answering ends the turn for the views
+/// still queued in it: they get no answer and are retried, nothing is guessed about their tables.
+async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
+    let TurnIn {
+        t,
+        kind,
+        opts,
+        schema,
+        srv,
+        lock_wait_s,
+        every,
+        metrics,
+        conn,
+        cached,
+        want,
+        gen,
+        jobs,
+    } = inp;
+    let mut turn = IdxTurn {
+        t: t.clone(),
+        conn: None,
+        srv,
+        connected: None,
+        read: Vec::new(),
+        read_at: Instant::now(),
+        gen,
+        views: Vec::with_capacity(jobs.len()),
+    };
+    fn no_answer(turn: &mut IdxTurn, jobs: Vec<IdxJob>, why: &str) {
+        for j in jobs {
+            turn.views.push((j, IdxResult::NoAnswer(why.to_string())));
+        }
+    }
+    let mut conn = match conn {
+        Some(c) => c,
+        None => {
+            let declared = turn.srv.claimed();
+            match decl_connect(&t, &opts, kind, lock_wait_s, declared, &metrics).await {
+                Ok((c, srv)) => {
+                    turn.connected = Some(true);
+                    turn.srv = srv;
+                    c
+                }
+                Err(e) => {
+                    turn.connected = Some(false);
+                    no_answer(&mut turn, jobs, &format!("{e:#}"));
+                    return turn;
+                }
+            }
+        }
+    };
+    let mut sets = cached;
+    if !want.is_empty() {
+        let read = target::decls::index_sets(&mut conn, &schema, &want);
+        match target::while_answering(&opts, kind, every, &metrics, read).await {
+            Ok(mut got) => {
+                Metrics::add(&metrics.index_catalog_reads, 1);
+                turn.read_at = Instant::now();
+                for tb in want {
+                    // A table the catalog did not answer for is an EMPTY set: "it carries no
+                    // indexes" is the answer the pass needs, not a reason to ask again.
+                    let set = got.remove(&tb).unwrap_or_default();
+                    turn.read.push((tb.clone(), set.clone()));
+                    sets.insert(tb, set);
+                }
+            }
+            Err(e) => {
+                // A server-side refusal answered the statement and leaves the session sound;
+                // anything else (a timeout, a dropped link) is not an answer.
+                if server_code(&e).is_some() {
+                    turn.conn = Some(conn);
+                }
+                no_answer(&mut turn, jobs, &format!("reading the index set: {e:#}"));
+                return turn;
+            }
+        }
+    }
+    let mut lost: Option<String> = None;
+    for job in jobs {
+        if let Some(why) = &lost {
+            turn.views.push((job, IdxResult::NoAnswer(why.clone())));
+            continue;
+        }
+        let Some(have) = sets.get(&job.name) else {
+            let why = format!(
+                "reading the index set: `{}` was not in the target's index set",
+                job.name
+            );
+            turn.views.push((job, IdxResult::NoAnswer(why)));
+            continue;
+        };
+        if !job.converge {
+            turn.views.push((job, IdxResult::Asked));
+            continue;
+        }
+        let extra = job.carry_wanted(kind);
+        let owed = target::decls::owed_online(
+            &job.name,
+            &job.layout,
+            &job.decls,
+            &job.naming,
+            have,
+            &turn.srv,
+            &extra,
+        );
+        let key_owed = matches!(owed.pk, target::decls::PkState::Rebuild { .. });
+        let covered = covered_keys(&t, &owed, &job.decls, &job.layout);
+        // A table the converge will send a statement to has its record written first, and only by
+        // an instance whose leadership gate is open (see the module note and `Engine::idx_fold`). One
+        // that gets no statement only has its record refreshed, and does not wait for that.
+        let (drops, adds, _, _) = target::decls::online_plan(
+            &job.name,
+            &job.name,
+            &job.layout,
+            &job.decls,
+            &turn.srv,
+            &job.naming,
+            &job.built,
+            have,
+            &extra,
+        );
+        let (ack, acked) = if drops.is_empty() && adds.is_empty() {
+            (None, None)
+        } else {
+            let (a, b) = oneshot::channel();
+            (Some(a), Some(b))
+        };
+        let _ = tx.send(IdxMsg::Owed {
+            t: t.clone(),
+            round: job.round,
+            def_id: job.def_id,
+            names: owed.names,
+            covered,
+            ack,
+        });
+        if let Some(acked) = acked {
+            if acked.await.is_err() {
+                let why = "the view's round ended, or the leadership gate closed, before its \
+                           pending record was written"
+                    .to_string();
+                turn.views.push((job, IdxResult::NoAnswer(why)));
+                continue;
+            }
+        }
+        let converge = target::decls::converge(
+            &mut conn,
+            &turn.srv,
+            &schema,
+            &job.name,
+            &job.name,
+            &job.layout,
+            &job.decls,
+            &metrics,
+            &job.naming,
+            &job.built,
+            have,
+            &extra,
+        );
+        let r = target::while_answering(&opts, kind, every, &metrics, converge).await;
+        if let Err(e) = &r {
+            if !target::decls::is_mdl_wait(e) && server_code(e).is_none() {
+                lost = Some(format!("{t}: {e:#}"));
+            }
+        }
+        turn.views.push((job, IdxResult::Converged { key_owed, r }));
+    }
+    if lost.is_none() {
+        turn.conn = Some(conn);
+    }
+    turn
+}
+
+impl Engine {
+    /// Whether a turn runs or a job waits for one: the loop polls [`Self::idx_tick`] only then.
+    pub(super) fn idx_busy(&self) -> bool {
+        !self.idx_tasks.is_empty() || !self.idx_queue.is_empty()
+    }
+
+    /// The loop's wake for the reconcile: the next poll while a turn is out, nothing otherwise (a
+    /// due view wakes the loop through `flush_deadline`, which starts its round).
+    pub(super) fn idx_wake(&self) -> Option<Instant> {
+        self.idx_busy().then_some(self.idx_poll_at)
+    }
+
+    /// The flush's call: fold what the turns reported, start the rounds that are due, and send the
+    /// queued jobs to their targets. Never waits for a target.
+    pub(super) async fn idx_service(&mut self) {
+        self.idx_fold().await;
+        self.idx_start().await;
+        self.idx_dispatch().await;
+    }
+
+    /// The loop's call while a turn is out, at most once per [`IDX_POLL`]: fold the reports and send
+    /// what waited for its target's turn to end. No pass over the slots.
+    pub(super) async fn idx_tick(&mut self) {
+        let now = Instant::now();
+        if now < self.idx_poll_at {
+            return;
+        }
+        self.idx_poll_at = now + IDX_POLL;
+        self.idx_fold().await;
+        self.idx_dispatch().await;
+    }
+
+    /// The slot whose round `round` of definition `def_id` is still in flight.
+    fn idx_round_slot(&self, def_id: u64, round: u64) -> Option<usize> {
+        self.slots.iter().position(|s| {
+            s.def_id == def_id && s.decl_round.as_ref().is_some_and(|r| r.id == round)
+        })
+    }
+
+    /// Starts the round of every live view whose pass is due and that nothing else owns right now
+    /// (a build, a replan, an upstream it waits for). EVERY such view comes through, whatever it
+    /// declares (owner, 2026-12-04: an empty declared set is not a case of its own): its turn reads
+    /// the table and says nothing when there is nothing to say.
+    async fn idx_start(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (idx, s) in self.slots.iter().enumerate() {
+            if s.decl_round.is_some()
+                || s.next.is_some()
+                || s.waiting.is_some()
+                || self.replan.contains_key(&s.def_id)
+            {
+                continue;
+            }
+            let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
+                continue;
+            };
+            if s.decl_due.is_some_and(|d| d <= now) {
+                due.push((
+                    idx,
+                    s.hash.clone(),
+                    l.targets.clone(),
+                    l.layout.clone(),
+                    l.plan.clone(),
+                ));
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        // The cache is kept to the views that exist: a dropped view's entry would sit there, and a
+        // name a new definition later takes would be answered from a set read for the old one.
+        let live: HashSet<&str> = self.slots.iter().map(|s| s.name.as_str()).collect();
+        self.idx_read
+            .retain(|(_, table), _| live.contains(table.as_str()));
+        for (idx, hash, targets, layout, plan) in due {
+            // Whether this start recorded a verdict the record did not already hold: a view with
+            // nothing to converge re-arms at once on one, and rides the grid otherwise.
+            let mut recorded = false;
+            // The statements the parse refused are recorded on every target first: they are not
+            // declarations of the view, so there is nothing of theirs to converge.
+            let parse = self.slots[idx].parse_refusals();
+            if !parse.is_empty() {
+                for t in &targets {
+                    recorded |= self.record_idx_failures(idx, t, parse.clone()).await;
+                }
+            }
+            self.save_idx_records(idx).await;
+            // The key the definition declares, resolved against the layout the view's tables were
+            // probed with (owner ruling of 2026-12-03). A declaration the layout refuses is recorded
+            // like an index the target refused, on every target, and is then NOT declared at all.
+            let mut layout = layout;
+            let (decl_pk, pk_refused) = self.slots[idx].plan_decl_pk(&layout);
+            layout.decl_pk = decl_pk;
+            if let Some(r) = pk_refused {
+                for t in &targets {
+                    recorded |= self.record_idx_failures(idx, t, vec![r.clone()]).await;
+                }
+            }
+            self.save_idx_records(idx).await;
+            let s = &self.slots[idx];
+            // Nothing for the turn to send: nothing declared, no key to rebuild, nothing the parse
+            // refused, nothing lazyview built here and nothing a rebuild left to carry. The turn
+            // still reads the table — the read is the witness that the pass looked, so "silent"
+            // means converged and never "skipped".
+            let converge = !(s.decls.is_empty()
+                && layout.decl_pk.is_none()
+                && s.decl_refused.is_empty()
+                && s.built.is_empty()
+                && s.carry.is_empty());
+            let name = s.name.clone();
+            let asked: Vec<String> = targets
+                .into_iter()
+                .filter(|t| self.targets.contains_key(t))
+                .collect();
+            self.idx_seq += 1;
+            let id = self.idx_seq;
+            for t in &asked {
+                let job = self.idx_job(idx, t, &name, &layout, converge, id);
+                self.idx_queue.entry(t.clone()).or_default().push(job);
+            }
+            let rd = Box::new(IdxRound {
+                id,
+                waiting: asked.iter().cloned().collect(),
+                targets: asked,
+                recorded,
+                converge,
+                hash,
+                plan,
+                errs: Vec::new(),
+                refused: Vec::new(),
+                waits: Vec::new(),
+                shadow: false,
+                pk_rebuild: false,
+                fulltext_shadow: false,
+                changed: false,
+            });
+            // Disarmed while the round runs: whatever arms it meanwhile (a declaration change, a
+            // swap) is honoured when the round ends ([`Self::idx_finish`]).
+            self.slots[idx].decl_due = None;
+            if rd.waiting.is_empty() {
+                self.idx_finish(idx, rd).await;
+            } else {
+                self.slots[idx].decl_round = Some(rd);
+            }
+        }
+    }
+
+    /// Sends each target whose turn is not running the jobs queued for it, as ONE turn. Not while
+    /// the leadership gate holds writes: an instance that cannot prove its lock sends no DDL (the
+    /// jobs wait, and the next call after the gate opens sends them).
+    async fn idx_dispatch(&mut self) {
+        if self.idx_queue.is_empty() || self.leader_holds_writes() {
+            return;
+        }
+        if self.idx_tasks.is_empty() {
+            // No turn is out, so no read older than a forget can come back.
+            self.idx_forgot.clear();
+        }
+        let free: Vec<String> = self
+            .idx_queue
+            .keys()
+            .filter(|t| !self.idx_tasks.contains_key(*t))
+            .cloned()
+            .collect();
+        for t in free {
+            let jobs: Vec<IdxJob> = self
+                .idx_queue
+                .remove(&t)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|j| self.idx_round_slot(j.def_id, j.round).is_some())
+                .collect();
+            if jobs.is_empty() {
+                continue;
+            }
+            let Some(tg) = self.targets.get_mut(&t) else {
+                continue;
+            };
+            // The connect backoff of the pass's own connection: a target that refused its last
+            // connect is not dialled again before its time, and its views get no answer now.
+            if tg.ddl_conn.is_none() {
+                if let Some(at) = tg.ddl_retry_at.filter(|at| *at > Instant::now()) {
+                    let why = format!(
+                        "target {t} is unreachable for the declared index pass (next connection \
+                         attempt in {:.1}s)",
+                        (at - Instant::now()).as_secs_f64()
+                    );
+                    let srv = tg.srv.clone();
+                    let views = jobs
+                        .into_iter()
+                        .map(|j| (j, IdxResult::NoAnswer(why.clone())))
+                        .collect();
+                    let turn = IdxTurn {
+                        t: t.clone(),
+                        conn: None,
+                        srv,
+                        connected: None,
+                        read: Vec::new(),
+                        read_at: Instant::now(),
+                        gen: self.idx_gen,
+                        views,
+                    };
+                    self.idx_fold_turn(turn).await;
+                    continue;
+                }
+            }
+            let conn = tg.ddl_conn.take();
+            let (kind, opts, schema, srv) =
+                (tg.kind, tg.opts.clone(), tg.schema.clone(), tg.srv.clone());
+            let mut cached: HashMap<String, Vec<Actual>> = HashMap::new();
+            let mut want: Vec<String> = Vec::new();
+            for j in &jobs {
+                if cached.contains_key(&j.name) || want.contains(&j.name) {
+                    continue;
+                }
+                match self.idx_read.get(&(t.clone(), j.name.clone())) {
+                    Some((at, set)) if at.elapsed() < Self::IDX_READ_TTL => {
+                        cached.insert(j.name.clone(), set.clone());
+                    }
+                    _ => want.push(j.name.clone()),
+                }
+            }
+            let keys: Vec<(u64, u64)> = jobs.iter().map(|j| (j.def_id, j.round)).collect();
+            let inp = TurnIn {
+                t: t.clone(),
+                kind,
+                opts,
+                schema,
+                srv,
+                lock_wait_s: self.cfg.lock_wait_s,
+                every: self.cfg.target_timeout,
+                metrics: self.metrics.clone(),
+                conn,
+                cached,
+                want,
+                gen: self.idx_gen,
+                jobs,
+            };
+            let tx = self.idx_tx.clone();
+            let h = tokio::spawn(async move {
+                let turn = idx_turn(inp, &tx).await;
+                let _ = tx.send(IdxMsg::Done(Box::new(turn)));
+            });
+            self.idx_tasks.insert(t, (h, keys));
+        }
+        self.idx_poll_at = Instant::now() + IDX_POLL;
+    }
+
+    /// Folds every report that arrived. A turn sends its report and only then ends, so a handle seen
+    /// finished BEFORE the drain whose report the drain did not bring ended without one (it
+    /// panicked): its views get no answer, and the target is free again.
+    async fn idx_fold(&mut self) {
+        let ended: Vec<String> = self
+            .idx_tasks
+            .iter()
+            .filter(|(_, (h, _))| h.is_finished())
+            .map(|(t, _)| t.clone())
+            .collect();
+        while let Ok(m) = self.idx_rx.try_recv() {
+            match m {
+                IdxMsg::Owed {
+                    t,
+                    round,
+                    def_id,
+                    names,
+                    covered,
+                    ack,
+                } => {
+                    // A round that is gone drops `ack`: its turn sends nothing for that view.
+                    let Some(idx) = self.idx_round_slot(def_id, round) else {
+                        continue;
+                    };
+                    self.set_decl_owed(idx, &t, &names).await;
+                    let name = self.slots[idx].name.clone();
+                    self.seat_covered(idx, &name, &t, covered);
+                    // No statement from an instance that cannot prove its lock (A-06): a closed
+                    // gate drops `ack`, and the turn sends nothing for this view.
+                    if let Some(ack) = ack.filter(|_| !self.leader_holds_writes()) {
+                        let _ = ack.send(());
+                    }
+                }
+                IdxMsg::Done(turn) => self.idx_fold_turn(*turn).await,
+            }
+        }
+        for t in ended {
+            let Some((_, keys)) = self.idx_tasks.remove(&t) else {
+                continue;
+            };
+            for (def_id, round) in keys {
+                let why = "the turn ended without a report".to_string();
+                self.idx_fold_view(&t, def_id, round, None, IdxResult::NoAnswer(why))
+                    .await;
+            }
+        }
+    }
+
+    /// Folds one finished turn: the connection goes back to its target, the reads into the period's
+    /// cache, and each view's answer into its round.
+    async fn idx_fold_turn(&mut self, turn: IdxTurn) {
+        let IdxTurn {
+            t,
+            conn,
+            srv,
+            connected,
+            read,
+            read_at,
+            gen,
+            views,
+        } = turn;
+        self.idx_tasks.remove(&t);
+        if let Some(tg) = self.targets.get_mut(&t) {
+            match connected {
+                Some(true) => {
+                    // Same DSN, same server: the answer `Engine::target_conn` records too.
+                    tg.srv = srv;
+                    tg.ddl_failures = 0;
+                    tg.ddl_retry_at = None;
+                }
+                Some(false) => {
+                    tg.ddl_failures += 1;
+                    tg.ddl_retry_at = Some(Instant::now() + connect_retry_delay(tg.ddl_failures));
+                }
+                None => {}
+            }
+            tg.ddl_conn = conn;
+        }
+        for (tb, set) in read {
+            let k = (t.clone(), tb);
+            if self.idx_forgot.get(&k).is_none_or(|g| *g <= gen) {
+                self.idx_read.insert(k, (read_at, set));
+            }
+        }
+        for (job, res) in views {
+            let (def_id, round) = (job.def_id, job.round);
+            self.idx_fold_view(&t, def_id, round, Some(job), res).await;
+        }
+    }
+
+    /// Folds one target's answer for one view into the view's round, and ends the round when it was
+    /// the last target the round waited for.
+    async fn idx_fold_view(
+        &mut self,
+        t: &str,
+        def_id: u64,
+        round: u64,
+        job: Option<IdxJob>,
+        res: IdxResult,
+    ) {
+        let Some(idx) = self.idx_round_slot(def_id, round) else {
+            return;
+        };
+        let Some(mut rd) = self.slots[idx].decl_round.take() else {
+            return;
+        };
+        match (res, job) {
+            (IdxResult::Asked, _) => {}
+            (IdxResult::NoAnswer(why), _) => rd.errs.push((t.to_string(), why)),
+            (IdxResult::Converged { key_owed, r }, Some(job)) => match r {
+                Ok((outcome, refused)) => {
+                    self.fold_converged(idx, t, &job, outcome, &refused).await;
+                    // The one rebuild this pass can plan for a key (a key change is always a
+                    // rebuild), tracked beside the FULLTEXT that reaches the same path so the line
+                    // at the end says which.
+                    rd.pk_rebuild |= key_owed;
+                    if !refused.is_empty() {
+                        rd.refused.push((t.to_string(), refused));
+                    }
+                    match outcome {
+                        Outcome::Shadow => {
+                            rd.shadow = true;
+                            if !key_owed {
+                                rd.fulltext_shadow = true;
+                            }
+                        }
+                        Outcome::Changed => {
+                            info!(view = %job.name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
+                            rd.changed = true;
+                            // A write a declared UNIQUE refused is retried now that the index is
+                            // gone (`declared_collision`): its lag entry waited for this pass.
+                            if let Some(g) =
+                                self.slots[idx].live.as_mut().and_then(|l| l.lag.get_mut(t))
+                            {
+                                g.retry_at = Instant::now();
+                            }
+                            // The table carries the declared set now: the pass owes it nothing.
+                            self.set_decl_owed(idx, t, &[]).await;
+                        }
+                        Outcome::Current => {
+                            // Nothing was owed: an old record of this target is cleared.
+                            self.set_decl_owed(idx, t, &[]).await;
+                        }
+                    }
+                }
+                Err(e) if target::decls::is_mdl_wait(&e) => {
+                    debug!(view = %job.name, target = %t, "declared index reconcile waits on a metadata lock: {e:#}");
+                    rd.waits.push(t.to_string());
+                }
+                Err(e) => rd.errs.push((t.to_string(), format!("{t}: {e:#}"))),
+            },
+            (IdxResult::Converged { .. }, None) => {
+                rd.errs
+                    .push((t.to_string(), "the turn lost its job".to_string()));
+            }
+        }
+        rd.waiting.remove(t);
+        if rd.waiting.is_empty() {
+            self.idx_finish(idx, rd).await;
+        } else {
+            self.slots[idx].decl_round = Some(rd);
+        }
+    }
+
+    /// Ends one view's round with the verdicts of the pass: refusals recorded once and forgotten, a
+    /// target with no answer retried on a backoff, a metadata lock parked briefly, the row back to
+    /// `ready` once the declared set is served, and the one rebuild planned for what only a rebuild
+    /// can serve.
+    async fn idx_finish(&mut self, idx: usize, rd: Box<IdxRound>) {
+        let IdxRound {
+            targets,
+            recorded: started_new,
+            converge,
+            hash,
+            plan,
+            errs,
+            refused,
+            waits,
+            shadow,
+            pk_rebuild,
+            fulltext_shadow,
+            changed,
+            ..
+        } = *rd;
+        // Armed while the round ran (a declaration change, a swap): the earlier of the two wins. A
+        // round re-armed that way also answered for what the view WAS when it started, so it never
+        // clears `decl_pending` — a reload that set it mid-round owes the next round that flag.
+        let armed = self.slots[idx].decl_due;
+        let current = armed.is_none();
+        let rearm = |s: &mut Slot, due: Instant| {
+            s.decl_due = Some(armed.map_or(due, |a| a.min(due)));
+        };
+        if !converge {
+            // Silent because converged: nothing was sent, nothing is said — not even about a target
+            // that did not answer, since a view that declares nothing has nothing to retry. It rides
+            // the grid, so a hand-dropped index is still noticed within one period.
+            let due = if started_new {
+                Instant::now()
+            } else {
+                self.idx_next_due(Instant::now() + RECHECK)
+            };
+            let s = &mut self.slots[idx];
+            rearm(s, due);
+            if current {
+                s.decl_pending = false;
+            }
+            return;
+        }
+        let (def_id, name) = (self.slots[idx].def_id, self.slots[idx].name.clone());
+        // `recorded` is a NEW verdict, not an answer: a declaration the target refuses every pass is
+        // one ERROR and one record (#469), and pinning the next pass to `now` because the target said
+        // the same thing again is a pass that never rests.
+        let mut recorded = false;
+        for (t, no) in refused {
+            recorded |= self.record_idx_failures(idx, &t, no).await;
+        }
+        if !errs.is_empty() {
+            // No answer is not a verdict: the pass is retried with a backoff, and the view's row is
+            // left as it is (an index never puts its view in `error`).
+            let n = self.slots[idx].decl_fails.saturating_add(1);
+            self.slots[idx].decl_fails = n;
+            let p = supervisor::Policy::STATEMENTS;
+            let d = supervisor::backoff(n, p.base, p.cap, p.jitter).max(MDL_PARK);
+            rearm(&mut self.slots[idx], Instant::now() + d);
+            for (t, msg) in &errs {
+                warn!(view = %name, target = %t, attempt = n, "declared index reconcile got no answer, retrying in {d:?}: {msg}");
+            }
+            return;
+        }
+        self.slots[idx].decl_fails = 0;
+        // A verdict recorded just now re-arms the pass at once; a metadata lock is retried
+        // promptly; anything else waits for the next period, on the engine's grid.
+        let due = if recorded {
+            Instant::now()
+        } else if waits.is_empty() {
+            self.idx_next_due(Instant::now() + RECHECK)
+        } else {
+            Instant::now() + MDL_PARK
+        };
+        rearm(&mut self.slots[idx], due);
+        // A build, a replan or an upstream took the view while the round ran: that path owns its
+        // row now and arms the pass again when it is done (the swap does).
+        let s = &self.slots[idx];
+        if s.next.is_some()
+            || s.waiting.is_some()
+            || self.replan.contains_key(&def_id)
+            || s.live.as_ref().is_none_or(|l| l.frozen)
+        {
+            return;
+        }
+        // The row goes back to `ready` when the pass found nothing more to do. It never left `ready`
+        // *because of* an index (#278 PR-4, #469); a target parked on a metadata lock is not
+        // converged, so the flag stays up for the attempt that really converges the set.
+        let owed = self.slots[idx].decl_pending || changed;
+        if owed {
+            if waits.is_empty() && current {
+                self.slots[idx].decl_pending = false;
+            }
+            for t in &targets {
+                if !waits.iter().any(|w| w == t) {
+                    self.set_state(&name, t, def_id, &hash, Some(plan.as_ref()), "ready", None)
+                        .await;
+                }
+            }
+        }
+        if shadow {
+            // Named honestly, because the two reasons are different promises: a FULLTEXT is a kind
+            // the family has no online statement for, a key is a change the owner's ruling of
+            // 2026-12-03 sends to a rebuild on every family.
+            let what = match (pk_rebuild, fulltext_shadow) {
+                (true, true) => {
+                    "the PRIMARY KEY the definition declares and a declared FULLTEXT index"
+                }
+                (true, false) => "the PRIMARY KEY the definition declares",
+                (false, true) => "a declared FULLTEXT index this family will not build online",
+                (false, false) => "a declared index",
+            };
+            info!(view = %name, "{what} cannot be served online; planning the one rebuild that applies it");
+            self.schedule_replan(def_id, false, false);
+        }
+    }
+}

@@ -1,13 +1,28 @@
-//! #278 — the declared index set of a managed view table (owner rulings D1, D6, D7, D9).
+//! #278 — the index set of a managed view table (owner rulings D1, D6, D7, D9; the three kinds of
+//! index and what each one owes lazyview, owner rulings of 2026-12-04).
 //!
-//! A view may declare secondary indexes as free-standing follow-up statements
-//! (`CREATE [UNIQUE|FULLTEXT] INDEX name ON <view> (cols)`, parsed in
-//! [`crate::analyze::decls`]). The statements are a *desired state*, never a command: the engine
-//! converges the table's index set to `E ∪ declared` — `E` being its own keys
-//! (`PRIMARY`/`_lv_unit`/`_lv_row`/`_lv_a<k>`/`_lv_p<k>`, which no reconcile may touch, H6) — on
-//! every pass, so a declaration added later, an index the operator dropped by hand, a hand-made
-//! extra and a same-name-different-columns declaration all end in the same place (D9: there is no
-//! report-only category).
+//! A view's table carries three kinds of index, and only the first two are lazyview's:
+//!
+//! 1. **engine indexes** — the keys that keep the view up to date: `PRIMARY` / `{table}_pkey`,
+//!    `_lv_row`, `_lv_unit`, `_lv_a<k>`, `_lv_p<k>` ([`is_engine_key`]). Created with the table,
+//!    kept on every path, never dropped, never reported.
+//! 2. **declared indexes** — the follow-up statements of the definition
+//!    (`CREATE [UNIQUE|FULLTEXT] INDEX name ON <view> (cols)` or `ALTER TABLE … ADD …`, parsed in
+//!    [`crate::analyze::decls`]). They are a *desired state*, never a command: lazyview creates
+//!    them, changes them and drops them to match the definition. Which ones it built is its own
+//!    record ([`crate::stats::BuiltIndex`]), kept per view and target beside the failed and the
+//!    pending record.
+//! 3. **hand-made indexes** — anything else on the table: added by a user or a tool, not declared.
+//!    NORMAL. lazyview leaves them alone: never dropped, never logged, never an error. Its only
+//!    service to them is to carry one over a rebuild ([`HandMade`]), because a rebuild swaps in a
+//!    NEW table and an index the operator put on the old one would otherwise vanish with it.
+//!
+//! So the online pass converges a table to `E ∪ declared` and does not touch anything else: a
+//! declaration added later, an index of kind 2 the operator dropped by hand, and a
+//! same-name-different-columns declaration all end in the same place; a hand-made extra ends in
+//! no place at all — it stays. To tell kind 2 from kind 3 the pass asks the record, never the
+//! shape: an index lazyview built and that the definition no longer declares is kind 2 (drop),
+//! anything else that is not an engine key is kind 3 (leave).
 //!
 //! Two seams apply the same plan:
 //!
@@ -133,6 +148,108 @@ pub(crate) fn is_engine_key(table: &str, name: &str) -> bool {
     name == "PRIMARY"
         || name.contains("_lv_")
         || name.eq_ignore_ascii_case(&format!("{table}_pkey"))
+}
+
+/// One **hand-made** index of a view's table (kind 3 of the module header): the table carries it,
+/// lazyview never built it from a declaration and it is not one of the engine's own keys.
+///
+/// Hand-made indexes are NORMAL (owner, 2026-12-04: "no user indexes is ok and normal", "handmade
+/// index is normal"): no reconcile drops one, no pass logs one, none is ever an error. The ONE thing
+/// lazyview does for them is to carry one over a REBUILD — the swap puts a NEW table in place, and
+/// an index the operator made on the old one would otherwise vanish with it ("automagically
+/// reconsile"). Carrying means reading them off the old table ([`hand_made`]) and creating the same
+/// index on the new one; an index that cannot be re-created (its column is gone, a kind lazyview
+/// does not render) is the ONE ERROR line the owner's ruling of 2026-12-04 allows, and the swap goes
+/// on without it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HandMade {
+    /// The name on the table — the name the carried index keeps on the new table.
+    pub(crate) name: String,
+    /// The indexed columns, in key order.
+    pub(crate) cols: Vec<String>,
+    /// The prefix length of each column as the index stores it (MySQL's `SUB_PART`), `None` = the
+    /// whole column. Only the MySQL family has these: PostgreSQL builds no prefixed index.
+    pub(crate) parts: Vec<Option<u64>>,
+    pub(crate) unique: bool,
+    pub(crate) fulltext: bool,
+    /// `Some(reason)`: this index cannot be re-created from what the catalog says about it — an index
+    /// kind lazyview does not render (SPATIAL, a GIN), an expression column, a partial index. It is
+    /// the `why` of the ONE ERROR line; `None` means [`HandMade::wanted`] can render it.
+    pub(crate) why: Option<String>,
+}
+
+impl HandMade {
+    /// The `Wanted` shape the apply of a shadow or a live table sends for this index, `None` when it
+    /// cannot be re-created ([`HandMade::why`]). The key is rendered exactly as the catalog reported
+    /// it — quoted for the family, prefix included where the index stores one — because a carried
+    /// index has to be the SAME index, not a shape lazyview chose. `stmts` stays empty: this is not a
+    /// declaration, so it has no statement to fingerprint and nothing of it is ever recorded failed.
+    pub(crate) fn wanted(&self, kind: Kind) -> Option<Wanted> {
+        if self.why.is_some() {
+            return None;
+        }
+        let parts = self
+            .cols
+            .iter()
+            .enumerate()
+            // One entry per column, and a missing entry means the whole column: PostgreSQL's read
+            // renders no prefixed index at all and leaves the list empty. Zip would stop at the
+            // shorter side and render `CREATE INDEX … ()`, which the server answers as a syntax
+            // error — recorded as a declaration's refusal, so the index was simply not there.
+            .map(|(i, c)| match self.parts.get(i).copied().flatten() {
+                Some(n) => format!("{}({n})", super::quote_ident(kind, c)),
+                None => super::quote_ident(kind, c),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(Wanted {
+            name: self.name.clone(),
+            declared: self.name.clone(),
+            stmts: Vec::new(),
+            cols: self.cols.clone(),
+            parts,
+            unique: self.unique,
+            fulltext: self.fulltext,
+        })
+    }
+
+    /// The persisted form of this index, for `_lazyview_state.carry_indexes`
+    /// ([`crate::meta::set_carry_indexes`]) — the only copy of an operator's key once the table the
+    /// rebuild replaced is dropped. `None` for an index that cannot be re-created: an engine that
+    /// comes back must not be handed a shape it would refuse again at every start, and the ERROR for
+    /// that index was written by the build that read it.
+    pub(crate) fn carried(&self, target: &str) -> Option<crate::stats::CarryIndex> {
+        if self.why.is_some() || self.cols.is_empty() {
+            return None;
+        }
+        Some(crate::stats::CarryIndex {
+            target: target.to_string(),
+            index: self.name.clone(),
+            columns: self.cols.clone(),
+            // One entry per column, always: `wanted` reads a missing entry as the whole column, and
+            // the record is the same rule, so a shorter list would mean something else to the reader
+            // that finds it after a restart.
+            parts: (0..self.cols.len())
+                .map(|i| self.parts.get(i).copied().flatten())
+                .collect(),
+            unique: self.unique,
+            fulltext: self.fulltext,
+        })
+    }
+
+    /// The index a persisted [`crate::stats::CarryIndex`] describes. `why` is `None`: only a
+    /// renderable index was ever written ([`HandMade::carried`]), and `parts` is one entry per column
+    /// by that same rule.
+    pub(crate) fn from_carried(c: &crate::stats::CarryIndex) -> Self {
+        Self {
+            name: c.index.clone(),
+            cols: c.columns.clone(),
+            parts: c.parts.clone(),
+            unique: c.unique,
+            fulltext: c.fulltext,
+            why: None,
+        }
+    }
 }
 
 /// The columns of `layout` a user statement may index: the projection, not the hidden
@@ -834,12 +951,21 @@ fn declared_length(column_type: &str) -> Option<u64> {
 /// serve it by the shadow path, never by a write-blocking `ALTER`).
 ///
 /// `table` is the table whose index set `have` reports, and it is what decides an engine key
-/// ([`is_engine_key`]): everything else in `have` belongs to the user and is reconciled against
-/// `want` — kept while it matches, dropped when it does not.
+/// ([`is_engine_key`]). Everything else in `have` is either kind 2 or kind 3, and the line between
+/// them is `built` — the names lazyview created on this target from a declaration (its record, see
+/// [`crate::stats::BuiltIndex`]), never a shape:
+///
+/// * a name the definition still declares owns its name: right shape ⇒ nothing, wrong shape ⇒
+///   dropped and re-created (D7 — one name means one index);
+/// * a name lazyview built that the definition no longer declares is kind 2: the declaration is
+///   gone, so the index it built goes with it;
+/// * anything else is a **hand-made** index (kind 3): left exactly as it is. Not dropped, not
+///   logged, not an error (owner, 2026-12-04: "handmade index is normal").
 pub(crate) fn plan_changes(
     table: &str,
     want: &[Wanted],
     have: &[Actual],
+    built: &[String],
     online: bool,
     srv: &ServerInfo,
 ) -> (Vec<String>, Vec<Wanted>, bool) {
@@ -855,7 +981,14 @@ pub(crate) fn plan_changes(
             // Same name, right shape, valid: nothing to do (E2: a repeated pass re-applies
             // nothing). Anything else under this name is dropped and re-created (D7).
             Some(w) if h.matches(w) => {}
-            Some(_) | None => drops.push(h.name.clone()),
+            // The declaration owns the name it declares, whoever put the shape there.
+            Some(_) => drops.push(h.name.clone()),
+            // Not declared: lazyview's own only when its record says so (kind 2, and the
+            // declaration that built it is gone); otherwise the operator's (kind 3, leave).
+            None if built.iter().any(|b| b.eq_ignore_ascii_case(&h.name)) => {
+                drops.push(h.name.clone())
+            }
+            None => {}
         }
     }
     for w in want {
@@ -953,16 +1086,249 @@ pub(crate) async fn mysql_index_set(
     schema: &str,
     table: &str,
 ) -> Result<Vec<Actual>> {
-    let rows: Vec<(String, Option<String>, i64, String, i64)> = conn
+    Ok(mysql_index_sets(conn, schema, &[table.to_string()])
+        .await?
+        .remove(table)
+        .unwrap_or_default())
+}
+
+/// The index sets of SEVERAL tables of one schema in ONE read — the shape the periodic reconcile
+/// of a target needs (owner, 2026-12-04: "once per index set per table per cycle" is one catalog
+/// round trip for the whole target, not one per view). Keyed by `table`, exactly as asked: a table
+/// the server does not report is simply absent, which the caller reads as "its table is not there".
+pub(crate) async fn mysql_index_sets(
+    conn: &mut mysql_async::Conn,
+    schema: &str,
+    tables: &[String],
+) -> Result<std::collections::HashMap<String, Vec<Actual>>> {
+    if tables.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut sql = String::from(
+        "SELECT CAST(TABLE_NAME AS CHAR), CAST(INDEX_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
+                CAST(NON_UNIQUE AS SIGNED), CAST(INDEX_TYPE AS CHAR), CAST(SEQ_IN_INDEX AS SIGNED) \
+         FROM information_schema.STATISTICS \
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (",
+    );
+    let mut params: Vec<mysql_async::Value> = vec![schema.into()];
+    for (i, t) in tables.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('?');
+        params.push(t.as_str().into());
+    }
+    sql.push_str(") ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX");
+    let rows: Vec<(String, String, Option<String>, i64, String, i64)> = conn
+        .exec(sql, mysql_async::Params::Positional(params))
+        .await?;
+    let mut out: std::collections::HashMap<String, Vec<Actual>> = Default::default();
+    for t in tables {
+        // Bucketed by the name as the CALLER spells it: the server's case may differ from ours
+        // (`lower_case_table_names`), and the caller looks its own name up.
+        let keep = t.clone();
+        out.insert(keep.clone(), Vec::new());
+        let mine: Vec<(String, Option<String>, i64, String, i64)> = rows
+            .iter()
+            .filter(|(tb, _, _, _, _, _)| tb.eq_ignore_ascii_case(&keep))
+            .map(|(_, n, c, u, k, s)| (n.clone(), c.clone(), *u, k.clone(), *s))
+            .collect();
+        if !mine.is_empty() {
+            out.insert(keep, group(mine));
+        }
+    }
+    Ok(out)
+}
+
+/// The **hand-made** indexes (kind 3) of `schema`.`table`: every index the table carries that is
+/// neither one of the engine's own keys nor one lazyview built from a declaration (`built`).
+///
+/// This is the read that makes a rebuild carry them over, so it reads what re-CREATING an index
+/// needs: the prefix lengths MySQL stores (`SUB_PART`) and the index's kind. Anything lazyview
+/// cannot render back as the same index comes with `why` already set — a kind it does not issue
+/// (SPATIAL, HASH), an expression index (a NULL `COLUMN_NAME`) — and anything whose column the new
+/// table will not have gets its `why` from the caller, which knows the new layout.
+pub(crate) async fn mysql_hand_made(
+    conn: &mut mysql_async::Conn,
+    schema: &str,
+    table: &str,
+    built: &[String],
+    cols: &[String],
+) -> Result<Vec<HandMade>> {
+    let stats: Vec<(String, Option<String>, i64, String, Option<i64>)> = conn
         .exec(
             "SELECT CAST(INDEX_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
-                    CAST(NON_UNIQUE AS SIGNED), CAST(INDEX_TYPE AS CHAR), CAST(SEQ_IN_INDEX AS SIGNED) \
+                    CAST(NON_UNIQUE AS SIGNED), CAST(INDEX_TYPE AS CHAR), CAST(SUB_PART AS SIGNED) \
              FROM information_schema.STATISTICS \
              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX",
             (schema, table),
         )
         .await?;
-    Ok(group(rows))
+    Ok(fold_hand_made(
+        fold_statistics_rows(table, stats, built),
+        cols,
+    ))
+}
+
+/// Folds the `information_schema.STATISTICS` rows of one table (one row per key part) into the
+/// indexes a rebuild has to re-create, dropping the engine's own keys and what lazyview built.
+///
+/// **`parts` holds exactly one entry per column**, `None` = the whole column: `SUB_PART` is NULL for
+/// a whole column, so collecting it with `into_iter()` yields *no* entry and the key of the first
+/// index of a table rendered empty — `CREATE INDEX \`hm_total\` ON … ()`, which the server answers as
+/// a syntax error and `mysql_apply` records as a declaration's refusal, so the carried index was
+/// missing from the new table with a record of it and no line about it (measured on
+/// `idx_a_rebuild_names_the_hand_made_index_it_cannot_carry_once`). A NULL `COLUMN_NAME` is an
+/// expression part: it sets [`CarryRow::expr`], which refuses the index WHOLE — including the mixed
+/// shape `((a+b), c)` that MySQL 8.0.13+ really does store, where the columns left over would render
+/// a narrower index under the operator's name.
+fn fold_statistics_rows(
+    table: &str,
+    stats: Vec<(String, Option<String>, i64, String, Option<i64>)>,
+    built: &[String],
+) -> Vec<CarryRow> {
+    let mut rows: Vec<CarryRow> = Vec::new();
+    for (name, col, non_unique, kind, part) in stats {
+        if is_engine_key(table, &name) || built.iter().any(|b| b.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let fulltext = kind.eq_ignore_ascii_case("FULLTEXT");
+        let part = part.map(|p| p as u64);
+        match rows.iter_mut().find(|r| r.name == name) {
+            Some(r) => {
+                // A NULL `COLUMN_NAME` on a LATER row is the shape MySQL 8.0.13+ allows as
+                // `((a+b), c)`: the index mixes an expression with columns. It must be refused as a
+                // whole, because the only key `HandMade` can render is its column list — carrying
+                // such an index over would put a NARROWER index on the new table under the same name,
+                // which is the loss this fold exists to prevent.
+                r.expr |= col.is_none();
+                if let Some(c) = col {
+                    r.cols.push(c);
+                    r.parts.push(part);
+                }
+                r.unique &= non_unique == 0;
+                r.fulltext |= fulltext;
+            }
+            None => {
+                let expr = col.is_none();
+                let cols: Vec<String> = col.into_iter().collect();
+                rows.push(CarryRow {
+                    parts: cols.iter().map(|_| part).collect(),
+                    expr,
+                    cols,
+                    name: name.clone(),
+                    unique: non_unique == 0,
+                    btree: kind.eq_ignore_ascii_case("BTREE") || fulltext,
+                    fulltext,
+                    kind,
+                    why: None,
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// One index of a table's catalog, folded to what re-CREATING it needs. The MySQL family folds one
+/// `STATISTICS` row per key part into it; PostgreSQL, whose catalog reports an index whole, fills
+/// `why` itself for the shapes only it has (a partial or an INVALID index).
+#[derive(Debug)]
+pub(crate) struct CarryRow {
+    pub(crate) name: String,
+    pub(crate) cols: Vec<String>,
+    /// The prefix length of each column as the index stores it (MySQL's `SUB_PART`), `None` = whole.
+    pub(crate) parts: Vec<Option<u64>>,
+    /// One of the index's key parts was an EXPRESSION (`COLUMN_NAME IS NULL`), so the index is not a
+    /// key over columns at all — not even for the parts that are: `((a+b), c)` carries as `(c)`,
+    /// which is a different index under the same name. Refused whole, like the pure expression case.
+    pub(crate) expr: bool,
+    pub(crate) unique: bool,
+    /// Whether the access method is one lazyview renders back as itself: MySQL's `BTREE`/`FULLTEXT`,
+    /// PostgreSQL's `btree`.
+    pub(crate) btree: bool,
+    pub(crate) fulltext: bool,
+    /// The catalog's own name for the access method, for the one ERROR line.
+    pub(crate) kind: String,
+    /// What the catalog already knows makes this index impossible to re-create (a partial index, an
+    /// INVALID one): the text of that line, carried to [`fold_hand_made`] untouched.
+    pub(crate) why: Option<String>,
+}
+
+/// Decides what the catalog's rows mean for the rebuild: an index whose kind lazyview does not
+/// render, one over an expression rather than a column, and one whose column the new table (`cols`)
+/// does not carry each come back with `why` — the text of the single ERROR line the owner's ruling
+/// of 2026-12-04 allows — and everything else comes back ready to re-create. Shared by both
+/// families, so what "the same index again" means is one rule, not two.
+pub(crate) fn fold_hand_made(rows: Vec<CarryRow>, cols: &[String]) -> Vec<HandMade> {
+    let mut out: Vec<HandMade> = Vec::with_capacity(rows.len());
+    for r in rows {
+        let mut h = HandMade {
+            name: r.name,
+            cols: r.cols,
+            parts: r.parts,
+            unique: r.unique,
+            fulltext: r.fulltext,
+            why: r.why,
+        };
+        if h.why.is_none() && !r.btree {
+            h.why = Some(format!("{} index", r.kind));
+        }
+        if h.why.is_none() && (r.expr || h.cols.is_empty()) {
+            // The pure expression index (`(a+b)`) has no columns at all; the mixed one (`((a+b), c)`)
+            // has some, and rendering those would hand the new table a NARROWER index under the
+            // operator's name. Both are refused, the same words, the same ONE ERROR line — which is
+            // also what makes the two families agree: PostgreSQL's catalog reports an expression part
+            // as a `0` in `indkey` and refuses the index whole.
+            h.why = Some("an index over an expression, not a column".to_string());
+        }
+        // A column the new table does not have: the one ERROR line names it.
+        if h.why.is_none() {
+            if let Some(c) = h
+                .cols
+                .iter()
+                .find(|c| !cols.iter().any(|x| x.eq_ignore_ascii_case(c)))
+            {
+                h.why = Some(format!("column `{c}` does not exist"));
+            }
+        }
+        out.push(h);
+    }
+    out
+}
+
+/// The index sets of SEVERAL tables of one target in ONE catalog read — the dispatch of
+/// [`mysql_index_sets`] and `Postgres::index_sets`, so a caller that holds a [`Conn`] does not have
+/// to know the family it holds. This is the read of the periodic reconcile (owner, 2026-12-04: one
+/// per target per recheck period, whatever number of views that target holds).
+pub(crate) async fn index_sets(
+    conn: &mut Conn,
+    schema: &str,
+    tables: &[String],
+) -> Result<std::collections::HashMap<String, Vec<Actual>>> {
+    match conn {
+        Conn::Mysql(c) => mysql_index_sets(c, schema, tables).await,
+        Conn::Postgres(c) => c.index_sets(schema, tables).await,
+    }
+}
+
+/// The **hand-made** indexes (kind 3) of one table, whatever family holds it — the dispatch of
+/// [`mysql_hand_made`] and `Postgres::hand_made`, and the read a rebuild makes of the table it is
+/// about to replace so that it can carry them onto the new one.
+///
+/// `cols` are the columns the NEW table will have (its layout): an index over a column the new table
+/// does not carry comes back with `why` naming that column, which is the ONE ERROR line the owner's
+/// ruling of 2026-12-04 allows — the view, the swap and every other index go on without it.
+pub(crate) async fn hand_made(
+    conn: &mut Conn,
+    schema: &str,
+    table: &str,
+    built: &[String],
+    cols: &[String],
+) -> Result<Vec<HandMade>> {
+    match conn {
+        Conn::Mysql(c) => mysql_hand_made(c, schema, table, built, cols).await,
+        Conn::Postgres(c) => c.hand_made(schema, table, built, cols).await,
+    }
 }
 
 /// Rows of `STATISTICS` grouped into the compared shape (also what `pg_index` is folded into).
@@ -1217,14 +1583,18 @@ pub(crate) enum Outcome {
     Shadow,
 }
 
-/// The declared half of the resume check (#278, E6 / H5): `true` when the table's index set is
-/// exactly the engine's own keys plus `decls` — nothing hand-made, nothing mismatched — and the
-/// table's own key is the one the view declares (a key with the same columns in another order is a
-/// different key, and only a rebuild puts the declared one on it). A `false` answer sends the view to
-/// the build path, because a table carrying an index lazyview did not create is not "the same table"
-/// and a rebuild is the only honest way to serve it. A declaration the target cannot take is not a
-/// mismatch here either: it is refused alone and recorded by the pass that converges the table (see
-/// [`Refusal`]), so an `Err` is only the reads of the table's own index set failing.
+/// The declared half of the resume check (#278, E6 / H5) under the three-kind model: `true` when the
+/// table's own key is the one the view declares and every declaration the view makes is servable
+/// online. A hand-made index (kind 3) is not an answer here at all: it is NORMAL, it does not make
+/// the table "not the same table", and a rebuild would throw the operator's index away — the
+/// reconcile pass is what serves the declared set beside it (owner, 2026-12-04).
+///
+/// What still sends a view to the build path is the two things the online pass cannot do: a key that
+/// is not the declared one (an online `ALTER … ADD PRIMARY KEY` is refused by the owner's ruling),
+/// and a declared index this family will not create online (a MySQL-family `FULLTEXT` on a live
+/// table), which only the shadow path builds. A declaration the target cannot take is not a mismatch
+/// either: it is refused alone and recorded by the pass that converges the table (see [`Refusal`]),
+/// so an `Err` is only the reads of the table's own index set failing.
 pub(crate) async fn shape_matches(
     conn: &mut Conn,
     srv: &ServerInfo,
@@ -1234,28 +1604,52 @@ pub(crate) async fn shape_matches(
     layout: &Layout,
     decls: &[IndexDecl],
     naming: &Naming,
+    built: &[String],
 ) -> Result<bool> {
     let (want, _) = desired(view, decls, layout, srv, naming);
-    let (drops, pk) = match conn {
+    let (shadow, pk) = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
-            (
-                plan_changes(table, &want, &have, false, srv).0,
-                pk_state(layout, &have),
-            )
+            let (_, _, shadow) = plan_changes(table, &want, &have, built, false, srv);
+            (shadow, pk_state(layout, &have))
         }
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
-            (
-                plan_changes(table, &want, &have, false, srv).0,
-                pk_state(layout, &have),
-            )
+            let (_, _, shadow) = plan_changes(table, &want, &have, built, false, srv);
+            (shadow, pk_state(layout, &have))
         }
     };
-    // A table whose key is not the declared one is not "the same table" either: the shadow rebuild
-    // is the only thing that puts the declared key on it (an online `ALTER … ADD PRIMARY KEY` is
-    // refused by the owner's ruling), so this says "rebuild" and the build path does.
-    Ok(drops.is_empty() && !matches!(pk, PkState::Rebuild { .. }))
+    Ok(!shadow && !matches!(pk, PkState::Rebuild { .. }))
+}
+
+/// The names lazyview has **built** on this view's table after this pass — the engine's record of
+/// kind 2 (`crate::stats::BuiltIndex`), and the only thing that later tells its own indexes from the
+/// operator's. It is exactly what the definition declares, as the target will name it, minus what
+/// this pass refused (an index the target will not take is not on the table, and the failed record
+/// is what the view says it runs without).
+///
+/// What a rebuild deferred to this pass (`carry`, the hand-made indexes PostgreSQL could not name on
+/// its own shadow table) is deliberately NOT in it, though `converge` creates them beside the
+/// declarations: they are the operator's kind 3, and a built record is what a later pass DROPS when
+/// the definition stops declaring it. Naming an operator's index here would turn the pass that
+/// carries it into the pass that deletes it.
+pub(crate) fn built_record(
+    view: &str,
+    decls: &[IndexDecl],
+    layout: &Layout,
+    srv: &ServerInfo,
+    naming: &Naming,
+    refused: &[Refusal],
+) -> Vec<String> {
+    let (want, _) = desired(view, decls, layout, srv, naming);
+    want.into_iter()
+        .filter(|w| {
+            !refused
+                .iter()
+                .any(|r| r.name.eq_ignore_ascii_case(&w.declared))
+        })
+        .map(|w| w.name)
+        .collect()
 }
 
 /// What the online pass owes `schema`.`table`, before any statement is sent.
@@ -1267,12 +1661,17 @@ pub(crate) async fn shape_matches(
 /// metadata lock (#278, PR-4). Both index passes ask it BEFORE they send anything, which is the
 /// only moment "pending" means anything: once the statement is on the server, the engine cannot
 /// read the table to find out (its read queues behind the `ALTER`'s pending exclusive lock).
+///
+/// `have` is the table's own index set as the caller read it: the periodic pass reads ONE target's
+/// whole set per round and asks every view of that target against it (owner, 2026-12-04: one catalog
+/// read per target per cycle, never one per view), so the read lives with the caller.
 pub(crate) struct Owed {
     /// The declared indexes the table does not carry, by the name the target knows them under
     /// (the declared one, or PostgreSQL's physical `{view}_{name}`): the additions the `ALTER`
-    /// would make plus the FULLTEXT the family sends to a rebuild instead. An index the view no
-    /// longer declares is not here — the table carrying one extra key is not something the view
-    /// operates without, so [`converge`] drops it in silence.
+    /// would make plus the FULLTEXT the family sends to a rebuild instead. An index of the record
+    /// the view no longer declares is not here — the table carrying one lazyview built too much is
+    /// not something the view operates without, so [`converge`] drops it in silence, and a
+    /// hand-made one is not the view's business at all.
     pub names: Vec<String>,
     /// What the table's own primary key says about the key the view declares (see [`PkState`]):
     /// satisfied, or owed as a rebuild, which the `names` record carries under its name. The pass
@@ -1282,51 +1681,26 @@ pub(crate) struct Owed {
     pub pk: PkState,
 }
 
-impl Owed {
-    /// Nothing owed: the table carries every declaration this view makes.
-    pub(crate) fn none() -> Self {
-        Self {
-            names: Vec::new(),
-            pk: PkState::None,
-        }
-    }
-}
-
-/// What one target's turn of the declared-index pass did: the verdict `converge` gave, the
-/// declarations it refused, and whether what the table still owes is its KEY. The last one is the
-/// reason the answer is not the plain tuple: a key is the one declaration this pass answers with a
-/// rebuild instead of a statement (the owner's ruling of 2026-12-03), the read that tells the two
-/// apart is the one before the `ALTER` goes out (#278), and the line the engine logs must say
-/// whether it planned the shadow path for the key or for a `FULLTEXT` the family cannot add online.
-pub(crate) struct Reconciled {
-    pub outcome: Outcome,
-    pub refused: Vec<Refusal>,
-    pub key_owed: bool,
-}
-
-/// Asks what the online pass owes `schema`.`table` (see [`Owed`]) — one read of the table's index
-/// set, no DDL. [`converge`] is the pass itself: this asks, that does.
-pub(crate) async fn owed_online(
-    conn: &mut Conn,
-    srv: &ServerInfo,
-    schema: &str,
-    table: &str,
+/// Asks what the online pass owes `schema`.`table` (see [`Owed`]) — no DDL, and no read of its own:
+/// the caller supplies the table's index set from the target's batched catalog read.
+///
+/// A view with NOTHING declared still asks (owner, 2026-12-04: "zero declarations is not a case"):
+/// an empty declared set is a state like any other, and the answer is what the record and the table
+/// say, not a skip. What the empty set means is that the pass has nothing to ADD, so it stays silent.
+pub(crate) fn owed_online(
     view: &str,
     layout: &Layout,
     decls: &[IndexDecl],
     naming: &Naming,
-) -> Result<Owed> {
+    have: &[Actual],
+    srv: &ServerInfo,
+    extra: &[Wanted],
+) -> Owed {
     // A declaration the target refuses (#278, #469) is not owed: it is recorded failed and never
     // tried again, so the view is without it by the failed record, not by this one. The refused
     // half of the answer is dropped here for exactly that reason — `converge` reports it.
-    let (want, _) = desired(view, decls, layout, srv, naming);
-    if want.is_empty() && layout.decl_pk.is_none() {
-        return Ok(Owed::none());
-    }
-    let have = match conn {
-        Conn::Mysql(c) => mysql_index_set(c, schema, table).await?,
-        Conn::Postgres(c) => c.index_set(schema, table).await?,
-    };
+    let (mut want, _) = desired(view, decls, layout, srv, naming);
+    want.extend(extra.iter().cloned());
     // What the table lacks, the FULLTEXT included (the online `ALTER` would not add that one: the
     // rebuild the live pass plans does, and until it runs the view is without it all the same).
     let mut names: Vec<String> = want
@@ -1338,18 +1712,49 @@ pub(crate) async fn owed_online(
     // rebuild this pass plans has not swapped in a table keyed the declared way, the view is without
     // it (plan §3, "Record/stats while it runs"). A key the table already carries adds nothing here
     // — that is the `PkState::Satisfied` the pass reports as `/stats`' `covered_keys` instead.
-    let pk = pk_state(layout, &have);
+    let pk = pk_state(layout, have);
     if let PkState::Rebuild { name } = &pk {
         names.push(name.clone());
     }
-    Ok(Owed { names, pk })
+    Owed { names, pk }
 }
 
-/// Converges the index set of the live table `schema`.`table` to `E ∪ declared` with the family's
-/// online DDL. Idempotent: a table that already matches answers [`Outcome::Current`] without
-/// sending any statement (E2 (c): "the statement is not re-applied once the shape matches").
-/// The declarations this target refused — by a check or by the server's answer — come back
-/// beside the outcome; they are not part of the table's set (see [`Refusal`]).
+/// What [`converge`] will do to the live table `table`, decided without a round trip: the drops, the
+/// adds, whether only a rebuild can serve what is declared (a FULLTEXT the family will not add
+/// online), and the declarations refused by the checks. A pure function of the same inputs, so a
+/// caller that must do something BEFORE a statement goes out (the live pass records what the table
+/// lacks first) can ask whether one will.
+pub(crate) fn online_plan(
+    table: &str,
+    view: &str,
+    layout: &Layout,
+    decls: &[IndexDecl],
+    srv: &ServerInfo,
+    naming: &Naming,
+    built: &[String],
+    have: &[Actual],
+    extra: &[Wanted],
+) -> (Vec<String>, Vec<Wanted>, bool, Vec<Refusal>) {
+    let (mut want, refused) = desired(view, decls, layout, srv, naming);
+    // What a rebuild deferred to this pass (the hand-made indexes PostgreSQL could not name while
+    // the live table held them) rides the same plan as a declaration: one decision, one pass.
+    want.extend(extra.iter().cloned());
+    // `plan_changes` is the ONE decision of what a table must lose and gain; this is the pass that
+    // sends it, so the family differs only in the statements, never in the rule.
+    let (drops, adds, shadow) = plan_changes(table, &want, have, built, true, srv);
+    (drops, adds, shadow, refused)
+}
+
+/// Converges the index set of the live table `schema`.`table` to `E ∪ declared ∪ the record's
+/// built set` with the family's online DDL. Idempotent: a table that already matches answers
+/// [`Outcome::Current`] without sending any statement (E2 (c): "the statement is not re-applied once
+/// the shape matches"). The declarations this target refused — by a check or by the server's answer —
+/// come back beside the outcome; they are not part of the table's set (see [`Refusal`]).
+///
+/// `have` is the table's index set as the caller read it and `built` is the view's record of the
+/// indexes lazyview created here from a declaration: together they are what tells kind 2 from kind 3,
+/// so the caller reads the catalog (one read per target per round, [`mysql_index_sets`]) and this
+/// decides and sends. A **hand-made** index is in neither and is left alone.
 ///
 /// A key the view declares that its table does not have answers [`Outcome::Shadow`]: the family has
 /// no online statement for a primary key (and the owner's ruling forbids the one it has — a key
@@ -1365,26 +1770,35 @@ pub(crate) async fn converge(
     decls: &[IndexDecl],
     metrics: &Metrics,
     naming: &Naming,
+    built: &[String],
+    have: &[Actual],
+    extra: &[Wanted],
 ) -> Result<(Outcome, Vec<Refusal>)> {
-    let (want, mut refused) = desired(view, decls, layout, srv, naming);
-    let (outcome, more) = match conn {
+    let (drops, adds, shadow, mut refused) =
+        online_plan(table, view, layout, decls, srv, naming, built, have, extra);
+    // The declared key rides the same verdict as a live FULLTEXT: a rebuild, not a statement.
+    let shadow = shadow || matches!(pk_state(layout, have), PkState::Rebuild { .. });
+    let outcome = if shadow {
+        Outcome::Shadow
+    } else {
+        Outcome::Changed
+    };
+    if drops.is_empty() && adds.is_empty() {
+        return Ok((
+            if shadow {
+                Outcome::Shadow
+            } else {
+                Outcome::Current
+            },
+            refused,
+        ));
+    }
+    let more = match conn {
         Conn::Mysql(c) => {
-            let have = mysql_index_set(c, schema, table).await?;
-            let (drops, adds, shadow) = plan_changes(table, &want, &have, true, srv);
-            // The declared key rides the same verdict as a live FULLTEXT: a rebuild, not a statement.
-            let shadow = shadow || matches!(pk_state(layout, &have), PkState::Rebuild { .. });
-            if drops.is_empty() && adds.is_empty() {
-                let o = if shadow {
-                    Outcome::Shadow
-                } else {
-                    Outcome::Current
-                };
-                return Ok((o, refused));
-            }
             // What the table already holds decides the clause of every statement it is about to
             // receive: on MariaDB a table carrying a FULLTEXT takes no LOCK=NONE at all (#332).
             let have_fulltext = have.iter().any(|a| a.fulltext);
-            let more = mysql_apply(
+            mysql_apply(
                 c,
                 schema,
                 table,
@@ -1395,39 +1809,11 @@ pub(crate) async fn converge(
                 srv,
                 have_fulltext,
             )
-            .await?;
-            let o = if shadow {
-                Outcome::Shadow
-            } else {
-                Outcome::Changed
-            };
-            (o, more)
+            .await?
         }
         Conn::Postgres(c) => {
-            let have = c.index_set(schema, table).await?;
-            let (drops, adds, _) = plan_changes(table, &want, &have, true, srv);
-            let shadow = matches!(pk_state(layout, &have), PkState::Rebuild { .. });
-            if drops.is_empty() && adds.is_empty() {
-                return Ok((
-                    if shadow {
-                        Outcome::Shadow
-                    } else {
-                        Outcome::Current
-                    },
-                    refused,
-                ));
-            }
-            let more = c
-                .converge_declarations(schema, table, &drops, &adds)
-                .await?;
-            (
-                if shadow {
-                    Outcome::Shadow
-                } else {
-                    Outcome::Changed
-                },
-                more,
-            )
+            c.converge_declarations(schema, table, &drops, &adds)
+                .await?
         }
     };
     refused.extend(more);
@@ -1441,6 +1827,15 @@ pub(crate) async fn converge(
 /// key the server names), never a fill that dies on its first duplicate row and takes the build
 /// down with it. A declaration the target cannot take is returned as a [`Refusal`]: the build goes
 /// on without it.
+///
+/// `carry` is the second half of what the new table must carry: the **hand-made** indexes (kind 3)
+/// of the table this shadow replaces, which the caller read off the OLD table with
+/// [`mysql_hand_made`] / `Postgres::hand_made`. The swap puts a NEW table in place, so an index the
+/// operator made on the old one would vanish with it unless it is re-created here — the engine's one
+/// service to a normal, otherwise unbothered hand-made index (owner, 2026-12-04: the view and its
+/// indexes are "automagically reconsiled" across a rebuild). An entry that cannot be re-created (its
+/// column is gone from the new layout, a kind lazyview does not render) is not sent at all: it is
+/// the ONE ERROR line the owner's ruling of 2026-12-04 allows, and the swap goes on without it.
 ///
 /// PostgreSQL is the one family that cannot always do this: index names are schema-wide there, and
 /// the live table of the same view is still in that schema while its shadow is built (the swap
@@ -1459,24 +1854,29 @@ pub(crate) async fn apply_shadow(
     decls: &[IndexDecl],
     metrics: &Metrics,
     naming: &Naming,
+    carry: &[HandMade],
 ) -> Result<Vec<Refusal>> {
     if matches!(srv.family(), Kind::Postgres) && conn.table_kind(schema, view).await?.is_some() {
         return Ok(Vec::new());
     }
-    let (want, mut refused) = desired(view, decls, layout, srv, naming);
+    let (mut want, mut refused) = desired(view, decls, layout, srv, naming);
+    // The carried ones are appended under their own names. A declaration owns its own name, and the
+    // carried set never holds an index lazyview built (the caller excluded those), so the two halves
+    // of `want` cannot name the same index.
+    want.extend(carry.iter().filter_map(|h| h.wanted(srv.family())));
     if want.is_empty() {
         return Ok(refused);
     }
     let more = match conn {
         Conn::Mysql(c) => {
             let have = mysql_index_set(c, schema, table).await?;
-            let (drops, adds, _) = plan_changes(table, &want, &have, false, srv);
+            let (drops, adds, _) = plan_changes(table, &want, &have, &[], false, srv);
             // An empty shadow table: no online clause, and no FULLTEXT of its own yet.
             mysql_apply(c, schema, table, &drops, &adds, false, metrics, srv, false).await?
         }
         Conn::Postgres(c) => {
             let have = c.index_set(schema, table).await?;
-            let (drops, adds, _) = plan_changes(table, &want, &have, false, srv);
+            let (drops, adds, _) = plan_changes(table, &want, &have, &[], false, srv);
             c.converge_declarations(schema, table, &drops, &adds)
                 .await?
         }
@@ -1698,15 +2098,21 @@ mod tests {
         let mut present = engine_keys("orders");
         present.extend(mine());
 
-        let (drops, adds, _) = plan_changes("orders", &want, &present, true, &srv(MYSQL));
+        let (drops, adds, _) = plan_changes("orders", &want, &present, &[], true, &srv(MYSQL));
         assert!(
             drops.is_empty() && adds.is_empty(),
             "E2 (c): the table already carries E ∪ declared, so a repeated pass sends nothing; \
              drops={drops:?} adds={adds:?}"
         );
 
-        let (drops, adds, _) =
-            plan_changes("orders", &want, &engine_keys("orders"), true, &srv(MYSQL));
+        let (drops, adds, _) = plan_changes(
+            "orders",
+            &want,
+            &engine_keys("orders"),
+            &[],
+            true,
+            &srv(MYSQL),
+        );
         assert!(
             drops.is_empty(),
             "H6 (c): not one engine key may be dropped, whatever the user declared; drops={drops:?}"
@@ -1718,16 +2124,36 @@ mod tests {
              declared key, not passed over as engine property"
         );
 
-        let (drops, adds, _) = plan_changes("orders", &[], &present, true, &srv(MYSQL));
+        let (drops, adds, _) = plan_changes(
+            "orders",
+            &[],
+            &present,
+            &["orders_pkey_hist".to_string()],
+            true,
+            &srv(MYSQL),
+        );
         assert_eq!(
             drops,
             vec!["orders_pkey_hist".to_string()],
-            "D9: a user index that is no longer declared is reconciled away — the same fate as any \
-             other user index, which is exactly what `orders_pkey` and the `_lv_*` keys must never \
-             share"
+            "an index lazyview BUILT from a declaration the definition no longer carries is kind 2: \
+             the declaration is gone, so the index it made goes with it — the same fate the engine's \
+             own `orders_pkey` and `_lv_*` keys must never share"
         );
         assert!(adds.is_empty());
-        let (drops, _, _) = plan_changes("orders", &[], &engine_keys("orders"), true, &srv(MYSQL));
+        let (drops, _, _) = plan_changes("orders", &[], &present, &[], true, &srv(MYSQL));
+        assert!(
+            drops.is_empty(),
+            "the same index lazyview never built is the operator's (kind 3): NORMAL, never dropped, \
+             whatever else the table carries; drops={drops:?}"
+        );
+        let (drops, _, _) = plan_changes(
+            "orders",
+            &[],
+            &engine_keys("orders"),
+            &[],
+            true,
+            &srv(MYSQL),
+        );
         assert!(
             drops.is_empty(),
             "and with nothing declared, nothing of the engine's own set is dropped; drops={drops:?}"
@@ -2008,8 +2434,14 @@ mod tests {
             primary: false,
         }];
         for dsn in [MYSQL, MARIADB] {
-            let (drops, adds, shadow) =
-                plan_changes("orders", std::slice::from_ref(&ft), &[], true, &srv(dsn));
+            let (drops, adds, shadow) = plan_changes(
+                "orders",
+                std::slice::from_ref(&ft),
+                &[],
+                &[],
+                true,
+                &srv(dsn),
+            );
             assert!(
                 shadow && adds.is_empty() && drops.is_empty(),
                 "{dsn}: a FULLTEXT missing from a live table is never a write-blocking ALTER"
@@ -2018,6 +2450,7 @@ mod tests {
                 "orders",
                 &[ft.clone(), wanted("i_total", false, false)],
                 &have_ft,
+                &[],
                 true,
                 &srv(dsn),
             );
@@ -2388,5 +2821,219 @@ mod tests {
             &naming(),
         );
         assert_eq!(want.len(), 4, "no key, so nothing is covered by it");
+    }
+
+    /// A carried index as the catalog's read returns it, before `why` is decided.
+    fn hand(name: &str, cols: &[&str], parts: &[Option<u64>]) -> HandMade {
+        HandMade {
+            name: name.to_string(),
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            parts: parts.to_vec(),
+            unique: false,
+            fulltext: false,
+            why: None,
+        }
+    }
+
+    /// The whole point of carrying is that the new table gets **the same index**, so the key is
+    /// rendered from what the catalog reported — prefix included where the index stores one. A
+    /// rendered `CREATE INDEX … ()` is the bug this pins: the MySQL read reported `SUB_PART` NULL for
+    /// a whole column, collecting it dropped the entry, and `cols.zip(parts)` then rendered no key at
+    /// all — the server answered `ERROR 1064`, `mysql_apply` recorded it as a declaration's refusal,
+    /// and the carried index was gone from the swapped-in table with no line about it.
+    #[test]
+    fn a_carried_index_renders_the_key_the_catalog_read() {
+        // A plain single-column index: `SUB_PART` NULL, so the list is `[None]`.
+        assert_eq!(
+            hand("hm_total", &["total"], &[None])
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`total`"
+        );
+        // An index over no column at all renders no key — and it is never sent, because
+        // `fold_hand_made` gives such a row its `why` and `wanted` refuses one (`#[test]` below).
+        assert_eq!(
+            hand("hm_expr", &[], &[]).wanted(Kind::Mysql).unwrap().parts,
+            ""
+        );
+        // The same plain index as the PostgreSQL read returns it: that family stores no prefixes and
+        // leaves the list empty. Still the column, never nothing.
+        assert_eq!(
+            hand("hm_total", &["total"], &[])
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`total`"
+        );
+        // A prefix is carried as the catalog stored it; the other key parts keep their columns.
+        assert_eq!(
+            hand("hm_p", &["name"], &[Some(3)])
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`name`(3)"
+        );
+        assert_eq!(
+            hand("hm_two", &["a", "b"], &[None, Some(2)])
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`a`, `b`(2)"
+        );
+        // The other family's own quoting.
+        assert_eq!(
+            hand("hm_two", &["a", "b"], &[])
+                .wanted(Kind::Postgres)
+                .unwrap()
+                .parts,
+            "\"a\", \"b\""
+        );
+        // Nothing renderable comes out of an index the catalog already says is impossible.
+        let mut h = hand("hm_e", &["total"], &[None]);
+        h.why = Some("column `total` does not exist".to_string());
+        assert!(h.wanted(Kind::Mysql).is_none(), "a `why` is never rendered");
+    }
+
+    /// The MySQL read folds one `STATISTICS` row per key part: the parts list has to stay **one entry
+    /// per column**, or the key of the first index of a table renders empty (see
+    /// [`a_carried_index_renders_the_key_the_catalog_read`]).
+    #[test]
+    fn statistics_rows_fold_with_one_part_entry_per_column() {
+        let rows = fold_statistics_rows(
+            "item_totals",
+            vec![
+                (
+                    "hm_total".into(),
+                    Some("total".into()),
+                    1,
+                    "BTREE".into(),
+                    None,
+                ),
+                (
+                    "hm_p".into(),
+                    Some("name".into()),
+                    1,
+                    "BTREE".into(),
+                    Some(3),
+                ),
+                ("hm_two".into(), Some("a".into()), 0, "BTREE".into(), None),
+                (
+                    "hm_two".into(),
+                    Some("b".into()),
+                    0,
+                    "BTREE".into(),
+                    Some(2),
+                ),
+                // The engine's own key and what lazyview built are not hand-made: gone.
+                (
+                    "item_totals_pkey".into(),
+                    Some("_lv_u1".into()),
+                    0,
+                    "BTREE".into(),
+                    None,
+                ),
+                (
+                    "i_total".into(),
+                    Some("total".into()),
+                    1,
+                    "BTREE".into(),
+                    None,
+                ),
+                // An expression index: NULL column, no key part.
+                ("hm_expr".into(), None, 1, "BTREE".into(), None),
+            ],
+            &["i_total".to_string()],
+        );
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        // The fold keeps the rows in the order they arrived — the read asks for them `ORDER BY
+        // INDEX_NAME, SEQ_IN_INDEX`, so the server's order is what a real rebuild carries in.
+        assert_eq!(names, vec!["hm_total", "hm_p", "hm_two", "hm_expr"]);
+        assert!(
+            rows.iter().all(|r| r.cols.len() == r.parts.len()),
+            "every column carries its own part entry: {rows:?}"
+        );
+        let total = rows.iter().find(|r| r.name == "hm_total").unwrap();
+        assert_eq!(
+            (total.cols.as_slice(), total.parts.as_slice()),
+            (&["total".to_string()][..], &[None][..])
+        );
+        let two = rows.iter().find(|r| r.name == "hm_two").unwrap();
+        assert_eq!(two.parts, vec![None, Some(2)]);
+        assert!(
+            two.unique,
+            "NON_UNIQUE is the same for every part of one index"
+        );
+        let expr = rows.iter().find(|r| r.name == "hm_expr").unwrap();
+        assert!(expr.cols.is_empty() && expr.parts.is_empty());
+        // …and the fold gives that one its `why`, so nothing renders an empty key from it either.
+        let carried = fold_hand_made(
+            rows,
+            &["total".into(), "name".into(), "a".into(), "b".into()],
+        );
+        let expr = carried.iter().find(|h| h.name == "hm_expr").unwrap();
+        assert_eq!(
+            expr.why.as_deref(),
+            Some("an index over an expression, not a column")
+        );
+        assert_eq!(
+            carried
+                .iter()
+                .find(|h| h.name == "hm_p")
+                .unwrap()
+                .wanted(Kind::Mysql)
+                .unwrap()
+                .parts,
+            "`name`(3)"
+        );
+    }
+
+    /// MySQL 8.0.13+ stores `CREATE INDEX hm_mix ON t ((a+b), c)` as two `STATISTICS` rows, the
+    /// expression part's with `COLUMN_NAME IS NULL`. Folding only the rows that have a column left
+    /// `hm_mix` with the key `(c)` — the operator's index, same name, NARROWER, and no ERROR line
+    /// saying so, which is the loss this fold exists to prevent. A mixed index is refused the way the
+    /// pure expression index is (and the way PostgreSQL's read of `indkey` already refused it), so the
+    /// two families agree on what "the same index again" means.
+    #[test]
+    fn an_index_mixing_an_expression_with_a_column_is_not_carried() {
+        let rows = fold_statistics_rows(
+            "item_totals",
+            vec![
+                // `((a+b), c)`: the expression part first.
+                ("hm_mix".into(), None, 1, "BTREE".into(), None),
+                ("hm_mix".into(), Some("c".into()), 1, "BTREE".into(), None),
+                // `(c, (a+b))`: the same shape with the expression part last, and a prefix on the
+                // column, so nothing about the surviving rows could tell it from an honest key.
+                (
+                    "hm_last".into(),
+                    Some("c".into()),
+                    1,
+                    "BTREE".into(),
+                    Some(2),
+                ),
+                ("hm_last".into(), None, 1, "BTREE".into(), None),
+                // The honest key beside them, to prove the refusal is not a blanket.
+                ("hm_c".into(), Some("c".into()), 1, "BTREE".into(), None),
+            ],
+            &[],
+        );
+        let carried = fold_hand_made(rows, &["c".to_string()]);
+        for name in ["hm_mix", "hm_last"] {
+            let h = carried.iter().find(|h| h.name == name).unwrap();
+            assert_eq!(
+                h.why.as_deref(),
+                Some("an index over an expression, not a column"),
+                "{name} mixes an expression part with a column: the rebuild must name it and leave \
+                 it, not create a narrower index under the operator's name"
+            );
+            assert!(
+                h.wanted(Kind::Mysql).is_none(),
+                "{name} must render nothing at all: {h:?}"
+            );
+        }
+        // …and the honest key of the same table still rides the rebuild.
+        let honest = carried.iter().find(|h| h.name == "hm_c").unwrap();
+        assert!(honest.why.is_none());
+        assert_eq!(honest.cols, vec!["c".to_string()]);
     }
 }

@@ -16,6 +16,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn, Level};
 
+/// The period of the declared-index recheck (E4): how soon an index the operator dropped by hand, or
+/// one the definition stopped declaring, is noticed while the engine runs. Every live view is asked
+/// again on this period — an empty declared set is not a reason to skip one (owner, 2026-12-04) — and
+/// it is the clock [`Engine::IDX_READ_TTL`] measures a target's catalog read against: the window is
+/// half of this, deliberately, so that a pass is never answered out of a read that only looks young
+/// (see that constant for what equal spans measured).
+pub(super) const RECHECK: Duration = Duration::from_secs(RECHECK_SECS);
+
+/// [`RECHECK`] in whole seconds, so [`Engine::IDX_READ_TTL`] can be a constant fraction of it
+/// (`Duration` divides only at runtime). Half is the read window: keep the two in step here.
+const RECHECK_SECS: u64 = 8;
+
 impl Engine {
     /// Records what the online pass owes one target of slot `idx` (see [`Slot::decl_owed`]): the
     /// names are what [`target::decls::owed_online`] found the table does not carry, asked BEFORE
@@ -95,7 +107,7 @@ impl Engine {
 
     /// Forgets what the slot's targets owed, without writing anything: called where a state-row
     /// write is not on the table (the reload's own writes have been measured never to return — see
-    /// the note in [`Self::reconcile_declarations`]). Every target that held a record is left owed
+    /// the note in `crate::engine::reconcile`). Every target that held a record is left owed
     /// for [`Self::save_owed_records`], which the next flush runs, so the row says what the engine
     /// now believes rather than what the definition said before this change. A view whose
     /// declarations were removed entirely has no pass left to re-derive the record, which is why
@@ -199,33 +211,18 @@ impl Engine {
                 );
             }
             let declared = target.srv.claimed();
-            let r = match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
-                let mut c =
-                    connect_target(&target.opts, target.kind, self.cfg.lock_wait_s, &metrics)
-                        .await?;
-                target::decls::prepare_session(&mut c, &metrics).await?;
-                // The product answer of THIS connection, asked once at connect: it is the connection
-                // the declared-index pass sends its DDL on, so it is the answer the gate and the
-                // online clauses are taken from (#332).
-                let srv = match &mut c {
-                    target::Conn::Mysql(c) => {
-                        target::ServerInfo::detect(c, declared, &format!("target {t}'s index DDL"))
-                            .await?
-                    }
-                    target::Conn::Postgres(_) => target::ServerInfo::Postgres,
-                };
-                Ok::<_, anyhow::Error>((c, srv))
-            })
-            .await
-            {
-                Ok(r) => r.with_context(|| {
-                    format!("connecting to target {t} for the declared index pass")
-                }),
-                Err(_) => Err(anyhow!(
-                    "connecting to target {t} for the declared index pass: timed out after \
-                     {TARGET_CONNECT_TIMEOUT:?}"
-                )),
-            };
+            let r = decl_connect(
+                t,
+                &target.opts,
+                target.kind,
+                self.cfg.lock_wait_s,
+                declared,
+                &metrics,
+            )
+            .await;
+            // The engine's own connect (the start's pass): its wait is the loop's, so it beats. A
+            // live turn's connect does not — the beat is the binlog loop's liveness, and a task that
+            // kept it green would hide a loop that stopped.
             metrics.beat();
             match r {
                 Ok((c, srv)) => {
@@ -273,76 +270,388 @@ impl Engine {
         }
     }
 
-    /// One target's turn of the declared-index pass, the live pass's
-    /// ([`Self::reconcile_declarations`]) and the resume pass's alike: the table is asked what it
-    /// lacks, the answer is recorded as pending, and then the table is converged (#278 PR-4: asked
-    /// BEFORE the `ALTER` goes out, because once the statement is on the server a read of the
-    /// table's metadata queues behind its pending exclusive lock).
+    /// The window one read of a table's index set answers for: **half** the periodic pass's period
+    /// ([`RECHECK`]). This is what makes the owner's bound — **one catalog read per target per
+    /// period** — a property of the engine rather than an accident of when each view happened to be
+    /// armed: the second and Nth view of a target to come round in the same period are answered from
+    /// the read the first one took.
     ///
-    /// Both round trips run on the pass's own connection ([`Self::decl_conn`], #278 MDL: a
-    /// metadata-lock wait there costs this connection's `MDL_WAIT_S`, never the writers'), inside the
-    /// binlog loop. So they run only while the target answers (#530, the rule of #379,
-    /// [`target::while_answering`]): every `LAZYVIEW_TARGET_TIMEOUT_MS`, a connect of its own must
-    /// get through within the engine's connect bound. A slow target is waited for, because an online
-    /// index on a large table takes as long as it takes. A silent one ends this target's turn with a
-    /// timeout: no answer and no verdict. The caller drops the connection
-    /// ([`Self::drop_decl_conn_on`]), the pending record stays, and the pass is retried on its
-    /// backoff. The binlog loop never waits for an answer that is not coming. A read that got no
-    /// answer ends the turn as well: it may still be on that connection, so nothing more is sent
-    /// there.
+    /// It has to be STRICTLY shorter than the cadence it serves, and half of it is the plain choice.
+    /// With the window equal to the period, an entry read a hair before a tick is still young when
+    /// the tick comes round, and the same thing happens on the next tick and the one after: every
+    /// pass is answered from the cache and the target is never asked again. Measured on
+    /// `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`: three views of one target,
+    /// one read at the start and then no read for the 109 s the test watched. "Silent because
+    /// converged" and "silent because not looking" must not be the same line, and equal windows make
+    /// them so — a hand-dropped index would wait for the next thing the engine itself changed.
+    pub(super) const IDX_READ_TTL: Duration = Duration::from_secs(RECHECK_SECS / 2);
+
+    /// The re-arm of a pass that found nothing to do, put on the engine's recheck grid rather than
+    /// at `now + RECHECK`: every view comes round on the same tick, so one target is asked once per
+    /// period for all of them. Left to `now + RECHECK`, N views of one target drift into N phases and
+    /// the target pays N reads for the answer one read already held — which is the promise the owner
+    /// made on 2026-12-04, and the one [`Metrics::index_catalog_reads`] is the witness of. Rounding
+    /// to the nearest tick keeps the period the same length it was, and a pass that has something to
+    /// do (a refusal just recorded, a metadata lock parked) is never held to the grid.
+    pub(super) fn idx_next_due(&self, earliest: Instant) -> Instant {
+        let every = RECHECK.as_secs_f64();
+        let ticks = earliest.duration_since(self.idx_epoch).as_secs_f64() / every;
+        self.idx_epoch + Duration::from_secs_f64(ticks.round() * every)
+    }
+
+    /// The index sets of `tables` of target `t`, in as few catalog reads as the engine's own record
+    /// of the period allows: the tables with no young entry go into ONE `information_schema` /
+    /// `pg_index` round trip, the rest are answered from [`Engine::idx_read`].
+    ///
+    /// Owner ruling of 2026-12-04: the recheck asks a TARGET, not a view — "once per index set per
+    /// table per cycle" is one round trip per target per period, filtered to the tables lazyview
+    /// owns, whatever number of views that target holds. A view added to a target therefore adds work
+    /// to that one read and no read of its own; [`Metrics::index_catalog_reads`] is the counter that
+    /// proves it.
+    ///
+    /// On the pass's own connection and only while the target answers, like every other round trip of
+    /// the pass (#530): a target that goes silent ends this target's turn, it never holds the loop.
+    pub(super) async fn target_index_sets(
+        &mut self,
+        t: &str,
+        tables: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<target::decls::Actual>>> {
+        if tables.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut out: std::collections::HashMap<String, Vec<target::decls::Actual>> =
+            std::collections::HashMap::new();
+        let mut want: Vec<String> = Vec::new();
+        for tb in tables {
+            match self.idx_read.get(&(t.to_string(), tb.clone())) {
+                Some((at, set)) if at.elapsed() < Self::IDX_READ_TTL => {
+                    out.insert(tb.clone(), set.clone());
+                }
+                _ => want.push(tb.clone()),
+            }
+        }
+        if want.is_empty() {
+            return Ok(out);
+        }
+        let td = &self.targets[t];
+        let (schema, opts, kind) = (td.schema.clone(), td.opts.clone(), td.kind);
+        let (every, metrics) = (self.cfg.target_timeout, self.metrics.clone());
+        let (conn, _) = self.decl_conn_srv(t).await?;
+        let read = target::decls::index_sets(conn, &schema, &want);
+        let got = target::while_answering(&opts, kind, every, &metrics, read).await?;
+        self.metrics
+            .index_catalog_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let at = Instant::now();
+        for tb in &want {
+            // A table the catalog did not answer for is an EMPTY set, and is remembered as one: "it
+            // carries no indexes" is the answer the pass needs, not a reason to ask again.
+            let set = got.get(tb.as_str()).cloned().unwrap_or_default();
+            out.insert(tb.clone(), set.clone());
+            self.idx_read.insert((t.to_string(), tb.clone()), (at, set));
+        }
+        Ok(out)
+    }
+
+    /// Drops the engine's copy of one table's index set, so the next pass reads the table again
+    /// instead of judging it against what was there before: the pass that just changed the set, and
+    /// the build whose swap put a NEW table where the operator's indexes stood, are the two moments
+    /// the engine knows its own answer went stale. Nothing else invalidates — a change somebody else
+    /// made is seen within one period, and the period is the pass's own cadence.
+    pub(super) fn forget_index_set(&mut self, t: &str, table: &str) {
+        self.idx_read.remove(&(t.to_string(), table.to_string()));
+        // A live turn may be reading this table right now (`crate::engine::reconcile`): its answer
+        // is older than this moment, so its fold must not cache it over the forget.
+        if !self.idx_tasks.is_empty() {
+            self.idx_gen += 1;
+            self.idx_forgot
+                .insert((t.to_string(), table.to_string()), self.idx_gen);
+        }
+    }
+
+    /// What one target's share of slot `idx`'s pass needs, taken from the slot in one place for both
+    /// halves of the pass — the start's ([`Self::reconcile_target`]) and a live round's
+    /// ([`crate::engine::reconcile`]), whose task reads nothing of the engine:
+    ///
+    /// * `decls`: what this target still wants. A declaration recorded failed here is forgotten, and
+    ///   an index of it that is still on the table is dropped like any undeclared one; the owed read
+    ///   and the converge use this one list, so a declaration is never both failed and pending.
+    /// * `built`: what lazyview BUILT here from a declaration (kind 2 of the index model), the ONLY
+    ///   thing that tells its own indexes from the operator's. An index in this list the definition
+    ///   no longer declares is dropped; anything else the table carries that is not an engine key is
+    ///   the operator's and stays exactly where it is.
+    /// * `carry`: the hand-made indexes a rebuild of this view left for this pass to create
+    ///   (PostgreSQL, whose shadow table cannot hold them while the live table still owns their
+    ///   names).
+    /// * `naming`: #278 (E7 (c) PG), the physical names.
+    pub(super) fn idx_job(
+        &self,
+        idx: usize,
+        t: &str,
+        name: &str,
+        layout: &crate::mv::Layout,
+        converge: bool,
+        round: u64,
+    ) -> crate::engine::reconcile::IdxJob {
+        let s = &self.slots[idx];
+        crate::engine::reconcile::IdxJob {
+            round,
+            def_id: s.def_id,
+            name: name.to_string(),
+            layout: layout.clone(),
+            decls: s.decls_for(t),
+            naming: self.decl_naming(t, name),
+            built: s.built_names(t),
+            carry: s.carry.get(t).cloned().unwrap_or_default(),
+            converge,
+        }
+    }
+
+    /// One target's turn of the declared-index pass at a START (the resume of a view,
+    /// `try_resume`): the table is asked what it lacks, the answer is recorded as pending, and then
+    /// the table is converged (#278 PR-4: asked BEFORE the `ALTER` goes out, because once the
+    /// statement is on the server a read of the table's metadata queues behind its pending exclusive
+    /// lock). The live pass runs the same steps on a task of its own ([`crate::engine::reconcile`]);
+    /// this one runs before the stream starts, so it may hold the engine.
+    ///
+    /// `have` is the table's index set from the caller's read of the target
+    /// ([`Self::target_index_sets`]).
+    ///
+    /// The DDL runs on the pass's own connection ([`Self::decl_conn`], #278 MDL: a metadata-lock
+    /// wait there costs this connection's `MDL_WAIT_S`, never the writers'), and only while the
+    /// target answers (#530, the rule of #379, [`target::while_answering`]): every
+    /// `LAZYVIEW_TARGET_TIMEOUT_MS`, a connect of its own must get through within the engine's
+    /// connect bound. A slow target is waited for, because an online index on a large table takes
+    /// as long as it takes. A silent one ends this target's turn with a timeout: no answer and no
+    /// verdict. The caller drops the connection ([`Self::drop_decl_conn_on`]), the pending record
+    /// stays, and the live pass retries it.
     pub(super) async fn reconcile_target(
         &mut self,
         idx: usize,
         t: &str,
         name: &str,
         layout: &crate::mv::Layout,
-    ) -> Result<target::decls::Reconciled> {
+        have: &[target::decls::Actual],
+    ) -> Result<(target::decls::Outcome, Vec<target::decls::Refusal>)> {
+        let job = self.idx_job(idx, t, name, layout, true, 0);
         let td = &self.targets[t];
         let (schema, opts, kind) = (td.schema.clone(), td.opts.clone(), td.kind);
         let (every, metrics) = (self.cfg.target_timeout, self.metrics.clone());
-        // #278 (E7 (c) PG): the physical names, computed before the connection borrow.
-        let naming = self.decl_naming(t, name);
-        // What this target still wants: a declaration recorded failed here is forgotten, and an
-        // index of it that is still on the table is dropped like any undeclared one. Both calls
-        // below use this one list, so a declaration is never both failed and pending.
-        let decls = self.slots[idx].decls_for(t);
-        let (conn, srv) = self.decl_conn_srv(t).await?;
-        let owed =
-            target::decls::owed_online(conn, &srv, &schema, name, name, layout, &decls, &naming);
-        let owed = target::while_answering(&opts, kind, every, &metrics, owed).await;
-        // What the table's own primary key already serves is the OTHER half of this same answer
-        // (rules (a) and (d) of the owner's ruling of 2026-12-03): the `/stats` `covered_keys`
-        // record is seated from the read that decides the pending record, so the two can never
-        // disagree about one table, and both passes — this one and the resume's — seat it.
-        let mut key_owed = false;
-        match owed {
-            // Recorded whether or not the set is empty: an empty answer is the table saying it
-            // carries everything, which also clears a record an earlier run left behind (a
-            // hand-made `CREATE INDEX` while the engine was down, E4).
-            Ok(o) => {
-                self.set_decl_owed(idx, t, &o.names).await;
-                self.note_covered(idx, name, t, &o, &decls, layout);
-                // Whether the table owes its KEY is known only here: it is the one declaration this
-                // pass answers with a rebuild instead of a statement, and after the `ALTER` goes out
-                // the table cannot be asked again (#278). The caller's line at the end says which
-                // of the two the shadow path was planned for.
-                key_owed = matches!(o.pk, target::decls::PkState::Rebuild { .. });
-            }
-            Err(e) if supervisor::timed_out(&e) => return Err(e),
-            // Any other failure of the read asks nothing: `converge` reports the table's answer.
-            Err(_) => {}
-        }
+        let carry_wanted = job.carry_wanted(kind);
+        let srv = self.targets[t].srv.clone();
+        // What the table owes, from the caller's read of the target — no round trip of its own. An
+        // empty declared set asks nothing and records nothing: it is a state like any other, not a
+        // reason to skip the pass (owner, 2026-12-04).
+        let owed = target::decls::owed_online(
+            name,
+            layout,
+            &job.decls,
+            &job.naming,
+            have,
+            &srv,
+            &carry_wanted,
+        );
+        self.set_decl_owed(idx, t, &owed.names).await;
+        let covered = covered_keys(t, &owed, &job.decls, layout);
+        self.seat_covered(idx, name, t, covered);
         let (conn, srv) = self.decl_conn_srv(t).await?;
         let converge = target::decls::converge(
-            conn, &srv, &schema, name, name, layout, &decls, &metrics, &naming,
+            conn,
+            &srv,
+            &schema,
+            name,
+            name,
+            layout,
+            &job.decls,
+            &metrics,
+            &job.naming,
+            &job.built,
+            have,
+            &carry_wanted,
         );
         let (outcome, refused) =
             target::while_answering(&opts, kind, every, &metrics, converge).await?;
-        Ok(target::decls::Reconciled {
-            outcome,
+        self.fold_converged(idx, t, &job, outcome, &refused).await;
+        Ok((outcome, refused))
+    }
+
+    /// The engine's side of a converge that answered, for both halves of the pass: what the engine
+    /// remembers about the table it just converged (`job` is what the pass was given).
+    pub(super) async fn fold_converged(
+        &mut self,
+        idx: usize,
+        t: &str,
+        job: &crate::engine::reconcile::IdxJob,
+        outcome: target::decls::Outcome,
+        refused: &[target::decls::Refusal],
+    ) {
+        // The engine just changed this table's set (or owes it a rebuild, which will): the next pass
+        // must read the table, not its own memory of the period.
+        if !matches!(outcome, target::decls::Outcome::Current) {
+            self.forget_index_set(t, &job.name);
+        }
+        // The record of what the engine built here, rewritten from what the definition declares now:
+        // what this pass refused is not on the table and does not belong in it (the failed record is
+        // what the view says it runs without), and what the definition no longer declares leaves it
+        // with the index `converge` just dropped. A hand-made index never enters it. The product
+        // answer is the target's, which the pass's own connect keeps current.
+        let srv = self.targets[t].srv.clone();
+        let record = target::decls::built_record(
+            &job.name,
+            &job.decls,
+            &job.layout,
+            &srv,
+            &job.naming,
             refused,
-            key_owed,
-        })
+        );
+        self.set_built(idx, t, &record).await;
+        // The deferred carry is spent once this pass has put those indexes on the table (or found
+        // them there already). Nothing remembers them afterwards — from here they are an ordinary
+        // hand-made index, which is what lets the operator drop one for good. A carried index this
+        // pass was REFUSED (the target would not take it) stays armed: the entry is the only place
+        // its shape is kept, and forgetting it here would lose the operator's index silently instead
+        // of saying, once, that it failed. Only the carry this pass was GIVEN is spent: a rebuild that
+        // swapped while a live round ran left a new one, which is the next pass's.
+        if !job.carry.is_empty()
+            && self.slots[idx].carry.get(t) == Some(&job.carry)
+            && !job
+                .carry
+                .iter()
+                .any(|h| refused.iter().any(|r| r.name.eq_ignore_ascii_case(&h.name)))
+        {
+            self.slots[idx].carry.remove(t);
+            // …and the state row with it, or the next start would arm the pass again with indexes it
+            // did not create — and an index the operator drops by hand after this would come back.
+            self.slots[idx].carry_unsaved.insert(t.to_string());
+            self.save_carry(idx, t).await;
+        }
+    }
+
+    /// Writes slot `idx`'s record of the indexes lazyview built on `target` (kind 2 of the index
+    /// model, [`crate::stats::BuiltIndex`]): what the pass that converged the table says the engine
+    /// itself made there. Cheap by design — the record is what the definition declares, so a table
+    /// that already matches rewrites a record equal to the one it had and nothing is sent.
+    async fn set_built(&mut self, idx: usize, target: &str, names: &[String]) {
+        let s = &mut self.slots[idx];
+        let same = s
+            .built
+            .iter()
+            .filter(|b| b.target == target)
+            .map(|b| b.index.as_str())
+            .eq(names.iter().map(|n| n.as_str()));
+        if same {
+            return;
+        }
+        let list = Arc::make_mut(&mut s.built);
+        list.retain(|b| b.target != target);
+        list.extend(names.iter().map(|index| crate::stats::BuiltIndex {
+            target: target.to_string(),
+            index: index.clone(),
+        }));
+        list.sort_by(|a, b| (&a.target, &a.index).cmp(&(&b.target, &b.index)));
+        s.built_unsaved.insert(target.to_string());
+        self.save_built(idx, target).await;
+    }
+
+    /// Puts one target's built record on its state row, behind the same leadership gate as every
+    /// other `_lazyview_state` write ([`Self::save_decl_owed`]); a record that did not land stays in
+    /// [`Slot::built_unsaved`] so the next pass of this view writes it again.
+    async fn save_built(&mut self, idx: usize, target: &str) {
+        if self.leader_holds_writes() {
+            self.slots[idx].built_unsaved.insert(target.to_string());
+            return;
+        }
+        let name = self.slots[idx].name.clone();
+        let list: Vec<crate::stats::BuiltIndex> = self.slots[idx]
+            .built
+            .iter()
+            .filter(|b| b.target == target)
+            .cloned()
+            .collect();
+        let saved = self
+            .meta
+            .run(async |c| meta::set_built_indexes(c, &name, target, &list).await)
+            .await;
+        if let Err(e) = saved {
+            warn!(view = %name, target = %target,
+                  "writing _lazyview_state.built_indexes: {e:#}; kept for the next pass");
+            self.slots[idx].built_unsaved.insert(target.to_string());
+        } else {
+            self.slots[idx].built_unsaved.remove(target);
+        }
+    }
+
+    /// Writes every record of slot `idx` whose built copy is behind, from the flush, where a
+    /// `_lazyview_state` write is known to return (the rule of [`Self::save_owed_records`]).
+    pub(super) async fn save_built_records(&mut self, idx: usize) {
+        if self.slots[idx].built_unsaved.is_empty() || self.leader_holds_writes() {
+            return;
+        }
+        let targets: Vec<String> = self.slots[idx].built_unsaved.iter().cloned().collect();
+        for t in targets {
+            self.save_built(idx, &t).await;
+        }
+    }
+
+    /// Arms the deferred carry of one target — the hand-made indexes a rebuild read off the table it
+    /// replaced and this engine has not put on the new one yet — and puts the record on the state row
+    /// at once. Writing here rather than at the flush is the point of the whole thing: the window this
+    /// record exists for is the one between the swap and the pass, and a record that only landed at the
+    /// next flush would be exactly as lost as no record at all.
+    pub(super) async fn set_carry(
+        &mut self,
+        idx: usize,
+        target: &str,
+        hand: &[target::decls::HandMade],
+    ) {
+        self.slots[idx]
+            .carry
+            .insert(target.to_string(), hand.to_vec());
+        self.slots[idx].carry_unsaved.insert(target.to_string());
+        self.save_carry(idx, target).await;
+    }
+
+    /// Puts one target's deferred carry on its state row, behind the same leadership gate as every
+    /// other `_lazyview_state` write ([`Self::save_built`]); one that did not land stays in
+    /// [`Slot::carry_unsaved`] for the flush to try again. An empty set writes NULL, which is what
+    /// makes an index the operator drops by hand stay dropped across the next restart.
+    async fn save_carry(&mut self, idx: usize, target: &str) {
+        if self.leader_holds_writes() {
+            self.slots[idx].carry_unsaved.insert(target.to_string());
+            return;
+        }
+        let name = self.slots[idx].name.clone();
+        let list: Vec<crate::stats::CarryIndex> = self.slots[idx]
+            .carry
+            .get(target)
+            .map(|v| v.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|h| h.carried(target))
+            .collect();
+        let saved = self
+            .meta
+            .run(async |c| meta::set_carry_indexes(c, &name, target, &list).await)
+            .await;
+        if let Err(e) = saved {
+            warn!(view = %name, target = %target,
+                  "writing _lazyview_state.carry_indexes: {e:#}; kept for the next pass");
+            self.slots[idx].carry_unsaved.insert(target.to_string());
+        } else {
+            self.slots[idx].carry_unsaved.remove(target);
+        }
+    }
+
+    /// Writes every carry of slot `idx` whose record is behind, from the flush (the rule of
+    /// [`Self::save_built_records`]).
+    pub(super) async fn save_carry_records(&mut self, idx: usize) {
+        if self.slots[idx].carry_unsaved.is_empty() || self.leader_holds_writes() {
+            return;
+        }
+        let targets: Vec<String> = self.slots[idx].carry_unsaved.iter().cloned().collect();
+        for t in targets {
+            self.save_carry(idx, &t).await;
+        }
     }
 
     /// #278 (E7 (c) PG): how the declared indexes of `view` are to be NAMED on `target`.
@@ -408,6 +717,16 @@ impl Engine {
     /// #278 (owner 2026-12-02): the failure records the last run persisted for slot `idx`, read
     /// back before its first resume or build, so a restart tries none of them again. A record whose
     /// declaration changed while lazyview was stopped is pruned here (and saved at the next save).
+    ///
+    /// The owner's ruling of 2026-12-04 adds two things this read has to do:
+    ///
+    /// * it reads the **built** record too — without it the first pass could not tell its own
+    ///   indexes from the operator's, and "never drop a hand-made index" and "drop what the
+    ///   definition stopped declaring" would be the same impossible question;
+    /// * a broken declaration says so AGAIN at every start (a broken statement, a column that does
+    ///   not exist, a kind lazyview does not render): one ERROR per recorded declaration per target,
+    ///   beside the one the pass wrote when the declaration first appeared. The record is what makes
+    ///   the next start know what to say, and the periodic recheck says none of it.
     pub(super) fn load_idx_records(
         &mut self,
         idx: usize,
@@ -420,11 +739,74 @@ impl Engine {
             .filter_map(|t| states.get(&(s.name.clone(), t.clone())))
             .flat_map(|r| r.failed_indexes.iter().cloned())
             .collect();
+        let built: Vec<crate::stats::BuiltIndex> = s
+            .targets
+            .iter()
+            .filter_map(|t| states.get(&(s.name.clone(), t.clone())))
+            .flat_map(|r| r.built_indexes.iter().cloned())
+            .collect();
+        s.built = Arc::new(built);
+        // The carries the last engine of this view owed its tables, read back for every target
+        // (kind 3). This is the whole of finding (c): a rebuild swaps the table and defers the
+        // operator's indexes to the online pass, and on a PostgreSQL target that deferral is the
+        // normal path — so the pass has to be able to run after the process that planned it is gone.
+        // Armed at once, exactly as a rebuild arms it from the inside.
+        let mut carry: Vec<(String, Vec<target::decls::HandMade>)> = Vec::new();
+        for t in &s.targets {
+            if let Some(r) = states.get(&(s.name.clone(), t.clone())) {
+                if !r.carry_indexes.is_empty() {
+                    carry.push((
+                        t.clone(),
+                        r.carry_indexes
+                            .iter()
+                            .map(target::decls::HandMade::from_carried)
+                            .collect(),
+                    ));
+                }
+            }
+        }
+        if !carry.is_empty() {
+            info!(
+                view = %s.name,
+                "the last run left {} index(es) of `{}` to create after a rebuild ({}): the online \
+                 pass is armed to put them on the tables that swapped, from \
+                 _lazyview_state.carry_indexes",
+                carry.iter().map(|(_, h)| h.len()).sum::<usize>(),
+                s.name,
+                carry
+                    .iter()
+                    .map(|(t, h)| format!(
+                        "{t}: {}",
+                        h.iter()
+                            .map(|x| format!("`{}`", x.name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            s.decl_due = Some(Instant::now());
+        }
+        s.carry = carry.into_iter().collect();
         if list.is_empty() {
             return;
         }
+        // Prune FIRST, then say: a declaration the operator fixed while the engine was down must not
+        // be announced as broken again (its fingerprint is gone, and the pass about to run rebuilds
+        // it). What survives the prune is what this start really runs without.
         s.idx_failed = Arc::new(list);
         s.prune_idx_failed();
+        // The owner's ruling of 2026-12-04: a broken declaration is said AGAIN at every start, one
+        // line per recorded declaration per target, in the same words the pass used when the
+        // declaration first appeared — so an operator grepping one phrase finds both. The periodic
+        // recheck says none of this: it is deduplicated by the record, which this start read back.
+        for f in s.idx_failed.iter() {
+            error!(view = %s.name, target = %f.target, index = %f.index,
+                   "declared index `{}` of view `{}` failed on target {}: {}; the view operates \
+                    without it (recorded in _lazyview_state.failed_indexes and GET /stats), and it \
+                    is not tried again until its declaration changes — said again at this start",
+                   f.index, s.name, f.target, f.reason);
+        }
     }
 
     /// #278 (owner 2026-12-03: "lets allow syntax to work so m2-cdc will be able to finish the job
@@ -452,14 +834,22 @@ impl Engine {
     /// until they change ([`decl_fingerprint`]). The view's state is not touched: it stays `ready`
     /// and is maintained without them. A refusal already recorded is not logged again. The pass
     /// that converges the table is armed, so an index a later write broke is dropped there.
+    ///
+    /// Returns whether the record gained anything **new**: the caller's schedule depends on that
+    /// difference. A declaration the target refuses every pass (a column that does not exist) is one
+    /// verdict, not a verdict per pass, and treating it as one every pass leaves a pass that never
+    /// rests: it re-arms at `now` and does no work — the record is already written, the target's
+    /// answer is the read the period already holds — while the grid that brings every other view
+    /// round stops meaning anything.
     pub(super) async fn record_idx_failures(
         &mut self,
         idx: usize,
         target: &str,
         refused: Vec<target::decls::Refusal>,
-    ) {
+    ) -> bool {
         let now = crate::metrics::unix_now();
         let s = &mut self.slots[idx];
+        let mut added = false;
         let mut new = Vec::new();
         for r in refused {
             let fps: Vec<String> = r
@@ -488,6 +878,7 @@ impl Engine {
             new.push(r);
         }
         if !new.is_empty() {
+            added = true;
             for r in &new {
                 error!(view = %s.name, target = %target, index = %r.name,
                        "declared index `{}` of view `{}` failed on target {target}: {}; the view \
@@ -517,6 +908,7 @@ impl Engine {
         }
         self.save_idx_records(idx).await;
         self.save_owed_records(idx).await;
+        added
     }
 
     /// Writes the failure record of every target of slot `idx` whose persisted copy is behind
@@ -572,299 +964,18 @@ impl Engine {
         Some((w.name.clone(), r))
     }
 
-    /// #278 (P7): the online half of the feature — converges the index set of every live view whose
-    /// pass is due to *what the engine owns ∪ what the definition declares*, with the family's online
-    /// DDL (H5: `CREATE INDEX … ON t (parts) ALGORITHM=INPLACE LOCK=NONE` on MySQL, MariaDB's
-    /// `NOCOPY` with the INPLACE fallback, `CREATE
-    /// INDEX CONCURRENTLY` on PostgreSQL). It is what turns "the user edited `_lazyview.definition`"
-    /// (E5) and "someone made an index by hand" (E4) into the shape the definition asks for — no
-    /// rebuild, and no movement of `full_rebuilds`.
-    ///
-    /// Its error semantics are the owner's failure rule (2026-12-01, 2026-12-02), not a detail: a
-    /// declaration the target refuses — by a check or by the server's own answer (E12's `1062`) — is
-    /// recorded as failed on that target and forgotten ([`Self::record_idx_failures`]): one ERROR,
-    /// the persisted record, and the view stays `ready` and maintained without it; no retry, no
-    /// repair, no rebuild. An index never puts its view in `error`. A pass that did not get an
-    /// answer (a lost link, a timeout) is not a verdict: it is retried with a backoff and says
-    /// nothing on the row. A metadata lock is not a failure either — the next attempt parks briefly,
-    /// so a reader never makes the write path wait (E10). A FULLTEXT the family cannot add to a live
-    /// table is served by a rebuild, whose shadow path is the only place it may be created.
-    ///
-    /// What the pass owes is a record too, never a state (#278 PR-4, lv-super ruling 2026-12-02): it
-    /// asks the table what it lacks before it sends anything, and writes that answer to
-    /// `_lazyview_state.pending_indexes` (with `/stats` and the per-view gauge) until the set is
-    /// converged. A view running without one of its declared indexes therefore says so — to the row,
-    /// to `/stats` and to `GET /metrics` — without leaving `ready` and without making `/readyz` wait
-    /// for an index. The two records are exclusive: a declaration the target refused is failed, it is
-    /// dropped from this slot's declarations ([`Slot::decls_for`]) and with it from what the pass
-    /// asks, so nothing is ever pending and failed at once.
-    pub(super) async fn reconcile_declarations(&mut self) {
-        // The drift period (E4): how soon a hand-made or dropped index is noticed while live.
-        const RECHECK: Duration = Duration::from_secs(8);
-        // A metadata-lock wait is retried promptly: the writes must not wait behind it, and the
-        // reader that holds it is about to finish.
-        const MDL_PARK: Duration = Duration::from_secs(2);
-        let now = Instant::now();
-        // Collected first: the pass takes `&mut self` for the target connection, so no slot may be
-        // borrowed while it runs.
-        let mut due = Vec::new();
-        for (idx, s) in self.slots.iter().enumerate() {
-            // A view whose only follow-up statements were refused at parse still has them to
-            // record (owner 2026-12-01): the pass is due for it too, and converges nothing. The same
-            // is true of a view whose only declaration is its PRIMARY KEY (owner ruling of
-            // 2026-12-03): that one is converged by a rebuild, and this pass is what decides it.
-            if (s.decls.is_empty() && s.decl_refused.is_empty() && s.pk_decl.is_none())
-                || s.next.is_some()
-                || s.waiting.is_some()
-            {
-                continue;
-            }
-            if self.replan.contains_key(&s.def_id) {
-                continue; // a replan owns this view right now
-            }
-            let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
-                continue;
-            };
-            if s.decl_due.is_some_and(|d| d <= now) {
-                due.push((
-                    idx,
-                    s.def_id,
-                    s.name.clone(),
-                    s.hash.clone(),
-                    l.targets.clone(),
-                    l.layout.clone(),
-                    l.plan.clone(),
-                ));
-            }
-        }
-        for (idx, def_id, name, hash, targets, layout, plan) in due {
-            // The statements the parse refused are recorded on every target first: they are not
-            // declarations of the view, so there is nothing of theirs to converge.
-            let parse = self.slots[idx].parse_refusals();
-            if !parse.is_empty() {
-                for t in &targets {
-                    self.record_idx_failures(idx, t, parse.clone()).await;
-                }
-            }
-            self.save_idx_records(idx).await;
-            // The key the definition declares, resolved against the layout the view's tables were
-            // probed with (owner ruling of 2026-12-03). A declaration the layout refuses — other
-            // columns than the unit key, or a view whose key is not a primary key — is recorded like
-            // an index the target refused, on every target, and then is NOT declared at all: the view
-            // keeps running on the key the engine derived, unbuilt and unrebuild, and nothing here
-            // asks a table for a key the operator was told no to.
-            let mut layout = layout;
-            let (decl_pk, pk_refused) = self.slots[idx].plan_decl_pk(&layout);
-            layout.decl_pk = decl_pk;
-            if let Some(r) = pk_refused {
-                for t in &targets {
-                    self.record_idx_failures(idx, t, vec![r.clone()]).await;
-                }
-            }
-            self.save_idx_records(idx).await;
-            if self.slots[idx].decls.is_empty() && layout.decl_pk.is_none() {
-                let s = &mut self.slots[idx];
-                s.decl_due = None;
-                s.decl_pending = false;
-                continue;
-            }
-            let mut errs: Vec<(String, String)> = Vec::new();
-            let mut refused: Vec<(String, Vec<target::decls::Refusal>)> = Vec::new();
-            let mut waits: Vec<String> = Vec::new();
-            let mut shadow = false;
-            // Which of the two things the shadow path is being asked for (see the line at the end):
-            // a declared key its table does not carry, or a declared FULLTEXT the family will not
-            // build online. Both are the same one rebuild; only the reason differs.
-            let mut pk_rebuild = false;
-            let mut fulltext_shadow = false;
-            let mut changed = false;
-            // (#278, merge of #469 into #484): no `building` write here. The pass writes no view
-            // state for a declaration it owes or refused — what it runs without is the pending and
-            // the failed record, and the view stays `ready` (lv-super ruling 2026-12-02, owner
-            // "let view operate with degradation"; #484 removed the write this branch still had).
-            for t in &targets {
-                if !self.targets.contains_key(t) {
-                    continue;
-                }
-                // #278 (MDL): the pass's OWN connection (`Engine::decl_conn`), never
-                // `target_conn`. Online DDL waits for the table's exclusive metadata lock, and a
-                // pending exclusive request queues every later DML on that table behind it: sent on
-                // the flush thread's write connection, one declared index stopped every view's
-                // writes on the target (`idx_mdl_wait_does_not_stall_writes` measured 63 s of
-                // writes not reaching the view). Here the wait costs this connection's
-                // `MDL_WAIT_S` and nothing else; the writer keeps its own connection and keeps
-                // flowing, and the retry is the `MDL_PARK` below.
-                //
-                // #278 (PR-4): what the table lacks is recorded as pending
-                // (`_lazyview_state.pending_indexes`, `/stats`, the gauge) before the `ALTER` goes
-                // out, and stays recorded while the statement waits and while the pass is retried;
-                // the pass that converges the set clears it. The view's row is not written here at
-                // all: an index is an optimisation, so a view whose table does not carry one of its
-                // declared indexes serves its rows and stays `ready` (lv-super ruling 2026-12-02,
-                // owner "let view operate with degradation").
-                //
-                // #530: a target that goes silent here ends its own turn, never the binlog loop
-                // (`Engine::reconcile_target`).
-                // Whether THIS target owes its key, kept apart from `pk_rebuild` (which is the run's
-                // total across targets) so a second target's `FULLTEXT` is not mislabelled because
-                // the first one owed a key.
-                let mut key_owed = false;
-                let r = self
-                    .reconcile_target(idx, t, &name, &layout)
-                    .await
-                    .map(|rec| {
-                        // The one rebuild this pass can plan for a key (the owner's ruling: a key
-                        // change is always a rebuild, never an online `ALTER … ADD PRIMARY KEY`),
-                        // tracked beside the FULLTEXT that reaches the same path so the line at the
-                        // end says which. It comes out of the pass's own read of the table: once the
-                        // statement is on the server the table cannot be asked again (#278).
-                        key_owed = rec.key_owed;
-                        pk_rebuild |= rec.key_owed;
-                        if !rec.refused.is_empty() {
-                            refused.push((t.clone(), rec.refused));
-                        }
-                        rec.outcome
-                    });
-                match r {
-                    Ok(target::decls::Outcome::Shadow) => {
-                        shadow = true;
-                        if !key_owed {
-                            fulltext_shadow = true;
-                        }
-                    }
-                    Ok(target::decls::Outcome::Changed) => {
-                        info!(view = %name, target = %t, "converged the declared indexes online (the table now carries E ∪ declared)");
-                        changed = true;
-                        // A write a declared UNIQUE refused is retried now that the index is gone
-                        // (`declared_collision`): its lag entry waited for this pass.
-                        if let Some(g) = self.slots[idx]
-                            .live
-                            .as_mut()
-                            .and_then(|l| l.lag.get_mut(t.as_str()))
-                        {
-                            g.retry_at = Instant::now();
-                        }
-                        // The table carries the declared set now: the pass owes it nothing.
-                        self.set_decl_owed(idx, t, &[]).await;
-                    }
-                    Ok(target::decls::Outcome::Current) => {
-                        // Nothing was owed: an old record of this target (a hand-made drop the pass
-                        // has now re-added, a declaration that arrived and converged) is cleared.
-                        self.set_decl_owed(idx, t, &[]).await;
-                    }
-                    Err(e) if target::decls::is_mdl_wait(&e) => {
-                        debug!(view = %name, target = %t, "declared index reconcile waits on a metadata lock: {e:#}");
-                        waits.push(t.clone());
-                    }
-                    Err(e) => {
-                        self.drop_decl_conn_on(t, &e);
-                        errs.push((t.clone(), format!("{t}: {e:#}")));
-                    }
-                }
-            }
-            if self.slots.get(idx).map(|s| s.def_id) != Some(def_id) {
-                continue; // a replan took this view while the pass ran
-            }
-            // The verdicts first: each refused declaration is recorded once and forgotten. The
-            // table is not owed it any more, so it never holds the row in `building` either.
-            let recorded = !refused.is_empty();
-            for (t, no) in refused {
-                self.record_idx_failures(idx, &t, no).await;
-            }
-            if !errs.is_empty() {
-                // No answer is not a verdict: the pass is retried with a backoff, and the view's
-                // row is left as it is (an index never puts its view in `error`).
-                let n = self.slots[idx].decl_fails.saturating_add(1);
-                self.slots[idx].decl_fails = n;
-                let p = supervisor::Policy::STATEMENTS;
-                let d = supervisor::backoff(n, p.base, p.cap, p.jitter).max(MDL_PARK);
-                self.slots[idx].decl_due = Some(Instant::now() + d);
-                for (t, msg) in &errs {
-                    warn!(view = %name, target = %t, attempt = n, "declared index reconcile got no answer, retrying in {d:?}: {msg}");
-                }
-                continue;
-            }
-            self.slots[idx].decl_fails = 0;
-            // A verdict recorded just now re-arms the pass at once: the table converges to what is
-            // still wanted (an index a later write broke is dropped by that pass).
-            self.slots[idx].decl_due = Some(if recorded {
-                Instant::now()
-            } else {
-                Instant::now() + if waits.is_empty() { RECHECK } else { MDL_PARK }
-            });
-            // The row goes back to `ready` when the pass found nothing more to do. It never left
-            // `ready` *because of* an index — what the view runs without is the pending and the
-            // failed record, not its state (#278 PR-4 and #469, lv-super ruling 2026-12-02) — so
-            // this is the one return from a state a build or an earlier rule put it in. A target
-            // parked on a metadata lock is not converged: the flag stays up, so the row is not
-            // returned by a pass that has not happened yet, and the attempt that really does
-            // converge the set is the one that retires it.
-            let owed = self.slots[idx].decl_pending || changed;
-            if owed {
-                if waits.is_empty() {
-                    self.slots[idx].decl_pending = false;
-                }
-                for t in &targets {
-                    if !waits.iter().any(|w| w == t) {
-                        self.set_state(&name, t, def_id, &hash, Some(plan.as_ref()), "ready", None)
-                            .await;
-                    }
-                }
-            }
-            if shadow {
-                // Named honestly, because the two reasons are different promises: a FULLTEXT is a
-                // kind the family has no online statement for, a key is a change the owner's ruling
-                // of 2026-12-03 sends to a rebuild on every family (an online
-                // `ALTER … ADD PRIMARY KEY` is not used anywhere).
-                let what = match (pk_rebuild, fulltext_shadow) {
-                    (true, true) => {
-                        "the PRIMARY KEY the definition declares and a declared FULLTEXT index"
-                    }
-                    (true, false) => "the PRIMARY KEY the definition declares",
-                    (false, true) => "a declared FULLTEXT index this family will not build online",
-                    (false, false) => "a declared index",
-                };
-                info!(view = %name, "{what} cannot be served online; planning the one rebuild that applies it");
-                self.schedule_replan(def_id, false, false);
-            }
-        }
-    }
-
-    /// Seats `target`'s half of the `/stats` `covered_keys` record (rules (a) and (d) of the owner's
-    /// ruling of 2026-12-03) from the index set the reconcile read just took: the key the definition
-    /// declares that the table's own primary key already IS, plus every declared index whose columns
-    /// are exactly that key. The answer is derived from the table, never from the definition alone,
-    /// so it says what the view runs with; it is never persisted, and the same read that decides the
-    /// pending record decides it — the two can never disagree about the same table.
+    /// Seats `target`'s half of the `/stats` `covered_keys` record from the list [`covered_keys`]
+    /// derived off the pass's read. Never persisted.
     ///
     /// Logs once per change (see [`Slot::set_covered`]), because this pass runs every few seconds and
     /// a key does not start or stop being the declared one more often than a definition changes.
-    pub(super) fn note_covered(
+    pub(super) fn seat_covered(
         &mut self,
         idx: usize,
         name: &str,
         target_name: &str,
-        owed: &target::decls::Owed,
-        decls: &[analyze::IndexDecl],
-        layout: &mv::Layout,
+        covered: Vec<crate::stats::CoveredKey>,
     ) {
-        let mut covered: Vec<crate::stats::CoveredKey> = Vec::new();
-        if let target::decls::PkState::Satisfied { name: key, cols } = &owed.pk {
-            covered.push(crate::stats::CoveredKey {
-                target: target_name.to_string(),
-                name: key.clone(),
-                columns: cols.clone(),
-                primary: true,
-            });
-        }
-        covered.extend(target::decls::covered_by_pk(decls, layout).into_iter().map(
-            |(name, columns)| crate::stats::CoveredKey {
-                target: target_name.to_string(),
-                name,
-                columns,
-                primary: false,
-            },
-        ));
         if self.slots[idx].set_covered(target_name, covered.clone()) && !covered.is_empty() {
             let keys = covered
                 .iter()
@@ -874,6 +985,75 @@ impl Engine {
             info!(view = %name, target = %target_name, "the table's own PRIMARY KEY serves {keys}: satisfied, nothing to build");
         }
     }
+}
+
+/// Dials the declared-index pass's own connection to target `t` and prepares its session, bounded
+/// by [`TARGET_CONNECT_TIMEOUT`]: the one connect both halves of the pass make — the start's, on the
+/// engine ([`Engine::decl_conn`]), and a live turn's, on its own task
+/// ([`crate::engine::reconcile`]). A free function for that reason: the task holds no engine.
+///
+/// The answer beside the connection is THIS connection's product (#332): it is the connection the
+/// pass sends its DDL on, so it is the answer the gate and the online clauses are taken from.
+pub(super) async fn decl_connect(
+    t: &str,
+    opts: &target::Opts,
+    kind: target::Kind,
+    lock_wait_s: u64,
+    declared: Option<target::Product>,
+    metrics: &crate::metrics::Metrics,
+) -> Result<(target::Conn, target::ServerInfo)> {
+    match tokio::time::timeout(TARGET_CONNECT_TIMEOUT, async {
+        let mut c = connect_target(opts, kind, lock_wait_s, metrics).await?;
+        target::decls::prepare_session(&mut c, metrics).await?;
+        let srv = match &mut c {
+            target::Conn::Mysql(c) => {
+                target::ServerInfo::detect(c, declared, &format!("target {t}'s index DDL")).await?
+            }
+            target::Conn::Postgres(_) => target::ServerInfo::Postgres,
+        };
+        Ok::<_, anyhow::Error>((c, srv))
+    })
+    .await
+    {
+        Ok(r) => r.with_context(|| format!("connecting to target {t} for the declared index pass")),
+        Err(_) => Err(anyhow!(
+            "connecting to target {t} for the declared index pass: timed out after \
+             {TARGET_CONNECT_TIMEOUT:?}"
+        )),
+    }
+}
+
+/// The `/stats` `covered_keys` half of one target (rules (a) and (d) of the owner's ruling of
+/// 2026-12-03), from the read the pass just took: the key the definition declares that the table's
+/// own primary key already IS, plus every declared index whose columns are exactly that key. The
+/// answer is derived from the table, never from the definition alone, so it says what the view runs
+/// with; the same read that decides the pending record decides it — the two can never disagree about
+/// the same table. Pure, so a live turn computes it on its own task and the loop only seats it
+/// ([`Engine::seat_covered`]).
+pub(super) fn covered_keys(
+    target_name: &str,
+    owed: &target::decls::Owed,
+    decls: &[analyze::IndexDecl],
+    layout: &crate::mv::Layout,
+) -> Vec<crate::stats::CoveredKey> {
+    let mut covered: Vec<crate::stats::CoveredKey> = Vec::new();
+    if let target::decls::PkState::Satisfied { name: key, cols } = &owed.pk {
+        covered.push(crate::stats::CoveredKey {
+            target: target_name.to_string(),
+            name: key.clone(),
+            columns: cols.clone(),
+            primary: true,
+        });
+    }
+    covered.extend(target::decls::covered_by_pk(decls, layout).into_iter().map(
+        |(name, columns)| crate::stats::CoveredKey {
+            target: target_name.to_string(),
+            name,
+            columns,
+            primary: false,
+        },
+    ));
+    covered
 }
 
 /// The index declarations of a definition script, in the order written (#278, D1): what the

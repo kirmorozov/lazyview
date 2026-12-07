@@ -17,7 +17,7 @@ use crate::lookback::Lookback;
 use crate::meta::{self, StateUpdate, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::{self, mysql, Cursor, FenceState, Reader, SourceCaps, SourceItem};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
 use mysql_async::prelude::*;
@@ -72,7 +72,7 @@ impl Engine {
     /// that arrive while no flush runs cost one pop of an empty queue and two `Option` tests.
     pub(super) async fn flush_draining(
         &mut self,
-        reader: &mut BinlogReader,
+        reader: &mut Reader,
         drained: &mut Drained,
         last_event: &mut Instant,
     ) -> Result<()> {
@@ -108,7 +108,7 @@ impl Engine {
         // view's own refresh span. Built only when telemetry is on; off, `otel_batch` stays `None`
         // and every span call below is one atomic load.
         let mut otel_flush = if otel::enabled() {
-            let parent = reader.read_batch_parent();
+            let parent = reader.mysql().read_batch_parent();
             let links = self.otel_links.remove(&OTEL_CORE).unwrap_or_default();
             let epoch = self.leader.epoch;
             Some(otel::span(otel::span::VIEW_FLUSH, |a| {
@@ -152,7 +152,7 @@ impl Engine {
                         // `read_any` (the overlap count) counts only a real item: a heartbeat
                         // carries no change and is dropped from the queue. Cost: one
                         // discriminant test on the item the push below matches on anyway.
-                        let real = !matches!(read, Ok(Some(Item::Heartbeat)));
+                        let real = !matches!(read, Ok(Some(SourceItem::Mysql(Item::Heartbeat))));
                         let b = drained.push(read, &file);
                         if owed {
                             owed_bytes += b;
@@ -202,14 +202,14 @@ impl Engine {
     /// `own_ids` is the table ids the table-map events of this flush named as ours: a map updates
     /// it (a table map always precedes the rows events it describes), and an id the server reused
     /// for another table leaves it. A table with no map entry in this flush counts, as before.
-    pub(super) fn owed_item(item: &Item, schema: &str, own_ids: &mut Vec<u64>) -> bool {
+    pub(super) fn owed_item(item: &SourceItem, schema: &str, own_ids: &mut Vec<u64>) -> bool {
         match item {
-            Item::TableMap {
+            SourceItem::Mysql(Item::TableMap {
                 table_id,
                 schema: s,
                 table,
                 ..
-            } => {
+            }) => {
                 if s.as_str() == schema
                     && (table.as_str() == meta::DEFS
                         || table.as_str() == meta::STATE
@@ -224,8 +224,8 @@ impl Engine {
                 }
                 false
             }
-            Item::Rows { table_id, .. } => !own_ids.contains(table_id),
-            Item::Statement { .. } => true,
+            SourceItem::Mysql(Item::Rows { table_id, .. }) => !own_ids.contains(table_id),
+            SourceItem::Mysql(Item::Statement { .. }) => true,
             _ => false,
         }
     }
@@ -295,7 +295,7 @@ impl Engine {
     /// shutdown was requested meanwhile.
     pub(super) async fn hold_for_builds(
         &mut self,
-        reader: &mut BinlogReader,
+        reader: &mut Reader,
         drained: &mut Drained,
         last_event: &mut Instant,
         build_rx: &mut mpsc::UnboundedReceiver<BuildDone>,
@@ -374,10 +374,17 @@ impl Engine {
             let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
                 continue;
             };
-            // #278 (P7): a live view that declares indexes wakes the loop for the pass that
-            // converges them (E4 drift, E5 a declaration added while the view is live), and one
-            // whose statements the parse refused for the pass that records them.
-            if !s.decls.is_empty() || !s.decl_refused.is_empty() {
+            // #278 (P7): every live view wakes the loop for its index round (E4 drift, E5 a
+            // declaration added while the view is live, the recheck period — whatever the view
+            // declares, an empty set included: on an idle source nothing else would bring the
+            // recheck round). Not while its round is out, and not while a build, a replan or an
+            // upstream owns the view: the round could not start, and its past due would spin the
+            // loop until it can.
+            if s.decl_round.is_none()
+                && s.next.is_none()
+                && s.waiting.is_none()
+                && !self.replan.contains_key(&s.def_id)
+            {
                 due.extend(s.decl_due);
             }
             // Stale full-mode views (and rebuilds for unknown units) wake the loop when their
@@ -597,10 +604,11 @@ impl Engine {
             }
             slow.push((t1.elapsed(), "refresh (dedup core)", 0));
         }
-        // #278 (P7): the declared-index converge runs here, on the engine's own clock, after the
-        // refreshes have been applied: a view whose declarations changed (or whose indexes drifted)
-        // is brought to the shape its definition asks for before the position is saved.
-        self.reconcile_declarations().await;
+        // #278 (P7): the declared-index rounds start here, on the engine's own clock, after the
+        // refreshes have been applied. Started, never waited for: each target's turn runs off the
+        // binlog loop under the one liveness rule (`crate::engine::reconcile`), so a target that
+        // stops answering costs its own turn and never this flush.
+        self.idx_service().await;
         if let Err(e) = self.persist_position(false).await {
             self.meta_failed(e, "saving the binlog position").await?;
         }
@@ -621,6 +629,16 @@ impl Engine {
         // server's costs one empty-set check, nothing else.
         for i in 0..self.slots.len() {
             self.save_owed_records(i).await;
+            // The same for the built record of the index model: a record the pass could not write
+            // (the leadership gate held it, or the statement failed) is owed to the flush, which is
+            // the one place a `_lazyview_state` write is known to return. Without it a restart would
+            // not know which of the table's indexes the engine built, and that is the difference
+            // between dropping a dropped declaration's index and touching the operator's.
+            self.save_built_records(i).await;
+            // And the deferred carry of a rebuild the online pass still owes (kind 3). A carry whose
+            // record never landed is an operator's index that went with the old table if this process
+            // dies before that pass, which is the one failure of the index model no log line undoes.
+            self.save_carry_records(i).await;
         }
         self.publish_stats();
         Metrics::add(&self.metrics.flushes, 1);

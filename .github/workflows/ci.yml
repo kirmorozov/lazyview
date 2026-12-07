@@ -67,8 +67,10 @@ name: ci
 # the binaries from the build artifact, start their group's servers with ONE `docker compose up`
 # and execute their shard against ALL of them at once, the way the PostgreSQL jobs run pg14-pg19
 # in one job (owner 2026-11-26: "build once, fan out the runs ... make sure we efficient on code";
-# "every supported flavor stays blocking on main"): the comprehensive set is 33 cells -- the mysql,
-# mariadb, advisory and supervisor-off groups x binary shards (18) plus one chaos cell per flavor
+# "every supported flavor stays blocking on main"): the comprehensive set is 38 cells -- the
+# latest-LTS, mysql, mariadb, advisory and supervisor-off groups x binary shards (23: the latest-LTS
+# five are in it too, lv-super's ruling of 2026-12-06 that main and the nightly run the latest-lts
+# tier; scripts/ci-cells.sh rule 10 pins it) plus one chaos cell per flavor
 # (15 with the supervisor-off leg, see below) -- and a PR runs the cells its paths select (scripts/ci-cells.sh
 # is the one definition; the `scope` job feeds it to the matrix). A flavor that goes red on main
 # after a landing is reverted or fixed forward the SAME DAY.
@@ -1941,8 +1943,10 @@ jobs:
     #              HERE (its step "recovery kills": m3 needs this cell's daemon), its two-target
     #              kill in the postgres-target job, and in the plain shards only the daemon-free
     #              kills (the other two tests are subject-filtered there, skip-guard style).
-    # The comprehensive set is 5+5+4+4 = 18 binary-shard cells plus 15 chaos cells (14 flavors + the
-    # supervisor-off leg: mariadb1011 with LAZYVIEW_SUPERVISOR=off, as before #390) = 33, more than
+    # The comprehensive set is 5+5+5+4+4 = 23 binary-shard cells -- the latest-LTS group's 5 next to
+    # the mysql, mariadb, advisory and supervisor-off ones (lv-super's ruling of 2026-12-06: main and
+    # the nightly run the latest-lts tier) -- plus 15 chaos cells (14 flavors + the supervisor-off leg:
+    # mariadb1011 with LAZYVIEW_SUPERVISOR=off, as before #390) = 38, more than
     # the 20 runners of the repo: the last chaos cells queue behind the others on a push, which
     # nobody waits for. A PR runs the 5 cells of the latest-LTS group. The cell is named e.g.
     # "integration (mysql group, shard B)" or "integration (advisory group, shard A, advisory)".
