@@ -174,7 +174,7 @@ pub struct Lag {
 #[derive(Debug, Clone, Default)]
 pub struct MemRow {
     pub rss_kib: u64,
-    /// `/metrics` gauge `lazyview_inflight_rows` (`src/metrics.rs:105`).
+    /// `/metrics` gauge `lazyview_inflight_rows` (`src/metrics.rs:109`).
     pub inflight_rows: u64,
     /// Sum of the per-view `ids_pending` (`src/stats.rs:308`).
     pub ids_pending: u64,
@@ -734,7 +734,7 @@ async fn check_once(
     let _ = wait_until(
         "in-flight rows to drain",
         Duration::from_secs(30),
-        || async { Ok(eng.metrics.gauges.inflight_rows.load(Ordering::Relaxed) == 0) },
+        || async { Ok(eng.metrics.inflight_rows_value() == 0) },
     )
     .await;
     let mut sc = src.conn().await?;
@@ -958,7 +958,7 @@ impl Window {
     }
 }
 
-/// The counters of the budget table of §4 (`src/metrics.rs:47`–`86`), as `self - since` pairs.
+/// The counters of the budget table of §4 (`src/metrics.rs:51`–`90`), as `self - since` pairs.
 pub fn counters(eng: &Engine, since: &Snapshot) -> Vec<(&'static str, u64)> {
     let d = eng.snapshot().since(since);
     vec![
@@ -1219,7 +1219,7 @@ pub fn slope_kib_per_hour(points: &[(f64, u64)]) -> f64 {
 pub async fn mem_sample(eng: &Engine, db: &Db, specs: &[ViewSpec], addr: &str) -> Result<MemRow> {
     let mut row = MemRow {
         rss_kib: vm_rss_kib()?,
-        inflight_rows: eng.metrics.gauges.inflight_rows.load(Ordering::Relaxed),
+        inflight_rows: eng.metrics.inflight_rows_value(),
         ..Default::default()
     };
     for s in specs {
