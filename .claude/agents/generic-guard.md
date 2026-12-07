@@ -179,14 +179,27 @@ S6. REVIEW R3, hot path: every cost claim is VERIFIED against the code, not just
     `r.ids.iter().map(...).sum::<usize>()`; opened further, `Buffer::bytes` walked `pending` and
     `IdSet::bytes` every stored tuple. Every collection there is bounded by pending work, not by a
     constant, so the claimed "O(targets)" is false and the step is a FINDING. The same run on the code
-    after #607 returns three field reads and no walk, so the step is a note.
+    after #607 returns 4 hits — `.iter()`, `.map(|tg| tg.buffer.bytes())`, `.sum()` and
+    `for tg in self.targets.iter().flatten()` — every one over `self.targets`, the plan's target list
+    fixed at plan time. Each per-target read (the sum's `tg.buffer.bytes()`, the loop's running-chunk
+    `bytes`) and the single trailing `self.hops.bytes()` are O(1) incrementals (`Buffer::bytes`,
+    `HopCache::bytes`) whose full recount runs only inside `debug_assert_eq!`. So the run is O(targets)
+    per call with an O(1) read per target, bounded by the plan-time target list and not by pending work
+    — and that bound, not the absence of a walk, is what makes the step a note.
 
     S6.4 Decide each step against what S6.2 and S6.3 found:
       (a) a cost line claiming O(1), O(targets), "constant", "no allocations" or "one X per check /
-          per flush" over code that walks buffers, pending id sets, the hop cache, a running chunk or a
-          list of views or targets is a FINDING: name the walk (`file:line`), the collection and that
-          nothing bounds it -> keep the aggregate incrementally where its entries come and go ("What the
-          author must provide" 2), as #607 does, instead of re-summing it per item.
+          per flush" is a FINDING when, on a per-event / per-item / per-flush-check path, the code walks
+          a collection bounded by nothing — one that grows with the workload (pending id sets, buffers,
+          hop-cache entries, buffered rows, "views or targets seen so far"). Name the walk (`file:line`),
+          the collection and that nothing bounds it -> keep the aggregate incrementally where its entries
+          come and go ("What the author must provide" 2), as #607 does, instead of re-summing it per
+          item. A walk over a list FIXED AT PLAN TIME (the plan's targets, the views of a plan) is
+          O(targets) / O(views), not O(data): there the claim is TRUE and the step is a note when the
+          only walk is over that list with an O(1) read per element. Calibration pair, so two reviewers
+          reach the same verdict from the text: #311's `bytes` walked pending id sets, the generation in
+          flight and stored tuples (bounded by nothing) — a FINDING; #607's `bytes` walks only
+          `self.targets`, fixed at plan time, with an O(1) incremental read per target — a note.
       (b) a missing cost line for a hot-path step is a FINDING.
       (c) a cost line you could not verify, because the code it calls is outside the change or it
           points at a report you were not given, is a FINDING asking for that evidence — never a note,
