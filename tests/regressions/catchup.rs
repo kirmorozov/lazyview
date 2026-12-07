@@ -2445,15 +2445,14 @@ fn reg_catchup_work_counts_only_its_own_queries() {
         let t = std::time::Instant::now();
         let foreign = loop {
             let f = eng.snapshot().since(&before).lookup_queries;
-            if f >= 50 {
+            if f >= 100 {
                 break f;
             }
             ensure!(
                 t.elapsed() < t_catchup(),
-                "the loop asked {f} statements while the run stood parked, which is the run's own \
-                 work and not the foreign kind: the loop never resolved the 2000 units of \
-                 r_c_live, so this run had nothing to exclude and its tally would prove nothing — \
-                 fix the fixture, not the assertion"
+                "the loop asked {f} statements while the run stood parked: the loop never resolved \
+                 the 2000 units of r_c_live, so this run had nothing to exclude and its tally \
+                 would prove nothing — fix the fixture, not the assertion"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
@@ -2471,11 +2470,15 @@ fn reg_catchup_work_counts_only_its_own_queries() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        // The run asked a handful (two changed rows, a few keys) while the instance asked more than
-        // ten times as many over the same window. Read as a delta of the shared counter, the run's
-        // number would be the loop's whole and this line is where it fails.
+        // Both bounds, in one place: the run asked a handful (two changed rows, a few keys) while
+        // the instance asked more than ten times as many over the same window. The second is not
+        // decoration — the first run of the red leg slipped past the cap alone, reporting the
+        // window's 69 statements against a cap of 64 because the window had only managed 66 by the
+        // time the run was let go. A borrowed counter reports the window's whole, so it can never
+        // be under a tenth of it: the cap AND the ratio are what make that leg red every time, and
+        // the floor above is deliberately larger than the cap so the two cannot meet in the middle.
         ensure!(
-            (1..=64).contains(&lookups),
+            (1..=64).contains(&lookups) && foreign > 10 * lookups.max(1),
             "the run reported lookups={lookups} while the instance's own counter moved by {foreign} \
              over the same window: a run's Work must be its own statements, not a delta of a \
              counter the loop and the other runs share (stats.rs counts a refresh by these very \
