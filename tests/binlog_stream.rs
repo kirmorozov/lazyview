@@ -2122,6 +2122,9 @@ async fn stream_update_after_image_of_a_generated_table_skips_them_by_ordinal() 
             .await?;
             let mut ours: HashMap<u64, String> = HashMap::new();
             let (mut got_insert, mut got_update, mut saw_marker) = (false, false, false);
+            // What the UPDATE's after image really kept, for the line this test prints: a green
+            // run should say for itself which of its two cases the server exercised.
+            let mut upd_after: Option<(usize, usize)> = None;
             // The marker is the workload's last statement, so reading up to it is what proves both
             // rows events of our table arrived and none is still coming. Its name is ours alone:
             // another session's marker on this shared server must not end the run (#272).
@@ -2234,6 +2237,23 @@ async fn stream_update_after_image_of_a_generated_table_skips_them_by_ordinal() 
                                     want,
                                     &keep(&row_upd(), want),
                                 )?;
+                                // The same fact check_image already asserts, asked as the question
+                                // worth answering: an ordinal mismatch from check_image blames the
+                                // image, while the fault would be the release table this file
+                                // pins. Say which of the two disagrees, in its own words.
+                                let short = ta.vals.len() < cols.len();
+                                ensure!(
+                                    short == base_only,
+                                    "{s}.gen on {}: the UPDATE after image holds {} of {} \
+                                     columns, so this server writes {} images, but the release \
+                                     table pinned in this file classifies it base-only as \
+                                     {base_only}",
+                                    info.version,
+                                    ta.vals.len(),
+                                    cols.len(),
+                                    if short { "short (base-only)" } else { "full" }
+                                );
+                                upd_after = Some((ta.vals.len(), cols.len()));
                                 got_update = true;
                             }
                             _ => {}
@@ -2250,6 +2270,12 @@ async fn stream_update_after_image_of_a_generated_table_skips_them_by_ordinal() 
                 "the marker of {s} arrived with {} of our two rows events (insert {got_insert}, \
                  update {got_update})",
                 usize::from(got_insert) + usize::from(got_update)
+            );
+            let (kept, width) = upd_after.expect("got_update says the UPDATE was read");
+            println!(
+                "{s}: {} images on {} (the UPDATE after image keeps {kept} of {width} columns)",
+                if base_only { "base-only" } else { "full" },
+                info.version
             );
             reader.close().await?;
             w.query_drop(format!("DROP DATABASE `{s}`")).await?;
