@@ -27,8 +27,10 @@
 //! `ready`); a turn that got no answer is retried on a backoff and says nothing on the row; a
 //! metadata lock parks the view's next round briefly; a key or a FULLTEXT the family cannot serve
 //! online plans the one rebuild that does. What the table lacks is reported by the turn BEFORE its
-//! statement goes out ([`IdxMsg::Owed`]), so the pending record names an index while the `ALTER`
-//! that adds it is on the server.
+//! statement goes out ([`IdxMsg::Owed`]), and a turn that is about to add an index waits for the
+//! loop to have recorded it: the pending record names an index before the `ALTER` that adds it is on
+//! the server, as it did when the pass ran in line (#484, #530 — a target that goes silent under
+//! that statement leaves the record saying what the view runs without there).
 use crate::analyze::{self, ViewPlan};
 use crate::engine::connect::{connect_retry_delay, server_code};
 use crate::engine::indexes::{covered_keys, decl_connect, RECHECK};
@@ -41,7 +43,7 @@ use anyhow::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 /// How often the loop looks for a turn's report while one runs or waits: the step the lag retries
@@ -84,13 +86,16 @@ impl IdxJob {
 /// What a turn reports, in order on one channel.
 pub(super) enum IdxMsg {
     /// What one view's table lacks, read before its statement goes out: the pending record and the
-    /// `/stats` covered keys, written by the loop while the statement runs.
+    /// `/stats` covered keys. `ack` is answered once the loop has written them; the turn waits for it
+    /// before it adds anything, and a dropped `ack` (the view's round is gone) cancels that view's
+    /// statement.
     Owed {
         t: String,
         round: u64,
         def_id: u64,
         names: Vec<String>,
         covered: Vec<crate::stats::CoveredKey>,
+        ack: Option<oneshot::Sender<()>>,
     },
     /// The turn is over (boxed: it carries every job of the turn back, and the channel holds the
     /// small `Owed` reports too).
@@ -277,13 +282,43 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
         );
         let key_owed = matches!(owed.pk, target::decls::PkState::Rebuild { .. });
         let covered = covered_keys(&t, &owed, &job.decls, &job.layout);
+        // A table the converge will send a statement to has its record written first, and only by
+        // an instance whose leadership gate is open (see the module note and `Engine::idx_fold`). One
+        // that gets no statement only has its record refreshed, and does not wait for that.
+        let (drops, adds, _, _) = target::decls::online_plan(
+            &job.name,
+            &job.name,
+            &job.layout,
+            &job.decls,
+            &turn.srv,
+            &job.naming,
+            &job.built,
+            have,
+            &extra,
+        );
+        let (ack, acked) = if drops.is_empty() && adds.is_empty() {
+            (None, None)
+        } else {
+            let (a, b) = oneshot::channel();
+            (Some(a), Some(b))
+        };
         let _ = tx.send(IdxMsg::Owed {
             t: t.clone(),
             round: job.round,
             def_id: job.def_id,
             names: owed.names,
             covered,
+            ack,
         });
+        if let Some(acked) = acked {
+            if acked.await.is_err() {
+                let why = "the view's round ended, or the leadership gate closed, before its \
+                           pending record was written"
+                    .to_string();
+                turn.views.push((job, IdxResult::NoAnswer(why)));
+                continue;
+            }
+        }
         let converge = target::decls::converge(
             &mut conn,
             &turn.srv,
@@ -579,13 +614,20 @@ impl Engine {
                     def_id,
                     names,
                     covered,
+                    ack,
                 } => {
+                    // A round that is gone drops `ack`: its turn sends nothing for that view.
                     let Some(idx) = self.idx_round_slot(def_id, round) else {
                         continue;
                     };
                     self.set_decl_owed(idx, &t, &names).await;
                     let name = self.slots[idx].name.clone();
                     self.seat_covered(idx, &name, &t, covered);
+                    // No statement from an instance that cannot prove its lock (A-06): a closed
+                    // gate drops `ack`, and the turn sends nothing for this view.
+                    if let Some(ack) = ack.filter(|_| !self.leader_holds_writes()) {
+                        let _ = ack.send(());
+                    }
                 }
                 IdxMsg::Done(turn) => self.idx_fold_turn(*turn).await,
             }
@@ -738,8 +780,11 @@ impl Engine {
             changed,
             ..
         } = *rd;
-        // Armed while the round ran (a declaration change, a swap): the earlier of the two wins.
+        // Armed while the round ran (a declaration change, a swap): the earlier of the two wins. A
+        // round re-armed that way also answered for what the view WAS when it started, so it never
+        // clears `decl_pending` — a reload that set it mid-round owes the next round that flag.
         let armed = self.slots[idx].decl_due;
+        let current = armed.is_none();
         let rearm = |s: &mut Slot, due: Instant| {
             s.decl_due = Some(armed.map_or(due, |a| a.min(due)));
         };
@@ -754,7 +799,9 @@ impl Engine {
             };
             let s = &mut self.slots[idx];
             rearm(s, due);
-            s.decl_pending = false;
+            if current {
+                s.decl_pending = false;
+            }
             return;
         }
         let (def_id, name) = (self.slots[idx].def_id, self.slots[idx].name.clone());
@@ -804,7 +851,7 @@ impl Engine {
         // converged, so the flag stays up for the attempt that really converges the set.
         let owed = self.slots[idx].decl_pending || changed;
         if owed {
-            if waits.is_empty() {
+            if waits.is_empty() && current {
                 self.slots[idx].decl_pending = false;
             }
             for t in &targets {

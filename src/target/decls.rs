@@ -1719,6 +1719,32 @@ pub(crate) fn owed_online(
     Owed { names, pk }
 }
 
+/// What [`converge`] will do to the live table `table`, decided without a round trip: the drops, the
+/// adds, whether only a rebuild can serve what is declared (a FULLTEXT the family will not add
+/// online), and the declarations refused by the checks. A pure function of the same inputs, so a
+/// caller that must do something BEFORE a statement goes out (the live pass records what the table
+/// lacks first) can ask whether one will.
+pub(crate) fn online_plan(
+    table: &str,
+    view: &str,
+    layout: &Layout,
+    decls: &[IndexDecl],
+    srv: &ServerInfo,
+    naming: &Naming,
+    built: &[String],
+    have: &[Actual],
+    extra: &[Wanted],
+) -> (Vec<String>, Vec<Wanted>, bool, Vec<Refusal>) {
+    let (mut want, refused) = desired(view, decls, layout, srv, naming);
+    // What a rebuild deferred to this pass (the hand-made indexes PostgreSQL could not name while
+    // the live table held them) rides the same plan as a declaration: one decision, one pass.
+    want.extend(extra.iter().cloned());
+    // `plan_changes` is the ONE decision of what a table must lose and gain; this is the pass that
+    // sends it, so the family differs only in the statements, never in the rule.
+    let (drops, adds, shadow) = plan_changes(table, &want, have, built, true, srv);
+    (drops, adds, shadow, refused)
+}
+
 /// Converges the index set of the live table `schema`.`table` to `E ∪ declared ∪ the record's
 /// built set` with the family's online DDL. Idempotent: a table that already matches answers
 /// [`Outcome::Current`] without sending any statement (E2 (c): "the statement is not re-applied once
@@ -1748,13 +1774,8 @@ pub(crate) async fn converge(
     have: &[Actual],
     extra: &[Wanted],
 ) -> Result<(Outcome, Vec<Refusal>)> {
-    let (mut want, mut refused) = desired(view, decls, layout, srv, naming);
-    // What a rebuild deferred to this pass (the hand-made indexes PostgreSQL could not name while
-    // the live table held them) rides the same plan as a declaration: one decision, one pass.
-    want.extend(extra.iter().cloned());
-    // `plan_changes` is the ONE decision of what a table must lose and gain; this is the pass that
-    // sends it, so the family differs only in the statements, never in the rule.
-    let (drops, adds, shadow) = plan_changes(table, &want, have, built, true, srv);
+    let (drops, adds, shadow, mut refused) =
+        online_plan(table, view, layout, decls, srv, naming, built, have, extra);
     // The declared key rides the same verdict as a live FULLTEXT: a rebuild, not a statement.
     let shadow = shadow || matches!(pk_state(layout, have), PkState::Rebuild { .. });
     let outcome = if shadow {
