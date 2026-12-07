@@ -2333,15 +2333,25 @@ pub(super) async fn build_task(
                 // answers (#379).
                 let (opts, kind, m) = (&spec.opts, spec.kind, &*metrics);
                 // The read is of the table this shadow REPLACES: after the swap it is gone, and an
-                // index the operator put on it would have gone with it. `spec.built` keeps the
-                // indexes lazyview created from a declaration out of the set — those the definition
-                // decides, not the operator.
+                // index the operator put on it would have gone with it. What lazyview owns there is
+                // kept out of the set — those the definition decides, not the operator: what it
+                // declares, and what the record says it built (#624: the record alone lags a pass
+                // that has built a declared index and not been folded yet, and the declared index
+                // was carried as the operator's).
+                let owned = target::decls::owned_names(
+                    &name,
+                    &spec.decls,
+                    &layout,
+                    srv,
+                    &spec.naming,
+                    &spec.built,
+                );
                 let hand = match target::while_answering(
                     opts,
                     kind,
                     target_timeout,
                     m,
-                    target::decls::hand_made(c, ts, &name, &spec.built, &new_cols),
+                    target::decls::hand_made(c, ts, &name, &owned, &new_cols),
                 )
                 .await
                 {
