@@ -1832,13 +1832,15 @@ fn chaos_src_blackhole_mid_loop_read() {
 /// The silence is a `latency` toxic that outlasts every wait the test takes while it is armed (the
 /// reason it is not the `timeout` toxic: see [`src_blackhole_mid_build_read`]).
 ///
-/// The catch-up must give up on its silent source, and its report must take the existing arm of a
-/// failed catch-up, the one outcome #531's silent build has too (lv-super's ruling on #639): ONE
-/// line at ERROR naming the silence, the view's state rows `error` with that reason, the live view
-/// next to it still `ready`, the loop's own query-role session not healed or replaced (a silence
-/// is not `binlog::is_transient`), and the version that never served built again on the replan
-/// backoff. Once the source answers again, both views must be exact at convergence, the changes
-/// the failed run held included.
+/// The catch-up must give up on its silent source and report while the silence lasts: its own
+/// `catch-up report: sending` line, which the task writes itself (the binlog loop takes the report
+/// in only once the source answers again, because the flush that reads it fences on the query
+/// role first). Then the report must take the existing arm of a failed catch-up, the one outcome
+/// #531's silent build has too (lv-super's ruling on #639): ONE line at ERROR naming the silence,
+/// the view's state rows `error` with that reason, the live view next to it still `ready`, the
+/// loop's own query-role session not healed or replaced (a silence is not
+/// `binlog::is_transient`), and the version that never served built again on the replan backoff.
+/// Both views must then be exact at convergence, the changes the failed run held included.
 async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     const VIEW: &str = "w_cu_silent";
     const WITNESS: &str = "w_cu_bside";
@@ -1980,19 +1982,21 @@ async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     );
     exec(&mut gate, "UNLOCK TABLES").await?;
     gate.disconnect().await.ok();
-    // The catch-up's failure, as the engine reports it for the view (`slot_error`).
-    let failed_lines = |text: &str| -> Vec<String> {
+    // The run's own word that it is over: `buffered_task` logs it as it sends its report, on the
+    // task, so nothing the binlog loop waits on can hide it. (The loop cannot read the report while
+    // its query role is silent: the visibility fence of the flush that takes it in is a round trip
+    // on that role, so the engine's own answer comes once the source answers again.)
+    let reported = |text: &str| {
         text.lines()
-            .filter(|l| l.contains(VIEW) && l.contains(CATCHUP_FAILED))
-            .map(str::to_string)
-            .collect()
+            .any(|l| l.contains(VIEW) && l.contains("catch-up report: sending"))
     };
     let gave_up = || {
         let log = &log;
-        async move { Ok(!failed_lines(&log_tail(log, armed_at)?).is_empty()) }
+        async move { Ok(reported(&log_tail(log, armed_at)?)) }
     };
     if let Err(e) = wait_until(
-        "the catch-up to give up on its silent source (its failure, reported for the view)",
+        "the catch-up to give up on its silent source and report (its own `catch-up report: \
+         sending` line)",
         FAULT_BUDGET,
         gave_up,
     )
@@ -2012,8 +2016,30 @@ async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
             sessions().await?
         )));
     }
+    ctx.log("the catch-up gave up on its silent source and reported".to_string());
+    // The silence ends here. The one statement of the loop's own it can hold by now is the fence
+    // the report asked for, sent a moment ago: answered once the toxics go, long before its own
+    // probe would give its session up.
+    for name in ["hole_up", "hole_down"] {
+        toxi.remove_toxic(&p, name).await?;
+    }
     // The shape of a failed catch-up (lv-super's ruling on #639): the existing arm, the one
     // outcome #531's silent build has too. ONE line, at ERROR, naming the silence…
+    let failed_lines = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.contains(VIEW) && l.contains(CATCHUP_FAILED))
+            .map(str::to_string)
+            .collect()
+    };
+    wait_until(
+        "the engine to report the failed catch-up for the view",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(!failed_lines(&log_tail(log, armed_at)?).is_empty()) }
+        },
+    )
+    .await?;
     let failed = failed_lines(&log_tail(&log, armed_at)?);
     ensure!(
         failed.len() == 1
@@ -2021,14 +2047,10 @@ async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
             && failed[0].contains("stopped answering"),
         "{tag}: the catch-up's failure is not one ERROR line naming the silence: {failed:?}"
     );
-    ctx.log(format!(
-        "the catch-up gave up on its silent source: {}",
-        failed[0]
-    ));
-    // …and the view's rows say `error` with that reason, while the live view next to it stays
-    // `ready`. Read with the silence still armed: the retry waits the first replan backoff (1 s,
-    // `schedule_replan`), and its `replan_slot` reads the source's position (`catalog_head`) on the
-    // query role before `start_next` writes `building`, so the row cannot move under this read.
+    ctx.log(format!("the failed catch-up: {}", failed[0]));
+    // …the view's rows say `error` with that reason (they do from that line until the retry's
+    // `start_next` writes `building`, no sooner than the first replan backoff, 1 s, later), and
+    // the live view next to it stays `ready`.
     let failed_row = |rows: &[StateRow]| {
         !rows.is_empty()
             && rows.iter().all(|r| {
@@ -2058,9 +2080,6 @@ async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         !rows_b.is_empty() && rows_b.iter().all(|r| r.state == "ready"),
         "{tag}: the live view did not stay ready while the catch-up next to it failed: {rows_b:?}"
     );
-    for name in ["hole_up", "hole_down"] {
-        toxi.remove_toxic(&p, name).await?;
-    }
     // The retry: the version that never served is built again on the replan backoff, and serves.
     wait_ready_tolerant(&mut c, &mut eng, &[VIEW, WITNESS], t_ready()).await?;
     let after_failure = log_tail(&log, armed_at)?;
