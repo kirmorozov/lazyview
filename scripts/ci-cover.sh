@@ -12,21 +12,39 @@
 #   scripts/ci-cover.sh --decide       (the `scope` job) stdin: the `scripts/ci-cells.sh --scope` lines;
 #                                      env: EVENT, SHA, RUN, REPO, BASE_SHA, LONG_SOAK, GH_TOKEN.
 #                                      Prints the FINAL scope output lines: the same keys plus
-#                                      `covered=true|false` (+ covered_by/covered_tier/covered_url),
+#                                      `covered=true|false` (+ covered_by/covered_tier/covered_url) and
+#                                      `base_covered=true|false` (+ base_covered_by/base_covered_url),
 #                                      with the run keys emptied when a completed successful run on
-#                                      this head sha already proved this run's checks.
+#                                      this head sha already proved this run's checks. `base_covered`
+#                                      is the cheaper half of the same evidence, read per check rather
+#                                      than for the whole run: the six cheap base jobs (`lint`, `helm`,
+#                                      `supply-chain`, `library shape`, the two `optional features`)
+#                                      skip on it even when the run must still execute its cells
+#                                      (#647). `build test binaries` and `unit tests` are never in that
+#                                      half: every cell and `unit tests` itself download THIS run's
+#                                      `test-bins` artifact.
 #   scripts/ci-cover.sh --needed       stdin: the same scope lines -> the check names this run must
 #                                      pass, one per line (its proof set: what it runs and what `ci ok`
 #                                      requires of it). `--decide` compares a candidate against this.
+#   scripts/ci-cover.sh --base-need    stdin: the same scope lines -> the check names of the base jobs
+#                                      this run would run that another run's SUCCESS can stand in for
+#                                      (the six above; what `base_covered` is decided against).
 #   scripts/ci-cover.sh --candidates   the candidate runs the API gives, as JSON (debug; what --decide
-#                                      reads; LVS_COVER_JSON replaces the API call in the self-test)
+#                                      reads; LVS_COVER_JSON replaces the whole candidate call,
+#                                      LVS_COVER_RUNS_JSON + LVS_COVER_JOBS_DIR replace only the two
+#                                      API calls, so --self-test exercises the candidate loop itself)
 #   scripts/ci-cover.sh --self-test    the whole rule on fixtures, no network: covered / not covered by
 #                                      tier, a failed run, an in-progress run, another sha, one check
 #                                      short, the run itself, a stale run, a moved base, a main push,
 #                                      the nightly, ci:full on a draft (it runs the full set, so only a
 #                                      full run covers it), a ci:selected draft run covering the ready
 #                                      run (and a red / missing / foreign-sha proof NOT covering it), and
-#                                      a base-only run NOT covering a ci:selected run (its cells must run)
+#                                      a base-only run NOT covering a ci:selected run (its cells must run);
+#                                      then the base jobs (#647): every candidate on the head reaches the
+#                                      decision (not only the last one the API listed), the cheap base
+#                                      jobs covered by an earlier green run while the cells still run, one
+#                                      base check missing from the proof NOT covering them, and a red proof
+#                                      covering nothing
 #
 # THE RULE, exactly:
 #   * a candidate is a run of THIS workflow (ci.yml) with head_sha == this run's head sha, status
@@ -53,6 +71,27 @@
 #     the ready run is skipped ONLY when a single green run on the exact head passed EVERY check it needs;
 #     any red, pending or missing check, or a proof on a different sha, forces the ready run to run. So no
 #     required check is ever skipped without a SUCCESS on the exact head (self_test cases 15-16).
+#   * THE SAME EVIDENCE PER BASE JOB (owner 2026-12-08, #647, measured on PR #644 head 4d9cac0): the
+#     `ci:selected` proof ran the path-selected set green on the head and the ready run still EXECUTED
+#     the base jobs (lint, build test binaries, library shape, the two optional features, helm,
+#     supply-chain), 15-25 min plus runner queueing where #615 promised ~1-2 min. Two things were wrong,
+#     and both are pinned by the self-test now:
+#       - `candidates` built its array with `jq -n`, which never reads the accumulator it was handed, so
+#         EVERY candidate list held only the LAST run the API returned -- newest-first, so the OLDEST run
+#         of the head: the draft's pre-label base run, which covers no ready run needing cells. The
+#         covering `ci:selected` run was invisible and nothing short-circuited (case 17).
+#       - the all-or-nothing cover is the right rule for the run as a whole, but it left no way to honour
+#         a check-run that DID succeed on the exact head: one red cell sent the whole ready run, base jobs
+#         included, back to the queue. So `base_covered` decides the six cheap, self-contained base jobs
+#         per check: they skip when SOME completed successful run of this workflow on the EXACT head sha
+#         has the SUCCESS check-run of EVERY one of them (case 18). A check with no SUCCESS there is never
+#         skipped: one of the six missing from every candidate leaves the whole group running (case 19),
+#         and so does a red or in-progress or foreign-sha or stale candidate (case 20) -- `--jobs base`
+#         names the group, `--base-need` prints the six names for this run.
+#     `build test binaries` and `unit tests` are deliberately NOT in that group, and that is not an
+#     oversight: the cells and `unit tests` download THIS run's `test-bins` artifact
+#     (actions/download-artifact carries no run-id), so a run that executes a cell must build them. They
+#     are skipped only by the whole-run cover, where nothing runs at all.
 #   * nothing here weakens what a landing needs: the covering run is a green run of this workflow on
 #     the exact head sha, which is the proof lv-super's landing pass already reads (tmp/lvs-land-ready.sh).
 set -euo pipefail
@@ -95,6 +134,32 @@ current_need() {
             "$(key soak30 <<<"$scope")" "${LONG_SOAK:-false}"
 }
 
+# ---- the base jobs another run's SUCCESS can stand in for (#647) ------------------------------------
+# The six cheap, self-contained base jobs: what `--jobs base` lists (the ONE definition, so the names
+# cannot drift from ci.yml) minus the four checks every run executes for itself --
+#   `run scope` and `ci ok`  the gate and the verdict: they report on every run, covered or not,
+#   `build test binaries`   every cell and `unit tests` download THIS run's `test-bins` artifact
+#                           (actions/download-artifact carries no run-id), so a run that runs a cell has
+#                           to build the binaries itself -- skipping the build would fail the cell,
+#   `unit tests`            same artifact, same reason (and it is a required check of every PR).
+# So a run that must execute its cells still skips the six: the whole point of #647, because the ready
+# run of a head whose `ci:selected` proof already went green was paying 15-25 min for lint, helm,
+# supply-chain, library shape and the two feature builds a green run of the SAME sha had already proven.
+base_names() {
+  comm -23 <(printf '%s\n' "$("$CELLS" --jobs base)" | grep -v '^$' | sort -u) \
+           <(printf '%s\n' "$("$CELLS" --names scope ci-ok unit build-tests)" | grep -v '^$' | sort -u)
+}
+
+# the six names THIS run would run and no other job of this run needs an artifact from: the base group
+# intersected with the run's own proof set, so a docs-only run is asked about `lint` alone and a run that
+# never starts `helm` is never told helm was covered. stdin: the scope lines.
+base_need() {
+  local scope need
+  scope=$(cat)
+  need=$(current_need <<<"$scope")
+  comm -12 <(printf '%s\n' "$need" | grep -v '^$' | sort -u) <(base_names)
+}
+
 # the names a COMPREHENSIVE run legitimately does not have: this run needs them and `--jobs full` does
 # not list them, because the map replaces them (`groups` replaces `lts` and `slow`, `chaos` replaces
 # `chaos2`: scripts/ci-cells.sh normalize). The whole mysql and mariadb group cells prove what those
@@ -108,29 +173,94 @@ dropped_by_full() {
 }
 
 # ---- the candidates --------------------------------------------------------------------------------
-# The runs of this workflow on this head sha, as one JSON array; each entry is the API's run object
-# plus `jobs`: the names of the jobs that PASSED in it. The status/conclusion filter is here (to keep
-# the job calls few) and again in decide (so the self-test really tests it).
+# one `gh api` call with ONE bounded retry. #489's rule for the flaky side of the API, applied to this
+# script's own calls: a transient 502 here (seen on a jobs page while measuring #647) would fail the
+# assignment, `set -e` would end the script, and `scope` -- the ONE job every other job and `ci ok`
+# waits on -- would go red on a commit a green run already proved. One retry, then the failure is
+# reported to the caller, which drops that candidate rather than guessing (see candidates).
+# The two streams stay apart: gh's own messages go to a file and only into the note, never into the data,
+# because a line of `gh:` noise read as a job name would decide a cover (and read as a missing check).
+gh_api() {
+  local out rc='' errf
+  errf=$(mktemp)
+  # `|| rc=$?` and not `if ...; then ...; fi` + `rc=$?`: after a failed `if` condition with no else, the
+  # `if` STATEMENT succeeded, so $? there is 0 and a dead call would have been reported as an empty,
+  # successful answer.
+  out=$(gh api "$@" 2>"$errf") || rc=$?
+  if [ -z "$rc" ]; then printf '%s\n' "$out"; rm -f "$errf"; return 0; fi
+  echo "ci-cover: gh api $* failed (rc=$rc: $(head -n1 "$errf")), retrying once" >&2
+  sleep 5   # bounded backoff for a transient API error, not a wait for a condition
+  rc=''
+  out=$(gh api "$@" 2>>"$errf") || rc=$?
+  if [ -z "$rc" ]; then printf '%s\n' "$out"; rm -f "$errf"; return 0; fi
+  echo "ci-cover: gh api $* failed again (rc=$rc: $(head -n1 "$errf"))" >&2
+  rm -f "$errf"
+  return $(( rc > 0 ? rc : 1 ))
+}
+
+# the run objects of this workflow on this head sha that can carry a proof: completed, successful, and
+# of event pull_request or workflow_dispatch. The filter sits here (to keep the job calls few) AND again
+# in decide, so the self-test really tests it. LVS_COVER_RUNS_JSON replaces this call in the self-test.
+runs_on_head() {
+  [ -z "${LVS_COVER_RUNS_JSON:-}" ] || { jq -c 'if type == "array" then . else [.] end' "$LVS_COVER_RUNS_JSON"; return 0; }
+  local repo=${REPO:-${GITHUB_REPOSITORY:-}} sha=${SHA:-} out
+  [ -n "$repo" ] && [ -n "$sha" ] || die "--candidates needs SHA and REPO, or LVS_COVER_JSON / LVS_COVER_RUNS_JSON"
+  out=$(gh_api "repos/$repo/actions/runs" -X GET -f head_sha="$sha" -f per_page=100) || return 1
+  jq -c --arg sha "$sha" --arg wf "$WORKFLOW_NAME" '[.workflow_runs[]
+      | select(.name == $wf and .head_sha == $sha
+               and .status == "completed" and .conclusion == "success"
+               and (.event == "pull_request" or .event == "workflow_dispatch"))]' <<<"$out"
+}
+
+# the names of the jobs that PASSED in one run, one per line. LVS_COVER_JOBS_DIR replaces this call with
+# a directory of `<run-id>` files of exactly that shape (the self-test's fixtures).
+jobs_passed() { # <run-id>
+  local repo=${REPO:-${GITHUB_REPOSITORY:-}} f out
+  if [ -n "${LVS_COVER_JOBS_DIR:-}" ]; then
+    f="$LVS_COVER_JOBS_DIR/$1"
+    [ -f "$f" ] || die "no passed-job list for run $1 in LVS_COVER_JOBS_DIR"
+    cat "$f"; return 0
+  fi
+  # the status is checked here, not by `set -e` at the caller: a candidate whose jobs could not be read
+  # is DROPPED with a warning (candidates), never silently folded in with an empty job list -- an empty
+  # list would read as "that run proved nothing", which is safe but says nothing to whoever looks.
+  out=$(gh_api "repos/$repo/actions/runs/$1/jobs?per_page=100" --paginate \
+           --jq '.jobs[] | select(.conclusion == "success") | .name') || return 1
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out"
+}
+
+# The runs of this workflow on this head sha, as one JSON array; each entry is the API's run object plus
+# `jobs`: the names of the jobs that PASSED in it. EVERY run of the list becomes exactly one entry --
+# #647 is this loop's own bug: it folded the entries into a shell accumulator with `jq -n`, and `-n`
+# never reads the input it is handed, so `.` was null and the array was always the LAST entry alone --
+# newest-first from the API, so the OLDEST run of the head, a draft's pre-label base run, which covers no
+# ready run that needs its cells. The `ci:selected` proof that did cover it never reached the decision,
+# the ready run ran its whole set again, and no test saw it because every fixture took the
+# LVS_COVER_JSON shortcut past this loop. The entries are now written to a file and SLURPED by one jq
+# call: no accumulator a `-n` can empty, and case 17 drives this loop offline.
+# An API that answers nothing costs this run its cover, and nothing else: no candidate, no short-circuit,
+# the run proves its own set. `scope` never goes red because the API had a bad minute -- it is the one job
+# every other job and `ci ok` waits on.
 candidates() {
-  local repo=${REPO:-${GITHUB_REPOSITORY:-}} sha=${SHA:-}
-  if [ -n "${LVS_COVER_JSON:-}" ]; then jq -c 'if type == "array" then . else [.] end' "$LVS_COVER_JSON"; return 0; fi
-  [ -n "$repo" ] && [ -n "$sha" ] || die "--candidates needs SHA and REPO, or LVS_COVER_JSON"
-  local list out='[]' id names
-  list=$(gh api "repos/$repo/actions/runs" -X GET -f head_sha="$sha" -f per_page=100 \
-           | jq -c --arg sha "$sha" --arg wf "$WORKFLOW_NAME" '[.workflow_runs[]
-               | select(.name == $wf and .head_sha == $sha
-                        and .status == "completed" and .conclusion == "success"
-                        and (.event == "pull_request" or .event == "workflow_dispatch"))]')
-  while read -r id; do
-    [ -n "$id" ] || continue
+  [ -z "${LVS_COVER_JSON:-}" ] || { jq -c 'if type == "array" then . else [.] end' "$LVS_COVER_JSON"; return 0; }
+  local list run id names
+  local -a ent=()
+  if ! list=$(runs_on_head); then
+    echo "::warning title=one proof per commit::the run list for this head sha could not be read, so this run has no candidates: it proves its own set (scripts/ci-cover.sh)" >&2
+    echo '[]'; return 0
+  fi
+  while read -r run; do
+    [ -n "$run" ] || continue
+    id=$(jq -r '.id' <<<"$run")
     [ "$id" != "${RUN:-}" ] || continue
-    names=$(gh api "repos/$repo/actions/runs/$id/jobs?per_page=100" --paginate \
-              --jq '.jobs[] | select(.conclusion == "success") | .name')
-    out=$(jq -nc --argjson a "$out" \
-              --argjson m "$(jq -c --argjson id "$id" 'map(select(.id == $id))[0]' <<<"$list")" \
-              --argjson j "$(jq -ncR '[inputs]' <<<"$names")" '. + [$m + {jobs: $j}]' <<<"$out")
-  done < <(jq -r '.[].id' <<<"$list")
-  echo "$out"
+    if ! names=$(jobs_passed "$id"); then
+      echo "::warning title=one proof per commit::the job list of run $id could not be read, so it is not a candidate: a run nobody can read the evidence of proves nothing (scripts/ci-cover.sh)" >&2
+      continue
+    fi
+    ent+=("$(jq -c --argjson j "$(jq -ncR '[inputs]' <<<"$names")" '. + {jobs: $j}' <<<"$run")")
+  done <<<"$(jq -c '.[]' <<<"$list")"
+  printf '%s\n' "${ent[@]}" | jq -sc '.'
 }
 
 # the moment this run's base commit was made: a candidate that started before it tested an older main
@@ -208,10 +338,12 @@ decide() {
   fi
 
   local need; need=$(current_need <<<"$scope")
+  local bneed; bneed=$(base_need <<<"$scope")
   local BASE_DATE; BASE_DATE=$(base_date)
   local cands; cands=$(candidates)
   local c id st jobs seen=0
   local best_id='' best_url='' best_st='' best_jobs='' near_id='' near_missing=''
+  local bbest_id='' bbest_url='' bbest_st=''
   while read -r c; do
     [ -n "$c" ] || continue
     id=$(jq -r '.id' <<<"$c")
@@ -224,6 +356,13 @@ decide() {
     seen=$(( seen + 1 ))
     usable "$st" || continue
     jobs=$(jq -r '.jobs[]?' <<<"$c")
+    # the per-check half of the same evidence (#647): the candidate that carries EVERY base check this
+    # run would run, newest first. Independent of the whole-run cover below: a run whose cells must run
+    # still honours the base check-runs that already SUCCEEDED on this exact head.
+    if [ -n "$bneed" ] && [ -z "$(missing_from "$bneed" "$jobs")" ] &&
+       { [ -z "$bbest_id" ] || { [ -n "$(epoch "$st")" ] && [ "$(epoch "$st")" -gt "$(epoch "$bbest_st")" ]; }; }; then
+      bbest_id=$id; bbest_st=$st; bbest_url=$(jq -r '.html_url // ""' <<<"$c")
+    fi
     if ! covers "$need" "$jobs"; then
       # the nearest near miss, for the summary: what a run of this sha would still have to add
       [ -n "$near_id$best_id" ] || { near_id=$id; near_missing=$(printf '%s' "$(missing_from "$need" "$jobs")" | paste -sd, -); }
@@ -234,38 +373,51 @@ decide() {
     fi
   done < <(jq -c '.[]?' <<<"$cands")
 
-  local covered=false by='' tier='' url=''
+  local covered=false by='' tier='' url='' base_covered=false base_by='' base_url=''
   if [ -n "$best_id" ]; then
     covered=true; by=$best_id; url=$best_url
     tier=$(tier_of <<<"$best_jobs")
+    # the run that covers the whole run carries its base check-runs too (`covers` proved every name this
+    # run needs, the base six among them), so the jobs that gate on base_covered skip with it.
+    [ -n "$bneed" ] && { base_covered=true; base_by=$by; base_url=$url; }
+  elif [ -n "$bbest_id" ]; then
+    base_covered=true; base_by=$bbest_id; base_url=$bbest_url
   fi
-  emit "$scope" "$covered" "$by" "$tier" "$url"
-  summary "$covered" "$by" "$tier" "$url" "$scope" "$need" "$seen" "$near_id" "$near_missing"
+  emit "$scope" "$covered" "$by" "$tier" "$url" "$base_covered" "$base_by" "$base_url"
+  summary "$covered" "$by" "$tier" "$url" "$scope" "$need" "$seen" "$near_id" "$near_missing" \
+          "$base_covered" "$base_by" "$base_url"
 }
 
 # the scope output lines: the map's keys (what this run WANTED, kept for the record) plus the covered
 # keys. On a cover the keys the jobs gate on come back EMPTY and are printed ONCE (a duplicate key in
 # $GITHUB_OUTPUT is whatever GitHub last read, and a run that half skipped is worse than one that did):
 # `units` and `full` stay what the map decided, so the run still records the tier it was.
-emit() { # <scope> <covered> <by> <tier> <url>
+# The last three arguments are the BASE cover (#647): the six cheap base jobs skip on it while the run
+# keeps every other key the map gave it, so a run that still owes its cells runs them and pays nothing
+# for what a green run of this exact head already proved.
+emit() { # <scope> <covered> <by> <tier> <url> [base-covered] [base-by] [base-url]
   local scope=$1 covered=$2 by=$3 tier=$4 url=$5
+  local bcovered=${6:-false} bby=${7:-} burl=${8:-}
   if [ "$covered" = true ]; then
-    grep -vE '^(covered|covered_by|covered_tier|covered_url|code|heavy|cells|pg|multi|pgsrc|e2e|soak|soak30|cluster)=' <<<"$scope"
+    grep -vE '^(covered|covered_by|covered_tier|covered_url|base_covered|base_covered_by|base_covered_url|code|heavy|cells|pg|multi|pgsrc|e2e|soak|soak30|cluster)=' <<<"$scope"
     echo "covered=true"; echo "covered_by=$by"; echo "covered_tier=$tier"; echo "covered_url=$url"
     echo "code=false"; echo "heavy=false"; echo "cells=[]"; echo "pg=off"
     echo "multi=false"; echo "pgsrc=false"; echo "e2e=false"; echo "soak=false"; echo "soak30=false"
     echo "cluster=false"
   else
-    grep -vE '^(covered|covered_by|covered_tier|covered_url)=' <<<"$scope"
+    grep -vE '^(covered|covered_by|covered_tier|covered_url|base_covered|base_covered_by|base_covered_url)=' <<<"$scope"
     echo "covered=false"; echo "covered_by="; echo "covered_tier="; echo "covered_url="
   fi
+  echo "base_covered=$bcovered"; echo "base_covered_by=$bby"; echo "base_covered_url=$burl"
 }
 
-summary() { # <covered> <by> <tier> <url> <scope> <need> <seen> <near-id> <near-missing>
+summary() { # <covered> <by> <tier> <url> <scope> <need> <seen> <near-id> <near-missing> [base-cov] [base-by] [base-url]
   [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
   local covered=$1 by=$2 tier=$3 url=$4 scope=$5 need=$6 seen=$7 near=$8 near_missing=$9
-  local n repo=${REPO:-${GITHUB_REPOSITORY:-}}
+  local bcovered=${10:-false} bby=${11:-} burl=${12:-}
+  local n bn repo=${REPO:-${GITHUB_REPOSITORY:-}}
   n=$(printf '%s\n' "$need" | grep -cv '^$' || true)
+  bn=$(printf '%s\n' "$(base_need <<<"$scope")" | grep -cv '^$' || true)
   {
     echo "### one proof per commit"
     echo
@@ -275,6 +427,10 @@ summary() { # <covered> <by> <tier> <url> <scope> <need> <seen> <near-id> <near-
       echo "Read the logs and the artifacts of that run, not this one: \`ci ok\` is green on this head sha with run \`$by\` as its evidence."
     else
       echo "No covering run on \`${SHA:0:8}\`: this run proves its own $n checks (tier: full=$(key full <<<"$scope"), $(key heavy <<<"$scope")=heavy means the heavy set runs)."
+      if [ "$bcovered" = true ]; then
+        echo
+        echo "The $bn base checks of this run are covered per check by run [$bby]($burl), which has the SUCCESS check-run of every one of them on this exact head: \`lint\`, \`helm\`, \`supply-chain\`, \`library shape\` and the two \`optional features\` skip. \`build test binaries\`, \`unit tests\` and the cells this run selects still run here (they take this run's own \`test-bins\` artifact)."
+      fi
       if [ -n "$near" ]; then
         echo
         echo "The nearest run on this sha, [$near](https://github.com/$repo/actions/runs/$near), is missing $(printf '%s' "$near_missing" | awk -F, '{print NF}') of them: \`$near_missing\`."
@@ -309,6 +465,23 @@ self_test() {
   cat "$dir/full" "$dir/soak30" > "$dir/full30"
   # a ready pull request's run that skipped the cells (the #358 class of a candidate short of a check)
   grep -v '^integration (' "$dir/ready" > "$dir/ready-nocells"
+  # the base list minus ONE of the six cheap base jobs (case 19): the shape of a head whose
+  # `library shape (--no-default-features)` never succeeded, which must not cover the group (#647)
+  grep -v '^library shape (' "$dir/base" > "$dir/base-no-shape"
+
+  # every job of ci.yml as "id<TAB>needs<TAB>if" ("-" for a missing needs:/if: two TABs in a row would be
+  # one field to `read`). Read by case 14 and by case 21's #647 gates.
+  yml_jobs() {
+    awk '
+      # "-" for a missing needs:/if: two TABs in a row would be one field to `read`.
+      /^jobs:/ { injobs = 1; next }
+      injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+        if (id != "") print id "\t" (needs == "" ? "-" : needs) "\t" (ifline == "" ? "-" : ifline)
+        id = $1; sub(/:$/, "", id); needs = ""; ifline = ""; next }
+      id && /^    needs:/ && needs == "" { sub(/^    needs:[[:space:]]*/, ""); needs = $0; next }
+      id && /^    if:/ && ifline == "" { sub(/^    if:[[:space:]]*/, ""); ifline = $0; next }
+      END { if (id != "") print id "\t" (needs == "" ? "-" : needs) "\t" (ifline == "" ? "-" : ifline) }' .github/workflows/ci.yml
+  }
 
   # cand <id> <sha> <event> <status> <conclusion> <started_at> <jobs-file> -> one candidate JSON
   cand() {
@@ -328,6 +501,31 @@ self_test() {
       REPO=o/r LV_COVER_MAX_AGE_HOURS="$MAX_AGE_HOURS" decide <<<"$1"
   }
   covered_of() { out_of "$1" "$2" | sed -n 's/^covered=//p'; }
+  base_covered_of() { out_of "$1" "$2" | sed -n 's/^base_covered=//p'; }
+
+  # ---- the fixtures that drive `candidates` ITSELF (case 17, #647) ----------------------------------
+  # LVS_COVER_JSON hands decide a finished candidate array and skips the loop that builds one; these two
+  # replace only the two API calls (the run list, and the names that PASSED in a run), so case 17 tests
+  # the loop that lost every candidate but the last.
+  # runrec <id> <sha> <event> <started_at> -> the API's run object, WITHOUT the job names
+  runrec() {
+    jq -nc --argjson id "$1" --arg sha "$2" --arg ev "$3" --arg at "$4" \
+           --arg url "https://github.com/o/r/actions/runs/$1" \
+           '{id: $id, head_sha: $sha, name: "ci", event: $ev, status: "completed", conclusion: "success",
+             run_started_at: $at, html_url: $url}'
+  }
+  runs_fixture() { mkdir -p "$dir/jobs"; printf '%s\n' "$@" | jq -sc '.' > "$dir/runs.json"; }
+  jobs_fixture() { cp "$2" "$dir/jobs/$1"; }   # <run-id> <jobs-file of passed names>
+  # decide with the candidate loop really running: LVS_COVER_JSON would step past it
+  out_of_api() {
+    LVS_COVER_RUNS_JSON="$dir/runs.json" LVS_COVER_JOBS_DIR="$dir/jobs" \
+      LVS_COVER_BASE_DATE="${BASE_DATE_OVERRIDE:-$NOW}" EVENT="$EV" SHA="$SHA" RUN="$RUN" \
+      REPO=o/r LV_COVER_MAX_AGE_HOURS="$MAX_AGE_HOURS" decide <<<"$1"
+  }
+  cands_api() {
+    LVS_COVER_RUNS_JSON="$dir/runs.json" LVS_COVER_JOBS_DIR="$dir/jobs" \
+      REPO=o/r SHA="$SHA" RUN="$RUN" candidates
+  }
 
   local sc cov
   # 1. COVERED BY TIER: a completed successful full run (a manual run) covers a ready pull request,
@@ -467,15 +665,7 @@ cluster=false'
     case $jif in *covered*)
       case " $jneeds " in *scope*) ;; *) err "ci.yml's job '$jid' reads covered but does not need scope: the output would be empty and the job would run" ;; esac;;
     esac
-  done < <(awk '
-    # "-" for a missing needs:/if: two TABs in a row would be one field to `read`.
-    /^jobs:/ { injobs = 1; next }
-    injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
-      if (id != "") print id "\t" (needs == "" ? "-" : needs) "\t" (ifline == "" ? "-" : ifline)
-      id = $1; sub(/:$/, "", id); needs = ""; ifline = ""; next }
-    id && /^    needs:/ && needs == "" { sub(/^    needs:[[:space:]]*/, ""); needs = $0; next }
-    id && /^    if:/ && ifline == "" { sub(/^    if:[[:space:]]*/, ""); ifline = $0; next }
-    END { if (id != "") print id "\t" (needs == "" ? "-" : needs) "\t" (ifline == "" ? "-" : ifline) }' .github/workflows/ci.yml)
+  done < <(yml_jobs)
   [ -n "$seen_job" ] || err "the self-test read no job of ci.yml (the awk found none: a covered run goes unproven)"
   for jid in lint unit integration ci-ok scope soak-pr soak-smoke failover-async gr84-mp scan-image; do
     case ",$seen_job," in *",$jid,"*) ;; *) err "ci.yml's job '$jid' was not read by the self-test (renamed? a covered run would go unproven)";; esac
@@ -517,14 +707,119 @@ cluster=false'
   fixture "$(cand 34 "$SHA" pull_request completed success "$NOW" "$dir/ready")"
   [ "$(covered_of "$sc" "$dir/c.json")" = true ] || err "a completed successful path-selected run did not cover an identical ci:selected run on the same head"
 
-  [ $rc = 0 ] && echo "ci-cover self-test: ok (16 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run's soak / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run)"
+  # 17. EVERY candidate on the head reaches the decision (#647, measured on PR #644 head 4d9cac0). This
+  #     is the case that the LVS_COVER_JSON fixtures could never catch: it drives `candidates` itself,
+  #     through the two replaced API calls. A head carries MORE than one run (the draft's pre-label base
+  #     run and the `ci:selected` proof, newest-first from the API), and `candidates` used to fold them
+  #     with `jq -n`, which never reads the input it is handed -- so `.` was null and the array kept only
+  #     the LAST entry, the OLDEST run of the head: a base-only run that covers no ready run needing
+  #     cells. The proof was invisible, nothing short-circuited, and the ready run re-ran the base jobs
+  #     and the cells (15-25 min where ~1-2 min was promised).
+  sc=$(scope_of false '[]' "$FILES")
+  runs_fixture "$(runrec 40 "$SHA" workflow_dispatch "$NOW")" \
+               "$(runrec 41 "$SHA" pull_request "$NOW")"      # newest first, as the API lists them
+  jobs_fixture 40 "$dir/ready"                                # the ci:selected proof: base + the cells
+  jobs_fixture 41 "$dir/base"                                 # the draft's earlier, pre-label fast run
+  local ids; ids=$(cands_api | jq -r '.[].id' | paste -sd, -)
+  [ "$ids" = "40,41" ] || err "candidates() gave [$ids] for two runs of the head: every run of the list must reach the decision (#647: this loop folded them with \`jq -n\` and kept only the last, so the covering proof never arrived)"
+  [ "$(out_of_api "$sc" | sed -n 's/^covered=//p')" = true ] \
+    || err "a head with a green path-selected run and an older base-only run did not cover the ready run: with the whole list reaching decide the newest covering run must short-circuit it (#647)"
+  [ "$(out_of_api "$sc" | sed -n 's/^covered_by=//p')" = 40 ] \
+    || err "the ready run was covered by a run other than the newest path-selected one on the head"
+  # the loop still drops what the rule drops from the list: THIS run (its own verdict is not evidence).
+  # A run of another head sha is filtered by the API call, which a fixture replaces, so decide keeps
+  # checking the sha too (case 5) -- here it is the same offline loop, so both halves are covered.
+  runs_fixture "$(runrec "$RUN" "$SHA" pull_request "$NOW")" "$(runrec 42 "$OTHER" pull_request "$NOW")"
+  jobs_fixture "$RUN" "$dir/ready"; jobs_fixture 42 "$dir/ready"
+  ids=$(cands_api | jq -r '.[].id' | paste -sd, -)
+  [ "$ids" = "42" ] || err "candidates() returned [$ids] instead of dropping this run (${RUN}) from the list: a run is never its own proof"
+  [ "$(out_of_api "$sc" | sed -n 's/^covered=//p')" = false ] \
+    || err "decide took a candidate on ANOTHER head sha: the SUCCESS must be on the exact head"
+
+  # 18. THE BASE JOBS ARE COVERED PER CHECK (#647). A ready run that still owes its cells takes nothing
+  #     from a base-only run of the same head as a WHOLE-RUN cover -- but the six cheap base jobs have
+  #     their SUCCESS check-run right there, so `base_covered` skips exactly those and the run keeps
+  #     every other key the map gave it. This is the measured #644 shape seen from the proof's side: the
+  #     `ci:selected` run of a head whose draft already ran lint, helm, supply-chain, library shape and
+  #     the two feature builds does not run them a second time.
+  sc=$(scope_of false '[]' "$FILES")
+  grep -qxF 'code=true' <<<"$sc" || err "the self-test's ready scope is not a code run: the base cases would prove nothing"
+  [ "$(printf '%s\n' "$(base_need <<<"$sc")" | grep -cv '^$')" = 6 ] \
+    || err "base_need did not print the six cheap base jobs of this run: $(base_need <<<"$sc" | paste -sd, -)"
+  printf '%s\n' "$(base_need <<<"$sc")" | grep -qE '^(build test binaries|unit tests|run scope|ci ok)$' \
+    && err "base_need asks about a job every run must execute itself: the cells and unit tests download THIS run's test-bins artifact, so skipping the build would fail them"
+  fixture "$(cand 43 "$SHA" pull_request completed success "$NOW" "$dir/base")"
+  cov=$(out_of "$sc" "$dir/c.json")
+  [ "$(sed -n 's/^covered=//p' <<<"$cov")" = false ] \
+    || err "a base-only run covered a ready run that still owes its cells (case 6's all-or-nothing rule, kept on purpose)"
+  [ "$(sed -n 's/^base_covered=//p' <<<"$cov")" = true ] \
+    || err "the six cheap base jobs were NOT covered by a completed successful run of this head that has all six SUCCESS check-runs: #647 is exactly this -- the ready run of a proven head paid 15-25 min for lint, helm, supply-chain, library shape and the two feature builds again"
+  [ "$(sed -n 's/^base_covered_by=//p' <<<"$cov")" = 43 ] \
+    || err "the base cover did not name the run whose SUCCESS check-runs it used (the job summary must be able to point at the proof)"
+  grep -qx 'code=true' <<<"$cov" || err "the base cover emptied code: a run only relieved of its base jobs must still build and run"
+  grep -qx 'heavy=true' <<<"$cov" || err "the base cover emptied heavy: it may skip six jobs, never the heavy set the map selected"
+  grep -qxE 'cells=\[.+\]' <<<"$cov" || err "the base cover emptied the integration matrix: cells a base-only run never ran would report SKIPPED with no SUCCESS on the head"
+  local bdup; bdup=$(printf '%s\n' "$cov" | cut -d= -f1 | sort | uniq -d | paste -sd, -)
+  [ -z "$bdup" ] || err "the base-covered scope printed a key twice: $bdup (GitHub reads one of them)"
+
+  # 19. SAFETY: one base check with no SUCCESS on the exact head leaves the WHOLE group running. The
+  #     group is skipped on the evidence of every one of its checks, so a proof that never ran
+  #     `library shape (--no-default-features)` -- the job that builds the shape lazy-wire-fire compiles
+  #     -- cannot let any of the six off, rather than skipping five and quietly losing one.
+  fixture "$(cand 44 "$SHA" pull_request completed success "$NOW" "$dir/base-no-shape")"
+  cov=$(out_of "$sc" "$dir/c.json")
+  [ "$(sed -n 's/^base_covered=//p' <<<"$cov")" = false ] \
+    || err "a base job was skipped with no SUCCESS check-run on the exact head: the proof lacks \`library shape (--no-default-features)\`, and #647's rule is that a check without its own SUCCESS on the head is never skipped"
+  [ "$(sed -n 's/^covered=//p' <<<"$cov")" = false ] || err "a base-only run missing a check covered the ready run"
+
+  # 20. SAFETY: a RED (or in-progress) proof covers no base job either -- a check-run of a run that did
+  #     not finish green is not the evidence the rule reads (the same filter the whole-run cover uses).
+  fixture "$(cand 45 "$SHA" pull_request completed failure "$NOW" "$dir/base")"
+  [ "$(base_covered_of "$sc" "$dir/c.json")" = false ] \
+    || err "a FAILED same-sha run covered the base jobs: only a completed successful run of this workflow carries the evidence"
+  fixture "$(cand 46 "$SHA" pull_request in_progress "" "$NOW" "$dir/base")"
+  [ "$(base_covered_of "$sc" "$dir/c.json")" = false ] \
+    || err "an IN-PROGRESS same-sha run covered the base jobs: it can still go red"
+  fixture "$(cand 47 "$OTHER" pull_request completed success "$NOW" "$dir/base")"
+  [ "$(base_covered_of "$sc" "$dir/c.json")" = false ] \
+    || err "a run on ANOTHER head sha covered the base jobs: the SUCCESS must be on the exact head"
+
+  # 21. THE GATES of the base cover are wired in ci.yml, and wired the right way round (#647). The six
+  #     jobs the group can skip must all read `base_covered`, or a head with the evidence pays for them
+  #     again -- the exact waste this rule exists to stop, invisible to every other test. The two jobs
+  #     whose artifact this run's own jobs download must NEVER read it: skipping them fails the cell
+  #     instead of saving it. And `ci ok` must relax its must-list exactly when the group is covered, or
+  #     it would fail its own run for a job that skipped on evidence.
+  local bad=''
+  while IFS=$'\t' read -r jid jneeds jif; do
+    case " lint helm deny features nodefault " in *" $jid "*)
+      case $jif in *base_covered*) ;; *) bad="$bad $jid";; esac;;
+    esac
+    case " build-tests unit " in *" $jid "*)
+      case $jif in *base_covered*) bad="$bad $jid(must-not-skip)";; esac;;
+    esac
+  done < <(yml_jobs)
+  [ -z "$bad" ] || err "ci.yml's base-job gates are wrong:$bad (the six cheap base jobs must read needs.scope.outputs.base_covered; 'build test binaries' and 'unit tests' must not -- the cells and unit tests download this run's own test-bins artifact)"
+  grep -qF 'base_covered: ${{ steps.s.outputs.base_covered }}' .github/workflows/ci.yml \
+    || err "the scope job publishes no base_covered output: every job that reads it would see an empty string and run"
+  for v in 'BASE_COVERED: ${{ needs.scope.outputs.base_covered }}' \
+           'BASE_COVERED_BY: ${{ needs.scope.outputs.base_covered_by }}' \
+           'BASE_COVERED_URL: ${{ needs.scope.outputs.base_covered_url }}'; do
+    grep -qF "$v" .github/workflows/ci.yml \
+      || err "ci ok does not export $v: the #647 line of its summary names the run that proved the base jobs, and it cannot name a run it does not read"
+  done
+  grep -qF '[ "$BASE_COVERED" != true ] || must="scope unit"' .github/workflows/ci.yml \
+    || err "ci ok's must-list is not relaxed on a base-covered run (it must still demand scope and unit, and nothing else)"
+
+  [ $rc = 0 ] && echo "ci-cover self-test: ok (21 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run's soak / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run / every candidate of the head reaches the decision (#647) / the six base jobs covered per check while the cells still run / one base check short covers nothing / a red-or-in-progress-or-foreign proof covers nothing / the ci.yml base gates)"
   return $rc
 }
 
 case ${1:-} in
   --decide) shift; decide;;
   --needed) shift; current_need;;
+  --base-need) shift; base_need;;
   --candidates) shift; candidates;;
   --self-test) shift; self_test;;
-  *) sed -n '2,31p' "$0" >&2; exit 2;;
+  *) sed -n '2,47p' "$0" >&2; exit 2;;
 esac
