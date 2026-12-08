@@ -4468,6 +4468,18 @@ const LAG_AGGREGATE_ABOVE_ALL: u64 = 1 << 30;
 /// the bound declining to act while a target is legitimately behind.
 const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 
+/// How many rows the `drop` scenario's bulk writes behind the cut, per table: rows of DISTINCT
+/// keys, so the key set the behind target is left owing is this many keys per table (the whole
+/// bulk is one transaction, and a transaction's rows are one flush round — the round whose write
+/// to the cut target fails, which is the round whose keys the shed then reports). Far above
+/// [`LAG_PROOF_BUDGET`]'s eight keys on purpose: the shed has to report a set that passed the
+/// bound it was dropped for, and not the two keys a trickle happened to have in flight (#636).
+const LAG_BULK_ROWS: usize = 2_000;
+
+/// The rows per statement [`items_txn`] emits, and the unit the shed's floor is priced in: a
+/// quarter of one statement's keys is already `LAG_BULK_CHUNK / 4` integer unit keys.
+const LAG_BULK_CHUNK: usize = 200;
+
 /// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
 /// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), deduplicated per
 /// (view, target, where) and printed with the total against the gauge. Read back from the log and not
@@ -5095,6 +5107,14 @@ fn chaos_tgt_lag_never_returns_sheds_one_target() {
 /// ends exact with no release and no rebuild: its whole-view debt keeps the pause arm's
 /// deadline, so `lag_targets_released` stays 0 — releasing at the first ask would answer a
 /// coming-back replica with a report instead of the refresh that makes the drop safe.
+///
+/// The premise is built, not waited for: the paced writers stop and their rows are APPLIED
+/// before the link is cut, and the debt behind the cut is one bulk of [`LAG_BULK_ROWS`] rows of
+/// distinct keys per table. The shed is then priced by the round that failed — a transaction the
+/// test wrote, hundreds of keys — rather than by whatever the writers happened to be accruing
+/// during the one retry attempt the bound is asked on (#636: a cut that landed mid-trickle shed
+/// 32 B, two keys, and the scenario's "many times its budget" claim was resting on the traffic
+/// pattern of the moment).
 #[test]
 fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
     let _one = toxi::exclusive();
@@ -5174,11 +5194,59 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         },
     )
     .await?;
+    // The pressure stops and its work is APPLIED before the link is cut, and the debt the arm
+    // sheds is the bulk below and nothing else (#636). The first version cut while the paced
+    // writers were mid-trickle: the flush round whose write failed then carried whatever two
+    // keys happened to be in flight, the retry's one attempt was over before the writers had
+    // accrued anything for the entry, and the shed reported 32 B — a bound that freed less than
+    // eight keys proves nothing about a view "many times larger than its budget". With the
+    // source idle at the cut, the round that fails is the bulk's by construction: the premise is
+    // a state the test waited for, not a moment it hoped to catch.
+    stop_writers(ctx, tx, writers).await?;
+    let mut c = db.conn().await?;
+    let drained = server_position(&mut c).await?;
+    drop(c);
+    wait_until(
+        "the engine to apply every row the writers left (the cut has to land on an idle source: \
+         a round already in flight would be what decides the size of the shed)",
+        FAULT_BUDGET,
+        || {
+            let a = eng.applied();
+            let p = drained.clone();
+            async move { Ok(a.as_ref().is_some_and(|a| a >= &p)) }
+        },
+    )
+    .await?;
     let before = eng.snapshot();
     // Cut, and this time the scenario REPAIRS it: the drop arm is the arm that answers with a
     // refresh, so it is proven to its end — the target comes back and is found exact.
     toxi.arm(&p1, &Toxic::reset_peer(300).on(Dir::Upstream).named("drop"))
         .await?;
+    // The debt, in one known bulk behind the cut: [`LAG_BULK_ROWS`] `items` rows (each its own
+    // unit key of `w_items_direct`, each its own joined row of `w_item_entity_grp`), the same
+    // number of `links` rows for `w_hop_partners`. Every statement is one transaction of
+    // hundreds of DISTINCT keys, so the key set a behind target is left owing passed the bound
+    // it was dropped for many times over, in the round that failed and not by accumulation.
+    let (mut stmts, _) = items_txn(&ids, LAG_BULK_ROWS);
+    let entities = ids.seed_entities.max(2);
+    let from = SoakIds::reserve(&ids.link_seq, LAG_BULK_ROWS as i64);
+    let vals: Vec<String> = (0..LAG_BULK_ROWS)
+        .map(|k| {
+            format!(
+                "({}, {}, {}, 'bulk')",
+                (k as i64 % entities) + 1,
+                ((k as i64 + 1) % entities) + 1,
+                from + k as i64
+            )
+        })
+        .collect();
+    stmts.push(format!(
+        "INSERT INTO links (src_id, dst_id, seq, kind) VALUES {}",
+        vals.join(",")
+    ));
+    let mut c = db.conn().await?;
+    txn(&mut c, &stmts, false).await?;
+    drop(c);
     // The drop arm acts at once: the key sets go at the target's first failed catch-up although
     // neither its share (a headroom of 1 GiB) nor the hold's default hour was ever passed.
     // `lag_keys_dropped >= 1` is exactly the difference from `pause` on these same numbers.
@@ -5214,10 +5282,13 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         })
         .sum();
     ensure!(
-        freed >= 8 * LAG_PROOF_BUDGET,
-        "{tag}: the drop freed {freed} B — under eight integer unit keys, so the kept keys never \
-         grew many times past the bound they were dropped for (the fault did not land, or the \
-         workload is too small to prove the bound)"
+        freed >= LAG_BULK_CHUNK as u64 / 4 * LAG_PROOF_BUDGET,
+        "{tag}: the drop freed {freed} B — under a quarter of ONE bulk statement's keys. The cut \
+         was armed on an idle source and {LAG_BULK_ROWS} rows of DISTINCT keys per table were \
+         written behind it in {LAG_BULK_CHUNK}-row statements, so the round whose write failed \
+         owed the target hundreds of keys per view: a shed this small means the arm was asked \
+         about an entry the bulk never fed (the fault did not land, or the debt was taken by \
+         traffic other than this scenario's bulk)"
     );
     ctx.log(format!(
         "{tag}: t1 dropped at once past neither bound — {} key set(s) shed, {freed} B freed, \
@@ -5230,7 +5301,10 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         lag_decisions(&eng),
     ));
     // The stream runs beside the drop: one target behind never holds the shared reader (guard
-    // S4) — events and flushes keep advancing while t1 is owed its fill.
+    // S4) — events and flushes keep advancing while t1 is owed its fill. The pressure starts
+    // again here, AFTER the shed was measured: it is what the guard watches the pipeline for, and
+    // it must not be what the shed is priced from (see the bulk above for why that mattered).
+    let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_p"), 400);
     let base = eng.snapshot();
     wait_until(
         "the reader and the pipeline to keep working while t1 is dropped and behind (one target \
