@@ -283,6 +283,163 @@ pub(super) async fn connect_source(
     }
 }
 
+/// One read statement against the read endpoint, bounded by a cancel — the single such path in
+/// the service (PR G §4, #589; lv-super ruling on PR #556 round 3). The engine's flush runs its
+/// lookups and hop lookups through it (`Engine::read_statement`, which also passes the session id
+/// its last batch wait saw); the supervisor's chunked source reads and its vanished existence
+/// read ride the same shape through `supervisor::read_on` / `supervisor::read_on_borrowed`, each
+/// naming the id of the session it runs on.
+///
+/// The guard the read session carries (`group_replication_consistency = 'BEFORE'`,
+/// `wsrep_sync_wait = 1`) has **no server-side timeout of its own** (read-plan ruling 2), and a
+/// per-session server-side bound does not belong here either: measured on CI's pins 2026-12-08
+/// (issue #589), MySQL 8.4's `max_execution_time` and MariaDB's `max_statement_time` *do* cut a
+/// `SELECT` waiting behind a table lock (both at 1.65 s, controls blocking past 12 s) — but a
+/// 3024/1969 from the server is not the §5 answer: it names no endpoint, no bound, no operator
+/// path, leaves the blocked statement running on the server, and leaves the session with an
+/// unread answer on it (a query future dropped by a timeout is not cancellation-safe). So the
+/// engine bounds the statement on the wall clock, cancels it server-side by `KILL QUERY` on a
+/// fresh session (the blocked session cannot speak for itself), and fails the attempt with the
+/// §5 error; whoever owns the connection drops it and reconnects (never a reuse of a session
+/// whose query was dropped). The view keeps serving its current state; never a stale answer.
+#[derive(Clone)]
+pub(crate) struct ReadBound {
+    /// `host:port` of the endpoint, as the §5 error names it.
+    pub(crate) endpoint: String,
+    /// The statement bound: the operator's batch bound plus the measured cancel allowance
+    /// (`READ_KILL_ALLOWANCE_MS`), as a duration.
+    pub(crate) deadline: Duration,
+    /// Opts for the fresh session that carries the `KILL QUERY` (the read server, the service's
+    /// account — the same Opts the read pool itself dials).
+    kill_opts: Opts,
+    /// The table-lock bound for that session, as every source connect sets it.
+    lock_wait_s: u64,
+}
+
+/// A read statement on the read endpoint that passed its bound (by [`ReadBound::run`]): the
+/// marker on the §5 error that tells the connection's owner to drop and reconnect the session it
+/// ran on — a query future dropped by a timeout keeps an unread answer on it.
+#[derive(Debug)]
+pub(crate) struct ReadTimedOut;
+
+impl std::fmt::Display for ReadTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the read statement passed its bound and was cancelled")
+    }
+}
+
+impl std::error::Error for ReadTimedOut {}
+
+impl ReadBound {
+    /// The bound of one read endpoint: `host:port` from its Opts, the operator's lag bound plus
+    /// the cancel allowance, and the same Opts for the cancel session.
+    pub(crate) fn new(opts: &Opts, bound_ms: u64, allowance_ms: u64, lock_wait_s: u64) -> Self {
+        ReadBound {
+            // The label every read refusal names: `host:port` of the endpoint.
+            endpoint: format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port(),),
+            deadline: std::time::Duration::from_millis(bound_ms.saturating_add(allowance_ms)),
+            kill_opts: opts.clone(),
+            lock_wait_s,
+        }
+    }
+
+    /// Runs one statement future under the bound. On a timeout: cancel the blocked statement on
+    /// the read server, then fail with the §5 error (marked [`ReadTimedOut`]) — the caller drops
+    /// (never reuses) the connection it ran on and reconnects. `id` is the blocked session's
+    /// server-side id as its owner last saw it; `None` (no wait had run on that session) leaves
+    /// nothing to name: the read still fails at the bound and its connection is dropped.
+    pub(crate) async fn run<T>(
+        &self,
+        metrics: &Metrics,
+        id: Option<u32>,
+        stmt: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        match tokio::time::timeout(self.deadline, stmt).await {
+            Ok(r) => r,
+            Err(_) => match id {
+                Some(id) => {
+                    self.cancel(metrics, id).await;
+                    Err(anyhow::Error::new(ReadTimedOut).context(format!(
+                        "the read endpoint {} did not answer a read within the {} ms \
+                             statement bound (the operator's batch bound plus the measured \
+                             cancel allowance); its statement {id} was cancelled with KILL \
+                             QUERY — the reader's applier or a lock on the read tables is \
+                             holding the read (check it with `SHOW PROCESSLIST` and `SHOW \
+                             REPLICA STATUS` on {}); the view keeps serving its current state; \
+                             unset LAZYVIEW_READ_DSN to read from the source",
+                        self.endpoint,
+                        self.deadline.as_millis(),
+                        self.endpoint,
+                    )))
+                }
+                None => {
+                    warn!(
+                        "a read statement on the read endpoint passed its bound on a session \
+                             whose id the engine had not seen (no batch wait had run on it): the \
+                             read fails with the bound's error and its connection is dropped"
+                    );
+                    Err(anyhow::Error::new(ReadTimedOut).context(format!(
+                        "the read endpoint {} did not answer a read within the {} ms \
+                             statement bound (the operator's batch bound plus the measured \
+                             cancel allowance); its read session was dropped and reconnected — \
+                             the reader's applier or a lock on the read tables is holding the \
+                             read (check it with `SHOW PROCESSLIST` and `SHOW REPLICA STATUS` \
+                             on {}); the view keeps serving its current state; unset \
+                             LAZYVIEW_READ_DSN to read from the source",
+                        self.endpoint,
+                        self.deadline.as_millis(),
+                        self.endpoint,
+                    )))
+                }
+            },
+        }
+    }
+
+    /// Runs one statement on an owned session of the read pool under the bound (the supervisor's
+    /// shape: it owns the connection for the try). On a bound timeout the statement is cancelled
+    /// on the read server and the session is **disconnected**, never returned to the pool — a
+    /// query future dropped by a timeout keeps an unread answer on it. Without a bound this is
+    /// exactly `what(c)`: today's shape, no timer built (the owner's rule).
+    pub(crate) async fn on_owned<T>(
+        &self,
+        metrics: &Metrics,
+        mut c: mysql_async::Conn,
+        what: impl AsyncFnOnce(&mut mysql_async::Conn) -> Result<T>,
+    ) -> Result<T> {
+        let id = c.id();
+        match self.run(metrics, Some(id), what(&mut c)).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                if e.is::<ReadTimedOut>() {
+                    // Never hand the pool back a session whose query was dropped.
+                    let _ = c.disconnect().await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Cancels statement `id` on the read server from a fresh session. A cancel that itself
+    /// fails is logged, never hidden: the read still comes back as the bound's error, so nothing
+    /// is ever read stale.
+    async fn cancel(&self, metrics: &Metrics, id: u32) {
+        match connect_source(&self.kill_opts, self.lock_wait_s, metrics).await {
+            Ok(mut c) => {
+                if let Err(e) = c.query_drop(format!("KILL QUERY {id}")).await {
+                    warn!(
+                        "cancelling the read statement {id} on the read endpoint failed: {e:#} \
+                         (the read still fails with the bound's error)"
+                    );
+                }
+            }
+            Err(e) => warn!(
+                "the read endpoint could not be reached to cancel statement {id}: {e:#} \
+                 (the read still fails with the bound's error)"
+            ),
+        }
+    }
+}
+
 /// How often the binlog loop asks its query connection whether it is alive (`DO 1`), and how
 /// long after a failed reconnect it tries again.
 pub(super) const SRC_PING: Duration = Duration::from_secs(30);

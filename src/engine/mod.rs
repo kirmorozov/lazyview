@@ -46,7 +46,7 @@ use tracing::{debug, error, info, warn, Level};
 
 mod build;
 mod catchup;
-mod connect;
+pub(crate) mod connect;
 mod fence;
 mod flush;
 mod indexes;
@@ -904,9 +904,12 @@ struct StreamingGauge(Arc<Metrics>);
 /// `LAZYVIEW_DSN`, the writer's own timing fallbacks stand, and no barrier is ever asked
 /// (`read_barrier` answers without touching the server).
 struct ReadRole {
-    /// `host:port` of the endpoint, as every read error and the startup refusal name it.
-    endpoint: String,
-    /// The operator's bound for one batch wait, ms (`LAZYVIEW_READ_MAX_LAG_MS`).
+    /// The read endpoint's statement bound and cancel (the one bounded path, [`super::connect::ReadBound`],
+    /// built from the read Opts at connect): the engine's flush runs every post-wait statement of a
+    /// batch through it (`Engine::read_statement`).
+    bound: crate::engine::connect::ReadBound,
+    /// The operator's bound for one batch wait, ms (`LAZYVIEW_READ_MAX_LAG_MS`). The wait's own
+    /// timeout argument is [`ReadRole::ceil_s`] of it.
     bound_ms: u64,
     /// The read endpoint is a wsrep (Galera) member, as [`crate::source::init_read_session`] found
     /// it on this connection: a member has no applier, so the batch fences on the provider's

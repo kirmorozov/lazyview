@@ -458,7 +458,15 @@ impl Engine {
                 cfg.read_max_lag_ms
             );
             read_role = Some(ReadRole {
-                endpoint,
+                // The one bounded path for every post-wait statement of a batch, built from the
+                // read Opts: `host:port` label, bound + cancel allowance, and the session that
+                // carries the `KILL QUERY` (see [`super::connect::ReadBound`]).
+                bound: super::connect::ReadBound::new(
+                    &query_opts,
+                    cfg.read_max_lag_ms,
+                    super::read::READ_KILL_ALLOWANCE_MS,
+                    cfg.lock_wait_s,
+                ),
                 bound_ms: cfg.read_max_lag_ms,
                 wsrep,
                 read_id: Some(read_id),
@@ -503,6 +511,11 @@ impl Engine {
             &src.run(async |c| session_sql_mode(c).await).await?,
             cfg.lock_wait_s,
             metrics.clone(),
+            // The read endpoint's statement bound for the supervisor's chunked reads and its
+            // vanished existence read (#589, ruling on PR #556 round 3): the same
+            // [`super::connect::ReadBound`] the engine's flush rides, so a reader that holds a
+            // statement answers with the §5 error on one path, whichever pool asked.
+            read_role.as_ref().map(|rr| Arc::new(rr.bound.clone())),
         );
         if let Some(s) = sup.as_mut() {
             s.set_leader_gate(Arc::new(LeaderWriteGate {

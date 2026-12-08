@@ -6,7 +6,7 @@ use crate::accumulate::{
 use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::datum::{Datum, Key};
-use crate::engine::connect::{connect_source, server_code};
+use crate::engine::connect::{connect_source, server_code, ReadTimedOut};
 use crate::engine::indexes::without_collate;
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
@@ -191,9 +191,11 @@ impl Engine {
                         .read_role
                         .as_ref()
                         .expect("read barrier asked without a read endpoint");
-                    let e = Err(lag_error(&role.endpoint, target, role.bound_ms).context(
-                        "its wait failed less than one batch window ago (no statement sent)",
-                    ));
+                    let e = Err(
+                        lag_error(&role.bound.endpoint, target, role.bound_ms).context(
+                            "its wait failed less than one batch window ago (no statement sent)",
+                        ),
+                    );
                     // The caller retries a failed attempt at once, and a turn that asks nothing
                     // returns in microseconds: held turns have to cost the window they stand in
                     // for, or the loop turns over a position that cannot be answered at a
@@ -209,7 +211,12 @@ impl Engine {
                 .read_role
                 .as_ref()
                 .expect("read barrier asked without a read endpoint");
-            (rr.endpoint.clone(), rr.ceil_s(), rr.bound_ms, rr.wsrep)
+            (
+                rr.bound.endpoint.clone(),
+                rr.ceil_s(),
+                rr.bound_ms,
+                rr.wsrep,
+            )
         };
         self.metrics.beat();
         let flavor = self.flavor;
@@ -248,54 +255,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Cancels the read connection's running statement (read-plan ruling 2: a cancel, never a
-    /// poll loop). The `KILL QUERY` runs on a fresh session of the same read server — the blocked
-    /// session cannot speak while it is blocked. A cancel that itself fails is logged, never
-    /// hidden: the read still comes back as the bound's error, so nothing is ever read stale.
-    async fn cancel_read_query(&self, id: Option<u32>) {
-        // The id comes from the batch's GTID wait (see [`Engine::read_wait_on`]). Without one — a
-        // lookup that ran before any wait on this connection — there is nothing to name and no
-        // cancel to send: the bound's error still fails the attempt, and the connection is dropped.
-        let Some(id) = id else {
-            warn!(
-                "a read statement on the read endpoint passed its bound on a session whose id the \
-                 engine had not seen (no batch wait had run on it): the read fails with the bound's \
-                 error and its connection is dropped"
-            );
-            return;
-        };
-        let opts = self.query_opts.clone();
-        match connect_source(&opts, self.cfg.lock_wait_s, &self.metrics).await {
-            Ok(mut c) => {
-                if let Err(e) = c.query_drop(format!("KILL QUERY {id}")).await {
-                    warn!(
-                        "cancelling the read statement {id} on the read endpoint failed: {e:#} \
-                         (the read still fails with the bound's error)"
-                    );
-                }
-            }
-            Err(e) => warn!(
-                "the read endpoint could not be reached to cancel statement {id}: {e:#} \
-                 (the read still fails with the bound's error)"
-            ),
-        }
-    }
-
-    /// One statement of a batch on the read connection, bounded by a cancel.
+    /// One statement of a batch on the read connection, bounded by a cancel — the engine's use of
+    /// the one bounded path, [`ReadBound::run`] (see there for the whole rule: bound, `KILL QUERY`,
+    /// the §5 error, and why the server-side timeouts are not it). The supervisor's chunked
+    /// source reads and its vanished existence read ride the same [`ReadBound`] (`Run::read_on`);
+    /// a timeout cancels the blocked session either way.
     ///
-    /// The guard the read session carries (`group_replication_consistency = 'BEFORE'`,
-    /// `wsrep_sync_wait = 1`) has **no server-side timeout of its own** (read-plan ruling 2): a
-    /// statement that blocks there — the secondary's applier stalled behind a lock, a row held by
-    /// a DDL — blocks the flush forever. The batch's GTID wait is timed by the server; every
-    /// statement that runs *after* it is bounded here: the operator's lag bound plus
-    /// [`READ_KILL_ALLOWANCE_MS`] for the cancel itself, then `KILL QUERY` on the read server and
-    /// the §5 error back (endpoint, the bound, the operator's path). The view keeps serving its
-    /// current state; never a stale answer, never a rebuild.
-    ///
-    /// The bound is on the *statement*, so it covers whatever the statement is: a lookup of the
-    /// rows a changed key touches ([`Self::read_lookup`]) and a hop lookup the dedup cache
-    /// resolves ([`crate::exec::Dedup::hop_statements`], whose SQL this runs on the connection that
-    /// owns the session id). Both were once separate shapes, the hop read going straight to
+    /// The bound covers whatever the statement is: a lookup of the rows a changed key touches
+    /// ([`Self::read_lookup`]) and a hop lookup the dedup cache resolves
+    /// ([`crate::exec::Dedup::hop_statements`], whose SQL this runs on the connection that owns
+    /// the session id). Both were once separate shapes, the hop read going straight to
     /// `mv::exec_source` with no bound at all: on a reader whose table a lock held, that statement
     /// never answered, the batch never failed, and the flush stood there with the whole instance
     /// behind it (the read endpoint's own cancel test, red on both async lanes at first).
@@ -313,35 +282,18 @@ impl Engine {
             // allocated (the owner's rule — no cost where nothing was asked for).
             return self.src.run(what).await;
         };
-        let (endpoint, id) = (rr.endpoint.clone(), rr.read_id);
-        let deadline =
-            std::time::Duration::from_millis(rr.bound_ms.saturating_add(READ_KILL_ALLOWANCE_MS));
-        match tokio::time::timeout(deadline, self.src.run(what)).await {
-            Ok(r) => r,
-            Err(_) => {
-                // Two things the blocked statement leaves behind: the statement itself, still
-                // running on the read server (cancelled there, since a blocked session cannot speak
-                // for itself), and the connection it ran on — a query future dropped by a timeout
-                // keeps an unread answer on it (`mysql_async` is not cancellation-safe), so the
-                // engine reconnects rather than reuse it. The attempt still fails with the §5
-                // error: never a stale answer, never a rebuild.
-                self.cancel_read_query(id).await;
-                self.heal_src().await;
-                let killed = match id {
-                    Some(id) => format!("its statement {id} was cancelled with KILL QUERY"),
-                    None => "its read session was dropped and reconnected".to_string(),
-                };
-                Err(anyhow!(
-                    "the read endpoint {endpoint} did not answer a lookup within the {} ms \
-                     statement bound (the {READ_SETTING} batch bound plus the measured \
-                     {READ_KILL_ALLOWANCE_MS} ms cancel allowance); {killed} — the reader's \
-                     applier or a lock on the read tables is holding the read (check it with \
-                     `SHOW PROCESSLIST` and `SHOW REPLICA STATUS` on {endpoint}); the view keeps \
-                     serving its current state; unset {READ_SETTING} to read from the source",
-                    deadline.as_millis(),
-                ))
-            }
+        // The blocked session's id is the one the last batch wait saw on this connection (see
+        // [`Engine::read_wait_on`]); a statement that runs before any wait has no id to name, and
+        // the bound's error says its session was dropped instead (as before).
+        let (bound, metrics, id) = (rr.bound.clone(), self.metrics.clone(), rr.read_id);
+        let r = bound.run(&metrics, id, self.src.run(what)).await;
+        if r.as_ref().is_err_and(|e| e.is::<ReadTimedOut>()) {
+            // The statement was cancelled on the read server; the connection it ran on carries an
+            // unread answer (a dropped query future is not cancellation-safe), so the role's one
+            // reconnect path replaces it — never reused (see [`SourceConn`]).
+            self.heal_src().await;
         }
+        r
     }
 
     /// One lookup statement of a flush, on the read connection, bounded by a cancel (see

@@ -751,6 +751,13 @@ pub struct Outcome {
 struct Run {
     job: Job,
     read: Arc<Endpoint>,
+    /// The read endpoint's statement bound and cancel when `read` dials one (#589, lv-super
+    /// ruling on PR #556 round 3): the chunked source reads and the vanished existence read
+    /// ride `Engine::read_statement`'s one bounded path through [`read_on`] and
+    /// [`read_on_borrowed`] — the operator's bound, the `KILL QUERY`, the §5 error. `None` (no
+    /// read endpoint, or supervisor-off mode's writer pool): every read is exactly what it was
+    /// before.
+    read_bound: Option<Arc<crate::engine::connect::ReadBound>>,
     cpu: Arc<Semaphore>,
     budget: Arc<Budget>,
     metrics: Arc<Metrics>,
@@ -783,6 +790,10 @@ impl Run {
 pub struct Supervisor {
     cfg: SupervisorConfig,
     read: Arc<Endpoint>,
+    /// The read endpoint's statement bound and cancel when `read` dials one (see [`Run`]'s field
+    /// of the same name); `None` without `LAZYVIEW_READ_DSN`, when every read on this pool is
+    /// exactly what it was before #556.
+    read_bound: Option<Arc<crate::engine::connect::ReadBound>>,
     /// The write pools, one per target, created on first use. Behind a mutex because
     /// [`Supervisor::write_endpoint`] takes `&self`: the supervisor is shared with the lock task,
     /// which ends its write ops through it (ruling 1), and `Arc`-shared with detached lag
@@ -809,13 +820,16 @@ pub struct Supervisor {
 
 impl Supervisor {
     /// `None` for `LAZYVIEW_SUPERVISOR=off`. `src_sql_mode`: the session sql_mode of a source
-    /// connection set up by `target::init_session`.
-    pub fn new(
+    /// connection set up by `target::init_session`. `read_bound`: the read endpoint's bound for
+    /// this pool's statements, `Some` only when `LAZYVIEW_READ_DSN` is set — the same
+    /// [`crate::engine::connect::ReadBound`] the engine's flush rides (see [`Run`]'s field).
+    pub(crate) fn new(
         cfg: &SupervisorConfig,
         src_opts: &Opts,
         src_sql_mode: &str,
         lock_wait_s: u64,
         metrics: Arc<Metrics>,
+        read_bound: Option<Arc<crate::engine::connect::ReadBound>>,
     ) -> Option<Supervisor> {
         if cfg.mode == SupervisorMode::Off {
             return None;
@@ -833,6 +847,7 @@ impl Supervisor {
         Some(Supervisor {
             cfg: cfg.clone(),
             read,
+            read_bound,
             write: Mutex::new(BTreeMap::new()),
             cpu: Arc::new(Semaphore::new(cfg.cpu_workers.max(1))),
             sweeps: Arc::new(Semaphore::new(1)),
@@ -947,6 +962,7 @@ impl Supervisor {
         let run = Arc::new(Run {
             job,
             read: self.read.clone(),
+            read_bound: self.read_bound.clone(),
             cpu: self.cpu.clone(),
             budget: self.budget.clone(),
             metrics: self.metrics.clone(),
@@ -1444,6 +1460,49 @@ async fn chunk_op(run: Arc<Run>, chunk: Option<UnitChunk>, permit: Permit) -> Re
     write_chunk(run, chunk, rows).await
 }
 
+/// One statement on a pooled read session, through the read endpoint's one bounded, cancelled
+/// path (PR G §4, #589; lv-super ruling on PR #556 round 3): with a read endpoint the statement
+/// is bounded by the operator's batch bound plus the measured cancel allowance, a statement that
+/// passes it is cancelled on the read server (`KILL QUERY` on a fresh session — a blocked session
+/// cannot speak for itself) and answered with §5's error, and the poisoned session is
+/// disconnected rather than returned to the pool (a query future dropped by a timeout keeps an
+/// unread answer on it). Without a bound (no `LAZYVIEW_READ_DSN`) this is exactly `what(c)`:
+/// today's statement, today's timeouts, no timer built (the owner's rule — no cost where nothing
+/// was asked for). The cost with one is what the engine's flush already pays for its lookups
+/// (`Engine::read_statement`): one `tokio::time::timeout` per statement, never per row, never
+/// per binlog event.
+async fn read_on<T>(
+    bound: Option<&crate::engine::connect::ReadBound>,
+    metrics: &Metrics,
+    mut c: Conn,
+    what: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+) -> Result<T> {
+    match bound {
+        None => what(&mut c).await,
+        Some(b) => b.on_owned(metrics, c, what).await,
+    }
+}
+
+/// The same bound for a statement on a connection already in hand (the vanished op reuses one
+/// session for its existence read and its chunk read). On a bound timeout the session cannot be
+/// disconnected here — the op's next statement on it would be the one to fail — so the statement
+/// is cancelled on the read server, the §5 error reaches the caller's retry, and the op ends on
+/// the retry policy as every other failed read does.
+async fn read_on_borrowed<T>(
+    bound: Option<&crate::engine::connect::ReadBound>,
+    metrics: &Metrics,
+    c: &mut Conn,
+    what: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+) -> Result<T> {
+    match bound {
+        None => what(c).await,
+        Some(b) => {
+            let id = c.id();
+            b.run(metrics, Some(id), what(c)).await
+        }
+    }
+}
+
 /// The source read of one chunk, with the read retry and the statement timeout of [`chunk_op`].
 /// `conn`: a connection already in hand, reused for this read (the vanished op asks the source
 /// on the connection its existence read used); `None`: a pooled one per try, as every chunk
@@ -1460,7 +1519,7 @@ async fn read_chunk(
             // per try, so it borrows only the connection it is handed.
             let (plan, layout, metrics) =
                 (job.plan.clone(), job.layout.clone(), run.metrics.clone());
-            let (fresh, timeout) = (job.fresh, job.timeout);
+            let (fresh, timeout, bound) = (job.fresh, job.timeout, run.read_bound.clone());
             let chunk = chunk.cloned();
             retrying_mut(
                 &run.metrics,
@@ -1468,12 +1527,20 @@ async fn read_chunk(
                 Policy::STATEMENTS,
                 c,
                 |c| {
-                    let (plan, layout, metrics, chunk) =
-                        (plan.clone(), layout.clone(), metrics.clone(), chunk.clone());
+                    let (plan, layout, metrics, chunk, bound) = (
+                        plan.clone(),
+                        layout.clone(),
+                        metrics.clone(),
+                        chunk.clone(),
+                        bound.clone(),
+                    );
                     Box::pin(async move {
                         match tokio::time::timeout(
                             timeout,
-                            mv::read_source(c, &plan, &layout, chunk.as_ref(), &metrics, fresh),
+                            read_on_borrowed(bound.as_deref(), &metrics, c, async |c| {
+                                mv::read_source(c, &plan, &layout, chunk.as_ref(), &metrics, fresh)
+                                    .await
+                            }),
                         )
                         .await
                         {
@@ -1492,19 +1559,26 @@ async fn read_chunk(
                 Policy::STATEMENTS,
                 || async {
                     // The read pool is a source, and a source is always the MySQL family (§0.2).
-                    let WriteConn::Mysql(mut c) = run.read.conn().await? else {
+                    let WriteConn::Mysql(c) = run.read.conn().await? else {
                         unreachable!("internal: a read pool built for another family")
                     };
+                    // The statement rides the read endpoint's one bounded, cancelled path when
+                    // this pool dials one (#589, ruling on PR #556 round 3; see [`read_on`] —
+                    // without a read endpoint, exactly today's shape), inside the run's own
+                    // statement timeout.
                     match tokio::time::timeout(
                         job.timeout,
-                        mv::read_source(
-                            &mut c,
-                            &job.plan,
-                            &job.layout,
-                            chunk,
-                            &run.metrics,
-                            job.fresh,
-                        ),
+                        read_on(run.read_bound.as_deref(), &run.metrics, c, async |c| {
+                            mv::read_source(
+                                c,
+                                &job.plan,
+                                &job.layout,
+                                chunk,
+                                &run.metrics,
+                                job.fresh,
+                            )
+                            .await
+                        }),
                     )
                     .await
                     {
@@ -1581,7 +1655,7 @@ async fn vanished_op(
         Err(e) => return Err(e),
     };
     let (plan, layout, metrics) = (job.plan.clone(), job.layout.clone(), run.metrics.clone());
-    let (fresh, timeout) = (job.fresh, job.timeout);
+    let (fresh, timeout, bound) = (job.fresh, job.timeout, run.read_bound.clone());
     let chunk = Arc::new(chunk);
     let v = retrying_mut(
         &run.metrics,
@@ -1591,12 +1665,19 @@ async fn vanished_op(
         |c| {
             // The retry's future owns what it reads (see `retrying_mut`): cheap `Arc` clones
             // per try, so it borrows only the connection it is handed.
-            let (plan, layout, metrics, chunk) =
-                (plan.clone(), layout.clone(), metrics.clone(), chunk.clone());
+            let (plan, layout, metrics, chunk, bound) = (
+                plan.clone(),
+                layout.clone(),
+                metrics.clone(),
+                chunk.clone(),
+                bound.clone(),
+            );
             Box::pin(async move {
                 match tokio::time::timeout(
                     timeout,
-                    mv::vanished(c, &plan, &layout, &chunk, &metrics, fresh),
+                    read_on_borrowed(bound.as_deref(), &metrics, c, async |c| {
+                        mv::vanished(c, &plan, &layout, &chunk, &metrics, fresh).await
+                    }),
                 )
                 .await
                 {

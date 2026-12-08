@@ -180,7 +180,7 @@ impl Engine {
             target: rb_target,
             ceil_s: rr.ceil_s(),
             bound_ms: rr.bound_ms,
-            endpoint: rr.endpoint.clone(),
+            endpoint: rr.bound.endpoint.clone(),
             wsrep: rr.wsrep,
             ctrl_opts: rr.ctrl_opts.clone(),
             flavor: self.flavor,
