@@ -368,7 +368,9 @@ pub(crate) async fn init_read_session(
         // The MySQL family's guard is the transaction's own consistency, not a provider's: there
         // is no wsrep node on these two, so nothing to remember for the fence.
         Flavor::MySql => mysql::init_read_session(conn, ceil_s).await.map(|()| false),
-        Flavor::Percona => percona::init_read_session(conn, ceil_s).await.map(|()| false),
+        Flavor::Percona => percona::init_read_session(conn, ceil_s)
+            .await
+            .map(|()| false),
         Flavor::MariaDb => maria::init_read_session(conn, ceil_s).await,
     }
 }

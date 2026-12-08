@@ -364,11 +364,11 @@ async fn writer_set(db: &Db, maria: bool) -> Result<String> {
     Ok(s)
 }
 
-/// Waits (bounded, polled at 50 ms) until the reader says it has applied `set`, asked of the
-/// server's own wait function with timeout 0 — the reader's position is the reader's answer.
+/// Waits (bounded, polled at the harness's own cadence) until the reader says it has applied `set`,
+/// asked of the server's own wait function with timeout 0 — the reader's position is the reader's
+/// answer. The loop is the harness's shared bounded wait (`common::wait_until`); the diagnosis on
+/// timeout is the wait's own answer, asked once more here: how far short the reader still is.
 async fn wait_reader_has(base: &str, set: &str, maria: bool, timeout: Duration) -> Result<()> {
-    let started = Instant::now();
-    let mut c = connect(base).await?;
     let sql = format!(
         "SELECT {}('{}', 0)",
         if maria {
@@ -378,22 +378,39 @@ async fn wait_reader_has(base: &str, set: &str, maria: bool, timeout: Duration) 
         },
         set.replace('\\', "\\\\").replace('\'', "''")
     );
-    let out = loop {
-        match scalar_i64(&mut c, &sql).await {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                if started.elapsed() > timeout {
-                    break Err(anyhow::anyhow!(
-                        "the reader never reached {set} within {timeout:?} (the wait answers {n})"
-                    ));
-                }
-            }
-            Err(e) => break Err(e).map_err(|e| e.context(format!("asking the reader for {set}"))),
+    // One connection per ask: the bounded wait's condition is a fresh future each turn, and the
+    // answer is the server's global position, not a session's — a new session asks it just as well.
+    let ask = move || {
+        let (base, sql) = (base.to_string(), sql.clone());
+        async move {
+            let mut c = connect(&base).await?;
+            let r = scalar_i64(&mut c, &sql).await;
+            c.disconnect().await.ok();
+            Ok(r? == 0)
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    c.disconnect().await.ok();
-    out
+    let mut probe = ask;
+    // On a timeout, ask once more: the wait's own answer is the diagnosis (anything but reached
+    // means the reader is still short of the position).
+    let r = wait_until(
+        &format!("the reader {base} to reach {set}"),
+        timeout,
+        &mut probe,
+    )
+    .await;
+    match r {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let why = match probe().await {
+                Ok(true) => {
+                    "it had reached the set by the time the timeout was reported".to_string()
+                }
+                Ok(false) => "its wait still answered not-reached".to_string(),
+                Err(e2) => format!("asking its wait failed: {e2:#}"),
+            };
+            Err(e).with_context(|| format!("the reader {base} never reached {set}: {why}"))
+        }
+    }
 }
 
 /// How many connections of `schema` the **reader** answers, from anyone but its own applier
@@ -620,23 +637,18 @@ async fn global_var(base: &str, name: &str) -> Result<Option<String>> {
     }
 }
 
-/// Waits (bounded, polled at 50 ms) for `f` to say true, and returns how long it took — the one
-/// way these cases wait for convergence.
-async fn converge<F, Fut>(what: &str, timeout: Duration, mut f: F) -> Result<Duration>
+/// Waits (bounded, at the harness's own cadence) for `f` to say true, and returns how long it took
+/// — the one way these cases wait for convergence. The loop itself is the harness's shared bounded
+/// wait ([`common::wait_until`], the same 50 ms step every other suite turns at): a case here can
+/// no longer be timed by a private interval, and no case sleeps outside it.
+async fn converge<F, Fut>(what: &str, timeout: Duration, f: F) -> Result<Duration>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool>>,
 {
     let started = Instant::now();
-    loop {
-        if f().await? {
-            return Ok(started.elapsed());
-        }
-        if started.elapsed() > timeout {
-            bail!("{what} did not happen within {timeout:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_until(what, timeout, f).await?;
+    Ok(started.elapsed())
 }
 
 /// Polls the engine's log for `needle`, failing fast when the engine has died (a run that refuses
@@ -644,24 +656,36 @@ where
 ///
 /// This is the file's own helper on purpose: `common`'s convergence helpers wait on a view's
 /// *state* against its oracle, which is what the other suites need, and what is waited for here is
-/// an event only the engine's log carries — that it asked its reader and was refused. The cadence
-/// is still the file's [`POLL`], the same one every bounded loop here turns at.
+/// an event only the engine's log carries — that it asked its reader and was refused. The turning
+/// is the shared bounded wait's, at its own cadence; only the question is this file's.
 async fn wait_line(eng: &mut Engine, needle: &str, timeout: Duration) -> Result<String> {
-    let started = Instant::now();
-    loop {
-        eng.check_alive()?;
+    let what = format!("the engine's log to hold {needle:?}");
+    wait_until(&what, timeout, || {
+        // Everything the turn needs is taken synchronously — the shared wait's condition must
+        // hand back a future that borrows nothing from the engine.
+        let alive = eng.check_alive();
         let mut from = 0u64;
-        if let Some(l) = engineproc::first_line_with(&eng.log_path, needle, &mut from) {
-            return Ok(l);
-        }
-        if started.elapsed() > timeout {
-            bail!(
-                "the engine's log never held {needle:?} within {timeout:?} (log {})",
-                eng.log_path.display()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        let seen = alive.is_ok()
+            && engineproc::first_line_with(&eng.log_path, needle, &mut from).is_some();
+        let died = alive.err();
+        Box::pin(async move {
+            match died {
+                Some(e) => Err(e),
+                None => Ok(seen),
+            }
+        })
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "the engine's log never held {needle:?} within {timeout:?} (log {})",
+            eng.log_path.display()
+        )
+    })?;
+    // The wait answered true, so the line is there: read it, the same way the wait read it.
+    let mut from = 0u64;
+    engineproc::first_line_with(&eng.log_path, needle, &mut from)
+        .context("the wait saw the line, but it is gone now")
 }
 
 /// The statement a flush's lookup runs, on the reader, held by a lock: the shape the cancel
@@ -1294,34 +1318,37 @@ fn read_endpoint_refuses_unreachable_reader_without_falling_back() {
             drop(dead);
             let rd = dsn_authority(&db.dsn, &authority);
             let mut eng = start_read_engine(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[])?;
-            let started = Instant::now();
-            loop {
+            // Either the engine's own wait line that names the endpoint, or its exit refusing at
+            // connect: both are the proof that the run went to the read endpoint, and the shared
+            // bounded wait turns this one too — no private sleep in the case.
+            let started_proof = |eng: &mut Engine| -> Option<String> {
                 let mut from = 0u64;
                 if let Some(l) = engineproc::first_line_with(&eng.log_path, &authority, &mut from) {
-                    ensure!(
-                        l.contains("read endpoint") || l.contains("LAZYVIEW_READ_DSN"),
-                        "the wait does not say what it is waiting for: {l}"
-                    );
-                    break;
+                    return Some(l);
                 }
-                if let Some(e) = eng.exited() {
-                    // Refused outright is the same proof, and the better message.
-                    let msg = match e {
-                        Ok(()) => "engine exited Ok".to_string(),
-                        Err(m) => m.clone(),
-                    };
-                    ensure!(
-                        msg.contains("read endpoint") || msg.contains("LAZYVIEW_READ_DSN"),
-                        "the engine died without naming the read endpoint: {msg}"
-                    );
-                    break;
-                }
-                ensure!(
-                started.elapsed() < Duration::from_secs(90),
-                "the engine neither waited for nor refused the unreachable read endpoint {authority}"
+                eng.exited().map(|e| match e {
+                    Ok(()) => "engine exited Ok".to_string(),
+                    Err(m) => m.clone(),
+                })
+            };
+            wait_until(
+                &format!(
+                    "the engine to wait for or refuse the unreachable read endpoint {authority}"
+                ),
+                Duration::from_secs(90),
+                || {
+                    let seen = started_proof(&mut eng).is_some();
+                    Box::pin(async move { Ok(seen) })
+                },
+            )
+            .await?;
+            let proof =
+                started_proof(&mut eng).context("the wait saw the proof, but it is gone now")?;
+            ensure!(
+                proof.contains("read endpoint") || proof.contains("LAZYVIEW_READ_DSN"),
+                "the engine neither waited for nor refused the unreachable read endpoint \
+                 {authority}: it said {proof:?}"
             );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
             // And never a silent substitution of the source: while the reader is out, nothing is
             // built. No window here: the loop above returned only once the engine had actually
             // tried (its own wait line names the endpoint), so the absence of the tables at this
