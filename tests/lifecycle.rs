@@ -1837,11 +1837,15 @@ async fn cursor_column_type(c: &mut mysql_async::Conn) -> Result<String> {
 
 /// The width `ensure` gave `_lazyview_state.last_error`, the column an operator reads: the same
 /// question as [`cursor_column_type`], asked of the column whose message quotes that cursor.
-async fn error_column_type(c: &mut mysql_async::Conn) -> Result<String> {
+/// The width one `_lazyview_state` column has, as the server reports it: the checks of the two
+/// widening cases are about the type the server holds, not about what this build asked for.
+async fn state_column_type(c: &mut mysql_async::Conn, col: &str) -> Result<String> {
     Ok(scalar(
         c,
-        "SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
-         AND TABLE_NAME = '_lazyview_state' AND COLUMN_NAME = 'last_error'",
+        &format!(
+            "SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+             AND TABLE_NAME = '_lazyview_state' AND COLUMN_NAME = '{col}'"
+        ),
     )
     .await?
     .unwrap_or_default())
@@ -2565,7 +2569,7 @@ fn lifecycle_setup_widens_an_old_error_column() {
         // A new install gets the wide column from `CREATE TABLE`.
         setup_run(&db).await?;
         ensure!(
-            error_column_type(&mut c).await? == "mediumtext",
+            state_column_type(&mut c, "last_error").await? == "mediumtext",
             "a new install did not get a MEDIUMTEXT error column"
         );
         // The old install: the width the column had, with a state row under it. Cleared first —
@@ -2578,7 +2582,7 @@ fn lifecycle_setup_widens_an_old_error_column() {
         )
         .await?;
         ensure!(
-            error_column_type(&mut c).await? == "text",
+            state_column_type(&mut c, "last_error").await? == "text",
             "the simulated old install is not a TEXT column"
         );
         exec(
@@ -2601,12 +2605,12 @@ fn lifecycle_setup_widens_an_old_error_column() {
         // other column change on this path.
         setup_run(&db).await?;
         ensure!(
-            error_column_type(&mut c).await? == "mediumtext",
+            state_column_type(&mut c, "last_error").await? == "mediumtext",
             "`lazyview setup` left an old TEXT error column narrow"
         );
         setup_run(&db).await?;
         ensure!(
-            error_column_type(&mut c).await? == "mediumtext",
+            state_column_type(&mut c, "last_error").await? == "mediumtext",
             "the second setup run narrowed the error column"
         );
         lazyview::meta::verify(&mut c, &db.name, &db.name)
@@ -2640,6 +2644,258 @@ fn lifecycle_setup_widens_an_old_error_column() {
                 .rev()
                 .collect::<String>(),
             &reason[reason.len() - 48..],
+        );
+        c.disconnect().await.ok();
+        Ok(())
+    });
+}
+
+/// The same rule on the four columns of that family which record what the online pass owes a
+/// table: `failed_indexes`, `pending_indexes`, `built_indexes`, `carry_indexes`. All four were
+/// `TEXT`, all four are a record the engine reads back and *acts on*, and all four were cut in
+/// silence at 65,535 bytes: a cut `failed_indexes` makes a restart try again the indexes it was
+/// told not to try, a cut `built_indexes` makes the engine mistake its own index for one the
+/// operator made, a cut `carry_indexes` loses the shape of an operator's index with no trace at
+/// all. One server behaviour, so one widening — the same `MEDIUMTEXT_RULES` pass the cursor and the
+/// error column ride.
+///
+/// Provenance: the narrowing below is the reproduced shape (at this commit's parent all four
+/// columns are `TEXT`, so the pre-flight legs and the byte-exact round trip of a record past the
+/// old wall are red there); the widening mechanism is #347's, not new.
+#[test]
+fn lifecycle_setup_widens_the_index_records() {
+    scenario("lc_index_widen", |ctx| async move {
+        use lazyview::stats::FailedIndex;
+        use mysql_async::prelude::Queryable;
+        let db = ctx.new_db("lc_index_widen").await?;
+        let mut c = db.conn().await?;
+        let cols = [
+            "failed_indexes",
+            "pending_indexes",
+            "built_indexes",
+            "carry_indexes",
+        ];
+        /// The records of one view, each carrying a reason of ~1 KiB: `n` of them is the record
+        /// the column has to hold whole, and the reason is what makes it grow in the field (the
+        /// server's own refusal text, one per declared index).
+        fn records(n: usize) -> Vec<FailedIndex> {
+            let reason =
+                "the table's metadata lock was held by a long query; tried again after the backoff"
+                    .repeat(16);
+            (0..n)
+                .map(|i| FailedIndex {
+                    target: "source".into(),
+                    index: format!("idx_{i}"),
+                    fingerprint: format!("{i:016x}"),
+                    reason: reason.clone(),
+                    since_unix: 1_700_000_000 + i as u64,
+                })
+                .collect()
+        }
+
+        // A new install gets every one of them wide.
+        setup_run(&db).await?;
+        for col in cols {
+            ensure!(
+                state_column_type(&mut c, col).await? == "mediumtext",
+                "a new install did not get a MEDIUMTEXT {col} column"
+            );
+        }
+
+        // The old install, column by column, with a state row under them: cleared first, because
+        // strict mode rightly refuses to shrink a column under a value it cannot hold and this leg
+        // is about the width.
+        exec(
+            &mut c,
+            "UPDATE _lazyview_state SET failed_indexes = NULL, pending_indexes = NULL, \
+             built_indexes = NULL, carry_indexes = NULL",
+        )
+        .await?;
+        for col in cols {
+            exec(
+                &mut c,
+                &format!("ALTER TABLE `_lazyview_state` MODIFY `{col}` TEXT NULL"),
+            )
+            .await?;
+            ensure!(
+                state_column_type(&mut c, col).await? == "text",
+                "the simulated old install left {col} wide"
+            );
+        }
+        exec(
+            &mut c,
+            "INSERT INTO _lazyview_state (name, target, definition_id, definition_hash, mode, state) \
+             VALUES ('lc_index_widen', 'source', 1, '0123456789abcdef', 'incremental', 'ready')",
+        )
+        .await?;
+
+        // The operations run refuses to start on any of them, and names the column and the fix: the
+        // operator has to learn which record is at risk, not that "something" is narrow.
+        let err = lazyview::meta::verify(&mut c, &db.name, &db.name)
+            .await
+            .expect_err("the operations run must not accept narrow index-record columns");
+        let msg = format!("{err:#}");
+        for col in cols {
+            ensure!(
+                msg.contains(col),
+                "the pre-flight does not name {col}: {msg:?}"
+            );
+        }
+        ensure!(
+            msg.contains("lazyview setup"),
+            "the pre-flight says {msg:?}, which names no fix"
+        );
+
+        // `lazyview setup` widens all four, and minds doing it twice.
+        setup_run(&db).await?;
+        for col in cols {
+            ensure!(
+                state_column_type(&mut c, col).await? == "mediumtext",
+                "`lazyview setup` left an old TEXT {col} column narrow"
+            );
+        }
+        setup_run(&db).await?;
+        for col in cols {
+            ensure!(
+                state_column_type(&mut c, col).await? == "mediumtext",
+                "the second setup run narrowed {col}"
+            );
+        }
+        lazyview::meta::verify(&mut c, &db.name, &db.name)
+            .await
+            .context("the operations run still refuses after the migration")?;
+
+        // The point of the width, measured the way #347 measures it: a record past the wall the
+        // `TEXT` columns stopped at comes back whole — the server's own two length measures and the
+        // text itself agree with what the engine wrote, and the record reads back entry for entry.
+        let list = records(300);
+        let rendered = lazyview::meta::render_failed_indexes(&list)
+            .context("a non-empty list renders nothing")?;
+        ensure!(
+            rendered.len() > 65_535 && rendered.len() < lazyview::meta::MAX_INDEX_LIST_BYTES,
+            "the record is {} bytes: it has to pass the old TEXT wall and stay under the bound",
+            rendered.len()
+        );
+        lazyview::meta::set_failed_indexes(&mut c, "lc_index_widen", "source", &list).await?;
+        let (bytes, chars, text): (u64, u64, String) = c
+            .query_first(
+                "SELECT LENGTH(failed_indexes), CHAR_LENGTH(failed_indexes), \
+                 CAST(failed_indexes AS CHAR) FROM _lazyview_state \
+                 WHERE `name` = 'lc_index_widen'",
+            )
+            .await?
+            .context("the state row this scenario inserted is gone")?;
+        ensure!(
+            bytes as usize == rendered.len()
+                && chars as usize == rendered.len()
+                && text == rendered,
+            "the row holds {bytes} bytes ({} chars) of the {} the engine wrote",
+            chars,
+            rendered.len()
+        );
+        ensure!(
+            lazyview::meta::parse_failed_indexes("source", Some(&text)).len() == list.len(),
+            "the record the row holds reads back as fewer indexes than the engine wrote"
+        );
+        c.disconnect().await.ok();
+        Ok(())
+    });
+}
+
+/// The other half of the same rule (#600): a value the column cannot hold whole is **refused**, not
+/// cut. The server would keep its first bytes and answer success (`sql_mode` without
+/// `STRICT_TRANS_TABLES` is the servers' default), which is how #347's cursor came back as an
+/// unterminated set and #600's stop message came back without its verdict — so the engine never
+/// hands one over: the whole value is dropped, one ERROR names the column and the counts, and the
+/// row gets a short marker that states how many bytes were dropped. The column then says *out loud*
+/// what it holds, instead of looking like a record that happens to be short.
+///
+/// The bound here is [`lazyview::meta`]`'s own, so the case runs against the wall the engine
+/// actually enforces, not against a column width. The value's own text is proven absent, and the
+/// marker reads back as *no record* — the safe answer the parsers are written for.
+#[test]
+fn lifecycle_state_refuses_a_record_the_column_cannot_hold() {
+    scenario("lc_state_refuse", |ctx| async move {
+        use lazyview::stats::FailedIndex;
+        use mysql_async::prelude::Queryable;
+        let db = ctx.new_db("lc_state_refuse").await?;
+        let mut c = db.conn().await?;
+        setup_run(&db).await?;
+        exec(
+            &mut c,
+            "INSERT INTO _lazyview_state (name, target, definition_id, definition_hash, mode, state) \
+             VALUES ('lc_state_refuse', 'source', 1, '0123456789abcdef', 'incremental', 'ready')",
+        )
+        .await?;
+        // Past the bound, by a megabyte: each record carries a ~1 KiB reason (the server's refusal
+        // text), and a view declares dozens of indexes, so a list this long is the engine's own
+        // writer having lost its way — exactly what the refusal is for.
+        let reason = "the table's metadata lock was held by a long query; tried again after the \
+                      backoff"
+            .repeat(16);
+        let mut list: Vec<FailedIndex> = Vec::new();
+        while lazyview::meta::render_failed_indexes(&list)
+            .map(|t| t.len())
+            .unwrap_or(0)
+            <= lazyview::meta::MAX_INDEX_LIST_BYTES + 1024 * 1024
+        {
+            let i = list.len();
+            list.push(FailedIndex {
+                target: "source".into(),
+                index: format!("idx_{i}"),
+                fingerprint: format!("{i:016x}"),
+                reason: reason.clone(),
+                since_unix: 1_700_000_000 + i as u64,
+            });
+        }
+        let wanted = lazyview::meta::render_failed_indexes(&list)
+            .context("a non-empty list renders nothing")?;
+        let bound = lazyview::meta::MAX_INDEX_LIST_BYTES;
+        ensure!(
+            wanted.len() > bound,
+            "the record the case built is {} bytes, not over the {bound} bound",
+            wanted.len()
+        );
+
+        lazyview::meta::set_failed_indexes(&mut c, "lc_state_refuse", "source", &list).await?;
+        let stored: String = c
+            .query_first(
+                "SELECT CAST(failed_indexes AS CHAR) FROM _lazyview_state \
+                 WHERE `name` = 'lc_state_refuse'",
+            )
+            .await?
+            .context("the state row this scenario inserted is gone")?;
+        ensure!(
+            stored.starts_with("[lazyview] failed_indexes not stored:"),
+            "the row holds {stored:?}, which is not the refusal marker"
+        );
+        let over = wanted.len() - bound;
+        ensure!(
+            stored.contains(&format!("{} bytes", wanted.len()))
+                && stored.contains(&format!("{over} over the {bound}-byte bound")),
+            "the marker does not state the value's size and the dropped count: {stored:?}"
+        );
+        ensure!(
+            !stored.contains("idx_") && !stored.contains("metadata lock"),
+            "the row holds part of the value that was refused: {stored:?}"
+        );
+        // And the engine's read of that row is the safe one: no record, so the pass re-tries rather
+        // than acting on a half list it cannot have written.
+        ensure!(
+            lazyview::meta::parse_failed_indexes("source", Some(&stored)).is_empty(),
+            "a refused record reads back as a list of indexes nobody wrote"
+        );
+        // The row is not left in the old half-value state either: it is one short statement's worth
+        // of text, which is what the marker is.
+        let (bytes,): (u64,) = c
+            .query_first(
+                "SELECT LENGTH(failed_indexes) FROM _lazyview_state WHERE `name` = 'lc_state_refuse'",
+            )
+            .await?
+            .context("the state row this scenario inserted is gone")?;
+        ensure!(
+            (bytes as usize) < 512,
+            "the refusal marker is {bytes} bytes, which is not short"
         );
         c.disconnect().await.ok();
         Ok(())
