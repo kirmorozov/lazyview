@@ -3280,6 +3280,270 @@ async fn budget_refusal(ctx: &Ctx, tag: &str, case: &Case, name: &str) -> Result
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// #648 — a declared FULLTEXT is a FULLTEXT: its own rules, not the B-tree's byte budget
+// ---------------------------------------------------------------------------------------------
+
+/// Corpus `BX` — corpus `B`'s shape widened by the seventeen character/text columns #648's
+/// declarations index: `t1`…`t5` are `VARCHAR(255)` and `body`/`notes` are `TEXT` (the seven the
+/// wide declaration is over — as a B-tree key that is 5 × 255 × 4 = 5100 bytes before the two
+/// columns no B-tree indexes whole, so it is far past `MY_KEY_BYTES` 3072), and `x1`…`x10` are ten
+/// more `VARCHAR(255)` columns so the 17-part case declares over columns the view really has rather
+/// than over the same one twice. The rows are neutral text; `ftsneedle` is the token the
+/// `MATCH … AGAINST` leg searches for — longer than `innodb_ft_min_token_size` (3) and no stopword.
+fn bx() -> &'static [&'static str] {
+    let mut create = String::from("CREATE TABLE documents (id INT PRIMARY KEY");
+    for i in 1..=5 {
+        create.push_str(&format!(", t{i} VARCHAR(255) NOT NULL"));
+    }
+    create.push_str(", body TEXT NOT NULL, notes TEXT NOT NULL");
+    for i in 1..=10 {
+        create.push_str(&format!(", x{i} VARCHAR(255) NOT NULL"));
+    }
+    create.push(')');
+    let mut insert = String::from("INSERT INTO documents VALUES ");
+    for (i, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        if i > 0 {
+            insert.push(',');
+        }
+        // The search token goes into row 1's `body` and nowhere else, so the MATCH leg has exactly
+        // one answer to find.
+        let body = if i == 0 { "ftsneedle" } else { "quiet" };
+        insert.push_str(&format!(
+            "({},'{}','row','row','row','row','{body}','note'",
+            i + 1,
+            name
+        ));
+        for _ in 1..=10 {
+            insert.push_str(",'x'");
+        }
+        insert.push(')');
+    }
+    own_strs(vec![
+        Box::leak(create.into_boxed_str()),
+        Box::leak(insert.into_boxed_str()),
+    ])
+}
+
+/// The (a) script's projection: every column of `BX` keeps its own type in the view, which is what
+/// the FULLTEXT rules are read from.
+const SEL_DOCS: &str = "SELECT id, t1, t2, t3, t4, t5, body, notes, x1, x2, x3, x4, x5, x6, x7, \
+                        x8, x9, x10 FROM documents";
+
+/// (a) the five declarations of the case, over `BX`'s view: the wide FULLTEXT #648 says is refused,
+/// the same columns twice as a B-tree (the 7-column key, and the 5-column one whose ONLY fault is
+/// its 5100 bytes), a FULLTEXT over 17 columns, and a FULLTEXT over the view's `INT` column.
+const FT_WIDE: &str =
+    "CREATE FULLTEXT INDEX ft_wide ON doc_search (t1, t2, t3, t4, t5, body, notes)";
+const BT_WIDE: &str = "CREATE INDEX i_wide ON doc_search (t1, t2, t3, t4, t5, body, notes)";
+const BT_BYTES: &str = "CREATE INDEX i_bytes ON doc_search (t1, t2, t3, t4, t5)";
+const FT_MANY: &str = "CREATE FULLTEXT INDEX ft_many ON doc_search (t1, t2, t3, t4, t5, body, \
+                       notes, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10)";
+const FT_INT: &str = "CREATE FULLTEXT INDEX ft_id ON doc_search (id)";
+
+/// The seven columns of `FT_WIDE`, as `SHOW CREATE TABLE` and `MATCH … AGAINST` must spell them.
+const FT_WIDE_COLS: &[&str] = &["t1", "t2", "t3", "t4", "t5", "body", "notes"];
+
+/// (c) #648: a `FULLTEXT` declaration of the MySQL family is measured by the FULLTEXT rules and
+/// built as written, while every B-tree keeps the byte budget.
+/// `happy + edge · MYF (mysql80, mysql84, mariadb1011 — the flavors the issue names) · PG: n/a,
+/// E9 (`idx_fulltext_refused_on_pg`) owns the PostgreSQL refusal`
+/// (a) `CREATE VIEW doc_search AS SELECT id, t1 … x10 FROM documents;` + `CREATE FULLTEXT INDEX
+/// ft_wide ON doc_search (t1, t2, t3, t4, t5, body, notes);` — five `VARCHAR(255)` (5100 bytes at
+/// utf8mb4) plus two `TEXT`, a key no B-tree of this family can hold; (b) corpus `BX`; (c) the
+/// index is BUILT as `FULLTEXT KEY `ft_wide` (`t1`, `t2`, `t3`, `t4`, `t5`, `body`, `notes`)` —
+/// whole columns, no prefix on any of them — and `MATCH … AGAINST` is answered from it, `EXPLAIN`
+/// naming `ft_wide` as the key it chose. Then the refusals that ARE the FULLTEXT's own rules, each
+/// one ERROR line naming the index, the view and the rule, with the view `ready` and maintained
+/// without it (owner 2026-12-01): 17 columns over `MAX_KEY_PARTS` 16, and an `INT` column where the
+/// family indexes only character and text. And the B-tree legs, which #648 must not touch: the same
+/// columns as a B-tree are still refused by `MY_KEY_BYTES`, both the 7-column key and the
+/// 5-`VARCHAR(255)` one.
+#[test]
+fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
+    scenario(
+        "idx_fulltext_wide_builds_and_its_own_rules_refuse",
+        |ctx| async move {
+            let case = Box::leak(Box::new(Case {
+                id: "FT-648",
+                tag: "idx_ft_wide",
+                ddl: bx(),
+                view: "doc_search",
+                select: SEL_DOCS,
+                decls: own_strs(vec![FT_WIDE]),
+                declared: own_decls(vec![fulltext("ft_wide", FT_WIDE_COLS)]),
+                err: &[],
+                // PostgreSQL has no FULLTEXT index type at all: E9 owns that leg.
+                pg: false,
+            }));
+            // (a)+(b)+(c) the declaration the family builds: the view is ready, the index set is
+            // E ∪ { ft_wide }, and SHOW CREATE TABLE renders it (`check_myf` waits for the pass).
+            let (db, mut eng, mut sc) =
+                open(&ctx, "idx_ft_wide", case.ddl, &spec_of(case, None), &[]).await?;
+            check_myf(&mut eng, &mut sc, case, "source").await?;
+            // (c) the key as the SERVER stores it: whole columns, no `(\d+)` prefix on any part.
+            // Compared with the whitespace gone, because `SHOW CREATE TABLE` renders the key parts
+            // comma-separated without spaces — the assertion is about the PARTS (whole columns, in
+            // order), not about how the server lays them out on the line.
+            let ddl = myf_show_create(&mut sc, "doc_search").await?;
+            let head = "FULLTEXT KEY `ft_wide` (";
+            let rendered = ddl
+                .lines()
+                .find_map(|l| {
+                    let i = l.find(head)?;
+                    l[i + head.len()..].split(')').next()
+                })
+                .map(|s| s.to_ascii_lowercase().replace(' ', ""))
+                .unwrap_or_default();
+            let want = FT_WIDE_COLS
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(",")
+                .to_ascii_lowercase();
+            ensure!(
+                rendered == want,
+                "FT-648 (c): SHOW CREATE TABLE must render the FULLTEXT key over whole columns as \
+                 `{want}` — a prefix length on a FULLTEXT part is something neither product \
+                 accepts, and the byte budget that would have invented one has no say here; the \
+                 table renders {rendered:?} in:\n{ddl}"
+            );
+            // (c) the index is not decoration: the text search the declaration exists for is
+            // answered from it. The rows are the corpus's, so the answer is exactly row 1 — the one
+            // whose `body` holds the token.
+            let hits = rows(
+                &mut sc,
+                &format!(
+                    "SELECT id FROM doc_search WHERE MATCH({}) AGAINST ('ftsneedle' IN NATURAL \
+                     LANGUAGE MODE) ORDER BY id",
+                    FT_WIDE_COLS.join(", ")
+                ),
+            )
+            .await?;
+            let ids: Vec<String> = hits
+                .into_iter()
+                .filter_map(|r| r.into_iter().next().flatten())
+                .collect();
+            ensure!(
+                ids == ["1"],
+                "FT-648 (c): MATCH … AGAINST over the indexed columns must find the one row that \
+                 holds the token; it found {ids:?}"
+            );
+            let plan = rows(
+                &mut sc,
+                &format!(
+                    "EXPLAIN FORMAT=JSON SELECT id FROM doc_search WHERE MATCH({}) AGAINST \
+                     ('ftsneedle' IN NATURAL LANGUAGE MODE)",
+                    FT_WIDE_COLS.join(", ")
+                ),
+            )
+            .await?
+            .into_iter()
+            .flat_map(|r| r.into_iter().flatten())
+            .collect::<String>()
+            .to_ascii_lowercase()
+            .replace(' ', "");
+            ensure!(
+                plan.contains("\"key\":\"ft_wide\""),
+                "FT-648 (c): EXPLAIN must show the server choosing the FULLTEXT key `ft_wide` for \
+                 MATCH … AGAINST; it says {plan}"
+            );
+            // The view still maintains its rows with the index on the table.
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                std::slice::from_ref(&spec_of(case, None)),
+                "FT-648: the view with its built FULLTEXT",
+            )
+            .await?;
+            drop(db);
+            eng.stop().await?;
+
+            // (c) the B-tree over the SAME columns keeps the byte budget #648 takes off the FULLTEXT
+            // arm: 5100 bytes of VARCHAR(255) (and two columns no B-tree indexes whole) are still
+            // the named budget refusal, and nothing is created.
+            for (tag, decl, name) in [
+                ("idx_ft_wide_btree", BT_WIDE, "i_wide"),
+                // The five columns alone: 5 × 255 × 4 = 5100 > 3072, so the refusal here can only
+                // be the BYTE sum — the FULLTEXT arm of the seam must not have leaked into the
+                // B-tree one.
+                ("idx_ft_bytes_btree", BT_BYTES, "i_bytes"),
+            ] {
+                let c = Box::leak(Box::new(Case {
+                    id: "FT-648",
+                    tag,
+                    ddl: bx(),
+                    view: "doc_search",
+                    select: SEL_DOCS,
+                    decls: own_strs(vec![decl]),
+                    declared: own_decls(vec![decl_(name)]),
+                    err: own_strs(vec![name]),
+                    pg: false,
+                }));
+                budget_refusal(&ctx, tag, c, name).await?;
+            }
+
+            // (c) the two refusals that ARE the FULLTEXT's own rules.
+            for (tag, decl, name, words) in [
+                (
+                    "idx_ft_parts_cap",
+                    FT_MANY,
+                    "ft_many",
+                    // The rule, quoted as the seam states it, plus the index and the view it names.
+                    &["fulltext", "max_key_parts", "16", "ft_many", "doc_search"][..],
+                ),
+                (
+                    "idx_ft_int_column",
+                    FT_INT,
+                    "ft_id",
+                    &["fulltext", "int", "ft_id", "doc_search"][..],
+                ),
+            ] {
+                let c = Box::leak(Box::new(Case {
+                    id: "FT-648",
+                    tag,
+                    ddl: bx(),
+                    view: "doc_search",
+                    select: SEL_DOCS,
+                    decls: own_strs(vec![decl]),
+                    declared: own_decls(vec![decl_(name)]),
+                    err: own_strs(vec![name]),
+                    pg: false,
+                }));
+                let (_db, mut eng, mut sc) = open(&ctx, tag, c.ddl, &spec_of(c, None), &[]).await?;
+                // The index-failure rule, end to end: recorded in `failed_indexes`, ONE ERROR line,
+                // listed by /stats, and the view `ready` with no `last_error` of its own.
+                let rec =
+                    expect_recorded(&mut eng, &mut sc, c.id, c.view, "source", &[name], words)
+                        .await?;
+                let msg = rec
+                    .iter()
+                    .find(|f| f.index == name)
+                    .map(|f| f.reason.clone())
+                    .unwrap_or_default();
+                // The ONE line names the three things an operator needs to fix it.
+                for w in [name, "doc_search", "fulltext"] {
+                    ensure!(
+                        msg.to_ascii_lowercase().contains(&w.to_ascii_lowercase()),
+                        "FT-648 (c): {name}: the refusal must name the index, the view and the \
+                         rule it breaks (it says {msg:?})"
+                    );
+                }
+                // (c) and nothing of the refused key reaches the table.
+                let got = myf_idx(&mut sc, c.view).await?;
+                ensure!(
+                    got.iter().all(|(n, ..)| n != name),
+                    "FT-648 (c): the refused FULLTEXT `{name}` was created anyway: {got:?}",
+                );
+                drop(_db);
+                eng.stop().await?;
+            }
+            Ok(())
+        },
+    );
+}
+
 /// The UNIQUE declaration of the E12 cases, over H2's view.
 const UNIQUE_STATUS: &str = "CREATE UNIQUE INDEX u_status_grp ON entity_status (status, grp)";
 const UNIQUE_STATUS_DECL: Decl = unique("u_status_grp", &["status", "grp"]);
