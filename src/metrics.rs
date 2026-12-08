@@ -291,6 +291,30 @@ pub struct Gauges {
 /// runs several engines in one process renders the bytes that process actually holds, not one
 /// engine's view of them. Asking for a kind that is registered returns the same gauge; a second
 /// startup that resolves a different budget for it says so once, like the budget does.
+/// Test-only count of the aggregate reads [`HeldGauge::held`] does, counted at the atomic itself —
+/// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614), for the byte bound that
+/// reads this aggregate once per kept child row (`crate::accumulate::cache_child`): what a keep
+/// pays must not grow with how many owners charge the kind. A timer says this host was fast on the
+/// day it ran; this count says the code reads ONE number.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LOADS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// One load of a kind's aggregate, from the code that asks for it.
+    pub(crate) fn load() {
+        LOADS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The aggregate loads made on this thread since the last call.
+    pub(crate) fn take() -> u64 {
+        LOADS.with(|v| v.replace(0))
+    }
+}
+
 #[derive(Debug)]
 pub struct HeldGauge {
     /// The kind, the label on `/metrics`: `cascade`, `xa`, …
@@ -364,6 +388,8 @@ impl HeldGauge {
 
     /// The bytes held now — loaded at the moment of asking, which is the whole point of the type.
     pub fn held(&self) -> u64 {
+        #[cfg(test)]
+        work::load();
         self.held.load(Ordering::Relaxed)
     }
 

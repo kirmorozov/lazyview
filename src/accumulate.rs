@@ -1981,10 +1981,43 @@ fn key_bytes(k: &Key) -> usize {
 /// is why the fee cannot be read off `children_vanish`: what vanishes there is the FK's NAMEABILITY
 /// for a refresh, not the map's rows).
 fn kept_entry_bytes_at(key: &Key, fk: &Key, values: &[Option<Datum>]) -> usize {
+    #[cfg(test)]
+    work::rows(1);
+    kept_entry_bytes_at_walk(key, fk, values)
+}
+
+/// [`kept_entry_bytes_at`], uncounted: the whole-cache walks — [`cache_bytes`], the check of the
+/// kept sums against the map — price every stored row through this, so the count of [`work`] is the
+/// pricing the per-keep path does and nothing else (the split `IdSet::bytes` / `IdSet::walk_bytes`
+/// makes for the same reason).
+fn kept_entry_bytes_at_walk(key: &Key, fk: &Key, values: &[Option<Datum>]) -> usize {
     key_bytes(key)
         + key_bytes(fk)
         + std::mem::size_of_val(values)
         + values.iter().flatten().map(datum_bytes).sum::<usize>()
+}
+
+/// Test-only count of the rows the byte estimate prices ([`kept_entry_bytes_at`]), counted at the
+/// estimator itself the way `crate::dedup::buffer::work` counts the ids its byte estimate walks
+/// (#607/#614): the keep path prices the ONE row it is putting, whatever the cache or the process's
+/// aggregate holds, and a count is what pins that — not a timer.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PRICED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// `n` rows priced by the estimator.
+    pub(crate) fn rows(n: usize) {
+        PRICED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    /// The rows priced on this thread since the last call.
+    pub(crate) fn take() -> u64 {
+        PRICED.with(|v| v.replace(0))
+    }
 }
 
 /// The estimate for one kept child row as it stands (see [`kept_entry_bytes_at`]).
@@ -1995,13 +2028,15 @@ pub(crate) fn kept_entry_bytes(key: &Key, row: &KeptRow) -> usize {
 /// The kept bytes of a whole cache (the estimate above): the two places a cache arrives whole
 /// rather than row by row account with this one walk — a build installing its seeded cache (the
 /// seed read enforced the budget as it filled), and the rare `restore_lost_caches`. Once per
-/// build or sync, never per event.
+/// build or sync, never per event. It prices through the uncounted
+/// [`kept_entry_bytes_at_walk`], so a check of the kept sums never appears in the per-keep count
+/// of [`work`].
 pub(crate) fn cache_bytes(cache: &cascade::Cache) -> u64 {
     cache
         .routes
         .iter()
         .flat_map(|r| r.rows.iter())
-        .map(|(k, row)| kept_entry_bytes(k, row) as u64)
+        .map(|(k, row)| kept_entry_bytes_at_walk(k, &row.fk, &row.values) as u64)
         .sum()
 }
 /// Latches route `ci`'s budget gap (see [`ViewDirty::cascade_budget_gap`]), warns once per
@@ -4138,6 +4173,167 @@ mod tests {
             allocs, 0,
             "the shared-pot decision allocated {allocs} times over {N} keeps: the keep path must \
              stay allocation-free (the budget is a relaxed load, not a heap op)"
+        );
+    }
+
+    /// The guard's R3 / S6.4(d) on #592: the cost the aggregate pot check adds to a keep is proven
+    /// by COUNTED work, not by the median-ns timer above (a timer says this host was fast the day it
+    /// ran; a count says the code reads ONE number). `N` live versions, and `10 * N` of them — the
+    /// shape the process has, where every version's [`KeptBytes`] charges the one `cascade` gauge —
+    /// each keeping rows through the one keep site, [`cache_child`]. The work one keep does is the
+    /// same at both sizes: ONE read of the shared aggregate
+    /// ([`crate::metrics::HeldGauge::held`], the load `cache_child`'s pot check pays) and ONE row
+    /// priced by the estimator ([`kept_entry_bytes_at`]) — while the aggregate that read returns is
+    /// ten times bigger at the second size.
+    ///
+    /// What this therefore pins is the three ways the read could quietly grow: a `held()` that summed
+    /// the owners' own records instead of holding one aggregate, an estimator that walked the cache
+    /// to price the one row it is putting, or a bound read in a loop over the versions. Each moves a
+    /// count here, and moves it only at the second size.
+    ///
+    /// The keep site is driven directly rather than through `feed_map_with_image` because the
+    /// question is what [`cache_child`]'s accounting and bound cost, and driving it keeps the fixture
+    /// to the row itself. The kind is the tests' own seam ([`KeptBytes::in_kind`]) and not the
+    /// engine's `cascade` kind for one reason: this binary keeps rows on the shared kind from other
+    /// tests, in parallel, and these counts are exact. The code charged is the one the engine's
+    /// versions take.
+    #[test]
+    fn the_pot_read_costs_one_load_and_one_row_whatever_the_owners() {
+        const OWNERS: usize = 100;
+        const ROWS_EACH: usize = 4;
+
+        // (aggregate loads, rows priced, bytes the kind held) per size.
+        let mut measured = Vec::new();
+        for (factor, kind) in [(1usize, "pot-read-cost-n"), (10, "pot-read-cost-10n")] {
+            let owners = OWNERS * factor;
+            let keeps = owners * ROWS_EACH;
+            // A budget SET (the pot arm of `cache_child` runs only with one) and far above what this
+            // leg holds, so every keep is admitted: a refused keep takes the other branch.
+            let guard = CascadeBudgetGuard::unbounded();
+            guard.set(1 << 40);
+            let gauge = crate::metrics::held_gauge(kind);
+            let base = gauge.held();
+            let mut vs: Vec<ViewDirty> = (0..owners)
+                .map(|_| {
+                    let mut d = ViewDirty::for_aliases(1);
+                    d.cache_bytes = KeptBytes::in_kind(kind);
+                    d
+                })
+                .collect();
+            let fk = Key::from(vec![Datum::Bytes(vec![b'f'; 64])]);
+            // The row every keep puts: same size in both legs, so the aggregate is exactly `owners ×`
+            // what one owner holds and the tenfold leg is the same load, ten times bigger.
+            let row = || KeptRow {
+                fk: fk.clone(),
+                values: vec![Some(Datum::Int(5)), Some(Datum::Bytes(vec![b'v'; 24]))],
+                complete: true,
+            };
+            // The two counters bracket the keeps and nothing else: the recounts below price through
+            // the uncounted estimator, and the gauge is read after the two takes below it.
+            crate::metrics::work::take();
+            work::take();
+            for round in 0..ROWS_EACH {
+                for (i, d) in vs.iter_mut().enumerate() {
+                    let key = Key::from(vec![Datum::Int(i as i64), Datum::Int(round as i64)]);
+                    cache_child(d, 0, None, Some((key, row())));
+                }
+            }
+            let (loads, rows) = (crate::metrics::work::take(), work::take());
+            // ONE aggregate read and ONE priced row per keep — so the same per keep at 100 owners as
+            // at 1000, whatever number the read answers with.
+            assert_eq!(
+                loads, keeps as u64,
+                "{owners} owners x {ROWS_EACH} rows: {keeps} keeps paid {loads} aggregate reads — a \
+                 keep pays exactly one `held()` (the pot check of `cache_child`); a read per owner, \
+                 or a second read in the keep path, moves this number"
+            );
+            assert_eq!(
+                rows, keeps as u64,
+                "{owners} owners x {ROWS_EACH} rows: {keeps} keeps priced {rows} rows — a keep \
+                 prices the ONE row it puts; an estimator that walked the cache to price it would \
+                 count the cache here, which grows with the owners"
+            );
+            // Nothing was refused: this is the cost of the keep that was admitted (a real refusal is
+            // `cascade_budget_counter_is_the_maps_own_bytes`'s subject).
+            for (i, d) in vs.iter().enumerate() {
+                assert_eq!(
+                    d.cascade_budget_events, 0,
+                    "version {i} met the budget ({}) although the pot is open: the leg would be \
+                     measuring the refused keep",
+                    d.cascade_budget_events,
+                );
+            }
+            // The recount, at BOTH sizes: each owner's record is its map's own bytes, and what the
+            // shared kind carries is the sum of the owners' bytes — the number the next keep's
+            // compare reads, so it has to be the truth about every owner.
+            let mut sum = 0u64;
+            for (i, d) in vs.iter().enumerate() {
+                assert_eq!(
+                    d.cache_bytes.get(),
+                    cache_bytes(&d.cache),
+                    "version {i}: the record is not its map's own bytes, so the number the pot \
+                     check compares is not what the caches hold"
+                );
+                sum += d.cache_bytes.get();
+            }
+            let held = gauge.held() - base;
+            assert_eq!(
+                held, sum,
+                "the {owners} owners' records add up to {sum} while the shared kind carries {held}: \
+                 the aggregate the bound reads is not the owners' bytes"
+            );
+            measured.push((loads / keeps as u64, rows / keeps as u64, held));
+            // And the bytes come back: the pot is a room in the process, and an owner that left
+            // without paying its bytes back would tighten every keep that comes after it.
+            drop(vs);
+            assert_eq!(
+                gauge.held(),
+                base,
+                "the {owners} versions' `Drop` did not return what they charged the kind"
+            );
+        }
+        // COUNTED work per keep, constant across a tenfold number of owners: the guard's claim, in
+        // the two numbers it asked for (the `let (loads, rows)` asserts above are what make them
+        // exact per keep; this is the constancy stated as its own fact).
+        assert_eq!(
+            (measured[0].0, measured[0].1),
+            (measured[1].0, measured[1].1),
+            "the work one keep pays grew with the number of owners charging the kind: \
+             {OWNERS} owners = ({} loads, {} rows) per keep, {} owners = ({} loads, {} rows)",
+            measured[0].0,
+            measured[0].1,
+            OWNERS * 10,
+            measured[1].0,
+            measured[1].1,
+        );
+        // Non-vacuity: the second leg really read an aggregate ten times as big, so the constancy
+        // above is O(1) in the owners and not two runs of a load too small to matter.
+        assert!(
+            measured[0].2 > 0,
+            "the first size held nothing: the read counted above answered an empty aggregate"
+        );
+        assert_eq!(
+            measured[1].2,
+            10 * measured[0].2,
+            "at {OWNERS} owners the kind carried {} bytes and at {} owners {}, so the second leg was \
+             not the same load ten times bigger and the constancy above proved nothing",
+            measured[0].2,
+            OWNERS * 10,
+            measured[1].2,
+        );
+        println!(
+            "cascade pot read, counted: {OWNERS} owners -> ({} aggregate loads, {} rows priced) per \
+             keep over {} keeps, {} owners -> ({} aggregate loads, {} rows priced) per keep over \
+             {} keeps; the aggregate read was {} B and {} B",
+            measured[0].0,
+            measured[0].1,
+            OWNERS * ROWS_EACH,
+            OWNERS * 10,
+            measured[1].0,
+            measured[1].1,
+            OWNERS * ROWS_EACH * 10,
+            measured[0].2,
+            measured[1].2,
         );
     }
 
