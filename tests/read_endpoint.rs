@@ -715,6 +715,48 @@ async fn blocked_select(dsn: &str, sql: &str, hold_s: u64) -> Result<()> {
     r
 }
 
+/// Ends the sessions of this case that are still running a statement whose text contains `needle`,
+/// and returns how many it ended. Needed because dropping a query future does not close the
+/// server's session (`Drop` cannot await the `COM_QUIT`): a probe this case abandons to a timeout
+/// keeps occupying the reader's processlist, in `Waiting for table metadata lock`,
+/// indistinguishable from the engine's own blocked read, until its `lock_wait_timeout` runs out —
+/// and it read as a leftover blocked lookup on the mysql84a lane at 14:18Z. Scoped to the case's
+/// own schema and to the probe's statement text, so nothing else on the reader is touched.
+async fn kill_abandoned(base: &str, db: &str, needle: &str) -> Result<usize> {
+    let mut c = connect(base).await?;
+    let ids = rows(
+        &mut c,
+        &format!(
+            "SELECT id FROM information_schema.processlist WHERE `command` = 'Query' \
+             AND `db` = '{db}' AND `info` LIKE '%{needle}%'"
+        ),
+    )
+    .await?;
+    let mut ended = 0;
+    for row in ids {
+        let Some(id) = row.first().and_then(|v| v.as_deref()) else {
+            continue;
+        };
+        // `KILL`, not `KILL QUERY`: the client half of that session is already gone, so closing the
+        // whole session is the case's to do.
+        exec(&mut c, &format!("KILL {id}")).await?;
+        ended += 1;
+    }
+    c.disconnect().await.ok();
+    Ok(ended)
+}
+
+/// The statement id a cancel's log line names (`its statement 107 was cancelled with KILL QUERY`):
+/// the id the engine asked the read server to stop, which is the one the case can check for.
+fn cancelled_stmt(line: &str) -> Option<u64> {
+    let after = line.split("its statement ").nth(1)?;
+    after
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse().ok())
+}
+
 /// The reader's session ids running a statement over `table` (the cancel's own evidence).
 async fn blocked_sessions(base: &str, table: &str) -> Result<Vec<u64>> {
     let mut c = connect(base).await?;
@@ -1169,15 +1211,8 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             // (a) The pre-fix shape, on the same reader with the same lock held: the statement the
             // flush runs does not answer within the statement's own bound. Nothing in the server ends
             // it — that is what the cancel replaces.
-            let probe = tokio::time::timeout(
-                BLOCK_PROOF,
-                blocked_select(
-                    &rd,
-                    "SELECT id, entity_id FROM links WHERE entity_id IN (1, 2)",
-                    120,
-                ),
-            )
-            .await;
+            const PROBE: &str = "SELECT id, entity_id FROM links WHERE entity_id IN (1, 2)";
+            let probe = tokio::time::timeout(BLOCK_PROOF, blocked_select(&rd, PROBE, 120)).await;
             engineproc::measured(format!(
             "pre-fix shape: the lookup statement held by a lock on the reader was still blocked \
              after {BLOCK_PROOF:?} (its own bound would be {} ms)",
@@ -1188,6 +1223,12 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             "the blocked statement answered on its own after {BLOCK_PROOF:?}: the lock does not \
              hold the read, so this case would prove nothing"
         );
+            // That probe's session outlives its dropped future (see [`kill_abandoned`]), and a waiter
+            // left on `links` would be read as the engine's own blocked read by the check in (b).
+            let cleared = kill_abandoned(&base, &db.name, PROBE).await?;
+            ctx.log(format!(
+                "cleared {cleared} abandoned probe session(s) on the reader"
+            ));
 
             // (b) lazyview's own path: the flush's lookup is cancelled at the bound and the attempt
             // fails with the bound's error, instead of holding the flush open.
@@ -1239,11 +1280,21 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
                 "a cancelled lookup fell back to a full rebuild"
             );
             eng.check_alive()?;
-            // Nothing is left waiting on the reader: the cancel reached the blocked session.
+            // The cancel reached the blocked session — asked of the id the engine itself named, not
+            // as an emptiness check over the table. An emptiness check is not this case's to make:
+            // the waiters on `links` at this instant are the flush's *next* attempt, which the run's
+            // own retry policy starts while we look (the line above says `attempt=1 … retrying in
+            // 224.2ms`) and which is a new session id, so "no one waits on links" would be a claim
+            // about the run's retry timing rather than about the cancel. Asking for the reported id
+            // asks exactly the thing that matters: did the read server stop running the statement the
+            // engine said it cancelled. (The emptiness form passed on mariadb114a and failed on
+            // mysql84a at 14:18Z — MySQL keeps a dropped session's MDL wait, MariaDB does not.)
+            let killed = cancelled_stmt(&line)
+                .with_context(|| format!("the cancel's line names no statement id: {line}"))?;
             let still = blocked_sessions(&base, "links").await?;
             ensure!(
-                still.is_empty(),
-                "the reader still runs a blocked lookup: {still:?}"
+                !still.contains(&killed),
+                "the reader still runs the statement the engine said it cancelled ({killed}): {still:?}"
             );
 
             // (c) Release: the retried flush reads the reader again, and the view is exactly the source.
