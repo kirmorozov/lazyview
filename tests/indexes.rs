@@ -3949,37 +3949,73 @@ async fn move_kept(
     idx_kept_quietly(eng, sc, id, "entity_status", target, "u_status_grp", &snap).await
 }
 
-/// #650 corpus: parents and at most one child per parent; `(code, part)` is unique on the parent
-/// table itself, so the LEFT JOIN view below satisfies a UNIQUE over it in every source state.
+/// #650 corpus: parents with at most one child and at most one address each; `(code, part)` is
+/// unique on the parent table itself, so a view of one row per parent satisfies a UNIQUE over it in
+/// every source state.
 const RK: &[&str] = &[
     "CREATE TABLE parents (id INT PRIMARY KEY, code VARCHAR(16) NOT NULL, part INT NOT NULL, \
-     UNIQUE KEY (code, part))",
+     addr_id INT NULL, UNIQUE KEY (code, part))",
     "CREATE TABLE children (id INT PRIMARY KEY, parent_id INT NOT NULL, note VARCHAR(16) NOT \
      NULL, KEY (parent_id))",
-    "INSERT INTO parents VALUES (1,'c1',1),(2,'c2',1),(3,'c3',1),(4,'c4',2)",
+    "CREATE TABLE addrs (id INT PRIMARY KEY, city VARCHAR(16) NOT NULL)",
+    "INSERT INTO parents VALUES (1,'c1',1,7),(2,'c2',1,8),(3,'c3',1,NULL),(4,'c4',2,NULL)",
     "INSERT INTO children VALUES (10,1,'n10'),(20,2,'n20')",
+    "INSERT INTO addrs VALUES (7,'a7'),(8,'a8'),(9,'a9')",
 ];
-/// The evidence's shape (#650: a grid over a main table and LEFT JOINs, a UNIQUE the main table
-/// carries declared on the view): the view's row key is the parent's id AND the child's (lineage),
-/// so a row whose LEFT JOIN finds, loses or replaces its match changes its key, not its values.
-const SEL_GRID: &str = "SELECT p.id AS id, p.code AS code, p.part AS part, c.note AS note FROM \
-                        parents p LEFT JOIN children c ON c.parent_id = p.id";
 
-/// The view's rows on its target (`(id, code, part, note)` as text, by `id`).
-async fn grid_rows(c: &mut Conn, pg: Option<(&Client, &str)>) -> Result<Vec<Vec<Option<String>>>> {
+/// The evidence's shape (#650: a grid over a main table and LEFT JOINs, one of them traced by the
+/// unit itself like a payment row by its order, and a UNIQUE the main table carries declared on the
+/// view): the children are reached through the unit, so the view's rows have no row key and a
+/// changed unit is written as a multiset — its new row values in before its old ones go (#399).
+const CASE_REKEY_GRID: Case = Case {
+    id: "E12-rekey",
+    tag: "idx_e12_rekey",
+    ddl: RK,
+    view: "parent_grid",
+    select: "SELECT p.id AS id, p.code AS code, p.part AS part, c.note AS j FROM parents p \
+             LEFT JOIN children c ON c.parent_id = p.id",
+    decls: &["CREATE UNIQUE INDEX u_code_part ON parent_grid (code, part)"],
+    declared: &[unique("u_code_part", &["code", "part"])],
+    err: &[],
+    pg: true,
+};
+
+/// The keyed shape: the address is reached through a column of the parent, so the view's row key
+/// is the parent's id AND the address's (lineage, `_lv_row`), and a row whose LEFT JOIN finds, loses
+/// or replaces its match changes its key, not its unique value.
+const CASE_REKEY_KEYED: Case = Case {
+    id: "E12-rekey-keyed",
+    tag: "idx_e12_rekey_k",
+    ddl: RK,
+    view: "parent_addr",
+    select: "SELECT p.id AS id, p.code AS code, p.part AS part, a.city AS j FROM parents p \
+             LEFT JOIN addrs a ON a.id = p.addr_id",
+    decls: &["CREATE UNIQUE INDEX u_code_part ON parent_addr (code, part)"],
+    declared: &[unique("u_code_part", &["code", "part"])],
+    err: &[],
+    pg: true,
+};
+
+/// The view's rows on its target (`(id, code, part, j)` as text, by `id`).
+async fn rk_rows(
+    c: &mut Conn,
+    case: &Case,
+    pg: Option<(&Client, &str)>,
+) -> Result<Vec<Vec<Option<String>>>> {
+    let view = case.view;
     match pg {
         None => {
             rows(
                 c,
-                "SELECT id, code, part, note FROM parent_grid ORDER BY id",
+                &format!("SELECT id, code, part, j FROM {view} ORDER BY id"),
             )
             .await
         }
         Some((client, schema)) => Ok(client
             .query(
                 &format!(
-                    "SELECT id::text, code::text, part::text, note::text FROM \
-                     \"{schema}\".parent_grid ORDER BY id"
+                    "SELECT id::text, code::text, part::text, j::text FROM \"{schema}\".{view} \
+                     ORDER BY id"
                 ),
                 &[],
             )
@@ -3990,131 +4026,187 @@ async fn grid_rows(c: &mut Conn, pg: Option<(&Client, &str)>) -> Result<Vec<Vec<
     }
 }
 
-/// Waits (bounded, 50 ms) until the grid holds exactly the source's rows. The callers write and
+/// Waits (bounded, 50 ms) until the view holds exactly the source's rows. The callers write and
 /// then stop, so this compares at convergence.
-async fn grid_converged(
+async fn rk_converged(
     eng: &mut Engine,
     c: &mut Conn,
-    case: &str,
+    case: &Case,
     pg: Option<(&Client, &str)>,
 ) -> Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         eng.check_alive()?;
-        let want = rows(c, &format!("{SEL_GRID} ORDER BY p.id")).await?;
-        let got = grid_rows(c, pg).await?;
+        let want = rows(c, &format!("{} ORDER BY p.id", case.select)).await?;
+        let got = rk_rows(c, case, pg).await?;
         if got == want {
             return Ok(());
         }
         ensure!(
             std::time::Instant::now() < deadline,
-            "{case} (c): the view never reached the source's rows: view {got:?}, source {want:?}",
+            "{} (c): the view never reached the source's rows: view {got:?}, source {want:?}",
+            case.id,
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
 /// #650 — the evidence (m2-cdc T24: one transient 1062 right after an order was created retired a
-/// UNIQUE the source table itself carries): the SAME source row written under two view row keys in
-/// one flush. `edge · MYF · PG`
-/// (a) `parent_grid` (`SEL_GRID`) with `UNIQUE u_code_part (code, part)` declared and built;
-/// (b) corpus `RK`, then one source transaction per step: parent 3's LEFT JOIN finds a child (its
-/// row key goes from `(3, NULL)` to `(3, 30)`, its values stay); parent 1 loses its child; parent
-/// 2's child is replaced; parent 4's own key changes (`id` 4 -> 40); parent 2 is deleted while a new
-/// parent 50 takes its `('c2', 1)`. (c) after every step the view is the source and the index is
-/// still on the table; nothing is recorded or logged as ERROR, nothing is rebuilt. RED before #650:
-/// the new key was INSERTed before the old one was deleted (#399 deletes vanished keys last), the
-/// UNIQUE refused the transient duplicate twice (the flush and its retry), and the index was
-/// retired for good.
+/// UNIQUE the source table itself carries): the SAME source row written twice in one flush, as a
+/// new row value (keyless) or under a new row key (keyed), while its old row still holds the unique
+/// value. `edge · MYF · PG`
+/// (a) `u_code_part (code, part)` declared and built on two views over corpus `RK`:
+///     `CASE_REKEY_GRID`, the evidence's keyless grid, and `CASE_REKEY_KEYED`, a keyed one (the
+///     shape asserted: `_lv_row` on the keyed table only);
+/// (b) one source transaction per step. Grid: parent 3's LEFT JOIN finds a child; parent 1's child
+///     changes; parent 1 loses its child; parent 2's child is replaced; parent 4's own key changes
+///     (`id` 4 -> 40); parent 2 is deleted while a new parent 50 takes its `('c2', 1)`. Keyed:
+///     parent 3's LEFT JOIN finds an address (row key `(3, NULL)` -> `(3, 9)`), parent 1's loses
+///     it, parent 2's is replaced, then the same unit re-key and hand-over;
+/// (c) after every step the view is the source and the index is still on the table; nothing is
+///     recorded or logged as ERROR, nothing is rebuilt. RED before #650: the changed row's new value
+///     or key was INSERTed while its old row still held `(code, part)` (#399 keeps a unit's old rows
+///     until the new ones are in), the UNIQUE refused that transient duplicate twice (the flush and
+///     its retry), and the index was retired for good.
 #[test]
 fn idx_unique_rekey_within_flush_keeps_the_index() {
     scenario(
         "idx_unique_rekey_within_flush_keeps_the_index",
         |ctx| async move {
-            let case: &'static Case = Box::leak(Box::new(Case {
-                id: "E12-rekey",
-                tag: "idx_e12_rekey",
-                ddl: RK,
-                view: "parent_grid",
-                select: SEL_GRID,
-                decls: &["CREATE UNIQUE INDEX u_code_part ON parent_grid (code, part)"],
-                declared: own_decls(vec![unique("u_code_part", &["code", "part"])]),
-                err: &[],
-                pg: true,
-            }));
-            let (_db, mut eng, mut sc) =
-                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
-            rekey_kept(&mut eng, &mut sc, "source", None).await?;
-            eng.stop().await?;
-            with_pg(
-                &ctx,
-                case,
-                Some("pg"),
-                &[],
-                |client, schema, mut eng, mut sc| async move {
-                    rekey_kept(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
-                    eng.stop().await
-                },
-            )
-            .await
+            for (case, steps, keyed) in [
+                (&CASE_REKEY_GRID, REKEY_GRID_STEPS, false),
+                (&CASE_REKEY_KEYED, REKEY_KEYED_STEPS, true),
+            ] {
+                let (_db, mut eng, mut sc) =
+                    open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+                rekey_kept(&mut eng, &mut sc, case, steps, keyed, "source", None).await?;
+                eng.stop().await?;
+                with_pg(
+                    &ctx,
+                    case,
+                    Some("pg"),
+                    &[],
+                    move |client, schema, mut eng, mut sc| async move {
+                        let pg = Some((&client, schema.as_str()));
+                        rekey_kept(&mut eng, &mut sc, case, steps, keyed, "pg", pg).await?;
+                        eng.stop().await
+                    },
+                )
+                .await?;
+            }
+            Ok(())
         },
     );
 }
 
-/// [`idx_unique_rekey_within_flush_keeps_the_index`] on one target.
+/// The steps of [`idx_unique_rekey_within_flush_keeps_the_index`], each one source transaction.
+type Steps = &'static [(&'static str, &'static [&'static str])];
+
+/// The keyless grid's steps: the joined child found, changed, lost and replaced, then the unit's
+/// own key changed and a value handed from a deleted parent to a new one.
+const REKEY_GRID_STEPS: Steps = &[
+    (
+        "a LEFT JOIN that finds its match",
+        &["INSERT INTO children VALUES (30, 3, 'n30')"],
+    ),
+    (
+        "a joined row that changes",
+        &["UPDATE children SET note = 'n11' WHERE id = 10"],
+    ),
+    (
+        "a LEFT JOIN that loses its match",
+        &["DELETE FROM children WHERE id = 10"],
+    ),
+    (
+        "a joined row replaced",
+        &[
+            "START TRANSACTION",
+            "DELETE FROM children WHERE id = 20",
+            "INSERT INTO children VALUES (21, 2, 'n21')",
+            "COMMIT",
+        ],
+    ),
+    (
+        "a changed unit key",
+        &["UPDATE parents SET id = 40 WHERE id = 4"],
+    ),
+    (
+        "a value handed from a deleted row to a new one",
+        &[
+            "START TRANSACTION",
+            "DELETE FROM parents WHERE id = 2",
+            "INSERT INTO parents VALUES (50, 'c2', 1, 8)",
+            "COMMIT",
+        ],
+    ),
+];
+
+/// The keyed view's steps: the joined address found (row key `(3, NULL)` -> `(3, 9)`), lost and
+/// replaced, then the same unit re-key and hand-over as the grid's.
+const REKEY_KEYED_STEPS: Steps = &[
+    (
+        "a LEFT JOIN that finds its match",
+        &["UPDATE parents SET addr_id = 9 WHERE id = 3"],
+    ),
+    (
+        "a LEFT JOIN that loses its match",
+        &["UPDATE parents SET addr_id = NULL WHERE id = 1"],
+    ),
+    (
+        "a joined row replaced",
+        &["UPDATE parents SET addr_id = 7 WHERE id = 2"],
+    ),
+    (
+        "a changed unit key",
+        &["UPDATE parents SET id = 40 WHERE id = 4"],
+    ),
+    (
+        "a value handed from a deleted row to a new one",
+        &[
+            "START TRANSACTION",
+            "DELETE FROM parents WHERE id = 2",
+            "INSERT INTO parents VALUES (50, 'c2', 1, 8)",
+            "COMMIT",
+        ],
+    ),
+];
+
+/// [`idx_unique_rekey_within_flush_keeps_the_index`] for one view on one target.
 async fn rekey_kept(
     eng: &mut Engine,
     sc: &mut Conn,
+    case: &Case,
+    steps: Steps,
+    keyed: bool,
     target: &str,
     pg: Option<(&Client, &str)>,
 ) -> Result<()> {
-    let id = "E12-rekey";
-    settle(eng, sc, id, "parent_grid", target, "ready", t_ready()).await?;
-    idx_built(eng, sc, id, pg, "parent_grid", "u_code_part").await?;
-    grid_converged(eng, sc, id, pg).await?;
+    let (id, view) = (case.id, case.view);
+    settle(eng, sc, id, view, target, "ready", t_ready()).await?;
+    idx_built(eng, sc, id, pg, view, "u_code_part").await?;
+    let all = match pg {
+        None => myf_idx(sc, view).await?,
+        Some((client, schema)) => pg_idx(client, schema, view).await?,
+    };
+    let has_row_key = all.iter().any(|(n, ..)| n.ends_with("lv_row"));
+    ensure!(
+        has_row_key == keyed,
+        "{id} (a): the view was meant to be {} and its table carries {:?}",
+        if keyed { "keyed" } else { "keyless" },
+        all.iter().map(|(n, ..)| n).collect::<Vec<_>>(),
+    );
+    rk_converged(eng, sc, case, pg).await?;
     let snap = eng.snapshot();
-    let steps: [(&str, &[&str]); 5] = [
-        (
-            "a LEFT JOIN that finds its match",
-            &["INSERT INTO children VALUES (30, 3, 'n30')"],
-        ),
-        (
-            "a LEFT JOIN that loses its match",
-            &["DELETE FROM children WHERE id = 10"],
-        ),
-        (
-            "a joined row replaced",
-            &[
-                "START TRANSACTION",
-                "DELETE FROM children WHERE id = 20",
-                "INSERT INTO children VALUES (21, 2, 'n21')",
-                "COMMIT",
-            ],
-        ),
-        (
-            "a changed unit key",
-            &["UPDATE parents SET id = 40 WHERE id = 4"],
-        ),
-        (
-            "a value handed from a deleted row to a new one",
-            &[
-                "START TRANSACTION",
-                "DELETE FROM parents WHERE id = 2",
-                "INSERT INTO parents VALUES (50, 'c2', 1)",
-                "COMMIT",
-            ],
-        ),
-    ];
-    for (what, sqls) in steps {
+    for &(what, sqls) in steps {
         for sql in sqls {
             exec(sc, sql).await?;
         }
-        grid_converged(eng, sc, id, pg)
+        rk_converged(eng, sc, case, pg)
             .await
             .with_context(|| format!("{id} (b) {what}"))?;
-        idx_kept(sc, id, pg, "parent_grid", target, "u_code_part", what).await?;
+        idx_kept(sc, id, pg, view, target, "u_code_part", what).await?;
     }
-    idx_kept_quietly(eng, sc, id, "parent_grid", target, "u_code_part", &snap).await
+    idx_kept_quietly(eng, sc, id, view, target, "u_code_part", &snap).await
 }
 
 /// #650 — the case no write order applies without a transaction: two rows that SWAP their unique

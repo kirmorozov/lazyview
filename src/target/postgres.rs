@@ -1410,20 +1410,14 @@ impl PgConn {
             // their exact values (see [`crate::mv::row_deletes`]: one statement per unit, and one
             // per value the new state keeps copies of). Deleting the unit first (the shape until
             // #399) lost every unit that only a lineage lookup could reach once the lineage row
-            // itself was gone; a reader may briefly see the old and the new row together.
-            insert_rows_on(c, schema, table, layout, &d.inserts, w, false, metrics).await?;
-            if !d.delete_rows.is_empty() {
-                let plan = crate::mv::row_deletes(layout, w, &d.delete_rows);
-                // The cost line per chunk: the row-value deletes are the price of the order.
-                tracing::debug!(
-                    table,
-                    units = d.changed.len(),
-                    values = d.delete_rows.len(),
-                    statements = plan.len(),
-                    rows = d.deleted_rows,
-                    "keyless chunk: row-value deletes after the inserts"
-                );
-                delete_rows_exact(c, schema, table, layout, &plan, metrics).await?;
+            // itself was gone; a reader may briefly see the old and the new row together. With a
+            // declared UNIQUE (#650, see `crate::mv::order`) a changed row that keeps a unique
+            // value is moved in place between the two, and a value one unit gives up is taken in
+            // a later group; without one there is one group and no moves.
+            for g in d.groups() {
+                write_rows(c, schema, table, layout, d, &g, w, metrics)
+                    .await
+                    .map_err(|e| d.explain(e))?;
             }
             Metrics::add(&metrics.mv_rows_deleted, d.deleted_rows);
         } else {
@@ -1558,6 +1552,117 @@ async fn exec<C: GenericClient>(c: &C, sql: &str, bound: Vec<Option<String>>) ->
     let params: Vec<Param> = bound.into_iter().map(Param).collect();
     let binds = refs(&params);
     c.execute(sql, &binds).await?;
+    Ok(())
+}
+
+/// The statements of one keyless group of [`PgConn::write_tx`] (see `crate::mv::Group`), in the
+/// order of `crate::mv::write_tx_mysql`: the surplus new copies, the moves, the surplus old copies.
+#[allow(clippy::too_many_arguments)]
+async fn write_rows<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    d: &crate::mv::Diff,
+    g: &crate::mv::Group<'_>,
+    w: &WriteOpts,
+    metrics: &Metrics,
+) -> Result<()> {
+    insert_rows_on(c, schema, table, layout, g.inserts, w, false, metrics).await?;
+    move_rows_exact_on(c, schema, table, layout, g.moves, metrics).await?;
+    if !g.delete_rows.is_empty() {
+        let plan = crate::mv::row_deletes(layout, w, g.delete_rows);
+        // The cost line per chunk: the row-value deletes are the price of the order.
+        tracing::debug!(
+            table,
+            units = d.changed.len(),
+            values = g.delete_rows.len(),
+            statements = plan.len(),
+            rows = d.deleted_rows,
+            "keyless chunk: row-value deletes after the inserts"
+        );
+        delete_rows_exact(c, schema, table, layout, &plan, metrics).await?;
+    }
+    Ok(())
+}
+
+/// The moves of a keyless group (#650, `crate::mv::Move`, its `from` the old row's values): per
+/// row one `UPDATE` that sets every column to the new row's value, its old row picked the way
+/// [`delete_rows_exact`] picks a capped surplus copy — by `ctid` in a subselect of the same
+/// statement, the unit filter ANDed with the whole-row match, `LIMIT 1` (a PostgreSQL `UPDATE` has
+/// no `LIMIT`). One statement per moved row (cost line: changed rows of a keyless table with a
+/// declared UNIQUE only, bounded by the chunk; each replaces its row's share of an INSERT and a
+/// DELETE).
+async fn move_rows_exact_on<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    moves: &[crate::mv::Move],
+    metrics: &Metrics,
+) -> Result<()> {
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let mut all_cols: Vec<String> = Vec::with_capacity(layout.cols.len());
+    let mut all_types: Vec<&MvCol> = Vec::with_capacity(layout.cols.len());
+    for col in &layout.cols {
+        all_cols.push(quote_ident(&col.name));
+        all_types.push(col);
+    }
+    let set = layout
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(i, col)| format!("{} = ${}", quote_ident(&col.name), i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for m in moves {
+        let mut bound: Vec<Option<String>> = layout
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                m.row
+                    .get(i)
+                    .and_then(|v| param_text(v, col).map(Cow::into_owned))
+            })
+            .collect();
+        let assist = if layout.unit_pos.is_empty() {
+            "TRUE".to_string()
+        } else {
+            let (cols, types) = unit_cols(layout, &layout.unit_pos);
+            let unit: Key = layout.unit_pos.iter().map(|&p| m.from[p].clone()).collect();
+            let (f, fb) = filter_bind(
+                &UnitChunk::Keys(vec![unit]),
+                &cols,
+                &layout.write_kinds(&layout.unit_pos),
+                &types,
+                bound.len() + 1,
+            );
+            bound.extend(fb);
+            f
+        };
+        let (e, eb) = filter_bind(
+            &UnitChunk::Keys(vec![m.from.clone()]),
+            &all_cols,
+            &[],
+            &all_types,
+            bound.len() + 1,
+        );
+        bound.extend(eb);
+        let sql = format!(
+            "UPDATE {}.{} SET {set} WHERE ctid IN (SELECT ctid FROM {}.{} WHERE ({assist}) AND \
+             ({e}) LIMIT 1)",
+            quote_ident(schema),
+            quote_ident(table),
+            quote_ident(schema),
+            quote_ident(table),
+        );
+        exec(c, &sql, bound).await?;
+        Metrics::add(&metrics.mv_queries, 1);
+        Metrics::add(&metrics.mv_rows_inserted, 1);
+    }
     Ok(())
 }
 

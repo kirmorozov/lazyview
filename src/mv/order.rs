@@ -1,20 +1,24 @@
-//! #650 — the order of a keyed chunk's writes on a table that carries a declared UNIQUE.
+//! #650 — the order of a chunk's writes on a table that carries a declared UNIQUE.
 //!
 //! Without a transaction (owner, #331) every statement of a chunk commits on its own, so a declared
-//! UNIQUE judges each statement against the rows the earlier ones left. The one order of a keyed
-//! chunk (see [`super::Diff`]) deletes the vanished keys last (#399), and a value that only a
-//! vanished row held was then taken by a new row before that row was gone: a duplicate that exists
-//! only between two statements of one chunk, which the server refuses (1062 / 23505) and the engine
-//! answered by retiring the index for good. The view's rows never broke the index; the write order
-//! did, and that is a lazyview bug (owner 2026-12-01).
+//! UNIQUE judges each statement against the rows the earlier ones left. The one order of a chunk
+//! (see [`super::Diff`]) keeps a unit's old rows until its new ones are in (#399): a keyed chunk
+//! deletes its vanished keys last, a keyless one inserts a unit's new row values before it deletes
+//! the old ones. A value an old row held was then taken by a new row before the old one was gone —
+//! most often by the SAME source row, whose changed view row is a new row value (keyless) or a new
+//! row key (keyed) carrying the same unique value: a duplicate that exists only between two
+//! statements of one chunk, which the server refuses (1062 / 23505) and the engine answered by
+//! retiring the index for good. The view's rows never broke the index; the write order did, and
+//! that is a lazyview bug (owner 2026-12-01).
 //!
 //! The plan keeps every unique value free before a row takes it, per chunk:
 //!
-//! * **A re-key moves in place.** A row of a unit that vanishes under one row key while a new row
-//!   of the same unit carries one of its unique values under another — the same source row whose
-//!   view key changed: a LEFT JOIN that found or lost its match, a joined row replaced — is one
-//!   `UPDATE` of the old row into the new one ([`super::Move`]). The value never has two holders,
-//!   and the unit never loses its row, so the replay still resolves it (#399).
+//! * **A changed row moves in place.** An old row of a unit that goes while a new row of the same
+//!   unit carries one of its unique values — the same source row whose view row changed: any column
+//!   of a keyless view's row, or a keyed view's row key (a LEFT JOIN that found or lost its match,
+//!   a joined row replaced) — is one `UPDATE` of the old row into the new one ([`super::Move`]).
+//!   The value never has two holders, and the unit never loses its row, so the replay still
+//!   resolves it (#399).
 //! * **Frees before takes.** Any other write that takes a value another write of the chunk gives up
 //!   (a delete, an upsert that changes it, a move) runs after that write: in the same statement
 //!   group when the group's own order already runs the freeing statement first, otherwise in a
@@ -43,8 +47,9 @@
 //! hash entry per changed row and declared index, and one topological pass over the chunk's writes
 //! and its ordering edges — one per value that changes holder, two per unit that both gains and
 //! loses rows. A chunk where no value changes holder writes exactly the statements it wrote before;
-//! a move is one statement of its own, and a later group costs the statements of its non-empty
-//! kinds.
+//! a move is one statement of its own (in place of its row's share of an INSERT and a DELETE), and
+//! a later group costs the statements of its non-empty kinds. A table without a declared UNIQUE
+//! never gets here.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
@@ -52,11 +57,12 @@ use std::fmt::Write as _;
 
 use mysql_async::Value;
 
-use super::{Diff, Layout, Move, MvCol, Row2, Step, UniqueCols, UniqueCycle};
+use super::{Diff, Layout, Move, MvCol, Row2, Step, Surplus, UniqueCols, UniqueCycle};
 use crate::datum::{Datum, Key};
 
-/// What one row-level write of a keyed chunk is. The order of the variants is the order the
-/// statements of one group run in ([`super::write_tx_mysql`], `PgConn::write_tx`).
+/// What one row-level write of a chunk is. The order of the variants is the order the statements
+/// of one group run in ([`super::write_tx_mysql`], `PgConn::write_tx`); a keyless chunk has only
+/// `Insert` (a surplus new copy), `Move` and `Delete` (a surplus old row value).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum OpKind {
     /// The old rows of a key with a NULL, or held twice, deleted before its new rows
@@ -66,18 +72,20 @@ pub(super) enum OpKind {
     Upsert,
     /// A key the table does not hold when it is written ([`Diff::inserts_new`]).
     Insert,
-    /// A vanished key's row rewritten in place as a new key's row ([`Diff::moves`]).
+    /// An old row rewritten in place as a new row of its unit ([`Diff::moves`]).
     Move,
-    /// A vanished key ([`Diff::delete_vanished`]).
+    /// A vanished key ([`Diff::delete_vanished`]), or a keyless chunk's surplus old row value
+    /// ([`Diff::delete_rows`]).
     Delete,
 }
 
-/// One row-level write of a keyed chunk, as [`super::diff`] classifies it.
+/// One row-level write of a chunk, as [`super::diff`] classifies it.
 pub(super) struct Op<'a> {
     pub(super) kind: OpKind,
     /// The unit the row belongs to.
     pub(super) unit: &'a Key,
-    /// The row key it removes (`Replace`, `Delete`, `Move`) or writes (`Upsert`, `Insert`).
+    /// The row key it removes (`Replace`, `Delete`, `Move`) or writes (`Upsert`, `Insert`); in a
+    /// keyless chunk, which has no row key, the whole row (every column of the layout) instead.
     pub(super) key: Key,
     /// The rows it removes or replaces (empty for an `Insert`).
     pub(super) old: Vec<&'a Row2>,
@@ -85,6 +93,9 @@ pub(super) struct Op<'a> {
     pub(super) new: Option<&'a Row2>,
     /// An `Insert` of a `Replace`'s key: the index of that `Replace`, whose delete goes first.
     pub(super) after: Option<usize>,
+    /// A keyless chunk's `Delete` (and the `Move` it may become): the copies of the row value that
+    /// go and the copies the new state keeps ([`super::Surplus`]). `None` in a keyed chunk.
+    pub(super) surplus: Option<(u64, u64)>,
 }
 
 /// One ordering edge: `to` runs after `from`; in the same group when `from`'s kind runs first in
@@ -97,12 +108,17 @@ struct Edge {
     takes: Option<(usize, Key)>,
 }
 
-/// The plan of a keyed chunk of a table with a declared UNIQUE (see the module docs): fills `d`'s
-/// first group, its later ones and the cycle, rows sorted within every group as [`super::diff`]
-/// sorts them (`order`: the row key's positions, the lock order of #331).
+/// The plan of a chunk of a table with a declared UNIQUE (see the module docs): fills `d`'s first
+/// group, its later ones and the cycle, rows sorted within every group as [`super::diff`] sorts
+/// them (`order`: the row key's positions, or a keyless chunk's unit positions — the lock order of
+/// #331).
 pub(super) fn plan(layout: &Layout, mut ops: Vec<Op<'_>>, d: &mut Diff, order: &[usize]) {
     let sets = &layout.declared_unique;
-    let live = pair_moves(layout, sets, &mut ops);
+    let keys = Keys {
+        keyless: d.by_unit,
+        order,
+    };
+    let live = pair_moves(layout, sets, &mut ops, keys);
     // Nodes: the ops (a paired-away `Insert` is dead and gets none of its own), then two barriers
     // per unit that loses rows while it keeps writing others (#399).
     let mut edges: Vec<Edge> = Vec::new();
@@ -160,7 +176,7 @@ pub(super) fn plan(layout: &Layout, mut ops: Vec<Op<'_>>, d: &mut Diff, order: &
             Ordering::Less => true,
             Ordering::Greater => false,
             Ordering::Equal => match (a.new, b.new) {
-                _ if a.kind == OpKind::Move => a.key < b.key,
+                _ if a.kind == OpKind::Move => keys.cmp(&a.key, &b.key) == Ordering::Less,
                 (Some(x), Some(y)) => super::row_order(order, x, y) == Ordering::Less,
                 _ => false,
             },
@@ -169,7 +185,7 @@ pub(super) fn plan(layout: &Layout, mut ops: Vec<Op<'_>>, d: &mut Diff, order: &
     };
     let (mut level, residual) = levels(n_nodes, &edges, &step);
     if residual.iter().any(|&r| r) {
-        d.cycle = Some(describe(layout, &ops, &edges, &residual));
+        d.cycle = Some(describe(layout, &ops, &edges, &residual, keys));
         // The cycle keeps the one order: its frees-before-takes edges go, and what is left (#399,
         // `Replace` before `Insert`) cannot close a cycle, every such edge leading to a later kind.
         edges.retain(|e| e.takes.is_none() || !residual[e.to]);
@@ -180,15 +196,57 @@ pub(super) fn plan(layout: &Layout, mut ops: Vec<Op<'_>>, d: &mut Diff, order: &
         );
         level = again;
     }
-    emit(&ops, &live, &level, d, order);
+    emit(&ops, &live, &level, d, keys);
 }
 
-/// Pairs each vanished row with a new row of its unit that carries one of its unique values (the
-/// re-key of the module docs): the `Delete` becomes the `Move`, the `Insert` is dead. Returns which
-/// ops are live.
-fn pair_moves(layout: &Layout, sets: &[UniqueCols], ops: &mut [Op<'_>]) -> Vec<bool> {
+/// How the ops' keys order (see [`Op::key`]): a row key by itself; a keyless chunk's whole row by
+/// its unit's positions first, so the statements of a group run in the unit order of #331.
+#[derive(Clone, Copy)]
+struct Keys<'o> {
+    keyless: bool,
+    order: &'o [usize],
+}
+
+impl Keys<'_> {
+    fn cmp(self, a: &[Datum], b: &[Datum]) -> Ordering {
+        if !self.keyless {
+            return a.cmp(b);
+        }
+        self.order
+            .iter()
+            .map(|&p| a[p].cmp(&b[p]))
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| a.cmp(b))
+    }
+
+    /// The row an op names in the ERROR text: its row key, or a keyless row's visible columns.
+    fn show(self, layout: &Layout, k: &[Datum]) -> String {
+        show(if self.keyless {
+            &k[..layout.n_visible.min(k.len())]
+        } else {
+            k
+        })
+    }
+}
+
+/// Pairs each row that goes with a new row of its unit that carries one of its unique values (the
+/// changed row of the module docs): the `Delete` becomes the `Move`, the `Insert` is dead. Returns
+/// which ops are live. A keyless row value moves only when it is one copy the new state keeps none
+/// of: the one row the `UPDATE` rewrites is then the whole of what goes. A keyless unit's rows that
+/// are left on both sides are paired too, in their order: a keyless row has no identity but its
+/// values, so its changed values are the row rewritten in place either way — one statement, never
+/// both copies at once — and two rows that exchange their unique values are named as the swap they
+/// are, not as four writes.
+fn pair_moves(
+    layout: &Layout,
+    sets: &[UniqueCols],
+    ops: &mut [Op<'_>],
+    keys: Keys<'_>,
+) -> Vec<bool> {
     let mut live = vec![true; ops.len()];
-    let gone = |o: &Op<'_>| o.kind == OpKind::Delete && o.old.len() == 1;
+    let gone = |o: &Op<'_>| {
+        o.kind == OpKind::Delete && o.old.len() == 1 && o.surplus.is_none_or(|s| s == (1, 0))
+    };
     let fresh = |o: &Op<'_>| o.kind == OpKind::Insert && o.after.is_none();
     if !ops.iter().any(gone) || !ops.iter().any(fresh) {
         return live;
@@ -217,6 +275,28 @@ fn pair_moves(layout: &Layout, sets: &[UniqueCols], ops: &mut [Op<'_>]) -> Vec<b
             pairs.push((i, j));
         }
     }
+    if keys.keyless {
+        let mut left: HashMap<&Key, (Vec<usize>, Vec<usize>)> = HashMap::new();
+        let mut paired = vec![false; ops.len()];
+        for &(i, _) in &pairs {
+            paired[i] = true;
+        }
+        for (i, op) in ops.iter().enumerate() {
+            if gone(op) && !paired[i] {
+                left.entry(op.unit).or_default().0.push(i);
+            } else if fresh(op) && live[i] {
+                left.entry(op.unit).or_default().1.push(i);
+            }
+        }
+        for (_, (mut olds, mut news)) in left {
+            olds.sort_by(|&a, &b| keys.cmp(&ops[a].key, &ops[b].key));
+            news.sort_by(|&a, &b| keys.cmp(&ops[a].key, &ops[b].key));
+            for (i, j) in olds.into_iter().zip(news) {
+                live[j] = false;
+                pairs.push((i, j));
+            }
+        }
+    }
     for (i, j) in pairs {
         ops[i].kind = OpKind::Move;
         ops[i].new = ops[j].new;
@@ -240,6 +320,8 @@ fn frees_before_takes(
         let mut takes: HashMap<Key, Vec<usize>> = HashMap::new();
         for (i, op) in ops.iter().enumerate().filter(|(i, _)| live[*i]) {
             match op.kind {
+                // A keyless value the new state keeps copies of stays held by them.
+                OpKind::Delete if op.surplus.is_some_and(|(_, keeps)| keeps > 0) => {}
                 OpKind::Replace | OpKind::Delete => {
                     for r in &op.old {
                         if let Some(v) = value(layout, u, r) {
@@ -308,24 +390,39 @@ fn levels(n: usize, edges: &[Edge], step: &dyn Fn(&Edge) -> usize) -> (Vec<usize
 
 /// The ERROR text of a cycle: one cycle among the `residual` nodes, found by walking edges
 /// backwards (every residual node has a residual predecessor), named row by row.
-fn describe(layout: &Layout, ops: &[Op<'_>], edges: &[Edge], residual: &[bool]) -> UniqueCycle {
+fn describe(
+    layout: &Layout,
+    ops: &[Op<'_>],
+    edges: &[Edge],
+    residual: &[bool],
+    keys: Keys<'_>,
+) -> UniqueCycle {
     // One predecessor per node is enough to walk: a frees-before-takes edge says more than a
     // barrier, and among equals the row with the smallest key, so the text is the same on every
     // run (the ops come in hash order).
-    let rank = |i: usize| {
-        let e = &edges[i];
-        (e.takes.is_none(), ops.get(e.from).map(|o| &o.key))
+    let rank = |i: usize, j: usize| {
+        let (a, b) = (&edges[i], &edges[j]);
+        a.takes.is_none().cmp(&b.takes.is_none()).then_with(|| {
+            match (ops.get(a.from), ops.get(b.from)) {
+                (Some(x), Some(y)) => keys.cmp(&x.key, &y.key),
+                (x, y) => x.is_some().cmp(&y.is_some()),
+            }
+        })
     };
     let mut into: HashMap<usize, usize> = HashMap::new();
     for (i, e) in edges.iter().enumerate() {
-        if residual[e.from] && residual[e.to] && into.get(&e.to).is_none_or(|&j| rank(i) < rank(j))
+        if residual[e.from]
+            && residual[e.to]
+            && into
+                .get(&e.to)
+                .is_none_or(|&j| rank(i, j) == Ordering::Less)
         {
             into.insert(e.to, i);
         }
     }
     let start = (0..ops.len())
         .filter(|&n| residual[n])
-        .min_by(|&a, &b| ops[a].key.cmp(&ops[b].key))
+        .min_by(|&a, &b| keys.cmp(&ops[a].key, &ops[b].key))
         .expect("a cycle runs through a write");
     let mut seen: HashMap<usize, usize> = HashMap::from([(start, 0)]);
     let mut walked: Vec<usize> = Vec::new();
@@ -340,13 +437,13 @@ fn describe(layout: &Layout, ops: &[Op<'_>], edges: &[Edge], residual: &[bool]) 
         seen.insert(from, walked.len());
         at = from;
     };
-    let row = |n: usize| show(&ops[n].key);
+    let row = |n: usize| keys.show(layout, &ops[n].key);
     let mut rows: Vec<usize> = cycle
         .iter()
         .map(|&e| edges[e].to)
         .filter(|&n| n < ops.len())
         .collect();
-    rows.sort_by(|&a, &b| ops[a].key.cmp(&ops[b].key));
+    rows.sort_by(|&a, &b| keys.cmp(&ops[a].key, &ops[b].key));
     let names: Vec<&str> = cycle
         .iter()
         .filter_map(|&e| edges[e].takes.as_ref())
@@ -418,7 +515,8 @@ fn describe(layout: &Layout, ops: &[Op<'_>], edges: &[Edge], residual: &[bool]) 
 }
 
 /// Writes the live ops into `d`'s groups by level, each group sorted as [`super::diff`] sorts.
-fn emit(ops: &[Op<'_>], live: &[bool], level: &[usize], d: &mut Diff, order: &[usize]) {
+fn emit(ops: &[Op<'_>], live: &[bool], level: &[usize], d: &mut Diff, keys: Keys<'_>) {
+    let order = keys.order;
     let top = (0..ops.len())
         .filter(|&i| live[i])
         .map(|i| level[i])
@@ -431,7 +529,7 @@ fn emit(ops: &[Op<'_>], live: &[bool], level: &[usize], d: &mut Diff, order: &[u
     let mut steps = groups
         .into_iter()
         .map(|[replace, upsert, insert, moves, delete]| {
-            let keys = |v: &[usize]| -> Vec<Key> {
+            let key_list = |v: &[usize]| -> Vec<Key> {
                 let mut k: Vec<Key> = v.iter().map(|&i| ops[i].key.clone()).collect();
                 k.sort_unstable();
                 k
@@ -455,13 +553,37 @@ fn emit(ops: &[Op<'_>], live: &[bool], level: &[usize], d: &mut Diff, order: &[u
                         .clone(),
                 })
                 .collect();
-            moves.sort_by(|a, b| a.from.cmp(&b.from));
+            moves.sort_by(|a, b| keys.cmp(&a.from, &b.from));
+            // A keyless chunk's deletes are row values, by unit first ([`super::row_deletes`]
+            // takes one unit per run).
+            let (vanished, surplus): (Vec<usize>, Vec<usize>) =
+                delete.into_iter().partition(|&i| ops[i].surplus.is_none());
+            let mut delete_rows: Vec<Surplus> = surplus
+                .iter()
+                .map(|&i| {
+                    let (copies, keeps) = ops[i].surplus.expect("partitioned on it");
+                    Surplus {
+                        row: ops[i].key.to_vec(),
+                        copies,
+                        keeps,
+                    }
+                })
+                .collect();
+            delete_rows.sort_by(|a, b| keys.cmp(&a.row, &b.row));
+            // A keyless chunk has no upserts: its new copies are the plain INSERTs its writer sends
+            // as `inserts` (`inserts_new` is the keyed writer's).
+            let (inserts, inserts_new) = if keys.keyless {
+                (rows(&insert), Vec::new())
+            } else {
+                (rows(&upsert), rows(&insert))
+            };
             Step {
-                delete_keys: keys(&replace),
-                inserts: rows(&upsert),
-                inserts_new: rows(&insert),
+                delete_keys: key_list(&replace),
+                inserts,
+                inserts_new,
                 moves,
-                delete_vanished: keys(&delete),
+                delete_vanished: key_list(&vanished),
+                delete_rows,
             }
         });
     let first = steps.next().unwrap_or_default();
@@ -470,6 +592,7 @@ fn emit(ops: &[Op<'_>], live: &[bool], level: &[usize], d: &mut Diff, order: &[u
     d.inserts_new = first.inserts_new;
     d.moves = first.moves;
     d.delete_vanished = first.delete_vanished;
+    d.delete_rows = first.delete_rows;
     d.later = steps.filter(|s| !s.is_empty()).collect();
 }
 

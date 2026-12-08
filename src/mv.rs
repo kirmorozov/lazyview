@@ -82,9 +82,9 @@ pub struct Layout {
     ///   then overwrite the other row, keys included — a row of the view silently replaced by
     ///   another. Rows with a new key are therefore written as plain INSERTs there
     ///   ([`Diff::inserts_new`]), where the collision is the server's refusal naming the index.
-    /// * A chunk's writes are ordered so that no statement takes a unique value another row of the
-    ///   same chunk still holds: frees before takes, a re-keyed row moved in place (#650, see
-    ///   [`order`]).
+    /// * A chunk's writes, keyed or keyless, are ordered so that no statement takes a unique value
+    ///   another row of the same chunk still holds: frees before takes, a changed row that keeps a
+    ///   unique value moved in place (#650, see [`order`]).
     ///
     /// Empty (the usual case) changes nothing. `crate::engine` sets it from the view's
     /// declarations ([`crate::target::decls::unique_cols`]).
@@ -1776,22 +1776,23 @@ pub fn prepare(layout: &Layout, rows: Vec<Vec<Value>>) -> Prepared {
 /// row with its lineage for the replay to resolve the units through; a key deleted and
 /// re-inserted in one chunk keeps its new row).
 ///
-/// A table with a declared UNIQUE ([`Layout::declared_unique`]) keeps that order per statement
-/// group, and its writes are planned so that no statement takes a unique value another row of the
-/// chunk still holds (#650, see [`order`]): a re-keyed row is moved in place (`moves`, after the
-/// inserts of its group), and a write that takes a value an earlier-running kind does not free
-/// first goes to a later group (`later`). Of the rows it writes, those whose key the table does
-/// not hold (`inserts_new`) go after the upserts as plain INSERTs on the MySQL family (#463: an
-/// upsert there would overwrite the row holding the unique value). A row value the declaration
-/// refuses — a duplicate the new rows themselves hold, or a cycle no order applies (`cycle`) — is
-/// the server's refusal, which the engine answers by dropping and recording the index (owner
-/// 2026-12-02: "creating broken index fails which is fine, user problem").
-///
-/// Without one, the unit is written as a multiset: the surplus new copies (`inserts`) first,
-/// then the surplus old copies deleted one per copy by their exact values (`delete_rows`, see
-/// [`write_tx_mysql`]); rows equal in old and new are left alone. The unit is never absent from
-/// the view, and a reader may briefly see the old and the new row together (owner ruling,
+/// Without a row key, the unit is written as a multiset: the surplus new copies (`inserts`)
+/// first, then the surplus old copies deleted one per copy by their exact values (`delete_rows`,
+/// see [`write_tx_mysql`]); rows equal in old and new are left alone. The unit is never absent
+/// from the view, and a reader may briefly see the old and the new row together (owner ruling,
 /// 2026-11-26).
+///
+/// A table with a declared UNIQUE ([`Layout::declared_unique`]) keeps its order per statement
+/// group, and its writes are planned so that no statement takes a unique value another row of the
+/// chunk still holds (#650, see [`order`]): a changed row that keeps a unique value — a re-keyed
+/// row, or a keyless row whose other columns changed — is moved in place (`moves`, after the
+/// inserts of its group), and a write that takes a value an earlier-running kind does not free
+/// first goes to a later group (`later`). Of the rows a keyed diff writes, those whose key the
+/// table does not hold (`inserts_new`) go after the upserts as plain INSERTs on the MySQL family
+/// (#463: an upsert there would overwrite the row holding the unique value). A row value the
+/// declaration refuses — a duplicate the new rows themselves hold, or a cycle no order applies
+/// (`cycle`) — is the server's refusal, which the engine answers by dropping and recording the
+/// index (owner 2026-12-02: "creating broken index fails which is fine, user problem").
 #[derive(Debug, Default)]
 pub struct Diff {
     /// Units with a row that differs.
@@ -1825,8 +1826,9 @@ pub struct Diff {
     pub inserts_new: Vec<Vec<Value>>,
     /// Rows compared (old + new), for statistics.
     pub compared: usize,
-    /// With a declared UNIQUE only (#650, see [`order`]): the re-keyed rows of the first group,
-    /// each moved in place by one UPDATE, after its inserts and before its vanished keys.
+    /// With a declared UNIQUE only (#650, see [`order`]): the changed rows of the first group that
+    /// keep a unique value, each moved in place by one UPDATE, after its inserts and before its
+    /// vanished keys (keyless: its surplus old copies).
     pub moves: Vec<Move>,
     /// With a declared UNIQUE only (#650): the groups after the first, each written in the first
     /// group's order once the groups before it are. Empty unless a write takes a unique value
@@ -1838,18 +1840,19 @@ pub struct Diff {
     pub cycle: Option<UniqueCycle>,
 }
 
-/// One re-keyed row of a table with a declared UNIQUE (#650, see [`order`]): the vanished row,
-/// found by its exact row key, rewritten in place as the new row (every column, the key's too).
+/// One changed row of a table with a declared UNIQUE (#650, see [`order`]): the old row, found by
+/// its exact row key (keyed) or its exact values (keyless), rewritten in place as the new row
+/// (every column, the key's too).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Move {
-    /// The vanished row key.
+    /// The vanished row key; in a keyless diff the old row's values, every column of the layout.
     pub from: Key,
     /// The new row, every column of the layout.
     pub row: Vec<Value>,
 }
 
-/// A later group of a keyed write (#650, see [`Diff::later`]): its statements run in the order of
-/// the first group's fields.
+/// A later group of a write (#650, see [`Diff::later`]): its statements run in the order of the
+/// first group's fields.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Step {
     pub delete_keys: Vec<Key>,
@@ -1857,6 +1860,7 @@ pub struct Step {
     pub inserts_new: Vec<Vec<Value>>,
     pub moves: Vec<Move>,
     pub delete_vanished: Vec<Key>,
+    pub delete_rows: Vec<Surplus>,
 }
 
 impl Step {
@@ -1866,22 +1870,24 @@ impl Step {
             && self.inserts_new.is_empty()
             && self.moves.is_empty()
             && self.delete_vanished.is_empty()
+            && self.delete_rows.is_empty()
     }
 }
 
-/// The statements of one group of a keyed write, borrowed from a [`Diff`] (its first group) or a
-/// [`Step`] (a later one), in the order they run: `delete_keys`, `inserts` (upserts),
-/// `inserts_new`, `moves`, `delete_vanished`.
+/// The statements of one group of a write, borrowed from a [`Diff`] (its first group) or a
+/// [`Step`] (a later one), in the order they run: keyed `delete_keys`, `inserts` (upserts),
+/// `inserts_new`, `moves`, `delete_vanished`; keyless `inserts`, `moves`, `delete_rows`.
 pub(crate) struct Group<'a> {
     pub(crate) delete_keys: &'a [Key],
     pub(crate) inserts: &'a [Vec<Value>],
     pub(crate) inserts_new: &'a [Vec<Value>],
     pub(crate) moves: &'a [Move],
     pub(crate) delete_vanished: &'a [Key],
+    pub(crate) delete_rows: &'a [Surplus],
 }
 
 impl Diff {
-    /// The groups of a keyed write, first to last.
+    /// The groups of a write, first to last.
     pub(crate) fn groups(&self) -> impl Iterator<Item = Group<'_>> {
         std::iter::once(Group {
             delete_keys: &self.delete_keys,
@@ -1889,6 +1895,7 @@ impl Diff {
             inserts_new: &self.inserts_new,
             moves: &self.moves,
             delete_vanished: &self.delete_vanished,
+            delete_rows: &self.delete_rows,
         })
         .chain(self.later.iter().map(|s| Group {
             delete_keys: &s.delete_keys,
@@ -1896,6 +1903,7 @@ impl Diff {
             inserts_new: &s.inserts_new,
             moves: &s.moves,
             delete_vanished: &s.delete_vanished,
+            delete_rows: &s.delete_rows,
         }))
     }
 
@@ -2086,9 +2094,9 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
     let none: Vec<Row2> = Vec::new();
     // New rows in the order the writes take their locks (see [`write_tx_mysql`]).
     let mut ins: Vec<&Row2> = Vec::new();
-    // By row key with a declared UNIQUE (#650): the chunk's row-level writes, ordered by
-    // [`order::plan`] once every unit is compared.
-    let planned = row_key.is_some() && !layout.declared_unique.is_empty();
+    // With a declared UNIQUE (#650): the chunk's row-level writes, ordered by [`order::plan`] once
+    // every unit is compared.
+    let planned = !layout.declared_unique.is_empty();
     let mut ops: Vec<order::Op<'_>> = Vec::new();
     let units = new
         .groups
@@ -2127,6 +2135,20 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
                     .sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
                 for (v, copies, keeps) in surplus {
                     d.deleted_rows += copies as u64;
+                    if planned {
+                        // The value as the plan's `Delete`, its whole row standing for the key a
+                        // keyless row does not have (see [`order::Op::key`]).
+                        ops.push(order::Op {
+                            kind: order::OpKind::Delete,
+                            unit: k,
+                            key: v.clone().into_boxed_slice(),
+                            old: o.iter().copied().filter(|r| &r.0 == v).take(1).collect(),
+                            new: None,
+                            after: None,
+                            surplus: Some((copies as u64, keeps as u64)),
+                        });
+                        continue;
+                    }
                     d.delete_rows.push(Surplus {
                         row: v.clone(),
                         copies: copies as u64,
@@ -2139,10 +2161,22 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
                     .filter(|&(_v, (oc, nc))| *nc > *oc)
                     .map(|(v, (oc, nc))| (*v, nc - oc))
                     .collect();
-                for r in &n {
+                for &r in &n {
                     if let Some(s) = left.get_mut(&r.0).filter(|s| **s > 0) {
                         *s -= 1;
-                        ins.push(r);
+                        if planned {
+                            ops.push(order::Op {
+                                kind: order::OpKind::Insert,
+                                unit: k,
+                                key: r.0.clone().into_boxed_slice(),
+                                old: Vec::new(),
+                                new: Some(r),
+                                after: None,
+                                surplus: None,
+                            });
+                        } else {
+                            ins.push(r);
+                        }
                     }
                 }
             }
@@ -2277,6 +2311,7 @@ fn diff_ops<'a>(
                 old: o,
                 new: None,
                 after: None,
+                surplus: None,
             });
             Some(ops.len() - 1)
         } else if !o.is_empty() {
@@ -2288,6 +2323,7 @@ fn diff_ops<'a>(
                 old: o,
                 new: n.first().copied(),
                 after: None,
+                surplus: None,
             });
             continue;
         } else {
@@ -2301,6 +2337,7 @@ fn diff_ops<'a>(
                 old: Vec::new(),
                 new: Some(r),
                 after,
+                surplus: None,
             });
         }
     }
@@ -2313,6 +2350,7 @@ fn diff_ops<'a>(
             old: o,
             new: None,
             after: None,
+            surplus: None,
         });
     }
 }
@@ -2398,21 +2436,13 @@ async fn write_tx_mysql(
         // the surplus old copies are deleted one per copy by their exact values; a reader may
         // briefly see the old and the new row together (accepted). Deleting the unit first (the
         // shape until #399) lost every unit that only a lineage lookup could reach once the
-        // lineage row itself was gone.
-        insert_rows(tx, schema, table, layout, &d.inserts, w, false, metrics).await?;
-        if !d.delete_rows.is_empty() {
-            let plan = row_deletes(layout, w, &d.delete_rows);
-            // The cost line per chunk: the row-value deletes are the price of the order, and
-            // one statement per unit (not per value) is what keeps it at the chunk's size.
-            tracing::debug!(
-                table,
-                units = d.changed.len(),
-                values = d.delete_rows.len(),
-                statements = plan.len(),
-                rows = d.deleted_rows,
-                "keyless chunk: row-value deletes after the inserts"
-            );
-            delete_rows_exact(tx, schema, table, layout, &plan, metrics).await?;
+        // lineage row itself was gone. With a declared UNIQUE (#650, see [`order`]) a changed row
+        // that keeps a unique value is moved in place between the two, and a value one unit gives
+        // up is taken in a later group; without one there is one group and no moves.
+        for g in d.groups() {
+            write_rows_mysql(tx, schema, table, layout, d, &g, w, metrics)
+                .await
+                .map_err(|e| d.explain(e))?;
         }
     } else {
         // Keyed, one group after the other (a table without a declared UNIQUE has one group and
@@ -2436,6 +2466,88 @@ async fn write_tx_mysql(
     }
     Metrics::add(&metrics.units_changed, out.units_changed);
     Ok(out)
+}
+
+/// The statements of one keyless group (see [`write_tx_mysql`], [`Group`]), in their order: the
+/// surplus new copies, the moves, then the surplus old copies.
+#[allow(clippy::too_many_arguments)]
+async fn write_rows_mysql(
+    tx: &mut Conn,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    d: &Diff,
+    g: &Group<'_>,
+    w: &WriteOpts,
+    metrics: &Metrics,
+) -> Result<()> {
+    insert_rows(tx, schema, table, layout, g.inserts, w, false, metrics).await?;
+    move_rows_exact(tx, schema, table, layout, g.moves, metrics).await?;
+    if !g.delete_rows.is_empty() {
+        let plan = row_deletes(layout, w, g.delete_rows);
+        // The cost line per chunk: the row-value deletes are the price of the order, and
+        // one statement per unit (not per value) is what keeps it at the chunk's size.
+        tracing::debug!(
+            table,
+            units = d.changed.len(),
+            values = g.delete_rows.len(),
+            statements = plan.len(),
+            rows = d.deleted_rows,
+            "keyless chunk: row-value deletes after the inserts"
+        );
+        delete_rows_exact(tx, schema, table, layout, &plan, metrics).await?;
+    }
+    Ok(())
+}
+
+/// The moves of a keyless group (#650, [`Move`], its `from` the old row's values): per row one
+/// `UPDATE` that sets every column to the new row's value, its old row found as
+/// [`delete_rows_exact`] finds a surplus copy — the unit filter ANDed with the byte-exact
+/// whole-row match — and capped at that one row (`LIMIT 1`). One statement per moved row (cost
+/// line: changed rows of a keyless table with a declared UNIQUE only, bounded by the chunk; each
+/// replaces its row's share of an INSERT and a DELETE).
+async fn move_rows_exact(
+    tx: &mut Conn,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    moves: &[Move],
+    metrics: &Metrics,
+) -> Result<()> {
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let all: Vec<usize> = (0..layout.cols.len()).collect();
+    let set = layout
+        .cols
+        .iter()
+        .map(|c| format!("{} = ?", q(&c.name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for m in moves {
+        let (assist, fp) = if layout.unit_pos.is_empty() {
+            ("TRUE".to_string(), Vec::new())
+        } else {
+            let unit: Key = layout.unit_pos.iter().map(|&p| m.from[p].clone()).collect();
+            UnitChunk::Keys(vec![unit]).filter_typed(&layout.unit_cols(), &layout.unit_kinds())
+        };
+        let (e, ep) = exact_conj(layout, &all, &m.from);
+        let mut params: Vec<Value> = m.row.clone();
+        params.extend(fp);
+        params.extend(ep);
+        tx.exec_drop(
+            format!(
+                "UPDATE {}.{} SET {set} WHERE ({assist}) AND ({e}) LIMIT 1",
+                q(schema),
+                q(table)
+            ),
+            params,
+        )
+        .await?;
+        Metrics::add(&metrics.mv_queries, 1);
+        Metrics::add(&metrics.mv_rows_inserted, 1);
+    }
+    Ok(())
 }
 
 /// The statements of one keyed group (see [`write_tx_mysql`], [`Group`]), in their order.
@@ -3705,6 +3817,132 @@ mod tests {
         new[1] = e(11, 1, "new");
         let d = run(&plain, corpus(), new);
         assert!(d.cycle.is_none() && d.later.is_empty() && d.moves.is_empty());
+    }
+
+    /// #650 — the evidence's own shape: a keyless view (a LEFT JOIN traced by the unit, so its rows
+    /// have no row key, #399 writes a unit's new row values before it deletes its old ones) with
+    /// `UNIQUE (code, part)`, the main table's own unique key:
+    /// (a) a row whose joined columns change (the LEFT JOIN finds its match, loses it, or the
+    ///     joined row is replaced) keeps its unique value: before #650 the new row value was
+    ///     inserted while the old one still held it; now the old row is moved in place, one
+    ///     statement, never both copies at once — the same counts as main's diff;
+    /// (b) a value handed from a deleted unit to a new one: the delete first, the insert in the
+    ///     next group;
+    /// (c) two units that exchange their unique values: the swap, named with both rows;
+    /// (d) a value that only changes case is the same value to a `_ci` column;
+    /// and without the declaration the keyless diff is main's, to the statement.
+    #[test]
+    fn a_declared_unique_orders_a_keyless_chunk() {
+        let mut l = layout(
+            vec![
+                col("id", "int", "int", None),
+                col("code", "varchar", "varchar(16)", Some("utf8mb4")),
+                col("part", "int", "int", None),
+                col("note", "varchar", "varchar(16)", Some("utf8mb4")),
+            ],
+            4,
+            vec![0],
+            false,
+        );
+        l.identity = vec![];
+        let mut u = l.clone();
+        u.declared_unique = unique("u_code_part", &[1, 2]);
+        let r = |id: i64, code: &str, part: i64, note: Option<&str>| {
+            vec![
+                Value::Int(id),
+                Value::Bytes(code.as_bytes().to_vec()),
+                Value::Int(part),
+                note.map_or(Value::NULL, |n| Value::Bytes(n.as_bytes().to_vec())),
+            ]
+        };
+        let datums = |v: &[Value]| -> Key { to_datums(&u, v).into_boxed_slice() };
+        let run =
+            |l: &Layout, old: Vec<Vec<Value>>, new: Vec<Vec<Value>>| diff(l, old, &prepare(l, new));
+        let old = vec![
+            r(1, "c1", 1, Some("n10")),
+            r(2, "c2", 1, Some("n20")),
+            r(3, "c3", 1, None),
+        ];
+        // (a) 3 finds its match, 1 loses it, 2's joined row is replaced: three moves.
+        let new = vec![
+            r(1, "c1", 1, None),
+            r(2, "c2", 1, Some("n21")),
+            r(3, "c3", 1, Some("n30")),
+        ];
+        let d = run(&u, old.clone(), new.clone());
+        let main = run(&l, old.clone(), new.clone());
+        assert!(d.by_unit && d.inserts.is_empty() && d.delete_rows.is_empty());
+        assert_eq!(
+            d.moves,
+            (0..3)
+                .map(|i| Move {
+                    from: datums(&old[i]),
+                    row: new[i].clone(),
+                })
+                .collect::<Vec<_>>()
+        );
+        assert!(d.later.is_empty() && d.cycle.is_none());
+        assert_eq!(main.inserts.len(), 3, "main inserted the new copies first");
+        assert_eq!(
+            (
+                d.deleted_rows,
+                d.rows_written(),
+                d.unchanged_rows,
+                &d.changed
+            ),
+            (
+                main.deleted_rows,
+                main.inserts.len() as u64,
+                main.unchanged_rows,
+                &main.changed
+            )
+        );
+        // (b) unit 2 is deleted while unit 50 takes its ('c2', 1).
+        let d = run(
+            &u,
+            old.clone(),
+            vec![old[0].clone(), r(50, "c2", 1, None), old[2].clone()],
+        );
+        assert!(d.inserts.is_empty() && d.moves.is_empty());
+        assert_eq!(d.delete_rows.len(), 1);
+        assert_eq!(d.delete_rows[0].row, datums(&old[1]).to_vec());
+        assert_eq!(d.later.len(), 1);
+        assert_eq!(d.later[0].inserts, vec![r(50, "c2", 1, None)]);
+        assert!(d.cycle.is_none());
+        // (c) units 1 and 2 exchange ('c1', 1) and ('c2', 1).
+        let d = run(
+            &u,
+            old.clone(),
+            vec![
+                r(1, "c2", 1, Some("n10")),
+                r(2, "c1", 1, Some("n20")),
+                old[2].clone(),
+            ],
+        );
+        let c = d.cycle.as_ref().expect("a swap is a cycle").0.clone();
+        for w in [
+            "rows (1, 'c1', 1, 'n10') and (2, 'c2', 1, 'n20') swap",
+            "`u_code_part`",
+            "takes ('c2', 1), which row (2, 'c2', 1, 'n20') still holds",
+            "without a transaction",
+        ] {
+            assert!(c.contains(w), "{w:?} not in {c}");
+        }
+        // (d) 'C3' freed by unit 3, 'c3' taken by unit 4 on a `_ci` column: one value.
+        let mut was = old.clone();
+        was[2] = r(3, "C3", 1, None);
+        let d = run(
+            &u,
+            was,
+            vec![old[0].clone(), old[1].clone(), r(4, "c3", 1, None)],
+        );
+        assert_eq!(d.delete_rows.len(), 1);
+        assert_eq!(d.later.len(), 1);
+        assert_eq!(d.later[0].inserts, vec![r(4, "c3", 1, None)]);
+        // No declaration: main's keyless diff.
+        let d = run(&l, old.clone(), new);
+        assert!(d.moves.is_empty() && d.later.is_empty() && d.cycle.is_none());
+        assert_eq!((d.inserts.len(), d.delete_rows.len()), (3, 3));
     }
 
     /// A keyless diff (#399) is a multiset per unit: rows both sides hold in equal copies are
