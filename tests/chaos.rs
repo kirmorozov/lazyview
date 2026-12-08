@@ -3368,10 +3368,9 @@ fn chaos_tgt_blackhole_during_flush() {
 ///
 /// There are two shapes, one per task that swaps, and `change` picks how the rebuild starts.
 /// `w_union_kinds` (Full) gets a source change (`Some`), which starts its routine rebuild, and that
-/// rebuild swaps inside the build task. A requested rebuild of a Full view is a new version, and
-/// the binlog loop's own tail swaps it under the statement bound main already had. That is why the
-/// Full shape does not use one. `w_items_direct` (incremental) gets a requested rebuild (`None`),
-/// which the swap task swaps, with a connection of its own.
+/// rebuild swaps inside the build task, as every build of a Full view does (#645).
+/// `w_items_direct` (incremental) gets a requested rebuild (`None`), which the swap task swaps,
+/// with a connection of its own.
 ///
 /// The view's new rows must reach `source` and `t2` while `t1` is still black-holed. Once `t1`
 /// answers again, it must catch up too.
@@ -5350,6 +5349,181 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     eng.check_alive()?;
     eng.stop().await?;
     Ok(())
+}
+
+/// #645: the whole-view catch-up of a Full-mode view onto a target that answers, but slowly.
+///
+/// The cut makes the debt: `t1`'s link resets every connection, a source change starts the view's
+/// rebuild, and that rebuild fails on `t1`, so `t1` owes the whole view (#214, the engine's own
+/// line says so). The link then comes back slow rather than whole: every answer of `t1` arrives
+/// [`SLOW_LINK_MS`] late, several times per statement over `LAZYVIEW_TARGET_TIMEOUT_MS`'s
+/// 1000 ms in total, while `t1` keeps answering every connect. The catch-up's statements are
+/// held to the one liveness rule (#527): a slow target is waited for. So the catch-up must land
+/// (`target caught up`, `target_catchups`), and `t1` must come out exact at convergence.
+///
+/// Main renamed that catch-up on the binlog loop under a fixed `LAZYVIEW_TARGET_TIMEOUT_MS` bound.
+/// The swap's first statements alone take longer than the bound on this link, so every attempt
+/// was cut before its rename, and the debt was owed for the life of the process.
+async fn tgt_slow_full_catchup(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
+    const VIEW: &str = "w_union_kinds";
+    let (tag, tname) = match pg_server {
+        Some(_) => ("chaos_tgt_pg_slowsw", PG_TARGET),
+        None => ("chaos_tgt_slowsw", "t1"),
+    };
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let (base, upstream, t1, pgdb) = match pg_server {
+        Some(s) => {
+            let pgdb = pg::new_pg_db(s, "cx_tpgs").await?;
+            (pgdb.dsn.clone(), toxi::pg_upstream(), None, Some(pgdb))
+        }
+        None => {
+            let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+            (t1.dsn.clone(), toxi::upstream(&db.flavor), Some(t1), None)
+        }
+    };
+    setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs(&format!("source,{tname}"))
+        .into_iter()
+        .filter(|s| s.name == VIEW)
+        .collect();
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    let p1 = toxi
+        .proxy(
+            &db.name,
+            if pgdb.is_some() { "pgt1" } else { "t1" },
+            &upstream,
+        )
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov = toxi::proxied_target_env(&[(tname, base.as_str(), Some(&p1))])?;
+    // The smallest bound the engine takes: the slow link below is several times longer.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "1000".to_string()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql = match &t1 {
+        Some(t1) => tmap(t1),
+        None => HashMap::new(),
+    };
+    let tpg: HashMap<String, pg::PgDb> = match &pgdb {
+        Some(pgdb) => [(tname.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &tpg,
+        &specs,
+        &format!("initial build on {tname}"),
+    )
+    .await?;
+    let before = eng.snapshot();
+    toxi.arm(&p1, &Toxic::reset_peer(0).on(Dir::Upstream).named("cut"))
+        .await?;
+    let mut c = db.conn().await?;
+    exec(
+        &mut c,
+        "INSERT INTO sets (id, name) VALUES (900645, 'slow645')",
+    )
+    .await?;
+    eng.wait_log_line(
+        &format!("it lags the whole view until it answers view={VIEW} target={tname}"),
+        FAULT_BUDGET,
+    )
+    .await
+    .with_context(|| {
+        format!("{tag}: the rebuild over the cut link never left {tname} owing the whole view")
+    })?;
+    // Back, but slow: the server's answers are late, and nothing is ever refused.
+    toxi.remove_toxic(&p1, "cut").await?;
+    toxi.arm(
+        &p1,
+        &Toxic::latency(SLOW_LINK_MS, 0, Dir::Downstream).named("slow"),
+    )
+    .await?;
+    wait_until(
+        &format!(
+            "the whole-view catch-up of {VIEW} to land on {tname} over a link that answers \
+             {SLOW_LINK_MS} ms late (a swap held to a fixed bound never lands here)"
+        ),
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            let from = before.clone();
+            async move { Ok(m.snapshot().since(&from).target_catchups >= 1) }
+        },
+    )
+    .await?;
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    ensure!(
+        log.lines().any(|l| l.contains("target caught up")
+            && l.contains(&format!("view={VIEW}"))
+            && l.contains(&format!("target={tname}"))),
+        "{tag}: target_catchups moved with no 'target caught up' line for {VIEW} on {tname}"
+    );
+    // The view is maintained on t1 again: a change after the catch-up reaches it, and the target
+    // is compared at convergence (writes stopped, the engine past the source's position).
+    toxi.remove_toxic(&p1, "slow").await?;
+    exec(
+        &mut c,
+        "INSERT INTO sets (id, name) VALUES (900646, 'after645')",
+    )
+    .await?;
+    drop(c);
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &tpg,
+        &specs,
+        &format!("{tname} exact after its slow catch-up"),
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+/// How late every answer of the slow target arrives in [`tgt_slow_full_catchup`]: a swap's
+/// statements make several round trips, so the swap outlasts the 1000 ms bound however fast the
+/// server itself is, and the link stays far inside every connect bound.
+const SLOW_LINK_MS: u64 = 300;
+
+#[test]
+fn chaos_tgt_slow_full_catchup_lands() {
+    let _one = toxi::exclusive();
+    scenario("chaos_tgt_slowsw", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_slow_full_catchup(&ctx, &toxi, None).await
+    });
+}
+
+/// #645 against a PostgreSQL target: the same slow link on `lv_<s>_pgt1`, upstream `pg16:5432`.
+/// The PostgreSQL swap is its own statements (`PgConn::swap`), held to the same rule. Skips, not
+/// fails, with no server in `LAZYVIEW_TEST_PG_DSNS` (C1's shape).
+#[test]
+fn chaos_tgt_pg_slow_full_catchup_lands() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_slowsw") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_slowsw", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_slow_full_catchup(&ctx, &toxi, pgs.first()).await
+        }
+    });
 }
 
 /// #9 (§3): both sides fragmented at once — `slicer{average_size:1,size_variation:0,delay:2000µs}`

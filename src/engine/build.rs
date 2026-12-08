@@ -149,11 +149,12 @@ impl Engine {
                     .await;
             }
         }
-        // A full-mode view has nothing to apply to the shadow table: a rebuild, or the first
-        // build of a view without a live version, swaps it in itself, keeping the DDL off the
-        // binlog loop.
-        let first = self.slots[idx].live.is_none() && !partial;
-        let swap = (routine || first) && matches!(plan.mode, Mode::Full(_));
+        // A full-mode view has nothing to apply to the shadow table, so every build of one swaps
+        // it in itself, off the binlog loop and while the target answers: a routine rebuild, a
+        // first build, a re-plan, and the whole-view catch-up of a lagging or rejoining target
+        // (#645: that catch-up's rename ran on the loop under a fixed bound, which a target whose
+        // DDL is slow but answering failed on every attempt, so the debt was never paid).
+        let swap = matches!(plan.mode, Mode::Full(_));
         // LAZYVIEW_TEST_BUILD_DELAY: a long build, for tests.
         let test_delay = self
             .cfg
@@ -1201,30 +1202,22 @@ impl Engine {
                         continue;
                     }
                 }
-                let timeout = self.cfg.target_timeout;
-                // The tail of a swap the swap task already tried (or gave up on): the shared
-                // reader never waits for a lock it cannot get, so this single try uses the
-                // shortest wait the server allows and no retry (N-02). The operator's bounded
-                // wait (`swap_lock_wait_s`) is spent in the swap task, off the loop.
+                // The tail of a swap the build task or the swap task already tried (or left to the
+                // engine): the shared reader never waits for a lock it cannot get, so this single
+                // try uses the shortest wait the server allows and no retry (N-02). The operator's
+                // bounded wait (`swap_lock_wait_s`) is spent off the loop. The statements run as
+                // every round trip of the loop does (`on_target`, #527): a target whose DDL is slow
+                // is waited for, and only one that stops answering ends the swap with a timeout.
                 let (swap_wait, session_wait, m) = (
                     Self::LOOP_SWAP_LOCK_WAIT_S,
                     self.cfg.lock_wait_s,
                     self.metrics.clone(),
                 );
-                match self.target_conn(&t).await {
-                    Ok(c) => {
-                        match tokio::time::timeout(
-                            timeout,
-                            target::swap(c, kind, &ts, &n.name, swap_wait, session_wait, true, &m),
-                        )
-                        .await
-                        {
-                            Ok(r) => r,
-                            Err(_) => Err(anyhow!("timed out after {timeout:?}")),
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
+                let name = n.name.clone();
+                self.on_target(&t, async |c, _| {
+                    target::swap(c, kind, &ts, &name, swap_wait, session_wait, true, &m).await
+                })
+                .await
             };
             match r {
                 Ok(()) => {
@@ -1296,12 +1289,17 @@ impl Engine {
                     // A first build (no live version yet) or a partial add: there is no
                     // serving table to keep, so the target fails as for any other swap error
                     // — but the connection is healthy (a lock timeout is not a connection
-                    // fault) and the retry runs as a new build task, never on the loop.
+                    // fault) and the retry runs as a new build task, never on the loop. A
+                    // Full-mode target that owes the whole view keeps owing it (#214, the
+                    // same rule as the arm below): its entry's backoff builds again, rather
+                    // than `retry_down` rebuilding onto a target that only met a reader.
                     warn!(view = %n.name, target = %t, "the swap gave up on the table lock: {e:#}");
                     let e = e.context(format!("swapping in new version on target {t}"));
                     n.targets.retain(|x| *x != t);
                     let plan = n.plan.clone();
-                    self.target_down(i, &n.name, &t, Some(&plan), &e).await;
+                    if !self.lag_after_build_fail(i, &t, &plan) {
+                        self.target_down(i, &n.name, &t, Some(&plan), &e).await;
+                    }
                     first_err.get_or_insert(e);
                 }
                 Err(e) => {
