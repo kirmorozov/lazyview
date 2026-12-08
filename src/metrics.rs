@@ -291,6 +291,22 @@ pub struct Gauges {
 /// runs several engines in one process renders the bytes that process actually holds, not one
 /// engine's view of them. Asking for a kind that is registered returns the same gauge; a second
 /// startup that resolves a different budget for it says so once, like the budget does.
+#[derive(Debug)]
+pub struct HeldGauge {
+    /// The kind, the label on `/metrics`: `cascade`, `xa`, …
+    kind: &'static str,
+    /// Bytes held now. One atomic, changed only by deltas (see the type's docs).
+    held: AtomicU64,
+    /// Decisions the byte budget made: a keep it refused, a repair it cost. A real counter, not a
+    /// debug line: an operator comparing `held` sitting at `budget` with this rising is reading the
+    /// bound doing its work, and an operator seeing this rise while `held` is far below the budget
+    /// is reading something that should not happen.
+    decisions: AtomicU64,
+    /// The budget the kind is held to, as the startup resolved it (`Config::mem`). Point-in-time by
+    /// nature: the engine resolves its budgets once, and `/metrics` shows what is enforced now.
+    budget: AtomicU64,
+}
+
 /// Test-only count of the aggregate reads [`HeldGauge::held`] does, counted at the atomic itself —
 /// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614), for the byte bound that
 /// reads this aggregate once per kept child row (`crate::accumulate::cache_child`): what a keep
@@ -313,22 +329,6 @@ pub(crate) mod work {
     pub(crate) fn take() -> u64 {
         LOADS.with(|v| v.replace(0))
     }
-}
-
-#[derive(Debug)]
-pub struct HeldGauge {
-    /// The kind, the label on `/metrics`: `cascade`, `xa`, …
-    kind: &'static str,
-    /// Bytes held now. One atomic, changed only by deltas (see the type's docs).
-    held: AtomicU64,
-    /// Decisions the byte budget made: a keep it refused, a repair it cost. A real counter, not a
-    /// debug line: an operator comparing `held` sitting at `budget` with this rising is reading the
-    /// bound doing its work, and an operator seeing this rise while `held` is far below the budget
-    /// is reading something that should not happen.
-    decisions: AtomicU64,
-    /// The budget the kind is held to, as the startup resolved it (`Config::mem`). Point-in-time by
-    /// nature: the engine resolves its budgets once, and `/metrics` shows what is enforced now.
-    budget: AtomicU64,
 }
 
 impl HeldGauge {
