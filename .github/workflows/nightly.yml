@@ -13,10 +13,20 @@ name: nightly
 # locally as a release gate through scripts/soak.sh long [hours], the repo's own soak runner from
 # PR #363 (its scripts/soak.sh smoke [flavor] is the same 30-minute smoke, run by hand). It has
 # since landed: scripts/soak.sh is on main, so the gate runs from the repo, not from a scratch dir.
+#
+# `scale` below is the ONE job this wrapper runs itself, the exception to "the jobs live in ci.yml":
+# it needs no server, no compose and no artifact of the called graph (an in-process report of the
+# dedup core, src/scale_check.rs), so putting it in ci.yml would only add a job there that every pull
+# request's run has to skip. Its own rule, its own script, its own advisory verdict.
 on:
   schedule:
     - cron: "17 2 * * *"   # nightly, 02:17 UTC
   workflow_dispatch:
+    inputs:
+      scale_only:
+        description: "Run only the dedup core scale report (in-process, no servers): how a branch proves that nightly check without running the soak graph"
+        type: boolean
+        default: false
 
 # A nightly run never cancels another one.
 concurrency:
@@ -27,8 +37,73 @@ permissions:
   contents: read
 
 jobs:
+  scale:
+    # The nightly per-unique-id scaling check of the dedup core (src/scale_check.rs): what ONE unique
+    # id of one flush window costs the core, at n = 1k / 10k / 100k unique ids per flush, an integer
+    # and a VARCHAR (tuple) key, and 1 / 10 / 100 targets on the same table. The owner's question it
+    # answers (2026-12-06): "it should be near O(1) per unique main id - is it?".
+    #
+    # ADVISORY, and gated on nothing (lv-super's brief of 2026-12-06): no `needs`, no `scope`, no
+    # artifact — it is a report, not a gate. It is not a pull request's job and not a required check:
+    # this workflow has only the schedule and a manual run, and the job needs no server, no compose
+    # and no database at all, so the cost is one release build of the lib tests and seconds of run.
+    #
+    # What it judges is COUNTED work, #607's counter model: the allocations the core's own thread made
+    # per unique id, from the counting global allocator of src/alloc_measure.rs. A count is the same on
+    # every runner, so the verdict cannot depend on how loaded the machine is; wall time per id is
+    # reported beside it as context and decides nothing. The one rule (scripts/scale-check.sh): per-id
+    # counted work at n = 100k over 2x the n = 1k value of the same shape is a super-constant term, and
+    # it is annotated with `::warning::` naming the step of the window that grew (feed, the read loop's
+    # per-item path, or flush, the generation's drain) — annotated, never red.
+    #
+    # It runs in release, which is what makes the wall column mean anything; the PR jobs' debug lib
+    # binary skips this test (--skip scale_check in `unit` and `features`, and a `none` leg in
+    # scripts/ci-cells.sh), because the same sweep in debug costs minutes and proves nothing more.
+    name: dedup core scale (per-unique-id, advisory)
+    needs: []
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    # The cold release build of the lib tests is the whole cost (the shared cache below makes a
+    # re-run of main cheap); the measured run itself is seconds at these n.
+    timeout-minutes: 40
+    env:
+      RUST_TOOLCHAIN: "1.100.0"   # the same pin ci.yml's env.RUST_TOOLCHAIN builds with
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Its own key: ci.yml's `build-tests` writes the `integration` cache with DEBUG binaries,
+          # and this job wants the release tree instead of invalidating that one.
+          key: scale-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: run the check (release lib tests, in process, no server)
+        # --test-threads=1 so the wall column is not what the runner's scheduler happened to allow;
+        # --exact pins the subject, and the report step below fails the run if it never appeared.
+        run: |
+          set -o pipefail
+          cargo test --locked --release --lib -- --exact --nocapture --test-threads=1 \
+            scale_check::core_scale 2>&1 | tee scale-core.log
+      - name: report per-unique-id work (counted, with wall time as context)
+        # !cancelled(): the table is still worth publishing when the check itself failed, and this is
+        # the step a `::warning::` about a super-constant term belongs to. The 8 `SCALE_CORE` lines it
+        # parsed stay in this job's log, so a red run is readable without the build log; the numbers
+        # themselves are the artifact, and the table above is what the nightly is judged on.
+        if: ${{ !cancelled() }}
+        run: scripts/scale-check.sh --summary "$GITHUB_STEP_SUMMARY" scale-core.log
+
   full:
     name: nightly (ci.yml)
+    # `scale_only` (on.workflow_dispatch.inputs): a branch proving the scale check above needs no soak
+    # graph, and the schedule always runs the full nightly. `inputs`, not `github.event.inputs`: the
+    # input is declared under on.workflow_dispatch, and on a schedule it is absent (null != true).
+    if: ${{ inputs.scale_only != true }}
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read

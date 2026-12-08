@@ -202,6 +202,13 @@ src/intset.rs                            base lts slow pg
 src/otel*                                base lts
 src/otel/*                               base lts
 src/alloc_measure.rs                     base lts
+# the nightly report of the dedup core (src/scale_check.rs): a cfg(test) module of the lib test
+# binary, measured in release by the `scale` job of .github/workflows/nightly.yml and filtered out of
+# ci.yml debug lib steps (they run the same sweep in minutes for a column that means nothing there).
+# No cell reads a report, so the base jobs (build, unit, lint, helm, deny, features) are the whole
+# thing it can change; its leg is `none`, which is where the self-test learns that the run which has
+# it is the nightly.
+src/scale_check.rs                       base
 src/secrets*                             base lts
 src/lib.rs                               base lts
 '
@@ -289,6 +296,7 @@ lib                 pgsrc::walsender::tests::                                   
 lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
 lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
 lib                 target::postgres::connect::tests::verify_full_  pgall
+lib                 scale_check::                               none the nightly report of the dedup core: the scale job of .github/workflows/nightly.yml measures it in release, advisory and never on a pull request, and the debug lib steps of ci.yml filter it out
 lazyview            *                                               base
 regressions         reg_multi_target_with_one_down                  cells multi
 targets             targets_                                        cells multi

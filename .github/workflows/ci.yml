@@ -1448,13 +1448,17 @@ jobs:
         # not this step's subject: libtest counts a test as ignored only when the run's filters
         # select it, and filtering them here (a subject filter, the same shape shard d's suite
         # list uses) keeps this step's own summary at 0 ignored instead of hiding an unrun test
-        # in an "ok" line.
+        # in an "ok" line. The third skip is of a different kind: `scale_check::core_scale` is the
+        # nightly's report of the dedup core (src/scale_check.rs), run in release by
+        # .github/workflows/nightly.yml's `scale` job and never by a pull request — in this debug
+        # binary the same sweep costs minutes and its wall column means nothing, and its leg in
+        # scripts/ci-cells.sh is `none`, so the self-test knows where it does run.
         if: needs.scope.outputs.code == 'true'
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           chmod +x ci-bins/deps/* ci-bins/lazyview
-          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib lazyview -- --color never --skip burst_multi_chunk_scale --skip plan_renderings_formulations 2>&1 \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib lazyview -- --color never --skip burst_multi_chunk_scale --skip plan_renderings_formulations --skip scale_check::core_scale 2>&1 \
             | tee "$LV_TEST_LOGS/lib-bins.log"
       - name: full-scale dedup burst (the ignored acceptance test, run for real)
         # C4, no allowlist: an `#[ignore]`d test must run for real in a job that has its
@@ -1639,10 +1643,13 @@ jobs:
         # dumper) run for real in `unit`'s named steps (not this job's subject), so
         # they are filtered out here: libtest counts a test as ignored only when the
         # run's filters select it, and this step's own summary must read 0 ignored.
+        # `scale_check::core_scale` is filtered out for the same reason it is in `unit`:
+        # the nightly's release report, never a pull request's (see `unit` and
+        # scripts/ci-cells.sh).
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
-          cargo test --locked --lib --bins --features "${{ matrix.features }}" -- --skip burst_multi_chunk_scale --skip plan_renderings_formulations 2>&1 \
+          cargo test --locked --lib --bins --features "${{ matrix.features }}" -- --skip burst_multi_chunk_scale --skip plan_renderings_formulations --skip scale_check::core_scale 2>&1 \
             | tee "$LV_TEST_LOGS/features-${{ matrix.features }}.log"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
