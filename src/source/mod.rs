@@ -251,7 +251,7 @@ pub async fn gtid_covers(conn: &mut mysql_async::Conn, saved: &Cursor) -> anyhow
 /// One flavor's set text into the shared interval shape ([`mysql::GtidSet`]): the grammar is
 /// the flavor's (`mysql.rs` and `maria.rs` each own their `parse_gtid_set`), the shape is
 /// shared so the engine's comparisons need no branch.
-pub(crate) fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
+pub fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::parse_gtid_set(text),
         Flavor::MariaDb => maria::parse_gtid_set(text),
@@ -262,7 +262,7 @@ pub(crate) fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
 /// consumed set — the engine's per-committed-transaction call. The grammar is the flavor's;
 /// the cost note lives with each merge (in-place interval merge, allocation only for a
 /// first-time source id). `false` = not this flavor's grammar: the set is left untouched.
-pub(crate) fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool {
+pub fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::merge_gtid(set, gtid),
         Flavor::MariaDb => maria::merge_gtid(set, gtid),
@@ -270,7 +270,7 @@ pub(crate) fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -
 }
 
 /// The consumed set in the flavor's own set grammar — the `[g=…]` text a cursor carries.
-pub(crate) fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
+pub fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::render_set(set),
         Flavor::MariaDb => maria::render_list(set),
@@ -517,7 +517,7 @@ pub(crate) enum Step {
 }
 
 /// Where a server's row-event images put each catalog column, as the binlog
-/// reader's [`crate::binlog::ImageMap`] needs it (issue #7 / C-01).
+/// reader's `binlog::ImageMap` needs it (issue #7 / C-01).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Skip {
     /// Identity: every catalog column is in the image.
@@ -726,7 +726,7 @@ pub struct Undecodable {
 impl Undecodable {
     /// Tags an error of the mapper with what the event was. Called only where an event failed,
     /// never on the hot path; the message of `e` is kept whole in [`Undecodable::detail`].
-    pub(crate) fn tag(
+    pub fn tag(
         e: anyhow::Error,
         kind: String,
         table: Option<String>,

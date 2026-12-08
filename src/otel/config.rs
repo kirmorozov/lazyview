@@ -29,10 +29,23 @@
 //! to say is sayable, and taking the whole YAML language (anchors, aliases, tags, multi-document
 //! streams, tabs) would mean a dependency for syntax this configuration never uses.
 
-use opentelemetry_otlp::Compression;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// What the file may ask the exporter to compress with (`otlp_grpc.compression`).
+///
+/// This is the reader's own type, not `opentelemetry_otlp::Compression`, on purpose: this module is
+/// in the copy set and reads an operator's file, and a file reader that cannot be compiled without
+/// an HTTP/2 transport is a reader no library host can vendor. The two variants are the two this
+/// build sends; `crate::otel`'s exporter maps them onto the SDK's when the `otel-otlp` feature —
+/// and so the transport — is in the build. A file that names anything else is warn-and-none here,
+/// never a rejected start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Gzip,
+    Zstd,
+}
 
 /// The standard declarative-configuration variable (the specification's name;
 /// `OTEL_EXPERIMENTAL_CONFIG_FILE` is deprecated in its favour).
@@ -859,16 +872,50 @@ fn one_entry<'a>(
 /// The gRPC metadata-name rule, `tonic`'s own (`tonic` applies exactly this on insert, so what the
 /// reader accepts is what the exporter can send). A name that fails is warn-and-skip, naming the
 /// header — never its value.
+///
+/// Spelled here rather than called through `tonic` because this reader is in the copy set and must
+/// compile with no transport in the build (the `otel-otlp` feature); `the_metadata_rules_are_the_
+/// transport_s_own` checks the two spellings agree on every pair that matters. The rule is RFC 9110's
+/// `token`: the RFC 7230 special set plus digits and letters, and never empty.
 fn metadata_name_ok(k: &str) -> bool {
-    tonic::metadata::AsciiMetadataKey::from_bytes(k.as_bytes()).is_ok()
+    !k.is_empty()
+        && k.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
-/// The gRPC metadata-value rule, `tonic`'s own (ASCII with no control characters — which excludes
-/// what a `${…}` substitution could bring in from the environment). Checked at read time so a bad
-/// value is one `WARN` here and no panic is reachable at export time; the `WARN` names the header
-/// and never the value, because a header value is a credential.
+/// The gRPC metadata-value rule, `tonic`'s own: `http`'s header-value test, which `AsciiMetadataValue`
+/// runs on insert — HTAB, or any byte from 0x20 up except DEL (0x7F). So the C0 controls are out,
+/// which is what excludes what a `${…}` substitution could bring in from the environment, and the
+/// opaque octets 0x80–0xFF are in, because the transport carries them and the collector decides.
+/// Checked at read time so a bad value is one `WARN` here and no panic is reachable at export time;
+/// the `WARN` names the header and never the value, because a header value is a credential.
+///
+/// The spelling is local for the same reason [`metadata_name_ok`]'s is: this reader is in the copy
+/// set and must compile with no transport in the build (the `otel-otlp` feature). That is only honest
+/// while the two are the same rule, which is what `the_metadata_rules_are_the_transport_s_own` checks
+/// over a corpus that includes both the bytes a file realistically carries and each boundary
+/// (0x08/0x09, 0x1F/0x20, 0x7E/0x7F, 0xFF) — `http`'s own `fn is_valid` is a one-liner, and this is
+/// the place a silent drift between the two would be a `WARN` that lied.
 fn metadata_value_ok(v: &str) -> bool {
-    tonic::metadata::AsciiMetadataValue::try_from(v).is_ok()
+    v.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
 fn headers(

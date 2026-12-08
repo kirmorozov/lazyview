@@ -80,6 +80,7 @@ use opentelemetry::trace::{
     Link, Span as _, SpanContext, SpanKind, Status, TraceContextExt, TracerProvider as _,
 };
 use opentelemetry::{Context, Key, KeyValue};
+#[cfg(feature = "otel-otlp")]
 use opentelemetry_otlp::{WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::resource::TelemetryResourceDetector;
 use opentelemetry_sdk::trace::{
@@ -87,15 +88,34 @@ use opentelemetry_sdk::trace::{
     ShouldSample, Span as SdkSpan, SpanData, SpanExporter, SpanLimits,
 };
 use opentelemetry_sdk::Resource;
+#[cfg(feature = "otel-otlp")]
 use opentelemetry_semantic_conventions::attribute::{DB_SYSTEM_NAME, ERROR_TYPE};
+#[cfg(feature = "otel-otlp")]
 use opentelemetry_semantic_conventions::resource::{SERVICE_NAME, SERVICE_VERSION};
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// The four standard names this module writes, for the build without an OTLP transport (the library
+/// shape, `otel-otlp` off). `opentelemetry-semantic-conventions` is the crate that owns these
+/// spellings and `otel-otlp` is what brings it in; the shared modules still emit the standard names
+/// into the host's provider with the transport out, so the names are spelled here too — and
+/// `the_four_standard_names_are_the_registry_s`, which compiles only in the build that has the
+/// registry, checks the two spellings agree.
+#[cfg(not(feature = "otel-otlp"))]
+use semconv::{DB_SYSTEM_NAME, ERROR_TYPE, SERVICE_NAME, SERVICE_VERSION};
+
+#[cfg(not(feature = "otel-otlp"))]
+mod semconv {
+    pub const DB_SYSTEM_NAME: &str = "db.system.name";
+    pub const ERROR_TYPE: &str = "error.type";
+    pub const SERVICE_NAME: &str = "service.name";
+    pub const SERVICE_VERSION: &str = "service.version";
+}
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use self::config::{Exporter, Plan, Processor, Sampler};
+use self::config::{Exporter, OtlpGrpc, Plan, Processor, Sampler};
 
 /// Span-name suffixes — lazyview's half of the vocabulary and the conformance contract the copy set
 /// ships with. A span's full name is `{scope}.{suffix}`: the suffixes below are fixed by the copy
@@ -606,37 +626,63 @@ fn build_exporters(plan: &Plan) -> Result<Vec<(Built, Processor)>, String> {
 fn build_exporter(exporter: &Exporter) -> Result<Built, String> {
     match exporter {
         Exporter::Console => Ok(Built::Console),
-        Exporter::OtlpGrpc(g) => {
-            // The file's `headers` are *sent*: they become gRPC request metadata here and leave
-            // through the exporter's `with_metadata` (lv-super's ruling of 2026-11-30 — an auth
-            // header to a hosted collector is a normal production need, so this is not a
-            // "fix later"). A pair this transport cannot carry is said once, naming the header
-            // and never its value: header values are credentials.
-            let (metadata, notes) = grpc_metadata(&g.headers);
-            for note in notes {
-                warn_once(&format!("{}: {note}", g.endpoint));
-            }
-            let b = opentelemetry_otlp::SpanExporter::builder()
-                .with_tonic()
-                .with_endpoint(g.endpoint.clone())
-                .with_timeout(g.timeout);
-            let b = match g.compression {
-                Some(c) => b.with_compression(c),
-                None => b,
-            };
-            let b = if metadata.is_empty() {
-                b
-            } else {
-                b.with_metadata(metadata)
-            };
-            b.build().map(|e| Built::Otlp(Box::new(e))).map_err(|e| {
-                format!(
-                    "the OTLP/gRPC exporter for {} cannot be built ({e})",
-                    g.endpoint
-                )
-            })
-        }
+        Exporter::OtlpGrpc(g) => build_otlp_grpc_exporter(g),
     }
+}
+
+/// Builds the OTLP/gRPC exporter — the one thing in this module that needs a transport, and so the
+/// one thing the library shape (`otel-otlp` off) leaves out. A file that asks for it in that build is
+/// refused the way a file that asks for `otlp_http` is: tracing stays off and one `WARN` says why,
+/// the start never fails. The shared modules still span into the SDK's provider either way, which is
+/// the guarantee the copy set's other host is built on — lazy-wire-fire takes this crate without
+/// `service`, and the exporter it copies today comes with `otel-otlp` alone.
+#[cfg(not(feature = "otel-otlp"))]
+fn build_otlp_grpc_exporter(g: &OtlpGrpc) -> Result<Built, String> {
+    let _ = g;
+    Err(
+        "this build has no OTLP/gRPC exporter (the crate's `otel-otlp` feature is off), so the \
+         file's exporter cannot be built"
+            .to_owned(),
+    )
+}
+
+#[cfg(feature = "otel-otlp")]
+fn build_otlp_grpc_exporter(g: &OtlpGrpc) -> Result<Built, String> {
+    // The file's `headers` are *sent*: they become gRPC request metadata here and leave
+    // through the exporter's `with_metadata` (lv-super's ruling of 2026-11-30 — an auth
+    // header to a hosted collector is a normal production need, so this is not a
+    // "fix later"). A pair this transport cannot carry is said once, naming the header
+    // and never its value: header values are credentials.
+    let (metadata, notes) = grpc_metadata(&g.headers);
+    for note in notes {
+        warn_once(&format!("{}: {note}", g.endpoint));
+    }
+    let b = opentelemetry_otlp::SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(g.endpoint.clone())
+        .with_timeout(g.timeout);
+    let b = match g.compression {
+        // The reader's own codec names (src/otel/config.rs) — the file reader has no transport to
+        // borrow them from. `the_reader_s_compression_maps_to_the_exporter_s` pins this mapping.
+        Some(config::Compression::Gzip) => {
+            b.with_compression(opentelemetry_otlp::Compression::Gzip)
+        }
+        Some(config::Compression::Zstd) => {
+            b.with_compression(opentelemetry_otlp::Compression::Zstd)
+        }
+        None => b,
+    };
+    let b = if metadata.is_empty() {
+        b
+    } else {
+        b.with_metadata(metadata)
+    };
+    b.build().map(|e| Built::Otlp(Box::new(e))).map_err(|e| {
+        format!(
+            "the OTLP/gRPC exporter for {} cannot be built ({e})",
+            g.endpoint
+        )
+    })
 }
 
 /// The file's `headers` as gRPC request metadata — the place they become bytes on the wire.
@@ -647,6 +693,7 @@ fn build_exporter(exporter: &Exporter) -> Result<Built, String> {
 /// notes reach `warn_once`'s log line. The config reader applies the same rules at read time, so
 /// the normal path is validated twice and stays panic-free even when a host hands `OtlpGrpc` to
 /// the builder directly, as the embedder's copy may.
+#[cfg(feature = "otel-otlp")]
 fn grpc_metadata(headers: &[(String, String)]) -> (tonic::metadata::MetadataMap, Vec<String>) {
     use tonic::metadata::{AsciiMetadataKey, AsciiMetadataValue, MetadataMap};
     let mut map = MetadataMap::new();
@@ -919,6 +966,7 @@ impl<E: SpanExporter + 'static> SpanExporter for RateLimited<E> {
 enum Built {
     // Boxed: the OTLP exporter is hundreds of bytes and the console one is nothing, and this enum
     // is held by every processor the file names.
+    #[cfg(feature = "otel-otlp")]
     Otlp(Box<opentelemetry_otlp::SpanExporter>),
     Console,
     /// Test-only (#465): the slot the module's tests read where the OTLP exporter sits, so the
@@ -941,6 +989,7 @@ pub(crate) struct ProbeSeen {
 impl SpanExporter for Built {
     async fn export(&self, batch: Vec<SpanData>) -> opentelemetry_sdk::error::OTelSdkResult {
         match self {
+            #[cfg(feature = "otel-otlp")]
             Built::Otlp(e) => e.export(batch).await,
             Built::Console => {
                 for s in &batch {
@@ -972,6 +1021,7 @@ impl SpanExporter for Built {
 
     fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         match self {
+            #[cfg(feature = "otel-otlp")]
             Built::Otlp(e) => e.force_flush(),
             Built::Console => Ok(()),
             #[cfg(test)]
@@ -981,6 +1031,7 @@ impl SpanExporter for Built {
 
     fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         match self {
+            #[cfg(feature = "otel-otlp")]
             Built::Otlp(e) => e.shutdown(),
             Built::Console => Ok(()),
             #[cfg(test)]
@@ -990,8 +1041,14 @@ impl SpanExporter for Built {
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
         match self {
+            #[cfg(feature = "otel-otlp")]
             Built::Otlp(e) => e.shutdown_with_timeout(timeout),
-            Built::Console => Ok(()),
+            // The console exporter writes synchronously, so a timeout is nothing to wait on; taken
+            // by name so one body compiles with the OTLP arm in or out of the build.
+            Built::Console => {
+                let _ = timeout;
+                Ok(())
+            }
             #[cfg(test)]
             Built::Probe(_) => Ok(()),
         }
@@ -1003,8 +1060,13 @@ impl SpanExporter for Built {
     /// spans, not requests, so it has nothing to receive.
     fn set_resource(&mut self, resource: &Resource) {
         match self {
+            #[cfg(feature = "otel-otlp")]
             Built::Otlp(e) => e.set_resource(resource),
-            Built::Console => {}
+            // Nothing to receive it (the doc above): taken by name so one body compiles with the
+            // OTLP arm in or out of the build.
+            Built::Console => {
+                let _ = resource;
+            }
             #[cfg(test)]
             Built::Probe(seen) => {
                 seen.lock().unwrap_or_else(|e| e.into_inner()).resource = Some(resource.clone());
@@ -1358,9 +1420,9 @@ pub(crate) fn with_off<R>(f: impl FnOnce() -> R) -> R {
 /// why [`with_plan`], [`with_telemetry`] and [`with_off`] take it too. A test that holds it may
 /// still call those: the guard is re-entrant on its own thread, because the window in which a
 /// test's name is set has to cover the install that must ignore it.
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 #[must_use = "the lock is what makes the shared environment safe: hold it for the whole window"]
-pub(crate) fn env_lock() -> test_lock::EnvLock {
+pub fn env_lock() -> test_lock::EnvLock {
     test_lock::take()
 }
 
@@ -1419,8 +1481,8 @@ pub(crate) fn last_install() -> Option<Install> {
 /// The one lock of this module's test tree (#456): the process environment and the telemetry
 /// once-cell are both process-global, and libtest runs these tests on parallel threads. Last in the
 /// file because nothing may follow a test module (`clippy::items_after_test_module`).
-#[cfg(test)]
-mod test_lock {
+#[cfg(any(test, feature = "testkit"))]
+pub mod test_lock {
     use std::cell::Cell;
     use std::sync::{Mutex, MutexGuard};
 
@@ -1433,13 +1495,13 @@ mod test_lock {
     }
 
     /// The RAII guard of [`super::env_lock`]: the mutex goes back with the outermost guard.
-    pub(crate) struct EnvLock {
+    pub struct EnvLock {
         /// The mutex itself, held only by the outermost guard of this thread; `None` for a window
         /// nested inside its own test's window.
         guard: Option<MutexGuard<'static, ()>>,
     }
 
-    pub(crate) fn take() -> EnvLock {
+    pub fn take() -> EnvLock {
         let nested = HELD.with(|h| {
             let held = h.get();
             h.set(held + 1);

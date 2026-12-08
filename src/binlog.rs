@@ -70,7 +70,16 @@ pub use crate::source::{
 // loop (MariaDB's preflight probes run through it) and the XA xid formatter (MariaDB's GTID
 // event carries XA ids in the MySQL format, so it lives with the MySQL-family code).
 pub(crate) use self::connect::probe_var_retry;
-pub(crate) use self::stream::{ImageMap, ImageRead};
+/// The image layout itself, as the applier applies it. The library shape's reader hands out
+/// `ImageRead`; a host that holds a rows event's own column ordinals builds the map directly with
+/// [`ImageMap::of`] and reads it back with [`ImageMap::slot_of`] / [`ImageMap::column_of`]. The map
+/// lives in a shared module, so it is `pub` and ungated: lazy-wire-fire's #612 migration builds one
+/// host-side from a rows event's present columns (its `ImageMap::of(&[u16] ordinals)`), and a shared
+/// module must not hang on the `service` feature (lv-super's public-surface ruling, 2026-12-07).
+/// `ImageRead` stays `pub(crate)`: a dependent builds a map from the image it holds, it does not ask
+/// the reader which way to read one.
+pub use self::stream::ImageMap;
+pub(crate) use self::stream::ImageRead;
 // The GTID state a resume reads, exposed to the flavor modules (which interpret it and ask the
 // subset question in `crate::source`); the network edge stays here, the grammar and rule there.
 pub(crate) use self::probe::gtid_state;

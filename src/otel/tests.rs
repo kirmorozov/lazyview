@@ -13,6 +13,31 @@ use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::SpanData;
 use std::sync::{Arc, Condvar, Mutex};
 
+/// The library shape spells the four standard names it writes by hand (`mod semconv` in
+/// `src/otel.rs`), because the crate that owns them is an OTLP-transport dependency. This is the
+/// build that has that crate, so this is where the hand-written spelling is checked against the
+/// registry's — a name that drifts is a span attribute no collector will group.
+#[cfg(feature = "otel-otlp")]
+#[test]
+fn the_four_standard_names_are_the_registry_s() {
+    assert_eq!(
+        opentelemetry_semantic_conventions::attribute::DB_SYSTEM_NAME,
+        "db.system.name"
+    );
+    assert_eq!(
+        opentelemetry_semantic_conventions::attribute::ERROR_TYPE,
+        "error.type"
+    );
+    assert_eq!(
+        opentelemetry_semantic_conventions::resource::SERVICE_NAME,
+        "service.name"
+    );
+    assert_eq!(
+        opentelemetry_semantic_conventions::resource::SERVICE_VERSION,
+        "service.version"
+    );
+}
+
 /// Spans as the SDK produced them, and the resource the provider handed this exporter at build
 /// time: what an OTLP collector would have received.
 #[derive(Clone, Default, Debug)]
@@ -461,6 +486,10 @@ fn a_start_is_never_failed_by_a_telemetry_setup_it_cannot_carry() {
 /// `init` says yes to it, in the same kind of runtime context the engine starts in. The endpoint
 /// points at a closed port — building an exporter never connects, so this proves the read and the
 /// build, and the shutdown afterwards proves a collector that never answers cannot wedge a start.
+/// The exporter this file names is the OTLP one, so this is the `otel-otlp` build's test: without
+/// the transport the same file is refused, which
+/// [`the_build_without_the_transport_refuses_the_file_that_asks_for_it`] asserts.
+#[cfg(feature = "otel-otlp")]
 #[test]
 fn the_starting_file_the_repository_ships_is_accepted() {
     let _g = env_lock();
@@ -486,6 +515,41 @@ fn the_starting_file_the_repository_ships_is_accepted() {
     drop(rt);
     shutdown();
     reset();
+}
+
+/// The other shape's answer to the two tests above: a build with no OTLP transport (`otel-otlp`
+/// off — the shape lazy-wire-fire takes) reads the very file the documentation points operators at
+/// and refuses it the way it already refuses `otlp_http`: one `WARN` that names the feature, no
+/// provider, no exporter, and `init` says `false` without failing the start. Telemetry being off is
+/// not a problem for that host — it keeps the spans the shared modules produce and exports them
+/// with its own exporter — but a build that silently promised an exporter it did not have would be.
+#[cfg(not(feature = "otel-otlp"))]
+#[test]
+fn the_build_without_the_transport_refuses_the_file_that_asks_for_it() {
+    let _g = env_lock();
+    reset();
+    let named = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/otel/testdata/otel-config.example.json");
+    let g = gate(CONFIG_FILE_ENV, named.to_str());
+    assert!(g.file.is_some(), "the shipped file is a gate");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime to build the exporter in");
+    let (on, log) = captured_logs(|| rt.block_on(async { init(&host_with(g.file.as_deref())) }));
+    drop(rt);
+    shutdown();
+    reset();
+    assert!(
+        !on,
+        "no transport in the build, so no exporter and no telemetry"
+    );
+    assert!(!enabled(), "and nothing was installed either");
+    assert!(!initialised(), "or half-installed");
+    assert!(
+        log.contains("otel-otlp"),
+        "the refusal says which feature is missing: {log}"
+    );
 }
 
 // ---------------------------------------------------------------- the seam
@@ -528,6 +592,8 @@ fn captured_logs<R>(run: impl FnOnce() -> R) -> (R, String) {
 /// not sent") it fails on the captured line; with the ruling implemented the silence is the
 /// proof, and the value-never-logged edge is asserted on the same run. The endpoint port is one
 /// no other test names, so the once-per-run WARN cache cannot mask a regression.
+/// Headers become gRPC metadata, so this is the build that has the transport (`otel-otlp`).
+#[cfg(feature = "otel-otlp")]
 #[test]
 fn the_files_headers_are_sent_and_no_value_reaches_the_log() {
     let _g = env_lock();
@@ -567,6 +633,9 @@ fn the_files_headers_are_sent_and_no_value_reaches_the_log() {
 /// The ruling's other half: the metadata the file's `headers` *become*, built through the same
 /// reader `init` runs — a real config file with **two headers**, checked by name and by exact
 /// value. Not a `contains` on a substring, and not an empty map that could pass.
+///
+/// The transport's own builder, so the `otel-otlp` feature is what puts it in the build.
+#[cfg(feature = "otel-otlp")]
 #[test]
 fn the_files_headers_become_grpc_metadata_exactly() {
     let file = write_scratch(
@@ -612,6 +681,9 @@ fn the_files_headers_become_grpc_metadata_exactly() {
 /// of its own, bypassing the reader's validation. `MetadataMap::insert` panics on an invalid name,
 /// and telemetry never panics — so `grpc_metadata` validates and drops with one note per pair,
 /// naming the header and **never** its value.
+///
+/// `grpc_metadata` is the transport's, so this is the `otel-otlp` feature's test.
+#[cfg(feature = "otel-otlp")]
 #[test]
 fn an_unsendable_header_is_dropped_with_one_note_that_never_names_the_value() {
     let (map, notes) = grpc_metadata(&[

@@ -19,9 +19,13 @@ pub(crate) use crate::source::mysql::preflight;
 /// The read endpoint (PR G): Percona takes every MySQL-family answer — the timed
 /// `WAIT_FOR_EXECUTED_GTID_SET` (`gtid_wait_timeout`), the pre-flight (whose Galera arm is what
 /// PXC runs) and the read-session init — through this file (lead decision Q2).
-pub(crate) use crate::source::mysql::{
-    gtid_wait_timeout as gtid_wait, init_read_session, read_preflight,
-};
+pub(crate) use crate::source::mysql::{init_read_session, read_preflight};
+
+/// The timed wait is the one answer of the three the library shape has no caller for: it is the
+/// engine's read loop that waits on a GTID (`src/engine/read.rs`), so with `service` off there is
+/// nothing here to forward it to.
+#[cfg(feature = "service")]
+pub(crate) use crate::source::mysql::gtid_wait_timeout as gtid_wait;
 
 /// Whether a server whose `VERSION()` looks like MySQL's is in fact Percona: its `VERSION()`
 /// carries no product name (`8.4.11-11`), so `@@GLOBAL.version_comment`
