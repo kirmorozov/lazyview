@@ -4474,11 +4474,13 @@ const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 /// to the cut target fails, which is the round whose keys the shed then reports). Far above
 /// [`LAG_PROOF_BUDGET`]'s eight keys on purpose: the shed has to report a set that passed the
 /// bound it was dropped for, and not the two keys a trickle happened to have in flight (#636).
-const LAG_BULK_ROWS: usize = 2_000;
-
-/// The rows per statement [`items_txn`] emits, and the unit the shed's floor is priced in: a
-/// quarter of one statement's keys is already `LAG_BULK_CHUNK / 4` integer unit keys.
-const LAG_BULK_CHUNK: usize = 200;
+///
+/// Kept small on purpose too: this is one transaction, and a transaction big enough to make the
+/// writes to the HEALTHY targets outlive `LAZYVIEW_TARGET_TIMEOUT_MS` (measured with 2000 rows per
+/// table: `writing to target source: timed out after 2s`, four of them) stops being a debt and
+/// becomes a round of abandoned writes — a different scenario's subject, and one this suite does
+/// not need to prove twice. 200 rows are 200 unit keys = 3200 B at the engine's own estimate.
+const LAG_BULK_ROWS: usize = 200;
 
 /// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
 /// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), deduplicated per
@@ -5223,10 +5225,10 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     toxi.arm(&p1, &Toxic::reset_peer(300).on(Dir::Upstream).named("drop"))
         .await?;
     // The debt, in one known bulk behind the cut: [`LAG_BULK_ROWS`] `items` rows (each its own
-    // unit key of `w_items_direct`, each its own joined row of `w_item_entity_grp`), the same
-    // number of `links` rows for `w_hop_partners`. Every statement is one transaction of
-    // hundreds of DISTINCT keys, so the key set a behind target is left owing passed the bound
-    // it was dropped for many times over, in the round that failed and not by accumulation.
+    // unit key of `w_items_direct`, each its own joined row of `w_item_entity_grp`) and the same
+    // number of `links` rows for `w_hop_partners`, in ONE transaction. A transaction's rows are
+    // one flush round, so the key set the behind target is left owing is the bulk's — the round
+    // that failed priced it, not whatever the writers were accruing at the moment of the cut.
     let (mut stmts, _) = items_txn(&ids, LAG_BULK_ROWS);
     let entities = ids.seed_entities.max(2);
     let from = SoakIds::reserve(&ids.link_seq, LAG_BULK_ROWS as i64);
@@ -5282,13 +5284,12 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         })
         .sum();
     ensure!(
-        freed >= LAG_BULK_CHUNK as u64 / 4 * LAG_PROOF_BUDGET,
-        "{tag}: the drop freed {freed} B — under a quarter of ONE bulk statement's keys. The cut \
-         was armed on an idle source and {LAG_BULK_ROWS} rows of DISTINCT keys per table were \
-         written behind it in {LAG_BULK_CHUNK}-row statements, so the round whose write failed \
-         owed the target hundreds of keys per view: a shed this small means the arm was asked \
-         about an entry the bulk never fed (the fault did not land, or the debt was taken by \
-         traffic other than this scenario's bulk)"
+        freed >= LAG_BULK_ROWS as u64 / 4 * LAG_PROOF_BUDGET,
+        "{tag}: the drop freed {freed} B — under a quarter of the bulk's keys. The cut was armed \
+         on an idle source and {LAG_BULK_ROWS} rows of DISTINCT keys per table were written behind \
+         it in one transaction, so the round whose write failed owed the target that many keys per \
+         view: a shed this small means the arm was asked about an entry the bulk never fed (the \
+         fault did not land, or the debt was taken by traffic other than this scenario's bulk)"
     );
     ctx.log(format!(
         "{tag}: t1 dropped at once past neither bound — {} key set(s) shed, {freed} B freed, \
