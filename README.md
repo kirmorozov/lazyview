@@ -196,7 +196,10 @@ https://github.com/kirmorozov/lazyview/issues?q=is:issue%20is:open%20label:%22kn
 
 ## Documentation
 
-* Test coverage: 90.6 % of production lines (2026-11-05, commit 21c950a; how it is measured: docs/development.md "Coverage").
+* Test coverage: 90.6 % of production lines (2026-11-05, commit 21c950a), re-measured nightly by
+  the advisory `.github/workflows/coverage.yml` — its `coverage-report` artifact carries the three
+  numbers of each run: integration-only, unit-only, combined (how it is measured:
+  docs/development.md "Coverage").
 * [Server setup](docs/server-setup.md): binlog settings per server, RDS and Aurora, user and grants,
   the PostgreSQL target.
 * [Configuration](docs/configuration.md): every environment variable, TLS.
