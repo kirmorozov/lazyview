@@ -1804,6 +1804,265 @@ fn chaos_src_blackhole_mid_loop_read() {
     });
 }
 
+/// #639: the off-loop catch-up's round trips on its source session run while the source answers,
+/// and no longer. #601 moved the apply of the changes a build buffered to a task of its own, with a
+/// session of its own on the query role (`catchup::BufferedCtx`). Its lookups and its position read
+/// went to the server on that raw connection with nothing on the client side to bound them, so a
+/// source that went silent under one left the catch-up waiting for as long as the silence lasted.
+/// The binlog loop went on (the task is off it), and the version never caught up and never
+/// reported.
+///
+/// The statement is the catch-up's lookup of `w_cu_silent`: the view groups orders by the NAME of
+/// their customer, so a moved order names its units through `customers`, a table the changed row
+/// is not in, which is a statement on the source. It is put in flight deterministically, with gates
+/// the server and the engine keep:
+///
+/// 1. The view's build is held on the test's lock of `customers` (`LOCK TABLES customers WRITE`:
+///    its layout probe opens the table), so the order the test moves meanwhile is buffered for the
+///    version. A row of `b_side`, a live view's table, committed after the move, is the witness
+///    that the loop read past the move before the lock is let go: the move is in the buffer the
+///    build hands to the catch-up.
+/// 2. The catch-up stands at its park (`LAZYVIEW_TEST_CATCHUP_PARK`), its source session open. The
+///    test locks `customers` again and lets the catch-up go: its lookup parks on the lock, which the
+///    test waits for in `information_schema.PROCESSLIST`.
+/// 3. The query role's link goes silent in both directions, and the arm is read back. The test
+///    checks again that the lookup is still parked, and only then releases the lock. The server
+///    answers, and the answer never reaches lazyview.
+///
+/// The silence is a `latency` toxic that outlasts every wait the test takes while it is armed (the
+/// reason it is not the `timeout` toxic: see [`src_blackhole_mid_build_read`]).
+///
+/// The catch-up must give up on its silent source, and its report must reach the engine, which
+/// names the silence once for the view. Once the source answers again, the retry must build the
+/// view and serve it, and both views must be exact at convergence.
+async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_cu_silent";
+    const WITNESS: &str = "w_cu_bside";
+    // The catch-up's own failure, as the engine words it (`catchup::buffered_task`).
+    const CATCHUP_FAILED: &str = "applying the changes buffered during the build";
+    let tag = "chaos_bhcu";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let mut c = db.conn().await?;
+    exec_all(
+        &mut c,
+        &[
+            "CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(30) NOT NULL)",
+            "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT NOT NULL, \
+             status VARCHAR(10) NOT NULL)",
+            "CREATE TABLE b_side (id INT PRIMARY KEY, v INT NOT NULL)",
+            "INSERT INTO customers VALUES (1, 'ann'), (2, 'bob'), (3, 'cid')",
+            "INSERT INTO orders VALUES (10, 1, 'new'), (11, 1, 'paid'), (12, 2, 'new'), \
+             (13, 3, 'paid')",
+            "INSERT INTO b_side VALUES (1, 1), (2, 2)",
+        ],
+    )
+    .await?;
+    let witness =
+        ViewSpec::new(WITNESS, Kind::Incremental, "SELECT id, v FROM b_side").with_targets("t1");
+    let view = ViewSpec::new(
+        VIEW,
+        Kind::Incremental,
+        "SELECT c.name, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id \
+         GROUP BY c.name",
+    )
+    .with_targets("t1");
+    let p = toxi
+        .proxy(&db.name, "query", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_QUERY_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    // The liveness probe's period (#379): a silent source is found within one period plus the
+    // engine's connect bound.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    // The catch-up runs off the loop under the supervisor only (#601), whatever a CI leg sets.
+    ov.push(("LAZYVIEW_SUPERVISOR".into(), "adaptive".into()));
+    ov.push(("LAZYVIEW_TEST_CATCHUP_PARK".into(), VIEW.into()));
+    let (mut eng, _) =
+        start_with_views(ctx, &db, std::slice::from_ref(&witness), &ov_refs(&ov)).await?;
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let tc = tokio::sync::Mutex::new(t1.conn().await?);
+    // A statement of the engine parked on the test's lock of `customers`: the build's layout probe
+    // (`CREATE OR REPLACE VIEW … AS SELECT …`) or the catch-up's lookup (`SELECT …`).
+    let parked_sql = |verb: &str| {
+        format!(
+            "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+             WHERE p.`ID` <> CONNECTION_ID() AND p.`DB` = {} AND p.`INFO` LIKE '{verb}%' \
+               AND p.`INFO` LIKE '%customers%' AND p.`STATE` LIKE '%metadata lock%'",
+            q(&db.name),
+        )
+    };
+    let (probe_sql, lookup_sql) = (parked_sql("CREATE"), parked_sql("SELECT"));
+    let probe_parked = || {
+        let (poll, sql) = (&poll, &probe_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let lookup_parked = || {
+        let (poll, sql) = (&poll, &lookup_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let sessions = || {
+        let poll = &poll;
+        let sql = "SELECT `DB`, `COMMAND`, `STATE`, LEFT(`INFO`, 80) \
+                   FROM information_schema.`PROCESSLIST` WHERE `ID` <> CONNECTION_ID() \
+                   AND `COMMAND` <> 'Sleep'";
+        async move { rows(&mut *poll.lock().await, sql).await }
+    };
+    // Gate 1: the build of the view stands on the lock while the order moves.
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "LOCK TABLES customers WRITE").await?;
+    add_views(&mut c, std::slice::from_ref(&view)).await?;
+    if let Err(e) = wait_until(
+        "the view's build to park on the test's lock of customers",
+        FAULT_BUDGET,
+        probe_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    exec(&mut c, "UPDATE orders SET customer_id = 2 WHERE id = 10").await?;
+    exec(&mut c, "INSERT INTO b_side VALUES (3, 3)").await?;
+    let witness_sql = format!("SELECT COUNT(*) FROM {} WHERE id = 3", ident(WITNESS));
+    wait_until(
+        "the live view to take the row committed after the move (the loop read past the move, so \
+         the build's buffer holds it)",
+        FAULT_BUDGET,
+        || {
+            let (tc, sql) = (&tc, &witness_sql);
+            async move { Ok(scalar_i64(&mut *tc.lock().await, sql).await? == 1) }
+        },
+    )
+    .await?;
+    exec(&mut gate, "UNLOCK TABLES").await?;
+    eng.wait_log_line(
+        "the catch-up stands parked inside its lookup phase",
+        t_catchup(),
+    )
+    .await?;
+    // Gate 2: the catch-up's lookup stands on the lock.
+    exec(&mut gate, "LOCK TABLES customers WRITE").await?;
+    eng.release_catchup_park()?;
+    if let Err(e) = wait_until(
+        "the catch-up's lookup to park on the test's lock of customers",
+        FAULT_BUDGET,
+        lookup_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    // Longer than every wait the test takes while it is armed, so the silence never ends on its
+    // own: the test ends it.
+    let hole = 2 * FAULT_BUDGET.as_millis() as u64;
+    for (name, dir) in [("hole_up", Dir::Upstream), ("hole_down", Dir::Downstream)] {
+        toxi.arm(&p, &Toxic::latency(hole, 0, dir).named(name))
+            .await?;
+    }
+    ensure!(
+        lookup_parked().await?,
+        "{tag}: the catch-up's lookup left the lock of customers before the silence was read \
+         back, so this run proves nothing"
+    );
+    exec(&mut gate, "UNLOCK TABLES").await?;
+    gate.disconnect().await.ok();
+    let log = eng.log_path.clone();
+    let gave_up = || {
+        let log = &log;
+        async move {
+            Ok(std::fs::read_to_string(log)?
+                .lines()
+                .any(|l| l.contains(VIEW) && l.contains(CATCHUP_FAILED)))
+        }
+    };
+    if let Err(e) = wait_until(
+        "the catch-up to give up on its silent source (its failure, reported for the view)",
+        FAULT_BUDGET,
+        gave_up,
+    )
+    .await
+    {
+        // Red on #601's code: the catch-up still waits for the answer the silence holds, while the
+        // binlog loop beats on.
+        let beat = eng.metrics.gauges.heartbeat_unix.load(Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        return Err(e.context(format!(
+            "{tag}: the binlog loop last beat {}s ago; state rows of the view: {:?}; sessions: \
+             {:?}",
+            now.saturating_sub(beat),
+            view_state(&mut c, VIEW).await?,
+            sessions().await?
+        )));
+    }
+    let text = std::fs::read_to_string(&log)?;
+    let failed: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(VIEW) && l.contains(CATCHUP_FAILED))
+        .collect();
+    ensure!(
+        failed.iter().all(|l| l.contains("stopped answering")),
+        "{tag}: the catch-up failed, but not on its silent source: {failed:?}"
+    );
+    ctx.log(format!(
+        "the catch-up gave up on its silent source: {}",
+        failed[0]
+    ));
+    for name in ["hole_up", "hole_down"] {
+        toxi.remove_toxic(&p, name).await?;
+    }
+    wait_ready_tolerant(&mut c, &mut eng, &[VIEW, WITNESS], t_ready()).await?;
+    exec_all(
+        &mut c,
+        &[
+            "UPDATE orders SET customer_id = 3 WHERE id = 11",
+            "INSERT INTO orders VALUES (14, 1, 'late')",
+            "INSERT INTO b_side VALUES (4, 4)",
+        ],
+    )
+    .await?;
+    let tmysql = tmap(&t1);
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &[witness, view],
+        "final, the source answering again",
+    )
+    .await?;
+    // One failed catch-up for one silence: the retry that served the view caught up on its own.
+    let failed = std::fs::read_to_string(&log)?
+        .lines()
+        .filter(|l| l.contains(VIEW) && l.contains(CATCHUP_FAILED))
+        .count();
+    ensure!(
+        failed == 1,
+        "{tag}: {failed} failed catch-ups of the view, one silence"
+    );
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_src_blackhole_mid_catchup_read() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhcu", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        src_blackhole_mid_catchup_read(&ctx, &toxi).await
+    });
+}
+
 /// #549: the binlog loop's round trips on its metadata role (`Engine::meta`: the position saves,
 /// the state rows, the definitions reads) run while the metadata endpoint answers, and no longer.
 /// Before #549 nothing bounded them on the client side after the connect, so a metadata endpoint
