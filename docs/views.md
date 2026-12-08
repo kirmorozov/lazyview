@@ -536,6 +536,19 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   needs its rows: the engine logs `build failed: the source read stopped after N row(s): the peer
   stopped answering …` at WARN, the view's row reads `error` with that reason, and the build is
   retried with backoff once the source answers again.
+* The catch-up after a build follows the same rule. It applies the changes buffered while the build
+  ran on a source connection of its own, and while one of its round trips there waits — a lookup
+  that names the units those changes moved, or the position read that closes them — the engine
+  opens a connection of its own to the source every `LAZYVIEW_TARGET_TIMEOUT_MS`; one that gets
+  through the 10 s connect bound means the source is only busy and the read runs on. A source that
+  answers nothing fails that catch-up. The binlog loop takes its report in once the source answers
+  again (the flush that reads it checks visibility on the source first), and then the catch-up
+  fails the way any failed catch-up does: the engine logs ``applying the changes buffered during
+  the build of `<view>`: … the peer stopped answering while a long statement ran …`` at ERROR, the
+  view's row reads `error` with that reason, and the version that never served is built again with
+  backoff; that build reads the changes the catch-up held from the source, so none is lost. Nothing
+  else is failed for it: the loop's own source connection is not replaced, and the other views are
+  not touched.
 * The engine's own work on the source follows the same rule. While one of the binlog loop's round
   trips to the source waits — a flush's reads and its visibility fence, the catalog and position
   reads of a re-plan, the loop's 30 s `DO 1` ping, the start checks, the resume seed — the engine

@@ -129,8 +129,16 @@
   needs it: the first materialized read of a lookup that asks that target — the lineage, presence and
   cascade-name reads, the ones that resolve units from the view's own rows (`presence_lookups`,
   `name_lookups` and `lineage_lookup`, `src/engine/read.rs:612-700`) — or the job's own dial, when no
-  read asked it (`dial`, `src/engine/catchup.rs:612`). The engine's own read dials on demand the same
-  way (`Engine::read_materialized`, `src/engine/read.rs:258`). A target that does not answer one of
+  read asked it (`dial`, `src/engine/catchup.rs:612`). Its source session is a `SourceConn`, the
+  type of the engine's own query and metadata connections (`src/engine/connect.rs`), so each of its
+  round trips — the lookups' statements and the position read (`BufferedCtx::sq`,
+  `BufferedCtx::current_position`, `src/engine/catchup.rs`) — runs under the one liveness rule:
+  while the source answers a connect of its own every `LAZYVIEW_TARGET_TIMEOUT_MS`. A silence ends
+  the run with a timeout, and its report takes the existing arm of a failed catch-up
+  (`finish_next`, `src/engine/build.rs`): a timeout is not `is_transient`, so it heals none of the
+  engine's own connections, the buffer is merged back and the version rebuilds on the replan
+  backoff — no second retry policy (#639). The engine's own read dials on demand the same way
+  (`Engine::read_materialized`, `src/engine/read.rs:258`). A target that does not answer one of
   the run's reads is not asked again by that run's lookups — the next target holds the same rows of
   the shadow — but the job dials it too, and a target that does not answer there either is one the
   run failed on: the round that reads the report takes that target down, its state row carries the
