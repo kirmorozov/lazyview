@@ -657,6 +657,10 @@ impl Engine {
         // The one total every byte budget was derived from, and where it came from (the line an
         // operator reads when comparing the container's limit with the buffers, review N-06).
         info!("{}", cfg.mem.summary());
+        // The cascade cache's byte budget travels with the other budgets resolved once here
+        // (R-01, budget PR M4): the counter and stop-keep at the put/child/parent call sites of
+        // `crate::accumulate` read it as one relaxed load per keep, never resolve anything.
+        crate::accumulate::set_cascade_budget(cfg.mem.cascade_hold_bytes as u64);
         let mut dedup = crate::exec::Dedup::new(
             zero.clone(),
             cfg.batch_max_keys.max(1),
@@ -697,6 +701,16 @@ impl Engine {
             target_bytes: cfg.mem.lag_target_bytes,
             hold_max: cfg.lag_hold_max,
         });
+        // Every engine carries the budget it was configured with, and this is the only place an
+        // engine is built: `Engine` is private to this module with one construction site (below),
+        // `Engine::start` is `pub(super)` with one caller (`run`), so no path reaches an `Engine`
+        // without the `set_cascade_budget` above having run. Pinned here because the alternative is
+        // silent — `CASCADE_BUDGET` starts at 0, which means the bound is off.
+        debug_assert_eq!(
+            crate::accumulate::cascade_budget(),
+            cfg.mem.cascade_hold_bytes as u64,
+            "the cascade cache's byte budget is resolved where the engine is built"
+        );
         // Detached: the task ends when the engine, owner of its only sender, is dropped.
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
@@ -1659,7 +1673,11 @@ impl Engine {
         // reader's own snapshot coordinates name its relaying log, never the writer's stream,
         // so under the read split the position is read on the writer connection.
         self.read_barrier().await?;
-        let mut cache = self.src.run(async |c| seed_cache(c, plan).await).await?;
+        let mut seed_gap = Vec::new();
+        let mut cache = self
+            .src
+            .run(async |c| seed_cache(c, plan, &mut seed_gap).await)
+            .await?;
         cache.gap_until = Some(match &mut self.read_role {
             Some(rr) => {
                 rr.ctrl
@@ -1817,6 +1835,19 @@ impl Engine {
             table_heads: HashMap::new(),
         });
         self.slots[idx].sync_declared_keys();
+        // The seed read above enforced the cascade cache's byte budget (R-01, budget PR M4):
+        // account the resumed version's cache with the one walk and latch the gap on every route
+        // the seed had to skip (warned once per route by the note).
+        if let Some(l) = self.slots[idx].live.as_mut() {
+            l.dirty
+                .cache_bytes
+                .set(crate::accumulate::cache_bytes(&l.dirty.cache));
+            for (ci, &skipped) in seed_gap.iter().enumerate() {
+                if skipped {
+                    crate::accumulate::note_cascade_over_budget(&mut l.dirty, ci);
+                }
+            }
+        }
         Ok(rest)
     }
 }
