@@ -3477,6 +3477,21 @@ mod tests {
         f
     }
 
+    /// A diff's two delete categories, each sorted across all its groups: the keys it deletes by
+    /// row key (`delete_keys`, one statement per key chunk) and the keys it deletes as vanished
+    /// (`delete_vanished`, one statement per exact value). They render different SQL, so a table
+    /// that gets main's diff must get each of these lists, not only their union.
+    fn by_category(d: &Diff) -> (Vec<Key>, Vec<Key>) {
+        let mut g: (Vec<Key>, Vec<Key>) = Default::default();
+        for s in d.groups() {
+            g.0.extend(s.delete_keys.iter().cloned());
+            g.1.extend(s.delete_vanished.iter().cloned());
+        }
+        g.0.sort();
+        g.1.sort();
+        g
+    }
+
     fn unique(name: &str, pos: &[usize]) -> Vec<UniqueCols> {
         vec![UniqueCols {
             name: name.into(),
@@ -3489,9 +3504,9 @@ mod tests {
     /// table holds once, without a NULL, stay upserts; every other row (a new key, a key with a
     /// NULL, a key held twice: the table does not hold it when the row is written) is a plain
     /// INSERT of the MySQL family, or, re-keyed within its unit while it keeps a unique value, a
-    /// move of its old row (#650). The rows written, the keys deleted and the counts are main's.
-    /// And a table without one gets main's diff exactly: no plain INSERT, no move, one group, so
-    /// the writers send main's statements.
+    /// move of its old row (#650). The rows written, each delete category and the counts are
+    /// main's. And a table without one gets main's diff exactly: no plain INSERT, no move, one
+    /// group, so the writers send main's statements.
     #[test]
     fn a_declared_unique_takes_only_new_keys_off_the_upsert() {
         let mut l = layout(
@@ -3583,14 +3598,27 @@ mod tests {
             );
             let (ups, ins, mvs, gone) = flat(&d);
             assert_eq!((&ups, &ins, &mvs), (&upserts, &plain, &moves));
+            let moved = !mvs.is_empty();
             let mut all = [ups, ins, mvs.into_iter().map(|m| m.row).collect()].concat();
             all.sort_by_key(|r| format!("{r:?}"));
             let mut want = main.inserts.clone();
             want.sort_by_key(|r| format!("{r:?}"));
             assert_eq!(all, want, "the same rows are written");
-            let mut main_gone = [main.delete_keys.clone(), main.delete_vanished.clone()].concat();
-            main_gone.sort();
-            assert_eq!(gone, main_gone, "the same keys are deleted");
+            // The two delete categories render different SQL (`delete_keys` deletes a key,
+            // `delete_vanished` an exact value), so the table with no declaration is compared
+            // category by category, as before #650: its diff must be main's, not only its union.
+            // The declared UNIQUE is compared by its union, because a move is the one case where
+            // the planner legitimately differs: it renames the old row instead of deleting it, so
+            // the moved-away key stands in `moves` (pinned above) and in neither delete category,
+            // where standing in both would delete the row twice.
+            if moved {
+                let mut main_gone =
+                    [main.delete_keys.clone(), main.delete_vanished.clone()].concat();
+                main_gone.sort();
+                assert_eq!(gone, main_gone, "the same keys are deleted");
+            } else {
+                assert_eq!(by_category(&d), by_category(&main), "main's deletes");
+            }
             assert_eq!(d.changed, main.changed);
             assert_eq!(
                 (d.deleted_rows, d.updated_rows, d.unchanged_rows),
