@@ -1503,7 +1503,12 @@ fn image_maps_by_layout() {
 }
 
 /// The map of one width, or a failure naming what was expected of it.
-fn mapped(t: &Tracker, table: &crate::catalog::TableRef, width: usize, why: &str) -> ImageMap {
+fn mapped(
+    t: &Tracker,
+    table: &crate::catalog::TableRef,
+    width: usize,
+    why: &str,
+) -> crate::binlog::stream::ImageMap {
     use crate::binlog::ImageRead;
     match t.image_map(table, width) {
         ImageRead::Mapped(m) => m,
@@ -1689,5 +1694,112 @@ fn image_maps_of_an_unreconcilable_table_are_poisoned() {
     assert!(
         matches!(t.image_map(&key(), 4), ImageRead::Positional),
         "no entry: the identity path"
+    );
+}
+
+// ---- the `testkit` seam (the `testkit` feature): a map and an image built without a server ----
+
+/// The seam lazy-wire-fire's row tests build on (its issue #612): [`ColumnMap::for_test_table`]
+/// makes the map
+/// of a table this test invents, [`ImageColumns::from_ordinals`] makes the image of a rows event
+/// whose present columns the caller says by hand, and the two are the only way a crate outside this
+/// one gets a [`DecodedRows`] with `Some` images at all (`ColumnMap::new` and `ImageColumns::new` are
+/// private, and they stay private: the engine's maps come from the server).
+///
+/// The names matter as much as the ordinals here: they arrive through the TABLE_MAP's own
+/// `COLUMN_NAME` field, so a map built this way resolves a value through the same code a live table
+/// map does — `binlog_row_metadata=FULL` on the server, a hand-written field here.
+#[test]
+fn a_test_table_map_and_a_short_image_round_trip_their_ordinals() {
+    let map = ColumnMap::for_test_table(9, "shop", "items", &["id", "gen", "name"]).unwrap();
+    assert_eq!(map.len(), 3);
+    assert!(!map.is_empty());
+    assert_eq!(
+        map.name(1),
+        Some("gen"),
+        "the name the COLUMN_NAME field carries"
+    );
+    assert_eq!(map.name(3), None, "past the last column names nothing");
+    assert_eq!(map.table_map().table_name(), "items");
+    assert_eq!(map.table_map().table_id(), 9);
+    assert_eq!(
+        map.column_type(0),
+        Some(mysql_async::consts::ColumnType::MYSQL_TYPE_LONG),
+        "one type for every column of a table built by hand"
+    );
+
+    // A short after image, the shape lazyview #7 is about: the server left the generated column out
+    // of it, so the image's value 1 is the table's column 2 — and only the ordinals say that.
+    let after = ImageColumns::from_ordinals(&map, [0, 2]).unwrap();
+    assert_eq!(after.ordinals(), [0, 2], "as they went in");
+    assert_eq!(
+        after.ordinal(1),
+        Some(2),
+        "the image's second value is column 2"
+    );
+    assert_eq!(after.name(1), Some("name"), "through the map, by ordinal");
+    assert_eq!(after.name(2), None, "there is no third value");
+    assert_eq!(after.len(), 2);
+    assert!(!after.is_empty());
+    assert!(!after.is_full(), "two of three columns is a short image");
+    assert_eq!(
+        after.map().len(),
+        3,
+        "the image carries the map it belongs to"
+    );
+
+    // The full image is the other arm of `ImageColumns::new`, and it is recognised here too: the
+    // map's own shared `0..len`, not a copy of it.
+    let full = ImageColumns::from_ordinals(&map, 0..3).unwrap();
+    assert!(full.is_full());
+    assert_eq!(full.ordinals(), [0, 1, 2]);
+    assert_eq!(full.name(0), Some("id"));
+
+    // And an image of no values at all: an event that carries nothing, which is not the same
+    // statement as one that carries none of them.
+    let none = ImageColumns::from_ordinals(&map, []).unwrap();
+    assert!(none.is_empty());
+    assert_eq!(none.ordinal(0), None);
+}
+
+/// The refusals, which are the reason to hand-build an image rather than hand-build a `Vec<usize>`:
+/// an ordinal out of the table, or two values for one column, is the image that reads a value as
+/// another column — the exact failure [`ImageColumns`] exists to make impossible.
+#[test]
+fn a_test_image_refuses_the_ordinals_of_a_different_table() {
+    let map = ColumnMap::for_test_table(9, "shop", "items", &["id", "gen", "name"]).unwrap();
+    let why = |o: &[usize]| {
+        ImageColumns::from_ordinals(&map, o.to_vec())
+            .expect_err("refused")
+            .to_string()
+    };
+    let over = why(&[0, 3]);
+    assert!(
+        over.contains("3-column table") && over.contains("column 3"),
+        "{over}"
+    );
+    let back = why(&[2, 0]);
+    assert!(back.contains("ascend"), "{back}");
+    let twice = why(&[1, 1]);
+    assert!(twice.contains("ascend"), "{twice}");
+
+    // The map's own limits are the TABLE_MAP's: no columns is no table, and a name is one length
+    // byte long. A wide table is no limit — the count and the field's size travel as packed
+    // integers, so 300 columns build, read back, and make a full image.
+    assert!(ColumnMap::for_test_table(9, "shop", "items", &[]).is_err());
+    let long = "x".repeat(251);
+    assert!(ColumnMap::for_test_table(9, "shop", "items", &[long.as_str()]).is_err());
+    assert!(ColumnMap::for_test_table(9, "shop", long.as_str(), &["a"]).is_err());
+    let wide: Vec<String> = (0..300).map(|i| format!("c{i}")).collect();
+    let wide: Vec<&str> = wide.iter().map(String::as_str).collect();
+    let wide = ColumnMap::for_test_table(9, "shop", "wide", &wide).unwrap();
+    assert_eq!(wide.len(), 300);
+    assert_eq!(wide.name(299), Some("c299"), "past what one byte counts to");
+    assert_eq!(wide.name(0), Some("c0"));
+    assert!(
+        ImageColumns::from_ordinals(&wide, 0..300)
+            .unwrap()
+            .is_full(),
+        "and the full image of a wide table is still the map's own run"
     );
 }

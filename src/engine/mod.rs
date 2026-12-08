@@ -45,6 +45,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn, Level};
 
 mod build;
+mod catchup;
 mod connect;
 mod fence;
 mod flush;
@@ -326,11 +327,47 @@ struct Next {
     routine: bool,
     /// The swap runs in the background (`task`); the live version pauses until it is done.
     swapping: bool,
+    /// The changes buffered during the build are applied off the binlog loop (N-03): the
+    /// buffer, the lookback and the layout are with the task, `task` is its handle, and new
+    /// events keep arriving in `dirty` for the live version to owe at the swap. The version
+    /// goes live only when the apply reports and `finish_next` completes it. While this is
+    /// set the slot is parked exactly as it is for a swap: the live version keeps serving and
+    /// keeps buffering, and nothing else of the slot runs.
+    buffering: bool,
+    /// What the second round of `finish_next` needs back to finish the version: set with
+    /// `buffering`, taken by that round.
+    catch: Option<Catch>,
     /// When a round first saw this version's task over without its report (see
     /// [`Engine::lost_build_report`]). `None` while the report is still owed in good faith.
     lost: Option<Instant>,
     /// As [`Version::catalog_head`], for its plan.
     catalog_head: Option<Position>,
+}
+
+impl Next {
+    /// Whether an off-loop task owns this version: its swap is being renamed (`swapping`, N-02)
+    /// or the changes it buffered during its build are being applied (N-03). Either way the
+    /// slot waits, the live version keeps serving and buffering what arrives, and no other work
+    /// of the slot starts: one rule for both phases is what keeps a version's two background
+    /// steps from overlapping with anything that reads the version's buffer or its tables.
+    fn parked(&self) -> bool {
+        self.swapping || self.buffering
+    }
+}
+
+/// What the engine leaves behind while the catch-up task of a new version runs (N-03), so the
+/// round that reads its report can go on with the swap: the layout the shadow table was built
+/// with (the rename is described by it, and the report of the apply does not carry it), the
+/// first error of the build's target failures, for the message of a version that ends up with
+/// nothing to swap in, and the position of the buffer the task holds.
+struct Catch {
+    layout: Layout,
+    first_err: Option<String>,
+    /// The position of the oldest change in the buffer the task was handed: it travels with
+    /// that buffer, and comes back with the part of it the run did not apply (`Buffered::rest`).
+    /// `Next::since` meanwhile is the position of what arrives for the version while the task
+    /// runs, so neither can hide the other.
+    since: Option<Position>,
 }
 
 struct Slot {
@@ -775,12 +812,30 @@ struct Built {
     cache: cascade::Cache,
     /// `(target, declaration)` the shadow tables refused (#278): the build goes on without them.
     refused: Vec<(String, target::decls::Refusal)>,
+    /// Some: this report is the catch-up task's (N-03), not a build's. The other fields carry
+    /// no meaning then (the task reports through `buffered` alone).
+    buffered: Option<Box<Buffered>>,
     /// The **hand-made** indexes (kind 3) each swapped target's old table was holding, as far as
     /// they can be re-created ([`target::decls::HandMade`]). The MySQL family already created them on
     /// the shadow table and the online pass finds them there; PostgreSQL cannot, so its online pass
     /// creates them after the swap from this list. Kept in memory only, and dropped by the pass that
     /// creates them — an index the operator deletes after the rebuild stays deleted.
     carry: Vec<(String, Vec<target::decls::HandMade>)>,
+}
+
+/// What the off-loop catch-up of the changes buffered during a build (N-03) brings back:
+/// the targets its run failed on, the buffer it did not apply (empty on success — it is
+/// merged back before a failed version rebuilds, so a catch-up drops nothing), its lookback
+/// (handed to the live version at the swap, as `Next::recent` always was), what its own
+/// statements cost (see [`crate::stats::Work`]: a task counts only its own queries, never a
+/// delta of an engine-wide counter it shares with the loop and with the other tasks), and the
+/// error that failed the whole apply, if one did.
+struct Buffered {
+    failed: Vec<(String, anyhow::Error)>,
+    rest: ViewDirty,
+    recent: Lookback,
+    work: crate::stats::Work,
+    err: Option<anyhow::Error>,
 }
 
 /// Why a build runs: what it does to the unchanged live version, and how it is counted. The reason
@@ -1127,6 +1182,11 @@ struct Engine {
     /// Cleared by the save that passes it ([`Self::persist_position`]); `None` on a fresh start
     /// and a rebuild, where no table is resumed.
     replay_until: Option<Position>,
+    /// The catch-up faults the tests still owe themselves, each spent by the first catch-up of the
+    /// view it names ([`crate::engine::catchup::CatchupHooks`]). On the engine, not read from
+    /// `Config` at each handoff, so that the rebuild a failed catch-up earns cannot fire the same
+    /// fault again and leave the view in a loop that never serves.
+    catchup_hooks: catchup::CatchupHooks,
     /// `(view table, target)`: targets whose materialized rows did not answer a read inside the
     /// replay window. Only that target's own rows could name what the replay owes it, so it is
     /// not written by that refresh and is owed the whole view ([`Self::note_refresh`]).

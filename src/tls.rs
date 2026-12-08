@@ -39,10 +39,20 @@ pub(crate) fn client_config(rootcert: Option<&str>) -> Result<rustls::ClientConf
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
     }
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth())
+    // `ring::default_provider` was deprecated in rustls 0.23.48 with the single note "no
+    // support for post-quantum algorithms" — there is no non-deprecated way to build THIS
+    // provider: its ring `WebPkiSupportedAlgorithms` table and SecureRandom/KeyProvider
+    // impls are private, and rustls itself silences the lint at every ring call site.
+    // lazyview keeps ring deliberately (lv-super ruling 2026-12-03, S2a-tls option 4): ONE
+    // provider, and the tree stays aws-lc-free for the static musl build (no C/cmake
+    // toolchain). Post-quantum key exchange (X25519MLKEM768) needs aws-lc-rs or an
+    // ML-KEM-capable ring — owner decision, tracked in #630.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Ok(
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
 }

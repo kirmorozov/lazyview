@@ -1321,7 +1321,7 @@ pub(crate) fn parse(text: &str) -> Option<(crate::source::Position, Option<Strin
 /// flavors spell the text differently — each `parse_gtid_set` owns its grammar and fills this
 /// shared shape — but the subset question is the same intervals either way, so MariaDB reaches
 /// [`gtid_subset`] through here rather than copying it.
-pub(crate) type GtidSet = std::collections::BTreeMap<String, Vec<(u64, u64)>>;
+pub type GtidSet = std::collections::BTreeMap<String, Vec<(u64, u64)>>;
 
 /// The MySQL/Percona set grammar: comma-separated `uuid:interval[:interval…]` groups (the same
 /// uuid may recur across groups, so its intervals merge), each `interval` a single `n` or a range
@@ -1442,7 +1442,7 @@ pub(crate) fn gtid_subset(saved: &GtidSet, source: &GtidSet) -> bool {
 /// The part of `saved` that `source` does not cover: the named difference a clean stop shows
 /// the operator (the safety bar: name both sides, never a silent wrong resume). Ranges keep
 /// their bounds; an empty result means `saved ⊆ source`.
-pub(crate) fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
+pub fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
     let mut out = GtidSet::new();
     for (sid, ivals) in saved {
         let Some(src) = source.get(sid) else {

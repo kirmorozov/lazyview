@@ -379,48 +379,11 @@ impl Engine {
         (recent, since): (&mut Lookback, Option<&Position>),
         units: &mut UnitSet,
     ) -> Result<()> {
-        let fresh = |a: usize| images.get(a).is_some_and(|s| !s.is_empty());
-        for a in (0..plan.aliases.len()).filter(|&a| fresh(a)) {
-            if plan.lineage_of(a).is_some() {
-                self.lineage_lookup(plan, layout, a, &images[a], targets, table, units)
-                    .await?;
-            }
-        }
-        // (Unit, lineage and partial-unit aliases have no images to combine.)
-        let plain: Vec<usize> = (0..plan.aliases.len())
-            .filter(|&a| {
-                plan.aliases[a].direct_unit.is_none()
-                    && plan.lineage_of(a).is_none()
-                    && plan.partial_of(a).is_none()
-            })
-            .collect();
-        if plain.len() < 2 {
-            for &a in plain.iter().filter(|&&a| fresh(a)) {
-                self.lookup(plan, &[(a, &images[a])], units).await?;
-            }
-            return Ok(());
-        }
-        let combos = recent.combinations(&plain, images);
-        for set in combos.sets() {
-            let parts: Vec<(usize, &KeySet)> = match set.as_slice() {
-                [a] => vec![(*a, &images[*a])],
-                _ => set.iter().map(|&a| (a, &combos.all[a])).collect(),
-            };
-            self.lookup(plan, &parts, units).await?;
-        }
-        if plain.iter().any(|&a| fresh(a)) {
-            // Every change visible to the lookups above is in the binlog before this position.
-            let until = self
-                .src
-                .run(async |c| binlog::current_position(c).await)
-                .await?;
-            let from = since
-                .cloned()
-                .unwrap_or_else(|| self.boundary.to_position());
-            recent.remember(until, from, &plain, images);
-        }
-        recent.prune(&self.boundary.to_position());
-        Ok(())
+        let boundary = self.boundary.to_position();
+        lookups(
+            self, plan, layout, images, targets, table, recent, since, units, &boundary,
+        )
+        .await
     }
 
     /// C-01 (#7): computes the values the feed could not read from its images (see
@@ -437,64 +400,7 @@ impl Engine {
         plan: &ViewPlan,
         dirty: &mut ViewDirty,
     ) -> Result<()> {
-        for site in 0..dirty.derive.len() {
-            if dirty.derive[site].is_empty() {
-                continue;
-            }
-            let Some((t, targets, sink)) = accumulate::derive_site(plan, site) else {
-                bail!(
-                    "internal: view `{}` has no derivation site {site}",
-                    plan.name
-                );
-            };
-            let d = match accumulate::Derivation::of(t, targets) {
-                Ok(d) => d,
-                Err(why) => {
-                    warn!(view = %plan.name, table = %t.name, reason = %why,
-                        "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
-                    dirty.derive[site].clear();
-                    dirty.rebuild = true;
-                    continue;
-                }
-            };
-            let per = (MAX_FILTER_PARAMS / d.cols.len().max(1)).clamp(1, self.cfg.query_chunk);
-            let mut rows: Vec<Key> = std::mem::take(&mut dirty.derive[site])
-                .into_iter()
-                .collect();
-            while !rows.is_empty() {
-                self.metrics.beat();
-                let from = rows.len() - rows.len().min(per);
-                let chunk = &rows[from..];
-                let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
-                let out: Vec<mysql_async::Row> = match self.read_lookup(sql, params).await {
-                    Ok(out) => out,
-                    Err(e) => {
-                        dirty.derive[site].extend(rows);
-                        return Err(e.context(format!(
-                            "computing the generated values of `{}` for view `{}`",
-                            t.name, plan.name
-                        )));
-                    }
-                };
-                Metrics::add(&self.metrics.lookup_queries, 1);
-                for r in out {
-                    let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
-                    match sink {
-                        accumulate::DeriveSink::Units => {
-                            dirty.units.insert(key);
-                        }
-                        accumulate::DeriveSink::Images(a) => {
-                            if dirty.images.len() <= a {
-                                dirty.images.resize(plan.aliases.len(), KeySet::default());
-                            }
-                            dirty.images[a].insert(key);
-                        }
-                    }
-                }
-                rows.truncate(from);
-            }
-        }
-        Ok(())
+        derive_pending(self, plan, dirty).await
     }
 
     /// Units of pinned cascade children whose parent key changed (see `ViewDirty::marks`):
@@ -508,31 +414,7 @@ impl Engine {
         (targets, table): (&[String], &str),
         units: &mut UnitSet,
     ) -> Result<()> {
-        for (k, v) in marks {
-            let rows = self
-                .read_materialized(
-                    targets,
-                    table,
-                    layout,
-                    target::MvFilter::Presence {
-                        p: &plan.presence[*k],
-                        value: v,
-                    },
-                )
-                .await?;
-            for r in rows {
-                units.insert(r.into_iter().map(Datum::from_value).collect());
-            }
-        }
-        for (k, v) in holds {
-            let sql = plan.key_lookup_sql(&plan.presence[*k].holds(v));
-            let rows: Vec<mysql_async::Row> = self.read_lookup(sql, Vec::new()).await?;
-            Metrics::add(&self.metrics.lookup_queries, 1);
-            for r in rows {
-                units.insert(r.unwrap().into_iter().map(Datum::from_value).collect());
-            }
-        }
-        Ok(())
+        presence_lookups(self, plan, layout, (marks, holds), (targets, table), units).await
     }
 
     /// Units of mapped cascade children that vanished in a gap window and the route can name (see
@@ -554,90 +436,22 @@ impl Engine {
         if pending.is_empty() {
             return Ok(());
         }
-        // Group by route so a flush with many windows pays one chunked read per route, not per key.
-        let mut by_route: std::collections::BTreeMap<usize, UnitSet> =
-            std::collections::BTreeMap::new();
-        for (ci, old) in pending {
-            by_route.entry(*ci).or_default().insert(old.clone());
-        }
-        for (ci, set) in by_route {
-            let Some(cols) = plan.cascades[ci].name_cols.as_ref() else {
-                continue;
-            };
-            let per = name_chunk_per(self.cfg.query_chunk, cols.len());
-            for chunk in set.chunks(per) {
-                self.metrics.beat();
-                let rows = self
-                    .read_materialized(
-                        targets,
-                        table,
-                        layout,
-                        target::MvFilter::Keys {
-                            chunk: &chunk,
-                            cols,
-                        },
-                    )
-                    .await?;
-                Metrics::add(&self.metrics.cascade_children_named, rows.len() as u64);
-                for r in rows {
-                    units.insert(r.into_iter().map(Datum::from_value).collect());
-                }
-            }
-        }
-        Ok(())
+        let metrics = self.metrics.clone();
+        name_lookups(
+            self,
+            &metrics,
+            plan,
+            layout,
+            pending,
+            (targets, table),
+            units,
+        )
+        .await
     }
 
-    /// Lineage lookup of alias `alias` (see [`Self::lookups`]): `keys` are primary keys of its
-    /// changed rows.
-    pub(super) async fn lineage_lookup(
-        &mut self,
-        plan: &ViewPlan,
-        layout: &Layout,
-        alias: usize,
-        keys: &KeySet,
-        targets: &[String],
-        table: &str,
-        units: &mut UnitSet,
-    ) -> Result<()> {
-        let k = plan
-            .lineage_of(alias)
-            .ok_or_else(|| anyhow!("internal: alias {alias} has no lineage key"))?;
-        let mut set = UnitSet::default();
-        for key in keys {
-            set.insert(key.clone());
-        }
-        let per = self
-            .cfg
-            .query_chunk
-            .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
-            .max(1);
-        for chunk in set.chunks(per) {
-            self.metrics.beat();
-            // Old rows: the materialized rows that contain them.
-            let rows = self
-                .read_materialized(
-                    targets,
-                    table,
-                    layout,
-                    target::MvFilter::Keys {
-                        chunk: &chunk,
-                        cols: &k.cols,
-                    },
-                )
-                .await?;
-            for r in rows {
-                units.insert(r.into_iter().map(Datum::from_value).collect());
-            }
-            // New rows: the current rows that contain them.
-            let (f, p) = chunk.filter(&k.exprs);
-            let rows: Vec<mysql_async::Row> = self.read_lookup(plan.key_lookup_sql(&f), p).await?;
-            Metrics::add(&self.metrics.lookup_queries, 1);
-            for r in rows {
-                units.insert(r.unwrap().into_iter().map(Datum::from_value).collect());
-            }
-        }
-        Ok(())
-    }
+    // There is no lineage or combination lookup method on this type: the shared `lookups` above
+    // drives `lineage_lookup` and `lookup` (both on this same type as `Reads`), so a refresh
+    // asks for its units once instead of statement by statement.
 
     /// Runs a read of the materialized table (see [`target::Conn::read_materialized`]) on the
     /// first target of `targets` that answers, `source` first (they hold the same rows). Each
@@ -788,25 +602,435 @@ impl Engine {
         });
         out
     }
+}
 
-    /// Looks up the units of the rows obtained by replacing every alias in `parts` by its images
-    /// (`SELECT DISTINCT <units>` over the view's FROM/WHERE), one statement per combination of
-    /// one chunk of images per alias.
-    pub(super) async fn lookup(
-        &mut self,
-        plan: &ViewPlan,
-        parts: &[(usize, &KeySet)],
-        units: &mut UnitSet,
-    ) -> Result<()> {
-        struct Part<'a> {
-            alias: usize,
-            first: String,
-            rest: String,
-            keys: Vec<&'a Key>,
-            per: usize,
-            /// The image columns, which bind the keys' values ([`crate::catalog::Column::bind`]).
-            cols: Vec<&'a crate::catalog::Column>,
+/// One statement's rows, answered on the session a [`Reads`] implementation holds. The futures
+/// borrow `self` (both implementors keep their session behind `&mut self`), so they are handed
+/// out pinned; `Reads` is used generically, never as `dyn`.
+pub(super) type RowsFut<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<mysql_async::Row>>> + Send + 'a>>;
+
+/// The layout's unit rows that a read of a materialized table answered (see [`Reads::mv_read`]).
+pub(super) type MvFut<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<Value>>>> + Send + 'a>>;
+
+/// The binlog position that contains everything a run could have read (see [`Reads::snapshot`]).
+pub(super) type PosFut<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Position>> + Send + 'a>>;
+
+/// The sessions a lookup run reads through, so that each lookup algorithm of the engine exists
+/// once: [`lookups`], [`derive_pending`], [`presence_lookups`], [`name_lookups`],
+/// [`lineage_lookup`] and [`lookup`] are written against this trait, and two types answer it.
+///
+/// [`Engine`] answers from its own source session and from the live targets of the view, inside a
+/// resumed run's replay window where one target's answer is not the truth (#393: every target is
+/// read and the rows are put together). `catchup::BufferedCtx` answers from the sessions of its
+/// own run and from the version's SHADOW table, which no window can cover (`mv_read` there names
+/// the two engine rules that make that so, and refuses the read if they ever stop holding).
+///
+/// Those answers — whose session, which table, and what a query is charged to — are the whole of
+/// what legitimately differs between the two. The statements, the chunking, the odometer and what
+/// an answer means are shared, on purpose: the two copies of this code drifted once (the target
+/// settings of #601), and a lookup that read differently on the two paths would be a refresh and
+/// a catch-up giving different answers for the same data.
+pub(super) trait Reads {
+    /// The layout's unit rows of `table`, read from the targets of `targets` under `filter`. All
+    /// of them share one lifetime: the answer is a future over the read's own arguments, and the
+    /// caller awaits it before any of them is gone. Beat by the loop, as [`Reads::source`] is.
+    fn mv_read<'a>(
+        &'a mut self,
+        layout: &'a Layout,
+        targets: &'a [String],
+        table: &'a str,
+        filter: target::MvFilter<'a>,
+    ) -> MvFut<'a>;
+    /// One statement on a source session, counted as a lookup query of whoever runs it (and beat
+    /// by the loop, which owns the liveness gauge — see [`Reads for Engine`]).
+    fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_>;
+    /// The binlog position every change the lookups above could see is in the binlog before.
+    fn snapshot(&mut self) -> PosFut<'_>;
+    /// The chunk bound of the lookup statements (`Config::query_chunk`).
+    fn query_chunk(&self) -> usize;
+}
+
+impl Reads for Engine {
+    /// The engine's materialized read, beat once per statement as [`Self::source`] is: every
+    /// lookup that reads the view's own rows calls this once per chunk (`name_lookups` reads
+    /// nothing else), so a flush with many of them against a slow target keeps the loop's gauge
+    /// moving. `catchup::BufferedCtx`'s read does not beat, by the same rule.
+    fn mv_read<'a>(
+        &'a mut self,
+        layout: &'a Layout,
+        targets: &'a [String],
+        table: &'a str,
+        filter: target::MvFilter<'a>,
+    ) -> MvFut<'a> {
+        self.metrics.beat();
+        Box::pin(self.read_materialized(targets, table, layout, filter))
+    }
+
+    /// The engine's source session: the statement, the loop's beat, and the instance's counter.
+    /// The beat belongs here rather than in the shared code because a task must not touch the
+    /// liveness gauge the binlog loop owns (`Metrics::beat`'s own rule: a helper on its own
+    /// session would keep `/livez` green over a loop that stopped).
+    ///
+    /// The statement runs through [`Engine::read_statement`], the same bounded, cancelled path
+    /// every other post-wait read of the read endpoint takes (#589): without a read endpoint that
+    /// is exactly `src.run(mv::exec_source)` as the shared code expects, and with one, a lookup
+    /// the reader's applier or a lock holds answers at the operator's bound instead of standing
+    /// in front of the flush forever.
+    fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_> {
+        let metrics = self.metrics.clone();
+        self.metrics.beat();
+        Box::pin(async move {
+            let rows = self.read_lookup(sql, params).await?;
+            Metrics::add(&metrics.lookup_queries, 1);
+            Ok(rows)
+        })
+    }
+
+    fn snapshot(&mut self) -> PosFut<'_> {
+        Box::pin(async move {
+            self.src
+                .run(async |c| binlog::current_position(c).await)
+                .await
+        })
+    }
+
+    fn query_chunk(&self) -> usize {
+        self.cfg.query_chunk
+    }
+}
+
+/// The lookups of one refresh (see [`Engine::lookups`]: when each kind is asked, and why the
+/// materialized read is chunked and never a rebuild): the lineage lookups of the aliases that
+/// have them, then the combinations of the plain aliases' images over the lookback, then the
+/// bookkeeping that lets the next flush trust this one's snapshot.
+pub(super) async fn lookups<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    layout: &Layout,
+    images: &[KeySet],
+    targets: &[String],
+    table: &str,
+    recent: &mut Lookback,
+    since: Option<&Position>,
+    units: &mut UnitSet,
+    boundary: &Position,
+) -> Result<()> {
+    let fresh = |a: usize| images.get(a).is_some_and(|s| !s.is_empty());
+    for a in (0..plan.aliases.len()).filter(|&a| fresh(a)) {
+        if plan.lineage_of(a).is_some() {
+            lineage_lookup(r, plan, layout, a, &images[a], targets, table, units).await?;
         }
+    }
+    // (Unit, lineage and partial-unit aliases have no images to combine.)
+    let plain: Vec<usize> = (0..plan.aliases.len())
+        .filter(|&a| {
+            plan.aliases[a].direct_unit.is_none()
+                && plan.lineage_of(a).is_none()
+                && plan.partial_of(a).is_none()
+        })
+        .collect();
+    if plain.len() < 2 {
+        // One statement per fresh alias, and the single-alias path neither remembers nor prunes:
+        // there is no combination whose visibility a snapshot would have to cover.
+        for &a in plain.iter().filter(|&&a| fresh(a)) {
+            lookup(r, plan, &[(a, &images[a])], units).await?;
+        }
+        return Ok(());
+    }
+    let combos = recent.combinations(&plain, images);
+    for set in combos.sets() {
+        let parts: Vec<(usize, &KeySet)> = match set.as_slice() {
+            [a] => vec![(*a, &images[*a])],
+            _ => set.iter().map(|&a| (a, &combos.all[a])).collect(),
+        };
+        lookup(r, plan, &parts, units).await?;
+    }
+    if plain.iter().any(|&a| fresh(a)) {
+        // Every change visible to the lookups above is in the binlog before this position.
+        let until = r.snapshot().await?;
+        let from = since.cloned().unwrap_or_else(|| boundary.clone());
+        recent.remember(until, from, &plain, images);
+    }
+    recent.prune(boundary);
+    Ok(())
+}
+
+/// C-01 (#7) on any [`Reads`]: the same derivation statements, chunked the same way, on the
+/// caller's session (see [`Engine::derive_pending`] for what they are for).
+pub(super) async fn derive_pending<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    dirty: &mut ViewDirty,
+) -> Result<()> {
+    for site in 0..dirty.derive.len() {
+        if dirty.derive[site].is_empty() {
+            continue;
+        }
+        let Some((t, targets, sink)) = accumulate::derive_site(plan, site) else {
+            bail!(
+                "internal: view `{}` has no derivation site {site}",
+                plan.name
+            );
+        };
+        let d = match accumulate::Derivation::of(t, targets) {
+            Ok(d) => d,
+            Err(why) => {
+                warn!(view = %plan.name, table = %t.name, reason = %why,
+                    "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
+                dirty.derive[site].clear();
+                dirty.rebuild = true;
+                continue;
+            }
+        };
+        let per = (MAX_FILTER_PARAMS / d.cols.len().max(1)).clamp(1, r.query_chunk());
+        let mut rows: Vec<Key> = std::mem::take(&mut dirty.derive[site])
+            .into_iter()
+            .collect();
+        while !rows.is_empty() {
+            let from = rows.len() - rows.len().min(per);
+            let chunk = &rows[from..];
+            let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
+            let out = match r.source(sql, params).await {
+                Ok(out) => out,
+                Err(e) => {
+                    dirty.derive[site].extend(rows);
+                    return Err(e.context(format!(
+                        "computing the generated values of `{}` for view `{}`",
+                        t.name, plan.name
+                    )));
+                }
+            };
+            for row in out {
+                let key: Key = row.unwrap().into_iter().map(Datum::from_value).collect();
+                match sink {
+                    accumulate::DeriveSink::Units => {
+                        dirty.units.insert(key);
+                    }
+                    accumulate::DeriveSink::Images(a) => {
+                        if dirty.images.len() <= a {
+                            dirty.images.resize(plan.aliases.len(), KeySet::default());
+                        }
+                        dirty.images[a].insert(key);
+                    }
+                }
+            }
+            rows.truncate(from);
+        }
+    }
+    Ok(())
+}
+
+/// Units of pinned cascade children whose parent key changed, on any [`Reads`] (see
+/// [`Engine::presence_lookups`]).
+pub(super) async fn presence_lookups<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    layout: &Layout,
+    (marks, holds): (&[(usize, Datum)], &[(usize, Datum)]),
+    (targets, table): (&[String], &str),
+    units: &mut UnitSet,
+) -> Result<()> {
+    for (k, v) in marks {
+        let rows = r
+            .mv_read(
+                layout,
+                targets,
+                table,
+                target::MvFilter::Presence {
+                    p: &plan.presence[*k],
+                    value: v,
+                },
+            )
+            .await?;
+        units_add_rows(units, rows);
+    }
+    for (k, v) in holds {
+        let sql = plan.key_lookup_sql(&plan.presence[*k].holds(v));
+        let rows = r.source(sql, Vec::new()).await?;
+        units_add_source_rows(units, rows);
+    }
+    Ok(())
+}
+
+/// Units of the mapped cascade children a gap window lost and the route can name, on any
+/// [`Reads`]: one chunked read per route (see [`Engine::name_lookups`] for the index that makes
+/// that read cheap).
+pub(super) async fn name_lookups<R: Reads + ?Sized>(
+    r: &mut R,
+    metrics: &Metrics,
+    plan: &ViewPlan,
+    layout: &Layout,
+    pending: &[(usize, Key)],
+    (targets, table): (&[String], &str),
+    units: &mut UnitSet,
+) -> Result<()> {
+    for (chunk, cols) in name_lookup_chunks(plan, pending, r.query_chunk()) {
+        let rows = r
+            .mv_read(
+                layout,
+                targets,
+                table,
+                target::MvFilter::Keys {
+                    chunk: &chunk,
+                    cols,
+                },
+            )
+            .await?;
+        Metrics::add(&metrics.cascade_children_named, rows.len() as u64);
+        units_add_rows(units, rows);
+    }
+    Ok(())
+}
+
+/// Lineage lookup of alias `alias` on any [`Reads`]: the materialized rows that hold the old keys
+/// and the current source rows that hold them (see [`Engine::lineage_lookup`]).
+pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    layout: &Layout,
+    alias: usize,
+    keys: &KeySet,
+    targets: &[String],
+    table: &str,
+    units: &mut UnitSet,
+) -> Result<()> {
+    let k = plan
+        .lineage_of(alias)
+        .ok_or_else(|| anyhow!("internal: alias {alias} has no lineage key"))?;
+    let mut set = UnitSet::default();
+    for key in keys {
+        set.insert(key.clone());
+    }
+    let per = r
+        .query_chunk()
+        .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
+        .max(1);
+    for chunk in set.chunks(per) {
+        // Old rows: the materialized rows that contain them.
+        let rows = r
+            .mv_read(
+                layout,
+                targets,
+                table,
+                target::MvFilter::Keys {
+                    chunk: &chunk,
+                    cols: &k.cols,
+                },
+            )
+            .await?;
+        units_add_rows(units, rows);
+        // New rows: the current rows that contain them.
+        let (f, p) = chunk.filter(&k.exprs);
+        let rows = r.source(plan.key_lookup_sql(&f), p).await?;
+        units_add_source_rows(units, rows);
+    }
+    Ok(())
+}
+
+/// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk
+/// of images per alias, from the shared [`LookupRun`] (see [`Engine::lookup`]).
+pub(super) async fn lookup<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    parts: &[(usize, &KeySet)],
+    units: &mut UnitSet,
+) -> Result<()> {
+    let run = LookupRun::new(plan, parts, r.query_chunk())?;
+    for st in run {
+        let (sql, params) = st?;
+        let rows = r.source(sql, params).await?;
+        units_add_source_rows(units, rows);
+    }
+    Ok(())
+}
+
+/// The units of the rows a read of the materialized table answered: every row is a unit, in the
+/// layout's unit columns. Shared by the engine's lookups and the catch-up task's (their reads
+/// differ in the session and in the window they consult, never in what an answer means).
+pub(super) fn units_add_rows(units: &mut UnitSet, rows: Vec<Vec<Value>>) {
+    for r in rows {
+        units.insert(r.into_iter().map(Datum::from_value).collect());
+    }
+}
+
+/// The units of the rows a source read answered: `Row`'s outer `Option` is the row itself (the
+/// statements here select the unit columns of rows that exist), so an answered row is a unit.
+pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<mysql_async::Row>) {
+    for r in rows {
+        let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
+        units.insert(key);
+    }
+}
+
+/// The chunked reads of the name lookups: the pending old keys grouped by route — one chunked
+/// read per route, not per key — each with the name columns that index its materialized read and
+/// the chunk bound of its statement. What [`Engine::name_lookups`] and the catch-up task's name
+/// lookups walk is this; each runs the read on its own session (the engine's targets inside a
+/// possible replay window, the task's own sessions outside one).
+pub(super) fn name_lookup_chunks<'a>(
+    plan: &'a ViewPlan,
+    pending: &[(usize, Key)],
+    query_chunk: usize,
+) -> Vec<(UnitChunk, &'a [String])> {
+    // Group by route so a flush with many windows pays one chunked read per route, not per key.
+    let mut by_route: BTreeMap<usize, UnitSet> = BTreeMap::new();
+    for (ci, old) in pending {
+        by_route.entry(*ci).or_default().insert(old.clone());
+    }
+    let mut out = Vec::new();
+    for (ci, set) in by_route {
+        let Some(cols) = plan.cascades[ci].name_cols.as_ref() else {
+            continue;
+        };
+        let per = name_chunk_per(query_chunk, cols.len());
+        out.extend(set.chunks(per).into_iter().map(|c| (c, cols.as_slice())));
+    }
+    out
+}
+
+/// One alias of a combination lookup: its image columns, the two shapes of the derived table
+/// they render (`first` with the column names, `rest` without), its keys and the chunk bound of
+/// its statement.
+struct LookupPart<'a> {
+    alias: usize,
+    first: String,
+    rest: String,
+    keys: Vec<&'a Key>,
+    per: usize,
+    /// The image columns, which bind the keys' values ([`crate::catalog::Column::bind`]).
+    cols: Vec<&'a crate::catalog::Column>,
+}
+
+/// The combination lookup of [`Engine::lookup`]: the statements of a run, one per combination of
+/// one chunk of images per alias (an odometer over the chunk indexes), with their parameters.
+/// Both readers of it — the engine's `lookup` on the loop and `catchup::BufferedCtx::lookup` on a
+/// task — run the same statements with the same parameters, and differ only in whose session
+/// executes them and whose counters the query costs. That is the reason this is shared code
+/// rather than a second copy: the two copies drifted once already (the target settings of #601),
+/// and a statement that differed between them would be a refresh and a catch-up answering
+/// differently for the same data.
+pub(super) struct LookupRun<'a> {
+    plan: &'a ViewPlan,
+    parts: Vec<LookupPart<'a>>,
+    /// Statements per alias, so the odometer knows when each wheel has run out.
+    counts: Vec<usize>,
+    /// The odometer: the chunk index of each alias.
+    at: Vec<usize>,
+    /// The odometer wrapped: the last statement was handed out.
+    done: bool,
+}
+
+impl<'a> LookupRun<'a> {
+    /// One part per alias of `parts`. An alias whose image columns name no membership column
+    /// cannot be looked up at all, which is the refusal both readers made identically.
+    pub(super) fn new(
+        plan: &'a ViewPlan,
+        parts: &[(usize, &'a KeySet)],
+        query_chunk: usize,
+    ) -> Result<Self> {
         let mut subs = Vec::new();
         for &(alias, images) in parts {
             let a = &plan.aliases[alias];
@@ -821,19 +1045,19 @@ impl Engine {
                 );
             }
             // A bound string, without the `COLLATE` it carries when the view's own definition has
-            // one ([`without_collate`]): a `COLLATE` clause is EXPLICIT, so the view's own meets
-            // the parameter's in an error ("Illegal mix of collations", 1267). Without it the
-            // view's `COLLATE` decides, exactly as it does in the definition. Losing the
-            // collation costs nothing here: the lookup only says which units MAY be affected, and
-            // a charset's default collation is its coarsest, so it can over-match (a few units
-            // refreshed that the changed row cannot move) but never miss one; each unit it finds
-            // is then refreshed by reading the real rows under the real collations.
+            // one (`without_collate`): a `COLLATE` clause is EXPLICIT, so the view's own meets the
+            // parameter's in an error ("Illegal mix of collations", 1267). Without it the view's
+            // `COLLATE` decides, exactly as it does in the definition. Losing the collation costs
+            // nothing here: the lookup only says which units MAY be affected, and a charset's
+            // default collation is its coarsest, so it can over-match (a few units refreshed that
+            // the changed row cannot move) but never miss one; each unit it finds is then refreshed
+            // by reading the real rows under the real collations.
             let bound: Vec<&str> = if plan.has_explicit_collate {
                 cols.iter().map(|c| without_collate(&c.param)).collect()
             } else {
                 cols.iter().map(|c| c.param.as_str()).collect()
             };
-            subs.push(Part {
+            subs.push(LookupPart {
                 alias,
                 first: cols
                     .iter()
@@ -843,67 +1067,89 @@ impl Engine {
                     .join(", "),
                 rest: bound.join(", "),
                 keys: images.iter().collect(),
-                per: (MAX_FILTER_PARAMS / (parts.len() * cols.len()))
-                    .clamp(1, self.cfg.query_chunk),
+                per: (MAX_FILTER_PARAMS / (parts.len() * cols.len())).clamp(1, query_chunk),
                 cols,
             });
         }
-        let parts = subs;
-        let counts: Vec<usize> = parts.iter().map(|p| p.keys.len().div_ceil(p.per)).collect();
-        // Every combination of one chunk per alias (an odometer over the chunk indexes).
-        let mut at = vec![0usize; parts.len()];
+        let counts: Vec<usize> = subs.iter().map(|p| p.keys.len().div_ceil(p.per)).collect();
+        let at = vec![0usize; subs.len()];
+        Ok(Self {
+            plan,
+            parts: subs,
+            counts,
+            at,
+            done: false,
+        })
+    }
+
+    /// The statement of the odometer's current position and its parameters. Each value as its
+    /// column's placeholder takes it (bytes as hex text, #394).
+    fn statement(&self) -> Result<(String, Vec<Value>)> {
+        let chunks: Vec<&[&Key]> = self
+            .parts
+            .iter()
+            .zip(&self.at)
+            .map(|(p, &i)| &p.keys[i * p.per..((i + 1) * p.per).min(p.keys.len())])
+            .collect();
+        let subst: Vec<(usize, String)> = self
+            .parts
+            .iter()
+            .zip(&chunks)
+            .map(|(p, chunk)| {
+                let mut derived = format!("(SELECT {}", p.first);
+                for _ in 1..chunk.len() {
+                    derived.push_str(" UNION ALL SELECT ");
+                    derived.push_str(&p.rest);
+                }
+                derived.push(')');
+                (p.alias, derived)
+            })
+            .collect();
+        let (sql, order) = match subst.as_slice() {
+            [(a, derived)] => (self.plan.lookup_sql(*a, derived), vec![0]),
+            _ => self.plan.lookup_sql_multi(&subst)?,
+        };
+        let params: Vec<Value> = order
+            .iter()
+            .flat_map(|&k| {
+                let cols = &self.parts[k].cols;
+                chunks[k]
+                    .iter()
+                    .flat_map(move |key| key.iter().zip(cols).map(|(d, c)| c.bind(d)))
+            })
+            .collect();
+        Ok((sql, params))
+    }
+
+    /// Moves the odometer on; `false` when it wrapped, which ends the run.
+    fn advance(&mut self) -> bool {
+        let mut d = 0;
         loop {
-            let chunks: Vec<&[&Key]> = parts
-                .iter()
-                .zip(&at)
-                .map(|(p, &i)| &p.keys[i * p.per..((i + 1) * p.per).min(p.keys.len())])
-                .collect();
-            let subst: Vec<(usize, String)> = parts
-                .iter()
-                .zip(&chunks)
-                .map(|(p, chunk)| {
-                    let mut derived = format!("(SELECT {}", p.first);
-                    for _ in 1..chunk.len() {
-                        derived.push_str(" UNION ALL SELECT ");
-                        derived.push_str(&p.rest);
-                    }
-                    derived.push(')');
-                    (p.alias, derived)
-                })
-                .collect();
-            let (sql, order) = match subst.as_slice() {
-                [(a, derived)] => (plan.lookup_sql(*a, derived), vec![0]),
-                _ => plan.lookup_sql_multi(&subst)?,
-            };
-            // Each value as its column's placeholder takes it (bytes as hex text, #394).
-            let params: Vec<Value> = order
-                .iter()
-                .flat_map(|&k| {
-                    let cols = &parts[k].cols;
-                    chunks[k]
-                        .iter()
-                        .flat_map(move |key| key.iter().zip(cols).map(|(d, c)| c.bind(d)))
-                })
-                .collect();
-            let rows: Vec<mysql_async::Row> = self.read_lookup(sql, params).await?;
-            Metrics::add(&self.metrics.lookup_queries, 1);
-            for r in rows {
-                let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
-                units.insert(key);
+            if d == self.at.len() {
+                return false;
             }
-            let mut d = 0;
-            loop {
-                if d == at.len() {
-                    return Ok(());
-                }
-                at[d] += 1;
-                if at[d] < counts[d] {
-                    break;
-                }
-                at[d] = 0;
-                d += 1;
+            self.at[d] += 1;
+            if self.at[d] < self.counts[d] {
+                return true;
             }
+            self.at[d] = 0;
+            d += 1;
         }
+    }
+}
+
+impl Iterator for LookupRun<'_> {
+    type Item = Result<(String, Vec<Value>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let r = self.statement();
+        if !self.advance() {
+            self.done = true;
+        }
+        Some(r)
     }
 }
 

@@ -104,6 +104,45 @@
 * **Online changes.** New or changed definitions, renames, and an `ALTER`, `TRUNCATE` or `RENAME`
   of a source table all build a new table next to the live one. The new table then replaces the
   old one with an atomic `RENAME TABLE`. Readers never see a missing or half-built table.
+* **The catch-up after a build.** Between a build and its swap sit the changes the version's buffer
+  collected while the build read the source; they are applied to the shadow table before that table
+  goes live, and the apply is a task of its own (`catchup::buffered_task`, `src/engine/catchup.rs`)
+  the way the build and the swap are (`build_task`, `swap_task`, `src/engine/build.rs`) — so how long
+  one view's backlog takes to apply delays no other view's refresh. The run dials its own source
+  session and its own session per pending target, each of them dialled by the first statement that
+  needs it: the first materialized read of a lookup that asks that target — the lineage, presence and
+  cascade-name reads, the ones that resolve units from the view's own rows (`presence_lookups`,
+  `name_lookups` and `lineage_lookup`, `src/engine/read.rs:612-700`) — or the job's own dial, when no
+  read asked it (`dial`, `src/engine/catchup.rs:612`). The engine's own read dials on demand the same
+  way (`Engine::read_materialized`, `src/engine/read.rs:258`). A target that does not answer one of
+  the run's reads is not asked again by that run's lookups — the next target holds the same rows of
+  the shadow — but the job dials it too, and a target that does not answer there either is one the
+  run failed on: the round that reads the report takes that target down, its state row carries the
+  reason and arms the retry, and the other targets keep their changes (`src/engine/build.rs:832`).
+  Two rules hold because the apply is a task and not the loop, and both are written where the two
+  paths of a lookup meet — the `Reads` trait, whose two implementations are the loop's `Engine` and
+  the run's `BufferedCtx`: a run never calls `Metrics::beat`, which is the binlog loop's liveness and
+  what `/livez` judges ([health endpoints](operations.md#health-endpoints)) — the loop beats once per
+  statement of its own lookups, source and materialized reads each, so a long catch-up cannot keep
+  `/livez` green over a loop that stopped — and a run counts its own statements instead of reading
+  the engine-wide counter the loop and the other runs add to at the same time.
+* **What a catch-up holds, and what it gives back.** A version whose catch-up is in flight holds two
+  buffers, each with the replay position of its oldest change: the one handed to the run, whose
+  position travels with it and comes back only with the part the run did not apply (`Catch::since`,
+  `src/engine/mod.rs:370`), and what arrives for the version while the run lasts, whose position is
+  the version's own (`Next::since`, `src/engine/mod.rs:323`). The two are only ever lowered into one
+  another (`lower_since`, `src/engine/lag.rs:119`), never replaced: the live version the swap makes
+  holds the changes that arrived during the run at *their* position, so its first refresh pins a
+  target that fails them there, and `applied()` and the saved position never pass a change some
+  target has not written. A run that fails gives back everything it did not apply — the buffer and
+  the images remembered for its lookups are put back in place before its lookup phase's result is
+  even read, so the report's rest is never empty by accident (`src/engine/catchup.rs:470`) — and the
+  version merges them back before it rebuilds. A version abandoned while its run is in flight (the
+  run's report never came, or a definition change replaced the version) has its task aborted, the
+  supervisor's chunk operations going with it (`start_next`, `src/engine/build.rs:77`; `next_failed`,
+  `src/engine/refresh.rs:143`); the rebuild that replaces it reads the view from the source, and a
+  build drops and re-creates the shadow table before it writes (`create_shadow_marked`,
+  `src/target/mysql.rs:415`), so nothing an aborted run had sent lands in the new version.
 * **Targets.** A view can also be materialized on other servers (`_lazyview.targets`). A refresh
   reads each chunk's sources once and writes the targets independently, so one that fails is
   skipped from then on and reported while the others keep their changes (`refresh`,

@@ -1594,13 +1594,17 @@ jobs:
         # not this step's subject: libtest counts a test as ignored only when the run's filters
         # select it, and filtering them here (a subject filter, the same shape shard d's suite
         # list uses) keeps this step's own summary at 0 ignored instead of hiding an unrun test
-        # in an "ok" line.
+        # in an "ok" line. The third skip is of a different kind: `scale_check::core_scale` is the
+        # nightly's report of the dedup core (src/scale_check.rs), run in release by
+        # .github/workflows/nightly.yml's `scale` job and never by a pull request — in this debug
+        # binary the same sweep costs minutes and its wall column means nothing, and its leg in
+        # scripts/ci-cells.sh is `none`, so the self-test knows where it does run.
         if: needs.scope.outputs.code == 'true'
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           chmod +x ci-bins/deps/* ci-bins/lazyview
-          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib lazyview -- --color never --skip burst_multi_chunk_scale --skip plan_renderings_formulations 2>&1 \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib lazyview -- --color never --skip burst_multi_chunk_scale --skip plan_renderings_formulations --skip scale_check::core_scale 2>&1 \
             | tee "$LV_TEST_LOGS/lib-bins.log"
       - name: full-scale dedup burst (the ignored acceptance test, run for real)
         # C4, no allowlist: an `#[ignore]`d test must run for real in a job that has its
@@ -1677,6 +1681,35 @@ jobs:
           grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in " "$log" \
             || { echo "::error::otel_off_free: this step must run exactly these ${#tests[@]} tests, nothing failing, ignored or filtered out (a new test means a new name in the list above)"; exit 1; }
           echo "otel off is free: ${#tests[@]} tests ran and passed in this job, with no server and no DSN" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: the library's public surface (from outside the crate)
+        # tests/public_surface.rs, BY NAME (the C4 rule again: a suite no step names can go green
+        # while running nothing). It is the compile-and-call pin on the seven items lazy-wire-fire
+        # reaches and the trait impls it builds on — its header lists them and what the host does
+        # with each — and it is a separate crate on purpose: inside `src/` a `pub(crate)` item
+        # compiles exactly as a `pub` one does, so only a `tests/` file can fail when an item stops
+        # being public. The same suite runs again in `nodefault`, in the shape lazy-wire-fire really
+        # builds; this is the service shape's copy of the pin, and it costs no compile: the binary
+        # comes from the build-tests artifact like every other run in this job.
+        if: needs.scope.outputs.code == 'true'
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          log="$LV_TEST_LOGS/public-surface.log"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv public_surface -- --color never 2>&1 \
+            | tee "$log"
+          tests=(the_hex_marker_is_the_text_the_host_compares_against
+                 the_resumed_gtid_set_round_trips_through_the_three_calls
+                 the_named_difference_is_what_the_other_side_lacks
+                 the_undecodable_tag_is_the_one_line_the_log_gets
+                 the_impls_the_host_builds_on_are_the_ones_it_calls
+                 the_image_map_a_dependent_builds_reads_back_both_ways)
+          for t in "${tests[@]}"; do
+            grep -q "^test ${t} \.\.\. ok$" "$log" \
+              || { echo "::error::public_surface::${t} did not run and pass: the surface lazy-wire-fire builds against must run here"; exit 1; }
+          done
+          grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in " "$log" \
+            || { echo "::error::public_surface: this step must run exactly these ${#tests[@]} tests, nothing failing, ignored or filtered out (a new test means a new name in the list above)"; exit 1; }
+          echo "public surface: ${#tests[@]} tests ran and passed against lazyview's public paths" | tee -a "$GITHUB_STEP_SUMMARY"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
@@ -1756,10 +1789,13 @@ jobs:
         # dumper) run for real in `unit`'s named steps (not this job's subject), so
         # they are filtered out here: libtest counts a test as ignored only when the
         # run's filters select it, and this step's own summary must read 0 ignored.
+        # `scale_check::core_scale` is filtered out for the same reason it is in `unit`:
+        # the nightly's release report, never a pull request's (see `unit` and
+        # scripts/ci-cells.sh).
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
-          cargo test --locked --lib --bins --features "${{ matrix.features }}" -- --skip burst_multi_chunk_scale --skip plan_renderings_formulations 2>&1 \
+          cargo test --locked --lib --bins --features "${{ matrix.features }}" -- --skip burst_multi_chunk_scale --skip plan_renderings_formulations --skip scale_check::core_scale 2>&1 \
             | tee "$LV_TEST_LOGS/features-${{ matrix.features }}.log"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
@@ -1777,6 +1813,137 @@ jobs:
             exit 1
           fi
           echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
+
+  nodefault:
+    name: "library shape (--no-default-features)"
+    needs: scope
+    if: needs.scope.outputs.code == 'true'  # a docs-only PR builds nothing
+    runs-on: ubuntu-24.04
+    # The OTHER shape of the one package (Cargo.toml's `default = ["service"]`: lv-super's plan of
+    # 2026-12-06 on the owner's ruling of the same day, "can we deploy only lazyview? and
+    # lazy-wire-fire will take what it needs"). Nothing else in this run compiles it — every other
+    # job builds the default features — so this is the leg that keeps the shape lazy-wire-fire
+    # depends on from rotting: a `crate::` path from a shared module into a service module, or a
+    # dependency that stopped being `optional`, is an error here and green everywhere else.
+    # Measured on the head that added the leg: the dependency closure is 142 crates against the
+    # service's 210, and a clean `cargo build --lib` is 62 s against 97 s.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo clippy --no-default-features
+        # The same `-D warnings` bar as the service. `lint` cannot reach this shape (every step there
+        # passes the default features), and clippy rather than check costs nothing extra on a shared
+        # build while a lint escape in it is as unshipped as one in the engine: the refusal arm of
+        # `build_otlp_grpc_exporter` and most of `src/otel.rs`'s cfgs exist only in this build.
+        run: cargo clippy --locked --no-default-features --lib -- -D warnings
+      - name: cargo clippy --no-default-features (features roaring,testkit)
+        # The pair a dependent really builds: `roaring` is the intset backend lazy-wire-fire can ask
+        # for and `testkit` is what publishes the shared modules' test helpers
+        # (`catalog::test_catalog`, `dedup::testkit`, `otel::env_lock`). Without this step those
+        # `pub`s are compiled by nobody: `cfg(test)` reaches the same code as private items, and the
+        # default shape has them as private too.
+        run: cargo clippy --locked --no-default-features --features roaring,testkit --lib -- -D warnings
+      - name: cargo test --lib (library shape)
+        # The shape is not merely compilable: the shared modules' tests pass in it. The two
+        # `#[ignore]`d lib tests are filtered out in the same words as the `features` job above, so
+        # this step's own summary reads 0 ignored and the guard below has nothing to excuse. The
+        # tests that name the OTLP transport are `cfg(feature = "otel-otlp")`; their counterpart,
+        # `the_build_without_the_transport_refuses_the_file_that_asks_for_it`, runs HERE and nowhere
+        # else — it is the proof that a build with no transport refuses an operator's OTLP file with
+        # one `WARN` instead of pretending to export.
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          cargo test --locked --no-default-features --features roaring,testkit --lib \
+            -- --skip burst_multi_chunk_scale --skip plan_renderings_formulations 2>&1 \
+            | tee "$LV_TEST_LOGS/nodefault-lib.log"
+      - name: cargo test --test public_surface (the surface, in the library shape)
+        # The same suite the `unit tests` job runs from the artifact, built and run HERE with the
+        # default features off. That is the one place the items lazy-wire-fire reaches — the seven
+        # that were `pub(crate)` when its host code was measured, plus `binlog::ImageMap` with its
+        # `of` / `slot_of` / `column_of` (the ninth, for its #612 migration) — and the trait impls
+        # it builds on are checked as public *to a dependent*: `tests/` is a separate
+        # crate, so a `pub(crate)` slip is a compile error here instead of a green run. The two
+        # features are the ones lazy-wire-fire builds with — `roaring` is the only `cfg(feature)` it
+        # names (lv-super's note of 2026-12-07: keep that name) and `testkit` publishes the shared
+        # modules' test helpers — so this is its build, not an approximation of it. And it is the
+        # only run where the sixth test exists at all: the `testkit` seam is `pub` under that
+        # feature, which the default shape (the unit job's copy of this suite) does not have. The
+        # seventh (the `ImageMap` pin) is ungated and runs in both shapes — a shared module's item
+        # must be public with `service` off, which is exactly what `ImageMap` being ungated gives.
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          log="$LV_TEST_LOGS/nodefault-public-surface.log"
+          cargo test --locked --no-default-features --features roaring,testkit --test public_surface 2>&1 \
+            | tee "$log"
+          tests=(the_hex_marker_is_the_text_the_host_compares_against
+                 the_resumed_gtid_set_round_trips_through_the_three_calls
+                 the_named_difference_is_what_the_other_side_lacks
+                 the_undecodable_tag_is_the_one_line_the_log_gets
+                 the_impls_the_host_builds_on_are_the_ones_it_calls
+                 the_testkit_seam_hands_a_short_image_to_a_dependent
+                 the_image_map_a_dependent_builds_reads_back_both_ways)
+          for t in "${tests[@]}"; do
+            grep -q "^test ${t} \\.\\.\\. ok$" "$log" \
+              || { echo "::error::public_surface::${t} did not run and pass: this is the shape lazy-wire-fire builds, where the surface and the testkit seam must both be public"; exit 1; }
+          done
+          grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in " "$log" \
+            || { echo "::error::public_surface: this step must run exactly these ${#tests[@]} tests, nothing failing, ignored or filtered out (a new test means a new name in the list above)"; exit 1; }
+          echo "public surface: ${#tests[@]} tests ran and passed against lazyview's public paths, in the shape lazy-wire-fire builds" | tee -a "$GITHUB_STEP_SUMMARY"
+      # The same C4 skip guard as the `features` job (owner, 2026-11-16: no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
+      - name: cargo check --no-default-features (the binary is skipped, not broken)
+        # No `--lib`, so this is a check over the lib AND the bins — and the bin is not built, not
+        # because the step excludes it but because `[[bin]] required-features = ["service"]`
+        # (Cargo.toml) says a binary of a shape with no engine is no binary. Drop that line and this
+        # step fails on `src/main.rs`, which is the same wall a dependent hits running
+        # `cargo check --no-default-features` in this directory.
+        run: cargo check --locked --no-default-features
+      - name: the shape pays no service dependency
+        # The numbers the leg exists for, enforced rather than reported. Every name below is a crate
+        # that is in the service closure and NOT in this one on the head that added this step (the
+        # `comm` of the two `cargo tree -e normal` outputs): the tonic/prost/hyper stack `otel-otlp`
+        # brings, the two PostgreSQL drivers and their PEM reader, the subscriber the CLI installs. A
+        # dependency that stops being `optional`, a feature that quietly implies `service`, or a
+        # shared module that starts naming `tonic` turns this red. `aws-*` is listed although no
+        # default build has it: `aws-secrets` implies `service` now, and this is the one place that
+        # would notice it stop doing so.
+        run: |
+          set -o pipefail
+          crates="$RUNNER_TEMP/library-crates.txt"
+          cargo tree --locked --no-default-features -p lazyview -e normal --prefix none \
+            | awk 'NF {print $1}' | sort -u > "$crates"
+          echo "library closure: $(wc -l < "$crates") crates (the service shape measures 210 here)"
+          leak=$(grep -E '^(tonic|tonic-prost|tonic-types|prost|prost-derive|prost-types|h2|hyper|hyper-util|hyper-timeout|http-body-util|tower|tower-layer|tower-service|opentelemetry-otlp|opentelemetry-proto|opentelemetry-semantic-conventions|tokio-postgres|tokio-postgres-rustls|postgres-protocol|postgres-types|pgwire-replication|rustls-pemfile|tracing-subscriber|tokio-stream|x509-cert|aws-config|aws-sdk-secretsmanager)$' "$crates") || true
+          if [ -n "$leak" ]; then
+            echo "$leak"
+            echo "::error::the library shape pulls a service dependency above: keep it optional = true and named only by service / otel-otlp / aws-secrets (Cargo.toml)"
+            exit 1
+          fi
+          echo "no service dependency in the library closure"
 
   build-tests:
     # "Build once, fan out the runs" (owner 2026-11-26: "fan out via docker or with github actions
@@ -4506,7 +4673,7 @@ jobs:
     # two advisory legs are not here: gr84-mp and galera114-rsu never run on a PR at all (nightly only),
     # so they belong with the nightly's own jobs, not with a PR's verdict.
     name: ci ok
-    needs: [scope, failover-async, galera114, pxc84, gr84, lint, helm, unit, deny, features, build-tests, integration, integration-multi, integration-pg, integration-pg-multi, integration-pgsrc, e2e, scan-image, soak-pr, soak-smoke]
+    needs: [scope, failover-async, galera114, pxc84, gr84, lint, helm, unit, deny, features, nodefault, build-tests, integration, integration-multi, integration-pg, integration-pg-multi, integration-pgsrc, e2e, scan-image, soak-pr, soak-smoke]
     if: ${{ always() && github.event_name != 'schedule' && github.event_name != 'workflow_call' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

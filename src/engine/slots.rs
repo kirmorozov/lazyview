@@ -388,6 +388,8 @@ pub(super) mod tests {
     /// `since` the oldest change buffered for it.
     pub(crate) fn next(plan: &Arc<ViewPlan>, started: Position, since: Option<Position>) -> Next {
         Next {
+            buffering: false,
+            catch: None,
             plan: plan.clone(),
             name: plan.name.clone(),
             targets: vec!["t1".to_string()],

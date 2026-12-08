@@ -169,6 +169,15 @@ line naming what was ignored (`src/config.rs`).
   slot.
 * `LAZYVIEW_TEST_BUILD_HOLD_BYTES=<bytes>` (an engine setting, for tests only): the byte budget of
   changes buffered for building versions, instead of the engine's constant (256 MiB).
+* `LAZYVIEW_TEST_CATCHUP_PARK=<marker>` (an engine setting, for tests only): the catch-up of a view
+  whose name contains `marker` stands still inside its lookup phase — after it took the baseline of
+  its own statement tally, before it asks a statement of its own — until the test lets it go
+  (`Engine::release_catchup_park`, `tests/common/engine.rs:131`). A GATE, not a delay: while the run
+  stands there the test commits the change that has to arrive mid-run, or drives the statements the
+  run must not count, so nothing in that proof waits on a clock. Each of the `LAZYVIEW_TEST_CATCHUP_*`
+  hooks fires once, on the first catch-up of the view its marker names (`CatchupHooks`,
+  `src/engine/catchup.rs:168`): they stand for the shapes of one run, and a hook that fired again on
+  the rebuild a failed catch-up earns would leave the view in a loop that never serves.
 * `LAZYVIEW_TEST_GLOBAL_SQL_MODE=1` enables the regression test that changes the servers' GLOBAL
   `sql_mode` (`tests/regressions.rs`, ANSI quotes); same rule: no other suite on the same servers
   at the same time.
@@ -285,6 +294,24 @@ unit cursors of a whole-view refresh), `supervisor`, `targets` (many targets per
 MySQL-family target is a schema on the one server, the "target down" target is a closed port; the
 PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `types`, `upsert`,
 `values`, `view_stats`, `visibility`, `xa`.
+
+The catch-up cases of `tests/regressions/catchup.rs` (the `regressions` binary) hold the rules of the
+apply that runs off the binlog loop (`src/engine/catchup.rs`; see
+[internals](internals.md), "The catch-up after a build"). Each of them pins `LAZYVIEW_SUPERVISOR` to
+`adaptive`: that apply is the supervisor's chunked run, and under `off` the engine keeps the inline
+one, where no run exists to observe (the `SUPERVISED` constant, `tests/regressions/catchup.rs:1692`).
+`reg_catchup_and_the_inline_apply_agree` changes a joined table once and compares the two paths of the
+same lookups — a live version's table read on the loop's session, a new version's shadow read on the
+run's own sessions — against the oracle on every target, and holds the run to having applied the
+change itself: its own cost line must name the units the lookup resolved, and no catch-up of the view
+may have failed, because a failed one is replaced by a rebuild whose catch-up has nothing left to do
+and the oracle could not tell the two apart. `reg_catchup_changes_during_the_run_hold_the_floor` lets
+one change arrive while the run stands at its park and be refused by one target after the swap (a
+trigger on the shadow, which travels with the table when it is renamed), then applies further witness
+rows and reads `applied()`: it must stay below that change until the target that refused it writes it.
+`reg_catchup_definition_change_mid_run_replaces_the_run` lands a renaming definition change while the
+run stands at its park: the live version resumes, the newest definition serves exactly, and the
+abandoned shadow and the retired table are gone from every target.
 
 Throughput benchmark:
 
@@ -429,6 +456,70 @@ the path of the one-page `report.md` (with `report.json` and `samples.csv` besid
 harness writes under `tmp/out/lvs-soak/runs/`. The script exits non-zero when the run or one of its
 checks failed.
 
+### The nightly scale report
+
+`src/scale_check.rs` answers, on the schedule, the question a profile only asks once: **what does
+one unique id of one flush window cost the core?** It is the owner's question of 2026-12-06 — "it
+should be near O(1) per unique main id — is it?" — and it is answered in process, with no server:
+one `Core` with `views` targets on one table, driven the way the read loop drives it through ONE
+flush window of `n` unique ids — per id one rows event plus the read loop's per-item byte check
+(`flush_due_within` asks `over_bound` once per item, and one row of one autocommit transaction is
+two items, TABLE_MAP and ROWS), then the `commit` of the whole window, then the flush (`due` /
+`complete` until the core starts nothing more). The shapes: an integer PK and a VARCHAR PK (the
+tuple id) at `n` = 1k / 10k / 100k unique ids with one target (the id sweeps, the ones the rule
+below compares), and 10 and 100 targets on a 10k-id tuple window (the fan-out, reported as
+context); three rounds per shape, medians.
+
+What it reports per unique id is **counted work**, the model #607 reported on: the allocations the
+core's own thread made, from the counting `#[global_allocator]` of `src/alloc_measure.rs`. A count
+is the same number on every runner — the host and a GitHub runner agreed to the allocation on every
+column while their wall columns differed — so the nightly's verdict cannot depend on how loaded the
+machine is. Nanoseconds per id are printed beside each count as context and decide nothing. `feed`
+is the read loop's per-item path, `flush` the generation's drain; the two are counted apart because
+that is where a term that grows with the window shows up first.
+
+The job is **advisory and nightly-only**: `continue-on-error: true`, never a required check, never
+on a pull request (its workflow triggers are the schedule and a manual run). `scripts/scale-check.sh`
+turns the check's `SCALE_CORE` lines into a job-summary table and applies the one rule — per-id
+counted work at n = 100k more than **2x** (`SCALE_MAX_RATIO`) the n = 1k value of the same shape is
+work per id that grows with the window, a super-constant term: annotate it with `::warning::`,
+naming the step of the window that grew (`feed` or `flush`). A warning, never a red run. What does
+fail, as `::error::`, is a report that cannot be trusted: no `SCALE_CORE` line at all (the test
+never ran), or a shape of `all_cases()` missing (a case renamed or dropped, which would otherwise
+leave the nightly green over a report that quietly stopped measuring it). The test's own assert is
+that the window really went through the core: every id of every target left it exactly once.
+
+What the numbers looked like when the check landed, on the runner (allocations per unique id of the
+flush, so a 100-target shape is 100x a 1-target one of the same `n`):
+
+| key | n | views | counted work / id | feed / id | flush / id | feed ns / id | flush ns / id |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| int | 1 000 | 1 | 1.02 | 1.01 | 0.01 | 47 | 3 |
+| int | 10 000 | 1 | 1.00 | 1.00 | 0.00 | 58 | 6 |
+| int | 100 000 | 1 | 1.00 | 1.00 | 0.00 | 96 | 42 |
+| tuple | 1 000 | 1 | 4.02 | 2.01 | 2.01 | 86 | 76 |
+| tuple | 10 000 | 1 | 4.00 | 2.00 | 2.00 | 110 | 125 |
+| tuple | 100 000 | 1 | 5.80 | 2.00 | 3.80 | 150 | 438 |
+| tuple | 10 000 | 10 | 40.02 | 20.01 | 20.00 | 1 077 | 1 780 |
+| tuple | 10 000 | 100 | 400.17 | 200.13 | 200.04 | 18 474 | 36 861 |
+
+So: near O(1) per unique id in the window's size, and linear in the number of targets (feed 2.00 →
+20.01 → 200.13), i.e. constant per `(id, target)`. The column worth watching is tuple `flush`,
+2.01/id at 1k against 3.80/id at 100k: 1.89x, under the bound, and the first thing the nightly will
+name if it keeps growing.
+
+Run it by hand (the release binary is what makes the wall column mean anything):
+
+```sh
+cargo test --release --lib -- --exact --nocapture --test-threads=1 scale_check::core_scale \
+  2>&1 | tee tmp/out/scale-core.log
+scripts/scale-check.sh --summary tmp/out/scale-report.md tmp/out/scale-core.log   # the nightly's report step
+```
+
+`LAZYVIEW_SCALE_CASES` (a comma list of the case names — `int1000` … `tuple100000`, `views10`,
+`views100`, or `*`) narrows the sweep for a local round; the nightly never sets it, and
+`scripts/scale-check.sh` fails a run that reported fewer shapes than `all_cases()` holds.
+
 ## Coverage
 
 `make coverage` (which runs `scripts/coverage.sh $(ARGS)`) measures the production-line
@@ -540,7 +631,12 @@ Workflows in `.github/workflows/`:
     and the manifest and lockfile are not prose: the map routes each of them to the full set. The
     other workflow files are not on that list: `publish-image.yml` routes to `base e2e`, and
     `nightly.yml` and `ci-full-label.yml` to `base` under `.github/*` — a pull request that touches
-    one of them runs those jobs, not the full set. There is no
+    one of them runs those jobs, not the full set. `src/scale_check.rs` is the exception at the
+    other end: a `cfg(test)`-only report of the lib test binary that no cell reads, so it routes to
+    `base` alone, its leg in `scripts/ci-cells.sh` is `none`, and the debug lib steps of `ci.yml`
+    (`unit tests`, `features`) filter it out with `--skip scale_check::core_scale` — the sweep costs
+    850 s in debug and its wall column there means nothing. The `none` leg is what tells the
+    self-test that the run which has that test is the nightly. There is no
     workflow-level `paths` filter, so `unit tests` reports on every pull request (a required check
     that never reports blocks the merge forever).
   * the label **`ci:full`** on a pull request runs the COMPREHENSIVE set on the pull request's own
@@ -590,7 +686,8 @@ Workflows in `.github/workflows/`:
       older merge ref — never covers.
   * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak jobs only — `soak-smoke` and
     `report`, below — because every push to `main` already ran the comprehensive set on that very
-    commit.
+    commit; the one job it runs outside that called graph is its own advisory
+    `scale` report ([the nightly scale report](#the-nightly-scale-report)).
   * **the soaks**: the 5-minute `soak-pr` on `mysql84` and `mariadb1011` is the pull request's
     soak; it runs wherever the map's `soak` unit leads (`tests/soak.rs`, `tests/common/soak*`,
     the orchestration and the replication core) and in every comprehensive run. The 30-minute
@@ -676,7 +773,14 @@ Workflows in `.github/workflows/`:
   advisory cluster legs, and `report`, which opens or updates the one open issue labelled `nightly`
   after a failed nightly. Both soaks are strict: a soak that skipped fails the job. The long soak
   is not a CI job — GitHub Actions have time limits, so it runs locally as the release gate
-  ([running the soak](#running-the-soak-the-release-gate)).
+  ([running the soak](#running-the-soak-the-release-gate)). Besides calling `ci.yml`, the wrapper
+  runs one job of its own: `scale` (check name `dedup core scale (per-unique-id, advisory)`), the
+  in-process report of the dedup core described in
+  [the nightly scale report](#the-nightly-scale-report). It is the exception to "the jobs live in
+  `ci.yml`" because it needs no server, no compose and no artifact of the called graph, so putting
+  it there would only add a job that every pull request's run has to skip. A `workflow_dispatch`
+  of the nightly also gained a `scale_only` input (default off) that runs that job alone: how a
+  branch proves the check without running the soak graph.
 * `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
   offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
   end-to-end run.
