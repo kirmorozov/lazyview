@@ -44,7 +44,9 @@
 #                                      decision (not only the last one the API listed), the cheap base
 #                                      jobs covered by an earlier green run while the cells still run, one
 #                                      base check missing from the proof NOT covering them, and a red proof
-#                                      covering nothing
+#                                      covering nothing; then `ci ok`'s must-list, driven over ci.yml's own
+#                                      verdict step for every combination of covered and base_covered (#654:
+#                                      a fully covered run asked its skipped `unit tests` for a SUCCESS)
 #
 # THE RULE, exactly:
 #   * a candidate is a run of THIS workflow (ci.yml) with head_sha == this run's head sha, status
@@ -808,10 +810,117 @@ cluster=false'
     grep -qF "$v" .github/workflows/ci.yml \
       || err "ci ok does not export $v: the #647 line of its summary names the run that proved the base jobs, and it cannot name a run it does not read"
   done
-  grep -qF '[ "$BASE_COVERED" != true ] || must="scope unit"' .github/workflows/ci.yml \
-    || err "ci ok's must-list is not relaxed on a base-covered run (it must still demand scope and unit, and nothing else)"
+  grep -qF '[ "$BASE_COVERED" != true ] || [ "$COVERED" = true ] || must="scope unit"' .github/workflows/ci.yml \
+    || err "ci ok's must-list is not relaxed on a base-covered run the guarded way (a base-covered run must still demand scope and unit and nothing else; a FULLY covered run must keep scope alone, because 'unit tests' skips with the cover)"
 
-  [ $rc = 0 ] && echo "ci-cover self-test: ok (21 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run's soak / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run / every candidate of the head reaches the decision (#647) / the six base jobs covered per check while the cells still run / one base check short covers nothing / a red-or-in-progress-or-foreign proof covers nothing / the ci.yml base gates)"
+  # 22. `ci ok`'s MUST-LIST is exactly what a run of that cover shape EXECUTED (#654, the guard's finding
+  #     on #647's commit). `decide` sets base_covered=true on EVERY whole-run cover -- the covering run
+  #     proved the base check-runs along with the rest of the set -- and `unit tests` skips when
+  #     covered=true, so the relaxation #647 added, applied to a FULLY covered run as well, demanded
+  #     SUCCESS from a job the cover had skipped: `ci ok` was red on the covered fast path, the ~1-2 min
+  #     run #615 exists for and the path every other case here only reads. Case 21 pins the literal, which
+  #     a rewording slips past; this case DRIVES the step. It EXTRACTS ci ok's own verdict script from
+  #     ci.yml -- its first line (`jq -r 'to_entries[] ...' | tee results.txt`) through its `exit "$rc"` --
+  #     and runs it over a `needs` fixture built from ci.yml's own `needs:` list for the `ci-ok` job: the
+  #     named jobs report success, every other job `skipped`, which is the shape of a run that executed
+  #     exactly its must-list. Each shape is driven twice: once as it happens (must pass, with no
+  #     `::error::` anywhere in the step's output) and once with one required check missing from the
+  #     successes (must fail, naming that job). Break the `COVERED` guard on the third `must=` line and the
+  #     (covered=true, base_covered=true) shape fails here on both counts.
+  local okdir="$dir/ci-ok" oksrc="$dir/ci-ok/ci-ok.sh"
+  mkdir -p "$okdir"
+  local ok_from ok_to
+  ok_from=$(grep -nF -m1 'tee results.txt' .github/workflows/ci.yml | cut -d: -f1)
+  ok_to=$(grep -nF -m1 'exit "$rc"' .github/workflows/ci.yml | cut -d: -f1)
+  if [ -n "$ok_from" ] && [ -n "$ok_to" ] && [ "$ok_to" -gt "$ok_from" ]; then
+    sed -n "${ok_from},$(( ok_to - 1 ))p" .github/workflows/ci.yml | sed -e 's/^[[:space:]]*//' > "$oksrc"
+    cat >> "$oksrc" <<TAIL
+# the self-test's tail, not ci.yml's: report the must-list the step settled on, then its own verdict
+echo "MUST=[\$must]" > "\$LV_OK_MUST"
+exit "\$rc"
+TAIL
+  else
+    err "case 22 could not find ci ok's verdict step in ci.yml (its 'tee results.txt' line or its 'exit \"\$rc\"'): the must-list would go undriven"
+  fi
+  local pat
+  for pat in 'must="scope lint unit"' '[ "$COVERED" != true ] || must="scope"' 'while read -r job result' \
+             'done < results.txt' 'GITHUB_STEP_SUMMARY'; do
+    grep -qF "$pat" "$oksrc" 2>/dev/null \
+      || err "the extracted ci ok step does not contain '$pat': case 22 is driving something other than the verdict step"
+  done
+  # the job ids the step reads: `ci ok`'s own `needs:` list, the same set `to_entries` walks there.
+  local okneeds="$dir/ci-ok-needs" okn
+  yml_jobs | awk -F'\t' '$1 == "ci-ok" { print $2 }' | tr -d '[]' | tr ',' '\n' \
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' > "$okneeds"
+  for jid in scope lint unit build-tests; do
+    grep -qx "$jid" "$okneeds" \
+      || err "ci ok's needs list does not name '$jid' (it reads: '$(paste -sd, - < "$okneeds" 2>/dev/null)'): the fixtures would not be a run's real job list"
+  done
+  okn=$(grep -c . "$okneeds" || true)
+
+  # ok_case <shape> <covered> <base-covered> <expect-must> <expect-rc> <expect-error|-> [success-job]...
+  #   the named jobs succeed, every other job of `ci ok`'s needs reports skipped.
+  ok_case() {
+    local shape=$1 cov=$2 bcv=$3 want_must=$4 want_rc=$5 want_err=$6; shift 6
+    local jobs needs okrc='' out got sum nres=0
+    jobs=$(while read -r jid; do
+             case " $* " in *" $jid "*) printf '%s success\n' "$jid";; *) printf '%s skipped\n' "$jid";; esac
+           done < "$okneeds")
+    needs=$(printf '%s\n' "$jobs" | jq -Rsc '[split("\n")[] | select(. != "") | split(" ")
+                       | {key: .[0], value: {result: .[1]}}] | from_entries')
+    rm -f "$okdir/results.txt" "$okdir/must.txt" "$okdir/summary.md"
+    out=$(cd "$okdir" && COVERED=$cov BASE_COVERED=$bcv NEEDS="$needs" \
+            COVERED_BY=99 COVERED_TIER=ready COVERED_URL=https://github.com/o/r/actions/runs/99 \
+            BASE_COVERED_BY=99 BASE_COVERED_URL=https://github.com/o/r/actions/runs/99 \
+            GITHUB_STEP_SUMMARY="$okdir/summary.md" LV_OK_MUST="$okdir/must.txt" \
+            bash ci-ok.sh 2>&1) || okrc=$?
+    [ -n "$okrc" ] || okrc=0
+    # an empty fixture would pass every assertion below by reading no job at all
+    if [ -f "$okdir/results.txt" ]; then nres=$(wc -l < "$okdir/results.txt"); fi
+    [ "$nres" = "$okn" ] \
+      || err "on the $shape, ci ok's step read $nres job result(s) instead of $okn: the needs fixture never reached its jq, so nothing was checked"
+    if [ "$okrc" != "$want_rc" ]; then
+      err "on the $shape, ci ok exited $okrc (expected $want_rc) with [${*:-nothing}] succeeded and the other $(( okn - $# )) jobs skipped"
+      printf '%s\n' "$out" | sed -e 's/^/        ci ok: /' >&2
+    fi
+    got=$(cat "$okdir/must.txt" 2>/dev/null || echo '<unset>')
+    [ "$got" = "MUST=[$want_must]" ] \
+      || err "on the $shape, ci ok's must-list is ${got#MUST=} (expected [$want_must]): it would demand a job that did not run, or let a gate that must run go unproven"
+    case $want_err in
+      -) case $out in *'::error::'*) err "on the $shape, ci ok reported an error although exactly its must-list succeeded: $out";; esac;;
+      *) case $out in *"$want_err"*) ;; *) err "on the $shape, ci ok failed without naming the missing check (expected '$want_err'): $out";; esac;;
+    esac
+    sum=$(cat "$okdir/summary.md" 2>/dev/null || echo '')
+    if [ "$cov" = true ]; then
+      grep -q '^Covered:' <<<"$sum" || err "on the $shape, ci ok's summary did not name the covering run"
+    elif [ "$bcv" = true ]; then
+      grep -q '^Base jobs covered:' <<<"$sum" || err "on the $shape, ci ok's summary did not name the run that proved the base jobs"
+      if grep -q '^Covered:' <<<"$sum"; then err "on the $shape, ci ok's summary claimed a whole-run cover the run never had"; fi
+    else
+      if grep -qE '^(Covered:|Base jobs covered:)' <<<"$sum"; then err "on the $shape, ci ok's summary claimed a cover this run never had"; fi
+    fi
+    return 0
+  }
+
+  # an ordinary run: the three gates ran here, so all three are demanded.
+  ok_case 'ordinary run (covered=false, base_covered=false)' false false 'scope lint unit' 0 - scope lint unit
+  ok_case 'ordinary run whose unit tests did not succeed' false false 'scope lint unit' 1 \
+          'unit is skipped: it must succeed in every run' scope lint
+  # #647's shape: the six cheap base jobs skipped on this head's own SUCCESS check-runs, so `lint` is not
+  # demanded; `unit tests` is -- it runs from this run's own test-bins artifact.
+  ok_case 'base-covered run (covered=false, base_covered=true)' false true 'scope unit' 0 - scope unit
+  ok_case 'base-covered run whose unit tests did not succeed' false true 'scope unit' 1 \
+          'unit is skipped: it must succeed in every run' scope
+  # THE REGRESSION (#654): a FULLY covered run. base_covered is true here too, and `unit tests` skipped
+  # with the cover, so the must-list is `scope` alone: the only job the run executed.
+  ok_case 'fully covered run (covered=true, base_covered=true)' true true 'scope' 0 - scope
+  ok_case 'fully covered run whose scope did not succeed' true true 'scope' 1 \
+          'scope is skipped: it must succeed in every run'
+  # and the shape decide() prints when the run's base group was empty (base_need empty leaves
+  # base_covered=false under a whole-run cover): the same `scope`-only list.
+  ok_case 'covered run with no base job to cover (covered=true, base_covered=false)' true false 'scope' 0 - scope
+
+  [ $rc = 0 ] && echo "ci-cover self-test: ok (22 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run's soak / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run / every candidate of the head reaches the decision (#647) / the six base jobs covered per check while the cells still run / one base check short covers nothing / a red-or-in-progress-or-foreign proof covers nothing / the ci.yml base gates / ci ok's must-list over all three cover shapes, driven over ci.yml's own step (#654))"
   return $rc
 }
 
@@ -821,5 +930,5 @@ case ${1:-} in
   --base-need) shift; base_need;;
   --candidates) shift; candidates;;
   --self-test) shift; self_test;;
-  *) sed -n '2,47p' "$0" >&2; exit 2;;
+  *) sed -n '2,49p' "$0" >&2; exit 2;;
 esac

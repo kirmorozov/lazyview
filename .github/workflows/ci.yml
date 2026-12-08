@@ -86,8 +86,9 @@ name: ci
 #     artifact (actions/download-artifact carries no run-id), so a run that executes a cell must build
 #     them; they are skipped only by the whole-run cover, where nothing runs at all. `ci ok` still fails
 #     on anything required that lacks a SUCCESS on the head: it demands `scope` + `unit` on a
-#     base-covered run (its own `lint` is the one job that skipped on evidence) and only success or
-#     skipped passes the allowlist.
+#     base-covered run (its own `lint` is the one job that skipped on evidence), `scope` alone on a fully
+#     covered run -- where `base_covered` is true as well, and `unit` skipped with the cover (#654) -- and
+#     only success or skipped passes the allowlist.
 # A covered run is cheap on purpose (2 executed jobs: `run scope` and `ci ok`), and it is still a
 # complete verdict on GitHub: every check-run of the head reports, the skipped ones as SKIPPED.
 # The jobs: lint, helm (deploy/helm/lazyview: `helm lint --strict` and the render checks of
@@ -4630,9 +4631,15 @@ jobs:
     # whole run covered by a green run of this head sha). `scope`, `lint` and `unit tests` must have
     # SUCCEEDED, so a run whose gate jobs never ran cannot read green -- EXCEPT on a covered run, where
     # `scope` is the only job that ran on purpose and lint/unit are skipped by the cover (their proof is
-    # the covering run, which this job names in the summary with its id, tier and URL). Advisory matrix
-    # legs are continue-on-error and already report success; the known-red gate inside the cells already
-    # turns declared reds into success; publish/release/report are not here (not part of a PR's verdict).
+    # the covering run, which this job names in the summary with its id, tier and URL). On a BASE-covered
+    # run (#647) the list is `scope` + `unit tests`: the six cheap base jobs skipped on SUCCESS check-runs
+    # this exact head already carries, and `unit tests` is not one of them (it runs from this run's own
+    # test-bins artifact). A FULLY covered run keeps the covered branch and its `scope`-only list even
+    # though `decide` sets base_covered=true there too (the covering run carries the base check-runs with
+    # the rest): demanding `unit` on it would fail the run for a job the cover skipped (#654).
+    # Advisory matrix legs are continue-on-error and already report success; the known-red gate inside the
+    # cells already turns declared reds into success; publish/release/report are not here (not part of a
+    # PR's verdict).
     # soak-smoke is here for the runs that have it (a manual run): on a pull request it is always
     # skipped, because no PR runs the 30-minute soak (scripts/ci-cells.sh rule 6), and skipped passes.
     # The four contractual cluster lanes ARE here (this PR): they are jobs a PR can run -- the path
@@ -4669,7 +4676,15 @@ jobs:
           # decided that on the candidate's own job list, and the allowlist below still fails any job
           # that is neither success nor skipped. `unit tests` stays in the list: it is not part of the
           # base group (it runs from this run's own test-bins artifact), so it ran here.
-          [ "$BASE_COVERED" != true ] || must="scope unit"
+          # The `COVERED` guard on this line is what keeps the covered fast path green, and it is not
+          # decoration: `decide` sets base_covered=true on EVERY whole-run cover (the covering run proves
+          # the base check-runs along with the rest of this run's set), so without it a FULLY covered run
+          # would land here after the line above set `scope`, and the loop below would demand SUCCESS from
+          # `unit tests` -- a job the cover skips, so `ci ok` would go red on exactly the ~1-2 min run this
+          # rule exists to make cheap (#615; found on #654). A fully covered run's must-list is `scope`:
+          # the one job that runs on every run and the one that read the cover. All three shapes are
+          # driven over these lines by scripts/ci-cover.sh --self-test case 22.
+          [ "$BASE_COVERED" != true ] || [ "$COVERED" = true ] || must="scope unit"
           while read -r job result; do
             case " $must " in *" $job "*)
               [ "$result" = success ] || { echo "::error::$job is $result: it must succeed in every run"; rc=1; };;
