@@ -1237,6 +1237,11 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             let line = wait_line(&mut eng, "cancelled with KILL QUERY", CANCEL_PROOF).await.context(
             "the blocked lookup was never cancelled: the read endpoint has no statement bound",
         )?;
+            // Printed, not just matched: a case that passes deletes its engine-log directory, so
+            // without this the lane's own artifact cannot show the line the case was built to wait
+            // for — and this line, with the statement id it names, is the whole evidence of the
+            // cancel.
+            ctx.log(format!("the engine's cancel line: {line}"));
             let took = t0.elapsed();
             let stmt_bound = BOUND_MS + READ_KILL_ALLOWANCE_MS;
             engineproc::measured(format!(
