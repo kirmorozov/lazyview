@@ -236,6 +236,13 @@ line naming what was ignored (`src/config.rs`).
   of the lag hold — all behind targets together, one behind target, and the catch-up-build buffer
   of lagging targets — instead of the values derived from `LAZYVIEW_MEMORY_BUDGET_BYTES`, so a
   test can drive a target past the lag bound and see what that costs.
+* `LAZYVIEW_TEST_CASCADE_HOLD_BYTES=<bytes>` (an engine setting, for tests only): the ONE
+  process-wide byte budget the in-memory cascade caches keep their child rows in
+  (`Config::mem.cascade_hold_bytes`, half a hold by default), instead of the one
+  `LAZYVIEW_MEMORY_BUDGET_BYTES` derives, so a test can run that cache far below the size of the
+  child table it keeps rows for. `chaos_cascade_budget_bounds_and_repairs` (`tests/chaos.rs`)
+  fills the pot with it and proves the aggregate bound across several views, the budget-gap latch
+  and both repairs (the bounded name read and the whole-view refresh).
 * `LAZYVIEW_TEST_LOCK_DSN=<dsn>`: the endpoint the leadership lock's own session opens (default:
   the metadata connection's server). `LAZYVIEW_TEST_LOCK_WAIT_S=<s>` lowers the 60 s table-lock
   wait the engine's sessions set for themselves.

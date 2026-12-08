@@ -330,16 +330,37 @@ Gauges:
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
 | `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied |
 | `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
+| `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kind today is `cascade`: the child rows the in-memory cascade caches keep, summed over every live version of every view — and that sum IS the budget, because the pot is one for the process: it sits at `lazyview_bytes_budget_bytes{kind="cascade"}` (plus one row's overshoot, since nothing is evicted) however many views keep rows |
+| `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes)). For `cascade` it is the one half-hold pot (`U / 8`) every view and live version draws from, not a per-view or per-version ceiling |
 | `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |
 | `lazyview_build_info{version}` | always 1 |
+
+The counter that goes with those two series is `lazyview_budget_decisions_total{kind}`: times that
+kind's byte budget made a decision — a keep it refused (the rows were never kept, the route latched
+as a budget gap) or a repair it cost (a parent change on such a route paying the bounded name read or
+the whole-view refresh). One per decision, never per binlog event.
+
+Read the `cascade` rows together: `lazyview_bytes_held{kind="cascade"}` pinned at its budget while
+`lazyview_budget_decisions_total{kind="cascade"}` rises says the pot is full and views are being
+turned away from keeping child rows — each such view pays the bounded name read or the whole-view
+refresh on a parent change instead ([foreign-key cascades](views.md#foreign-key-cascades)). The pot
+is first-come, with no fairness beyond that: the view that fills it first takes the room. The remedy
+is more memory to the process (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold and so this budget
+follow) or fewer views whose cascade the plan cannot trace through the parent's row; a held far below
+the budget with decisions flat only says the caches are not full.
 
 Per view, labelled `{view="<schema>.<view>"}`: the counters of
 [`/stats`](#per-view-update-statistics) as `lazyview_view_<name>_total` (`source_rows`,
 `source_rows_skipped`, `ids_marked`, `ids_absorbed`, `images_marked`, `images_absorbed`,
-`cascade_rows`, `cascade_gaps`, `xa_unknown_commits`, `cascade_short_images`, `entities_updated`,
+`cascade_rows`, `cascade_gaps`, `xa_unknown_commits`, `cascade_short_images`,
+`cascade_budget_decisions` (what the ONE process-wide cascade byte budget cost this view: a keep it
+refused or a repair it paid, the per-view form of
+`lazyview_budget_decisions_total{kind="cascade"}`), `entities_updated`,
 `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_unchanged`,
 `whole_view_refreshes`, `builds`, `source_queries`, `lookup_queries`, `flushes`) and the gauges
 `lazyview_view_ids_pending`, `lazyview_view_cascade_cached_rows`,
+`lazyview_view_cascade_cached_bytes` (this view's share of the one cascade pot, which
+`lazyview_bytes_held{kind="cascade"}` sums over the process),
 `lazyview_view_last_flush_timestamp_seconds`, `lazyview_view_refresh_failures` (failed refreshes
 in a row, the next success resets it — the alert signal for a view that keeps failing its refresh
 while staying `ready`), `lazyview_view_failed_indexes` (the declared indexes the view operates
@@ -426,6 +447,8 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `xa_unknown_commits` | unknown `XA COMMIT`s (prepared before this run) that refreshed the whole view |
 | `cascade_short_images` | flushes that refreshed the whole view because a row image left out a column the view reads of a kept child row or a cascade parent image |
 | `cascade_cached_rows` | child rows kept in the live version's in-memory cascade cache; the view holds one entry per kept row |
+| `cascade_cached_bytes` | estimated bytes those kept rows occupy — this view's share of the ONE process-wide cascade pot, which `lazyview_bytes_held{kind="cascade"}` sums over the process. The bound that acts is that one pot, not a per-view ceiling, so a view's number depends on what the other views kept first ([foreign-key cascades](views.md#foreign-key-cascades)) |
+| `cascade_budget_decisions` | times that pot refused this view a keep or cost it a repair (the per-view form of `lazyview_budget_decisions_total{kind="cascade"}`). Rising while the view's parent changes get slower is the signature of a full pot: its routes keep nothing new and pay the bounded name read or the whole-view refresh |
 | `entities_updated` | target ids refreshed after deduplication (each id once per flush), summed over flushes |
 | `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_unchanged` | view rows written by refreshes (summed over targets): new, replaced in place, deleted, and compared but equal (not written) |
 | `whole_view_refreshes`, `last_whole_view_refresh` | builds that replaced a live version of the view (a full-mode refresh, affected ids unknown, a changed definition or source schema, a target rebuilt after it was down), with the last one's `reason` and `unix` time |
@@ -466,7 +489,10 @@ and publishes a snapshot. Every statistic is a counter summed since start (or a 
 state, so the memory per view is constant. The
 in-memory cascade cache adds one entry per kept child row of a view's mapped cascade routes:
 `cascade_cached_rows` shows how many, so a view over a large child table the plan cannot trace
-through the parent's row grows with that table's kept rows.
+through the parent's row grows with that table's kept rows. Those bytes are bounded by ONE pot for
+the whole process rather than per view: `cascade_cached_bytes` is the view's share of it, and
+`cascade_budget_decisions` counts what the pot cost the view once it was full
+([foreign-key cascades](views.md#foreign-key-cascades)).
 
 ## Logs
 
@@ -488,6 +514,7 @@ per line. The default level `info` logs lifecycle events and problems only:
 | `source schema changed; rebuilding online` (with the difference in parentheses when re-planned on the spot) | a source table was altered in a way that changes what the view reads, or a change could not be checked in place |
 | `no views defined yet; add one with: INSERT INTO …` | `_lazyview` is empty |
 | `the cascade cache missed binlog events (gap); the kept rows under this parent key may be stale` (warning, at most once a minute per view) | a parent delete or key update was replayed from before the cache's startup seed; it is counted in `cascade_gaps` and the kept rows heal on their next change |
+| ``the cascade cache reached its byte budget: this route stops keeping child rows, and a parent change on it costs a bounded name read or a whole-view refresh`` (warning, once per route when the latch closes; it carries `route`, `budget` and `held`) | the ONE process-wide cascade pot is full, so this route keeps nothing new and its parent changes pay the bounded name read or the whole-view refresh until a build seeds the route again. Counted per view in `cascade_budget_decisions`; the budget follows `LAZYVIEW_MEMORY_BUDGET_BYTES` ([foreign-key cascades](views.md#foreign-key-cascades)) |
 
 `RUST_LOG=lazyview=debug` adds a summary every 60 s (`last 60s: N binlog events, …`) and the
 routine full-mode rebuilds.

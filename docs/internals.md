@@ -95,7 +95,23 @@
   rows heal on their next change. Cost: per binlog event, one check of the cascade routes plus,
   for a mapped one, its cache operation (a hash update for a child row, a lookup plus the
   synthesized child events for a parent delete or key update); per flush, nothing; in memory,
-  one entry per kept child row.
+  one entry per kept child row, with every view's rows together bounded by ONE process-wide pot
+  (`Config::mem.cascade_hold_bytes`, half a hold: `U / 8` of the memory budget; the sizing rule and
+  its arithmetic are in `src/mem.rs`). Each version charges its own counter
+  (`ViewDirty::cache_bytes`) to the shared `cascade` gauge
+  (`crate::metrics::HeldGauge`, one registry per process), and the keep site
+  (`accumulate::cache_child`) refuses the child row the moment the gauge's aggregate — every
+  version's bytes at once — plus that row would pass the pot: `others + after <= budget`, where
+  `others` is every other version's charge on the same gauge. The bound costs one relaxed atomic
+  load per keep (taken only when a row is actually kept with a budget set) and no allocation —
+  `accumulate::tests::shared_pot_check_adds_one_atomic_and_no_allocation` bounds it at one atomic
+  and zero allocations, and
+  `accumulate::tests::the_pot_read_costs_one_load_and_one_row_whatever_the_owners` pins it at one
+  aggregate read and one priced row per keep whether 100 live versions charge the pot or 1000 do.
+  Nothing is evicted, so the pot sits at its budget plus one entry's overshoot, and the refused
+  route latches as a budget gap (`ViewDirty::cascade_budget_gap`, healed by a build's seed): its
+  parent changes take the bounded name read of the materialized table or the whole-view refresh,
+  never a rebuild — the bound never trades correctness for memory.
 * **Full-refresh fallback.** Definitions that cannot be maintained per unit
   ([list](views.md#what-makes-a-view-full)) are rebuilt into a shadow table and swapped in. A
   change marks the view stale; the rebuild starts once `LAZYVIEW_FULL_REFRESH_MS` (60 s) has passed
