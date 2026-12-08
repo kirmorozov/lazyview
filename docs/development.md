@@ -169,6 +169,15 @@ line naming what was ignored (`src/config.rs`).
   slot.
 * `LAZYVIEW_TEST_BUILD_HOLD_BYTES=<bytes>` (an engine setting, for tests only): the byte budget of
   changes buffered for building versions, instead of the engine's constant (256 MiB).
+* `LAZYVIEW_TEST_CATCHUP_PARK=<marker>` (an engine setting, for tests only): the catch-up of a view
+  whose name contains `marker` stands still inside its lookup phase — after it took the baseline of
+  its own statement tally, before it asks a statement of its own — until the test lets it go
+  (`Engine::release_catchup_park`, `tests/common/engine.rs:131`). A GATE, not a delay: while the run
+  stands there the test commits the change that has to arrive mid-run, or drives the statements the
+  run must not count, so nothing in that proof waits on a clock. Each of the `LAZYVIEW_TEST_CATCHUP_*`
+  hooks fires once, on the first catch-up of the view its marker names (`CatchupHooks`,
+  `src/engine/catchup.rs:168`): they stand for the shapes of one run, and a hook that fired again on
+  the rebuild a failed catch-up earns would leave the view in a loop that never serves.
 * `LAZYVIEW_TEST_GLOBAL_SQL_MODE=1` enables the regression test that changes the servers' GLOBAL
   `sql_mode` (`tests/regressions.rs`, ANSI quotes); same rule: no other suite on the same servers
   at the same time.
@@ -285,6 +294,24 @@ unit cursors of a whole-view refresh), `supervisor`, `targets` (many targets per
 MySQL-family target is a schema on the one server, the "target down" target is a closed port; the
 PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `types`, `upsert`,
 `values`, `view_stats`, `visibility`, `xa`.
+
+The catch-up cases of `tests/regressions/catchup.rs` (the `regressions` binary) hold the rules of the
+apply that runs off the binlog loop (`src/engine/catchup.rs`; see
+[internals](internals.md), "The catch-up after a build"). Each of them pins `LAZYVIEW_SUPERVISOR` to
+`adaptive`: that apply is the supervisor's chunked run, and under `off` the engine keeps the inline
+one, where no run exists to observe (the `SUPERVISED` constant, `tests/regressions/catchup.rs:1692`).
+`reg_catchup_and_the_inline_apply_agree` changes a joined table once and compares the two paths of the
+same lookups — a live version's table read on the loop's session, a new version's shadow read on the
+run's own sessions — against the oracle on every target, and holds the run to having applied the
+change itself: its own cost line must name the units the lookup resolved, and no catch-up of the view
+may have failed, because a failed one is replaced by a rebuild whose catch-up has nothing left to do
+and the oracle could not tell the two apart. `reg_catchup_changes_during_the_run_hold_the_floor` lets
+one change arrive while the run stands at its park and be refused by one target after the swap (a
+trigger on the shadow, which travels with the table when it is renamed), then applies further witness
+rows and reads `applied()`: it must stay below that change until the target that refused it writes it.
+`reg_catchup_definition_change_mid_run_replaces_the_run` lands a renaming definition change while the
+run stands at its park: the live version resumes, the newest definition serves exactly, and the
+abandoned shadow and the retired table are gone from every target.
 
 Throughput benchmark:
 
