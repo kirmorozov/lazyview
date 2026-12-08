@@ -468,6 +468,14 @@ impl Refusal {
             reason: format!("{e:#}"),
         }
     }
+
+    /// Whether this is the refusal of a CARRIED index (a hand-made one a rebuild left for the pass,
+    /// [`HandMade::wanted`]) rather than of a declaration: a carried index has no statement of its
+    /// own, a declaration always has one. A declaration and a carry can share a name only until
+    /// [`with_carry`] gives it to the declaration, and the declaration's verdict is not the carry's.
+    pub(crate) fn of_carried(&self) -> bool {
+        self.stmts.is_empty()
+    }
 }
 
 /// What the failed/satisfied record and `/stats` call a declared key that gave itself no name: the
@@ -1141,7 +1149,8 @@ pub(crate) async fn mysql_index_sets(
 }
 
 /// The **hand-made** indexes (kind 3) of `schema`.`table`: every index the table carries that is
-/// neither one of the engine's own keys nor one lazyview built from a declaration (`built`).
+/// neither one of the engine's own keys nor one lazyview owns by name (`owned`, [`owned_names`]:
+/// what the definition declares and what lazyview built from a declaration).
 ///
 /// This is the read that makes a rebuild carry them over, so it reads what re-CREATING an index
 /// needs: the prefix lengths MySQL stores (`SUB_PART`) and the index's kind. Anything lazyview
@@ -1152,7 +1161,7 @@ pub(crate) async fn mysql_hand_made(
     conn: &mut mysql_async::Conn,
     schema: &str,
     table: &str,
-    built: &[String],
+    owned: &[String],
     cols: &[String],
 ) -> Result<Vec<HandMade>> {
     let stats: Vec<(String, Option<String>, i64, String, Option<i64>)> = conn
@@ -1165,13 +1174,13 @@ pub(crate) async fn mysql_hand_made(
         )
         .await?;
     Ok(fold_hand_made(
-        fold_statistics_rows(table, stats, built),
+        fold_statistics_rows(table, stats, owned),
         cols,
     ))
 }
 
 /// Folds the `information_schema.STATISTICS` rows of one table (one row per key part) into the
-/// indexes a rebuild has to re-create, dropping the engine's own keys and what lazyview built.
+/// indexes a rebuild has to re-create, dropping the engine's own keys and what lazyview owns.
 ///
 /// **`parts` holds exactly one entry per column**, `None` = the whole column: `SUB_PART` is NULL for
 /// a whole column, so collecting it with `into_iter()` yields *no* entry and the key of the first
@@ -1185,11 +1194,11 @@ pub(crate) async fn mysql_hand_made(
 fn fold_statistics_rows(
     table: &str,
     stats: Vec<(String, Option<String>, i64, String, Option<i64>)>,
-    built: &[String],
+    owned: &[String],
 ) -> Vec<CarryRow> {
     let mut rows: Vec<CarryRow> = Vec::new();
     for (name, col, non_unique, kind, part) in stats {
-        if is_engine_key(table, &name) || built.iter().any(|b| b.eq_ignore_ascii_case(&name)) {
+        if is_engine_key(table, &name) || owned.iter().any(|b| b.eq_ignore_ascii_case(&name)) {
             continue;
         }
         let fulltext = kind.eq_ignore_ascii_case("FULLTEXT");
@@ -1318,16 +1327,17 @@ pub(crate) async fn index_sets(
 /// `cols` are the columns the NEW table will have (its layout): an index over a column the new table
 /// does not carry comes back with `why` naming that column, which is the ONE ERROR line the owner's
 /// ruling of 2026-12-04 allows — the view, the swap and every other index go on without it.
+/// `owned` is what lazyview owns by name ([`owned_names`]), which is never carried.
 pub(crate) async fn hand_made(
     conn: &mut Conn,
     schema: &str,
     table: &str,
-    built: &[String],
+    owned: &[String],
     cols: &[String],
 ) -> Result<Vec<HandMade>> {
     match conn {
-        Conn::Mysql(c) => mysql_hand_made(c, schema, table, built, cols).await,
-        Conn::Postgres(c) => c.hand_made(schema, table, built, cols).await,
+        Conn::Mysql(c) => mysql_hand_made(c, schema, table, owned, cols).await,
+        Conn::Postgres(c) => c.hand_made(schema, table, owned, cols).await,
     }
 }
 
@@ -1652,6 +1662,61 @@ pub(crate) fn built_record(
         .collect()
 }
 
+/// The declared set `want` with what a rebuild carried (`carry`, the hand-made indexes of the table
+/// it replaced) appended — **one name, one index** (#624). A carried entry whose name lazyview owns
+/// is not the operator's, whatever the read that carried it believed, and is left out:
+///
+/// * a name the definition declares belongs to the declaration ([`plan_changes`]: "the declaration
+///   owns the name it declares, whoever put the shape there"). Kept, it asked the server for the
+///   same name twice; PostgreSQL answered the second `CREATE INDEX CONCURRENTLY` with 42P07, and
+///   the cleanup of that refusal dropped the index the first statement had just built — every
+///   period, while the refused carry stayed armed (#624);
+/// * a name the view's record says lazyview built ([`built_record`]) is kind 2: the declaration
+///   that built it decides whether it stays, never a carry.
+///
+/// The carry is read off the old table by a rebuild ([`hand_made`]) against the record AS IT WAS
+/// when the rebuild started, and a pass that built a declared index in the meantime has not been
+/// folded into it yet; it is applied here, by the pass, against the record as it is now. That is
+/// what keeps a carry that outlived the record it was read against from ever costing the view an
+/// index it owns.
+fn with_carry(mut want: Vec<Wanted>, carry: &[Wanted], built: &[String]) -> Vec<Wanted> {
+    let declared = want.len();
+    for c in carry {
+        let owned = want[..declared]
+            .iter()
+            .any(|w| w.name.eq_ignore_ascii_case(&c.name))
+            || built.iter().any(|b| b.eq_ignore_ascii_case(&c.name));
+        if !owned {
+            want.push(c.clone());
+        }
+    }
+    want
+}
+
+/// The names lazyview owns on a view's table, the line a rebuild's read of the OLD table draws
+/// between its own indexes and the operator's ([`hand_made`]): what the definition declares, as the
+/// target names it, and what the record says lazyview built. The declaration is the half that
+/// cannot lag — the record of a declared index is written only when the pass that built it is
+/// folded, so a rebuild that starts in between would otherwise carry the view's own declared index
+/// as a hand-made one (#624).
+pub(crate) fn owned_names(
+    view: &str,
+    decls: &[IndexDecl],
+    layout: &Layout,
+    srv: &ServerInfo,
+    naming: &Naming,
+    built: &[String],
+) -> Vec<String> {
+    let (want, _) = desired(view, decls, layout, srv, naming);
+    let mut out: Vec<String> = built.to_vec();
+    for w in want {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(&w.name)) {
+            out.push(w.name);
+        }
+    }
+    out
+}
+
 /// What the online pass owes `schema`.`table`, before any statement is sent.
 ///
 /// This is the read [`shape_matches`] is — a question about the table, asked on a read connection —
@@ -1692,6 +1757,7 @@ pub(crate) fn owed_online(
     layout: &Layout,
     decls: &[IndexDecl],
     naming: &Naming,
+    built: &[String],
     have: &[Actual],
     srv: &ServerInfo,
     extra: &[Wanted],
@@ -1699,8 +1765,8 @@ pub(crate) fn owed_online(
     // A declaration the target refuses (#278, #469) is not owed: it is recorded failed and never
     // tried again, so the view is without it by the failed record, not by this one. The refused
     // half of the answer is dropped here for exactly that reason — `converge` reports it.
-    let (mut want, _) = desired(view, decls, layout, srv, naming);
-    want.extend(extra.iter().cloned());
+    let (want, _) = desired(view, decls, layout, srv, naming);
+    let want = with_carry(want, extra, built);
     // What the table lacks, the FULLTEXT included (the online `ALTER` would not add that one: the
     // rebuild the live pass plans does, and until it runs the view is without it all the same).
     let mut names: Vec<String> = want
@@ -1735,10 +1801,10 @@ pub(crate) fn online_plan(
     have: &[Actual],
     extra: &[Wanted],
 ) -> (Vec<String>, Vec<Wanted>, bool, Vec<Refusal>) {
-    let (mut want, refused) = desired(view, decls, layout, srv, naming);
+    let (want, refused) = desired(view, decls, layout, srv, naming);
     // What a rebuild deferred to this pass (the hand-made indexes PostgreSQL could not name while
     // the live table held them) rides the same plan as a declaration: one decision, one pass.
-    want.extend(extra.iter().cloned());
+    let want = with_carry(want, extra, built);
     // `plan_changes` is the ONE decision of what a table must lose and gain; this is the pass that
     // sends it, so the family differs only in the statements, never in the rule.
     let (drops, adds, shadow) = plan_changes(table, &want, have, built, true, srv);
@@ -1859,11 +1925,15 @@ pub(crate) async fn apply_shadow(
     if matches!(srv.family(), Kind::Postgres) && conn.table_kind(schema, view).await?.is_some() {
         return Ok(Vec::new());
     }
-    let (mut want, mut refused) = desired(view, decls, layout, srv, naming);
-    // The carried ones are appended under their own names. A declaration owns its own name, and the
-    // carried set never holds an index lazyview built (the caller excluded those), so the two halves
-    // of `want` cannot name the same index.
-    want.extend(carry.iter().filter_map(|h| h.wanted(srv.family())));
+    let (want, mut refused) = desired(view, decls, layout, srv, naming);
+    // The carried ones are appended under their own names, by the one rule of the live pass: a
+    // declaration owns its own name, so a carried entry under it is not sent (#624). The caller read
+    // the carry against [`owned_names`], so it holds no index lazyview built either.
+    let carried: Vec<Wanted> = carry
+        .iter()
+        .filter_map(|h| h.wanted(srv.family()))
+        .collect();
+    let want = with_carry(want, &carried, &[]);
     if want.is_empty() {
         return Ok(refused);
     }
@@ -2893,6 +2963,112 @@ mod tests {
         let mut h = hand("hm_e", &["total"], &[None]);
         h.why = Some("column `total` does not exist".to_string());
         assert!(h.wanted(Kind::Mysql).is_none(), "a `why` is never rendered");
+    }
+
+    /// #624: a carry is the operator's indexes, and a name lazyview owns is never one of them,
+    /// whatever the read that carried it believed. A rebuild that started while a pass had built a
+    /// declared index and not been folded yet read the old table against a record that did not name
+    /// it, and carried the declaration as a hand-made index; the pass after the swap then asked for
+    /// the same name twice, PostgreSQL refused the second with 42P07, and the cleanup of that refusal
+    /// dropped the first. One name is one index: the declaration's, or, for a name the record says
+    /// lazyview built, the record's kind 2.
+    #[test]
+    fn a_carry_never_asks_for_a_name_lazyview_owns() {
+        let l = layout(&[
+            col("id", "int"),
+            col("total", "decimal(10,2)"),
+            col("n", "bigint"),
+        ]);
+        let decls = [decl("i_total", &["total"])];
+        let actual = |name: &str, cols: &[&str]| Actual {
+            name: name.to_string(),
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            unique: false,
+            fulltext: false,
+            invalid: false,
+            primary: false,
+        };
+        for dsn in [MYSQL, MARIADB, POSTGRES] {
+            let s = srv(dsn);
+            let carry: Vec<Wanted> = [hand("i_total", &["total"], &[]), hand("hm_n", &["n"], &[])]
+                .iter()
+                .filter_map(|h| h.wanted(s.family()))
+                .collect();
+            // (a) the pass after the swap, on a table that carries none of them yet: each name once,
+            // and the one sent under the declared name is the declaration (its statement is what a
+            // refusal would be recorded by).
+            let (drops, adds, _, refused) = online_plan(
+                "orders",
+                "orders",
+                &l,
+                &decls,
+                &s,
+                &naming(),
+                &[],
+                &[],
+                &carry,
+            );
+            let names: Vec<&str> = adds.iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(names, ["i_total", "hm_n"], "{dsn}: one name, one statement");
+            assert_eq!(
+                adds[0].stmts,
+                [decls[0].stmt.clone()],
+                "{dsn}: the declaration's"
+            );
+            assert!(drops.is_empty() && refused.is_empty(), "{dsn}");
+            let owed = owed_online("orders", &l, &decls, &naming(), &[], &[], &s, &carry);
+            assert_eq!(owed.names, ["i_total", "hm_n"], "{dsn}: owed once each");
+            // (b) a name the record says lazyview built and the definition no longer declares is
+            // kind 2: the carry does not keep it, the plan drops it, the operator's own stays wanted.
+            let have = [actual("i_total", &["total"])];
+            let built = ["i_total".to_string()];
+            let (drops, adds, _, _) = online_plan(
+                "orders",
+                "orders",
+                &l,
+                &[],
+                &s,
+                &naming(),
+                &built,
+                &have,
+                &carry,
+            );
+            assert_eq!(
+                drops,
+                ["i_total"],
+                "{dsn}: kind 2 whose declaration is gone"
+            );
+            let names: Vec<&str> = adds.iter().map(|w| w.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["hm_n"],
+                "{dsn}: only the operator's index is carried"
+            );
+            // (c) the verdict that keeps a carry armed is the carried index's own, never the
+            // declaration's under the same name.
+            let e = anyhow!("refused");
+            assert!(Refusal::of_wanted(&carry[0], &e).of_carried(), "{dsn}");
+            let (want, _) = desired("orders", &decls, &l, &s, &naming());
+            assert!(
+                !Refusal::of_wanted(&want[0], &e).of_carried(),
+                "{dsn}: a declaration's"
+            );
+        }
+        // (d) what a rebuild's read of the old table keeps out of the carry: the record, and the
+        // declarations as the target names them (here PostgreSQL's prefixed physical name).
+        let shared = Naming {
+            shared: vec!["i_total".to_string()],
+            taken: Vec::new(),
+        };
+        let own = owned_names(
+            "orders",
+            &decls,
+            &l,
+            &srv(POSTGRES),
+            &shared,
+            &["i_old".to_string()],
+        );
+        assert_eq!(own, ["i_old", "orders_i_total"]);
     }
 
     /// The MySQL read folds one `STATISTICS` row per key part: the parts list has to stay **one entry

@@ -6575,6 +6575,453 @@ fn idx_a_carry_the_dead_engine_owed_is_created_by_the_next_start() {
     );
 }
 
+/// The second view of the #624 case: a view of its own table on the same PostgreSQL target, whose
+/// declared index is the statement the case's gate holds, so that the pass's turn stays open while
+/// the first view rebuilds.
+const GATE_VIEW: &str = "ent_names";
+
+/// Whether the index set `got` holds a valid index `name` whose key is exactly `cols`.
+fn has_valid(got: &[Idx], name: &str, cols: &[&str]) -> bool {
+    got.iter().any(|(n, c, _, k)| {
+        n == name && k != "INVALID" && c.iter().map(String::as_str).eq(cols.iter().copied())
+    })
+}
+
+/// `_lazyview_state.carry_indexes` of `view` on `target` as text: `Some("")` is the cleared record,
+/// `None` no state row at all.
+async fn carry_record(c: &mut Conn, view: &str, target: &str) -> Result<Option<String>> {
+    typed_first(
+        c,
+        format!(
+            "SELECT COALESCE(CAST(`carry_indexes` AS CHAR), '') FROM `_lazyview_state` \
+             WHERE `name` = {} AND `target` = {}",
+            q(view),
+            q(target)
+        ),
+    )
+    .await
+}
+
+/// The lock requests on `schema`.`table` the server has not granted: the witness that a statement
+/// is held by a case's gate, rather than merely not having run yet.
+async fn pg_lock_waiters(client: &Client, schema: &str, table: &str) -> Result<i64> {
+    let row = client
+        .query_one(
+            "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 AND NOT l.granted",
+            &[&schema, &table],
+        )
+        .await
+        .with_context(|| format!("the lock waiters of {schema}.{table} (pg_locks)"))?;
+    Ok(row.get(0))
+}
+
+/// What the engine's record says it built on `pg` for `view` (`/stats` `built_indexes`).
+fn built_on_pg(eng: &Engine, schema: &str, view: &str) -> Vec<String> {
+    stats_in(eng, schema, view)
+        .map(|s| {
+            s.built_indexes
+                .iter()
+                .filter(|b| b.target == "pg")
+                .map(|b| b.index.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #624, the interleaving itself — held open by a gate, not hoped for. The record of a declared
+/// index lazyview built is written when the pass that built it is FOLDED, and a rebuild reads the
+/// old table's hand-made indexes against the record as it was when the rebuild STARTED: a rebuild
+/// that starts between the two carried the view's own declared index as the operator's. On
+/// PostgreSQL the pass after the swap then asked for the same name twice (once declared, once
+/// carried), the server refused the second `CREATE INDEX CONCURRENTLY` with 42P07, the refusal's
+/// cleanup dropped the index the first had just built, and the refused carry stayed armed — so every
+/// recheck repeated it and the declared index never stayed (CI run 47748802351: "converged the
+/// declared indexes online" every 8 s for 180 s, the table never carrying `i_total`).
+/// `edge · PG target`
+/// (a) H1's script and a second view `ent_names` on `pg`, both ready; the gate: a transaction that
+/// holds `SHARE UPDATE EXCLUSIVE` on `ent_names`; ONE definition change gives `item_totals` a new
+/// declaration `i_cnt` and `ent_names` one of its own, so one turn of the pass serves both —
+/// `item_totals` first (definition order) builds `i_cnt`, then `ent_names`' statement waits behind
+/// the gate and the turn's report, the fold that records `i_cnt` as built, waits with it; then a
+/// source column type change rebuilds `item_totals`, and the gate opens once the swap is done;
+/// (c) the swapped-in table carries `i_total` and `i_cnt`, the carry record is spent, the built
+/// record names both, and two more rechecks leave it so.
+#[test]
+fn idx_a_rebuild_during_a_pass_keeps_the_declared_index_pg_target() {
+    scenario(
+        "idx_a_rebuild_during_a_pass_keeps_the_declared_index_pg_target",
+        |ctx| async move {
+            let case = im_case("lvt_im_midpass_pg", &[IM_DECL]);
+            let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+                ctx.log(format!(
+                    "{}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                     integration-pg job, step `indexes (postgres target)`)",
+                    case.id
+                ));
+                return Ok(());
+            };
+            pg_leg_ran(&ctx.test, case.id, &server);
+            let pgdb = pg::new_pg_db(&server, case.tag).await?;
+            let r = rebuild_during_a_pass(&ctx, case, &pgdb).await;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            r
+        },
+    );
+}
+
+async fn rebuild_during_a_pass(ctx: &Arc<Ctx>, case: &'static Case, pgdb: &pg::PgDb) -> Result<()> {
+    let id = case.id;
+    let env = target_env(&[("pg", &pgdb.dsn)]);
+    let mut ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+    // The gated statement waits for its table lock up to the session's `lock_timeout`, which is this
+    // hook: the case opens the gate itself, and the hook only bounds a case that dies holding it.
+    ov.push(("LAZYVIEW_TEST_LOCK_WAIT_S", "600"));
+    let db = ctx.new_db(case.tag).await?;
+    let mut sc = db.conn().await?;
+    exec_all(&mut sc, case.ddl).await?;
+    ensure_lazyview_table(&mut sc).await?;
+    let mut gate_view = ViewSpec::new(GATE_VIEW, Kind::Incremental, SEL_NAMES);
+    gate_view.definition = script(GATE_VIEW, SEL_NAMES, &[]);
+    // `item_totals` first: a target's jobs are queued in definition order, so its statement runs
+    // before the gated one in the turn they share.
+    let ids = add_views(
+        &mut sc,
+        &[spec_of(case, Some("pg")), gate_view.with_targets("pg")],
+    )
+    .await?;
+    let (view_id, gate_id) = (ids[IM_VIEW], ids[GATE_VIEW]);
+    let mut eng = ctx.start_engine(&db, &ov)?;
+    let client = pg::connect(&pgdb.dsn).await?;
+    let schema = pgdb.schema.clone();
+    let my = scalar(&mut sc, "SELECT DATABASE()")
+        .await?
+        .unwrap_or_default();
+    settle(&mut eng, &mut sc, id, IM_VIEW, "pg", "ready", t_ready()).await?;
+    settle(&mut eng, &mut sc, id, GATE_VIEW, "pg", "ready", t_ready()).await?;
+    // The starting point: the table carries the declaration and the record says lazyview built it.
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        let got = pg_idx(&client, &schema, IM_VIEW).await?;
+        let rec = built_on_pg(&eng, &my, IM_VIEW);
+        if has_valid(&got, "i_total", &["total"]) && rec == ["i_total"] {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{id} (a): `{IM_VIEW}` never settled on its declared index: it carries {got:?}, the \
+             built record is {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // (a) the gate: nothing the engine does to `ent_names` waits on it except the pass's own
+    // `CREATE INDEX CONCURRENTLY` (writers take ROW EXCLUSIVE, readers ACCESS SHARE; neither
+    // conflicts with SHARE UPDATE EXCLUSIVE, which conflicts with itself).
+    let gate = pg::connect(&pgdb.dsn).await?;
+    gate.batch_execute(&format!(
+        "BEGIN; LOCK TABLE \"{schema}\".\"{GATE_VIEW}\" IN SHARE UPDATE EXCLUSIVE MODE"
+    ))
+    .await
+    .context("taking the gate on ent_names")?;
+    // (a) ONE definition change for both views: one reload arms both passes at once, so one turn of
+    // the target serves both jobs.
+    exec(&mut sc, "START TRANSACTION").await?;
+    for (def, stmt) in [
+        (view_id, "CREATE INDEX i_cnt ON item_totals (n)"),
+        (gate_id, "CREATE INDEX i_name ON ent_names (name)"),
+    ] {
+        exec(
+            &mut sc,
+            &format!(
+                "UPDATE _lazyview SET definition = CONCAT(definition, '; ', {}) WHERE id = {def}",
+                q(stmt)
+            ),
+        )
+        .await?;
+    }
+    exec(&mut sc, "COMMIT").await?;
+    // The shape #624 needs, witnessed: `i_cnt` is on the table, and the turn that built it is still
+    // out — its next statement waits behind the gate, so its report (the fold that records `i_cnt`
+    // as built) cannot have been taken.
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        let got = pg_idx(&client, &schema, IM_VIEW).await?;
+        let waiting = pg_lock_waiters(&client, &schema, GATE_VIEW).await?;
+        if has_valid(&got, "i_cnt", &["n"]) && waiting > 0 {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{id} (a): the pass never reached the shape the case needs — `{IM_VIEW}` carrying \
+             `i_cnt` ({got:?}) while the turn that built it waits behind the gate on \
+             `{GATE_VIEW}` ({waiting} lock request(s) waiting)"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rec = built_on_pg(&eng, &my, IM_VIEW);
+    ensure!(
+        !rec.iter().any(|b| b == "i_cnt"),
+        "{id} (a): the record names `i_cnt` while the turn that built it is still out ({rec:?}): \
+         the case would not reproduce the interleaving"
+    );
+    // (a) the rebuild, started and swapped while the record lags the table.
+    let swapped = pg_table_oid(&client, &schema, IM_VIEW).await?;
+    exec(&mut sc, "ALTER TABLE items MODIFY amount DOUBLE NOT NULL").await?;
+    exec(&mut sc, "INSERT INTO items VALUES (9, 4, 3.25)").await?;
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        if pg_table_oid(&client, &schema, IM_VIEW).await? != swapped {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{id} (a): the rebuild of `{IM_VIEW}` never swapped (the live name still points at \
+             {swapped})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    ensure!(
+        pg_lock_waiters(&client, &schema, GATE_VIEW).await? > 0,
+        "{id} (a): the gated statement stopped waiting before the swap: the turn was not held \
+         across it"
+    );
+    gate.batch_execute("COMMIT")
+        .await
+        .context("opening the gate")?;
+    // (c) the swapped-in table converges: every declared index on it, nothing owed, the record whole.
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        let got = pg_idx(&client, &schema, IM_VIEW).await?;
+        let carry = carry_record(&mut sc, IM_VIEW, "pg").await?;
+        let rec = built_on_pg(&eng, &my, IM_VIEW);
+        if has_valid(&got, "i_total", &["total"])
+            && has_valid(&got, "i_cnt", &["n"])
+            && carry.as_deref() == Some("")
+            && rec == ["i_cnt", "i_total"]
+        {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{id} (c): a rebuild that started while the pass that built `i_cnt` was still out \
+             must leave every declared index on the table it swaps in and owe nothing: the table \
+             carries {got:?}, `carry_indexes` is {carry:?}, the built record is {rec:?} (a \
+             declared index carried as the operator's is the #624 loop: the pass creates it, asks \
+             for the same name again as a carry, PostgreSQL refuses that with 42P07, the refusal's \
+             cleanup drops the first, and the refused carry keeps the loop armed)"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // (c) and it stays so: two more rechecks of the target, witnessed by their catalog reads.
+    let base = eng.snapshot().index_catalog_reads;
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        if eng.snapshot().index_catalog_reads >= base + 2 {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{id} (c): the periodic pass did not run twice more to be measured against"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let got = pg_idx(&client, &schema, IM_VIEW).await?;
+    let carry = carry_record(&mut sc, IM_VIEW, "pg").await?;
+    ensure!(
+        has_valid(&got, "i_total", &["total"])
+            && has_valid(&got, "i_cnt", &["n"])
+            && carry.as_deref() == Some(""),
+        "{id} (c): two rechecks later the table carries {got:?} and `carry_indexes` is {carry:?}"
+    );
+    let theirs = pg_idx(&client, &schema, GATE_VIEW).await?;
+    ensure!(
+        has_valid(&theirs, "i_name", &["name"]),
+        "{id} (c): the gated view's own declaration never landed once the gate opened: {theirs:?}"
+    );
+    let said = reported_lines(&eng.log_path, "i_cnt")?;
+    ensure!(
+        said.is_empty(),
+        "{id} (c): a declared index the pass built is no failure of anything: {said:?}"
+    );
+    eng.stop().await
+}
+
+/// #624's record, as a deployment that hit it holds it: the swap wrote the declared index into
+/// `_lazyview_state.carry_indexes` as the operator's, and the next start arms its pass from that row.
+/// The pass after a restart must give the name to the declaration — one index, built once, and the
+/// carry spent — instead of the create / create-again / 42P07 / drop loop that kept the view
+/// without it. `edge · PG target`
+/// (a) H1's script on `pg`, ready; the engine stopped; `i_total` dropped by hand and the state row's
+/// `carry_indexes` set to the record the #624 swap wrote (`i_total` over `total`); (b) corpus `B`;
+/// (c) the start puts `i_total` back, the carry record is cleared, nothing is recorded failed, and
+/// two more rechecks leave it so.
+#[test]
+fn idx_a_carry_naming_a_declared_index_never_costs_the_view_it_pg_target() {
+    scenario(
+        "idx_a_carry_naming_a_declared_index_never_costs_the_view_it_pg_target",
+        |ctx| async move {
+            let case = im_case("lvt_im_carrydecl_pg", &[IM_DECL]);
+            let id = case.id;
+            let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+                ctx.log(format!(
+                    "{id}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                     integration-pg job, step `indexes (postgres target)`)"
+                ));
+                return Ok(());
+            };
+            pg_leg_ran(&ctx.test, id, &server);
+            let pgdb = pg::new_pg_db(&server, case.tag).await?;
+            let spec = spec_of(case, Some("pg"));
+            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+            let (db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &ov).await?;
+            let client = pg::connect(&pgdb.dsn).await?;
+            let schema = pgdb.schema.clone();
+            settle(&mut eng, &mut sc, id, IM_VIEW, "pg", "ready", t_ready()).await?;
+            pg_wait_idx(
+                &mut eng,
+                &client,
+                id,
+                &schema,
+                IM_VIEW,
+                &["i_total"],
+                t_ready(),
+            )
+            .await?;
+            eng.stop().await?;
+            // (a) what #624 leaves behind.
+            client
+                .batch_execute(&format!("DROP INDEX \"{schema}\".\"i_total\""))
+                .await
+                .context("dropping i_total by hand")?;
+            exec(
+                &mut sc,
+                "UPDATE `_lazyview_state` SET `carry_indexes` = \
+                 '[{\"index\":\"i_total\",\"columns\":[\"total\"],\"parts\":[null],\"unique\":false,\
+                 \"fulltext\":false}]' \
+                 WHERE `name` = 'item_totals' AND `target` = 'pg'",
+            )
+            .await?;
+            let wrote = carry_record(&mut sc, IM_VIEW, "pg").await?;
+            ensure!(
+                wrote.as_deref().is_some_and(|w| w.contains("i_total")),
+                "{id} (a): the UPDATE hit no state row or wrote nothing ({wrote:?})"
+            );
+            // (c) the next start.
+            let mut eng = ctx.start_engine(&db, &ov)?;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                let got = pg_idx(&client, &schema, IM_VIEW).await?;
+                let carry = carry_record(&mut sc, IM_VIEW, "pg").await?;
+                if has_valid(&got, "i_total", &["total"]) && carry.as_deref() == Some("") {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): a carry record naming the declared index must not cost the view \
+                     that index: the table carries {got:?} and `carry_indexes` is {carry:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let base = eng.snapshot().index_catalog_reads;
+            let deadline = std::time::Instant::now() + t_ready();
+            loop {
+                eng.check_alive()?;
+                if eng.snapshot().index_catalog_reads >= base + 2 {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() <= deadline,
+                    "{id} (c): the periodic pass did not run twice more to be measured against"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let got = pg_idx(&client, &schema, IM_VIEW).await?;
+            ensure!(
+                has_valid(&got, "i_total", &["total"]),
+                "{id} (c): two rechecks later the table carries {got:?}"
+            );
+            let rec = failed_record(&mut sc, IM_VIEW, "pg").await?;
+            ensure!(
+                rec.is_empty(),
+                "{id} (c): the declaration was never refused, nothing is failed: {rec:?}"
+            );
+            eng.stop().await?;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            Ok(())
+        },
+    );
+}
+
+/// A refused `CREATE INDEX CONCURRENTLY` leaves an INVALID index behind only when the build got as
+/// far as the catalog, and the cleanup that drops it may drop only THAT index. A refusal raised
+/// before (the name is taken, 42P07) created nothing, and on PostgreSQL index names are schema-wide:
+/// a drop by name alone took whatever held the name — in #624 the index the same pass had just
+/// built, and here an operator's index on a table lazyview has nothing to do with.
+/// `edge · PG target`
+/// (a) before the engine starts, the target schema holds an operator's table `op_ledger (k)` with an
+/// index named `i_total`; then H1's script on `pg`, which declares `i_total`; (b) corpus `B`; (c) the
+/// declaration is refused and recorded (the name is taken), the view is `ready`, and the
+/// operator's `i_total` on `op_ledger` is still there.
+#[test]
+fn idx_a_refused_taken_name_never_drops_another_tables_index_pg_target() {
+    scenario(
+        "idx_a_refused_taken_name_never_drops_another_tables_index_pg_target",
+        |ctx| async move {
+            let case = im_case("lvt_im_taken_pg", &[IM_DECL]);
+            let id = case.id;
+            let Some(server) = pg::pg_servers().and_then(|v| v.into_iter().next()) else {
+                ctx.log(format!(
+                    "{id}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                     integration-pg job, step `indexes (postgres target)`)"
+                ));
+                return Ok(());
+            };
+            pg_leg_ran(&ctx.test, id, &server);
+            let pgdb = pg::new_pg_db(&server, case.tag).await?;
+            let client = pg::connect(&pgdb.dsn).await?;
+            let schema = pgdb.schema.clone();
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE \"{schema}\".\"op_ledger\" (k int); \
+                     CREATE INDEX i_total ON \"{schema}\".\"op_ledger\" (k)"
+                ))
+                .await
+                .context("the operator's table and index")?;
+            let spec = spec_of(case, Some("pg"));
+            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let ov: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
+            let (_db, mut eng, mut sc) = open(&ctx, case.tag, case.ddl, &spec, &ov).await?;
+            expect_recorded(
+                &mut eng,
+                &mut sc,
+                id,
+                IM_VIEW,
+                "pg",
+                &["i_total"],
+                &["already exists"],
+            )
+            .await?;
+            let theirs = pg_idx(&client, &schema, "op_ledger").await?;
+            ensure!(
+                has_valid(&theirs, "i_total", &["k"]),
+                "{id} (c): the refusal of the declaration took the operator's own index on \
+                 another table with it: `op_ledger` carries {theirs:?}"
+            );
+            eng.stop().await?;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            Ok(())
+        },
+    );
+}
+
 /// The other half of kind 3's contract: what the ENGINE owns comes back on its own. An index the
 /// operator drops by hand is not a failure, not an error and not a state — it is the pass's job, on
 /// the period, while the engine runs; and a start is the same routine, not a second one.

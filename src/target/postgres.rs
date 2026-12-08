@@ -1066,7 +1066,8 @@ impl PgConn {
     /// The **hand-made** indexes (kind 3) of one of our tables, for the rebuild that carries them
     /// onto the shadow (see [`crate::target::decls::HandMade`]). Same rule as the MySQL family's
     /// [`crate::target::decls::mysql_hand_made`]: everything the table carries that is neither an
-    /// engine key nor one lazyview built from a declaration (`built`) is the operator's.
+    /// engine key nor one lazyview owns by name (`owned`, [`crate::target::decls::owned_names`]) is
+    /// the operator's.
     ///
     /// An index lazyview cannot render back as itself comes with `why` set — a non-`btree` access
     /// method (GIN, GiST, HASH, SPATIAL), a partial index (`indpred`), an index over an expression
@@ -1076,7 +1077,7 @@ impl PgConn {
         &self,
         schema: &str,
         table: &str,
-        built: &[String],
+        owned: &[String],
         cols: &[String],
     ) -> Result<Vec<crate::target::decls::HandMade>> {
         let stats = self
@@ -1102,7 +1103,7 @@ impl PgConn {
         for r in stats {
             let name: String = r.get(0);
             if crate::target::decls::is_engine_key(table, &name)
-                || built.iter().any(|b| b.eq_ignore_ascii_case(&name))
+                || owned.iter().any(|b| b.eq_ignore_ascii_case(&name))
             {
                 continue;
             }
@@ -1184,20 +1185,46 @@ impl PgConn {
             if !crate::target::decls::is_refusal(&e) {
                 return Err(e);
             }
-            // A refused `CONCURRENTLY` build leaves its INVALID index behind: it goes now, with
-            // the declaration it belonged to (the owner's rule: recorded, never retried).
-            let drop = format!(
-                "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
-                quote_ident(schema),
-                quote_ident(&w.name)
-            );
-            self.client
-                .batch_execute(&drop)
-                .await
-                .with_context(|| format!("dropping the refused index `{}` of {s}", w.name))?;
+            // A refused `CONCURRENTLY` build that got as far as the catalog leaves its INVALID index
+            // behind: it goes now, with the declaration it belonged to (the owner's rule: recorded,
+            // never retried). Only THAT index, though: a refusal raised before the build — the name
+            // is taken (42P07), a column that does not exist — created nothing, and the relation the
+            // name then points at is somebody else's in this schema-wide namespace: another table's
+            // index, or the valid one an earlier statement of this pass just built (#624). A drop by
+            // name alone took it with the refusal.
+            if self.invalid_index_on(schema, table, &w.name).await? {
+                let drop = format!(
+                    "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+                    quote_ident(schema),
+                    quote_ident(&w.name)
+                );
+                self.client
+                    .batch_execute(&drop)
+                    .await
+                    .with_context(|| format!("dropping the refused index `{}` of {s}", w.name))?;
+            }
             refused.push(crate::target::decls::Refusal::of_wanted(w, &e));
         }
         Ok(refused)
+    }
+
+    /// Whether `schema`.`table` carries an INVALID index named `name` — the leftover of a refused
+    /// `CREATE INDEX CONCURRENTLY` on this very table, and the only index the refusal's cleanup in
+    /// [`Self::converge_declarations`] may drop. Asked on the refusal path only.
+    async fn invalid_index_on(&self, schema: &str, table: &str, name: &str) -> Result<bool> {
+        let found = self
+            .client
+            .query_opt(
+                "SELECT 1 FROM pg_index i \
+                 JOIN pg_class c ON c.oid = i.indexrelid \
+                 JOIN pg_class t ON t.oid = i.indrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 WHERE n.nspname = $1 AND t.relname = $2 AND c.relname = $3 AND NOT i.indisvalid",
+                &[&schema.to_string(), &table.to_string(), &name.to_string()],
+            )
+            .await
+            .with_context(|| format!("reading index `{name}` of {schema}.{table}"))?;
+        Ok(found.is_some())
     }
 
     /// The ownership marker (see [`crate::target::marker`]) of an existing table, if its

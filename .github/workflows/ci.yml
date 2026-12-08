@@ -20,6 +20,17 @@ name: ci
 #                             2026-12-03: the author gets the full proof from the PR's own run, with no
 #                             second run of the same sha). Before it the draft flag won, so a labelled
 #                             draft ran the fast set while the author paid for a manual full run too.
+#   ci:selected label      -> the PATH-SELECTED required set (the ready set, NOT the comprehensive ci:full)
+#                             on the pull request's OWN run, DRAFT included (owner 2026-12-06 "will it
+#                             speed up ci/cd?"). The lander adds `ci:selected` once the guard PASS marker
+#                             exists for the head (its dispatch is ci-selected-label.yml, which runs ci.yml
+#                             with `selected=true` + `pr_number`), so the path-selected checks go green
+#                             while the PR is still a DRAFT and marking it ready is COVERED by them: the
+#                             ready_for_review run reuses the head's green run (scripts/ci-cover.sh) and
+#                             costs ~1-2 min (scope + `ci ok`) instead of a second full run. The path-
+#                             selected set still runs ONCE per head; a red or missing check on the head
+#                             never covers, so the ready run runs its set (no required check is skipped
+#                             without a SUCCESS on the exact head).
 #   workflow_dispatch      -> the COMPREHENSIVE set plus the 30-minute soak (that is how a branch with no
 #                             pull request proves itself before merge); a pull request never runs that
 #                             soak, ci:full included: the nightly runs it on main (scripts/ci-cells.sh rule 6).
@@ -50,6 +61,16 @@ name: ci
 #     at or after the PR's base commit date, so a run from before main moved -- which tested an OLDER
 #     merge ref -- cannot cover anything.
 #   * a push to main or a tag and the nightly NEVER short-circuit: main proves its own tree every time.
+#   * THE DRAFT PROVES THE READY RUN (owner 2026-12-06 "will it speed up ci/cd?"): a DRAFT pull request
+#     labelled `ci:selected` (or a `selected=true` dispatch) ran the path-selected required set on the
+#     head, and its check-runs sit on that head; when the lander marks the PR ready, the ready_for_review
+#     run is COVERED by that run (a completed successful pull_request/workflow_dispatch run of the SAME
+#     head sha that passed every check the ready run needs), so ready costs the two cheap jobs below
+#     (~1-2 min) instead of the whole path-selected set again. It is the SAME rule as every other cover,
+#     with one boundary it must not cross: a check is skipped only when its check-run on the EXACT head
+#     SUCCEEDED -- a failed, pending or absent check never covers, so a red or missing required check
+#     still runs (scripts/ci-cover.sh --self-test proves each case; the lander only readies a head whose
+#     path-selected checks it has seen green on the exact head, the rule at tmp/lvs-land-ready.sh).
 # A covered run is cheap on purpose (2 executed jobs: `run scope` and `ci ok`), and it is still a
 # complete verdict on GitHub: every check-run of the head reports, the skipped ones as SKIPPED.
 # The jobs: lint, helm (deploy/helm/lazyview: `helm lint --strict` and the render checks of
@@ -136,11 +157,14 @@ on:
   pull_request:
     # ready_for_review (owner 2026-11-26): a DRAFT PR runs only the fast jobs (see the header), so
     # marking it ready is what starts the heavy set -- without this type the full run would only
-    # arrive on the next push to the branch.
+    # arrive on the next push to the branch. With the `ci:selected` label the draft run already ran the
+    # path-selected set, so this ready_for_review run is COVERED by it (scripts/ci-cover.sh) and costs
+    # ~1-2 min; a red or missing check on the head still makes it run its set.
     # No `labeled` here: GitHub cannot filter a trigger by label, so every label would start a run (and
-    # a run that skips its jobs would leave SKIPPED check-runs on the head). Adding the ci:full label
-    # is handled by ci-full-label.yml, which dispatches this workflow (workflow_dispatch = the
-    # comprehensive set) on the PR branch; a push to a PR that carries the label reads it from the
+    # a run that skips its jobs would leave SKIPPED check-runs on the head). Adding the ci:full label is
+    # handled by ci-full-label.yml (it dispatches the comprehensive set), and adding the ci:selected
+    # label by ci-selected-label.yml (it dispatches this workflow with selected=true + pr_number, the
+    # path-selected set) on the PR branch; a push to a PR that carries either label reads it from the
     # event payload (scope job). No `paths` filter any more: the `scope` job tells a docs-only PR
     # apart, so `unit tests` reports on every PR (a required status check that never reports blocks
     # the merge forever).
@@ -155,6 +179,24 @@ on:
         required: false
         type: boolean
         default: false
+      # `selected=true` runs the PATH-SELECTED set of the pull request named by `pr_number` on the
+      # branch head -- the set a ready pull request runs -- instead of the comprehensive set, and never
+      # the 30-minute soak (scripts/ci-cells.sh rule 6). It is `ci:selected`'s dispatch: ci-selected-label.yml
+      # fires it when the lander adds the `ci:selected` label, so the required checks go green while the
+      # PR is still a draft and the ready_for_review run is COVERED by it (~1-2 min, scripts/ci-cover.sh).
+      # Leave it false for an ordinary manual run (the comprehensive set plus the 30-minute soak).
+      selected:
+        description: 'run only the path-selected required set of the PR named by pr_number (the draft proof), not the comprehensive set'
+        required: false
+        type: boolean
+        default: false
+      # The pull request whose changed paths `selected=true` routes through scripts/ci-cells.sh. Empty
+      # for an ordinary manual run.
+      pr_number:
+        description: 'pull request number whose changed paths the selected run routes (used only with selected=true)'
+        required: false
+        type: string
+        default: ''
   # Called by nightly.yml (the nightly on main HEAD). Its caller's event is `schedule`, so every
   # regular job skips and only the soak jobs and report run; workflow_call is listed alongside
   # schedule in those `if`s so the split holds whichever event name the called workflow sees.
@@ -267,13 +309,23 @@ jobs:
           RUN: ${{ github.run_id }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           LONG_SOAK: ${{ inputs.long_soak }}
+          # The `ci:selected` / selected-dispatch path (scripts/ci-cells.sh scope): a selected run proves
+          # the PATH-SELECTED required set of `PR_INPUT` on this head rather than the cheap draft base
+          # set or the comprehensive set. Empty for a normal run; scripts/ci-cover.sh still decides
+          # whether a green run on this head already covers it (one proof per commit).
+          SELECTED: ${{ inputs.selected }}
+          PR_INPUT: ${{ inputs.pr_number }}
         run: |
           set -o pipefail
           files=""
           # The PR's own file list (no deep fetch). An empty or failed list makes the script take the
-          # full set and say so: a run never guesses smaller than its diff.
+          # full set and say so: a run never guesses smaller than its diff. A selected workflow_dispatch
+          # (a lander's or a label's draft proof) needs the same list from the PR it names, so it fetches
+          # it too; a plain manual dispatch has no PR and takes the full set.
           if [ "$EVENT" = pull_request ]; then
             files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename') || files=""
+          elif [ "$EVENT" = workflow_dispatch ] && [ "$SELECTED" = true ] && [ -n "${PR_INPUT:-}" ]; then
+            files=$(gh api "repos/$REPO/pulls/$PR_INPUT/files" --paginate --jq '.[].filename') || files=""
           fi
           want=$(scripts/ci-cells.sh --scope <<<"$files")
           # The one proof per commit (scripts/ci-cover.sh): the same keys, plus covered=..., and when a
@@ -1485,6 +1537,14 @@ jobs:
         # soak, ci:full on a draft, and a docs-only run. It also fails if a ci.yml job can still start
         # on a covered run: every job must gate on a scope output or carry the covered clause.
         run: scripts/ci-cover.sh --self-test
+      - name: nightly coverage self-test
+        # scripts/coverage.sh decides what .github/workflows/coverage.yml publishes, so the two halves of it
+        # that cannot fail loudly are checked here: which binaries each CATEGORY counts (a swapped category
+        # would print the unit number as the integration one and nothing else would notice), that an empty
+        # .profraw set is an error rather than a silent 0 %, the three numbers with their night-to-night
+        # deltas, and that the below-bar ::warning:: guards the COMBINED figure alone (the owner's 90 % bar of
+        # 2026-11-05 was measured on that shape). Fixtures only: no cargo, no llvm, no servers.
+        run: scripts/coverage.sh --self-test
 
   helm:
     name: helm chart (lint + render)

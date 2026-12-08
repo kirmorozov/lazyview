@@ -2328,19 +2328,34 @@ fn reg_catchup_catches_up_under_an_open_replay_window() {
 /// * the run's own line stays the handful its two changes ask (`1..=64`), and
 /// * the instance's counter moves by more than ten times that over the same window, which is what
 ///   makes the first bound one a borrowed counter cannot satisfy: a run that reported the
-///   engine-wide delta would report the loop's thousands here and fail it. `red_arm5` of
-///   `tmp/catchup-reds.sh` is the leg that shows this test is red without the per-task tally.
+///   engine-wide delta would report the loop's hundreds here (`FOREIGN_FLOOR` keeps that number
+///   above the cap of 64, so the leg cannot meet the cap in the middle) and fail it. That
+///   engine-wide delta is measured, not assumed: the CI legs cited below each counted 100 to 107
+///   statements going around a parked run, every one of them work the run had to exclude.
 ///
 /// The window is a GATE, not a pause. `LAZYVIEW_TEST_CATCHUP_PARK=r_c_work` stops the run after it
 /// has taken the baseline of its own tally and before it asks a single statement of its own; this
-/// test then, in that order, puts the work it wants excluded around the run (2000 customers of
-/// another, live view moving region, one key per statement — `LAZYVIEW_QUERY_CHUNK=1`), proves that
-/// work actually arrived (the instance's counter moves by tens while the run stands there, so the
-/// statements the run must not count are real and they are in its window), and only then lets the
-/// run go (`Engine::release_catchup_park`). Nothing waits on a clock for an overlap: on a loaded or
-/// a slow host the same statements fall inside the window because the run is held open until they
-/// do. The earlier shape of this test slept 1500 ms and hoped; had the overlap missed the sleep, it
-/// would have passed having excluded nothing.
+/// test then, in that order, puts the work it wants excluded around the run (`MOVED_CUSTOMERS` of
+/// another, live view's customers moving region, one key per statement — `LAZYVIEW_QUERY_CHUNK=1`),
+/// proves that work actually arrived (`FOREIGN_FLOOR`: the instance's counter moves by hundreds
+/// while the run stands there, so the statements the run must not count are real and they are in
+/// its window), and only then lets the run go (`Engine::release_catchup_park`). Nothing waits on a
+/// clock for an overlap: on a loaded or a slow host the same statements fall inside the window
+/// because the run is held open until they do. The earlier shape of this test slept 1500 ms and
+/// hoped; had the overlap missed the sleep, it would have passed having excluded nothing.
+///
+/// The foreign work is sized to the property, not past it. A run's report reaches the engine only
+/// at the loop's next flush boundary (`Engine::finish_next`, called by the flush after its own
+/// per-view work), so the batch the loop is in the middle of is part of the wait the budget below
+/// covers. #637: at 2000 moved customers that flush is one view's refresh of 3500 one-key chunks —
+/// 39.5 to 54.5 s on this host's servers, and past the 180 s `t_catchup()` on a loaded shared runner.
+/// The red is CI's, not a local one: run 47968800364 of PR #605 (job 147165864687, `integration
+/// (mariadb group, shard B)`, an Azure runner) failed this test on all seven MariaDB flavors at
+/// ~203 s each — `the catch-up never reported its own cost after being released from its gate
+/// (106 foreign statements went around it)` — and run 47936968537 of PR #626 the same way, on the
+/// shard-B job too (job 147130710963). Both of those PRs are unrelated to catch-up accounting.
+/// `FOREIGN_FLOOR` below is what the bounds need; `MOVED_CUSTOMERS` is the work that produces it,
+/// with room.
 ///
 /// Both sides had to be forced, and that is worth recording: an earlier shape of this fixture
 /// projected a join (`SELECT c.name, COUNT(*) … GROUP BY c.name`) and changed only that joined
@@ -2348,8 +2363,8 @@ fn reg_catchup_catches_up_under_an_open_replay_window() {
 /// `lookups=0`, the instance's counter moved by 2, and no accounting could have failed the bounds.
 /// The chain below is the shape that does ask: a group key lives in a table the changed row is not
 /// in, so naming the units a change moves is a statement on the source. The run's side is a
-/// customer moving region and a region renamed; the loop's side is 2000 customers of its own view
-/// moving region at one key per statement.
+/// customer moving region and a region renamed; the loop's side is `MOVED_CUSTOMERS` of its own
+/// view's customers moving region at one key per statement.
 #[test]
 fn reg_catchup_work_counts_only_its_own_queries() {
     scenario("reg_catch_work", |ctx| async move {
@@ -2357,6 +2372,17 @@ fn reg_catchup_work_counts_only_its_own_queries() {
         fn values(n: usize, f: impl Fn(usize) -> String) -> String {
             (0..n).map(f).collect::<Vec<_>>().join(",")
         }
+        // How many of the loop's customers move region, and the least the instance's counter has to
+        // move while the run stands at its gate. The one follows from the other: each moved row
+        // names its unit through `regs2`, a table the change does not touch, so one moved customer
+        // is one-key lookups and 200 of them are a few hundred statements — several times
+        // `FOREIGN_FLOOR`, and a seventh of the batch the 2000-row shape put in front of the run's
+        // report (#637: that flush was 50.6 s of one view's refresh on mariadb114, this one 2.8 s).
+        // The floor is what makes the bounds below mean something: under it the window excluded
+        // nothing, and it sits above the run's own cap of 64 so a borrowed counter cannot reach it
+        // without breaking that cap too.
+        const MOVED_CUSTOMERS: usize = 200;
+        const FOREIGN_FLOOR: u64 = 100;
         // The chain of `reg_grouped_chain_long_catch_up_is_chunked`: the group key is the region's
         // NAME, which the changed rows of `custs` and `pays` do not carry.
         let spec = ViewSpec::new(
@@ -2489,35 +2515,39 @@ fn reg_catchup_work_counts_only_its_own_queries() {
             t_catchup(),
         )
         .await?;
-        // Half of the loop's customers move to another region — 2000 changed rows, and every one
-        // of them names its unit by a row of ANOTHER table (`regs2`), which is what a lookup
-        // statement is. Renaming regions instead would ask nothing: the changed row is the group
-        // key's own row, so the images answer it (an earlier shape of this line did exactly that
-        // and left the counter where it was).
+        // `MOVED_CUSTOMERS` of the loop's customers move to another region, and every one of them
+        // names its unit by a row of ANOTHER table (`regs2`), which is what a lookup statement is.
+        // Renaming regions instead would ask nothing: the changed row is the group key's own row, so
+        // the images answer it (an earlier shape of this line did exactly that and left the counter
+        // where it was). The count is the property's, not the loop's: what the run reports below
+        // reaches the engine at the loop's NEXT flush boundary, so every chunk of this batch is time
+        // the run's cost line spends standing still (#637).
         exec(
             &mut c,
-            "UPDATE custs2 SET reg_id = (id + 1500) % 4000 WHERE id < 2000",
+            &format!("UPDATE custs2 SET reg_id = (id + 1500) % 4000 WHERE id < {MOVED_CUSTOMERS}"),
         )
         .await?;
-        // The statements the run must NOT count have to have arrived while it stands at the gate.
-        // The floor is well above what the run itself could ask (its two changes are a handful of
-        // keys), so this is the loop's work and not the run's own; and it is asserted BEFORE the
-        // release, because a window that held no foreign statements is a window that excludes
-        // nothing — such a window must fail the fixture, not pass the test.
+        // The statements the run must NOT count have to have arrived while it stands at the gate: a
+        // bounded wait for that one condition, polled at 100 ms, never a fixed sleep.
         let t = std::time::Instant::now();
         let foreign = loop {
             let f = eng.snapshot().since(&before).lookup_queries;
-            if f >= 100 {
+            if f > FOREIGN_FLOOR || t.elapsed() >= t_catchup() {
                 break f;
             }
-            ensure!(
-                t.elapsed() < t_catchup(),
-                "the loop asked {f} statements while the run stood parked: the loop never resolved \
-                 the 2000 units of r_c_live, so this run had nothing to exclude and its tally \
-                 would prove nothing — fix the fixture, not the assertion"
-            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
+        // Asserted here, BEFORE the release, and not left to the ratio below: a window that counted
+        // no foreign statements is a window that excluded nothing, and then both bounds would be
+        // satisfied by a run that had nothing to exclude — such a window must fail the fixture, not
+        // pass the test. The floor is well above what the run itself could ask (its two changes are a
+        // handful of keys), so what stands counted here is the loop's work and not the run's own.
+        ensure!(
+            foreign > FOREIGN_FLOOR,
+            "the loop asked {foreign} statements while the run stood parked: it never resolved the \
+             {MOVED_CUSTOMERS} units of r_c_live, so this run had nothing to exclude and its tally \
+             would prove nothing — fix the fixture, not the assertion"
+        );
         // Proven inside the window. Let the run ask its own statements and report its cost.
         eng.release_catchup_park()?;
         let t = std::time::Instant::now();
