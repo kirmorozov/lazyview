@@ -80,16 +80,15 @@ const DDL: &[&str] = &[
     "CREATE TABLE links (id INT PRIMARY KEY, entity_id INT NOT NULL, tag VARCHAR(32) NOT NULL)",
 ];
 
-/// The suite's one poll cadence (the harness's own floor, `common`'s `retry_transient` starts
-/// there too): every bounded loop here turns at this step and bounds itself by an iteration count
-/// that says how long it is willing to wait, so no case can be timed by a private interval.
-const POLL: Duration = Duration::from_millis(50);
-
-/// Whole-view builds a run's own start costs: one per view of [`specs`], built before it is
-/// live. `full_rebuilds` counts those too, so a case that asserts its own work cost no rebuild
-/// compares against this — never against 0, which no engine that serves a view can report.
-fn start_builds() -> u64 {
-    specs().len() as u64
+/// The whole-view builds this run has reported. Every case that asserts its own drives cost no
+/// rebuild compares against this number taken the moment its run is live — never against
+/// `specs().len()`. `full_rebuilds` counts every whole-view build, the run's own start included
+/// (so it is never 0 for a run that serves a view), and a start the read endpoint's lag bound
+/// refused is retried until the reader answers (§5): measured on the failover-async lanes, one
+/// refused start left a live run reporting four builds for the two views of [`specs`]. A constant
+/// there makes the case fail for the run's start; the start is what the baseline is for.
+fn builds(eng: &Engine) -> u64 {
+    eng.snapshot().full_rebuilds
 }
 
 /// The views under test. `re_join_sum` is the incremental join whose refresh resolves units with
@@ -536,31 +535,44 @@ async fn replica_trouble(base: &str) -> String {
     out.join(" | ")
 }
 
-/// Waits (bounded, polled at 100 ms — the reader's own catalog is the only thing that can answer
-/// and it sends no event) until the reader's catalog names this schema. §6 changes the reader's
-/// server next, and its MySQL branch stops the applier: a schema the reader has not replicated
-/// yet would be frozen on the source, and the pre-flight would die on "database does not exist" —
-/// an answer to a different question than the case asks.
+/// Waits (bounded, at the harness's own cadence — the loop is `common::wait_until`) until the
+/// reader's catalog names this schema. §6 changes the reader's server next, and its MySQL branch
+/// stops the applier: a schema the reader has not replicated yet would be frozen on the source, and
+/// the pre-flight would die on "database does not exist" — an answer to a different question than
+/// the case asks. One connection per turn, as every other bounded wait here: the answer is the
+/// server's own catalog, not a session's, and the wait's condition must hand back a future that
+/// borrows nothing. On a timeout the reader's replication state is the diagnosis.
 async fn schema_reached(dsn: &str, schema: &str) -> Result<()> {
     let sql =
         format!("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '{schema}'");
-    let started = Instant::now();
-    let mut c = connect(dsn).await?;
-    let r = loop {
-        let v = scalar(&mut c, &sql).await.unwrap_or(None);
-        if v.as_deref() == Some("1") {
-            break Ok(());
+    let ask = {
+        let (dsn, sql) = (dsn.to_string(), sql);
+        move || {
+            let (dsn, sql) = (dsn.clone(), sql.clone());
+            async move {
+                let mut c = connect(&dsn).await?;
+                let v = scalar(&mut c, &sql).await.unwrap_or(None);
+                c.disconnect().await.ok();
+                Ok(v.as_deref() == Some("1"))
+            }
         }
-        if started.elapsed() > Duration::from_secs(60) {
-            break Err(anyhow::anyhow!(
-                "it did not answer within 60 s: {}",
-                replica_trouble(dsn).await
-            ));
-        }
-        tokio::time::sleep(POLL).await;
     };
-    c.disconnect().await.ok();
-    r.with_context(|| format!("the reader {dsn} never replicated the schema {schema}"))
+    let mut probe = ask;
+    let r = wait_until(
+        &format!("the reader {dsn} to replicate the schema {schema}"),
+        Duration::from_secs(60),
+        &mut probe,
+    )
+    .await;
+    match r {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let trouble = replica_trouble(dsn).await;
+            Err(e).with_context(|| {
+                format!("the reader {dsn} never replicated the schema {schema}: {trouble}")
+            })
+        }
+    }
 }
 
 /// `@@GLOBAL` variable as text, `None` where the server does not know it (the flavor and topology
@@ -807,6 +819,7 @@ fn read_endpoint_lagging_reader_is_waited_for() {
             add_rows(&db, 1, 40).await?;
             let rd = reader_dsn(&readers, seat, &db.name);
             let mut eng = ready(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[]).await?;
+            let builds0 = builds(&eng);
             ensure!(
                 reader_conns(&base, &db.name).await? >= 1,
                 "the reads did not run on the reader at {base}: no connection of {} there",
@@ -833,9 +846,10 @@ fn read_endpoint_lagging_reader_is_waited_for() {
             ));
             // The negative is driven, not watched: three more changes to the source, each one a
             // trigger the stream takes and the run must answer from its reader, and after every
-            // one the shared helper is asked for the fact itself — the view moving — at `POLL`,
-            // bounded by the engine's own batch bound (the wait of an answerable reader returns
-            // inside one bound, so that is the window in which a stale answer would appear). The
+            // one the shared helper is asked for the fact itself — the view moving — at the
+            // harness's shared cadence, bounded by the engine's own batch bound (the wait of an
+            // answerable reader returns inside one bound, so that is the window in which a stale
+            // answer would appear). The
             // helper returns the instant the view moves, so a stale read is caught as soon as it
             // exists; a run that stays behind through all three drives is the claim this case
             // makes. No fixed observation window (owner rule).
@@ -883,7 +897,7 @@ fn read_endpoint_lagging_reader_is_waited_for() {
             verify(&ctx, &mut eng, &db, &specs(), "after the reader caught up").await?;
             let s = eng.snapshot();
             ensure!(
-                s.full_rebuilds == start_builds(),
+                s.full_rebuilds == builds0,
                 "a lagging reader cost a full rebuild: {s:?}"
             );
             eng.stop().await?;
@@ -938,6 +952,7 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
                 &[("LAZYVIEW_VISIBILITY_DELAY_MS", "15000")],
             )
             .await?;
+            let builds0 = builds(&eng);
             let before = state(&db).await?;
             let errs0 = eng.snapshot().refresh_errors;
 
@@ -978,7 +993,8 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
             // sleep a writer-node fence would take before answering; were it taken here, the read
             // would be answered from stale rows once that delay passed. Driven, not watched: two
             // changes to keep the run trying, then one drive whose bounded wait on the fact itself
-            // (the shared helper, at `POLL`) lasts the visibility delay itself — the setting whose
+            // (the shared helper, at the harness's shared cadence) lasts the visibility delay
+            // itself — the setting whose
             // non-use is being asserted, so the length is the engine's number and the wait ends
             // the moment a stale answer appears.
             let rows0 = eng.snapshot().mv_rows_inserted;
@@ -1009,7 +1025,7 @@ fn read_endpoint_lagging_reader_fails_at_the_bound() {
             }
             eng.check_alive()?;
             ensure!(
-                eng.snapshot().full_rebuilds == start_builds(),
+                eng.snapshot().full_rebuilds == builds0,
                 "a failed read rebuilt the view"
             );
 
@@ -1068,6 +1084,7 @@ fn read_endpoint_delayed_applier_completes_with_correct_rows() {
                     return Err(e);
                 }
             };
+            let builds0 = builds(&eng);
             add_rows(&db, 41, 70).await?;
             let started = Instant::now();
             let r = verify(&ctx, &mut eng, &db, &specs(), "the held-back applier").await;
@@ -1079,7 +1096,7 @@ fn read_endpoint_delayed_applier_completes_with_correct_rows() {
              took {took:?} (bound 8000 ms)"
         ));
             ensure!(
-                eng.snapshot().full_rebuilds == start_builds(),
+                eng.snapshot().full_rebuilds == builds0,
                 "a held-back applier cost a full rebuild"
             );
             eng.stop().await?;
@@ -1126,6 +1143,7 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             let rd = reader_dsn(&readers, seat, &db.name);
             const BOUND_MS: u64 = 500;
             let mut eng = ready(&ctx, &db, Some(&rd), BOUND_MS, &[]).await?;
+            let builds0 = builds(&eng);
             let before = state(&db).await?;
             let errs0 = eng.snapshot().refresh_errors;
 
@@ -1217,7 +1235,7 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
                 "a cancelled lookup changed what the view serves"
             );
             ensure!(
-                eng.snapshot().full_rebuilds == start_builds(),
+                eng.snapshot().full_rebuilds == builds0,
                 "a cancelled lookup fell back to a full rebuild"
             );
             eng.check_alive()?;
@@ -1229,9 +1247,12 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             );
 
             // (c) Release: the retried flush reads the reader again, and the view is exactly the source.
+            // A range of its own: (b) already wrote `entities` 41..=45 (entity rows only, so the join
+            // gained nothing to look up), and re-using those ids here would be a duplicate key, not a
+            // read. 46..=50 joins, so this flush really does ask the released reader for keys.
             exec(&mut holder, "UNLOCK TABLES").await?;
             holder.disconnect().await.ok();
-            add_rows(&db, 41, 45).await?;
+            add_rows(&db, 46, 50).await?;
             verify(
                 &ctx,
                 &mut eng,
@@ -1241,7 +1262,7 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             )
             .await?;
             ensure!(
-                eng.snapshot().full_rebuilds == start_builds(),
+                eng.snapshot().full_rebuilds == builds0,
                 "a rebuild after the release"
             );
             eng.stop().await?;
@@ -1625,18 +1646,19 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
             // settle window: the poll ends when the number moves.
             let before = status_var(&rd, "wsrep_last_committed").await?;
             add_rows(&db, 400, 402).await?;
-            let mut crossed = false;
-            for _ in 0..600 {
-                let now = status_var(&rd, "wsrep_last_committed").await?;
-                if now != before {
-                    crossed = true;
-                    ctx.log(format!(
-                        "galera: what the writer committed reached the reader (\
-                         wsrep_last_committed {before:?} -> {now:?})"
-                    ));
-                    break;
-                }
-                tokio::time::sleep(POLL).await;
+            let crossed = converge(
+                "the reader's wsrep_last_committed to move",
+                Duration::from_secs(30),
+                || async { Ok(status_var(&rd, "wsrep_last_committed").await? != before) },
+            )
+            .await
+            .is_ok();
+            if crossed {
+                ctx.log(format!(
+                    "galera: what the writer committed reached the reader (wsrep_last_committed \
+                     {before:?} -> {:?})",
+                    status_var(&rd, "wsrep_last_committed").await.ok().flatten()
+                ));
             }
             if !crossed {
                 ctx.log(format!(
@@ -1734,6 +1756,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
             }
             c.disconnect().await.ok();
             verify(&ctx, &mut eng, &db, &specs(), "initial").await?;
+            let builds0 = builds(&eng);
             ensure!(
                 reader_conns(&base, &db.name).await? >= 1,
                 "the reads did not run on the Galera member at {base}"
@@ -1747,7 +1770,7 @@ fn read_endpoint_galera_reads_are_causal_never_stale() {
                 verify(&ctx, &mut eng, &db, &specs(), &format!("galera round {r}")).await?;
             }
             ensure!(
-                eng.snapshot().full_rebuilds == start_builds(),
+                eng.snapshot().full_rebuilds == builds0,
                 "a causal-read round cost a full rebuild"
             );
             eng.stop().await?;
@@ -1807,6 +1830,7 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 &authority_of(&base),
             );
             let mut eng = ready(&ctx, &db, Some(&rd), DEFAULT_BOUND_MS, &[]).await?;
+            let builds0 = builds(&eng);
             ensure!(
                 reader_conns(&base, &db.name).await? >= 1,
                 "the reads did not run on the GR secondary at {base}"
@@ -1886,14 +1910,18 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                 // at a position the run has actually consumed — so wait for the stream to take the
                 // change written behind the lock. The stream reads the writer, so the held applier
                 // does not stop that; it stops the reader from ever getting the position.
-                consumed = false;
-                for _ in 0..600 {
-                    if eng.snapshot().events > ev0 {
-                        consumed = true;
-                        break;
-                    }
-                    tokio::time::sleep(POLL).await;
-                }
+                consumed = converge(
+                    "the run's stream to take the change written behind the lock",
+                    Duration::from_secs(30),
+                    || {
+                        // Taken synchronously: the shared wait's condition hands back a future
+                        // that borrows nothing from the engine.
+                        let took = eng.snapshot().events > ev0;
+                        Box::pin(async move { Ok::<_, anyhow::Error>(took) })
+                    },
+                )
+                .await
+                .is_ok();
                 // And the reader has to be behind it, which is what the lock is for.
                 held = wait_reader_has(
                     &base,
@@ -1921,22 +1949,25 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
                      below are what this lane proves"
                 ));
             } else {
-                let mut seen = false;
                 let mut from = 0u64;
-                let until = Instant::now() + Duration::from_secs(30);
-                while Instant::now() < until {
-                    if engineproc::first_line_with(
-                        &eng.log_path,
-                        "read endpoint not caught up",
-                        &mut from,
-                    )
-                    .is_some_and(|l| l.contains(&authority_of(&base)))
-                    {
-                        seen = true;
-                        break;
-                    }
-                    tokio::time::sleep(POLL).await;
-                }
+                let authority = authority_of(&base);
+                let seen = converge(
+                    "the engine's own refusal line naming this reader",
+                    Duration::from_secs(30),
+                    || {
+                        // Taken synchronously: the shared wait's condition hands back a future that
+                        // borrows nothing from the engine.
+                        let hit = engineproc::first_line_with(
+                            &eng.log_path,
+                            "read endpoint not caught up",
+                            &mut from,
+                        )
+                        .is_some_and(|l| l.contains(&authority));
+                        Box::pin(async move { Ok::<_, anyhow::Error>(hit) })
+                    },
+                )
+                .await
+                .is_ok();
                 let errs = eng.snapshot().refresh_errors;
                 engineproc::measured(format!(
                     "gr: a read at a position the stream had consumed, with the secondary's \
@@ -1988,7 +2019,7 @@ fn read_endpoint_gr_secondary_never_stale_and_guard_is_bounded() {
             )
             .await?;
             ensure!(
-                eng.snapshot().full_rebuilds == start_builds(),
+                eng.snapshot().full_rebuilds == builds0,
                 "the held applier cost a full rebuild"
             );
             eng.stop().await?;
