@@ -276,6 +276,7 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
             &job.layout,
             &job.decls,
             &job.naming,
+            &job.built,
             have,
             &turn.srv,
             &extra,

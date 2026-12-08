@@ -447,6 +447,7 @@ impl Engine {
             layout,
             &job.decls,
             &job.naming,
+            &job.built,
             have,
             &srv,
             &carry_wanted,
@@ -511,13 +512,17 @@ impl Engine {
         // pass was REFUSED (the target would not take it) stays armed: the entry is the only place
         // its shape is kept, and forgetting it here would lose the operator's index silently instead
         // of saying, once, that it failed. Only the carry this pass was GIVEN is spent: a rebuild that
-        // swapped while a live round ran left a new one, which is the next pass's.
+        // swapped while a live round ran left a new one, which is the next pass's. A refusal counts
+        // only when it is the CARRIED index's own: an entry under a name lazyview owns was never sent
+        // (`target::decls::with_carry`, #624), and the declaration's verdict under that name is the
+        // declaration's — recorded failed by its own rule — not a reason to keep the carry armed.
         if !job.carry.is_empty()
             && self.slots[idx].carry.get(t) == Some(&job.carry)
-            && !job
-                .carry
-                .iter()
-                .any(|h| refused.iter().any(|r| r.name.eq_ignore_ascii_case(&h.name)))
+            && !job.carry.iter().any(|h| {
+                refused
+                    .iter()
+                    .any(|r| r.of_carried() && r.name.eq_ignore_ascii_case(&h.name))
+            })
         {
             self.slots[idx].carry.remove(t);
             // …and the state row with it, or the next start would arm the pass again with indexes it
