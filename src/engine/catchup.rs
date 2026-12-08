@@ -397,12 +397,7 @@ impl BufferedCtx {
         let metrics = self.metrics.clone();
         let (opts, wait) = (self.src_opts.clone(), self.lock_wait_s);
         let conn = connect_source(&opts, wait, &metrics).await?;
-        self.src = Some(SourceConn::new(
-            conn,
-            &opts,
-            self.target_timeout,
-            &metrics,
-        ));
+        self.src = Some(SourceConn::new(conn, &opts, self.target_timeout, &metrics));
         if self.transient {
             // The injected connection-class fault: a source session that goes away mid-run, the
             // one shape of `Buffered::err` a healthy run reaches only through a real outage. A

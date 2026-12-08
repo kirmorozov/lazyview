@@ -2016,7 +2016,7 @@ async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
             sessions().await?
         )));
     }
-    ctx.log("the catch-up gave up on its silent source and reported".to_string());
+    ctx.log("the catch-up gave up on its silent source and reported");
     // The silence ends here. The one statement of the loop's own it can hold by now is the fence
     // the report asked for, sent a moment ago: answered once the toxics go, long before its own
     // probe would give its session up.
@@ -2042,9 +2042,7 @@ async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     .await?;
     let failed = failed_lines(&log_tail(&log, armed_at)?);
     ensure!(
-        failed.len() == 1
-            && failed[0].contains("ERROR")
-            && failed[0].contains("stopped answering"),
+        failed.len() == 1 && failed[0].contains("ERROR") && failed[0].contains("stopped answering"),
         "{tag}: the catch-up's failure is not one ERROR line naming the silence: {failed:?}"
     );
     ctx.log(format!("the failed catch-up: {}", failed[0]));
@@ -2065,7 +2063,11 @@ async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         FAULT_BUDGET,
         || {
             let poll = &poll;
-            async move { Ok(failed_row(&view_state(&mut *poll.lock().await, VIEW).await?)) }
+            async move {
+                Ok(failed_row(
+                    &view_state(&mut *poll.lock().await, VIEW).await?,
+                ))
+            }
         },
     )
     .await
