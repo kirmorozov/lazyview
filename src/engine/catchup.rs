@@ -37,7 +37,12 @@
 //! (`connect_source`) and its own session per pending target, and a connection that fails fails
 //! the apply, which `finish_next` handles as a failed refresh was handled: transient faults heal
 //! the source link and the version rebuilds, a target that does not answer is taken down, and
-//! nothing buffered is dropped (the buffer travels back in the report).
+//! nothing buffered is dropped (the buffer travels back in the report). The source session is a
+//! [`SourceConn`], the engine's own: every round trip of the run on it (the lookups, the position
+//! read) runs under the one liveness rule, while the source answers a connect of its own (#639).
+//! A source that goes silent under a statement fails this run with a timeout, and the run's report
+//! is the version's failed catch-up: no second retry policy here, the version's rebuild is the
+//! retry.
 //!
 //! The read of the materialized rows is the lookup's own (#393), asked of the SHADOW table:
 //! a new version's shadow was filled by this run on every target, so its targets cannot have
@@ -50,14 +55,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mysql_async::{Conn, Opts, Row, Value};
+use mysql_async::{Opts, Row, Value};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::accumulate::{UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
-use crate::engine::connect::{connect_source, connect_target};
+use crate::engine::connect::{connect_source, connect_target, SourceConn};
 use crate::engine::read::{
     derive_pending, lineage_lookup, lookup, lookups, name_lookups, presence_lookups, MvFut, PosFut,
     Reads, RowsFut,
@@ -126,7 +131,10 @@ pub(super) struct BufferedCtx {
     /// which is this position at spawn; pruning less is always safe).
     boundary: Position,
     src_opts: Opts,
-    src: Option<Conn>,
+    /// The run's own session on the query role, dialled by [`Self::run`]. A [`SourceConn`] like
+    /// the engine's, so its round trips run while the source answers (#639); probed on
+    /// `src_opts` every `target_timeout`, as the engine's own session is.
+    src: Option<SourceConn>,
     /// Targets the engine could not dial when the version was handed over (`start_buffered`):
     /// the run reports each as a target it failed on, which is how `prepare_refresh`'s
     /// `connect: true` reported a target that does not answer.
@@ -388,7 +396,13 @@ impl BufferedCtx {
         // SELECT runs on its own.
         let metrics = self.metrics.clone();
         let (opts, wait) = (self.src_opts.clone(), self.lock_wait_s);
-        self.src = Some(connect_source(&opts, wait, &metrics).await?);
+        let conn = connect_source(&opts, wait, &metrics).await?;
+        self.src = Some(SourceConn::new(
+            conn,
+            &opts,
+            self.target_timeout,
+            &metrics,
+        ));
         if self.transient {
             // The injected connection-class fault: a source session that goes away mid-run, the
             // one shape of `Buffered::err` a healthy run reaches only through a real outage. A
@@ -412,14 +426,17 @@ impl BufferedCtx {
         })
     }
 
-    /// One statement on the task's source session (the engine's `self.src.run` equivalent).
+    /// One statement on the task's source session, through [`SourceConn::run`] as the engine's
+    /// `Reads::source` runs it.
     async fn sq(&mut self, sql: String, params: Vec<Value>) -> Result<Vec<Row>> {
         let fresh = self.caps.fresh_snapshot;
-        let c = self
+        let src = self
             .src
             .as_mut()
             .ok_or_else(|| anyhow!("no source session"))?;
-        let rows = mv::exec_source(c, sql, params, fresh).await?;
+        let rows = src
+            .run(async |c| mv::exec_source(c, sql, params, fresh).await)
+            .await?;
         Metrics::add(&self.metrics.lookup_queries, 1);
         // And the run's own tally, which is the only one its `Work` may be made of: the counter
         // above is the instance's, and since N-03 more than one run reads through it at a time
@@ -429,11 +446,11 @@ impl BufferedCtx {
     }
 
     async fn current_position(&mut self) -> Result<Position> {
-        let c = self
+        let src = self
             .src
             .as_mut()
             .ok_or_else(|| anyhow!("no source session"))?;
-        binlog::current_position(c).await
+        src.run(async |c| binlog::current_position(c).await).await
     }
 
     /// The unit branch of `Engine::prepare_refresh`, on the task's own sessions: derive the
