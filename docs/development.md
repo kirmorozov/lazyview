@@ -529,7 +529,23 @@ one at a time (as CI runs them), merged and exported with `llvm-profdata` / `llv
 (needs the `llvm-tools` rustup component).
 
 * The figure counts production code only: `tests/`, test-only files and inline
-  `#[cfg(test)]` modules are excluded.
+  `#[cfg(test)]` modules are excluded (the owner's rule of 2026-11-05). "Test-only file"
+  means four things, all applied in `scripts/coverage-summary.py`: the file is
+  `#![cfg(test)]`; it is what some `#[cfg(test)] mod x;` includes — `src/dedup/consumer/tests.rs`
+  is test code because the only module that names it sits under `#[cfg(test)]`, and a
+  production `mod` of the same name elsewhere puts it back; it is what a `mod` (gated or not)
+  INSIDE a test-only file includes, transitively — the rule runs to a fixpoint, so a chain of
+  those is one rule, not three — which is how `src/analyzer/tests.rs` reaches `tests_rename.rs`
+  through `#[path = "tests_rename.rs"] mod tests_rename;` with no cfg of its own; or, inside a
+  kept file, it is the line range of a `#[cfg(test)]` item, found by brace matching. The second
+  rule came with the nightly workflow (#633) and was not cosmetic: when the 90.6 % figure was
+  measured (2026-11-05, `21c950a`) the unit tests were still inline `#[cfg(test)] mod tests { … }`
+  blocks, which the last rule excluded; they have since moved into 14 files of their own, and
+  between the move and the fix those 11,287 instrumented lines — ~98 % "covered", by the tests
+  themselves — counted as production code. Any coverage figure printed in that window was too
+  high on the unit side and too low on the integration side. `scripts/coverage.sh --self-test`
+  (which `lint` runs, like every other `scripts/*.sh` self-test) fabricates a crate with exactly
+  that shape and refuses a percentage that counts it.
 * `make coverage` needs `LAZYVIEW_TEST_DSNS` set; `make coverage ARGS=--lib-only` gives the
   lib-test-only figure.
 * The suites that need more than one server, a server of their own, or a change of `GLOBAL`
@@ -543,6 +559,88 @@ one at a time (as CI runs them), merged and exported with `llvm-profdata` / `llv
   crate need much more memory than plain ones (export a higher value to override).
 * The report lands in `target/coverage/`: `report.md`, `summary.json`, `cov.lcov`, `html/`
   and `logs/`.
+* `scripts/coverage.sh` also carries the CI modes the nightly workflow uses — `--build`,
+  `--cell`, `--unit`, `--legs`, `--merge-report`, `--summary` and `--self-test` — additions,
+  not replacements: the local one-shot above is unchanged by them.
+* `--merge-report` refuses to report when the tree is a different commit from the one
+  `--build` recorded in `cov-bins/SOURCE_SHA`: the denominator comes from the binary and the
+  test-only decisions from the source tree, so a rebase between the two changes which lines
+  count. Rebuild, or report from a checkout of the recorded sha; `COV_ALLOW_SHA_MISMATCH=1`
+  says you meant it. `COV_WARN_BELOW` moves the 90 % bar for an experiment.
+* `scripts/coverage-summary.py` takes `--category NAME` (headline wording per category) and
+  `--json PATH`; its five-positional-argument form is unchanged, so nothing that called it
+  before has to change.
+* `default_<hash>_<n>_<m>.profraw` files can appear in the repository root while a suite that
+  starts the engine runs, and `.gitignore` ignores them. They are not junk: the harness starts
+  the engine with `.env_clear()` (`tests/common/engineproc.rs`), so the child never sees
+  `LLVM_PROFILE_FILE` and its runtime names the file itself in the inherited cwd — those files
+  are the out-of-process engine's production counters, and `collect_engine_profraw` in
+  `scripts/coverage.sh` gathers them into the category's set (that is what makes the engine's
+  lines count at all). Files left behind mean the run died before the gather step, and the
+  next run's number is missing the engine's counters for those tests. In the CI modes the
+  harness's own files are named `%p-%4m.$COV_TAG.profraw` — the job's tag is in the name
+  because the report job unpacks every cell's set into one directory, and the runners reuse
+  pids freely.
+
+### The nightly coverage workflow
+
+`.github/workflows/coverage.yml` publishes **three** production-line numbers every night at
+03:37 UTC (80 minutes after `nightly.yml`'s 02:17, so the two never compete for runners), all
+three measured on **one** instrumented build (`-C instrument-coverage`, no debuginfo, the
+pinned toolchain's `llvm-profdata` / `llvm-cov`) and all three with the exclusion rule above:
+
+| number | what ran to make it | what it answers |
+|---|---|---|
+| **integration-only** | the integration suites only — every `tests/*.rs` binary against real servers, plus the engine the harness spawns | how far the integration tests alone reach into production code (the owner's ask of 2026-12-06; the headline, first line of the summary) |
+| **unit-only** | the lib + bin unit tests only | how far the unit tests alone reach |
+| **combined** | both sets | the figure the owner's 90 % bar of 2026-11-05 was measured on — the only one the below-bar `::warning::` guards |
+
+Each category keeps **its own** `.profraw` set and its own merged `.profdata`; the three are
+never merged into one another's denominator. The `coverage-report` artifact (30 days) holds
+`cov.lcov`, the HTML and `summary-<category>.json` / `report-<category>.md` per category; it is
+also what the next night downloads to print the integration-only and unit-only **deltas**
+against the previous night. When it is gone (a first nightly, or past retention) the summary
+says there was nothing to compare with rather than inventing a delta, and a category whose
+profiles never arrived reads `NOT MEASURED`, never 0 %.
+
+The workflow is **advisory**: `schedule` + `workflow_dispatch` only — never `pull_request`,
+and no required check or branch protection reads it, because PR CI time is the constraint
+(owner, 2026-12-01 and 2026-12-03). A `workflow_dispatch` runs from any ref, which is how a
+branch proves this file before it merges. A suite that goes red there prints its result, emits
+a `::warning::`, and still contributes the lines it executed, because the profile set is
+packed and uploaded under `if: always()`. A run job turns red only when the workflow itself is
+broken — the servers never came up, or the instrumented binaries wrote no profile at all
+(the `count_prof` check in `scripts/coverage.sh`) — because those two make the number a lie
+rather than a measurement.
+
+What it runs is not a matrix of its own: the cells come from `scripts/ci-cells.sh --cells`,
+each cell's suites from `--binaries`, the other jobs' filters from `--skips`, the servers and
+their ports from `docker-compose.test.yml`, every suite through `scripts/ci-run-binaries.sh`,
+and the known-red verdicts through `scripts/chaos-gate.sh`. Adding a suite to CI adds it to
+coverage with no edit to the workflow — that is the test for "reuse, not a second matrix". The
+default set is `--cells "groups supoff chaos2"`: the MySQL and MariaDB shards A–E with the slow
+tier included (coverage wants every test), the supervisor-off shards A–D, and one chaos cell
+per family plus the supervisor-off leg — the fault paths in `src/` are flavor-independent, the
+same argument that keeps the chaos binary out of the plain shards — plus the PostgreSQL target
+matrix with the `pg16-tls` verify-full leg of #521, the mysql-family-source × `pg16` grid, the
+`pg17` + `pg18` + `pg19` source job with the S2a-tls walsender-over-TLS leg, the multi-server
+job, and the unit tests. A `workflow_dispatch` with `full_matrix` switches to
+`scripts/ci-cells.sh --cells full` — the comprehensive 38 cells: every flavor's own chaos cell
+and the advisory pre-release group. What is left out cannot add a line of `src/`: the soaks
+(timed, not behavioural), the image/e2e/scan jobs, and the cluster lanes.
+
+Cost, replayed from main run `47672629370` (the same jobs, uninstrumented): 16,970 s of test
+time ≈ 4.7 runner-hours; budget **5–9 runner-hours a night** for the instrumentation's own
+1.3–2× slowdown plus the instrumented build and the report job, and ~9–13 for a `full_matrix`
+dispatch. One push to `main` already costs 9.1 runner-hours over 56 jobs, and this never runs
+beside a pull request.
+
+Two properties of the number to keep in mind when reading one, both inherited from the local
+method: it is a **lower bound** — crash and chaos tests `SIGKILL` the engine, and a process
+killed by a signal writes no profile, so those runs' counters are lost — and the engine's own
+process counts only because `collect_engine_profraw` gathers the `default_*.profraw` files its
+`.env_clear()`'d child leaves in the job's workspace root (the bullet above); without that
+step `src/main.rs` reads 0 %.
 
 ## Image
 
@@ -610,10 +708,11 @@ Workflows in `.github/workflows/`:
     `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `deny` and `features` —
     minutes, which is what makes pushing work in progress cheap. Marking the PR ready
     (`ready_for_review`, one of `ci.yml`'s pull-request types) is what starts the heavy set.
-    `ci.yml` is the only workflow that **runs checks** on a pull request: the other one that
-    triggers on `pull_request` is `ci-full-label.yml`, and only for `types: [labeled]` — its one
-    job dispatches `ci.yml` when the label is `ci:full` and is skipped for any other, so it runs
-    no checks of its own (see the `ci:full` bullet below).
+    `ci.yml` is the only workflow that **runs checks** on a pull request: the other two that
+    trigger on `pull_request` are `ci-full-label.yml` and `ci-selected-label.yml`, both only for
+    `types: [labeled]` — each has one job that dispatches `ci.yml` for its own label and is
+    skipped for any other, so neither runs checks of its own (see the `ci:full` and
+    `ci:selected` bullets below).
   * a **ready pull request** runs `base` plus the checks its changed paths select:
     `src/engine/*` the latest-LTS cells with the slow tier, the supervisor-off cells, a chaos
     pair on `mysql84` and `mariadb1011`, the four blocking cluster lanes, the bounded soak and the
@@ -655,6 +754,33 @@ Workflows in `.github/workflows/`:
     `ci:full` run never does — no pull request runs the 30-minute smoke (`scripts/ci-cells.sh`
     rule 6), so a pull request's run can never be the proof for a manual run. Any other label starts
     only `ci-full-label.yml`, whose one job is skipped.
+  * the label **`ci:selected`** on a pull request runs the PATH-SELECTED required set — the
+    units a *ready* pull request of the same diff runs — on the **draft** (owner, 2026-12-06:
+    "will it speed up ci/cd?"). It is not the cheap draft base set and not the comprehensive
+    `ci:full`, and when both labels are present `ci:full` wins. `ci-selected-label.yml`
+    (mirrors `ci-full-label.yml`) dispatches `ci.yml` with `selected=true` + `pr_number` when
+    the label is *added* — the `pull_request` event does not fire on a label, so the label
+    costs exactly one run — and a push to a PR already carrying the label reads it from the
+    event payload; the same mode is a `workflow_dispatch` input for a head that will not be
+    pushed again. This is how lv-super's lander proves a head: it adds `ci:selected` once the
+    head has a guard PASS marker, the required checks go green while the PR is still a draft,
+    and `gh pr ready` waits for those check-runs to have SUCCEEDED on the exact head. A
+    selected run never gets the 30-minute soak (rule 6 of the self-test keeps `soak30` false
+    for every pull request), and a selected run whose PR file list cannot be read takes the
+    full set instead of guessing smaller. When the lander then marks the PR ready, the
+    one-proof-per-commit rule does the rest: `scripts/ci-cover.sh` finds the completed
+    successful `ci:selected` run of the exact same head sha (a `workflow_dispatch` is a
+    candidate like a `pull_request` run) and **covers** the `ready_for_review` run — only
+    `run scope` + `ci ok` execute, ~1–2 min instead of the path-selected set again (measured
+    on one head: 59 jobs / 68 m 13 s against 2 jobs / 1 m 47 s). The path-selected set still
+    runs once per head, now on the draft; the saving is the ready-gate wall clock. There is no
+    per-job partial skip: the reuse is the same all-or-nothing rule, and a required check is
+    skipped only when its check-run on the exact head SUCCEEDED — a failed, pending, absent or
+    foreign-sha proof never covers, so that run still executes its set.
+    `scripts/ci-cover.sh --self-test` cases 15–16 pin exactly that: a green `ci:selected`
+    draft run covers the ready run; the same proof missing one integration cell, FAILED, or on
+    another sha does not; and a base-only (fast) run never covers a `ci:selected` run, whose
+    cells must actually execute.
   * a **push to `main` or a `v*` tag** gets the COMPREHENSIVE set (`full`): every supported
     flavor with the slow tier included, the chaos binary on every flavor (one cell each), the
     multi-server job, every PostgreSQL grid, the bounded soak and the image — but not the
@@ -705,7 +831,8 @@ Workflows in `.github/workflows/`:
   covered run is no evidence of its own: `scripts/ci-cover.sh` leaves its checks SKIPPED on the head,
   and a skipped check-run proves nothing either way — the landing gate reads only the latest EXECUTED
   check-run per name on the exact head (a skipped or a superseded-cancelled entry is no evidence), so
-  the green checks that count are the covering run's, which sit on that same head sha. The landing
+  the green checks that count are the covering run's, which sit on that same head sha — for a PR
+  the lander readies, that run is its own `ci:selected` run on the draft (bullet above). The landing
   pass reads the same names (see [COMMITTING.md](COMMITTING.md)), and `ci ok` stays the one aggregate
   check a branch ruleset requires.
 * The integration matrix builds once (`build-tests`; the unit tests run from the same artifact,
@@ -758,8 +885,9 @@ Workflows in `.github/workflows/`:
   features (`roaring`, `aws-secrets`), so no part of the lockfile ships untested, and `lint`
   clippy-checks both features over all targets (`-D warnings`).
 * `ci-ok` is the ONE aggregate check a branch ruleset requires: it reports on every pull request
-  — prose-only, draft, path-selected, `ci:full`, **or a run covered by a green run of the same head
-  sha** — and reads the results of every job a PR can run, the four blocking cluster lanes included:
+  — prose-only, draft, path-selected, `ci:full`, `ci:selected`, **or a run covered by a green run
+  of the same head sha** — and reads the results of every job a PR can run, the four blocking
+  cluster lanes included:
   a lane left out of its list could report a failure nobody has to act on, which is what "blocking"
   must not mean. It is an allowlist: only `success` and `skipped` pass (skipped = not in this run's
   scope), and `scope`, `lint` and `unit tests` must have SUCCEEDED — except on a covered run, where
