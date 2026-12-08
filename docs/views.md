@@ -646,7 +646,13 @@ business (`src/target/decls.rs:4-17`):
    never logs one, and none is ever an error. Its only service to them is to carry one across a
    rebuild, because a rebuild swaps in a NEW table and an index the operator made on the old one
    would otherwise vanish with it (trigger 2 of [when the reconciler
-   runs](#when-the-reconciler-runs)).
+   runs](#when-the-reconciler-runs)). A name the view declares is never one of them, whatever the
+   table carries under it: the declaration owns its name, so the rebuild's read of the table it
+   replaces leaves out every index the definition declares and every index `built_indexes` says
+   lazyview built (`owned_names` at `src/target/decls.rs:1702`, read at `src/engine/build.rs:2341`);
+   and a `carry_indexes` entry an older version could leave behind under such a name is not created
+   a second time — the declaration's own index is built once and the carry record is cleared behind
+   it (`with_carry` at `src/target/decls.rs:1682`, spent at `src/engine/indexes.rs:519-533`, #624).
 
 The line between what the reconcile drops and what it leaves is its **own record, never a
 shape**: an index the table carries that lazyview built from a declaration the definition no
@@ -819,6 +825,15 @@ maintaining the view without it. The view stays `ready`; `last_error` is not use
 is rebuilt; the declaration is never tried again — not by a later pass, not by a restart — until
 it changes. Changing the declaration (its text, or the view's own statement) clears its record and
 gives it one new attempt. Fix the data or the statement, then edit the declaration.
+
+**On PostgreSQL, a name another relation holds is refused — and its relation is never touched.**
+Index names are schema-wide there, so a declaration whose name the target's schema already carries
+— an operator's index on another table, say — is refused with `42P07 … already exists` like any
+other refusal: one `ERROR` line, a `failed_indexes` record, the view runs without it
+(`src/target/postgres.rs:1154`, #624). A refusal cleanup drops only what the refused statement
+itself left: an INVALID index of this very table under that name, and only when the catalog says
+there is one — a refusal raised before the build created nothing, and the relation the name then
+points at is somebody else's (`invalid_index_on` at `src/target/postgres.rs:1214`).
 
 **What counts as text the grammar cannot read.** A follow-up statement that is neither spelling
 (`DROP TABLE items;` after the view), a `CREATE` with no `INDEX`, an `ON` missing before the table,
