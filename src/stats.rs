@@ -77,6 +77,24 @@ pub struct Tally {
     /// per flush, because every unreadable image of a flush costs that view one streamed answer
     /// (the cascade feed's rebuild, or the engine reader guard's #167 whole-view refresh).
     pub cascade_short_images: u64,
+    /// Times this view's cascade cache byte budget made a decision on it: a keep it refused (the
+    /// rows were never kept, the route latched as a gap) or a repair it cost (a parent change on a
+    /// gapped route paying the bounded naming read or the whole-view refresh instead of the map).
+    /// One per decision, never per binlog event, and counted per VIEW on purpose: the same events
+    /// are the `decisions` of the `cascade` kind of the shared held-bytes gauge
+    /// ([`crate::metrics::HeldGauge`], `lazyview_budget_decisions_total{kind="cascade"}`), which
+    /// says how much the bound did across the process while this says which view it did it to —
+    /// the number an operator raises `LAZYVIEW_MEMORY_BUDGET_BYTES` for.
+    pub cascade_budget_decisions: u64,
+    /// Times a gap window on one of this view's mapped routes ended with the WHOLE-VIEW refresh
+    /// instead of the bounded naming read: the route had no `name_cols` (the analyzer could not
+    /// promise an index-served read of the vanished children's units), so
+    /// [`crate::accumulate::ViewDirty::mark_all_gap`] stood and this counted it. One per flush at
+    /// most (`all` coalesces) however many parent changes that flush met on gapped routes — the
+    /// number that pins what living with the budget's permanent latch costs, and the counterpart
+    /// of `/metrics`' `lazyview_cascade_gap_mark_all_total` read per view. A route that CAN name
+    /// its children pays the bounded read (`name_pending`) and never raises this.
+    pub cascade_gap_mark_all: u64,
 }
 
 impl Tally {
@@ -111,6 +129,8 @@ impl Tally {
         self.cascade_gaps += o.cascade_gaps;
         self.xa_unknown_commits += o.xa_unknown_commits;
         self.cascade_short_images += o.cascade_short_images;
+        self.cascade_budget_decisions += o.cascade_budget_decisions;
+        self.cascade_gap_mark_all += o.cascade_gap_mark_all;
     }
 
     /// Folds the tally of a whole round that is being merged back into the buffer it was taken from
@@ -194,6 +214,15 @@ pub struct Flush {
     sweep_chunks: u64,
     /// The largest chunk of view rows any one sweep of this flush held at once (0: no sweep).
     sweep_max_chunk_rows: u64,
+    /// Times the whole-view ask of the buffer (`ViewDirty::all`) was ANSWERED for this view by an
+    /// in-place read of the source — the gap-window fallback (`ViewDirty::mark_all_gap`, what the
+    /// cascade byte budget costs on a route it cannot name) among its causes. Counted ONCE per
+    /// answered ask, wherever the read ran: the supervisor's whole-view run, the sweep's completion
+    /// (a sweep spans rounds but is one refresh), or the single read. Deliberately separate from
+    /// `whole` (a build replacing the live view: the rebuild alarm) and from `refreshes` (which
+    /// counts every unit lookup refresh too): this is the counter that says how often the view had
+    /// to be read whole, which is what a bound's repair cost is measured in.
+    whole_reads: u64,
     last_whole: Option<(&'static str, u64)>,
     last_refresh_unix: u64,
 }
@@ -214,6 +243,14 @@ impl Flush {
         self.refreshes += 1;
         self.updated += n;
         self.last_refresh_unix = unix_now();
+    }
+
+    /// The whole-view ask of this flush's buffer (`ViewDirty::all`) was answered by an in-place
+    /// read of the source: the gap-window fallback's refresh among them. Called ONCE per answered
+    /// ask, at the site that ran the read (the supervisor's whole-view run, the sweep's completion,
+    /// the single read) — see [`Flush::whole_reads`].
+    pub fn whole_read(&mut self) {
+        self.whole_reads += 1;
     }
 
     /// A build of the view started: `whole` when it replaces a live version (a whole-view
@@ -420,6 +457,16 @@ pub struct Fold {
     pub pending: u64,
     /// Rows kept in the live version's in-memory cascade cache.
     pub cascade_cached_rows: u64,
+    /// Estimated bytes those rows occupy (`crate::accumulate::KeptBytes`), the per-VIEW counterpart
+    /// of `lazyview_bytes_held{kind="cascade"}`: that gauge is the ONE pot the process holds over every
+    /// live version, and this is the room this version occupies inside it — what `cache_child` takes
+    /// back out of the gauge's aggregate before comparing the rest with the budget
+    /// (`Config::mem::cascade_hold_bytes`, one process-wide pot; review R-8). So it is at most the
+    /// budget, and the sum over views of this number is what the pot holds there. A gauge, so the last
+    /// batch wins, like [`Self::cascade_cached_rows`] — and, like it, of the LIVE version only: the
+    /// cache of a version being built is accounted by the build and appears when that version goes
+    /// live.
+    pub cascade_cached_bytes: u64,
     /// Consecutive failed refreshes of the view at the moment of hand-over (the engine's
     /// `Slot::refresh_failures`: a counter of the attempt streak, not a tally — every flush
     /// carries the current value, and the next success carries 0).
@@ -452,6 +499,7 @@ struct ViewStats {
     updated: u64,
     pending: u64,
     cascade_cached_rows: u64,
+    cascade_cached_bytes: u64,
     refreshes: u64,
     work: Work,
     builds: u64,
@@ -459,6 +507,9 @@ struct ViewStats {
     sweeps: u64,
     sweep_chunks: u64,
     sweep_max_chunk_rows: u64,
+    /// Times the whole-view ask of the buffer was answered by an in-place read (see
+    /// [`Flush::whole_reads`]): the gap-window fallback's refresh among them.
+    whole_reads: u64,
     last_whole: Option<(&'static str, u64)>,
     last_refresh_unix: u64,
     /// Consecutive failed refreshes, as the engine last reported them (a successful refresh
@@ -482,6 +533,7 @@ impl ViewStats {
             flush,
             pending,
             cascade_cached_rows,
+            cascade_cached_bytes,
             refresh_failures,
             source_lag_seconds,
             failed_indexes,
@@ -504,12 +556,15 @@ impl ViewStats {
         self.updated += flush.updated;
         self.pending = pending;
         self.cascade_cached_rows = cascade_cached_rows;
+        // A gauge, like the rows beside it: the live version's cache as the engine last held it.
+        self.cascade_cached_bytes = cascade_cached_bytes;
         self.refreshes += flush.refreshes;
         self.work.add(&flush.work);
         self.builds += flush.builds;
         self.whole += flush.whole;
         self.sweeps += flush.sweeps;
         self.sweep_chunks += flush.sweep_chunks;
+        self.whole_reads += flush.whole_reads;
         // A peak, not a tally: the largest chunk any sweep of this view ever held is the number
         // an operator checks against the batch (`sweep_max_chunk_rows` never shrinks).
         self.sweep_max_chunk_rows = self.sweep_max_chunk_rows.max(flush.sweep_max_chunk_rows);
@@ -538,6 +593,9 @@ impl ViewStats {
             xa_unknown_commits: self.tally.xa_unknown_commits,
             cascade_short_images: self.tally.cascade_short_images,
             cascade_cached_rows: self.cascade_cached_rows,
+            cascade_cached_bytes: self.cascade_cached_bytes,
+            cascade_budget_decisions: self.tally.cascade_budget_decisions,
+            cascade_gap_mark_all: self.tally.cascade_gap_mark_all,
             entities_updated: self.updated,
             rows_inserted: r.inserted,
             rows_updated: r.updated,
@@ -545,6 +603,7 @@ impl ViewStats {
             rows_unchanged: r.unchanged,
             whole_view_refreshes: self.whole,
             whole_view_sweeps: self.sweeps,
+            whole_view_reads: self.whole_reads,
             sweep_chunks: self.sweep_chunks,
             sweep_max_chunk_rows: self.sweep_max_chunk_rows,
             last_whole_view_refresh: self.last_whole.map(|(why, at)| (why.to_string(), at)),
@@ -609,6 +668,18 @@ macro_rules! view_snapshot_fields {
             /// Rows kept in the live version's in-memory cascade cache.
             cascade_cached_rows: u64, json "cascade_cached_rows",
                 series ("cascade_cached_rows", "Rows kept in the live version's in-memory cascade cache.", false);
+            /// Estimated bytes those rows occupy: this view's number of
+            /// `lazyview_bytes_held{kind="cascade"}`, which sums them over the process.
+            cascade_cached_bytes: u64, json "cascade_cached_bytes",
+                series ("cascade_cached_bytes", "Estimated bytes the live version's cascade cache holds (its room in the one process-wide cascade_hold_bytes pot).", false);
+            /// Times this view's cascade byte budget refused a keep or cost a repair.
+            cascade_budget_decisions: u64, json "cascade_budget_decisions",
+                series ("cascade_budget_decisions", "Times this view's cascade byte budget refused a keep or cost a repair (the per-view form of lazyview_budget_decisions_total{kind=\"cascade\"}).", true);
+            /// Gap windows on this view's routes that ended in the whole-view refresh rather than
+            /// the bounded naming read — what the budget's permanent latch costs on a route the
+            /// analyzer cannot name (one per flush at most, `all` coalesces).
+            cascade_gap_mark_all: u64, json "cascade_gap_mark_all",
+                series ("cascade_gap_mark_all", "Gap windows on this view's routes that cost the whole-view refresh instead of the bounded naming read (the per-view form of lazyview_cascade_gap_mark_all_total).", true);
             /// Target ids refreshed, after deduplication (each id once per flush).
             entities_updated: u64, json "entities_updated",
                 series ("entities_updated", "Target ids refreshed after deduplication, summed over flushes.", true);
@@ -628,6 +699,14 @@ macro_rules! view_snapshot_fields {
             /// is the storm alarm (`assert_no_rebuilds`, `scripts/stats-check.sh`).
             whole_view_sweeps: u64, json "whole_view_sweeps",
                 series ("whole_view_sweeps", "Whole-view refreshes that swept the view in unit chunks.", true);
+            /// Times the whole-view ask of the buffer (`dirty.all`) was answered by an in-place read
+            /// of the source — the cascade gap window's whole-view fallback among its causes. Once
+            /// per answered ask (a sweep counts once, at its completion). Unlike
+            /// `whole_view_refreshes`, an incremental view's non-zero value here is not an alarm:
+            /// this is the counter that prices what a bounded repair costs when a route cannot name
+            /// the rows it is missing.
+            whole_view_reads: u64, json "whole_view_reads",
+                series ("whole_view_reads", "Times the whole-view ask of the buffer was answered by an in-place read of the source (the cascade gap window's fallback among its causes).", true);
             /// Unit chunks those sweeps wrote, summed (the batch the view was swept at shows in
             /// this over `whole_view_sweeps`).
             sweep_chunks: u64, json "sweep_chunks",

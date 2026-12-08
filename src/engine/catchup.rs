@@ -334,6 +334,7 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone
                 swapped: Vec::new(),
                 lock_wait: Vec::new(),
                 cache: crate::cascade::Cache::default(),
+                seed_gap: Vec::new(),
                 refused: Vec::new(),
                 buffered: None,
                 carry: Vec::new(),
@@ -367,6 +368,7 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildDone
             swapped: Vec::new(),
             lock_wait: Vec::new(),
             cache: crate::cascade::Cache::default(),
+            seed_gap: Vec::new(),
             refused: Vec::new(),
             buffered: Some(Box::new(report)),
             // A catch-up swaps nothing: the indexes of the tables it replaces travel with the

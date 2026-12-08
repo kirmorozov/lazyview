@@ -2033,6 +2033,17 @@ async fn seed_reads(conn: &mut mysql_async::Conn, db: &Db) -> Result<usize> {
     Ok(session_ids(conn, &filter).await?.len())
 }
 
+/// The cascade pot [`reg_cascade_window_ends_at_seed`] claims for its engines. The cache's byte
+/// budget is ONE pot per process (review R-8), and a CI group runs every flavor of a test in one
+/// process at once (up to 7), each seeding the test's whole bulk: ~66 MiB of kept rows (262144 rows
+/// of ~264 B; `cascade_cached_bytes` 69206454 on mysql80). Under the default pot (128 MiB on the
+/// 1152 MiB fallback total) the first flavor to seed takes the room, and the others are refused and
+/// run gap-repaired, a correct arm (the whole-view refresh) but not the one this test is about:
+/// CI run 47889134930 kept 0 rows on mysql84 and percona84 and 262147 on mysql80. 1 GiB holds 15
+/// flavors' caches, and it is a ceiling, not an allocation. Every engine of the test passes it,
+/// because the last engine to start sets the pot for every engine of the process.
+const SEED_POS_POT: &[(&str, &str)] = &[("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "1073741824")];
+
 /// Restart gap, where the window ENDS (issue #167; owner 2026-11-26: no source transaction for
 /// the seed): the startup seed of the cascade cache is plain reads and the position that closes
 /// the gap window is read right after it, so the window is the wide shape: a parent key update
@@ -2088,14 +2099,14 @@ fn reg_cascade_window_ends_at_seed() {
             "SELECT l.gid, l.tag, COUNT(*) AS n, SUM(l.pos) AS s, MAX(l.eid) AS k FROM links l \
              GROUP BY l.gid, l.tag",
         )];
-        let (db, mut eng) = setup(&ctx, "reg_casc_seed_pos", &ddl, &specs, &[]).await?;
+        let (db, mut eng) = setup(&ctx, "reg_casc_seed_pos", &ddl, &specs, SEED_POS_POT).await?;
         let mut sc = db.conn().await?;
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         eng.stop().await?;
 
         // (1) The parent key update of the rows that will move (the units (1,'ta') and (2,'tb'))
         // commits WHILE the seed of this restart is reading.
-        let mut eng = ctx.start_engine(&db, &[])?;
+        let mut eng = ctx.start_engine(&db, SEED_POS_POT)?;
         let began = std::time::Instant::now();
         let mut seen = false;
         while began.elapsed() < std::time::Duration::from_secs(30) {
@@ -2150,6 +2161,15 @@ fn reg_cascade_window_ends_at_seed() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let s = eng.stats_of(&db, "r_seed_pos")?;
         let d = eng.snapshot().since(&f0);
+        // The premise first: the seed kept the whole bulk. A refused keep or install (the pot) would
+        // run the change gap-repaired instead, which is correct but is another arm, and the shape
+        // checks below would then fail as "replayed wrong" without saying why.
+        ensure!(
+            s.cascade_budget_decisions == 0,
+            "the premise broke: the cascade budget refused this view's cache (the pot is shared by \
+             every engine of the process; see SEED_POS_POT), so the change was gap-repaired: {s:?} {}",
+            fmt_snapshot(&d)
+        );
         // The replay reached the cache; the window is the wide shape (the position is read after
         // the seed), so the change counts as one gap. TWO shapes of source reach it, and the
         // `rows_seen` of this one transaction says which one this server is. A source that logs
@@ -2198,7 +2218,7 @@ fn reg_cascade_window_ends_at_seed() {
             ],
         )
         .await?;
-        let mut eng = ctx.start_engine(&db, &[])?;
+        let mut eng = ctx.start_engine(&db, SEED_POS_POT)?;
         wait_ready(&mut sc, &mut eng, &names(&specs), t_ready()).await?;
         // A new engine counts from zero, so its baseline is its start (#426): a read after
         // `wait_ready` may already hold the replay's counts, or a rebuild of this start.
@@ -2229,6 +2249,12 @@ fn reg_cascade_window_ends_at_seed() {
         .await?;
         let s = eng.stats_of(&db, "r_seed_pos")?;
         let d = eng.snapshot().since(&f0);
+        ensure!(
+            s.cascade_budget_decisions == 0,
+            "the premise broke: the cascade budget refused this view's cache (see SEED_POS_POT), \
+             so the pre-seed change was gap-repaired: {s:?} {}",
+            fmt_snapshot(&d)
+        );
         ensure!(
             s.cascade_rows >= 1
                 && s.cascade_gaps == 1

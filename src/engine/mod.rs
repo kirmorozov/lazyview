@@ -810,6 +810,10 @@ struct Built {
     swapped: Vec<String>,
     lock_wait: Vec<String>,
     cache: cascade::Cache,
+    /// Routes whose seed read had to skip rows for the cascade cache's byte budget (R-01,
+    /// budget PR M4): `install` latches those routes' gap on the version's dirty buffer
+    /// (`ViewDirty::cascade_budget_gap`), so a parent change on one is named or refreshed.
+    seed_gap: Vec<bool>,
     /// `(target, declaration)` the shadow tables refused (#278): the build goes on without them.
     refused: Vec<(String, target::decls::Refusal)>,
     /// Some: this report is the catch-up task's (N-03), not a build's. The other fields carry

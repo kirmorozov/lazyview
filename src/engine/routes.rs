@@ -344,6 +344,12 @@ impl Engine {
             if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
                 if !l.dirty.cache.is_seeding() {
                     l.dirty.cache = cache;
+                    // The cache arrives whole from the core's keeping: one walk re-derives the
+                    // byte-budget counter on this rare path (per sync, never per event, R-01);
+                    // the budget-gap latches stay with the engine's buffer, where they were set.
+                    l.dirty
+                        .cache_bytes
+                        .set(crate::accumulate::cache_bytes(&l.dirty.cache));
                 }
             }
         }

@@ -7818,3 +7818,562 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
         },
     );
 }
+
+/// Budget PR M4 (review R-01): the cascade cache's byte budget — a bound that acts, and a repair
+/// that repairs. `items` is the child of a cascading FK to `entities`, and the view is the shape
+/// that gives the route a cascade MAP at all (the parent on the NULL side of a LEFT JOIN with a
+/// condition beyond the FK equality, so the parent's own row cannot give the units: the map is the
+/// only thing that can — the shape of `reg_mapped_cascade_is_logged`). The FK column is
+/// deliberately not a bare projection item, so the route cannot NAME the children it did not keep
+/// and the budget-gap repair is the whole-view refresh. Under
+/// `LAZYVIEW_TEST_CASCADE_HOLD_BYTES` far below the size of the child table:
+///
+/// 1. the keeps stay bounded (this view's `cascade_cached_bytes` ≤ the budget,
+///    `cascade_cached_rows` bounded, `cascade_budget_decisions` ≥ 1 — the bound acted, proven on the
+///    counter of decisions, with the shared `cascade` gauge of `/metrics` checked to report at
+///    least what one view holds);
+/// 2. the parent change the map exists for — a DELETE, whose FK action moves the children — meets
+///    the budget gap: the gap arm of `feed_mapped_cascade` speaks up (its own counter) instead of
+///    letting the map vouch for rows it never kept, the repair is the bounded naming read the plan
+///    permits or one in-place whole-view refresh, `builds` stays where it was and `full_rebuilds`
+///    stays 0 (the invariant of src/stats.rs: an incremental view is never rebuilt because rows
+///    changed), and the view comes back EXACT — the repair repaired what the bounded cache could
+///    not;
+/// 3. two parent changes of ONE statement (one flush) both meet the gap and cost at most ONE
+///    whole-view refresh between them: `all` coalesces, so the repair rate stays bounded however
+///    many parent changes the budget meets at once;
+/// 4. the cascaded delete itself stays exact and unbuilt.
+///
+/// Everything is judged at convergence: writers quiet, `wait_caught_up`, then the exact
+/// comparison (owner rule — no sleeps, and no state comparison mid-stream).
+#[test]
+fn chaos_cascade_budget_bounds_and_repairs() {
+    scenario("chaos_casc_budget", |ctx| async move {
+        cascade_budget_bounds_and_repairs(&ctx).await
+    });
+}
+
+async fn cascade_budget_bounds_and_repairs(ctx: &Ctx) -> Result<()> {
+    let tag = "chaos_casc_budget";
+    let db = ctx.new_db(tag).await?;
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let mut c = db.conn().await?;
+    for stmt in [
+        "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL)",
+        "CREATE TABLE items (ent INT NOT NULL, seq INT NOT NULL, tag VARCHAR(48) NOT NULL, \
+         qty INT NOT NULL, PRIMARY KEY (ent, seq), KEY (ent), \
+         CONSTRAINT fk_items_ent FOREIGN KEY (ent) REFERENCES entities (id) \
+         ON DELETE CASCADE ON UPDATE CASCADE)",
+    ] {
+        exec(&mut c, stmt).await?;
+    }
+    c.disconnect().await.ok();
+    // The budget and the load, with the cost note. A kept `items` row — its (ent, seq) key, its
+    // FK and its stored values, the padded tag among them — estimates over 100 B in
+    // `accumulate::kept_entry_bytes`, so 16 KiB stops keeping below 160 rows while the load below
+    // writes 2400: that ratio decides every bound this scenario proves. The cost the bound itself
+    // adds is documented at the call sites in `src/accumulate.rs` (one relaxed load and two hash
+    // lookups on a row event that keeps; nothing for an event of a view with no cached route).
+    const BUDGET: u64 = 16_384;
+    const PARENTS: i64 = 4;
+    const PER_PARENT: i64 = 600;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_CASCADE_HOLD_BYTES".to_string(),
+        BUDGET.to_string(),
+    ));
+    // `e.name <> 'zz'` is what makes the route untraced (the map's reason to exist); the FK
+    // `i.ent` is not a projection item, which is what makes the gap cost a refresh.
+    let spec = ViewSpec::new(
+        "w_items_ent",
+        Kind::Incremental,
+        "SELECT i.seq, CONCAT(i.tag, '#', i.qty) AS what, e.name FROM items i \
+         LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'",
+    )
+    .with_targets("source,t1");
+    // Two more views of the same shape over the same child table (R-8's multi-view leg below): the
+    // projections differ so the plans are different views, and every one of them has its OWN mapped
+    // cascade route and so its OWN cache — but all of them draw on the ONE process-wide pot
+    // (`BUDGET`), which is what leg (1b) below measures.
+    let spec_b = ViewSpec::new(
+        "w_items_ent_b",
+        Kind::Incremental,
+        "SELECT i.seq * 2 AS doubled, UPPER(i.tag) AS tag_up, e.name FROM items i \
+         LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'",
+    )
+    .with_targets("source,t1");
+    let spec_c = ViewSpec::new(
+        "w_items_ent_c",
+        Kind::Incremental,
+        "SELECT i.qty, i.seq, CONCAT(e.name, '/', i.tag) AS who FROM items i \
+         LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'",
+    )
+    .with_targets("source,t1");
+    // The FOURTH view is the one the other three deliberately are not: `i.ent` — the route's FK —
+    // is a bare column of its projection, which is what lets the analyzer set the route's
+    // `name_cols` (an index-served `SELECT DISTINCT <units> ... WHERE ent = <old key>` of the
+    // materialized table can then name the children a parent change vanished). It is the cheap
+    // recovery arm of the bound — the one whose absence from the suite lv-super-deputy verified
+    // (msg_931db97623ac) — and leg (3b) below proves it runs: the gapped route's parent changes
+    // cost that bounded read and NOT the whole-view refresh the other views pay.
+    //
+    // That shape, however, is NOT reachable from these four: `name_mapped_cascades`
+    // (`src/analyze/build.rs`) sets `name_cols` only for `Mode::Spj` with `n_alias == 1` — one
+    // materialized row per child row, so the read of the materialized table IS the child's rows
+    // and is complete. A two-alias join like these has no nameable route however the projection
+    // is written (its rows are not one row per child: naming them from the target could miss a
+    // child that joins to nothing), so `w_items_ent_n` differs from `w_items_ent` only in
+    // projecting the FK and stands as the near-miss the leg also pins. The FIFTH view below is
+    // the nameable one, and it is the shape `tests/regressions/pinned.rs`'s
+    // `reg_cascade_window_named_branch_*` family pins at the plan level: the child table alone in
+    // FROM, its FK a bare projection column, the cascading FK to a parent the view never reads.
+    let spec_n = ViewSpec::new(
+        "w_items_ent_n",
+        Kind::Incremental,
+        "SELECT i.ent AS ent, i.seq, i.tag FROM items i \
+         LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'",
+    )
+    .with_targets("source,t1");
+    // The nameable route (review gate, lv-super-deputy msg_931db97623ac item 1): one alias, the
+    // FK `ent` bare in the projection, `items`' row key `(ent, seq)` leading with it — so the plan
+    // sets `name_cols` and a parent change on the budget-gapped route is answered by the bounded
+    // naming read (`name_pending`, deduplicated per (route, old key)) instead of the whole-view
+    // refresh. `entities` is not in FROM at all: the ON DELETE CASCADE is the only thing that
+    // connects them, which is what the map is for.
+    let spec_nameable = ViewSpec::new(
+        "w_items_only",
+        Kind::Incremental,
+        "SELECT ent, seq, tag FROM items",
+    )
+    .with_targets("source,t1");
+    let specs = vec![spec, spec_b, spec_c, spec_n, spec_nameable];
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+    let before = eng.snapshot();
+    let mut c = db.conn().await?;
+    let names: Vec<String> = (1..=PARENTS)
+        .map(|p| format!("({p}, 'name-{p}')"))
+        .collect();
+    exec(
+        &mut c,
+        &format!("INSERT INTO entities (id, name) VALUES {}", names.join(",")),
+    )
+    .await?;
+    for p in 1..=PARENTS {
+        for chunk in 0..(PER_PARENT / 200) {
+            let vals: Vec<String> = (0..200)
+                .map(|k| {
+                    let seq = chunk * 200 + k + 1;
+                    format!("({p}, {seq}, 'tag-{p}-{seq}-pad-pad-pad', {seq})")
+                })
+                .collect();
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO items (ent, seq, tag, qty) VALUES {}",
+                    vals.join(",")
+                ),
+            )
+            .await?;
+        }
+    }
+    // (1) At convergence: the keeps are bounded, and the bound was reached (a decision happened).
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the bounded keeps",
+    )
+    .await?;
+    let vs = eng.stats_of(&db, "w_items_ent")?;
+    // The bytes THIS view's cache holds, from the per-view stats (R-7.2). It is the room this one
+    // version occupies in the shared pot: `cache_child` reads the process-wide `cascade` gauge, takes
+    // this version's own bytes back out of it and admits a keep only while the rest plus the new row
+    // fit `BUDGET` (review R-8). So the per-view number is at most the budget and the AGGREGATE over
+    // the five views is what the gauge enforces against it — the gauge's own reading is asserted
+    // directly at the aggregate leg (1b) below, where the shared pot is the point.
+    let held = vs.cascade_cached_bytes;
+    let d = eng.snapshot().since(&before);
+    ensure!(
+        vs.cascade_budget_decisions >= 1,
+        "a child table of {} rows under a {BUDGET} B budget produced no cascade-budget decision \
+         (the bound never acted): {}",
+        PARENTS * PER_PARENT,
+        fmt_snapshot(&d)
+    );
+    ensure!(
+        held > 0 && held <= BUDGET,
+        "the cascade cache is not held at its budget: {held} bytes against {BUDGET} (nothing is \
+         ever evicted, so the kept bytes stop at the budget)"
+    );
+    ensure!(
+        lazyview::metrics::held_gauge("cascade").held() >= held,
+        "the shared `cascade` gauge of /metrics reports less than one view holds ({})",
+        lazyview::metrics::held_gauge("cascade").held()
+    );
+    // Every kept row carries at least its (ent, seq) key and its FK: 24 B of Datum words.
+    ensure!(
+        vs.cascade_cached_rows > 0 && vs.cascade_cached_rows <= BUDGET / 24,
+        "the kept-row count does not show a bounded cache: {} rows for {held} bytes",
+        vs.cascade_cached_rows
+    );
+    // (1b) The AGGREGATE leg (review R-8, lv-super-deputy 2026-12-05, rewritten for the shared pot):
+    //      five views over the same child table, each with its own mapped cascade route and so its own
+    //      cache (the fifth, `w_items_only`, is also the NAMEABLE route the recovery-cost leg (3b)
+    //      needs). Under R-8 the five caches draw from ONE process-wide pot of `BUDGET`: the shared
+    //      `cascade` gauge is the sum over every live version, and `cache_child` refuses a child row
+    //      the moment that sum would pass the budget. So the bytes the FIVE views hold between them
+    //      never exceed ONE budget — `lazyview_bytes_held{kind="cascade"}` sits at or below `BUDGET`,
+    //      not at `V × BUDGET`. (Before R-8 this leg asserted the opposite: the per-version cap let the
+    //      five hold `sum > BUDGET`, and the module docs priced `views × live versions × cap` unbounded
+    //      — the 7 `soakwork` views reaching 896 MiB of a 1152 MiB process, 64 views reaching 64 GiB.)
+    //      The pot is first-come with no fairness beyond that: whichever views keep first take the
+    //      room, the rest stop keeping and are gap-repaired — which is what the per-view `decisions`
+    //      floor and the repair legs below pin. N = 1 here (every view converged, nothing building).
+    const VIEWS: [&str; 5] = [
+        "w_items_ent",
+        "w_items_ent_b",
+        "w_items_ent_c",
+        "w_items_ent_n",
+        "w_items_only",
+    ];
+    /// The one view of the five whose cascade route the analyzer can NAME (`name_cols`): leg (3b)
+    /// asserts its repair separately from the four that must fall back.
+    const NAMEABLE: &str = "w_items_only";
+    // Per-view baselines for the repair legs below: each view's whole-view reads, gap-window
+    // fallbacks and budget decisions, filled just before the coalesced-deletes step so every
+    // assertion measures its own window (see the capture site at step (3)).
+    let mut base_wvr = Vec::with_capacity(VIEWS.len());
+    let mut base_mark_all = Vec::with_capacity(VIEWS.len());
+    let mut base_dec = Vec::with_capacity(VIEWS.len());
+    let mut base_proc_mark_all = 0;
+    let mut per_view = Vec::with_capacity(VIEWS.len());
+    // Under the shared pot a view that arrives after the room is gone keeps NOTHING new — correct,
+    // gap-repaired — so `> 0` is not a per-view guarantee any more and is not asserted here. What is
+    // asserted per view is the ceiling (its own bytes are a room in the one pot) and that the bound
+    // actually spoke to it: a view that attempted keeps and was refused has a decision, and a view
+    // that kept its share of a pot it helped fill also crossed the budget at least once. The leg as
+    // a whole demands the pot was really spent (below), which is what makes the ceiling meaningful.
+    for name in VIEWS {
+        let v = eng.stats_of(&db, name)?;
+        ensure!(
+            v.cascade_cached_bytes <= BUDGET,
+            "{name} holds {} bytes in a shared pot of {BUDGET}: nothing is ever evicted, so no view \
+             may hold past the pot, alone or with the others",
+            v.cascade_cached_bytes
+        );
+        ensure!(
+            v.cascade_budget_decisions >= 1,
+            "{name} produced no cascade-budget decision, so the bound never spoke to this view \
+             (it neither filled the pot nor was turned away from it): its share of the sum below is \
+             not the bound's doing",
+        );
+        per_view.push(v.cascade_cached_bytes);
+    }
+    let views = VIEWS.len() as u64;
+    let sum: u64 = per_view.iter().sum();
+    // The heart of R-8: the FIVE views together never exceed ONE pot. The per-version model let this
+    // sum pass a single budget; the shared pot holds the aggregate at it.
+    ensure!(
+        sum <= BUDGET,
+        "the {views} views hold {sum} B between them, past the ONE shared pot of {BUDGET}: the \
+         process-wide bound is not holding the aggregate (per view: {per_view:?})",
+    );
+    // And the pot was actually drawn on, so the ceiling above is not vacuous: the views between them
+    // spent most of it (whatever the first-come split, the fills stop at the budget, so a real load
+    // drives the aggregate to it).
+    ensure!(
+        sum > BUDGET / 2,
+        "the {views} views hold only {sum} B of a {BUDGET} B pot on a {rows}-row child table: the \
+         pot was never filled, so `sum <= BUDGET` above proves nothing about the bound (per view: \
+         {per_view:?})",
+        rows = PARENTS * PER_PARENT,
+    );
+    // `/metrics` renders the same pot: the `cascade` gauge is the sum over these live versions, and
+    // at this convergence instant (caught up, nothing building, no parent change yet) it sits at or
+    // below the budget — the reading an operator compares with `cascade_hold_bytes`. It is >= the sum
+    // of the five (it counts them) and <= the budget (the pot), which together say what it holds is
+    // what the caches hold and the bound is enforcing it.
+    let published = lazyview::metrics::held_gauge("cascade").held();
+    ensure!(
+        published >= sum && published <= BUDGET,
+        "lazyview_bytes_held{{kind=\"cascade\"}} reads {published}, which is not between the {views} \
+         views' {sum} B and the one shared pot of {BUDGET} (per view: {per_view:?}): either the gauge \
+         does not count these versions, or the shared bound leaked past the budget",
+    );
+    // (2) The parent change the cascade map exists for: a DELETE, whose FK action moves (here:
+    // removes) the children under the parent's key. The route is latched as a budget gap, so the
+    // map is refused the answer and the bounded repair takes it — and the view comes back exact,
+    // which is what a repair is for.
+    let base = eng.snapshot();
+    let builds0 = vs.builds;
+    // The decisions this view had when the bounded keeps were proven: the two steps below each ask
+    // for one more, so every step is measured over its own window instead of against a magic total.
+    let dec1 = vs.cascade_budget_decisions;
+    let mut c = db.conn().await?;
+    exec(&mut c, "DELETE FROM entities WHERE id = 1").await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the parent delete the cascade moved",
+    )
+    .await?;
+    let vs = eng.stats_of(&db, "w_items_ent")?;
+    let d = eng.snapshot().since(&base);
+    // The gap path answered it: the budget-gap arm ran (its own counter), which is the map
+    // refusing to vouch for what it never kept. What that costs is bounded by the route: the
+    // naming read the plan permits (`cascade_children_named`), else one whole-view refresh.
+    ensure!(
+        vs.cascade_budget_decisions > dec1,
+        "the parent change over the budget-gapped route was answered by the map alone: the gap \
+         latch never spoke up, so the view is exact only because the kept rows happened to cover \
+         it: {}",
+        fmt_snapshot(&d)
+    );
+    ensure!(
+        vs.builds == builds0 && d.full_rebuilds == 0,
+        "the budget repair rebuilt instead of repairing: builds {builds0} -> {}, full_rebuilds {} \
+         — the invariant of src/stats.rs is that an incremental view is never rebuilt because \
+         rows changed; the budget costs a bounded read or a refresh, never a rebuild",
+        vs.builds,
+        d.full_rebuilds
+    );
+    // (3) Two parent deletes of ONE statement: one transaction, two events, one flush. The `all`
+    // marks coalesce, so repeated parent changes cost at most one refresh between them.
+    let base = eng.snapshot();
+    let wvr0 = vs.whole_view_refreshes;
+    let dec0 = vs.cascade_budget_decisions;
+    // Per-view baselines for the latch-cost leg (3b), taken HERE rather than at the aggregate leg
+    // above: step (2)'s parent delete is its own window, and this leg must measure only the two
+    // coalesced deletes below.
+    for name in VIEWS {
+        let v = eng.stats_of(&db, name)?;
+        base_wvr.push(v.whole_view_reads);
+        base_mark_all.push(v.cascade_gap_mark_all);
+        base_dec.push(v.cascade_budget_decisions);
+        base_proc_mark_all = lazyview::metrics::Metrics::get(&eng.metrics.cascade_gap_mark_all);
+    }
+    let named0 = lazyview::metrics::Metrics::get(&eng.metrics.cascade_children_named);
+    let mut c = db.conn().await?;
+    exec(&mut c, "DELETE FROM entities WHERE id IN (2, 3)").await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the coalesced parent deletes",
+    )
+    .await?;
+    let vs = eng.stats_of(&db, "w_items_ent")?;
+    // The window of THIS step (the two coalesced deletes), so the two assertions below measure the
+    // flush they describe rather than the previous step's.
+    let d = eng.snapshot().since(&base);
+    // Both changes went through the gap arm (the map answered neither on its own), and the whole
+    // flush cost at most ONE whole-view refresh: `all` coalesces, so the repair rate stays
+    // bounded however many parent changes the budget meets in one flush.
+    ensure!(
+        vs.cascade_budget_decisions > dec0,
+        "two parent deletes of one flush, and the gap arm answered none of them: the map vouched \
+         for rows the budget never let it keep: {}",
+        fmt_snapshot(&d)
+    );
+    ensure!(
+        vs.whole_view_refreshes <= wvr0 + 1 && d.full_rebuilds == 0,
+        "two parent changes of one flush cost {} whole refresh(es) and {} rebuild(s): the marks \
+         of one flush coalesce, so the repair is bounded at one refresh and no rebuild",
+        vs.whole_view_refreshes - wvr0,
+        d.full_rebuilds
+    );
+    // (3b) THE COST OF THE PERMANENT LATCH, PINNED (review, lv-super-deputy msg_931db97623ac).
+    //      `note_cascade_over_budget` latches a route as a gap for the life of the version — no
+    //      code clears it, deliberately: once the budget skipped child rows, the map cannot vouch
+    //      that it names every child under that key, and only a reseed restores that trust. Living
+    //      with that means EVERY later parent change on the route pays a repair, so the repair had
+    //      better coalesce. Per view, over the two deletes of the one flush just checked:
+    //      the unnameable routes (the four two-alias views: `name_cols` needs a `Spj` view over a
+    //      single alias, so no join can have it) must have gone through the whole-view fallback
+    //      arm for BOTH changes (`cascade_gap_mark_all` rose by two decisions) and still have paid
+    //      exactly ONE in-place whole read (`whole_view_reads` rose by one) — `mark_all_gap` bumps
+    //      a counter and sets one dirty flag, so N changes never become N reads. Without this, a
+    //      latch that fired a whole read per event on a hot FK would be invisible to the suite:
+    //      the oracle stays green while the view burns a full read per parent change. And the
+    //      fifth view (`w_items_only`, the single-alias one whose route the analyzer CAN name) must
+    //      have paid neither: two decisions of the naming arm, zero fallbacks, zero whole reads, and
+    //      the process's `cascade_children_named` up — the cheap arm, proven to run.
+    let mut named1 = named0;
+    let proc1 = lazyview::metrics::Metrics::get(&eng.metrics.cascade_gap_mark_all);
+    let proc = proc1.checked_sub(base_proc_mark_all).unwrap_or_else(|| {
+        panic!(
+            "stats are not monotonic: the process's cascade_gap_mark_all went down \
+             ({base_proc_mark_all} -> {proc1})"
+        )
+    });
+    // Everything this window cost every view, in one line: each assertion below quotes it, so a
+    // leg that fails says which arm of the repair was missing for which view (the per-view numbers
+    // come from `/stats`, the process one from `/metrics` — a process delta with per-view zeros
+    // would mean the fact was decided and lost on the way to the view's line, zeros in both mean
+    // the arm never ran for these two deletes at all).
+    let mut diag = String::new();
+    for (i, name) in VIEWS.iter().enumerate() {
+        let v = eng.stats_of(&db, name)?;
+        let since = |now: u64, then: u64, what: &str| {
+            now.checked_sub(then).unwrap_or_else(|| {
+                panic!("stats are not monotonic: {name} {what} went down ({then} -> {now})")
+            })
+        };
+        let marks = since(
+            v.cascade_gap_mark_all,
+            base_mark_all[i],
+            "cascade_gap_mark_all",
+        );
+        let reads = since(v.whole_view_reads, base_wvr[i], "whole_view_reads");
+        let decs = since(
+            v.cascade_budget_decisions,
+            base_dec[i],
+            "cascade_budget_decisions",
+        );
+        diag.push_str(&format!(
+            "{name}: marks={marks} whole_reads={reads} decisions={decs} | "
+        ));
+    }
+    diag.push_str(&format!(
+        "process cascade_gap_mark_all+={proc}, cascade_children_named+={}",
+        lazyview::metrics::Metrics::get(&eng.metrics.cascade_children_named) - named0
+    ));
+    eprintln!("{tag}: leg (3b) window (the two parent deletes of one flush): {diag}");
+    ctx.log(format!(
+        "{tag}: leg (3b) window (the two parent deletes of one flush): {diag}"
+    ));
+    for (i, name) in VIEWS.iter().enumerate() {
+        let v = eng.stats_of(&db, name)?;
+        let marks = v.cascade_gap_mark_all - base_mark_all[i];
+        let reads = v.whole_view_reads - base_wvr[i];
+        let decs = v.cascade_budget_decisions - base_dec[i];
+        if *name == NAMEABLE {
+            // The NAMEABLE route (`name_cols` set by the analyzer: one alias, the FK bare in the
+            // projection and leading in the row key): the cheap arm. Both parent changes must have
+            // been answered by the bounded `SELECT DISTINCT <units> WHERE ent = <old key>` read of
+            // the materialized table — the gap arm spoke (its own counter moved, so this is not a
+            // leg that never ran), the fallback never did, and the view paid NO whole-view read.
+            // Its other half is the exactness of this view's rows, which `verify_targets` above
+            // just proved.
+            ensure!(
+                decs >= 2,
+                "{name} is the nameable route and its budget-gapped route answered both parent \
+                 deletes with the bounded naming read — the gap arm's own counter moved {} time(s) \
+                 only, so at least one change was answered by the map alone over a cache the budget \
+                 had stopped",
+                decs,
+            );
+            ensure!(
+                marks == 0,
+                "{name} projects the route's FK as a bare column, so the analyzer names its \
+                 children and the bounded read should have answered both parent changes; it fell \
+                 back to the whole-view refresh {marks} time(s) in this window — if the plan lost \
+                 `name_cols` (the FK is no longer a leading row-key column, is not bare in the \
+                 projection, or the view is no longer a single alias — `name_mapped_cascades` names \
+                 only a `Spj` view over one alias), that is the regression this leg exists to catch",
+            );
+            ensure!(
+                reads == 0,
+                "{name} is the nameable route: two parent changes on its gapped route cost \
+                 {reads} whole-view read(s) — the bounded naming read exists precisely so this arm \
+                 stays free",
+            );
+            named1 = lazyview::metrics::Metrics::get(&eng.metrics.cascade_children_named);
+            ensure!(
+                named1 > named0,
+                "the nameable route's parent changes named nobody: `cascade_children_named` stood \
+                 at {named0} across the window, so the bounded read never ran (and the fallback \
+                 did not either) — the view is exact only because the kept rows covered it",
+            );
+        } else {
+            ensure!(
+                marks == 2,
+                "{name} is the expensive shape (its route has no `name_cols`: the FK is not in the \
+                 projection, or the view is a join, whose rows are not one row per child): both parent \
+                 deletes of the flush should have gone through the \
+                 whole-view fallback arm, and it spoke up {marks} time(s) — a third would mean a \
+                 change reached it twice, fewer mean one parent change was answered by the map \
+                 alone over a cache the budget had stopped",
+            );
+            ensure!(
+                reads == 1,
+                "{name}: {marks} gap-window fallback decisions of ONE flush cost {reads} whole \
+                 read(s) of the view, not one — `mark_all_gap` sets a flag that coalesces (`all`), \
+                 so N parent changes must still be ONE read; a latch that reads the view whole per \
+                 event is the silent catastrophe this asserts against",
+            );
+        }
+    }
+    // (4) And the key move the ON UPDATE CASCADE cascade answers: the children's FK follows the
+    // parent (the server logs the child updates too), the map's CASCADE branch moves its buckets
+    // with the accounting, the view comes back exact, and nothing was rebuilt.
+    let base = eng.snapshot();
+    let mut c = db.conn().await?;
+    exec(&mut c, "UPDATE entities SET id = 40 WHERE id = 4").await?;
+    eng.wait_caught_up(&mut c, t_catchup()).await?;
+    c.disconnect().await.ok();
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &specs,
+        "after the cascaded key move",
+    )
+    .await?;
+    let d = eng.snapshot().since(&base);
+    ensure!(
+        d.full_rebuilds == 0,
+        "the cascaded key move rebuilt the view: {}",
+        fmt_snapshot(&d)
+    );
+    ctx.log(format!(
+        "{tag}: budget={BUDGET} held={held} cached_rows={} budget_decisions={} whole_view_refreshes+={} \
+         whole_reads+={} (the 4 unnameable views: 2 gap fallbacks + 1 read each in the coalesced \
+         window; the nameable `w_items_only`: 0 of both) children_named+={} — bounded keeps, \
+         refresh-only repair, one coalesced read for two parent changes, the naming arm free",
+        vs.cascade_cached_rows,
+        vs.cascade_budget_decisions,
+        vs.whole_view_refreshes - wvr0,
+        eng.stats_of(&db, "w_items_ent")?.whole_view_reads - base_wvr[0],
+        named1 - named0,
+    ));
+    ensure!(
+        vs.cascade_cached_bytes <= BUDGET,
+        "after the deletes and the cascaded key move the view keeps {} bytes against a budget of \
+         {BUDGET}: the bound holds while rows arrive and lets go as they leave",
+        vs.cascade_cached_bytes
+    );
+    // The shared pot, re-read at this last convergence — after the parent deletes AND the cascaded
+    // key move (the two moves that could grow the aggregate: the key update re-prices a bucket). The
+    // five views together stayed inside ONE budget, never one each: this is the "at every sampled
+    // instant" side of the R-8 bound, over the window the repair legs just exercised.
+    let published = lazyview::metrics::held_gauge("cascade").held();
+    ensure!(
+        published <= BUDGET,
+        "after the deletes and the cascaded key move the {views} views hold {published} B in the \
+         shared `cascade` gauge, past the ONE pot of {BUDGET}: the aggregate bound slipped on a repair \
+         (the per-version model this PR replaces would let it reach {views} × the budget)",
+    );
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
