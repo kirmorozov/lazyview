@@ -680,6 +680,10 @@ impl Engine {
     /// that connection's cancel (see [`Engine::read_statement`]): the answers per hop and the number
     /// of statements.
     ///
+    /// The cost, in the owner's terms: one bounded statement per chunk statement — never one per
+    /// item, never one per binlog event — and without a read endpoint each is the ordinary single
+    /// round trip with no timer built.
+    ///
     /// The statements come from [`crate::exec::Dedup::hop_statements`] and their rows go back to
     /// [`crate::exec::HopStatement::rows`] rather than being run inside `exec` on a connection the
     /// engine hands over, because the bound and the `KILL QUERY` belong to the read session, not to
