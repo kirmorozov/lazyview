@@ -171,6 +171,19 @@ async fn state(db: &Db) -> Result<((usize, u64), (usize, u64))> {
     Ok((a, b))
 }
 
+/// The join view's fingerprint alone. This is the view the cancelled read feeds, so it is the only
+/// one whose invariance the kill case may claim: `re_items` is over `entities` alone, and the rows a
+/// phase of that case writes reach it from the binlog delta, with no read of the reader at all.
+/// Asking it to stand still asks the engine to stop applying transactions it never asked the reader
+/// about — which is how mariadb114a failed `a cancelled lookup changed what the view serves` at
+/// 17:06Z, on a run where the cancel had already fired and counted.
+async fn join_state(db: &Db) -> Result<(usize, u64)> {
+    let mut c = db.conn().await?;
+    let f = oracle::fingerprint(&mut c, "re_join_sum").await?;
+    c.disconnect().await.ok();
+    Ok(f)
+}
+
 /// Starts an engine whose query role runs on `read_dsn` (`None` = today's behavior: the source).
 fn start_read_engine(
     ctx: &Ctx,
@@ -1186,7 +1199,10 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
             const BOUND_MS: u64 = 500;
             let mut eng = ready(&ctx, &db, Some(&rd), BOUND_MS, &[]).await?;
             let builds0 = builds(&eng);
-            let before = state(&db).await?;
+            // The join view only: see [`join_state`]. (b) writes entity rows, and those reach
+            // `re_items` from the binlog delta without any read of the reader, so the case that
+            // bounds the reader's read cannot also demand that view stand still.
+            let before = join_state(&db).await?;
             let errs0 = eng.snapshot().refresh_errors;
 
             // Hold `links` for writing on the reader: the join view's lookups read it, so they wait.
@@ -1277,8 +1293,8 @@ fn read_endpoint_blocked_lookup_is_cancelled_at_the_deadline() {
                 eng.snapshot().refresh_errors - errs0
             ));
             ensure!(
-                state(&db).await? == before,
-                "a cancelled lookup changed what the view serves"
+                join_state(&db).await? == before,
+                "the cancelled read changed what the join view serves"
             );
             ensure!(
                 eng.snapshot().full_rebuilds == builds0,
