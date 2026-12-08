@@ -965,7 +965,11 @@ impl Engine {
             .iter()
             .find(|w| w.unique && w.name.eq_ignore_ascii_case(&phys))?;
         let mut r = target::decls::Refusal::of_wanted(w, e);
-        r.reason = format!("a row the view must hold breaks it: {}", r.reason);
+        // #650: a cycle of the chunk's writes (a swap) is named by the error itself, which the
+        // writer prefixed with it (`mv::Diff::explain`); anything else is the view's own rows.
+        if e.downcast_ref::<crate::mv::UniqueCycle>().is_none() {
+            r.reason = format!("a row the view must hold breaks it: {}", r.reason);
+        }
         Some((w.name.clone(), r))
     }
 

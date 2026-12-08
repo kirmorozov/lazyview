@@ -2284,10 +2284,11 @@ pub(super) async fn build_task(
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
         layout.key_budget = target::min_key_budget(targets.iter().map(|s| s.kind));
-        // #278, #463: the rows with a new key of a table that carries a declared UNIQUE are
-        // written without the upsert (`mv::Layout::declared_unique`). The specs hold what each
-        // target still wants.
-        layout.declared_unique = targets.iter().any(|s| s.decls.iter().any(|d| d.unique));
+        // #278, #463, #650: the rows with a new key of a table that carries a declared UNIQUE are
+        // written without the upsert, and a chunk's writes keep its values free before a row takes
+        // one (`mv::Layout::declared_unique`). The specs hold what each target still wants.
+        layout.declared_unique =
+            target::decls::unique_cols(targets.iter().flat_map(|s| s.decls.iter()), &layout);
         // The key the definition declares, resolved against this layout (owner ruling of
         // 2026-12-03): from here to the swap, every table this build creates is keyed the declared
         // way — the inline `PRIMARY KEY (...)` of both families' `create_sql`, the row key the
