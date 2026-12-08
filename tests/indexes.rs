@@ -3775,21 +3775,107 @@ async fn apply_violation(
     Ok(())
 }
 
-/// The owner's rule for the data (2026-12-02: "for data, upsert + delete. creating broken index
-/// fails which is fine, user problem"): a unique value that moves between rows inside one flush is
-/// written in the one order every table keeps (upserts, then new keys, then the vanished keys), so
-/// the declared UNIQUE refuses it, and that is the declared index failing, not the view.
-/// `edge · MYF · PG`
-/// (a) H2's view with `u_status_grp (status, grp)` declared and built; (b) corpus `A`, then ONE
-/// source transaction in which rows 10 and 11 trade their `status` (both keys upserted in place:
-/// row 10's new value is still row 11's) and `('new',2)` moves from a deleted row 12 to a new row
-/// 15; (c) no row is overwritten through the UNIQUE (the upsert of an existing key fails instead):
-/// the view reaches the source's rows exactly, the index is dropped and recorded once, nothing is
-/// rebuilt.
+/// The declared index names (not the engine's own keys) of `view`'s table on its target.
+async fn idx_names(c: &mut Conn, pg: Option<(&Client, &str)>, view: &str) -> Result<Vec<String>> {
+    let got = match pg {
+        None => myf_idx(c, view).await?,
+        Some((client, schema)) => pg_idx(client, schema, view).await?,
+    };
+    Ok(got
+        .into_iter()
+        .map(|(n, ..)| n)
+        .filter(|n| !engine_key(n))
+        .collect())
+}
+
+/// Waits (bounded, 50 ms) until the declared `index` is on `view`'s table.
+async fn idx_built(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    pg: Option<(&Client, &str)>,
+    view: &str,
+    index: &str,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        let got = idx_names(c, pg, view).await?;
+        if got.iter().any(|n| n.ends_with(index)) {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c): the satisfiable UNIQUE `{index}` was never built: the table carries \
+             {got:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #650 (c) after each step of a case whose every state satisfies the declared UNIQUE `index`:
+/// the index is still on the table — a write order that let a row take a value another row still
+/// held would have been refused, and the refusal retires the index for good.
+async fn idx_kept(
+    c: &mut Conn,
+    case: &str,
+    pg: Option<(&Client, &str)>,
+    view: &str,
+    target: &str,
+    index: &str,
+    what: &str,
+) -> Result<()> {
+    let got = idx_names(c, pg, view).await?;
+    ensure!(
+        got.iter().any(|n| n.ends_with(index)),
+        "{case} (c) after {what}: the write order retired the satisfiable UNIQUE `{index}` \
+         (#650: every source state holds it, so a later violation is a lazyview bug); the table \
+         carries {got:?}, the record says {:?}",
+        failed_record(c, view, target).await?,
+    );
+    Ok(())
+}
+
+/// #650 (c) at the end of a case that kept its index: nothing recorded, no ERROR, nothing rebuilt.
+async fn idx_kept_quietly(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    view: &str,
+    target: &str,
+    index: &str,
+    snap: &lazyview::Snapshot,
+) -> Result<()> {
+    let rec = failed_record(c, view, target).await?;
+    ensure!(
+        rec.is_empty(),
+        "{case} (c): a write order recorded a failed index: {rec:?}"
+    );
+    let n = failed_error_lines(&eng.log_path, index)?;
+    ensure!(n == 0, "{case} (c): {n} ERROR line(s) for `{index}`");
+    let d = eng.snapshot().since(snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{case} (c): the case rebuilt the view ({})",
+        d.full_rebuilds
+    );
+    Ok(())
+}
+
+/// #650 (lv-super 2026-12-08): unique values that change rows inside one flush, none of them a
+/// violation — every source state satisfies `u_status_grp (status, grp)`. Without a transaction the
+/// flush's writes must free a value before a row takes it. `edge · MYF · PG`
+/// (a) H2's view with `u_status_grp` declared and built; (b) corpus `A`, then one source
+/// transaction per step: `('new',2)` handed from a deleted row 12 to a new row 15; values passed
+/// along a chain against the key order (13 gives up `('paid',3)`, 10 takes it and gives up
+/// `('new',1)`, a new row 16 takes that); the row key itself changed (`id` 11 -> 30). (c) after
+/// every step the view is the source and the index is still on the table; nothing is recorded or
+/// logged as ERROR, nothing is rebuilt. RED before #650: the vanished key was deleted after the
+/// insert that took its value, the upserts ran in key order, and the 1062 retired the index.
 #[test]
-fn idx_unique_move_within_flush_drops_the_index() {
+fn idx_unique_move_within_flush_keeps_the_index() {
     scenario(
-        "idx_unique_move_within_flush_drops_the_index",
+        "idx_unique_move_within_flush_keeps_the_index",
         |ctx| async move {
             let case: &'static Case = Box::leak(Box::new(Case {
                 id: "E12-move",
@@ -3798,7 +3884,7 @@ fn idx_unique_move_within_flush_drops_the_index() {
             }));
             let (_db, mut eng, mut sc) =
                 open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
-            move_dropped(&mut eng, &mut sc, "source", None).await?;
+            move_kept(&mut eng, &mut sc, "source", None).await?;
             eng.stop().await?;
             with_pg(
                 &ctx,
@@ -3806,7 +3892,7 @@ fn idx_unique_move_within_flush_drops_the_index() {
                 Some("pg"),
                 &[],
                 |client, schema, mut eng, mut sc| async move {
-                    move_dropped(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
+                    move_kept(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
                     eng.stop().await
                 },
             )
@@ -3815,8 +3901,8 @@ fn idx_unique_move_within_flush_drops_the_index() {
     );
 }
 
-/// [`idx_unique_move_within_flush_drops_the_index`] on one target.
-async fn move_dropped(
+/// [`idx_unique_move_within_flush_keeps_the_index`] on one target.
+async fn move_kept(
     eng: &mut Engine,
     sc: &mut Conn,
     target: &str,
@@ -3826,15 +3912,264 @@ async fn move_dropped(
     settle(eng, sc, id, "entity_status", target, "ready", t_ready()).await?;
     unique_built(eng, sc, id, pg).await?;
     let snap = eng.snapshot();
-    for sql in [
-        "START TRANSACTION",
-        "UPDATE entities SET status = CASE id WHEN 10 THEN 'paid' ELSE 'new' END WHERE id IN (10, 11)",
-        "DELETE FROM entities WHERE id = 12",
-        "INSERT INTO entities VALUES (15, 2, 'new')",
-        "COMMIT",
-    ] {
-        exec(sc, sql).await?;
+    let steps: [(&str, &[&str]); 3] = [
+        (
+            "a value handed from a deleted row to a new one",
+            &[
+                "START TRANSACTION",
+                "DELETE FROM entities WHERE id = 12",
+                "INSERT INTO entities VALUES (15, 2, 'new')",
+                "COMMIT",
+            ],
+        ),
+        (
+            "values passed along a chain against the key order",
+            &[
+                "START TRANSACTION",
+                "UPDATE entities SET status = 'done' WHERE id = 13",
+                "UPDATE entities SET grp = 3, status = 'paid' WHERE id = 10",
+                "INSERT INTO entities VALUES (16, 1, 'new')",
+                "COMMIT",
+            ],
+        ),
+        (
+            "a changed row key",
+            &["UPDATE entities SET id = 30 WHERE id = 11"],
+        ),
+    ];
+    for (what, sqls) in steps {
+        for sql in sqls {
+            exec(sc, sql).await?;
+        }
+        converged(eng, sc, id, pg)
+            .await
+            .with_context(|| format!("{id} (b) {what}"))?;
+        idx_kept(sc, id, pg, "entity_status", target, "u_status_grp", what).await?;
     }
+    idx_kept_quietly(eng, sc, id, "entity_status", target, "u_status_grp", &snap).await
+}
+
+/// #650 corpus: parents and at most one child per parent; `(code, part)` is unique on the parent
+/// table itself, so the LEFT JOIN view below satisfies a UNIQUE over it in every source state.
+const RK: &[&str] = &[
+    "CREATE TABLE parents (id INT PRIMARY KEY, code VARCHAR(16) NOT NULL, part INT NOT NULL, \
+     UNIQUE KEY (code, part))",
+    "CREATE TABLE children (id INT PRIMARY KEY, parent_id INT NOT NULL, note VARCHAR(16) NOT \
+     NULL, KEY (parent_id))",
+    "INSERT INTO parents VALUES (1,'c1',1),(2,'c2',1),(3,'c3',1),(4,'c4',2)",
+    "INSERT INTO children VALUES (10,1,'n10'),(20,2,'n20')",
+];
+/// The evidence's shape (#650: a grid over a main table and LEFT JOINs, a UNIQUE the main table
+/// carries declared on the view): the view's row key is the parent's id AND the child's (lineage),
+/// so a row whose LEFT JOIN finds, loses or replaces its match changes its key, not its values.
+const SEL_GRID: &str = "SELECT p.id AS id, p.code AS code, p.part AS part, c.note AS note FROM \
+                        parents p LEFT JOIN children c ON c.parent_id = p.id";
+
+/// The view's rows on its target (`(id, code, part, note)` as text, by `id`).
+async fn grid_rows(c: &mut Conn, pg: Option<(&Client, &str)>) -> Result<Vec<Vec<Option<String>>>> {
+    match pg {
+        None => {
+            rows(
+                c,
+                "SELECT id, code, part, note FROM parent_grid ORDER BY id",
+            )
+            .await
+        }
+        Some((client, schema)) => Ok(client
+            .query(
+                &format!(
+                    "SELECT id::text, code::text, part::text, note::text FROM \
+                     \"{schema}\".parent_grid ORDER BY id"
+                ),
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (0..4).map(|i| r.get::<_, Option<String>>(i)).collect())
+            .collect()),
+    }
+}
+
+/// Waits (bounded, 50 ms) until the grid holds exactly the source's rows. The callers write and
+/// then stop, so this compares at convergence.
+async fn grid_converged(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        eng.check_alive()?;
+        let want = rows(c, &format!("{SEL_GRID} ORDER BY p.id")).await?;
+        let got = grid_rows(c, pg).await?;
+        if got == want {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c): the view never reached the source's rows: view {got:?}, source {want:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #650 — the evidence (m2-cdc T24: one transient 1062 right after an order was created retired a
+/// UNIQUE the source table itself carries): the SAME source row written under two view row keys in
+/// one flush. `edge · MYF · PG`
+/// (a) `parent_grid` (`SEL_GRID`) with `UNIQUE u_code_part (code, part)` declared and built;
+/// (b) corpus `RK`, then one source transaction per step: parent 3's LEFT JOIN finds a child (its
+/// row key goes from `(3, NULL)` to `(3, 30)`, its values stay); parent 1 loses its child; parent
+/// 2's child is replaced; parent 4's own key changes (`id` 4 -> 40); parent 2 is deleted while a new
+/// parent 50 takes its `('c2', 1)`. (c) after every step the view is the source and the index is
+/// still on the table; nothing is recorded or logged as ERROR, nothing is rebuilt. RED before #650:
+/// the new key was INSERTed before the old one was deleted (#399 deletes vanished keys last), the
+/// UNIQUE refused the transient duplicate twice (the flush and its retry), and the index was
+/// retired for good.
+#[test]
+fn idx_unique_rekey_within_flush_keeps_the_index() {
+    scenario(
+        "idx_unique_rekey_within_flush_keeps_the_index",
+        |ctx| async move {
+            let case: &'static Case = Box::leak(Box::new(Case {
+                id: "E12-rekey",
+                tag: "idx_e12_rekey",
+                ddl: RK,
+                view: "parent_grid",
+                select: SEL_GRID,
+                decls: &["CREATE UNIQUE INDEX u_code_part ON parent_grid (code, part)"],
+                declared: own_decls(vec![unique("u_code_part", &["code", "part"])]),
+                err: &[],
+                pg: true,
+            }));
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            rekey_kept(&mut eng, &mut sc, "source", None).await?;
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                case,
+                Some("pg"),
+                &[],
+                |client, schema, mut eng, mut sc| async move {
+                    rekey_kept(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
+/// [`idx_unique_rekey_within_flush_keeps_the_index`] on one target.
+async fn rekey_kept(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    let id = "E12-rekey";
+    settle(eng, sc, id, "parent_grid", target, "ready", t_ready()).await?;
+    idx_built(eng, sc, id, pg, "parent_grid", "u_code_part").await?;
+    grid_converged(eng, sc, id, pg).await?;
+    let snap = eng.snapshot();
+    let steps: [(&str, &[&str]); 5] = [
+        (
+            "a LEFT JOIN that finds its match",
+            &["INSERT INTO children VALUES (30, 3, 'n30')"],
+        ),
+        (
+            "a LEFT JOIN that loses its match",
+            &["DELETE FROM children WHERE id = 10"],
+        ),
+        (
+            "a joined row replaced",
+            &[
+                "START TRANSACTION",
+                "DELETE FROM children WHERE id = 20",
+                "INSERT INTO children VALUES (21, 2, 'n21')",
+                "COMMIT",
+            ],
+        ),
+        (
+            "a changed unit key",
+            &["UPDATE parents SET id = 40 WHERE id = 4"],
+        ),
+        (
+            "a value handed from a deleted row to a new one",
+            &[
+                "START TRANSACTION",
+                "DELETE FROM parents WHERE id = 2",
+                "INSERT INTO parents VALUES (50, 'c2', 1)",
+                "COMMIT",
+            ],
+        ),
+    ];
+    for (what, sqls) in steps {
+        for sql in sqls {
+            exec(sc, sql).await?;
+        }
+        grid_converged(eng, sc, id, pg)
+            .await
+            .with_context(|| format!("{id} (b) {what}"))?;
+        idx_kept(sc, id, pg, "parent_grid", target, "u_code_part", what).await?;
+    }
+    idx_kept_quietly(eng, sc, id, "parent_grid", target, "u_code_part", &snap).await
+}
+
+/// #650 — the case no write order applies without a transaction: two rows that SWAP their unique
+/// values in one flush. `edge · MYF · PG`
+/// (a) H2's view with `u_status_grp (status, grp)` declared and built; (b) corpus `A`, then ONE
+/// statement in which rows 10 and 11 trade their `status` (`('new',1)` <-> `('paid',1)`, both keys
+/// upserted in place); (c) whichever row is written first takes a value the other still holds, so
+/// the server refuses it: the index is dropped and recorded once, and the ONE ERROR line and the
+/// record name the swap — both rows — instead of blaming the view's rows; no row is overwritten
+/// through the UNIQUE (the view reaches the source's rows exactly), nothing is rebuilt.
+#[test]
+fn idx_unique_swap_within_flush_is_named_and_drops_the_index() {
+    scenario(
+        "idx_unique_swap_within_flush_is_named_and_drops_the_index",
+        |ctx| async move {
+            let case: &'static Case = Box::leak(Box::new(Case {
+                id: "E12-swap",
+                tag: "idx_e12_swap",
+                ..CASE_E12_APPLY
+            }));
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            swap_named(&mut eng, &mut sc, "source", None).await?;
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                case,
+                Some("pg"),
+                &[],
+                |client, schema, mut eng, mut sc| async move {
+                    swap_named(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
+/// [`idx_unique_swap_within_flush_is_named_and_drops_the_index`] on one target.
+async fn swap_named(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    let id = "E12-swap";
+    settle(eng, sc, id, "entity_status", target, "ready", t_ready()).await?;
+    unique_built(eng, sc, id, pg).await?;
+    let snap = eng.snapshot();
+    exec(
+        sc,
+        "UPDATE entities SET status = CASE id WHEN 10 THEN 'paid' ELSE 'new' END WHERE id IN (10, 11)",
+    )
+    .await?;
     // (c) at convergence the view is the source: no row replaced another through the UNIQUE.
     converged(eng, sc, id, pg).await?;
     expect_recorded(
@@ -3844,23 +4179,32 @@ async fn move_dropped(
         "entity_status",
         target,
         &["u_status_grp"],
-        &["duplicate"],
+        &["rows (10) and (11) swap", "without a transaction"],
     )
     .await?;
     let got = status_idx(sc, pg).await?;
     ensure!(
         got.is_empty(),
-        "{id} (c): the UNIQUE the write broke must be dropped; the table carries {got:?}",
+        "{id} (c): the UNIQUE no order can keep through a swap must be dropped; the table carries \
+         {got:?}",
     );
-    let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
+    let needle = "declared index `u_status_grp`";
+    let lines: Vec<String> = std::fs::read_to_string(&eng.log_path)?
+        .lines()
+        .filter(|l| {
+            let (head, _) = l.split_once(": ").unwrap_or((l, ""));
+            soakcheck::word(head, "ERROR") && l.contains(needle)
+        })
+        .map(str::to_string)
+        .collect();
     ensure!(
-        n == 1,
-        "{id} (c): the failure must be ONE ERROR line, it is {n}"
+        lines.len() == 1 && lines[0].contains("rows (10) and (11) swap"),
+        "{id} (c): the failure must be ONE ERROR line that names the swap; it is {lines:?}"
     );
     let d = eng.snapshot().since(&snap);
     ensure!(
         d.full_rebuilds == 0,
-        "{id} (c): the move rebuilt the view ({})",
+        "{id} (c): the swap rebuilt the view ({})",
         d.full_rebuilds
     );
     Ok(())
