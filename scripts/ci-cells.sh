@@ -59,6 +59,13 @@
 # main and a manual run's for a branch (that is what main's `soak-smoke` if said before this map, and
 # rule 6 of the self-test keeps it). #449's first ready run 46774329279 broke this: a CI-only diff
 # selects `full`, `full` read as "soak30 too", and the 30-minute soak's own 3600s cap turned the PR red.
+# A DRAFT pull request labelled `ci:selected` (or a workflow_dispatch with `selected=true`) runs the
+# PATH-SELECTED required set -- the units a ready pull request of the same diff runs -- on the draft,
+# not the cheap base set and not the comprehensive ci:full (lv-worker-ci-draft-proof, owner 2026-12-06
+# "will it speed up ci/cd?"). The lander adds `ci:selected` once the guard PASS marker exists for the
+# head, so the required checks go green while the PR is still a draft and marking it ready is COVERED by
+# them (scripts/ci-cover.sh): ready costs ~1-2 min (scope + `ci ok`), not a second full run. A run of a
+# diff `ci:full` and `ci:selected` at once takes `ci:full` (the comprehensive set wins).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -538,23 +545,51 @@ skips() { # the filters of the cells' suites that another job runs
 # ---- the scope job ------------------------------------------------------------------------------------
 scope() {
   local ev=${EVENT:-} draft=${DRAFT:-false} labels=${LABELS:-[]} u files code=true heavy=true full=false soak30=false
+  # `selected` is true when this run is asked to prove the PATH-SELECTED required set -- the set a ready
+  # pull request runs -- rather than the cheap draft base set or the comprehensive ci:full set. Two ways
+  # to ask for it: a pull request carrying the `ci:selected` label (the lander adds it once the guard
+  # PASS marker exists, so the required checks go green on the DRAFT and marking ready reuses them), or a
+  # workflow_dispatch with the `selected` input (that label's own trigger, ci-selected-label.yml, and the
+  # way to prove a head that will not be pushed again). It is set for a run, not read off a unit set.
+  local selected=false
   case $ev in
     pull_request)
-      # soak30 stays false for EVERY pull request: ci:full, an unknown path and a diff of the soak's
-      # own files included. The 30-minute smoke is the nightly's (schedule, workflow_call) and a
-      # manual run's, which is how a branch proves it before merge (`gh workflow run ci.yml --ref
+      # soak30 stays false for EVERY pull request: ci:full, ci:selected, an unknown path and a diff of
+      # the soak's own files included. The 30-minute smoke is the nightly's (schedule, workflow_call) and
+      # a manual run's, which is how a branch proves it before merge (`gh workflow run ci.yml --ref
       # <branch>`). main's `soak-smoke` if never named pull_request, so a PR that ran it was this map
       # inventing a check main does not have -- and that check's own 3600s cap turned #449's first
       # ready run 46774329279 red on a diff of CI files only. self_test rule 6 keeps it false.
       files=$(cat)
       if jq -e 'index("ci:full")' <<<"$labels" >/dev/null 2>&1; then u=full
+      elif jq -e 'index("ci:selected")' <<<"$labels" >/dev/null 2>&1; then
+        # The path-selected required set on a DRAFT: the same units a ready pull request of this diff
+        # runs, chosen from its files. `ci:full` (asked above) still wins when both labels are present.
+        selected=true
+        if [ -z "$files" ]; then
+          echo "::warning title=run scope::ci:selected but the PR's file list is unavailable, so this run takes the full set instead of guessing" >&2
+          u=full
+        else u=$(select_units <<<"$files"); fi
       elif [ -z "$files" ]; then
         echo "::warning title=run scope::the PR's file list is unavailable, so this run takes the full set instead of guessing" >&2
         u=full
       else u=$(select_units <<<"$files"); fi
       ;;
     push) u=full;;                                   # main and v*: the full set; the nightly adds the 30-minute soak
-    workflow_dispatch) u=full; soak30=true;;
+    workflow_dispatch)
+      # `selected=true` proves the path-selected set of the PR named by the dispatch, exactly as a ready
+      # pull request would -- NOT the comprehensive set, and never the 30-minute soak (rule 6): that is
+      # how the lander proves a head as a draft (ci-selected-label.yml dispatches it), so marking the PR
+      # ready is covered and costs ~1-2 min. A plain manual dispatch (no `selected`) is unchanged: the
+      # full set plus the 30-minute soak, the way a branch with no pull request proves itself.
+      if [ "${SELECTED:-false}" = true ]; then
+        selected=true; files=$(cat)
+        if [ -z "$files" ]; then
+          echo "::warning title=run scope::a selected dispatch with no PR file list falls back to the full set plus the soak" >&2
+          u=full; soak30=true
+        else u=$(select_units <<<"$files"); fi
+      else u=full; soak30=true; fi
+      ;;
     *) die "--scope: EVENT '$ev' is not pull_request, push or workflow_dispatch";;
   esac
   [ "$u" = none ] && { code=false; heavy=false; }
@@ -565,7 +600,11 @@ scope() {
   # label cleared nothing heavy, so a draft with the label ran lint, helm, unit tests, deny and
   # features only -- and the author dispatched a full run for the same commit. The 30-minute soak
   # stays a manual run's (rule 6): `soak30` is set for a workflow_dispatch alone.
-  if [ "$draft" = true ] && [ "$full" != true ]; then heavy=false; fi
+  # `ci:selected` (or a selected dispatch) is the same shape on the LIGHTER tier: it keeps the heavy
+  # set a draft would otherwise drop, but it runs the PATH-SELECTED cells, not the comprehensive set,
+  # and it is never the 30-minute soak. A draft whose run is `selected` keeps its cells; an ordinary
+  # draft still drops them (the owner's cheap-WIP rule of 2026-11-26).
+  if [ "$draft" = true ] && [ "$full" != true ] && [ "$selected" != true ]; then heavy=false; fi
   local cells='[]' pg=off
   if [ "$heavy" = true ]; then
     cells=$(cells_json $u)
@@ -592,10 +631,11 @@ explain() {
   echo "# What CI runs (generated by scripts/ci-cells.sh --explain)"
   echo
   echo "## By event"
-  echo "- pull_request, draft: base (docs-only: none). No server, no container — unless the PR carries \`ci:full\`, which runs the full set draft or not."
+  echo "- pull_request, draft: base (docs-only: none). No server, no container — unless the PR carries \`ci:full\`, which runs the full set draft or not, or \`ci:selected\`, which runs the path-selected required set (the ready set) on the draft, so marking it ready is covered."
   echo "- pull_request, ready: base + the units its paths select (the map below); an unknown path selects full."
   echo "- pull_request labelled ci:full: the full set, WITHOUT the 30-minute soak (no pull request runs it: rule 6 of the self-test)."
-  echo "- workflow_dispatch: the full set WITH the 30-minute soak: this is how a branch proves the smoke before merge."
+  echo "- pull_request labelled ci:selected: the PATH-SELECTED required set (a ready pull request's set) on the DRAFT, WITHOUT the 30-minute soak — the lander's way to prove the head before readying so ready reuses it."
+  echo "- workflow_dispatch: the full set WITH the 30-minute soak: this is how a branch proves the smoke before merge. With the \`selected\` input (ci-selected-label.yml): the PR's path-selected set on the branch head, no soak — the draft proof."
   echo "- push to main or v*: full without the 30-minute soak."
   echo "- schedule (nightly.yml on main): the 30-minute soak only (soak30), plus the advisory cluster legs."
   echo
@@ -804,7 +844,7 @@ self_test() {
   done < <( { rules | awk '{ $1 = ""; sub(/^ /, ""); print }'; echo full; echo soak30; } | sort -u)
   local sc files draft lab
   for draft in false true; do
-    for lab in '[]' '["ci:full"]'; do
+    for lab in '[]' '["ci:full"]' '["ci:selected"]'; do
       for files in $'tests/soak.rs\ntests/common/soakcheck.rs\n.github/workflows/ci.yml\nsrc/engine.rs' ''; do
         sc=$(EVENT=pull_request DRAFT=$draft LABELS=$lab scope <<<"$files" 2>/dev/null) \
           || die "--scope failed inside the self-test"
@@ -887,6 +927,50 @@ PINS
   # an UNLABELLED draft still gets the cheap fast scope: the label is the only thing that lifts a draft
   sc=$(EVENT=pull_request DRAFT=true LABELS='[]' scope <<<'src/engine.rs' 2>/dev/null) || die "--scope failed (a plain draft)"
   grep -qx 'heavy=false' <<<"$sc" || err "an unlabelled draft got the heavy set: a draft is the cheap WIP scope (the owner's rule of 2026-11-26)"
+  # 8b. `ci:selected` on a DRAFT runs the PATH-SELECTED required set -- the ready pull request's set --
+  #     so the required checks go green on the DRAFT and marking ready is COVERED by them (scripts/
+  #     ci-cover.sh reuses the head's green run: ready ~1-2 min, not a second full run). It is NOT the
+  #     comprehensive ci:full set (heavy stays true, but the cells are the path-selected ones), it never
+  #     runs the 30-minute soak (rule 6), it runs the SAME cells a ready pull request of the same diff
+  #     runs (that sameness is the whole point: the ready run reuses the draft's proof), a docs-only
+  #     ci:selected draft still runs nothing heavy, and `ci:full` wins when both labels are present. A
+  #     workflow_dispatch with `selected=true` (what ci-selected-label.yml and the lander fire) is the
+  #     same path-selected set on the branch head, no soak; a plain workflow_dispatch is unchanged.
+  local sel sel_r
+  for files in 'src/engine.rs' 'src/analyze/build.rs src/dialect/mysql.rs' 'src/binlog.rs'; do
+    sc=$(EVENT=pull_request DRAFT=true LABELS='["ci:selected"]' scope <<<"$files" 2>/dev/null) \
+      || die "--scope failed inside the self-test (ci:selected on a draft)"
+    grep -qx 'heavy=true'   <<<"$sc" || err "a draft pull request labelled ci:selected did not get the heavy set: the label is the lander's way to prove the required checks on the draft, and a draft must not drop them under it"
+    grep -qx 'full=false'   <<<"$sc" || err "a draft pull request labelled ci:selected got the comprehensive set (full=true): the label runs the PATH-SELECTED set, not ci:full"
+    grep -qx 'soak30=false' <<<"$sc" || err "a draft pull request labelled ci:selected got the 30-minute soak (rule 6: it stays a manual run's)"
+    [ "$(jq 'length' <<<"$(sed -n 's/^cells=//p' <<<"$sc")")" != 0 ] \
+      || err "a draft pull request labelled ci:selected of [$files] got no integration cells: it must run the path-selected set a ready pull request runs"
+    # the cells are EXACTLY the ones a ready pull request of the same diff runs (the proof ready reuses)
+    sc_r=$(EVENT=pull_request DRAFT=false LABELS='[]' scope <<<"$files" 2>/dev/null) \
+      || die "--scope failed inside the self-test (the ready twin of ci:selected)"
+    sel=$(jq -cS . <<<"$(sed -n 's/^cells=//p' <<<"$sc")"); sel_r=$(jq -cS . <<<"$(sed -n 's/^cells=//p' <<<"$sc_r")")
+    [ "$sel" = "$sel_r" ] \
+      || err "a draft pull request labelled ci:selected runs cells $sel but a ready pull request of the same diff [$files] runs $sel_r: the draft proof must be exactly the set the ready run will reuse (ci-cover matches them by name)"
+  done
+  # a docs-only ci:selected draft still runs nothing heavy: prose selects nothing
+  sc=$(EVENT=pull_request DRAFT=true LABELS='["ci:selected"]' scope <<<'docs/guide.md' 2>/dev/null) \
+    || die "--scope failed inside the self-test (docs-only ci:selected draft)"
+  { grep -qx 'heavy=false' <<<"$sc" && grep -qxF 'cells=[]' <<<"$sc"; } \
+    || err "a docs-only pull request labelled ci:selected ran the heavy set: prose selects nothing, so a ci:selected draft of a docs diff runs lint and unit tests only"
+  # ci:full wins over ci:selected
+  sc=$(EVENT=pull_request DRAFT=true LABELS='["ci:full","ci:selected"]' scope <<<'src/engine.rs' 2>/dev/null) \
+    || die "--scope failed inside the self-test (ci:full + ci:selected)"
+  grep -qx 'full=true' <<<"$sc" || err "a pull request labelled both ci:full and ci:selected did not take the comprehensive set (ci:full must win)"
+  # a selected workflow_dispatch (the ci-selected-label / lander dispatch) runs the path-selected set, no soak
+  sc=$(EVENT=workflow_dispatch SELECTED=true scope <<<"src/engine.rs" 2>/dev/null) \
+    || die "--scope failed inside the self-test (a selected workflow_dispatch)"
+  { grep -qx 'heavy=true' <<<"$sc" && grep -qx 'soak30=false' <<<"$sc" && grep -qx 'full=false' <<<"$sc"; } \
+    || err "a selected workflow_dispatch did not get the path-selected set without the 30-minute soak: it is the lander's draft proof, not the comprehensive manual run"
+  # a plain workflow_dispatch (no selected) is unchanged: the full set plus the 30-minute soak
+  sc=$(EVENT=workflow_dispatch scope <<<'' 2>/dev/null) \
+    || die "--scope failed inside the self-test (a plain workflow_dispatch)"
+  { grep -qx 'full=true' <<<"$sc" && grep -qx 'soak30=true' <<<"$sc"; } \
+    || err "a plain workflow_dispatch lost the comprehensive set or the 30-minute soak (only the selected input changes it)"
   # 9. --names and --soak30-names: scripts/ci-cover.sh builds a MANUAL run's proof set from them, so the
   #    ids it asks for must exist and the 30-minute names must be ci.yml's own soak-smoke names -- and
   #    must never be a line of any --jobs set, which is what makes a pull request unable to cover a

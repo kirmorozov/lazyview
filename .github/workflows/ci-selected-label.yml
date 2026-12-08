@@ -1,0 +1,43 @@
+name: ci-selected-label
+
+# Adding the `ci:selected` label to a pull request proves the PATH-SELECTED required set on its branch
+# while the PR is still a DRAFT (owner 2026-12-06 "will it speed up ci/cd?"). lv-super's lander adds the
+# label once the guard PASS marker exists for the head; this workflow dispatches ci.yml with
+# `selected=true` and the `pr_number`, whose scope job routes that PR's changed paths through
+# scripts/ci-cells.sh and runs exactly the checks a ready pull request would (the path-selected set --
+# NOT the comprehensive ci:full set, and never the 30-minute soak: scripts/ci-cells.sh rule 6). Those
+# check-runs land on the head sha; when the lander then marks the PR ready, the ready_for_review run is
+# COVERED by this one (scripts/ci-cover.sh: a completed successful run of the same head that passed every
+# needed check), so marking ready costs ~1-2 min (scope + `ci ok`) instead of a second full run. A red or
+# missing required check on the head never covers, so the ready run runs its set -- no required check is
+# skipped without a SUCCESS on the exact head.
+#
+# It mirrors ci-full-label.yml and exists for the same reason: a trigger cannot be filtered by label, so
+# `labeled` in ci.yml itself would start a run for EVERY label (and a run that skips its jobs would leave
+# SKIPPED check-runs on the head). Any other label starts only this workflow, whose one job is skipped
+# for it. It is not a duplicate of a pull_request run: the pull_request event does not fire on a label,
+# so the label adds exactly one run -- and unlike a ci:full dispatch it is the LIGHT path-selected set,
+# so an author or the lander gets the draft proof without paying the comprehensive matrix.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  dispatch:
+    name: run the path-selected CI set on the draft
+    if: github.event.label.name == 'ci:selected' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: dispatch ci.yml in selected mode on the PR branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh workflow run ci.yml --repo "$REPO" --ref "$BRANCH" -f selected=true -f pr_number="$PR"
