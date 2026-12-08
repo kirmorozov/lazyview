@@ -12,7 +12,7 @@ make fmt          # cargo fmt
 make lint         # cargo fmt --check + clippy -D warnings
 ```
 
-CI uses Rust 1.100.0 (`RUST_TOOLCHAIN` in `.github/workflows/ci.yml`, the same as the rust image
+CI uses Rust 1.100.1 (`RUST_TOOLCHAIN` in `.github/workflows/ci.yml`, the same as the rust image
 in the `Dockerfile`); the minimum supported version is 1.99 (`rust-version` in `Cargo.toml`).
 
 ## Local test servers
