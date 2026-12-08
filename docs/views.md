@@ -430,6 +430,21 @@ reads.
   replays them as the deletes, or foreign-key updates, the storage engine made: every way the
   view reads that table (units, lookups, further cascades) follows them as logged changes, and
   only the affected rows are refreshed.
+* That cache's memory is **one byte budget for the whole process**, not one per view or per live
+  version: half a hold of `LAZYVIEW_MEMORY_BUDGET_BYTES` (`U / 8`, `U` being the total less its
+  reserve), one pot every view and every live version of it draws from, so the number of cascade
+  views does not scale what the process holds there. A child row that would take the aggregate past
+  the pot is not kept (nothing already kept is evicted, which is why the pot reads at its budget
+  plus one row) and the route is latched as a **budget gap**: from then on a parent change on that
+  route does not trust the cache — it names the units from the materialized table where the route
+  can (a cascade `DELETE` whose foreign key the view projects as a bare column), else it refreshes
+  the whole view in place. Correct either way, and slower; never a rebuild. The pot is first-come,
+  so one view over a large child table can fill it and leave the views that come after keeping
+  nothing new; the latch heals when the route is seeded again (a build of the view). What it costs
+  this view is counted per view (`cascade_budget_decisions` in
+  [/stats](operations.md#per-view-update-statistics)) and [metrics](operations.md#metrics) says how
+  to read the pot itself. The remedy is more memory to the process, or fewer views whose cascade the
+  plan cannot trace through the parent's row.
 * Where the cache cannot keep the child — no primary or NOT NULL unique key, or a foreign key
   compared by collation or type conversion — a delete or key update on the parent triggers an
   online rebuild of the view (at most once per `LAZYVIEW_FULL_REFRESH_MS`, never more than one at

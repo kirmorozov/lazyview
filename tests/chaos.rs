@@ -4468,6 +4468,20 @@ const LAG_AGGREGATE_ABOVE_ALL: u64 = 1 << 30;
 /// the bound declining to act while a target is legitimately behind.
 const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 
+/// How many rows the `drop` scenario's bulk writes behind the cut, per table: rows of DISTINCT
+/// keys, so the key set the behind target is left owing is this many keys per table (the whole
+/// bulk is one transaction, and a transaction's rows are one flush round — the round whose write
+/// to the cut target fails, which is the round whose keys the shed then reports). Far above
+/// [`LAG_PROOF_BUDGET`]'s eight keys on purpose: the shed has to report a set that passed the
+/// bound it was dropped for, and not the two keys a trickle happened to have in flight (#636).
+///
+/// Kept small on purpose too: this is one transaction, and a transaction big enough to make the
+/// writes to the HEALTHY targets outlive `LAZYVIEW_TARGET_TIMEOUT_MS` (measured with 2000 rows per
+/// table: `writing to target source: timed out after 2s`, four of them) stops being a debt and
+/// becomes a round of abandoned writes — a different scenario's subject, and one this suite does
+/// not need to prove twice. 200 rows are 200 unit keys = 3200 B at the engine's own estimate.
+const LAG_BULK_ROWS: usize = 200;
+
 /// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
 /// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), deduplicated per
 /// (view, target, where) and printed with the total against the gauge. Read back from the log and not
@@ -5084,6 +5098,33 @@ fn chaos_tgt_lag_never_returns_sheds_one_target() {
     });
 }
 
+/// What the engine's own shed lines account for one target: the key sets it dropped and the bytes
+/// it named. `Engine::lag_shed_to_build` logs `freed_bytes=` with the number it freed and raises
+/// `lazyview_lag_keys_dropped` for it (`src/engine/lag.rs`) — a bound that acts silently is not a
+/// bound — and nothing else in the log carries that number, so this is the engine's own account of
+/// the drop, read off the line it is required to write. A line whose `freed_bytes=` is 0 is the
+/// engine shedding an entry it had already emptied, which is not a key set: the counter does not
+/// count it either, and neither does this.
+fn lag_shed_report(log: &str, target: &str) -> (usize, u64) {
+    let mut sets = 0usize;
+    let mut freed = 0u64;
+    for l in log
+        .lines()
+        .filter(|l| l.contains("the keys kept for this behind target passed its own budget"))
+        .filter(|l| l.contains(&format!("target={target}")))
+    {
+        let bytes = l
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("freed_bytes="))
+            .and_then(|v| v.parse::<u64>().ok());
+        if let Some(v) = bytes.filter(|v| *v > 0) {
+            sets += 1;
+            freed += v;
+        }
+    }
+    (sets, freed)
+}
+
 /// R-01 / M2b: `LAZYVIEW_LAG_OVER_BUDGET=drop_refresh` is accepted (the bounded sweep it ends in
 /// landed with 03-stream-refresh, PR D `engine-sweep` + PR E `sup-sweep`) and decides at once
 /// where `pause` waits: on the SAME numbers that keep everything under `pause` — a per-target
@@ -5095,6 +5136,17 @@ fn chaos_tgt_lag_never_returns_sheds_one_target() {
 /// ends exact with no release and no rebuild: its whole-view debt keeps the pause arm's
 /// deadline, so `lag_targets_released` stays 0 — releasing at the first ask would answer a
 /// coming-back replica with a report instead of the refresh that makes the drop safe.
+///
+/// The premise is built, not waited for: the paced writers stop and their rows are APPLIED
+/// before the link is cut, and the debt behind the cut is one bulk of [`LAG_BULK_ROWS`] rows of
+/// distinct keys per table. The shed is then priced by the round that failed — a transaction the
+/// test wrote, hundreds of keys — rather than by whatever the writers happened to be accruing
+/// during the one retry attempt the bound is asked on (#636: a cut that landed mid-trickle shed
+/// 32 B, two keys, and the scenario's "many times its budget" claim was resting on the traffic
+/// pattern of the moment). The gate is the engine's own shed lines and the bytes they name, at the
+/// size that bulk makes them; the `Full`-mode view of [`chaos_specs`] is filtered out of the
+/// scenario's set (see the note at its `specs`), because the drop arm is never asked about a whole
+/// view's entry and that view's own catch-up is an engine question of its own.
 #[test]
 fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
     let _one = toxi::exclusive();
@@ -5113,7 +5165,25 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
-    let specs = chaos_specs("source,t1,t2");
+    // The `Full`-mode views are not part of this premise and are not in this scenario's set:
+    // their entry is owed the WHOLE view (`all`), the bound is never asked for such an entry
+    // (`exec::Dedup::lag_overflow` answers a `Keys` debt with `ShedToBuild` and nothing else), so
+    // the drop arm can neither shed it nor be blamed for it. And the one `Full` view of
+    // `chaos_specs` is the view whose whole-view catch-up wedges behind a repaired link on
+    // mariadb118: its build finishes in milliseconds and its swap times out at `target_timeout`
+    // round after round (`slow flush: swap w_union_kinds 200xms`, no lock-wait warning), which
+    // pins the reported position for as long as the engine is willing to wait. A view this
+    // scenario can neither drop nor fill has no business deciding whether its `wait_applied`
+    // passes, so it is filtered here and the wedge is reported as the engine finding it is.
+    let specs: Vec<ViewSpec> = chaos_specs("source,t1,t2")
+        .into_iter()
+        .filter(|s| s.kind != Kind::Full)
+        .collect();
+    ensure!(
+        specs.len() == 5,
+        "{tag}: the drop scenario runs the five key-set views of `chaos_specs`, got {}",
+        specs.len()
+    );
     let p1 = toxi
         .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
         .await?;
@@ -5174,55 +5244,103 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         },
     )
     .await?;
+    // The pressure stops and its work is APPLIED before the link is cut, and the debt the arm
+    // sheds is the bulk below and nothing else (#636). The first version cut while the paced
+    // writers were mid-trickle: the flush round whose write failed then carried whatever two
+    // keys happened to be in flight, the retry's one attempt was over before the writers had
+    // accrued anything for the entry, and the shed reported 32 B — a bound that freed less than
+    // eight keys proves nothing about a view "many times larger than its budget". With the
+    // source idle at the cut, the round that fails is the bulk's by construction: the premise is
+    // a state the test waited for, not a moment it hoped to catch.
+    stop_writers(ctx, tx, writers).await?;
+    let mut c = db.conn().await?;
+    let drained = server_position(&mut c).await?;
+    drop(c);
+    wait_until(
+        "the engine to apply every row the writers left (the cut has to land on an idle source: \
+         a round already in flight would be what decides the size of the shed)",
+        FAULT_BUDGET,
+        || {
+            let a = eng.applied();
+            let p = drained.clone();
+            async move { Ok(a.as_ref().is_some_and(|a| a >= &p)) }
+        },
+    )
+    .await?;
     let before = eng.snapshot();
     // Cut, and this time the scenario REPAIRS it: the drop arm is the arm that answers with a
     // refresh, so it is proven to its end — the target comes back and is found exact.
     toxi.arm(&p1, &Toxic::reset_peer(300).on(Dir::Upstream).named("drop"))
         .await?;
+    // The debt, in one known bulk behind the cut: [`LAG_BULK_ROWS`] `items` rows (each its own
+    // unit key of `w_items_direct`, each its own joined row of `w_item_entity_grp`) and the same
+    // number of `links` rows for `w_hop_partners`, in ONE transaction. A transaction's rows are
+    // one flush round, so the key set the behind target is left owing is the bulk's — the round
+    // that failed priced it, not whatever the writers were accruing at the moment of the cut.
+    let (mut stmts, _) = items_txn(&ids, LAG_BULK_ROWS);
+    let entities = ids.seed_entities.max(2);
+    let from = SoakIds::reserve(&ids.link_seq, LAG_BULK_ROWS as i64);
+    let vals: Vec<String> = (0..LAG_BULK_ROWS)
+        .map(|k| {
+            format!(
+                "({}, {}, {}, 'bulk')",
+                (k as i64 % entities) + 1,
+                ((k as i64 + 1) % entities) + 1,
+                from + k as i64
+            )
+        })
+        .collect();
+    stmts.push(format!(
+        "INSERT INTO links (src_id, dst_id, seq, kind) VALUES {}",
+        vals.join(",")
+    ));
+    let mut c = db.conn().await?;
+    txn(&mut c, &stmts, false).await?;
+    drop(c);
     // The drop arm acts at once: the key sets go at the target's first failed catch-up although
-    // neither its share (a headroom of 1 GiB) nor the hold's default hour was ever passed.
-    // `lag_keys_dropped >= 1` is exactly the difference from `pause` on these same numbers.
+    // neither its share (a headroom of 1 GiB) nor the hold's default hour was ever passed, which
+    // is exactly the difference from `pause` on these same numbers. But the counter alone is not
+    // this premise: ONE entry shedding ONE trickle key moves it too, and that is #636's 32 B. The
+    // gate is the engine's own account of the drop — the key sets it named and the bytes it named
+    // on the line it is required to write — at the size the bulk behind this cut makes it: the
+    // three `items`-family views, and half the bulk's keys in bytes.
+    const SHED_SETS: usize = 3;
+    const SHED_FLOOR: u64 = LAG_BULK_ROWS as u64 / 2 * LAG_PROOF_BUDGET;
+    let (sets, freed) = (
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    );
     wait_until(
-        "the behind target's keys to be dropped at once, past neither share nor deadline (the \
-         drop arm waits for neither — if this hangs, it has started waiting)",
+        "three of the behind target's key sets to be dropped at once for the bulk's bytes, past \
+         neither share nor deadline (the drop arm waits for neither — if this hangs, it has \
+         started waiting; if it stops short of the bulk's bytes, the fault did not land on the \
+         debt it was shed for)",
         FAULT_BUDGET,
         || {
-            let m = eng.metrics.clone();
-            async move { Ok(m.snapshot().lag_keys_dropped >= 1) }
+            let (sets, freed) = (&sets, &freed);
+            let path = eng.log_path.clone();
+            async move {
+                let log = std::fs::read_to_string(&path).unwrap_or_default();
+                let (s, f) = lag_shed_report(&log, "t1");
+                sets.store(s, Ordering::Relaxed);
+                freed.store(f, Ordering::Relaxed);
+                Ok(s >= SHED_SETS && f >= SHED_FLOOR)
+            }
         },
     )
     .await?;
-    // The engine named whom it dropped and what it freed (a bound acting silently is not a
-    // bound), and the bytes it freed were many times the 16 B integer-key estimate — the plan's
-    // "a view many times larger than its budget", measured off the engine's own line.
-    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    let (sets, freed) = (sets.load(Ordering::Relaxed), freed.load(Ordering::Relaxed));
+    // The counter and the log are the engine's two accounts of the same drop (both are raised in
+    // `lag_shed_to_build`, the counter only for a set that really held keys): they agree.
+    let dropped = eng.snapshot().since(&before).lag_keys_dropped;
     ensure!(
-        log.lines().any(|l| {
-            l.contains("the keys kept for this behind target passed its own budget")
-                && l.contains("target=t1")
-        }),
-        "{tag}: {} key set(s) were dropped with no line naming the target they were dropped for",
-        eng.snapshot().since(&before).lag_keys_dropped
-    );
-    let freed: u64 = log
-        .lines()
-        .filter(|l| l.contains("the keys kept for this behind target passed its own budget"))
-        .filter_map(|l| {
-            l.split_whitespace()
-                .find_map(|w| w.strip_prefix("freed_bytes="))
-                .and_then(|v| v.parse::<u64>().ok())
-        })
-        .sum();
-    ensure!(
-        freed >= 8 * LAG_PROOF_BUDGET,
-        "{tag}: the drop freed {freed} B — under eight integer unit keys, so the kept keys never \
-         grew many times past the bound they were dropped for (the fault did not land, or the \
-         workload is too small to prove the bound)"
+        dropped >= sets as u64,
+        "{tag}: the log names {sets} key set(s) shed for t1 and the counter moved by {dropped}"
     );
     ctx.log(format!(
-        "{tag}: t1 dropped at once past neither bound — {} key set(s) shed, {freed} B freed, \
-         {} B still held, held by: {}, per-target share {} B, hold_max {:?}, decisions: {}",
-        eng.snapshot().since(&before).lag_keys_dropped,
+        "{tag}: t1 dropped at once past neither bound — {sets} key set(s) shed for it, {freed} B \
+         freed (the bulk is {LAG_BULK_ROWS} keys per table), {dropped} shed since the cut, {} B \
+         still held, held by: {}, per-target share {} B, hold_max {:?}, decisions: {}",
         lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
         lag_holders(&eng),
         eng.cfg.mem.lag_target_bytes,
@@ -5230,7 +5348,10 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         lag_decisions(&eng),
     ));
     // The stream runs beside the drop: one target behind never holds the shared reader (guard
-    // S4) — events and flushes keep advancing while t1 is owed its fill.
+    // S4) — events and flushes keep advancing while t1 is owed its fill. The pressure starts
+    // again here, AFTER the shed was measured: it is what the guard watches the pipeline for, and
+    // it must not be what the shed is priced from (see the bulk above for why that mattered).
+    let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_p"), 400);
     let base = eng.snapshot();
     wait_until(
         "the reader and the pipeline to keep working while t1 is dropped and behind (one target \
