@@ -23,18 +23,25 @@
 //!    table, one that publishes a partition tree by its root (`publish_via_partition_root`), two
 //!    that publish a table only partly (a row filter, a column list), and a planned table whose
 //!    `relreplident` cannot carry the key — `DEFAULT` on a table with no primary key, and `NOTHING`;
-//!  * `wal_level`. No CI source server runs `replica`: every PostgreSQL service of
-//!    `docker-compose.test.yml` boots `-c wal_level=logical` (`x-pg-common`), which this test reads
-//!    off the live `pg_settings` and records, and a running server's `wal_level` is a postmaster
-//!    setting — refusing it live would cost a restart the harness must never take. What the test
-//!    proves live is the refusal at the seam that matters: the probe's OWN
-//!    `SELECT setting FROM pg_settings WHERE name = 'wal_level'` answers `replica`, from a schema
-//!    placed ahead of `pg_catalog` in the probe session's `search_path`, on the same role and the
-//!    same objects that pass in the control case (so the answered value is the only difference).
-//!    Both platform wordings — plain `postgresql.conf`, and RDS's parameter group and reboot — come
-//!    out of that one probe. What stays unproved live is a server whose `postgresql.conf` itself
-//!    says `replica`: the lib test `preflight_needs_logical_wal` pins that half, and the PR body
-//!    records the rest as the n.a. with its reason.
+//!  * the two things only a live catalog can say about those five statements. **One publication,
+//!    one table name in two schemas**: `twin` in `public` published with a row filter (then the same
+//!    pair for a column list) and `twin` in this run's schema published whole — each planned table
+//!    has to be answered from its OWN `pg_publication_rel` entry, the fact a `pg_class` join on
+//!    `relname` alone gets wrong (a planned table is then accepted with a filter it has, or refused
+//!    for one its name-twin has — the silent staleness this module exists to refuse). And a
+//!    **`search_path` that shadows the catalog**: a schema of empty copies of `pg_settings`,
+//!    `pg_roles`, `pg_auth_members`, `pg_publication`, `pg_publication_tables`,
+//!    `pg_publication_rel`, `pg_class` and `pg_namespace`, placed AHEAD of `pg_catalog`, changes no
+//!    probe's answer, because every probe names `pg_catalog`. The mechanism is reachable — this leg
+//!    used to make a server answer `wal_level = replica` through exactly such a schema;
+//!  * `wal_level` is **n.a. live, and here is its reason**: every PostgreSQL service of
+//!    `docker-compose.test.yml` boots `-c wal_level=logical` (`x-pg-common`), which the test asserts
+//!    of the server in front of it so the premise cannot rot quietly, and `wal_level` is a postmaster
+//!    setting — a real refusal would cost a restart the harness must never take. The refusal is
+//!    therefore the unit test on the probe's answer, `preflight_needs_logical_wal`, which pins both
+//!    platform wordings (`postgresql.conf`, and RDS's parameter group and the reboot). Faking the
+//!    setting through `search_path` is no longer part of the proof: it pinned the wording against a
+//!    value no server had. The PR body records the n.a. and the reason.
 //!
 //! Gated like every other PostgreSQL-source leg: the server comes from `LAZYVIEW_TEST_PG_DSNS`
 //! (first entry) and `LAZYVIEW_TEST_REQUIRE_PG=1` (which the CI `integration-pgsrc` job always
@@ -91,9 +98,16 @@ fn dsn_as(base: &str, role: &str, password: &str) -> String {
 /// The plan of one case, in the shape the reader hands the probes: every table it streams, with
 /// the view that reads it and the old row that plan answers a change of it from.
 fn plan(tables: &[&str]) -> Vec<Planned> {
+    plan_in(SCHEMA, tables)
+}
+
+/// The same, in another schema: the twin cases need the SAME table name in two schemas of one
+/// publication, which is how the covered-table probe is made to prove it reads a table's own
+/// `pg_publication_rel` entry and not a name-twin's.
+fn plan_in(schema: &str, tables: &[&str]) -> Vec<Planned> {
     tables
         .iter()
-        .map(|t| Planned::new(SCHEMA, t, Some(VIEW), true))
+        .map(|t| Planned::new(schema, t, Some(VIEW), true))
         .collect()
 }
 
@@ -128,7 +142,8 @@ async fn exec(admin: &Client, statement: &str) -> Result<(), String> {
 async fn attributes(admin: &Client, role: &str) -> Option<(String, String)> {
     admin
         .query_opt(
-            "SELECT rolsuper::text, rolreplication::text FROM pg_roles WHERE rolname::text = $1",
+            "SELECT rolsuper::pg_catalog.text, rolreplication::pg_catalog.text \
+               FROM pg_catalog.pg_roles WHERE rolname::pg_catalog.text = $1",
             &[&role],
         )
         .await
@@ -206,6 +221,19 @@ impl Ledger {
     /// needle — above all the statement the DBA pastes (owner ruling 2026-12-04 #4: lazyview
     /// checks, it never creates).
     fn refusal(&mut self, case: &str, got: &Result<Report, String>, needles: &[&str]) {
+        self.refusal_speaking_of(case, got, needles, &[]);
+    }
+
+    /// As [`Ledger::refusal`], and additionally that the line does NOT say any of `absent`: the
+    /// twin cases prove the refusal is about the planned table and not about the name-twin another
+    /// schema has, which the same words would not tell apart.
+    fn refusal_speaking_of(
+        &mut self,
+        case: &str,
+        got: &Result<Report, String>,
+        needles: &[&str],
+        absent: &[&str],
+    ) {
         match got {
             Ok(_) => self.problems.push(format!(
                 "{case}: the source was accepted; the refusal this case exists to prove never came"
@@ -225,7 +253,26 @@ impl Ledger {
                         ));
                     }
                 }
+                for not_said in absent {
+                    if text.contains(not_said) {
+                        self.problems.push(format!(
+                            "{case}: the refusal speaks of `{not_said}`, which is not the table \
+                             the plan named: {text}"
+                        ));
+                    }
+                }
             }
+        }
+    }
+
+    /// A premise the leg rests on, read off the server rather than from a probe: the shape of the
+    /// server the leg was written for. Checked, not just printed — a premise that quietly stopped
+    /// holding makes the leg's claim false while the leg stays green, and the record would be
+    /// worthless. (The wal_level leg's whole reason for existing is that no CI source server is
+    /// `replica`; the pass cases would fail too, but with a message that says nothing about that.)
+    fn premise(&mut self, what: &str, holds: bool, because: impl Into<String>) {
+        if !holds {
+            self.problems.push(format!("{what}: {}", because.into()));
         }
     }
 
@@ -271,6 +318,11 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
     let pub_nothing = name("pub_nothing", sfx);
     let pub_absent = name("pub_absent", sfx);
     let shadow = name("shadow", sfx);
+    let other = name("s2", sfx);
+    let twin = name("twin", sfx);
+    let twin_cols = name("twincols", sfx);
+    let pub_twin = name("pub_twin", sfx);
+    let pub_twin_cols = name("pub_twincols", sfx);
     let role_rep = name("rep", sfx);
     let role_plain = name("plain", sfx);
     let password = format!("lvpf-{}-{}", rand::random::<u32>(), rand::random::<u32>());
@@ -322,33 +374,80 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         format!(
             "CREATE PUBLICATION {pub_nothing} FOR TABLE {nothing} WITH (publish = '{PUBLISH_ALL}')"
         ),
+        // (12)-(15) The twin pair, the case the covered-table probe exists to get right: the SAME
+        // table name in two schemas of ONE publication, one entry carrying the row filter (then the
+        // column list) and the other published whole. A published row resolved by its NAME alone
+        // takes its flags from the other relation, and the plan cannot tell that from the wording —
+        // a filter the planned table does not have is refused, and the one it does have is missed.
+        format!("CREATE SCHEMA {other}"),
+        format!("CREATE TABLE {twin}(id int PRIMARY KEY, v text)"),
+        format!("ALTER TABLE {twin} REPLICA IDENTITY FULL"),
+        format!("CREATE TABLE {other}.{twin}(id int PRIMARY KEY, v text)"),
+        format!("ALTER TABLE {other}.{twin} REPLICA IDENTITY FULL"),
+        format!("CREATE TABLE {twin_cols}(id int PRIMARY KEY, v text)"),
+        format!("ALTER TABLE {twin_cols} REPLICA IDENTITY FULL"),
+        format!("CREATE TABLE {other}.{twin_cols}(id int PRIMARY KEY, v text)"),
+        format!("ALTER TABLE {other}.{twin_cols} REPLICA IDENTITY FULL"),
+        format!(
+            "CREATE PUBLICATION {pub_twin} FOR TABLE {twin} WHERE (id > 0), \
+             TABLE {other}.{twin} WITH (publish = '{PUBLISH_ALL}')"
+        ),
+        format!(
+            "CREATE PUBLICATION {pub_twin_cols} FOR TABLE {twin_cols} (id), \
+             TABLE {other}.{twin_cols} WITH (publish = '{PUBLISH_ALL}')"
+        ),
         format!("ALTER TABLE {dflt} REPLICA IDENTITY DEFAULT"),
         format!("ALTER TABLE {nothing} REPLICA IDENTITY NOTHING"),
         format!("CREATE ROLE {role_rep} WITH LOGIN REPLICATION PASSWORD '{password}'"),
         format!("CREATE ROLE {role_plain} WITH LOGIN PASSWORD '{password}'"),
-        // The wal_level leg's one prop: a schema that answers the probe's own unqualified
-        // `pg_settings` read. One view, replaced between the two platform wordings below.
+        // The search_path leg's prop: a schema that will shadow every catalog object the probes
+        // read. Its one view comes after this list, and its grants after that view.
         format!("CREATE SCHEMA {shadow}"),
-        format!(
-            "CREATE VIEW {shadow}.pg_settings AS SELECT * FROM \
-             (VALUES ('wal_level', 'replica')) v(name, setting)"
-        ),
-        format!("GRANT USAGE ON SCHEMA {shadow} TO PUBLIC"),
-        format!("GRANT SELECT ON {shadow}.pg_settings TO PUBLIC"),
     ];
     for statement in &setup {
         let got = exec(&admin, statement).await;
         ledger.setup("the source's setup", statement, got);
     }
 
+    // The search_path leg's prop, one empty copy per catalog object the five probes read. Placed
+    // FIRST in the probe session's `search_path`, an unqualified read of any of them answers nothing
+    // at all, and the probe that read it that way would refuse a source that is configured correctly
+    // — which is what makes case (11) a proof rather than a formality. The probes name `pg_catalog`,
+    // so these are never consulted; the grants are what keeps a regression answering "no rows" (the
+    // flip this case is about) rather than a permission error.
+    for catalog_object in [
+        "pg_settings",
+        "pg_roles",
+        "pg_auth_members",
+        "pg_publication",
+        "pg_publication_tables",
+        "pg_publication_rel",
+        "pg_class",
+        "pg_namespace",
+    ] {
+        let statement = format!(
+            "CREATE VIEW {shadow}.{catalog_object} AS SELECT * FROM \
+             pg_catalog.{catalog_object} WHERE false"
+        );
+        let got = exec(&admin, &statement).await;
+        ledger.setup("the search_path shadow", &statement, got);
+    }
+    for statement in [
+        format!("GRANT USAGE ON SCHEMA {shadow} TO PUBLIC"),
+        format!("GRANT SELECT ON ALL TABLES IN SCHEMA {shadow} TO PUBLIC"),
+    ] {
+        let got = exec(&admin, &statement).await;
+        ledger.setup("the search_path shadow's grants", &statement, got);
+    }
+
     // What the server itself says, read on the admin session: the premise of the wal_level half (no
     // CI source server is `replica`), and the numbers the headroom note is made of.
     let said = admin
         .query_one(
-            "SELECT (SELECT setting FROM pg_settings WHERE name = 'wal_level'), \
-                    (SELECT setting FROM pg_settings WHERE name = 'max_replication_slots'), \
-                    (SELECT setting FROM pg_settings WHERE name = 'max_wal_senders'), \
-                    (SELECT setting FROM pg_settings WHERE name = 'max_slot_wal_keep_size')",
+            "SELECT (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'wal_level'), \
+                    (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_replication_slots'), \
+                    (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_wal_senders'), \
+                    (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_slot_wal_keep_size')",
             &[],
         )
         .await
@@ -357,8 +456,18 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
     let real_slots: String = said.get(1);
     let real_senders: String = said.get(2);
     let real_keep_size: String = said.get(3);
+    ledger.premise(
+        "the wal_level leg's premise",
+        real_wal_level == "logical",
+        format!(
+            "this server answers `wal_level = {real_wal_level}`, not `logical`, so the leg's prop \
+             is answering a question this server does not ask — every PostgreSQL service of \
+             docker-compose.test.yml boots -c wal_level=logical (x-pg-common), which is why the \
+             refusal is proven through the probe's own pg_settings read instead of a restart"
+        ),
+    );
     let version: String = admin
-        .query_one("SELECT version()", &[])
+        .query_one("SELECT pg_catalog.version()", &[])
         .await
         .map(|r| r.get(0))
         .unwrap_or_else(|_| "(unknown)".to_string());
@@ -601,69 +710,102 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         ],
     );
 
-    // (11) `wal_level`, the one refusal this harness cannot create by configuration: see the module
-    // doc. The probe's own `pg_settings` read answers `replica`, so the refusal comes out of the
-    // same statement, the same role and the same objects that pass in (13) below.
-    ledger.refusal(
-        "a source whose settings answer wal_level = replica",
-        &probe(
-            &base_dsn,
-            &role_rep,
-            &password,
-            Some(&shadow),
-            &pub_good,
-            &plan(&[good.as_str()]),
-        )
-        .await,
-        &[
-            "runs wal_level `replica`",
-            "`wal_level = logical` in postgresql.conf",
-            "a restart of the server",
-        ],
-    );
-    // The same refusal on a server that answers RDS's own switch too: the parameter group and the
-    // reboot, never `postgresql.conf`, because on RDS nothing there is settable.
-    let rds_prop = format!(
-        "CREATE OR REPLACE VIEW {shadow}.pg_settings AS SELECT * FROM \
-         (VALUES ('wal_level', 'replica'), ('rds.logical_replication', '0')) v(name, setting)"
-    );
-    let replaced = exec(&admin, &rds_prop).await;
-    ledger.setup("the RDS half of the wal_level prop", &rds_prop, replaced);
-    ledger.refusal(
-        "a RDS source whose settings answer wal_level = replica",
-        &probe(
-            &base_dsn,
-            &role_rep,
-            &password,
-            Some(&shadow),
-            &pub_good,
-            &plan(&[good.as_str()]),
-        )
-        .await,
-        &[
-            "runs wal_level `replica`",
-            "rds.logical_replication = 1",
-            "parameter group",
-            "reboot of the instance",
-        ],
-    );
-    // (12) The control for both: the same role, the same publication, the same plan, without the
-    // prop's `search_path` — so the two refusals above are the answered value, and nothing else.
+    // (11) The same correctly configured source, through a `search_path` that puts this run's schema
+    // — an empty copy of `pg_settings`, `pg_roles`, `pg_auth_members`, `pg_publication`,
+    // `pg_publication_tables`, `pg_publication_rel`, `pg_class` and `pg_namespace` — AHEAD of
+    // `pg_catalog`. The probes name the catalog, so the answer is case (1)'s answer and the source
+    // still passes; a probe that read the path instead would find no rows and refuse a source that is
+    // configured correctly. That this is reachable is what the head before this round proved by
+    // faking `wal_level = replica` through exactly this mechanism, which is why the refusal is a unit
+    // test on the probe's answer (`preflight_needs_logical_wal`) and no longer a live prop.
     ledger.pass(
-        "the same source, back on the server's own pg_settings",
+        "a configured source, read through a schema that shadows the whole catalog",
         probe(
             &base_dsn,
             &role_rep,
             &password,
-            None,
+            Some(&shadow),
             &pub_good,
             &plan(&[good.as_str()]),
         )
         .await,
     );
 
+    // (12)-(15) The twin pair, both directions: one publication, the same table name in `public` and
+    // in this run's schema, and the flags on one of the two entries. Each planned table is answered
+    // from its OWN `pg_publication_rel` entry — the whole one passes while its name-twin carries a
+    // filter, and the filtered one is refused for the table the plan named, with the other schema's
+    // qualified name kept out of the line.
+    ledger.refusal_speaking_of(
+        "a planned table that is published with a row filter while its name-twin is whole",
+        &probe(
+            &base_dsn,
+            &role_rep,
+            &password,
+            None,
+            &pub_twin,
+            &plan(&[twin.as_str()]),
+        )
+        .await,
+        &[
+            "publishes with a row filter",
+            &format!("ALTER PUBLICATION \"{pub_twin}\" DROP TABLE \"{SCHEMA}\".\"{twin}\";"),
+            &format!("ALTER PUBLICATION \"{pub_twin}\" ADD TABLE \"{SCHEMA}\".\"{twin}\";"),
+        ],
+        &[&format!("\"{other}\".\"{twin}\"")],
+    );
+    ledger.pass(
+        "the whole twin: the row filter belongs to the same-named table in `public`",
+        probe(
+            &base_dsn,
+            &role_rep,
+            &password,
+            None,
+            &pub_twin,
+            &plan_in(&other, &[twin.as_str()]),
+        )
+        .await,
+    );
+    ledger.refusal_speaking_of(
+        "a planned table that is published with a column list while its name-twin is whole",
+        &probe(
+            &base_dsn,
+            &role_rep,
+            &password,
+            None,
+            &pub_twin_cols,
+            &plan(&[twin_cols.as_str()]),
+        )
+        .await,
+        &[
+            "publishes with a column list",
+            &format!(
+                "ALTER PUBLICATION \"{pub_twin_cols}\" DROP TABLE \"{SCHEMA}\".\"{twin_cols}\";"
+            ),
+            &format!(
+                "ALTER PUBLICATION \"{pub_twin_cols}\" ADD TABLE \"{SCHEMA}\".\"{twin_cols}\";"
+            ),
+        ],
+        &[&format!("\"{other}\".\"{twin_cols}\"")],
+    );
+    ledger.pass(
+        "the whole twin again: the column list belongs to the same-named table in `public`",
+        probe(
+            &base_dsn,
+            &role_rep,
+            &password,
+            None,
+            &pub_twin_cols,
+            &plan_in(&other, &[twin_cols.as_str()]),
+        )
+        .await,
+    );
+
     // --- teardown, before the asserts: nothing of this run stays on a shared server --------------
-    let mut drops = vec![format!("DROP SCHEMA IF EXISTS {shadow} CASCADE")];
+    let mut drops = vec![
+        format!("DROP SCHEMA IF EXISTS {shadow} CASCADE"),
+        format!("DROP SCHEMA IF EXISTS {other} CASCADE"),
+    ];
     drops.extend(
         [
             &pub_good,
@@ -674,13 +816,15 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
             &pub_cols,
             &pub_dflt,
             &pub_nothing,
+            &pub_twin,
+            &pub_twin_cols,
         ]
         .map(|p| format!("DROP PUBLICATION IF EXISTS {p}")),
     );
     drops.extend(
         [
             &good, &nodelete, &covered, &uncovered, &leaf, &root, &filtered, &listed, &dflt,
-            &nothing,
+            &nothing, &twin, &twin_cols,
         ]
         .map(|t| format!("DROP TABLE IF EXISTS {t}")),
     );
@@ -710,9 +854,20 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         plain_attributes.as_ref().map(|(_, r)| r.as_str()),
     );
     eprintln!(
-        "lvpf {}: the wal_level refusal came from the probe's own pg_settings read answering \
-         `replica` (plain and RDS wordings); a live wal_level change needs a restart, so no CI \
-         source server is one, and the same objects pass without that prop",
+        "lvpf {}: wal_level is n.a. live — this server answers `wal_level = {real_wal_level}`, and \
+         a running server changes it only with a restart the harness must never take, so the \
+         refusal lives in the unit test on the probe's answer (preflight_needs_logical_wal, plain \
+         and RDS wordings). What the live leg proves instead is the inverted case: a schema placing \
+         empty copies of pg_settings, pg_roles, pg_auth_members, pg_publication*, pg_class and \
+         pg_namespace AHEAD of pg_catalog changes no probe's answer, because every probe names \
+         pg_catalog",
+        server.flavor
+    );
+    eprintln!(
+        "lvpf {}: the twin pair — `{SCHEMA}`.`{twin}` published with a row filter and \
+         `{other}`.`{twin}` whole in one publication (`{pub_twin}`), and the same pair for a column \
+         list in `{pub_twin_cols}` — answered from each table's own pg_publication_rel entry: the \
+         whole twin passed, the partial one was refused for the table the plan named",
         server.flavor
     );
     eprintln!(

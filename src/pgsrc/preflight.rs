@@ -220,6 +220,12 @@ pub(crate) fn caps(observed: &Observed) -> SourceCaps {
 /// [`crate::pgsrc::catalog`]'s `Column` construction takes. Both probed flags hold of a source the
 /// probes let through ([`check_tables`], [`check_publication`]), so this is [`caps`] with the
 /// observation those checks proved.
+///
+/// WHICH is a promise about the connect path, not yet a fact of it: nothing under `src/` calls
+/// [`preflight`] today — the reader that does is S5d-2 — so until that row lands `catalog.rs` asks
+/// this for a source nobody probed, and the two flags are the invariant the checks WILL enforce,
+/// stated early. The guard's note on #668 (2026-12-09) records it as S5d-2's to close: the row that
+/// wires the call is the row that makes this true rather than intended.
 pub(crate) fn pg_caps() -> SourceCaps {
     caps(&Observed {
         old_image: true,
@@ -516,11 +522,26 @@ pub async fn preflight<C: GenericClient>(
 /// The one settings statement the probes share: the breakdown's `SHOW wal_level` plus the three
 /// headroom numbers and RDS's own switch, in a single read of `pg_settings` (which answers any
 /// role). A name the server does not have — `rds.logical_replication` off RDS — answers `NULL`.
-const SETTINGS_SQL: &str = "SELECT (SELECT setting FROM pg_settings WHERE name = 'wal_level'), \
-     (SELECT setting FROM pg_settings WHERE name = 'max_slot_wal_keep_size'), \
-     (SELECT setting FROM pg_settings WHERE name = 'max_replication_slots'), \
-     (SELECT setting FROM pg_settings WHERE name = 'max_wal_senders'), \
-     (SELECT setting FROM pg_settings WHERE name = 'rds.logical_replication')";
+///
+/// Every catalog object in the five probes is spelled `pg_catalog.`, and not for style: a probe
+/// runs on a connection whose `search_path` lazyview never sets, so the role's own setting decides
+/// which `pg_settings` or `pg_class` a query answers from. The S2e live leg proved that
+/// redirection is reachable by placing a schema with a `pg_settings` view ahead of `pg_catalog`,
+/// which made the probe answer `wal_level = replica` on a server that runs `logical`; the leg now
+/// proves the opposite, that the probes ignore such a shadow: all five still pass through a schema
+/// that shadows every object these statements name with an empty copy of it, so a probe that dropped
+/// the qualification turns that case red (PostgreSQL's own secure-programming guidance for catalog
+/// reads).
+const SETTINGS_SQL: &str = "SELECT (SELECT setting FROM pg_catalog.pg_settings \
+                              WHERE name = 'wal_level'), \
+                            (SELECT setting FROM pg_catalog.pg_settings \
+                              WHERE name = 'max_slot_wal_keep_size'), \
+                            (SELECT setting FROM pg_catalog.pg_settings \
+                              WHERE name = 'max_replication_slots'), \
+                            (SELECT setting FROM pg_catalog.pg_settings \
+                              WHERE name = 'max_wal_senders'), \
+                            (SELECT setting FROM pg_catalog.pg_settings \
+                              WHERE name = 'rds.logical_replication')";
 
 async fn read_settings<C: GenericClient>(client: &C) -> Result<ServerSettings> {
     let Some(row) = client.query_opt(SETTINGS_SQL, &[]).await? else {
@@ -545,13 +566,18 @@ async fn read_settings<C: GenericClient>(client: &C) -> Result<ServerSettings> {
 /// `pg_has_role(…, 'rds_replication', …)`: that function raises an error when the role does not
 /// exist, which is every PostgreSQL that is not RDS.
 const ROLE_SQL: &str = "WITH RECURSIVE groups_of(rid) AS ( \
-         SELECT r.oid FROM pg_roles r WHERE r.rolname::text = current_user::text \
+         SELECT r.oid FROM pg_catalog.pg_roles r \
+          WHERE r.rolname::pg_catalog.text = current_user::pg_catalog.text \
          UNION \
-         SELECT m.roleid FROM pg_auth_members m JOIN groups_of g ON m.member = g.rid) \
-       SELECT COALESCE(bool_or(r.rolsuper), false), COALESCE(bool_or(r.rolreplication), false), \
-              EXISTS (SELECT 1 FROM groups_of g JOIN pg_roles gr ON gr.oid = g.rid \
-                       WHERE gr.rolname::text = 'rds_replication') \
-         FROM pg_roles r WHERE r.rolname::text = current_user::text";
+         SELECT m.roleid FROM pg_catalog.pg_auth_members m \
+           JOIN groups_of g ON m.member = g.rid) \
+       SELECT COALESCE(pg_catalog.bool_or(r.rolsuper), false), \
+              COALESCE(pg_catalog.bool_or(r.rolreplication), false), \
+              EXISTS (SELECT 1 FROM groups_of g \
+                        JOIN pg_catalog.pg_roles gr ON gr.oid = g.rid \
+                       WHERE gr.rolname::pg_catalog.text = 'rds_replication') \
+         FROM pg_catalog.pg_roles r \
+        WHERE r.rolname::pg_catalog.text = current_user::pg_catalog.text";
 
 async fn read_role<C: GenericClient>(client: &C) -> Result<RoleAccess> {
     let Some(row) = client.query_opt(ROLE_SQL, &[]).await? else {
@@ -566,8 +592,10 @@ async fn read_role<C: GenericClient>(client: &C) -> Result<RoleAccess> {
 }
 
 /// The publication's own row.
-const PUBLICATION_SQL: &str = "SELECT pubname::text, pubinsert, pubupdate, pubdelete, \
-     pubtruncate, pubviaroot FROM pg_publication WHERE pubname::text = $1";
+const PUBLICATION_SQL: &str = "SELECT pubname::pg_catalog.text, pubinsert, pubupdate, pubdelete, \
+     pubtruncate, pubviaroot \
+   FROM pg_catalog.pg_publication \
+  WHERE pubname::pg_catalog.text = $1";
 
 async fn read_publication<C: GenericClient>(
     client: &C,
@@ -587,18 +615,30 @@ async fn read_publication<C: GenericClient>(
 }
 
 /// The tables the publication covers, and the two 15+ ways it can cover one only partly. The
-/// `pg_publication_tables` view expands `FOR ALL TABLES` and `FOR TABLES IN SCHEMA`, so coverage
-/// is read there; the filter and the column list live on its `pg_publication_rel` entry, which is
-/// where PostgreSQL keeps them (`NULL` means the table is published whole).
-const COVERED_SQL: &str = "SELECT t.schemaname::text, t.tablename::text, \
-     (pr.prqual IS NOT NULL AND pr.prqual::text <> ''), \
-     (pr.prattrs IS NOT NULL AND pr.prattrs::text <> '') \
-   FROM pg_publication_tables t \
-   LEFT JOIN pg_publication p ON p.pubname = t.pubname \
-   LEFT JOIN pg_class c ON c.relname = t.tablename \
-   LEFT JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname \
-   LEFT JOIN pg_publication_rel pr ON pr.prpubid = p.oid AND pr.prrelid = c.oid \
-  WHERE t.pubname::text = $1";
+/// `pg_publication_tables` view expands `FOR ALL TABLES` and `FOR TABLES IN SCHEMA`, so coverage is
+/// read there; the filter and the column list live on that table's own `pg_publication_rel` entry,
+/// which is where PostgreSQL keeps them (`NULL` means the table is published whole).
+///
+/// The relation is resolved by its namespace AND name, in that order: one publication can publish
+/// the same table name in two schemas (`FOR ALL TABLES`, `FOR TABLES IN SCHEMA` over two schemas, or
+/// two `FOR TABLE` entries), and joining `pg_class` on `relname` alone made each view row match both
+/// relations — the second row then carried the OTHER table's `prqual`/`prattrs` under this table's
+/// name, and `check_publication`'s `find()` took a match from rows the query never ordered. A planned
+/// table would be accepted with a row filter it has (the silent staleness this module exists to
+/// refuse) or refused for one its name-twin has. The live leg has that pair: `twin` in `public` with
+/// a row filter and in this run's schema published whole, planned both ways (and the same pair again
+/// for a column list). The `ORDER BY` is for the record, not the answer: one row per
+/// (schema, table) leaves nothing for `find()` to choose between.
+const COVERED_SQL: &str = "SELECT t.schemaname::pg_catalog.text, t.tablename::pg_catalog.text, \
+     (pr.prqual IS NOT NULL AND pr.prqual::pg_catalog.text <> ''), \
+     (pr.prattrs IS NOT NULL AND pr.prattrs::pg_catalog.text <> '') \
+   FROM pg_catalog.pg_publication_tables t \
+   JOIN pg_catalog.pg_publication p ON p.pubname = t.pubname \
+   JOIN pg_catalog.pg_namespace n ON n.nspname = t.schemaname \
+   JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.tablename \
+   LEFT JOIN pg_catalog.pg_publication_rel pr ON pr.prpubid = p.oid AND pr.prrelid = c.oid \
+  WHERE t.pubname::pg_catalog.text = $1 \
+  ORDER BY t.schemaname, t.tablename";
 
 async fn read_covered<C: GenericClient>(
     client: &C,
@@ -620,11 +660,13 @@ async fn read_covered<C: GenericClient>(
 /// grow with the size of the plan. `unnest` of the two name arrays keeps the pairs the caller
 /// gave, and the outer row survives a table `pg_class` has no row for — which is the missing
 /// table the caller has to hear about.
-const PROBES_SQL: &str = "SELECT p.schemaname, p.tablename, c.relkind::text, \
-     c.relreplident::text \
-   FROM (SELECT * FROM unnest($1::text[], $2::text[]) AS t(schemaname, tablename)) p \
-   LEFT JOIN (pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace) \
-          ON c.relname::text = p.tablename AND n.nspname::text = p.schemaname";
+const PROBES_SQL: &str = "SELECT p.schemaname, p.tablename, c.relkind::pg_catalog.text, \
+     c.relreplident::pg_catalog.text \
+   FROM (SELECT * FROM pg_catalog.unnest($1::pg_catalog.text[], $2::pg_catalog.text[]) \
+            AS t(schemaname, tablename)) p \
+   LEFT JOIN (pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace) \
+          ON c.relname::pg_catalog.text = p.tablename \
+         AND n.nspname::pg_catalog.text = p.schemaname";
 
 async fn read_probes<C: GenericClient>(client: &C, planned: &[Planned]) -> Result<Vec<TableProbe>> {
     let schemas: Vec<String> = planned.iter().map(|p| p.schema.clone()).collect();
@@ -956,6 +998,69 @@ mod tests {
             !a.generated_in_image,
             "pgoutput publishes no generated column before 18, only STORED ones after (18 made \
              VIRTUAL the default)"
+        );
+    }
+
+    /// Every catalog object the five probes touch is named as `pg_catalog`'s, and the probes are
+    /// five reads. An unqualified `pg_settings` is a question put to whichever schema the
+    /// connection's `search_path` lists first — and the S2e live leg proved that is reachable, by
+    /// putting a schema there; the leg now asserts the opposite, that a shadowed catalog changes no
+    /// probe's answer. Mechanical, so the qualification cannot regress one word at a time: strip the
+    /// catalog objects the probes are known to read and NOTHING catalog-shaped may be left, which
+    /// also pins WHICH catalog dependencies the module has — a probe that starts reading another
+    /// catalog table fails here until that table is named, so a reviewer sees the new dependency.
+    #[test]
+    fn probes_name_the_catalog_and_read_only() {
+        const READS: &[&str] = &[
+            "pg_catalog.pg_settings",
+            "pg_catalog.pg_roles",
+            "pg_catalog.pg_auth_members",
+            "pg_catalog.pg_publication_tables",
+            "pg_catalog.pg_publication_rel",
+            "pg_catalog.pg_publication",
+            "pg_catalog.pg_class",
+            "pg_catalog.pg_namespace",
+            "pg_catalog.bool_or",
+            "pg_catalog.unnest",
+            "pg_catalog.text",
+        ];
+        for (probe, sql) in [
+            ("the settings probe", SETTINGS_SQL),
+            ("the role probe", ROLE_SQL),
+            ("the publication probe", PUBLICATION_SQL),
+            ("the covered-table probe", COVERED_SQL),
+            ("the identity probe", PROBES_SQL),
+        ] {
+            let mut stripped = sql.to_string();
+            for read in READS {
+                stripped = stripped.replace(read, " ");
+            }
+            assert!(
+                !stripped.contains("pg_"),
+                "{probe} reads a catalog object through the search_path, or one these five do not \
+                 depend on: {stripped}"
+            );
+            assert!(
+                !sql.contains(';'),
+                "{probe} is more than one statement: {sql}"
+            );
+            let opened = sql.trim_start().to_ascii_uppercase();
+            assert!(
+                opened.starts_with("SELECT") || opened.starts_with("WITH"),
+                "{probe} is not a read: {sql}"
+            );
+        }
+
+        // Which relation a published row describes is resolved by namespace AND name: one
+        // publication can publish the same table name in two schemas, and joining `pg_class` on
+        // `relname` alone lets a table's row filter or column list come from the name-twin's
+        // `pg_publication_rel` entry (the guard's finding; the twin pair in
+        // `tests/pgsrc_preflight.rs` is the live half). Pinned as a query shape because the property
+        // is "one row per (schema, table)", not any word of the text.
+        let covered = COVERED_SQL.replace(['\n', ' '], "");
+        assert!(
+            covered.contains("n.nspname=t.schemaname") && covered.contains("c.relnamespace=n.oid"),
+            "the covered-table probe resolves a relation by its name alone: {COVERED_SQL}"
         );
     }
 }
