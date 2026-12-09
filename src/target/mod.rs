@@ -13,7 +13,7 @@ use crate::analyze::Presence;
 use crate::datum::Datum;
 use crate::metrics::Metrics;
 use crate::mv::{Layout, MvCol, Upsert, WriteOpts};
-use crate::supervisor::{Policy, Timeout, CONNECT_TIMEOUT};
+use crate::supervisor::{Timeout, CONNECT_TIMEOUT};
 
 pub(crate) mod decls;
 pub mod mysql;
@@ -508,38 +508,6 @@ pub(crate) fn schema_of(opts: &Opts, what: &str) -> Result<String> {
             Ok(schema.to_string())
         }
     }
-}
-
-/// The family modules' one retry entry: a thin delegate to [`crate::supervisor::retrying`],
-/// so no target module hand-rolls a loop. `op` must be idempotent (see each call site's note).
-pub(crate) async fn with_retry<T, Fut>(
-    metrics: &Metrics,
-    what: &str,
-    policy: Policy,
-    op: impl FnMut() -> Fut,
-) -> Result<T>
-where
-    Fut: std::future::Future<Output = Result<T>>,
-{
-    crate::supervisor::retrying(metrics, what, policy, op).await
-}
-
-/// [`with_retry`] for ops that need exclusive use of one value (the target `Conn`): every try
-/// gets `&mut S` from the caller ([`crate::supervisor::retrying_mut`]).
-pub(crate) async fn with_retry_mut<T, S, F>(
-    metrics: &Metrics,
-    what: &str,
-    policy: Policy,
-    state: &mut S,
-    op: F,
-) -> Result<T>
-where
-    F: for<'a> FnMut(
-        &'a mut S,
-    )
-        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>,
-{
-    crate::supervisor::retrying_mut(metrics, what, policy, state, op).await
 }
 
 /// Ownership marker prefix of the comment of every table lazyview creates (see [`marker`]).

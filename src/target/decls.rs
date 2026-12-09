@@ -1398,7 +1398,7 @@ async fn mysql_stmt(
     sql: String,
     metrics: &Metrics,
 ) -> Result<()> {
-    super::with_retry_mut(metrics, what, DDL_RETRY, conn, |conn| {
+    crate::supervisor::retrying_mut(metrics, what, DDL_RETRY, conn, |conn| {
         let sql = sql.clone();
         Box::pin(async move { conn.query_drop(sql).await.map_err(Into::into) })
     })

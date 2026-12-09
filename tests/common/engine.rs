@@ -423,18 +423,18 @@ impl Engine {
 /// `exclusive_server_restarts_are_not_fatal` died 1 run in 114 on mariadb130 with `applied` on the
 /// old binlog file and the target on the next one, i.e. with the engine inside a reconnect cycle.
 /// The engine puts no bound on a catch-up (refined review N-03/N-05), so a fixed guess is wrong by
-/// construction; the honest number is the engine's own arithmetic, the way `BH_CONNECT_*` sizes the
+/// construction; the honest number is the engine's own arithmetic, which also sizes the
 /// blackhole scenario's waits (`tests/chaos.rs`). Read from `src/` rather than mirrored there, so
 /// it cannot drift (lv-super's ruling of 2026-11-18, #2).
 ///
 /// Two things keep `applied()` from advancing while the engine is alive and the harness is waiting:
 ///
 /// * one failed `Policy::CONNECT` run of the stream loop ([`engine_bounds::connect_cycle`]):
-///   `CONNECT_ATTEMPTS` tries of `BINLOG_CONNECT_TIMEOUT` each, the widest backoff between them,
+///   `Policy::CONNECT.attempts` tries of `BINLOG_CONNECT_TIMEOUT` each, the widest backoff between them,
 ///   plus the one cap wait a wholly failed run pays before the next run (`src/engine/stream.rs:578`,
 ///   `'reconnect`);
 /// * one statement of the flush being caught up ([`engine_bounds::statement_op`]):
-///   `STATEMENT_ATTEMPTS + 1` tries of the target timeout each, the widest backoff between them
+///   `Policy::STATEMENTS.attempts + 1` tries of the target timeout each, the widest backoff between them
 ///   (`supervisor.rs`, `retrying`).
 ///
 /// They can come one after the other — a flush whose statement times out is followed by the
@@ -447,46 +447,32 @@ pub mod engine_bounds {
     use lazyview::{
         config::DEFAULT_TARGET_TIMEOUT_MS,
         engine::BINLOG_CONNECT_TIMEOUT,
-        supervisor::{
-            self, CONNECT_ATTEMPTS, CONNECT_BACKOFF_BASE, CONNECT_BACKOFF_CAP, CONNECT_JITTER,
-            STATEMENTS_JITTER, STATEMENT_ATTEMPTS, STATEMENT_BACKOFF_BASE, STATEMENT_BACKOFF_CAP,
-        },
+        supervisor::{self, Policy},
     };
 
-    /// The widest a policy's wait between two tries gets at try `n` (`supervisor.rs::backoff`,
-    /// whose jitter tops out at 1.5 × `min(base · 2^(n−1), cap)`).
-    fn backoff(n: u32, base: Duration, cap: Duration, jitter: bool) -> Duration {
-        supervisor::backoff_max(n, base, cap, jitter)
+    /// The widest `p`'s wait between two tries gets at try `n` (`supervisor.rs::backoff`, whose
+    /// jitter tops out at 1.5 × `min(base · 2^(n−1), cap)`).
+    fn backoff(p: Policy, n: u32) -> Duration {
+        supervisor::backoff_max(n, p.base, p.cap, p.jitter)
     }
 
     /// One whole failed `Policy::CONNECT` run of the binlog stream loop, including the cap wait
     /// that follows a run that failed entirely.
     pub fn connect_cycle() -> Duration {
-        (0..CONNECT_ATTEMPTS)
+        let p = Policy::CONNECT;
+        (0..p.attempts)
             .map(|_| BINLOG_CONNECT_TIMEOUT)
             .sum::<Duration>()
-            + (1..CONNECT_ATTEMPTS)
-                .map(|n| backoff(n, CONNECT_BACKOFF_BASE, CONNECT_BACKOFF_CAP, CONNECT_JITTER))
-                .sum::<Duration>()
-            + CONNECT_BACKOFF_CAP
+            + (1..p.attempts).map(|n| backoff(p, n)).sum::<Duration>()
+            + p.cap
     }
 
     /// One statement of a refresh under `Policy::STATEMENTS`, every try at the target's own
     /// timeout: the cost of a target that answers nothing until `LAZYVIEW_TARGET_TIMEOUT_MS`.
     pub fn statement_op(target_timeout: Duration) -> Duration {
-        (0..=STATEMENT_ATTEMPTS)
-            .map(|_| target_timeout)
-            .sum::<Duration>()
-            + (1..=STATEMENT_ATTEMPTS)
-                .map(|n| {
-                    backoff(
-                        n,
-                        STATEMENT_BACKOFF_BASE,
-                        STATEMENT_BACKOFF_CAP,
-                        STATEMENTS_JITTER,
-                    )
-                })
-                .sum::<Duration>()
+        let p = Policy::STATEMENTS;
+        (0..=p.attempts).map(|_| target_timeout).sum::<Duration>()
+            + (1..=p.attempts).map(|n| backoff(p, n)).sum::<Duration>()
     }
 
     /// The longest a **living** engine can stand still without advancing `applied()`: one timed-out
