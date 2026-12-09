@@ -852,13 +852,20 @@ async fn position_round_trip(client: &Client, schema: &str) -> Result<()> {
         "load_position handed the next start {loaded:?}, not {canonical:?}"
     );
     // The other family's coordinate never reaches the server, and the row keeps what it held.
+    // The refusal is read as the whole chain (`{:#}`): the guard's own words are the cause, and
+    // `to_string` would show only the context wrapped around it.
     let refused = postgres::save_position(client, schema, INSTANCE, "binlog.000003:4", EPOCH)
         .await
         .err()
         .context("a MySQL file:pos cursor was accepted by a PostgreSQL source's save")?;
+    let refused = format!("{refused:#}");
     ensure!(
-        refused.to_string().contains("binlog coordinate"),
-        "the refusal of a binlog coordinate reads: {refused:#}"
+        refused.contains("binlog coordinate"),
+        "the refusal of a binlog coordinate reads: {refused}"
+    );
+    ensure!(
+        refused.contains("MySQL"),
+        "the refusal should say whose coordinate it is: {refused}"
     );
     ensure!(
         stored_cursor(client, schema).await?.as_deref() == Some(canonical.as_str()),
@@ -869,9 +876,10 @@ async fn position_round_trip(client: &Client, schema: &str) -> Result<()> {
         .await
         .err()
         .context("a save on a stale epoch was accepted")?;
+    let taken = format!("{taken:#}");
     ensure!(
-        taken.to_string().contains("took over"),
-        "the refusal of a stale epoch reads: {taken:#}"
+        taken.contains("took over"),
+        "the refusal of a stale epoch reads: {taken}"
     );
     ensure!(
         stored_cursor(client, schema).await?.as_deref() == Some(canonical.as_str()),
