@@ -3617,7 +3617,10 @@ mod tests {
                 main_gone.sort();
                 assert_eq!(gone, main_gone, "the same keys are deleted");
             } else {
-                assert_eq!(by_category(&d), by_category(&main), "main's deletes");
+                let (keys, vanished) = by_category(&d);
+                let (main_keys, main_vanished) = by_category(&main);
+                assert_eq!(keys, main_keys, "the same keys deleted by key");
+                assert_eq!(vanished, main_vanished, "the same keys deleted as vanished");
             }
             assert_eq!(d.changed, main.changed);
             assert_eq!(
