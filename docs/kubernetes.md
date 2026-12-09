@@ -145,8 +145,10 @@ read at container start: after
   `Accept: application/json` returns JSON. `?require_all=1` applies the strict view check for a
   single request. `HEAD` works everywhere.
 * Booting means: connecting to the source (a connect to an unreachable host can take about 130 s),
-  checking lazyview's own tables (the `setup` initContainer has created them; the service issues no
-  DDL there), and after taking the lock loading definitions, resuming views and opening
+  checking lazyview's own tables (the `setup` initContainer has created them; the service's only DDL
+  there is the commit fence's `CREATE TABLE IF NOT EXISTS`, which it sends when commits are ordered
+  and that table is absent — a no-op once `setup` has run, `src/fence.rs:78-95`), and after taking
+  the lock loading definitions, resuming views and opening
   the first binlog stream. A standby boots again when it takes over, long after the startupProbe
   passed, so this budget lives in liveness rather than in the startupProbe. A startupProbe that
   waited for the database would restart pods during a database outage, which does not help.
