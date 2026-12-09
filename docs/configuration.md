@@ -212,16 +212,15 @@ lists it. See [design: refresh supervisor](design-supervisor.md).
 | `LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY` | | the same for one target (`SOURCE` for the source) |
 | `LAZYVIEW_MAX_INFLIGHT_ROWS` | `200000` | rows read but not yet written to every target; no further chunk is read while more are in flight |
 | `LAZYVIEW_CPU_WORKERS` | `min(4, max(1, cores/4))` | large diffs (4096 rows or 64k values) running off the async threads at once |
-| `LAZYVIEW_MEMORY_BUDGET_BYTES` | the container's cgroup limit | the **total memory budget** every engine byte budget is derived from once at startup: the read-ahead queue, the build hold, the XA hold, the keys kept for behind targets (the lag hold), the dedup core, the lag catch-up buffer and the **one pot the in-memory cascade caches keep their child rows in** — half a hold (`U / 8`, `U` being the total less its reserve), one pot for the whole process that every view and every live version draws from, never one per view or per version ([foreign-key cascades](views.md#foreign-key-cascades)). A byte count (`96Mi`, `1G` too). Unset, the cgroup v2 limit (`memory.max`), else the v1 limit, else the historical constants (the ~1 GiB their sum had). The startup log names the total, where it came from and the budgets it gave |
+| `LAZYVIEW_MEMORY_BUDGET_BYTES` | the container's cgroup limit | the **total memory budget** every engine byte budget is derived from once at startup. A byte count (`96Mi`, `1G` too). Unset, the cgroup v2 limit (`memory.max`), else the v1 limit, else the historical constants. The startup log names the total, where it came from and the budgets it gave. What each budget is, what it bounds and how the total is split: [performance](performance.md#memory-what-is-bounded-and-by-what) |
 | `LAZYVIEW_LAG_HOLD_MAX_MS` | `3600000` | how long the keys kept for ONE target that is behind are held before the bound sheds them and reports that target (`lazyview_lag_keys_dropped`; what that target is owed from then on is the whole view, which the streamed catch-up build fills — an operator's `_lazyview.rebuild = 1` belongs to the next step, the target even that build never brought back is released and says so in its state row, see [metrics](operations.md#metrics)). The saved position waits for a behind target's kept keys, so keep this below the source's binlog retention |
 | `LAZYVIEW_LAG_OVER_BUDGET` | `pause` | what the lag bound does when a behind target passes its share of the lag budget: `pause` keeps the keys to the `LAZYVIEW_LAG_HOLD_MAX_MS` deadline and then sheds and reports, as above. `drop_refresh` (shed at once, answered by a bounded whole-view catch-up refresh) is refused at startup until that bounded catch-up exists; `pause` is the setting meanwhile, and it never holds the binlog reader |
 
 The defaults of the two pool sizes are interim values; they become 8 and 4 with the adaptive
 limiter. Pooled connections take the same session settings as the others (READ COMMITTED, the
-[sql_mode](server-setup.md#sql_mode) lazyview uses) and close after 30 s idle, so lazyview keeps
-at most 4 + `LAZYVIEW_MAX_SOURCE_CONCURRENCY` + `LAZYVIEW_MAX_TARGET_CONCURRENCY` connections on
-the source plus 1 + `LAZYVIEW_MAX_TARGET_CONCURRENCY` on each other target, besides the builds
-(`LAZYVIEW_BUILD_CONCURRENCY`).
+[sql_mode](server-setup.md#sql_mode) lazyview uses) and close after 30 s idle. What the pools
+cost in connections per server (the per-server counts and the build allowance):
+[performance](performance.md#memory-what-is-bounded-and-by-what).
 
 ## Health and logging
 

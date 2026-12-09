@@ -11,6 +11,11 @@ probes come from the pod's own node, which NetworkPolicy always allows) and the 
 PrometheusRule for the Prometheus Operator (`prometheus.enabled`, off; needs its CRDs). Credentials
 come from a Secret `lazyview-db` that you create: the chart takes its name and never a value.
 
+Sizing: the service container's `limits.memory` **is** the engine's memory total — unset
+`LAZYVIEW_MEMORY_BUDGET_BYTES` reads the cgroup limit — and the chart ships `requests.memory: 128Mi`
+with `limits.memory: 512Mi`; what every engine budget derives from that number, and when to raise
+it, is in [performance](performance.md#memory-what-is-bounded-and-by-what).
+
 ## Replicas
 
 lazyview runs as a single instance (`replicas: 1`). When it fails it exits, Kubernetes restarts
