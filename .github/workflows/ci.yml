@@ -1644,9 +1644,10 @@ jobs:
           echo "otel off is free: ${#tests[@]} tests ran and passed in this job, with no server and no DSN" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: the library's public surface (from outside the crate)
         # tests/public_surface.rs, BY NAME (the C4 rule again: a suite no step names can go green
-        # while running nothing). It is the compile-and-call pin on the seven items lazy-wire-fire
+        # while running nothing). It is the compile-and-call pin on the items lazy-wire-fire
         # reaches and the trait impls it builds on — its header lists them and what the host does
-        # with each — and it is a separate crate on purpose: inside `src/` a `pub(crate)` item
+        # with each, the tenth (`binlog::gtid_state`, lv-super's ruling of 2026-12-08) among them
+        # — and it is a separate crate on purpose: inside `src/` a `pub(crate)` item
         # compiles exactly as a `pub` one does, so only a `tests/` file can fail when an item stops
         # being public. The same suite runs again in `nodefault`, in the shape lazy-wire-fire really
         # builds; this is the service shape's copy of the pin, and it costs no compile: the binary
@@ -1663,7 +1664,8 @@ jobs:
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
-                 the_image_map_a_dependent_builds_reads_back_both_ways)
+                 the_image_map_a_dependent_builds_reads_back_both_ways
+                 the_gtid_state_edge_is_public_at_the_binlog_edge)
           for t in "${tests[@]}"; do
             grep -q "^test ${t} \.\.\. ok$" "$log" \
               || { echo "::error::public_surface::${t} did not run and pass: the surface lazy-wire-fire builds against must run here"; exit 1; }
@@ -1846,6 +1848,10 @@ jobs:
         # feature, which the default shape (the unit job's copy of this suite) does not have. The
         # seventh (the `ImageMap` pin) is ungated and runs in both shapes — a shared module's item
         # must be public with `service` off, which is exactly what `ImageMap` being ungated gives.
+        # The two the crate switch left (lv-super's ruling of 2026-12-08) joined as the eighth
+        # and ninth: `binlog::gtid_state` is ungated and so runs in both shapes, while the
+        # `source::mysql::{decode_twin, decode_twin_bare}` pair is the second `testkit`-only seam
+        # — it exists, and is public, in this run only.
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
@@ -1858,7 +1864,9 @@ jobs:
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
                  the_testkit_seam_hands_a_short_image_to_a_dependent
-                 the_image_map_a_dependent_builds_reads_back_both_ways)
+                 the_image_map_a_dependent_builds_reads_back_both_ways
+                 the_gtid_state_edge_is_public_at_the_binlog_edge
+                 the_decode_twin_constructors_are_public_under_testkit)
           for t in "${tests[@]}"; do
             grep -q "^test ${t} \\.\\.\\. ok$" "$log" \
               || { echo "::error::public_surface::${t} did not run and pass: this is the shape lazy-wire-fire builds, where the surface and the testkit seam must both be public"; exit 1; }
