@@ -3353,10 +3353,10 @@ const FT_WIDE_COLS: &[&str] = &["t1", "t2", "t3", "t4", "t5", "body", "notes"];
 /// utf8mb4) plus two `TEXT`, a key no B-tree of this family can hold; (b) corpus `BX`; (c) the
 /// index is BUILT as `FULLTEXT KEY `ft_wide` (`t1`, `t2`, `t3`, `t4`, `t5`, `body`, `notes`)` —
 /// whole columns, no prefix on any of them — and `MATCH … AGAINST` is answered from it, `EXPLAIN`
-/// naming `ft_wide` as the key it chose. Then the refusals that ARE the FULLTEXT's own rules, each
+/// naming `ft_wide` as the key it chose. (d) the refusals that ARE the FULLTEXT's own rules, each
 /// one ERROR line naming the index, the view and the rule, with the view `ready` and maintained
 /// without it (owner 2026-12-01): 17 columns over `MAX_KEY_PARTS` 16, and an `INT` column where the
-/// family indexes only character and text. And the B-tree legs, which #648 must not touch: the same
+/// family indexes only character and text. (e) the B-tree legs, which #648 must not touch: the same
 /// columns as a B-tree are still refused by `MY_KEY_BYTES`, both the 7-column key and the
 /// 5-`VARCHAR(255)` one.
 #[test]
@@ -3460,7 +3460,7 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
             drop(db);
             eng.stop().await?;
 
-            // (c) the B-tree over the SAME columns keeps the byte budget #648 takes off the FULLTEXT
+            // (d) the B-tree over the SAME columns keeps the byte budget #648 takes off the FULLTEXT
             // arm: 5100 bytes of VARCHAR(255) (and two columns no B-tree indexes whole) are still
             // the named budget refusal, and nothing is created.
             for (tag, decl, name) in [
@@ -3484,7 +3484,7 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                 budget_refusal(&ctx, tag, c, name).await?;
             }
 
-            // (c) the two refusals that ARE the FULLTEXT's own rules.
+            // (e) the two refusals that ARE the FULLTEXT's own rules.
             for (tag, decl, name, words) in [
                 (
                     "idx_ft_parts_cap",
@@ -3526,15 +3526,15 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                 for w in [name, "doc_search", "fulltext"] {
                     ensure!(
                         msg.to_ascii_lowercase().contains(&w.to_ascii_lowercase()),
-                        "FT-648 (c): {name}: the refusal must name the index, the view and the \
+                        "FT-648 (e): {name}: the refusal must name the index, the view and the \
                          rule it breaks (it says {msg:?})"
                     );
                 }
-                // (c) and nothing of the refused key reaches the table.
+                // (e) and nothing of the refused key reaches the table.
                 let got = myf_idx(&mut sc, c.view).await?;
                 ensure!(
                     got.iter().all(|(n, ..)| n != name),
-                    "FT-648 (c): the refused FULLTEXT `{name}` was created anyway: {got:?}",
+                    "FT-648 (e): the refused FULLTEXT `{name}` was created anyway: {got:?}",
                 );
                 drop(_db);
                 eng.stop().await?;
