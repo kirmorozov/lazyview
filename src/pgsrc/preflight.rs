@@ -657,13 +657,21 @@ async fn read_covered<C: GenericClient>(
 }
 
 /// The identity probe: one statement for every planned table, so the count of the probes does not
-/// grow with the size of the plan. `unnest` of the two name arrays keeps the pairs the caller
-/// gave, and the outer row survives a table `pg_class` has no row for — which is the missing
-/// table the caller has to hear about.
+/// grow with the size of the plan. The outer row survives a table `pg_class` has no row for — which
+/// is the missing table the caller has to hear about.
+///
+/// The plan arrives as two name arrays and is expanded by `ROWS FROM` over two ONE-argument
+/// `pg_catalog.unnest` calls, and that is correctness, not taste: the multi-array form of `unnest`
+/// is a special case of the FROM-clause grammar for that NAME, not a registered function (`pg_proc`
+/// holds only `unnest(anyarray)`), so spelling it `pg_catalog.unnest(a, b)` is an ordinary lookup
+/// that finds nothing — `function ... does not exist`, which this leg found on pg17 the day the
+/// qualification went in. Two single-argument calls in `ROWS FROM` ARE ordinary table functions, so
+/// they resolve in the catalog by name, and they pair the rows the same way (the two arrays always
+/// come from one plan, so neither is shorter and nothing is padded).
 const PROBES_SQL: &str = "SELECT p.schemaname, p.tablename, c.relkind::pg_catalog.text, \
      c.relreplident::pg_catalog.text \
-   FROM (SELECT * FROM pg_catalog.unnest($1::pg_catalog.text[], $2::pg_catalog.text[]) \
-            AS t(schemaname, tablename)) p \
+   FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), \
+                   pg_catalog.unnest($2::pg_catalog.text[])) AS p(schemaname, tablename) \
    LEFT JOIN (pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace) \
           ON c.relname::pg_catalog.text = p.tablename \
          AND n.nspname::pg_catalog.text = p.schemaname";
@@ -1062,5 +1070,34 @@ mod tests {
             covered.contains("n.nspname=t.schemaname") && covered.contains("c.relnamespace=n.oid"),
             "the covered-table probe resolves a relation by its name alone: {COVERED_SQL}"
         );
+
+        // The identity probe expands its two name arrays as two ONE-argument `unnest` table functions
+        // inside a `ROWS FROM`, never as the multi-array `unnest(a, b)`. The multi-array form is a
+        // special case of the FROM-clause GRAMMAR for that unqualified NAME — `pg_proc` registers only
+        // `unnest(anyarray)` — so qualifying it makes it an ordinary lookup that finds nothing: pg17
+        // answered `function pg_catalog.unnest(text[], text[]) does not exist` the day the
+        // qualification went in, and the live leg caught it. Arity is pinned here because a future
+        // edit that "simplifies" the FROM item back to one call would compile and pass every lib test
+        // while making the probe fail on every real server.
+        let (before_rows_from, after) = PROBES_SQL
+            .split_once("ROWS FROM")
+            .expect("the identity probe expands its two arrays with ROWS FROM");
+        assert!(
+            !before_rows_from.contains("unnest"),
+            "the identity probe calls unnest outside the ROWS FROM: {PROBES_SQL}"
+        );
+        assert_eq!(
+            after.matches("pg_catalog.unnest(").count(),
+            2,
+            "the plan's two arrays are two table functions: {PROBES_SQL}"
+        );
+        for call in after.split("pg_catalog.unnest(").skip(1) {
+            let args = call.split(')').next().unwrap_or(call);
+            assert!(
+                !args.contains(','),
+                "an unnest call takes more than its one array, and only the unqualified name of a \
+                 two-argument unnest would resolve: {PROBES_SQL}"
+            );
+        }
     }
 }

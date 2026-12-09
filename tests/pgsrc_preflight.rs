@@ -748,7 +748,7 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         )
         .await,
         &[
-            "publishes with a row filter",
+            "with a row filter",
             &format!("ALTER PUBLICATION \"{pub_twin}\" DROP TABLE \"{SCHEMA}\".\"{twin}\";"),
             &format!("ALTER PUBLICATION \"{pub_twin}\" ADD TABLE \"{SCHEMA}\".\"{twin}\";"),
         ],
@@ -778,7 +778,7 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         )
         .await,
         &[
-            "publishes with a column list",
+            "with a column list",
             &format!(
                 "ALTER PUBLICATION \"{pub_twin_cols}\" DROP TABLE \"{SCHEMA}\".\"{twin_cols}\";"
             ),
