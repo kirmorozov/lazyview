@@ -4016,7 +4016,7 @@ jobs:
             pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
             pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
             pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
-            pgsrc::transport::tests::split_tls_params_leaves_everything_else_as_it_was \
+            tls::tests::split_tls_params_leaves_everything_else_as_it_was \
             2>&1 | tee "$LV_TEST_LOGS/pgsrc-walsender-tests.log"
           for t in pgsrc::walsender::tests::reply_requested_keepalive_is_answered_at_once \
                    pgsrc::walsender::tests::flush_never_moves_ahead_of_the_callers_fence \
@@ -4030,7 +4030,7 @@ jobs:
                    pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
                    pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
                    pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
-                   pgsrc::transport::tests::split_tls_params_leaves_everything_else_as_it_was; do
+                   tls::tests::split_tls_params_leaves_everything_else_as_it_was; do
             grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pgsrc-walsender-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
       # (5) The TLS half of the row, live: the same walsender session over a TLS session the DSN
