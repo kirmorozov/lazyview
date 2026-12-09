@@ -3499,6 +3499,17 @@ mod tests {
         }]
     }
 
+    /// A layout that declares more than one UNIQUE (`(name, columns)` per entry): the plan runs
+    /// over the list and merges the edges of its indexes (see [`order`]).
+    fn uniques(list: &[(&str, &[usize])]) -> Vec<UniqueCols> {
+        list.iter()
+            .map(|(n, p)| UniqueCols {
+                name: (*n).into(),
+                pos: p.to_vec(),
+            })
+            .collect()
+    }
+
     /// #278, #463 (owner 2026-12-02: "for data, upsert + delete"): a declared UNIQUE changes
     /// where a diff's new rows go and in which order, never what is written — those whose key the
     /// table holds once, without a NULL, stay upserts; every other row (a new key, a key with a
@@ -3974,6 +3985,531 @@ mod tests {
         let d = run(&l, old.clone(), new);
         assert!(d.moves.is_empty() && d.later.is_empty() && d.cycle.is_none());
         assert_eq!((d.inserts.len(), d.delete_rows.len()), (3, 3));
+    }
+
+    /// #652 r4 (guard R4) — more than one declared UNIQUE. The plan runs per index and merges the
+    /// edges ([`order::frees_before_takes`] runs once per declaration, over a per-index
+    /// frees/takes map), which nothing above reaches: every case there declares one index. A view
+    /// keyed by `id` with `UNIQUE (a)` and `UNIQUE (b)`:
+    /// (a) one hand-off chain that runs through both indexes — 12 frees on `u_a` for 11, 11 frees
+    ///     on `u_b` for 10 — which needs a group per link, where each index alone needs one;
+    /// (b) two edges that close a cycle no single index holds, named with both index names, and
+    ///     written in the one order like every cycle;
+    /// (c) a re-keyed row that keeps its value on one index and changes it on the other: the
+    ///     pairing that makes it one UPDATE of its old row comes from the first index, the order
+    ///     that frees the value it gives up comes from the second.
+    /// The same rows over a layout that declares only one of the two show what each index does on
+    /// its own: the chain stops at two groups, the cycle is no cycle at all, and the row that
+    /// pairs on one index is no move at all for the other.
+    #[test]
+    fn a_declared_unique_merges_the_edges_of_two_declared_indexes() {
+        let mut l = layout(
+            vec![
+                col("id", "int", "int", None),
+                col("a", "varchar", "varchar(10)", Some("utf8mb4")),
+                col("b", "varchar", "varchar(10)", Some("utf8mb4")),
+            ],
+            3,
+            vec![0],
+            true,
+        );
+        l.identity = vec![0];
+        let row = |id: i64, a: &str, b: &str| {
+            vec![
+                Value::Int(id),
+                Value::Bytes(a.as_bytes().to_vec()),
+                Value::Bytes(b.as_bytes().to_vec()),
+            ]
+        };
+        let run = |decl: Vec<UniqueCols>, old: Vec<Vec<Value>>, new: Vec<Vec<Value>>| {
+            let mut l = l.clone();
+            l.declared_unique = decl;
+            diff(&l, old, &prepare(&l, new))
+        };
+        let u_a = uniques(&[("u_a", &[1][..])]);
+        let u_b = uniques(&[("u_b", &[2][..])]);
+        let both = uniques(&[("u_a", &[1][..]), ("u_b", &[2][..])]);
+
+        // (a) 12 gives up 'v12' on `u_a`, 11 takes it and gives up 'v11' on `u_b`, 10 takes that:
+        // against the key order at both links, so the plan writes 12, then 11, then 10.
+        let old = vec![
+            row(10, "z10", "q10"),
+            row(11, "p11", "v11"),
+            row(12, "v12", "q12"),
+        ];
+        let new = vec![
+            row(10, "z10", "v11"),
+            row(11, "v12", "x11"),
+            row(12, "w12", "q12"),
+        ];
+        let d = run(both.clone(), old.clone(), new.clone());
+        assert_eq!(d.inserts, vec![row(12, "w12", "q12")]);
+        assert_eq!(
+            d.later.len(),
+            2,
+            "one group per link: the chain crosses the two indexes ({:?})",
+            d.later
+        );
+        assert_eq!(d.later[0].inserts, vec![row(11, "v12", "x11")]);
+        assert_eq!(d.later[1].inserts, vec![row(10, "z10", "v11")]);
+        assert!(d.cycle.is_none());
+        let mut plain = l.clone();
+        plain.declared_unique.clear();
+        let main = diff(&plain, old.clone(), &prepare(&plain, new.clone()));
+        assert!(main.later.is_empty() && main.moves.is_empty() && main.cycle.is_none());
+        assert_eq!(d.rows_written(), main.inserts.len() as u64);
+        assert_eq!(
+            d.updated_rows, main.updated_rows,
+            "three upserts either way"
+        );
+        // Each index alone holds only its own link: two groups, the other row upserted with 12.
+        let d = run(u_a.clone(), old.clone(), new.clone());
+        assert!(d.cycle.is_none());
+        assert_eq!(d.later.len(), 1, "`u_a` alone orders one link");
+        assert_eq!(
+            d.inserts,
+            vec![row(10, "z10", "v11"), row(12, "w12", "q12")]
+        );
+        assert_eq!(d.later[0].inserts, vec![row(11, "v12", "x11")]);
+        let d = run(u_b.clone(), old.clone(), new.clone());
+        assert!(d.cycle.is_none());
+        assert_eq!(d.later.len(), 1, "`u_b` alone orders one link");
+        assert_eq!(
+            d.inserts,
+            vec![row(11, "v12", "x11"), row(12, "w12", "q12")]
+        );
+        assert_eq!(d.later[0].inserts, vec![row(10, "z10", "v11")]);
+
+        // (b) 10 frees 'v' on `u_a` for 11, 11 frees 'w' on `u_b` for 10: each index alone has one
+        // edge, together the two edges are a cycle — the plan names it with both indexes.
+        let old = vec![row(10, "v", "q"), row(11, "p", "w")];
+        let new = vec![row(10, "u", "w"), row(11, "v", "x")];
+        let d = run(both, old.clone(), new.clone());
+        let c = d
+            .cycle
+            .as_ref()
+            .expect("the two indexes close a cycle neither holds alone")
+            .0
+            .clone();
+        for w in [
+            "rows (10) and (11) swap",
+            "`u_a`",
+            "`u_b`",
+            "row (11) takes ('v'), which row (10) still holds",
+            "row (10) takes ('w'), which row (11) still holds",
+            "without a transaction",
+        ] {
+            assert!(c.contains(w), "{w:?} not in {c}");
+        }
+        // The cycle keeps the one order: both rows in the first group, no later one.
+        assert_eq!(d.inserts, vec![row(10, "u", "w"), row(11, "v", "x")]);
+        assert!(d.later.is_empty(), "{:?}", d.later);
+        let d = run(u_a, old.clone(), new.clone());
+        assert!(
+            d.cycle.is_none() && d.later.is_empty(),
+            "`u_a` alone: one edge, the freeing row first anyway ({:?})",
+            d.cycle
+        );
+        let d = run(u_b, old, new);
+        assert!(d.cycle.is_none(), "`u_b` alone: one edge");
+        assert_eq!(d.inserts, vec![row(11, "v", "x")]);
+        assert_eq!(d.later.len(), 1);
+        assert_eq!(d.later[0].inserts, vec![row(10, "u", "w")]);
+
+        // (c) a re-keyed row that keeps its value on one index and changes it on the other (the
+        // LEFT JOIN of `a_declared_unique_orders_frees_before_takes`, over `UNIQUE (v)` and
+        // `UNIQUE (w)`): the pairing that makes it one UPDATE of its old row comes from `u_v`, and
+        // the order that frees the `u_w` value it gives up before row 5 takes it comes from `u_w`.
+        let mut j = layout(
+            vec![
+                col("id", "int", "int", None),
+                col("v", "varchar", "varchar(10)", Some("utf8mb4")),
+                col("w", "varchar", "varchar(10)", Some("utf8mb4")),
+                col("_lv_a1_pk0", "int", "int", None),
+            ],
+            3,
+            vec![0],
+            false,
+        );
+        j.hidden = vec![];
+        j.lineage = vec![vec![3]];
+        j.identity = vec![0, 3];
+        let rr = |id: i64, v: &str, w: &str, a: Option<i64>| {
+            vec![
+                Value::Int(id),
+                Value::Bytes(v.as_bytes().to_vec()),
+                Value::Bytes(w.as_bytes().to_vec()),
+                a.map(Value::Int).unwrap_or(Value::NULL),
+            ]
+        };
+        let key = |id: i64, a: Option<i64>| -> Key {
+            Box::new([Datum::Int(id), a.map(Datum::Int).unwrap_or(Datum::Null)])
+        };
+        let run_j = |decl: Vec<UniqueCols>, old: Vec<Vec<Value>>, new: Vec<Vec<Value>>| {
+            let mut j = j.clone();
+            j.declared_unique = decl;
+            diff(&j, old, &prepare(&j, new))
+        };
+        let u_v = uniques(&[("u_v", &[1][..])]);
+        let u_w = uniques(&[("u_w", &[2][..])]);
+        let both_vw = uniques(&[("u_v", &[1][..]), ("u_w", &[2][..])]);
+        let old = vec![rr(1, "c", "x", Some(10)), rr(5, "d", "z", Some(50))];
+        let new = vec![rr(1, "c", "y", None), rr(5, "d", "x", Some(50))];
+        let moved = Move {
+            from: key(1, Some(10)),
+            row: rr(1, "c", "y", None),
+        };
+        let d = run_j(both_vw, old.clone(), new.clone());
+        assert_eq!(
+            d.moves,
+            vec![moved.clone()],
+            "paired on `u_v`, ordered by the edge `u_w` adds"
+        );
+        assert!(
+            d.inserts.is_empty() && d.inserts_new.is_empty() && d.delete_vanished.is_empty(),
+            "the unit keeps its row: one UPDATE, no INSERT and no delete"
+        );
+        assert_eq!(d.later.len(), 1);
+        assert_eq!(d.later[0].inserts, vec![rr(5, "d", "x", Some(50))]);
+        assert!(d.cycle.is_none());
+        // `u_v` alone: the same move, and nothing waits — on that index no value changes holder.
+        let d = run_j(u_v, old.clone(), new.clone());
+        assert_eq!(d.moves, vec![moved]);
+        assert_eq!(d.inserts, vec![rr(5, "d", "x", Some(50))]);
+        assert!(d.later.is_empty() && d.cycle.is_none(), "{:?}", d.later);
+        // `u_w` alone: no index holds a value the row keeps, so it is not a move at all — its unit
+        // is an INSERT and a vanished DELETE — and the 'x' that delete frees still runs before
+        // row 5 takes it.
+        let d = run_j(u_w, old, new);
+        assert!(d.moves.is_empty());
+        assert_eq!(d.inserts_new, vec![rr(1, "c", "y", None)]);
+        assert_eq!(d.delete_vanished, vec![key(1, Some(10))]);
+        assert_eq!(d.later.len(), 1);
+        assert_eq!(d.later[0].inserts, vec![rr(5, "d", "x", Some(50))]);
+        assert!(d.cycle.is_none());
+    }
+
+    /// #652 r4 (guard R4) — a UNIQUE column that is nullable. [`order::value`] answers `None` for
+    /// a value with a NULL in it: a NULL never conflicts in a unique index, so it orders nothing,
+    /// in either direction. A view keyed by `id` with `UNIQUE (code)` over a nullable column:
+    /// (a) the same two rows that exchange a value exchange it with NULL: one write is ordered and
+    ///     no cycle is named, where a value that counted would make the exchange a swap;
+    /// (b) the same column with a real value moving between two rows IS ordered, so what stands
+    ///     between (a) and (b) is the NULL and nothing else;
+    /// (c) a NULL in one component of a composite `UNIQUE (code, n)` is as good as no value at all:
+    ///     the two rows that exchange ('k', 1) with ('k', NULL) name no cycle, and only the value
+    ///     that really changes holder is ordered;
+    /// (d) a keyless row whose unique value goes to NULL is still moved in place (#399's one
+    ///     statement per changed row) and still orders nothing.
+    #[test]
+    fn a_declared_unique_orders_nothing_a_null_holds() {
+        let mut l = layout(
+            vec![
+                col("id", "int", "int", None),
+                col("code", "varchar", "varchar(10)", Some("utf8mb4")),
+                col("n", "int", "int", None),
+            ],
+            3,
+            vec![0],
+            true,
+        );
+        l.identity = vec![0];
+        let mut u = l.clone();
+        u.declared_unique = unique("u_code", &[1]);
+        let row = |id: i64, code: Option<&str>, n: Option<i64>| {
+            vec![
+                Value::Int(id),
+                code.map_or(Value::NULL, |c| Value::Bytes(c.as_bytes().to_vec())),
+                n.map(Value::Int).unwrap_or(Value::NULL),
+            ]
+        };
+        let run =
+            |l: &Layout, old: Vec<Vec<Value>>, new: Vec<Vec<Value>>| diff(l, old, &prepare(l, new));
+        // (b) 11 gives up 'k' and 10 takes it, against the key order: 10 waits for a group of its
+        // own. The only difference from (a) is that both values are non-NULL.
+        let d = run(
+            &u,
+            vec![row(10, Some("j"), Some(1)), row(11, Some("k"), Some(2))],
+            vec![row(10, Some("k"), Some(1)), row(11, Some("k2"), Some(2))],
+        );
+        assert_eq!(d.inserts, vec![row(11, Some("k2"), Some(2))]);
+        assert_eq!(d.later.len(), 1, "a real value changes holder");
+        assert_eq!(d.later[0].inserts, vec![row(10, Some("k"), Some(1))]);
+        assert!(d.cycle.is_none());
+        // (a) 11 gives up 'k' to NULL and 10 takes it from NULL: the freed value is still a value,
+        // so the one edge stands; the NULL half of the exchange is nothing, so this is no cycle.
+        let d = run(
+            &u,
+            vec![row(10, None, Some(1)), row(11, Some("k"), Some(2))],
+            vec![row(10, Some("k"), Some(1)), row(11, None, Some(2))],
+        );
+        assert_eq!(d.inserts, vec![row(11, None, Some(2))]);
+        assert_eq!(d.later.len(), 1, "the non-NULL half is still ordered");
+        assert_eq!(d.later[0].inserts, vec![row(10, Some("k"), Some(1))]);
+        assert!(
+            d.cycle.is_none(),
+            "a NULL is no value to take or to free: {:?}",
+            d.cycle
+        );
+        // (c) the same exchange over `UNIQUE (code, n)`: ('k', 1) with ('k', NULL). A NULL in one
+        // component makes the whole value nothing to compare, so the row that goes to
+        // ('k', NULL) frees no second value and the rows are no swap — while the value that does
+        // change holder, ('k', 1), is still ordered.
+        let mut c = l.clone();
+        c.declared_unique = unique("u_code_n", &[1, 2]);
+        let d = run(
+            &c,
+            vec![row(10, Some("k"), None), row(11, Some("k"), Some(1))],
+            vec![row(10, Some("k"), Some(1)), row(11, Some("k"), None)],
+        );
+        assert!(
+            d.cycle.is_none(),
+            "('k', NULL) is no value, so the exchange is no swap: {:?}",
+            d.cycle
+        );
+        assert_eq!(d.inserts, vec![row(11, Some("k"), None)]);
+        assert_eq!(
+            d.later.len(),
+            1,
+            "('k', 1) still changes holder: {:?}",
+            d.later
+        );
+        assert_eq!(d.later[0].inserts, vec![row(10, Some("k"), Some(1))]);
+        // (d) a keyless chunk (#399): unit 1's row loses its unique value to NULL. No value is
+        // handed to anyone, and the changed row is still the one in-place UPDATE of #650.
+        let mut k = layout(
+            vec![
+                col("id", "int", "int", None),
+                col("code", "varchar", "varchar(10)", Some("utf8mb4")),
+                col("part", "int", "int", None),
+                col("note", "varchar", "varchar(10)", Some("utf8mb4")),
+            ],
+            4,
+            vec![0],
+            false,
+        );
+        k.identity = vec![];
+        k.declared_unique = unique("u_code_part", &[1, 2]);
+        let r = |id: i64, code: Option<&str>, part: i64, note: &str| {
+            vec![
+                Value::Int(id),
+                code.map_or(Value::NULL, |c| Value::Bytes(c.as_bytes().to_vec())),
+                Value::Int(part),
+                Value::Bytes(note.as_bytes().to_vec()),
+            ]
+        };
+        let old = r(1, Some("c1"), 1, "n10");
+        let new = r(1, None, 1, "n11");
+        let d = run(&k, vec![old.clone()], vec![new.clone()]);
+        assert!(d.by_unit);
+        assert_eq!(
+            d.moves,
+            vec![Move {
+                from: to_datums(&k, &old).into_boxed_slice(),
+                row: new,
+            }],
+            "the row whose value goes to NULL moves in place, one statement"
+        );
+        assert!(d.inserts.is_empty() && d.delete_rows.is_empty());
+        assert!(
+            d.later.is_empty() && d.cycle.is_none(),
+            "the NULL holds nothing"
+        );
+    }
+
+    /// #652 r4 (guard R4) — a UNIQUE the plan does not fold. [`order::fold`] lowercases and trims
+    /// the bytes of a text column with a case-insensitive collation and leaves anything else as it
+    /// is, so:
+    /// (a) `UNIQUE (n, ts)` over an INT and a TIMESTAMP compares its values as they are: a value
+    ///     that changes rows is ordered, and two TIMESTAMPs that differ by one microsecond are
+    ///     two values, not one rounded spelling;
+    /// (b) `UNIQUE (a)` on a `_ci` column sees one value where the same exchange on a `_bin`
+    ///     column sees two — and there the exchange IS the swap the `_ci` column never is;
+    /// (c) trailing spaces are trimmed, so 'k ' and 'k' are the same value a row must not take
+    ///     before the other row has given it up.
+    #[test]
+    fn a_declared_unique_compares_a_non_text_unique_as_is() {
+        let keyed = |cols: Vec<MvCol>, decl: Vec<UniqueCols>| {
+            let n = cols.len();
+            let mut l = layout(cols, n, vec![0], true);
+            l.identity = vec![0];
+            l.declared_unique = decl;
+            l
+        };
+        let run =
+            |l: &Layout, old: Vec<Vec<Value>>, new: Vec<Vec<Value>>| diff(l, old, &prepare(l, new));
+        // (a) 11 keeps its `n` and moves its TIMESTAMP by one microsecond; 10 takes the value 11
+        // left. A fold that lost the fraction would see one value and order nothing.
+        let ts = |us: u32| Value::Date(2026, 1, 2, 3, 4, 5, us);
+        let row = |id: i64, n: i64, us: u32| vec![Value::Int(id), Value::Int(n), ts(us)];
+        let l = keyed(
+            vec![
+                col("id", "int", "int", None),
+                col("n", "int", "int", None),
+                col("ts", "timestamp", "timestamp(6)", None),
+            ],
+            unique("u_n_ts", &[1, 2]),
+        );
+        let d = run(
+            &l,
+            vec![row(10, 1, 0), row(11, 2, 100)],
+            vec![row(10, 2, 100), row(11, 2, 101)],
+        );
+        assert_eq!(d.inserts, vec![row(11, 2, 101)]);
+        assert_eq!(
+            d.later.len(),
+            1,
+            "one microsecond apart is a value given up and a value taken"
+        );
+        assert_eq!(d.later[0].inserts, vec![row(10, 2, 100)]);
+        assert!(d.cycle.is_none());
+        // (b) two rows exchanging 'new' and 'NEW'...
+        let swap = |collation: Option<&str>| {
+            let mut tag = col("a", "varchar", "varchar(10)", Some("latin1"));
+            tag.collation = collation.map(Into::into);
+            let l = keyed(
+                vec![col("id", "int", "int", None), tag],
+                unique("u_tag", &[1]),
+            );
+            run(
+                &l,
+                vec![
+                    vec![Value::Int(10), Value::Bytes(b"new".to_vec())],
+                    vec![Value::Int(11), Value::Bytes(b"NEW".to_vec())],
+                ],
+                vec![
+                    vec![Value::Int(10), Value::Bytes(b"NEW".to_vec())],
+                    vec![Value::Int(11), Value::Bytes(b"new".to_vec())],
+                ],
+            )
+        };
+        // ... on a case-insensitive column: one value, so no write waits and no cycle is named.
+        let d = swap(None);
+        assert!(
+            d.cycle.is_none() && d.later.is_empty(),
+            "one value to a `_ci` collation: {:?} {:?}",
+            d.cycle,
+            d.later
+        );
+        assert_eq!(d.inserts.len(), 2);
+        // ... on a case-sensitive one: two values, so the exchange is a swap the plan names.
+        let d = swap(Some("latin1_bin"));
+        let c = d
+            .cycle
+            .as_ref()
+            .expect("a `_bin` collation compares bytes: 'new' and 'NEW' are two values")
+            .0
+            .clone();
+        for w in [
+            "rows (10) and (11) swap",
+            "`u_tag`",
+            "row (10) takes ('NEW'), which row (11) still holds",
+            "row (11) takes ('new'), which row (10) still holds",
+        ] {
+            assert!(c.contains(w), "{w:?} not in {c}");
+        }
+        // (c) 'k ' freed by 11 is the value 10 takes: the same value to a collation that trims.
+        let l = keyed(
+            vec![
+                col("id", "int", "int", None),
+                col("a", "varchar", "varchar(10)", Some("utf8mb4")),
+            ],
+            unique("u_a", &[1]),
+        );
+        let a = |id: i64, v: &str| vec![Value::Int(id), Value::Bytes(v.as_bytes().to_vec())];
+        let d = run(
+            &l,
+            vec![a(10, "j"), a(11, "k ")],
+            vec![a(10, "k"), a(11, "k2")],
+        );
+        assert_eq!(d.inserts, vec![a(11, "k2")]);
+        assert_eq!(d.later.len(), 1, "trailing spaces are trimmed");
+        assert_eq!(d.later[0].inserts, vec![a(10, "k")]);
+        assert!(d.cycle.is_none());
+    }
+
+    /// #652 r4 (guard R4) — the WHERE of a keyless move for the value shapes a declared UNIQUE can
+    /// sit on. A keyless row has no row key, so [`move_rows_exact`] finds the row to rewrite with
+    /// the unit filter ANDed with [`exact_conj`]'s byte-exact match of the whole old row: a NULL
+    /// component is the `(col) IS NULL` of the null-key form (a NULL bound through `<=> ?` matches
+    /// nothing, and the row would stay while its new copy is inserted next to it), a JSON column
+    /// compares as a JSON value (`<=> CAST(? AS JSON)`, the parameter is the canonical text), a
+    /// TIMESTAMP of a local-time session keeps the hour widening, and every other column the
+    /// null-safe `<=> ?`. Driven from a real diff's move, so the clause is the one the writer
+    /// renders for a row of a view that declares `UNIQUE (code, part)`.
+    #[test]
+    fn a_keyless_move_matches_a_null_and_a_json_row() {
+        let mut l = layout(
+            vec![
+                col("id", "int", "int", None),
+                col("code", "varchar", "varchar(16)", Some("utf8mb4")),
+                col("part", "int", "int", None),
+                col("note", "varchar", "varchar(16)", Some("utf8mb4")),
+                col("meta", "json", "json", None),
+                col("ts", "timestamp", "timestamp(6)", None),
+            ],
+            6,
+            vec![0],
+            false,
+        );
+        l.identity = vec![];
+        l.declared_unique = unique("u_code_part", &[1, 2]);
+        let row = |note: Option<&str>| {
+            vec![
+                Value::Int(1),
+                Value::Bytes(b"c1".to_vec()),
+                Value::Int(1),
+                note.map_or(Value::NULL, |n| Value::Bytes(n.as_bytes().to_vec())),
+                Value::Bytes(br#"{"a":1,"b":[2,3]}"#.to_vec()),
+                Value::Date(2026, 1, 2, 3, 4, 5, 6),
+            ]
+        };
+        let (old, new) = (row(None), row(Some("n10")));
+        let d = diff(&l, vec![old.clone()], &prepare(&l, vec![new.clone()]));
+        assert_eq!(
+            d.moves,
+            vec![Move {
+                from: to_datums(&l, &old).into_boxed_slice(),
+                row: new,
+            }],
+            "the joined columns changed, the unique value did not: one move"
+        );
+        // The statement's two halves, as `move_rows_exact` composes them.
+        let unit: Key = l
+            .unit_pos
+            .iter()
+            .map(|&p| d.moves[0].from[p].clone())
+            .collect();
+        let (assist, up) =
+            UnitChunk::Keys(vec![unit]).filter_typed(&l.unit_cols(), &l.unit_kinds());
+        assert_eq!(assist, "(`id`) IN (?)", "the unit index of #331");
+        assert_eq!(up, vec![Value::Int(1)]);
+        let all: Vec<usize> = (0..l.cols.len()).collect();
+        let (e, p) = exact_conj(&l, &all, &d.moves[0].from);
+        assert!(
+            e.contains("(`note`) IS NULL"),
+            "a NULL is no parameter: {e}"
+        );
+        assert!(
+            !e.contains("(`note`) <=> ?"),
+            "never a NULL bound into the match: {e}"
+        );
+        assert!(
+            e.contains(r#"(`meta` <=> CAST(? AS JSON))"#),
+            "a JSON column compares as JSON: {e}"
+        );
+        assert!(
+            e.contains("(`id` <=> ?)") && e.contains("(`part` <=> ?)"),
+            "the rest null-safe: {e}"
+        );
+        assert!(
+            e.contains("(`ts` BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR AND CAST(`ts` AS DATETIME(6)) = ?)"),
+            "the session's hour widening: {e}"
+        );
+        // One parameter per value — three for the widened TIMESTAMP — and no parameter for the NULL.
+        assert_eq!(p.len(), 7, "{p:?}");
+        assert_eq!(p[3], Value::Bytes(br#"{"a":1,"b":[2,3]}"#.to_vec()));
+        assert_eq!(p[4], Value::Date(2026, 1, 2, 3, 4, 5, 6));
     }
 
     /// A keyless diff (#399) is a multiset per unit: rows both sides hold in equal copies are

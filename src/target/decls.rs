@@ -2280,6 +2280,51 @@ mod tests {
         }
     }
 
+    /// #652 r4 (guard R4): the write order of #650 keeps free the values of EVERY declared UNIQUE,
+    /// so [`unique_cols`] must hand it every one. Two `UNIQUE` statements of one view resolve to two
+    /// column sets, in the order the statements come and case-insensitively like the server matches
+    /// them; a plain and a `FULLTEXT` index stay out, a name written twice resolves once, and a
+    /// declaration over a column the view does not project resolves to nothing (that one is refused
+    /// where it would be built, so the write order never has to keep it free).
+    #[test]
+    fn unique_cols_resolves_every_declared_unique() {
+        let l = layout(&[
+            col("id", "bigint"),
+            col("code", "varchar(16)"),
+            col("part", "int"),
+            col("note", "varchar(32)"),
+        ]);
+        let u = |name: &str, cols: &[&str]| IndexDecl {
+            unique: true,
+            ..decl(name, cols)
+        };
+        let got = unique_cols(
+            &[
+                u("u_code", &["code"]),
+                u("u_code_part", &["PART", "note"]),
+                decl("i_note", &["note"]),
+                ft_decl("ft_note", &["note"]),
+                u("U_CODE", &["code", "note"]),
+                u("u_hidden", &["id", "_lv_u0"]),
+            ],
+            &l,
+        );
+        assert_eq!(
+            got,
+            vec![
+                crate::mv::UniqueCols {
+                    name: "u_code".into(),
+                    pos: vec![1],
+                },
+                crate::mv::UniqueCols {
+                    name: "u_code_part".into(),
+                    pos: vec![2, 3],
+                },
+            ],
+            "both UNIQUEs, each resolved once, in the order the statements came"
+        );
+    }
+
     /// One declared index in the shape the renderers take (`parts` as `fit_key` renders it).
     fn wanted(name: &str, unique: bool, fulltext: bool) -> Wanted {
         Wanted {

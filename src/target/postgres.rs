@@ -3216,6 +3216,69 @@ mod tests {
         assert_eq!(bound.len(), 7, "one parameter per value and column, once");
     }
 
+    /// The keyless move of #650 finds the row to rewrite the way [`delete_rows_exact`] finds a
+    /// surplus copy: the unit filter ANDed with the whole-row match, one `$n` per value, numbered
+    /// after the first filter. For the shapes a declared UNIQUE can sit on: a NULL component is the
+    /// `IS NULL` literal (a NULL bound as a parameter matches nothing, and the old row would stay
+    /// while its new copy is inserted beside it), and a jsonb column compares to an untyped
+    /// parameter by jsonb equality — the `CAST(? AS JSON)` the MySQL family's session needs has no
+    /// place here.
+    #[test]
+    fn a_keyless_move_matches_a_null_and_a_json_row() {
+        let unit = col("_lv_u0", "bigint", "bigint");
+        let code = col("code", "varchar", "varchar(16)");
+        let part = col("part", "int", "int");
+        let note = col("note", "text", "text");
+        let meta = col("meta", "json", "json");
+        let unit_cols: Vec<String> = vec!["\"_lv_u0\"".into()];
+        let (assist, mut bound) = filter_bind(
+            &UnitChunk::Keys(vec![vec![Datum::Int(1)].into_boxed_slice()]),
+            &unit_cols,
+            &[],
+            &[&unit],
+            1,
+        );
+        assert_eq!(assist, "((\"_lv_u0\") = $1)", "the unit filter of #331");
+        let all_cols: Vec<String> = ["\"code\"", "\"part\"", "\"note\"", "\"meta\""]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        let types: Vec<&MvCol> = vec![&code, &part, &note, &meta];
+        let (e, ep) = filter_bind(
+            &UnitChunk::Keys(vec![vec![
+                Datum::Bytes(b"c1".to_vec()),
+                Datum::Int(1),
+                Datum::Null,
+                Datum::Bytes(br#"{"a":1,"b":[2,3]}"#.to_vec()),
+            ]
+            .into_boxed_slice()]),
+            &all_cols,
+            &[],
+            &types,
+            bound.len() + 1,
+        );
+        assert_eq!(
+            e,
+            "((\"code\") = $2 AND (\"part\") = $3 AND (\"note\") IS NULL AND (\"meta\") = $4)"
+        );
+        assert_eq!(
+            ep,
+            vec![
+                Some("c1".into()),
+                Some("1".into()),
+                Some(r#"{"a":1,"b":[2,3]}"#.into())
+            ],
+            "one parameter per value, none for the NULL"
+        );
+        bound.extend(ep);
+        assert_eq!(
+            bound.len(),
+            4,
+            "the whole-row match numbers after the unit filter, once"
+        );
+        assert!(!e.contains("CAST("), "jsonb compares untyped: {e}");
+    }
+
     #[test]
     fn fence_statement_forms() {
         // T5.2: the fence sends the MySQL pair in PG dress — terminate on a fresh
