@@ -3429,24 +3429,26 @@ fn idx_fulltext_wide_builds_and_its_own_rules_refuse() {
                 "FT-648 (c): MATCH … AGAINST over the indexed columns must find the one row that \
                  holds the token; it found {ids:?}"
             );
-            let plan = rows(
+            // The plan the SERVER made for that search: it must name `ft_wide` as the index it
+            // chose. Read through the harness's reader, which knows both of the family's JSON plan
+            // shapes — the 8.x/MariaDB `"key"` and the `"index_name"` of MySQL 9.x's version-2
+            // output (`explain_json_format_version` 2) — so the claim is the same one on every
+            // flavor, and a plan that names no index at all can never read as a choice.
+            let plan = explain_plan(
                 &mut sc,
                 &format!(
-                    "EXPLAIN FORMAT=JSON SELECT id FROM doc_search WHERE MATCH({}) AGAINST \
-                     ('ftsneedle' IN NATURAL LANGUAGE MODE)",
+                    "SELECT id FROM doc_search WHERE MATCH({}) AGAINST ('ftsneedle' IN NATURAL \
+                     LANGUAGE MODE)",
                     FT_WIDE_COLS.join(", ")
                 ),
             )
-            .await?
-            .into_iter()
-            .flat_map(|r| r.into_iter().flatten())
-            .collect::<String>()
-            .to_ascii_lowercase()
-            .replace(' ', "");
+            .await?;
             ensure!(
-                plan.contains("\"key\":\"ft_wide\""),
+                plan.chose("ft_wide"),
                 "FT-648 (c): EXPLAIN must show the server choosing the FULLTEXT key `ft_wide` for \
-                 MATCH … AGAINST; it says {plan}"
+                 MATCH … AGAINST; its plan names {:?} in:\n{}",
+                plan.keys,
+                plan.text
             );
             // The view still maintains its rows with the index on the table.
             verify(
