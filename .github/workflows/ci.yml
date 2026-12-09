@@ -3226,6 +3226,40 @@ jobs:
           else
             pgtarget pg19 35437  # fast tier: the newest GA major
           fi
+      # lazyview's own metadata tables on PostgreSQL (src/meta/postgres.rs, PR #667): its DDL,
+      # its translated migration list, its name index, its convenience view and its position
+      # column, proven against the servers that have to run them. One leg per major, the same
+      # ports the target legs above use -- pg16 included, because these are ordinary tables, not
+      # a replication slot, so the source floor that keeps pg16 out of the SOURCE legs does not
+      # apply here. LAZYVIEW_TEST_REQUIRE_PG=1 plus the require-by-name gate below mean a major
+      # that is not up cannot leave this step green, and the suite's own no-DDL and no-privilege
+      # proofs (its step 4) run on every one of them.
+      - name: postgres metadata DDL tests (pg16 + pg17 + pg18 + pg19, blocking)
+        env:
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          # No pgsrc_meta_ddl_ test may report SKIP here (the rule the targets_pg_ legs use).
+          LAZYVIEW_TEST_STRICT: "pgsrc_meta_ddl_"
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          pgmeta() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pg-meta-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_meta_ddl -- \
+              --test-threads=1 --color never pgsrc_meta_ddl_ 2>&1 \
+              | tee "$log"
+            grep -q "^test pgsrc_meta_ddl_full_schema_migrations_and_position_converge \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_meta_ddl_full_schema_migrations_and_position_converge did not run and pass"; exit 1; }
+          }
+          if [ "$FULL" = true ]; then
+            pgmeta pg16 35432
+            pgmeta pg17 35433
+            pgmeta pg18 35434
+            pgmeta pg19 35437
+          else
+            pgmeta pg19 35437  # fast tier: the newest GA major
+          fi
       # The chaos_tgt_pg_ scenarios of #242 for real, where the PostgreSQL target actually is: the
       # same faults the matrix jobs arm against their own server, here against pg16 through the
       # toxiproxy daemon started above (the harness proxies pg16:5432 inside the compose network).

@@ -146,6 +146,17 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 # sides from the map. (No apostrophe anywhere in these blocks: they sit inside a single-quoted
 # assignment, so one would end the string and break the script.)
 tests/pgsrc_slot.rs                      base lts pgsrc
+# the metadata DDL of src/meta/postgres.rs (PR #667 r2): its one test applies the full DDL, every
+# migration and the saved position against a real PostgreSQL server, so it is a `pg` leg of the
+# step "postgres metadata DDL tests" of integration-pg -- one leg per major the job boots (pg16 to
+# pg19), with the same require-by-name gate the targets_pg_ legs use. The tables are ordinary
+# tables, not a replication slot, so the source floor does not apply and pg16 is a leg like any
+# other. A group cell has no PostgreSQL target of its own to name, so there the test would only
+# print a SKIP for the guard of #285 to turn red: as a leg of `pg` alone it lands in the --skip
+# list of the cells instead. Rule 2 fails when the legs run where this rule does not route, and
+# rule 7 pins both sides from the map. (No apostrophe: this block sits inside a single-quoted
+# assignment.)
+tests/pgsrc_meta_ddl.rs                  base lts pg
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 tests/*                                  base lts slow
@@ -165,6 +176,14 @@ src/binlog*                              base groups chaos cluster soak pg
 src/source/*                             base groups chaos cluster soak pg
 src/fence*                               base groups chaos cluster soak pg
 src/meta.rs                              base groups chaos2 cluster soak pg
+# the metadata DDL of the PostgreSQL family (PR #667): the tables, the translated migration list,
+# the name index, the convenience view and the position column of the lazyview schema, all of them
+# PostgreSQL-only -- no MySQL flavor can reach this code (the family that decides is the one of the
+# META connection, and the engine reaches the PostgreSQL arm only from S5d-2), so it names no cell:
+# the lib tests are base, and the server that has to run the DDL is the one integration-pg boots
+# for the suite tests/pgsrc_meta_ddl.rs, whose legs name the same unit (rules 2 and 7 pin both
+# sides of that).
+src/meta/postgres.rs                     base lts pg
 # SQL shaping: plans, lookups, writes, cascades, catalog, DDL (optimizer-sensitive: every flavor;
 # #410 failed on mysql80/mysql84/percona84 only)
 src/analyze*                             base groups pg
@@ -322,6 +341,7 @@ pgsrc_transport     pgsrc_transport_streams_a_commit_and_acks_it_to_the_server  
 pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
 pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
+pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster
