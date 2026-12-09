@@ -155,10 +155,6 @@ impl Lookback {
         self.held.is_empty()
     }
 
-    pub fn clear(&mut self) {
-        self.held.clear();
-    }
-
     /// Adds `other`'s entries (a new target joined the live version).
     pub fn extend(&mut self, other: Lookback) {
         self.held.extend(other.held);

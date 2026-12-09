@@ -34,7 +34,7 @@ const GET_LOCK_NOW: &str = "SELECT GET_LOCK(?, 0)";
 /// The keepalive one beat sends: the server counts it as activity on the session, which is what
 /// keeps the lease from running out. `DO` is the cheapest statement that needs no result set.
 const BEAT_PROBE: &str = "DO 1";
-/// Whether this very session still holds the lock (the check [`verify`] makes).
+/// Whether this very session still holds the lock (the check [`MysqlLock::beat`] makes).
 const LOCK_OWNED: &str = "SELECT IS_USED_LOCK(?) = CONNECTION_ID()";
 
 /// Takes the leadership lock on a PostgreSQL session without waiting for it (`true` = this session
@@ -642,7 +642,7 @@ impl<F: FencingRow> LockSession<PgAdvisory<F>> {
 /// by its own task, so a loop busy longer than the lease is not mistaken for a dead instance, and
 /// a node that really is gone stops holding the lock when the server waits out the lease.
 ///
-/// Taking the lock is [`acquire`]'s body on this session ([`LockSession::open`]), keeping it is
+/// Taking the lock is [`acquire_with_setup`] on this session ([`LockSession::open`]), keeping it is
 /// [`LockSession::beat`], losing it and getting it back is [`LockSession::rejoin`]. The engine
 /// owns the task that beats it: one tiny query per instance per `heartbeat`, never per binlog
 /// event, and no work added to the event loop.
@@ -657,8 +657,7 @@ pub struct LockSession<B: LockBackend = MysqlLock> {
 
 impl LockSession<MysqlLock> {
     /// Opens the instance's lock session on `opts` and waits (as hot standby) until this process
-    /// holds the lock, then bumps the fencing epoch — `acquire`'s body on the leased session, so
-    /// a takeover behaves as it does today. `Ok(None)` when shutdown was requested while waiting;
+    /// holds the lock, then bumps the fencing epoch ([`acquire_with_setup`] on the leased session). `Ok(None)` when shutdown was requested while waiting;
     /// a database that is away for a while is not a reason to exit.
     pub async fn open(
         opts: Opts,
@@ -734,12 +733,6 @@ impl<B: LockBackend> LockSession<B> {
         Ok(())
     }
 
-    /// The session the lock lives on, for the statements a backend does not run itself; None
-    /// after a failed beat, until [`LockSession::rejoin`].
-    pub fn session_mut(&mut self) -> Option<&mut B::Session> {
-        self.session.as_mut()
-    }
-
     /// A session that already holds the lock, on any backend: what `open` and
     /// `open_control_store` return once they have taken it, for the engine's lock-task tests to
     /// drive through the beat task with a scripted backend (#444).
@@ -760,24 +753,10 @@ impl<B: LockBackend> LockSession<B> {
 }
 
 /// Blocks (as hot standby) until this process holds the lock, then bumps the fencing epoch.
-/// `Ok(None)` when shutdown was requested while waiting. A connection lost while standing by
-/// is re-opened (`opts`): the database being away for a while is not a reason to exit.
-pub async fn acquire(
-    conn: &mut Conn,
-    opts: &Opts,
-    schema: &str,
-    instance_id: &str,
-    metrics: &Metrics,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Result<Option<Leadership>> {
-    acquire_with_setup(conn, opts, schema, instance_id, metrics, shutdown, &[]).await
-}
-
-/// `acquire`'s body, with the session statements `setup` run on every connection it opens:
-/// [`LockSession`] passes the one that gives the lock its lease (so a connection opened after a
-/// blip has the same lease as the one it replaces), `acquire` passes nothing — the leadership
-/// lock still rides the metadata connection there, which every other metadata write shares, so
-/// the server's default `wait_timeout` stays on it.
+/// `Ok(None)` when shutdown was requested while waiting. A connection lost while standing by is
+/// re-opened (`opts`) with the session statements `setup` — the lease [`LockSession::open`] gives
+/// the lock, so a connection opened after a blip has the same lease as the one it replaces: the
+/// database being away for a while is not a reason to exit.
 async fn acquire_with_setup(
     conn: &mut Conn,
     opts: &Opts,
@@ -1011,19 +990,6 @@ pub async fn reacquire(
     Ok(())
 }
 
-/// Fails if this connection no longer holds the lock (e.g. it was killed and re-established).
-/// The leadership lock's own beat makes the same check ([`MysqlLock::beat`]), on its own session.
-pub async fn verify(conn: &mut Conn, l: &Leadership) -> Result<()> {
-    let ok: Option<Option<i64>> = conn.exec_first(LOCK_OWNED, (&l.lock_name,)).await?;
-    if ok.flatten() != Some(1) {
-        bail!(
-            "lost leadership lock `{}`; another instance may be active",
-            l.lock_name
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,7 +1104,7 @@ mod tests {
     }
 
     /// What the MySQL session says to hold the lock, to keep it, and to check it is still ours
-    /// (the same statement `verify` makes): no waits, no reads, nothing that grows with the work.
+    /// (the statement the beat makes): no waits, no reads, nothing that grows with the work.
     #[test]
     fn lock_session_statement_shapes() {
         assert_eq!(GET_LOCK_NOW, "SELECT GET_LOCK(?, 0)");
@@ -1159,7 +1125,7 @@ mod tests {
             b.lease_statements(),
             ["SET SESSION wait_timeout = 20".to_string()]
         );
-        // The lock name is the one `acquire` takes: schema + instance, hashed.
+        // The lock name is the one `acquire_with_setup` takes: schema + instance, hashed.
         assert_eq!(b.name, lock_name("testdb", "default"));
     }
 

@@ -1289,46 +1289,6 @@ pub(crate) fn partial_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String, S
         .collect()
 }
 
-// --- Statements of the source, which is always MySQL-family ([`Kind`]): `crate::mv` names no
-// family for them, so the family is chosen here, once (T3 closes S4's staged wrappers).
-
-/// The statements that give a source pool connection the service's session settings (the dialect
-/// renders them: [`crate::dialect::mysql::session_setup]).
-pub(crate) fn source_session_setup(sql_mode: &str, lock_wait_s: u64) -> [String; 3] {
-    crate::dialect::mysql::session_setup(sql_mode, lock_wait_s)
-}
-
-/// Applies the session settings of a source connection to a fresh direct connection.
-pub(crate) async fn init_source_session(
-    conn: &mut mysql_async::Conn,
-    lock_wait_s: u64,
-) -> Result<()> {
-    mysql::init_session(conn, lock_wait_s, &Metrics::default()).await
-}
-
-/// `mode` without the flags that reject values the source holds and the flags that change how SQL
-/// text is parsed (the dialect renders it: [`crate::dialect::mysql::permissive_sql_mode]).
-pub(crate) fn permissive_sql_mode(mode: &str) -> String {
-    crate::dialect::mysql::permissive_sql_mode(mode)
-}
-
-/// Session time zone in which TIMESTAMPs are written (a MySQL-family session, which is what a
-/// source always is).
-pub(crate) use mysql::UTC_SESSION;
-
-/// [`WriteOpts`] of a server reporting `version` and `max_packet`: the MySQL module is kind-aware
-/// and decides the upsert form of both families (`postgres::PgConn::write_opts` is the PostgreSQL
-/// connection's own path).
-pub(crate) fn for_server(
-    kind: Kind,
-    version: &str,
-    max_packet: u64,
-    batch_rows: usize,
-    batch_bytes: usize,
-) -> WriteOpts {
-    mysql::for_server(kind, version, max_packet, batch_rows, batch_bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
