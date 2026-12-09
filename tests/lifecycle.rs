@@ -2833,23 +2833,37 @@ fn lifecycle_state_refuses_a_record_the_column_cannot_hold() {
         let reason = "the table's metadata lock was held by a long query; tried again after the \
                       backoff"
             .repeat(16);
-        let mut list: Vec<FailedIndex> = Vec::new();
-        while lazyview::meta::render_failed_indexes(&list)
-            .map(|t| t.len())
-            .unwrap_or(0)
-            <= lazyview::meta::MAX_INDEX_LIST_BYTES + 1024 * 1024
-        {
-            let i = list.len();
-            list.push(FailedIndex {
-                target: "source".into(),
-                index: format!("idx_{i}"),
-                fingerprint: format!("{i:016x}"),
-                reason: reason.clone(),
-                since_unix: 1_700_000_000 + i as u64,
-            });
-        }
-        let wanted = lazyview::meta::render_failed_indexes(&list)
+        let record = |i: usize| FailedIndex {
+            target: "source".into(),
+            index: format!("idx_{i}"),
+            fingerprint: format!("{i:016x}"),
+            reason: reason.clone(),
+            since_unix: 1_700_000_000 + i as u64,
+        };
+        // How many records pass the wall is arithmetic, not a search: every record has the same
+        // shape, so one whole render — the engine's own, the same one the value that reaches the
+        // server goes through — measures a record's JSON, and the count is the target size over
+        // it. The case first grew the list by re-rendering the WHOLE list per pushed record:
+        // thousands of renders of a multi-megabyte array, gigabytes of JSON under the debug
+        // profile CI's `cargo test` builds, and that alone crossed the 900 s the harness grants
+        // one scenario on the slower shards (the mysql80/mysql97 red on #556 — the servers were
+        // idle, the test process was the one burning the wall). The tail loop still walks to the
+        // same wall the old `while` did, the list ends the same length, and `wanted` is still the
+        // engine's render of that list, proven over the bound by the `ensure!` below.
+        let target = lazyview::meta::MAX_INDEX_LIST_BYTES + 1024 * 1024;
+        let per = lazyview::meta::render_failed_indexes(std::slice::from_ref(&record(0)))
+            .context("a single record renders nothing")?
+            .len()
+            + 1; // the comma between two array entries
+        let mut list: Vec<FailedIndex> = (0..target / per).map(record).collect();
+        let mut wanted = lazyview::meta::render_failed_indexes(&list)
             .context("a non-empty list renders nothing")?;
+        while wanted.len() <= target {
+            let i = list.len();
+            list.push(record(i));
+            wanted = lazyview::meta::render_failed_indexes(&list)
+                .context("a non-empty list renders nothing")?;
+        }
         let bound = lazyview::meta::MAX_INDEX_LIST_BYTES;
         ensure!(
             wanted.len() > bound,
