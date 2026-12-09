@@ -832,7 +832,10 @@ mod tests {
             sql.contains("pg_catalog.octet_length(\"binlog_cursor\")::pg_catalog.int8"),
             "the read-back must name the width it reads: {sql}"
         );
-        assert!(sql.contains("\"epoch\""), "the read-back re-checks the fence: {sql}");
+        assert!(
+            sql.contains("\"epoch\""),
+            "the read-back re-checks the fence: {sql}"
+        );
         assert!(
             sql.starts_with("SELECT ") && sql.contains("FROM \"app\".\"_lazyview_status\""),
             "{sql}"

@@ -459,7 +459,7 @@ async fn check_declared(client: &Client, schema: &str, defs_schema: &str) -> Res
                 "{sch}.{table}.{name} length {got_len:?}, want {len:?}"
             );
             let got_def: Option<String> = row
-                .get(4)
+                .get::<_, Option<String>>(4)
                 // The server prints a `pg_catalog` function unqualified when it is visible on
                 // the search path, so the rendering of `DEFAULT pg_catalog.now()` is the
                 // deparser's choice, not the code's: what this assertion is about is which
