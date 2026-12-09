@@ -466,7 +466,7 @@ fn replication_config(
     publication: &str,
     options: &Options,
 ) -> Result<(ReplicationConfig, Option<TlsSetup>)> {
-    let (dsn, sslmode, sslrootcert) = split_tls_params(dsn);
+    let (dsn, sslmode, sslrootcert) = crate::tls::split_tls_params(dsn);
     let target = tokio_postgres::Config::from_str(&dsn).context("parsing the source DSN")?;
     let [host] = target.get_hosts() else {
         bail!("the source DSN must name exactly one host");
@@ -568,83 +568,6 @@ fn replication_config(
         cfg = cfg.with_options(opts);
     }
     Ok((cfg, tls))
-}
-
-/// Pulls `sslmode=` and `sslrootcert=` out of a DSN, in either form libpq accepts: the URL form's
-/// query block (`postgres://…/db?sslmode=require&sslrootcert=%2Fca.pem`) and the keyword/block
-/// form (`host=h port=1 sslmode=require`). Both values come back percent-decoded the way
-/// [`crate::config`] encodes them (its `encode` is what puts `%XX` in a `<NAME>_TLS_CA` path); the
-/// DSN that is returned has the two parameters removed and everything else left exactly as it was,
-/// so `tokio_postgres::Config` parses a string it understands.
-///
-/// The keys are matched case-insensitively because libpq's parameter names are, and a repeated key
-/// keeps the last value — PostgreSQL's own rule for a DSN that names a parameter twice.
-fn split_tls_params(dsn: &str) -> (String, Option<String>, Option<String>) {
-    // The URL form: parameters after the first `?` of a `postgres://` / `postgresql://` string.
-    if let Some(scheme_end) = dsn.find("://") {
-        let scheme = &dsn[..scheme_end];
-        let url =
-            scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql");
-        if url {
-            let Some((base, query)) = dsn.split_once('?') else {
-                return (dsn.to_string(), None, None);
-            };
-            let mut kept = Vec::new();
-            let (mut mode, mut root) = (None, None);
-            for p in query.split('&') {
-                match take_param(p) {
-                    Param::Mode(v) => mode = Some(v),
-                    Param::Root(v) => root = Some(v),
-                    Param::Other => kept.push(p),
-                }
-            }
-            if mode.is_none() && root.is_none() {
-                return (dsn.to_string(), None, None);
-            }
-            let rest = if kept.is_empty() {
-                base.to_string()
-            } else {
-                format!("{base}?{}", kept.join("&"))
-            };
-            return (rest, mode, root);
-        }
-    }
-    // The keyword/value form: space-separated `key=value` blocks.
-    let mut kept = Vec::new();
-    let (mut mode, mut root) = (None, None);
-    for p in dsn.split_whitespace() {
-        match take_param(p) {
-            Param::Mode(v) => mode = Some(v),
-            Param::Root(v) => root = Some(v),
-            Param::Other => kept.push(p),
-        }
-    }
-    if mode.is_none() && root.is_none() {
-        return (dsn.to_string(), None, None);
-    }
-    (kept.join(" "), mode, root)
-}
-
-/// What one DSN parameter turned out to be.
-enum Param {
-    Mode(String),
-    Root(String),
-    Other,
-}
-
-/// One `key=value` piece of a DSN's parameter block, matched case-insensitively (libpq's own rule
-/// for parameter names) and percent-decoded for the two values the source reads itself.
-fn take_param(p: &str) -> Param {
-    let Some((k, v)) = p.split_once('=') else {
-        return Param::Other;
-    };
-    if k.eq_ignore_ascii_case("sslmode") {
-        Param::Mode(crate::secrets::percent_decode(v))
-    } else if k.eq_ignore_ascii_case("sslrootcert") {
-        Param::Root(crate::secrets::percent_decode(v))
-    } else {
-        Param::Other
-    }
 }
 
 /// A slot name reaches the server unquoted — the loop interpolates it into `START_REPLICATION
@@ -1118,46 +1041,6 @@ TU2rA6u3L8jAq6q/Vp+w0gVduLnZG5Y+Q+mEdj1Uo5s3tTPH+4HuC4yez+3obgRv\n\
 y8HxcWdsNAOhl6CwsN/xr311A6AfNBtPUdVCvC+7ZQ7Rjz59/m4dtHDngQSzSWxU\n\
 HaxHvqzPG8alX2txR4HC0w18Zlsro/oqmY1dpGU=\n\
 -----END CERTIFICATE-----\n";
-
-    /// What the DSN splitter must never do: lose a parameter the parse depends on, or leave a
-    /// `verify-full` behind for tokio-postgres to choke on (#521, the target's open issue). Both
-    /// libpq forms are checked, and a DSN with neither parameter comes back byte-identical.
-    #[test]
-    fn split_tls_params_leaves_everything_else_as_it_was() {
-        let untouched = "postgres://lv:lv@db.internal:6432/lvtest?application_name=lvsrc";
-        let (dsn, mode, root) = split_tls_params(untouched);
-        assert_eq!(
-            dsn, untouched,
-            "a DSN with no TLS parameters is not rewritten"
-        );
-        assert!(mode.is_none() && root.is_none());
-
-        let (dsn, mode, root) = split_tls_params(
-            "postgres://lv:lv@h/db?sslmode=verify-full&application_name=lvsrc&sslrootcert=%2Ftmp%2Fca.pem",
-        );
-        assert_eq!(mode.as_deref(), Some("verify-full"));
-        assert_eq!(root.as_deref(), Some("/tmp/ca.pem"));
-        assert_eq!(dsn, "postgres://lv:lv@h/db?application_name=lvsrc");
-        // tokio-postgres parses what is left (this is the whole point of the split).
-        tokio_postgres::Config::from_str(&dsn).expect("the rest of the DSN still parses");
-
-        // Keyword/value form, both parameters, in the middle of the block.
-        let (dsn, mode, root) = split_tls_params(
-            "host=db.internal port=5432 user=lv dbname=db sslmode=require options=-c%20DateStyle%3DISO",
-        );
-        assert_eq!(mode.as_deref(), Some("require"));
-        assert!(root.is_none());
-        assert_eq!(
-            dsn,
-            "host=db.internal port=5432 user=lv dbname=db options=-c%20DateStyle%3DISO"
-        );
-
-        // A query block that holds nothing else loses its `?` (an empty query is not a parameter).
-        let (dsn, mode, _) =
-            split_tls_params("postgres://lv:lv@h/db?sslmode=require&sslmode=verify-full");
-        assert_eq!(mode.as_deref(), Some("verify-full"), "the last one wins");
-        assert_eq!(dsn, "postgres://lv:lv@h/db");
-    }
 
     #[test]
     fn the_dsn_fills_the_crate_config() {
