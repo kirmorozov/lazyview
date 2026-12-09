@@ -9,10 +9,65 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use anyhow::{ensure, Context, Result};
 use common::workload::{ecommerce_views, names, run_batches, setup_ecommerce, Sizes, Workload};
 use common::*;
+
+/// The XA pot is ONE per process, not one per engine: `lazyview::metrics::xa_held_gauge` holds the
+/// bytes every engine of the process keeps for its unresolved XA transactions, and the share every
+/// whole-view read it admits draws (the shared `xa` kind, review R-7.2 of PR #588; the product runs
+/// one engine per process, so there the process's pot IS the engine's). This binary runs several
+/// engines in one process — two tests at a time locally, every flavor of a scenario side by side in
+/// CI — and each of them charges, refuses against and releases into that one pot, and installs its
+/// own budget for it (`install_xa_bound`, the last engine started wins).
+///
+/// So the tests whose subject is the pot run with no other engine in the process: they take this
+/// lock exclusively ([`pot_alone`]) and run their flavors one at a time
+/// ([`common::scenario_one_at_a_time`]), and every other scenario of this file, whose engines keep
+/// XA rows too, takes it shared ([`pot_shared`]). Found by PR #588 round 5: a pot test beside
+/// another engine read that engine's bytes as its own (`xa_hold_pg_target`: 108 225 B against a
+/// 32 768 B budget with the PG test's own engine holding 26 940 B; `xa_hold_aged_shed` in CI shard D:
+/// a pot four other flavors' engines kept full).
+static POT: RwLock<()> = RwLock::new(());
+
+/// The lock for a test whose engines keep XA rows but whose assertions are not about the pot: it may
+/// run beside any test of that kind, never beside a pot test. See [`POT`].
+fn pot_shared() -> RwLockReadGuard<'static, ()> {
+    POT.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The lock for a test whose assertions ARE about the process's pot: no other engine of this binary
+/// runs while it is held. See [`POT`].
+fn pot_alone() -> RwLockWriteGuard<'static, ()> {
+    POT.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The start of a pot test's flavor, under [`pot_alone`] and one flavor at a time: the pot must be
+/// empty, because nothing else of this process is running — every engine of an earlier test or an
+/// earlier flavor has stopped, and what it kept went back at its `Drop`. A pot that does not come
+/// back to `0` is bytes nothing holds: an unbalanced charge somewhere in the engine (the #599 shape),
+/// which this check reports instead of letting the test measure it as its own. A bounded wait, not a
+/// read: an earlier flavor whose run failed drops its engine handle, and that engine's thread winds
+/// down a moment after the handle goes.
+async fn pot_starts_empty() -> Result<()> {
+    wait_until(
+        "the process's XA pot to hold nothing before this flavor's engine starts",
+        std::time::Duration::from_secs(30),
+        || async move {
+            Ok(lazyview::metrics::xa_held_gauge().held() == 0
+                && lazyview::metrics::unfit_whole_reads()
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 0)
+        },
+    )
+    .await
+    .context(
+        "the XA pot still holds bytes (or a whole read's in-flight slot) with no engine running: \
+         an unbalanced charge",
+    )
+}
 
 /// XA branch body: inserts a new order with lines and a payment, and modifies rows of orders
 /// `touch`, `touch + 1`, `touch + 2` (distinct per concurrently prepared branch: prepared
@@ -32,6 +87,8 @@ fn xa_dml(xid: &str, order: i64, line: i64, pay: i64, touch: i64) -> Vec<String>
 
 #[test]
 fn xa_transactions() {
+    // Its engines keep XA rows in the process's pot: never beside a pot test (see `POT`).
+    let _pot = pot_shared();
     scenario("xa", |ctx| async move {
         let db = ctx.new_db("xa").await?;
         let ids = setup_ecommerce(&db, ctx.sub_seed("seed"), Sizes::tiny()).await?;
@@ -135,6 +192,8 @@ fn xa_transactions() {
 /// again — a refresh — and an incremental view must never be rebuilt for it.
 #[test]
 fn xa_commit_prepared_before_start() {
+    // Its engines keep XA rows in the process's pot: never beside a pot test (see `POT`).
+    let _pot = pot_shared();
     scenario("xa_late_commit", |ctx| async move {
         let db = ctx.new_db("xa_late").await?;
         let _ids = setup_ecommerce(&db, ctx.sub_seed("seed"), Sizes::tiny()).await?;
@@ -233,15 +292,18 @@ fn xa_commit_prepared_before_start() {
 /// One bound, one test: the rows an unresolved XA transaction keeps for a table its views DO read
 /// (review R-01: the buffer that had no bound at all). `LAZYVIEW_TEST_XA_HOLD_BYTES=32 KiB`, where
 /// the derived budget is 256 MiB, and one transaction writing ~1 MiB of row images to `items`:
-/// thirty times its budget. The bound must act (rows refused, the `xa_bytes_held` gauge held at the
+/// thirty times its budget. The bound must act (rows refused, the process's `xa` pot held at the
 /// budget plus at most one rows event), the repair must be a whole-view REFRESH (the view is exact
 /// against the source after the commit, and it took no build and no rebuild-kind whole refresh), and
 /// the shared binlog reader must never have waited (`binlog_backpressure` unmoved: a prepared
-/// transaction is nobody's reason to pause the instance).
+/// transaction is nobody's reason to pause the instance). The pot is the process's, so this runs
+/// alone in it, one flavor at a time (see [`POT`]).
 #[test]
 fn xa_rows_beyond_the_budget_are_shed_and_refresh_the_views() {
-    scenario("xa_hold_over_budget", |ctx| async move {
+    let _pot = pot_alone();
+    scenario_one_at_a_time("xa_hold_over_budget", |ctx| async move {
         const BUDGET: u64 = 32 * 1024;
+        pot_starts_empty().await?;
         let specs = vec![ViewSpec::new(
             "v_items",
             Kind::Incremental,
@@ -361,11 +423,15 @@ fn xa_rows_beyond_the_budget_are_shed_and_refresh_the_views() {
 /// → `xa_txn_shed`), and what they free is what the next transaction keeps. `items` is written by
 /// two prepared transactions that together pass the 64 KiB budget; after the older one is shed, a
 /// third transaction's rows of `links` are kept — the proof is that `v_links` needs no read of the
-/// source to be exact after its commit, while `v_items`, whose kept rows were given up, does.
+/// source to be exact after its commit, while `v_items`, whose kept rows were given up, does. The
+/// pot it waits on is the process's, so this runs alone in it, one flavor at a time (see [`POT`]:
+/// beside other flavors' engines the wait for the freed room read their bytes and timed out).
 #[test]
 fn xa_prepared_rows_outliving_the_hold_are_shed() {
-    scenario("xa_hold_aged_shed", |ctx| async move {
+    let _pot = pot_alone();
+    scenario_one_at_a_time("xa_hold_aged_shed", |ctx| async move {
         const BUDGET: u64 = 64 * 1024;
+        pot_starts_empty().await?;
         let specs = vec![
             ViewSpec::new(
                 "v_items",
@@ -540,10 +606,11 @@ fn xa_prepared_rows_outliving_the_hold_are_shed() {
 /// one shed costs a view that lives on a **PostgreSQL** target.
 ///
 /// `Engine::sweep_round` refuses its unit cursors for a view with a non-MySQL target
-/// (`src/engine/sweep.rs:268-274`, lv-super's deferred ruling 7), so the `dirty.all` a shed owes
-/// such a view is the single read at the end of the whole-view branch — `mv::read_source(…, None)`
-/// and `mv::prepare` (the `!swept` arm of `Engine::refresh`): the whole view, in memory, in ONE
-/// statement, and none of it is charged against `Config::mem.xa_hold_bytes`. This test is the
+/// (`crate::engine::sweep::whole_read_reason`'s `NonMysqlTarget`, lv-super's deferred ruling 7),
+/// so the `dirty.all` a shed owes such a view is the single read at the end of the whole-view
+/// branch — `mv::read_source(…, None)` and `mv::prepare` (the `!swept` arm of `Engine::refresh`):
+/// the whole view, in memory, in ONE statement, and none of it is charged against
+/// `Config::mem.xa_hold_bytes`. This test is the
 /// answer to finding 2 of `tmp/out/lv-super-deputy/honesty/588.md`: it drives the shed on a
 /// PostgreSQL target and prices the repair, as a differential against the same view on a
 /// MySQL-family target.
@@ -581,11 +648,14 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
     else {
         return;
     };
-    scenario("xa_hold_pg_target", move |ctx| {
+    // The hold it measures is the process's pot: alone in it, one flavor at a time (see `POT`).
+    let _pot = pot_alone();
+    scenario_one_at_a_time("xa_hold_pg_target", move |ctx| {
         let pgs1 = pgs.clone();
         async move {
             /// The hold: `LAZYVIEW_TEST_XA_HOLD_BYTES`.
             const BUDGET: i64 = 32 * 1024;
+            pot_starts_empty().await?;
             /// The sweep's chunk of units: `LAZYVIEW_QUERY_CHUNK` below must stay equal to this.
             const CHUNK: i64 = 64;
             /// Rows the unrouted `fill` transaction keeps to nearly the whole hold (4 statements of
@@ -917,39 +987,51 @@ fn xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read() {
 /// `Prepared` converted from them, in this process until the apply returns — so `k` of them at once
 /// is the AGGREGATE exposure the XA pot exists for.
 ///
-/// The four views are window functions partitioned by `links.gid`: the analyzer keeps a partitioned
-/// window view incremental (`Mode::Grouped`, its unit is the partition key) and
-/// `crate::engine::sweep::whole_read_reason` refuses it as a sweep (`WholeReason::Window`), which is
-/// what makes these reads the pot's to bound: neither exempt as a one-row aggregate nor handed to a
-/// build.
+/// The four views are window functions over a NAMED window partitioned by `links.gid`
+/// (`WINDOW w AS (PARTITION BY gid …)`): the analyzer keeps such a view incremental
+/// (`Mode::Grouped`, its unit is the partition key) and keeps the named window in the plan
+/// (`ViewPlan::window_sql`), which is the conjunct `crate::engine::sweep::whole_read_reason`
+/// refuses as a sweep (`WholeReason::Window`, mirroring `mv::streamable`). That is what makes these
+/// reads the pot's to bound: neither exempt as a one-row aggregate nor handed to a build. (Round 5:
+/// the first version wrote the windows inline, `OVER (PARTITION BY gid)`; an inline window leaves
+/// `window_sql` empty, so all four views were walked by the unit cursors — the engine log says
+/// "swept the view in chunks, nothing held" for each — the pot was never asked, and the test timed
+/// out waiting for a `whole_window` ask that this plan never makes.)
 ///
 /// What is proved, in order:
 /// * the pot is FULL when the fan-out arrives (an unrouted prepared transaction holds it) and a
 ///   read's share therefore does not fit;
-/// * the pot REFUSES, before the read starts: `Engine::live_begin` asked for the round's share, did
-///   not get one, and did not start the round. `lazyview_budget_decisions_total{kind="xa"}` moves —
-///   the pot's own `no` — and `{kind="whole_window"}` moves by one per view: the ask, recorded with
-///   the reason it was whole (review R-7);
-/// * the bound is what bounded it: at most ONE such read is in flight at any sampled moment
-///   (`unfit_whole_reads`, the pot's single in-flight slot), which is what serves the fan-out one
-///   read at a time instead of holding `k` whole views, and the `Prepared`s converted from them, in
-///   memory together;
-/// * a refused view is not stranded — THE QUIET-SOURCE LEG. After the refusals the test writes
-///   NOTHING: a buffer that owes `all` and started no sweep has exactly one timer that can bring it
-///   back, the `retry_at` the refusal wrote (`flush_deadline`'s sweep arm needs a running sweep, its
-///   rebuild arm a rebuild), so a second round of refusals on a counter nothing else moves is that
-///   wake firing — and a view that asks again is a view that still owes the read, since a refusal
-///   that had cleared the buffer would never be asked twice. Then the pot is released and every view
-///   is exactly its oracle. Without the wake the views would sit `all` forever on this silent source
-///   and the final `verify` would time out.
+/// * the pot REFUSES, before the read starts: `refresh_all_live` begins every owed round before it
+///   runs any, so in the flush after the commit the first view takes the pot's one in-flight slot
+///   for a read with no share (`unfit_whole_reads` `0 → 1`, the progress guarantee of
+///   `admit_whole_read`) and the other three are turned away by `Engine::live_begin` without
+///   starting — `lazyview_budget_decisions_total{kind="xa"}` moves by at least `k − 1`, and
+///   `{kind="whole_window"}` by at least one per view (the ask, recorded with the reason it was
+///   whole: review R-7);
+/// * the bound is what bounded it: at most ONE such read is in flight at any sampled moment;
+/// * a refused view is not stranded and its debt is not lost — THE QUIET-SOURCE LEG. After the
+///   commit the test writes NOTHING and leaves the pot full. A view whose read was refused owes
+///   `all` and started no sweep, so exactly one timer can bring it back, the `retry_at` the
+///   refusal wrote (`flush_deadline`'s sweep arm needs a running sweep, its rebuild arm a rebuild);
+///   and the branch's rows were refused at the keep, so the `all` the refusal left in place is the
+///   only debt that carries them to the view (the units their events marked were served while the
+///   branch was still prepared). So every view reaching its oracle on this silent source, with the
+///   pot still unable to give a share, is both halves at once: each refused view was woken by its
+///   own backoff, and it still owed the read when it woke. Every view asked once more than it was
+///   refused — its admitted ask — which the two counters show together. Without the wake the views
+///   would sit `all` forever; with a refusal that cleared the debt they would miss the branch.
+/// * Then the pot is released (the fill is rolled back): it comes back to exactly `0`, so the reads
+///   charged nothing they did not give back, and every view is still exactly its oracle.
 ///
+/// The pot is the process's: the test runs alone in it, one flavor at a time (see [`POT`]).
 /// Supervised: `LAZYVIEW_SUPERVISOR=adaptive` (the default) is pinned here because the exposure is
 /// the concurrent dispatch — `refresh_all_live` prepares every view's round before running any of
 /// them, which is what lands `k` asks on the pot together. The sequential engine has one round at a
 /// time and cannot over-commit the pot by construction.
 #[test]
 fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
-    scenario("xa_hold_fan_out", |ctx| async move {
+    let _pot = pot_alone();
+    scenario_one_at_a_time("xa_hold_fan_out", |ctx| async move {
         /// The pot: `LAZYVIEW_TEST_XA_HOLD_BYTES`.
         const BUDGET: u64 = 32 * 1024;
         /// One whole read's share of it: mirrors `crate::engine::sweep::WHOLE_READ_SHARES`
@@ -966,6 +1048,7 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         /// `WholeReason::Window::kind()`, mirrored (the reason kinds are `pub(crate)`): the
         /// `lazyview_budget_decisions_total{kind="whole_window"}` row.
         const WINDOW_KIND: &str = "whole_window";
+        pot_starts_empty().await?;
         let src = ctx.new_db("xa_fan_src").await?;
         let mut c = src.conn().await?;
         exec_all(
@@ -978,34 +1061,39 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         )
         .await?;
         ensure_lazyview_table(&mut c).await?;
+        // Named windows (see the doc comment: an inline `OVER (…)` is walked by the cursors). The
+        // branch repeats `pos` within its one `gid`, so an ordered window orders by `(pos, eid)`
+        // (`eid` is unique per `gid`): the view and its oracle must number the rows the same way.
         let specs = vec![
             ViewSpec::new(
                 "v_fan_row",
                 Kind::Incremental,
-                "SELECT gid, eid, pos, ROW_NUMBER() OVER (PARTITION BY gid ORDER BY pos) AS rn \
-                 FROM links",
+                "SELECT gid, eid, pos, ROW_NUMBER() OVER w AS rn FROM links \
+                 WINDOW w AS (PARTITION BY gid ORDER BY pos, eid)",
             ),
             ViewSpec::new(
                 "v_fan_sum",
                 Kind::Incremental,
-                "SELECT gid, eid, pos, SUM(pos) OVER (PARTITION BY gid) AS s FROM links",
+                "SELECT gid, eid, pos, SUM(pos) OVER w AS s FROM links \
+                 WINDOW w AS (PARTITION BY gid)",
             ),
             ViewSpec::new(
                 "v_fan_cnt",
                 Kind::Incremental,
-                "SELECT gid, eid, pos, COUNT(*) OVER (PARTITION BY gid) AS n FROM links",
+                "SELECT gid, eid, pos, COUNT(*) OVER w AS n FROM links \
+                 WINDOW w AS (PARTITION BY gid)",
             ),
             ViewSpec::new(
                 "v_fan_rank",
                 Kind::Incremental,
-                "SELECT gid, eid, pos, RANK() OVER (PARTITION BY gid ORDER BY pos DESC) AS rnk \
-                 FROM links",
+                "SELECT gid, eid, pos, RANK() OVER w AS rnk FROM links \
+                 WINDOW w AS (PARTITION BY gid ORDER BY pos DESC)",
             ),
         ];
-        let n_views = specs.len();
+        let n_views = specs.len() as u64;
         add_views(&mut c, &specs).await?;
-        // Nothing may be given up on age in this test: the pot is emptied by the release, by the
-        // test, and only then may the refused reads have their turn.
+        // Nothing may be given up on age in this test: the pot stays full until the test rolls the
+        // fill back, so the refused reads can only come back through the one in-flight slot.
         let env = vec![
             ("LAZYVIEW_TEST_XA_HOLD_BYTES".into(), BUDGET.to_string()),
             ("LAZYVIEW_XA_HOLD_WAIT_MS".into(), "3600000".to_string()),
@@ -1024,6 +1112,14 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         verify(&ctx, &mut eng, &src, &specs, "fan-out: seeded").await?;
         let pot = lazyview::metrics::xa_held_gauge();
         let window = lazyview::metrics::held_gauge(WINDOW_KIND);
+        // The budget the pot refuses against is this engine's: it installed it at its start and,
+        // alone in the process, nobody has installed another since.
+        ensure!(
+            pot.budget() == BUDGET,
+            "the process's XA pot is held to {} B, not this engine's {BUDGET} B: another engine \
+             started in this process",
+            pot.budget()
+        );
         let m = eng.metrics.clone();
         let before = eng.snapshot();
         let share = (BUDGET / SHARES).max(1);
@@ -1069,6 +1165,13 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
             },
         )
         .await?;
+        // And the engine has applied through the branch's `XA PREPARE`: `applied` is the floor of
+        // every view's oldest unserved change (no XA pin in it), so once it passes the position the
+        // source reports now, every rows event of the branch has asked the pot (nothing of it can
+        // move the counters below any more) and the unit its rows marked when they were read has
+        // been served — against a source where they were still invisible. From here the only debt
+        // that can carry the branch's rows to the views is the `all` the shed leaves at the commit.
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
         // The baseline for the refusals, taken HERE: every keep is already refused (the branch is
         // prepared, the fill is at its ceiling) and nothing ages out for an hour, so from this
         // moment the only thing that can move the pot's decisions is a whole-view read it turned
@@ -1082,12 +1185,13 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         let mut c2 = src.conn().await?;
         exec_all(&mut c2, &[String::from("XA COMMIT 'fanbranch'")]).await?;
         c2.disconnect().await.ok();
-        // (3) The fan-out: one flush prepares all four rounds and the pot has no share for any of
-        // them. At least one round does not start, and the pot counts its own `no`.
+        // (3) The fan-out: the flush after the commit begins all four rounds before it runs any; the
+        // pot has no share for any of them, the first takes the one in-flight slot and the pot
+        // turns the other three away, counting its own `no` for each.
         wait_until(
-            "the XA pot to refuse a whole-view read of the fan-out",
+            "the XA pot to refuse the whole-view reads of the fan-out but one",
             std::time::Duration::from_secs(120),
-            || async move { Ok(pot.decisions() > refused0) },
+            || async move { Ok(pot.decisions() - refused0 >= n_views - 1) },
         )
         .await?;
         // and every view of the fan-out is counted as whole, under the reason that made it whole
@@ -1095,7 +1199,7 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         wait_until(
             "each of the four views to be counted as a whole read under the window reason",
             std::time::Duration::from_secs(120),
-            || async move { Ok(window.decisions() - asked0 >= n_views as u64) },
+            || async move { Ok(window.decisions() - asked0 >= n_views) },
         )
         .await?;
         // (4) The bound itself, sampled at every poll from here on: at most ONE read that no cursor
@@ -1113,31 +1217,67 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
             Ok(n)
         };
         in_flight()?;
-        // (5) THE QUIET-SOURCE LEG: not one write from here. The branch is committed, the fill is
-        // still prepared, and the test touches nothing; a buffer that owes `all` and started no
-        // sweep has one timer that can bring it back, the `retry_at` the refusal wrote. So a second
-        // round of refusals on a counter nothing else moves is that wake firing — and a view that
-        // asks again is a view that still owes the read, which is the other half of the refusal: a
-        // refusal that had cleared the buffer would never be seen twice.
-        let re_asks = (n_views as u64 - 1) * 2;
+        // (5) THE QUIET-SOURCE LEG: not one write from here, and the pot stays full. Every view
+        // must come back on its own: a refused one only through the `retry_at` its refusal wrote,
+        // and only with the `all` debt still in place, since that debt is all that carries the
+        // branch's rows to it (see the doc comment).
+        let src_ref = &src;
+        let specs_ref = &specs;
         wait_until(
-            "the refused whole-view reads to come back after their backoff",
+            "every view of the fan-out to reach its oracle on a silent source with the pot full",
             std::time::Duration::from_secs(180),
             || async move {
                 in_flight()?;
-                Ok(pot.decisions() - refused0 >= re_asks)
+                Ok(behind_view_rows(src_ref, specs_ref).await?.is_empty())
             },
         )
         .await?;
-        let in_flight = in_flight()?;
-        let behind = behind_view_rows(&src, &specs).await?;
-        // (6) Release the pot: the transaction that filled it is rolled back, and the reads it had
-        // no room for now have all of it. The source is still silent — this is the only thing left
-        // that can move the four views, and they converge on it.
+        in_flight()?;
+        verify(
+            &ctx,
+            &mut eng,
+            &src,
+            &specs,
+            "fan-out: served one at a time, the pot still full",
+        )
+        .await?;
+        // They were served while the pot still had no share to give: only the in-flight slot can
+        // have started their reads, one at a time.
+        let held_served = pot.held();
+        ensure!(
+            held_served + share > pot.budget(),
+            "the pot had room for a share again ({held_served} B held of {} B) before the release: \
+             the views may have been served by shares, not by the one in-flight slot this leg \
+             proves",
+            pot.budget()
+        );
+        // Every refusal was followed by another ask of the same view, and every view was admitted
+        // at least once: asks ≥ refusals + views. (Each view's last ask is the admitted one — a view
+        // whose debt the refusal had dropped would never have asked again.)
+        let refused = pot.decisions() - refused0;
+        let asked = window.decisions() - asked0;
+        ensure!(
+            refused >= n_views - 1 && asked >= refused + n_views,
+            "the refused views did not come back for their reads: {refused} refusal(s), {asked} \
+             ask(s) under kind={WINDOW_KIND} for {n_views} views (every refusal is followed by an \
+             ask of its view, and every view's last ask is admitted)"
+        );
+        // (6) Release the pot: the transaction that filled it is rolled back. With no XA
+        // transaction left and no whole read in flight, the pot is back to exactly nothing — the
+        // shares and the in-flight slot gave back all they took.
         let mut c3 = src.conn().await?;
         exec_all(&mut c3, &[String::from("XA ROLLBACK 'fanfill'")]).await?;
         c3.disconnect().await.ok();
         eng.wait_caught_up(&mut c, t_catchup()).await?;
+        wait_until(
+            "the XA pot to give every byte back once the fill is rolled back",
+            std::time::Duration::from_secs(60),
+            || async move {
+                in_flight()?;
+                Ok(pot.held() == 0)
+            },
+        )
+        .await?;
         verify(&ctx, &mut eng, &src, &specs, "fan-out: after the release").await?;
         eng.check_alive()?;
         let d = eng.snapshot().since(&before);
@@ -1159,16 +1299,12 @@ fn xa_whole_view_reads_of_a_fan_out_are_refused_and_still_converge() {
         }
         ctx.log(format!(
             "MEASURED the whole-read fan-out: one prepared transaction shedding `links` marked \
-             {n_views} window views `all` at once; against a {BUDGET} B pot holding {held_full} B \
-             (a share is {share} B) the pot said no {} time(s) and counted {} whole asks under \
-             kind={WINDOW_KIND}, and at no sampled moment were more than {in_flight} read(s) that \
-             no cursor could walk in flight; with the source silent the refused views came back on \
-             their own backoff and asked again — a view asks again only while it still owes the read \
-             — and all {n_views} are exact against the oracle after the release (the branch's \
-             {BRANCH} rows included, the per-view build totals unchanged at {builds0:?}; still owed \
-             at the last sample before the release: {behind:?})",
-            pot.decisions() - refused0,
-            window.decisions() - asked0,
+             {n_views} named-window views `all` at once; against a {BUDGET} B pot holding \
+             {held_full} B (a share is {share} B) the pot said no {refused} time(s) and counted \
+             {asked} whole asks under kind={WINDOW_KIND}; with the source silent and the pot still \
+             full ({held_served} B) every refused view came back on its own backoff and was served \
+             through the one in-flight slot, exact against the oracle, and after the release the pot \
+             gave every byte back (per-view builds unchanged at {builds0:?})"
         ));
         eng.stop().await?;
         Ok(())
