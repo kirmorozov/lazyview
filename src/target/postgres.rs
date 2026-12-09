@@ -561,7 +561,7 @@ pub(crate) async fn fence_and_wait(
         // gone), so a reset that lands on the fence's own connect or terminate is retried under
         // the one network-edge policy instead of parking the zombie until the next settle. The
         // `pg_stat_activity` deadline poll below stays a poll.
-        let c = crate::target::with_retry(
+        let c = crate::supervisor::retrying(
             metrics,
             "fencing a target backend",
             crate::supervisor::Policy::STATEMENTS,

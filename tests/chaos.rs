@@ -809,22 +809,6 @@ fn chaos_src_binlog_reset_mid_txn() {
     });
 }
 
-// The engine's own connect bounds, mirrored here because the product keeps them `pub(crate)`:
-// `BINLOG_CONNECT_TIMEOUT` (src/engine/connect.rs:224) and `Policy::CONNECT` (src/supervisor.rs).
-// Every wait below is sized from these numbers, never from a guess.
-const BH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20); // connect.rs: BINLOG_CONNECT_TIMEOUT
-const BH_CONNECT_ATTEMPTS: u32 = 5; // supervisor.rs: Policy::CONNECT.attempts
-const BH_CONNECT_BASE: Duration = Duration::from_secs(1); // supervisor.rs: Policy::CONNECT.base
-const BH_CONNECT_CAP: Duration = Duration::from_secs(30); // supervisor.rs: Policy::CONNECT.cap
-
-/// The widest the engine's `backoff(n, base, cap, jitter)` (supervisor.rs) gets for retry `n`:
-/// `min(base · 2^(n−1), cap)` times the +50 % top of the CONNECT policy's jitter.
-fn bh_backoff_max(n: u32) -> Duration {
-    (BH_CONNECT_BASE * (1u32 << (n - 1).min(6)))
-        .min(BH_CONNECT_CAP)
-        .mul_f64(1.5)
-}
-
 /// What a failed recovery proof of the black-hole scenario reports (#264): how many times the
 /// stream actually came back (each successful reconnect logs one `streaming binlog` line,
 /// src/engine/stream.rs:742; the attempts themselves log at debug only), the
@@ -932,7 +916,9 @@ fn chaos_src_binlog_blackhole() {
         // and never at all once the toxic is gone before the run ends. One failed attempt plus
         // the backoff that follows it bounds the wait for the first tick.
         let started = m.snapshot();
-        let one_attempt = BH_CONNECT_TIMEOUT + bh_backoff_max(1);
+        let p = lazyview::supervisor::Policy::CONNECT;
+        let one_attempt = lazyview::engine::BINLOG_CONNECT_TIMEOUT
+            + lazyview::supervisor::backoff_max(1, p.base, p.cap, p.jitter);
         wait_until("the engine to attempt the reconnect", one_attempt, || {
             let m = m.clone();
             async move { Ok(m.snapshot().supervisor_retries > started.supervisor_retries) }
@@ -941,7 +927,7 @@ fn chaos_src_binlog_blackhole() {
         .with_context(|| {
             format!(
                 "the black-holed stream was never retried: no supervisor retry within \
-                 {one_attempt:?} (one {BH_CONNECT_TIMEOUT:?} connect attempt plus its backoff) \
+                 {one_attempt:?} (one connect attempt plus its backoff) \
                  after the silence detector fired"
             )
         })?;
@@ -967,13 +953,9 @@ fn chaos_src_binlog_blackhole() {
         // attempt (≤ the connect timeout) or inside the one-cap wait that follows a whole
         // failed run (src/engine/stream.rs:716), so the recovery waits cover the rest of a
         // run — every attempt plus every backoff between attempts — plus one cap, before the
-        // run that connects succeeds. All three proofs below share this one budget (#264).
-        let connect_run =
-            Duration::from_secs(u64::from(BH_CONNECT_ATTEMPTS) * BH_CONNECT_TIMEOUT.as_secs())
-                + (1..BH_CONNECT_ATTEMPTS)
-                    .map(bh_backoff_max)
-                    .sum::<Duration>();
-        let reconnect = connect_run + BH_CONNECT_CAP;
+        // run that connects succeeds ([`engine_bounds::connect_cycle`]). All three proofs below
+        // share this one budget (#264).
+        let reconnect = engine_bounds::connect_cycle();
         let deadline = Instant::now() + reconnect;
         let left = || {
             deadline
