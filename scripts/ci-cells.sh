@@ -148,6 +148,11 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 tests/pgsrc_slot.rs                      base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
+# the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
+# docker-compose.test.yml (pg16-tls and the TLS-requiring mysql84-tls), which only the comprehensive pg
+# tier boots, so the route is the one tests/indexes.rs uses -- the cheap tier cells plus the pgall job
+# that runs them. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
+tests/tls_harness.rs                     base lts slow pgall
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -295,6 +300,25 @@ src/lib.rs                               base lts
 # roaring,testkit -- seven, the sixth the testkit seam, which is pub only under that feature, and the
 # seventh the ungated ImageMap pin, which runs in both shapes), and
 # it needs no server, so no cell shard runs it a third time.
+#
+# tls_harness (PR #673) is that shape a third time, and the most literal instance of it: every one of
+# its six cases needs a TLS server, so NO cell runs the binary -- its `*` leg is `-` (no other tests),
+# which also keeps shard D from ever taking it, and a seventh case added without a leg here fails the
+# self-test as an orphan instead of landing in a cell where it could only print a SKIP. Its `common::`
+# leg is `none`, exactly like chaos's: tests/common's own unit tests are compiled into this binary as
+# they are into every suite (28 of its 34 tests), and the cells run them in the other binaries. All six
+# cases are
+# `pgall` legs of the one step that has both servers, integration-pg's "harness TLS leg" -- the tier
+# that puts pg16-tls AND the TLS-requiring mysql84-tls in that job's SERVICES. Four of them are the
+# PostgreSQL half (pg_stat_ssl says TLS for a DSN that asks and plaintext for one that does not, and the
+# host-name and `verify-ca` refusals), two the MySQL-family half (`Ssl_cipher` for `require_ssl=true`,
+# and the refusal of the same DSN with every TLS parameter stripped).
+# The step names each case and greps its own log for it, and it sets both gates that make a SKIP
+# impossible rather than invisible: LAZYVIEW_TEST_REQUIRE_PG_TLS=1 (a missing DSN or CA is a panic, the
+# switch tests/tls_harness.rs reads) and LAZYVIEW_TEST_STRICT=harness_ (the shared strict seam, which
+# also catches the file's one remaining skip path: the control case on a server that turns out not to
+# require TLS). One more gate sits under the servers themselves: the job's skip guard, red on any SKIP
+# line in any log.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -334,6 +358,10 @@ failover_source     *                                               cells cluste
 otel_off_free       *                                               base cells
 public_surface      *                                               base
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
+tls_harness         harness_pg_tls_                                 pgall
+tls_harness         harness_mysql_                                  pgall
+tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
+tls_harness         *                                               -
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
