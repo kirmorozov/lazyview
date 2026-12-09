@@ -56,7 +56,12 @@ namespace once, as above.
   `args: ["setup"]`) creates and migrates lazyview's own tables and validates the definitions, then
   the service container starts. It is idempotent and runs on every pod start, so a rollout with a
   new image is also the upgrade step; a failing setup fails the pod, which the rollout reports
-  (`kubectl -n lazyview rollout undo deployment/lazyview`).
+  (`kubectl -n lazyview rollout undo deployment/lazyview`). The hot standby (`--set replicas=2`)
+  means two `setup` initContainers can be in flight at once, and on an upgrade both can find the
+  same column missing: the `ADD` the other run already made converges instead of failing the pod.
+  Before #666 that race failed the pod with
+  `ERROR 1060 (42S21): Duplicate column name 'rebuild'`
+  ([the two runs](operations.md#the-two-runs)).
 * Simple setup: the initContainer reads the same Secret `lazyview-db` as the service, so the
   install is the one `helm install` above. Advanced setup (three accounts): give it a Secret of its
   own with the setup account — `secret.setupSecret`

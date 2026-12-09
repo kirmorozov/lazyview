@@ -7,7 +7,7 @@ accounts and their `GRANT`s: [server setup](server-setup.md#advanced-setup-recom
 
 | run | command | what it does | account |
 |---|---|---|---|
-| setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and it builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
+| setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and safe to run twice at once or again after a run that was killed: an `ADD` another setup run already made converges, and a run that converged re-checks the whole schema with the operations run's own pre-flight before it says ready. It builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
 | operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It never issues DDL on lazyview's own tables: it checks them through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account | consumption (no DDL on lazyview's own tables) |
 
 View tables are **not** lazyview's own tables: their DDL (build, swap, drop) stays in the
@@ -722,8 +722,10 @@ position for the views of its own instance.
    ([the two runs](#the-two-runs)). The new image may need a table or a column the old schema
    lacks, and the operations run no longer migrates: it checks its own tables and refuses to
    start (exit `2`) until the setup run has created or migrated them. The setup run only adds
-   columns and is safe to run repeatedly. On Kubernetes the `setup` initContainer does this by
-   itself on every pod start, so `kubectl apply -k` stays a single copy-paste step
+   columns and is safe to run repeatedly — and, since #666, two of them at once: the `ADD` another
+   setup run made first converges, so pods whose `setup` initContainers overlap all come up. On
+   Kubernetes the `setup` initContainer does this by itself on every pod start, so
+   `kubectl apply -k` stays a single copy-paste step
    ([Kubernetes](kubernetes.md#deploy)).
 3. With `LAZYVIEW_START_MODE=resume` (the default) it continues from the saved position. Views
    whose definition and table layout are unchanged are reused; the rest are rebuilt online.
