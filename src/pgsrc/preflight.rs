@@ -126,8 +126,12 @@ pub(crate) struct PublicationInfo {
     pub(crate) publishes_delete: bool,
     /// `pubtruncate`: what `SourceCaps::truncate_logged` follows (see [`caps`]).
     pub(crate) publishes_truncate: bool,
-    /// `pubviaroot`: a leaf partition's rows then arrive under its root's identity and shape,
-    /// so the tables the plan named are not the tables the stream carries.
+    /// `pg_publication.pubviaroot`: a leaf partition's rows then arrive under its root's identity
+    /// and shape, so the tables the plan named are not the tables the stream carries. The catalog
+    /// column and the option a DBA sets are NOT the same word — `CREATE`/`ALTER PUBLICATION` take
+    /// `publish_via_partition_root`, and a refusal that printed the column name would hand the DBA
+    /// a statement the server refuses with `unrecognized parameter` (the live source test of
+    /// 2026-12-09 is what caught that).
     pub(crate) publishes_via_root: bool,
 }
 
@@ -284,10 +288,12 @@ pub(crate) fn check_publication(
     let name = quote_ident(&info.name);
     if info.publishes_via_root {
         bail!(
-            "the publication `{}` publishes a partition tree by its root (`pubviaroot = true`): \
-             a leaf partition's rows arrive under the root's shape, so the tables the plan names \
-             are never the tables the stream carries. The DBA runs: ALTER PUBLICATION {name} SET \
-             (pubviaroot = false);",
+            "the publication `{}` publishes a partition tree by its root \
+             (`publish_via_partition_root = true`): a leaf partition's rows arrive under the \
+             root's shape, so the tables the plan names are never the tables the stream carries. \
+             The DBA runs: ALTER PUBLICATION {name} SET (publish_via_partition_root = false); — \
+             a subscriber already reading this publication must then refresh it without copying \
+             data, which is what the server's own caution about that option is for.",
             info.name
         )
     }
@@ -465,7 +471,8 @@ fn kind_refusal(probe: &TableProbe, relkind: &str) -> anyhow::Error {
         return anyhow!(
             "{table} is a partitioned table: logical decoding sends the rows of the leaf \
              partitions, under their own names and shapes, so the plan must name those, not the \
-             root (and a leaf published by its root is the `pubviaroot` refusal)"
+             root (and a leaf whose publication publishes by that root is the by-root refusal of \
+             [`check_publication`])"
         );
     }
     anyhow!(
@@ -895,10 +902,16 @@ mod tests {
         let error = check_publication("lv_pub", Some(&by_root), &covers, &items)
             .unwrap_err()
             .to_string();
+        // The option's name, not the catalog column's: a DBA pastes this line into psql, and
+        // `SET (pubviaroot = …)` is an `unrecognized parameter` error there. The live leg names the
+        // same string on a publication created that way (tests/pgsrc_preflight.rs), so the two
+        // proves meet on the exact text the operator runs.
         assert!(
-            error.contains("ALTER PUBLICATION \"lv_pub\" SET (pubviaroot = false);"),
+            error
+                .contains("ALTER PUBLICATION \"lv_pub\" SET (publish_via_partition_root = false);"),
             "{error}"
         );
+        assert!(!error.contains("(pubviaroot ="), "{error}");
     }
 
     /// The flags are set once, at connect, from one observation: everything the server was asked

@@ -20,9 +20,9 @@
 //!  * every misconfiguration the harness can create on a live server is refused, with the ONE line
 //!    and the exact statement the DBA runs: a role that may not read a slot, a publication that
 //!    does not exist, one that omits a row kind (no `delete`), one that does not cover a planned
-//!    table, one that publishes a partition tree by its root (`pubviaroot`), two that publish a
-//!    table only partly (a row filter, a column list), and a planned table whose `relreplident`
-//!    cannot carry the key — `DEFAULT` on a table with no primary key, and `NOTHING`;
+//!    table, one that publishes a partition tree by its root (`publish_via_partition_root`), two
+//!    that publish a table only partly (a row filter, a column list), and a planned table whose
+//!    `relreplident` cannot carry the key — `DEFAULT` on a table with no primary key, and `NOTHING`;
 //!  * `wal_level`. No CI source server runs `replica`: every PostgreSQL service of
 //!    `docker-compose.test.yml` boots `-c wal_level=logical` (`x-pg-common`), which this test reads
 //!    off the live `pg_settings` and records, and a running server's `wal_level` is a postmaster
@@ -102,7 +102,23 @@ fn plan(tables: &[&str]) -> Vec<Planned> {
 async fn exec(admin: &Client, statement: &str) -> Result<(), String> {
     match tokio::time::timeout(SERVER_DEADLINE, admin.batch_execute(statement)).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(format!("{e}")),
+        // A server that refuses a setup statement IS the finding, so print what it said: this
+        // crate's Error Display is the bare "db error" and keeps the server's own message, detail
+        // and hint in the DbError (seen 2026-12-09: a wrong publication option cost a run whose log
+        // said nothing but "db error").
+        Ok(Err(e)) => Err(match e.as_db_error() {
+            Some(db) => {
+                let mut said = db.message().to_string();
+                if let Some(detail) = db.detail() {
+                    said.push_str(&format!(" — detail: {detail}"));
+                }
+                if let Some(hint) = db.hint() {
+                    said.push_str(&format!(" — hint: {hint}"));
+                }
+                said
+            }
+            None => format!("{e}"),
+        }),
         Err(_) => Err("the server did not answer within the deadline".to_string()),
     }
 }
@@ -286,7 +302,12 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         format!("CREATE TABLE {root}(id int, v text) PARTITION BY LIST (v)"),
         format!("CREATE TABLE {leaf} PARTITION OF {root} FOR VALUES IN ('a')"),
         format!("ALTER TABLE {leaf} REPLICA IDENTITY FULL"),
-        format!("CREATE PUBLICATION {pub_root} FOR TABLE {root} WITH (pubviaroot = true)"),
+        // The option is `publish_via_partition_root`; `pubviaroot` is only the catalog column the
+        // probe reads. A publication created with the column's name is a server error, which is how
+        // the first live run of this test found the refusal printing the wrong word.
+        format!(
+            "CREATE PUBLICATION {pub_root} FOR TABLE {root} WITH (publish_via_partition_root = true)"
+        ),
         format!("CREATE TABLE {filtered}(id int PRIMARY KEY, v text)"),
         format!("ALTER TABLE {filtered} REPLICA IDENTITY FULL"),
         format!("CREATE PUBLICATION {pub_filter} FOR TABLE {filtered} WHERE (id > 0)"),
@@ -497,7 +518,10 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         .await,
         &[
             "publishes a partition tree by its root",
-            &format!("ALTER PUBLICATION \"{pub_root}\" SET (pubviaroot = false);"),
+            // The server's option name, which is NOT the catalog column's name: the lib test
+            // `caps_truncate_follows_the_publication` pins this same text, and this is the case where
+            // pasting a wrong word into psql would have failed the DBA.
+            &format!("ALTER PUBLICATION \"{pub_root}\" SET (publish_via_partition_root = false);"),
         ],
     );
 
