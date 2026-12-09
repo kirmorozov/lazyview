@@ -135,6 +135,16 @@ counters!(
     // The counterpart of `cascade_children_named`: it shows the fallback the naming did not cover.
     // Counted in the engine from the fact the feed reports on the dirty buffer, never in accumulate.
     cascade_gap_mark_all,
+    // The decisions of the cascade cache's byte budget are not a counter of this list any more:
+    // they are the `decisions` of the `cascade` kind of the shared `HeldGauge` (review R-7.2 /
+    // #599), rendered as `lazyview_budget_decisions_total{kind="cascade"}`. What it counted is
+    // unchanged: times a child row was NOT kept because keeping it would have taken the cache past
+    // `Config::mem.cascade_hold_bytes`, and times a parent change on a route whose kept rows the
+    // budget stopped had to pay the bounded name read or the whole-view refresh instead of the map.
+    // Counted at the call sites in `crate::accumulate` as a fact on the dirty buffer and reported
+    // per flush by `publish_stats`; it counts decisions, never plain events — and it is a real
+    // counter, not a debug line, because the same `V × N` of live versions that multiplies the
+    // cache's ceiling also multiplies the uncharged whole-view reads a shed route pays.
     // Beats of the leadership lock's own session that could not be answered (review A-06): the
     // session is dropped and re-opened, and the lock confirmed again, on the next beat. One count
     // per beat, never per binlog event: a GC pause or a proxy blip shows here, not in a fatality.
@@ -230,6 +240,208 @@ pub struct Gauges {
     /// Compare with `Config::mem.lag_hold_bytes`; the bound that acts is per target
     /// (`Config::mem.lag_target_bytes`, `exec::Dedup::lag_overflow`).
     pub lag_bytes_held: AtomicU64,
+}
+
+/// The ONE shape of "a buffer the engine bounds by bytes, and what its byte budget decided"
+/// (review R-7.2 of the 2026-12-05 reconciliation, and issue #599): the bytes it holds now, the
+/// decisions its budget made, and the budget it is held to — as `kind`s of one type instead of one
+/// hand-written pair of atomics per buffer. `cascade` is the first kind (`crate::accumulate`: the
+/// child rows the cascade cache keeps, the counter `Config::mem.cascade_hold_bytes` bounds, the
+/// decisions reported per flush by `publish_stats`); the rows of a prepared XA transaction are the
+/// next kind and register through the same function without this type changing.
+///
+/// # The `cascade` kind, as an operator reads it
+///
+/// `lazyview_bytes_held{kind="cascade"}` is the estimated bytes of the child rows the cascade cache
+/// keeps, summed over every live version of every view that has a mapped cascade route — and that
+/// sum IS the budget's pot (review R-8): `Config::mem.cascade_hold_bytes` is ONE process-wide bound
+/// every version draws from, so this number sits at `lazyview_bytes_budget_bytes{kind="cascade"}`
+/// (plus one entry's overshoot, since nothing is evicted) and is held there however many views keep
+/// rows. It is NOT `views × live versions × cascade_hold_bytes` any more — the per-version ceiling
+/// that let the sum grow past the process (64 views reached 64 GiB of a 4.2 GiB one) is gone; the
+/// process-wide bound the body of #592 carried as an open question is now this gauge's behaviour.
+///
+/// Read it with the decisions counter: `held` pinned at `budget` together with a growing
+/// `lazyview_budget_decisions_total{kind="cascade"}` says the pot is full and some views are being
+/// turned away from keeping rows — paying the bounded name read or the whole-view refresh instead.
+/// The pot is first-come and has no fairness beyond that: a big view that fills it leaves the room
+/// gone for the views that arrive after. The remedy is more memory to the process
+/// (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold and so this budget follow) or fewer cascade
+/// views; a held far below budget with no decisions rising says the caches simply are not full.
+///
+/// # Why its value is never a stored copy
+///
+/// #599 is the reason the type exists rather than three more hand-written gauges: a gauge that is
+/// *remembered* is wrong. `Budget::hold` and `Held::drop` take the value their own `fetch_*`
+/// returned and hand it to [`Metrics::set`] — a plain `store(v, Relaxed)` — on a *second* atomic,
+/// so two threads can land those stores in the order the real counter did not: `used == 0` with
+/// `inflight_rows == 5` forever, published verbatim by `src/health/prometheus.rs`. A `HeldGauge`
+/// keeps one atomic per number and offers no operation that writes a value a caller computed: the
+/// only ways in are [`Self::charge`] / [`Self::release`] (a delta, `fetch_add` / `fetch_update`)
+/// and [`Self::decide`], and the only ways out are [`Self::held`] / [`Self::decisions`] — a
+/// `load()` of that same atomic at the moment it is read. Stuck-on-idle is not expressible here,
+/// which is what sharing buys: the pattern that produced #599 three times over (once here, once
+/// for `xa`, once in `supervisor`) becomes one implementation that cannot say it.
+///
+/// # Scope: one registry per process
+///
+/// The same scope as the budget the value is compared with — `Config::mem` comes from the process's
+/// cgroup limit or `LAZYVIEW_MEMORY_BUDGET_BYTES`, and the cascade bound is a process static for
+/// exactly that reason (`crate::accumulate::set_cascade_budget` says why) — so a test binary that
+/// runs several engines in one process renders the bytes that process actually holds, not one
+/// engine's view of them. Asking for a kind that is registered returns the same gauge; a second
+/// startup that resolves a different budget for it says so once, like the budget does.
+#[derive(Debug)]
+pub struct HeldGauge {
+    /// The kind, the label on `/metrics`: `cascade`, `xa`, …
+    kind: &'static str,
+    /// Bytes held now. One atomic, changed only by deltas (see the type's docs).
+    held: AtomicU64,
+    /// Decisions the byte budget made: a keep it refused, a repair it cost. A real counter, not a
+    /// debug line: an operator comparing `held` sitting at `budget` with this rising is reading the
+    /// bound doing its work, and an operator seeing this rise while `held` is far below the budget
+    /// is reading something that should not happen.
+    decisions: AtomicU64,
+    /// The budget the kind is held to, as the startup resolved it (`Config::mem`). Point-in-time by
+    /// nature: the engine resolves its budgets once, and `/metrics` shows what is enforced now.
+    budget: AtomicU64,
+}
+
+/// Test-only count of the aggregate reads [`HeldGauge::held`] does, counted at the atomic itself —
+/// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614), for the byte bound that
+/// reads this aggregate once per kept child row (`crate::accumulate::cache_child`): what a keep
+/// pays must not grow with how many owners charge the kind. A timer says this host was fast on the
+/// day it ran; this count says the code reads ONE number.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LOADS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// One load of a kind's aggregate, from the code that asks for it.
+    pub(crate) fn load() {
+        LOADS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The aggregate loads made on this thread since the last call.
+    pub(crate) fn take() -> u64 {
+        LOADS.with(|v| v.replace(0))
+    }
+}
+
+impl HeldGauge {
+    /// The kind's name, as it labels the metric.
+    pub fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// Charges `bytes` to the kind: the ONLY way bytes get in. A delta, never a total a caller
+    /// computed about itself (that is the shape #599 was filed against).
+    pub fn charge(&self, bytes: u64) {
+        if bytes != 0 {
+            self.held.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Gives `bytes` back, the exact counterpart of [`Self::charge`]. An unbalanced release — more
+    /// than the counter holds — is *refused* rather than subtracted, and a debug build says so: the
+    /// counter belongs to every owner of the kind, so the arithmetic error of one of them must not
+    /// take away the bytes the others still hold. What is refused stays visible on `/metrics` as
+    /// bytes held, which is the conservative direction: an undercount would be a gauge saying the
+    /// engine holds nothing while it holds a cache, and "0 on an idle engine, N when it is not" is
+    /// exactly the reading #599 was filed against.
+    pub fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let refused = self
+            .held
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                v.checked_sub(bytes)
+            })
+            .is_err();
+        debug_assert!(
+            !refused,
+            "the {} gauge was asked to release {} bytes it was not holding: the counter is \
+             unbalanced, and the reading would have gone below what the other owners hold",
+            self.kind, bytes
+        );
+    }
+
+    /// Reports `n` decisions the byte budget made (a keep refused, a route latched as a gap, a
+    /// parent change that paid the bounded read or the refresh because of it), accumulated on the
+    /// caller's own buffer and published per flush (`publish_stats` reporting the cascade cache's
+    /// budget facts), so the number that reaches the gauge is the number that happened.
+    pub fn decide_n(&self, n: u64) {
+        if n != 0 {
+            self.decisions.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// The bytes held now — loaded at the moment of asking, which is the whole point of the type.
+    pub fn held(&self) -> u64 {
+        #[cfg(test)]
+        work::load();
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// The decisions counted so far, loaded at the moment of asking.
+    pub fn decisions(&self) -> u64 {
+        self.decisions.load(Ordering::Relaxed)
+    }
+
+    /// Records the budget this kind is held to, as startup resolved it. Called from the one place
+    /// that installs the bound (`crate::accumulate::set_cascade_budget`), so the gauge and the
+    /// bound an operator is being held to cannot drift apart.
+    pub fn set_budget(&self, bytes: u64) {
+        self.budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The budget, loaded at the moment of asking.
+    pub fn budget(&self) -> u64 {
+        self.budget.load(Ordering::Relaxed)
+    }
+
+    /// `(held, decisions, budget)`, every one loaded now: the rows `/metrics` renders.
+    pub fn values(&self) -> (u64, u64, u64) {
+        (self.held(), self.decisions(), self.budget())
+    }
+}
+
+/// Every kind registered in this process, in registration order (the order `/metrics` renders
+/// them). Process-wide like the budgets the values are compared with — see [`HeldGauge`]'s docs.
+///
+/// The registry owns `&'static` values (a `Box::leak` at registration, the one place): a kind is
+/// registered once and read on every scrape and every charge for the rest of the process's life,
+/// exactly like the budget it is held to, so a reference — rather than a counted `Arc` — is what
+/// the charge path of a hot buffer can use without touching a refcount per event.
+static HELD: Mutex<Vec<&'static HeldGauge>> = Mutex::new(Vec::new());
+
+/// The gauge of one kind, registering it the first time it is asked for. A kind is a name, not a
+/// type: the second caller of the same kind gets the same counter, which is what keeps a process
+/// with several engines reading one number. Called at startup by the code that owns the bytes
+/// (`crate::accumulate` for `cascade`) and by a test that wants to prove the kind machinery counts
+/// and renders independently per kind (`tests::a_kind_counts_held_bytes_and_decisions_on_its_own`).
+pub fn held_gauge(kind: &'static str) -> &'static HeldGauge {
+    let mut m = lock(&HELD);
+    if let Some(g) = m.iter().copied().find(|g| g.kind == kind) {
+        return g;
+    }
+    let g: &'static HeldGauge = Box::leak(Box::new(HeldGauge {
+        kind,
+        held: AtomicU64::new(0),
+        decisions: AtomicU64::new(0),
+        budget: AtomicU64::new(0),
+    }));
+    m.push(g);
+    g
+}
+
+/// Every registered kind, for the Prometheus endpoint.
+pub fn held_gauges() -> Vec<&'static HeldGauge> {
+    lock(&HELD).clone()
 }
 
 /// Gauges of one supervisor connection pool (`pool` = `read` | `write`, `endpoint` = `source` or
@@ -476,6 +688,104 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two kinds count what they are given and nothing else (review R-7.2's anti-vacuity while
+    /// #588's XA kind is still in flight: a second kind is registered here the way a real owner
+    /// registers one, and proved not to share a counter with the first). A `Vec` of one kind that
+    /// everything reads would pass every other test of the type and be worth nothing.
+    #[test]
+    fn a_kind_counts_held_bytes_and_decisions_on_its_own() {
+        let a = held_gauge("test-kind-a");
+        let b = held_gauge("test-kind-b");
+        assert!(
+            std::ptr::eq(a, held_gauge("test-kind-a")),
+            "asking for a kind twice registers it once"
+        );
+        assert!(
+            !std::ptr::eq(a, b),
+            "different kinds are different counters"
+        );
+        let (a_held, a_decided, a_budget) = a.values();
+        let (b_held, b_decided, _) = b.values();
+
+        a.charge(1000);
+        a.charge(500);
+        a.decide_n(1);
+        assert_eq!(a.held(), a_held + 1500, "the charges are the number");
+        assert_eq!(b.held(), b_held, "the other kind did not move");
+        assert_eq!(a.decisions(), a_decided + 1);
+        assert_eq!(b.decisions(), b_decided);
+
+        a.release(1000);
+        assert_eq!(
+            a.held(),
+            a_held + 500,
+            "a release is the counterpart of a charge"
+        );
+        b.charge(64);
+        b.decide_n(3);
+        assert_eq!(b.held(), b_held + 64);
+        assert_eq!(b.decisions(), b_decided + 3);
+        assert_eq!(
+            a.decisions(),
+            a_decided + 1,
+            "and the first kind did not move"
+        );
+
+        // The budget is per kind too, and is the third number `/metrics` renders.
+        b.set_budget(4096);
+        assert_eq!((b.budget(), a.budget()), (4096, a_budget));
+
+        // An unbalanced release is the owner's bug: a debug build says so, and whichever build it
+        // is, the release is refused — the counter keeps the bytes its other owners still hold
+        // rather than going negative or forgetting them.
+        let over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.release(4_000)));
+        if cfg!(debug_assertions) {
+            assert!(
+                over.is_err(),
+                "a debug build says the release was unbalanced"
+            );
+        }
+        assert_eq!(
+            a.held(),
+            a_held + 500,
+            "the over-release changed nothing: the kind's other owners still stand in this counter"
+        );
+    }
+
+    /// #599's acceptance, aimed at the shape rather than at one call site: threads charging and
+    /// releasing one kind at once, and at quiescence the published number is what the process
+    /// actually holds again. A gauge that *remembered* a locally computed total (`store(v,
+    /// Relaxed)` of what this thread's `fetch_*` returned, which is what `supervisor`'s
+    /// `inflight_rows` does) can end this loop with the number of some interleaving nobody has —
+    /// permanently, because after the last release nothing stores again. There is no sleep here and
+    /// no timeout: the assertion is at quiescence, after every thread joined.
+    #[test]
+    fn concurrent_charges_cannot_leave_the_gauge_lying() {
+        let g = held_gauge("test-hammer");
+        let base = g.held();
+        let threads = (0..8)
+            .map(|_| {
+                // `g` is `&'static HeldGauge` (Copy): the threads share the one counter, which is
+                // the thing under test.
+                std::thread::spawn(move || {
+                    for _ in 0..2_000 {
+                        g.charge(7);
+                        std::hint::spin_loop();
+                        g.release(7);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(
+            g.held(),
+            base,
+            "every charge was released, so the number an operator reads is what the process holds"
+        );
+    }
 
     #[test]
     fn lock_recovers_a_poisoned_mutex() {

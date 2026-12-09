@@ -1,22 +1,19 @@
 //! connections: the three source roles, the target, retries, and the errors each of them answers.
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::engine::read::{bounded_set_text, lag_error, read_wait_target};
+use crate::binlog::{self, Flavor};
 use crate::engine::Target;
 use crate::engine::*;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
 use crate::metrics::Metrics;
-use crate::supervisor::{self, Supervisor};
+use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use mysql_async::{Conn, Opts};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn, Level};
+use tokio::sync::watch;
+use tracing::{info, warn};
 
 pub(crate) fn is_tls_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
@@ -690,33 +687,7 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod role_dsn_tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
     use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
-    use crate::engine::*;
 
     /// The three source roles the network tests aim a fault at (chaos plan F4): unset ⇒ the
     /// service's own endpoint (a run without the hooks opens nothing new), set ⇒ that role's

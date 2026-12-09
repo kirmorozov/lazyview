@@ -1,30 +1,23 @@
 //! lag and floors: what each target still owes, what the saved position may not pass, and what a set write costs.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::cascade;
-use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::accumulate::{extend_partial, KeySet, UnitSet, ViewDirty};
+use crate::analyze::{Mode, ViewPlan};
+use crate::binlog::Position;
+use crate::config::LagOverBudget;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::flush::units_bytes;
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::INT_KEY_BYTES;
-use crate::engine::*;
 use crate::engine::{
-    Built, Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, Refreshed, RoundDebt, Slot,
-    Version,
+    Engine, FloorPin, Lag, LagHeld, LagHeldAt, LagRetry, Next, Refreshed, RoundDebt, Slot, Version,
 };
 use crate::lookback::Lookback;
 use crate::metrics::Metrics;
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use anyhow::Result;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn, Level};
+use tracing::{debug, info, warn};
 
 impl Version {
     /// Takes back the changes a build of this slot buffered, when its build failed
@@ -1533,6 +1526,14 @@ impl Engine {
     /// the slot, and `target_down` and `rebuild_routes` need `self` to itself.
     pub(super) async fn lag_end(&mut self, mut retry: LagRetry, r: Result<Refreshed>) {
         let i = retry.i;
+        // The gap-window fallback this retry's feed decided, charged as `live_end` charges it for
+        // the flush's rounds (the process counter only: this buffer is a lag group's, not the
+        // live version's, and its `merge` deliberately does not carry the fact — it is not the
+        // live view's tally to fold, and charging it twice is exactly what taking it here stops).
+        let gap_mark_all = std::mem::take(&mut retry.dirty.gap_mark_all);
+        if gap_mark_all != 0 {
+            crate::metrics::Metrics::add(&self.metrics.cascade_gap_mark_all, gap_mark_all);
+        }
         let (t, name, plan) = (retry.t.clone(), retry.name.clone(), retry.plan.clone());
         let s = &mut self.slots[i];
         let Some(l) = s.live.as_mut() else {
@@ -2121,33 +2122,9 @@ pub(super) const FLOOR_STALL_WARN: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
     use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
+    use anyhow::anyhow;
 
     /// The two directions the cursor's price has to get right, at the numbers the chaos legs
     /// measured: the same 78,766-byte statement is a 157 s one on the link sliced to a byte per
@@ -2659,6 +2636,7 @@ pub(super) mod tests {
             swapped: vec!["t1".to_string()],
             lock_wait: Vec::new(),
             cache: crate::cascade::Cache::default(),
+            seed_gap: Vec::new(),
             refused: Vec::new(),
             carry: Vec::new(),
         };

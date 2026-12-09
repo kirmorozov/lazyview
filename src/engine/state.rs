@@ -1,30 +1,24 @@
 //! `_lazyview_state`: the rows lazyview writes about itself, the saved position, and the published figures.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{KeySet, UnitSet};
+use crate::analyze::ViewPlan;
+use crate::binlog::Position;
 use crate::engine::fence::XA_PIN_MAX;
 use crate::engine::lag::{
     pair_publishes_the_rows_set, save_floor_of, set_write_affordable, set_write_budget,
-    set_write_due, set_write_hold_bound,
+    set_write_hold_bound,
 };
 use crate::engine::plan::{mode_name, pending_ids};
-use crate::engine::startup::served_sofar;
 use crate::engine::*;
 use crate::engine::{LiveRefresh, ShownState, Slot, WaitingFor};
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::{self, StateUpdate};
 use crate::metrics::Metrics;
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
-use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use crate::source::Cursor;
+use anyhow::Result;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn, Level};
+use std::time::Instant;
+use tracing::{debug, error, info, warn};
 
 /// The once-a-minute clocks of the `Engine::core_events` warnings (guard R1 c; one per warning).
 pub(super) static LAST_UNKNOWN: AtomicU64 = AtomicU64::new(0);
@@ -500,9 +494,35 @@ impl Engine {
                     .or(s.next.as_ref().map(|n| &n.plan))
                     .or(s.last_plan.as_ref());
                 let mode = plan.map(|p| mode_name(p).0).unwrap_or("unknown");
-                let (tally, pending, cached) = match s.live.as_mut() {
+                let (tally, pending, cached, kept_bytes, budget_events) = match s.live.as_mut() {
                     Some(l) => {
                         let mut t = std::mem::take(&mut l.dirty.tally);
+                        // The cascade cache's budget decisions since the last flush (R-01): a
+                        // u64 take on the same buffer the tally is taken from. Reported twice, in
+                        // the two shapes that answer different questions (review R-7.2): into this
+                        // view's own tally, which is how an operator finds WHICH view the bound
+                        // stopped serving (`/stats`' `cascade_budget_decisions`, and the chaos
+                        // scenario's proof), and below into the `decisions` of the `cascade` kind
+                        // of the shared gauge, which is the process's number on `/metrics`.
+                        let budget_events = std::mem::take(&mut l.dirty.cascade_budget_events);
+                        t.cascade_budget_decisions += budget_events;
+                        // The same buffer-to-tally take for the gap windows this flush ended in
+                        // the whole-view refresh (review, lv-super-deputy: what the budget's
+                        // permanent latch COSTS must be pin-able per view — `all` coalesces, so
+                        // however many parent changes a flush met on gapped routes, this rises by
+                        // at most one, which is the number the chaos scenario asserts). The
+                        // rounds that already ran charged and took their facts in `live_end` /
+                        // `lag_end`; what is left on the buffer is the decisions made after the
+                        // last refresh of this flush — a refresh that never ran (an idle flush
+                        // whose feed still met a gapped route) is answered at the NEXT flush, and
+                        // its fact rides here. Charged as those sites charge it: the process
+                        // counter and this view's tally, one decision once.
+                        let gap_mark_all = std::mem::take(&mut l.dirty.gap_mark_all);
+                        t.cascade_gap_mark_all += gap_mark_all;
+                        crate::metrics::Metrics::add(
+                            &self.metrics.cascade_gap_mark_all,
+                            gap_mark_all,
+                        );
                         // Rows the core's consumer skipped are not counted by `feed_rows`
                         // (that is executor (b)'s path): lift them into the engine's counter
                         // as this tally takes them.
@@ -521,11 +541,20 @@ impl Engine {
                                 .iter()
                                 .map(|r| r.rows.len() as u64)
                                 .sum(),
+                            // The bytes the same cache holds, one read of the counter the budget
+                            // itself maintains (no walk): this view's number of the shared
+                            // `cascade` gauge, and the number the bound is compared with.
+                            l.dirty.cache_bytes.get(),
+                            budget_events,
                         )
                     }
                     None => Default::default(),
                 };
                 crate::metrics::Metrics::add(&self.metrics.cascade_rows, tally.cascade_rows);
+                // The budget's decisions since the last flush, into the `cascade` kind of the
+                // shared gauge (review R-7.2): `decide_n` is a delta `fetch_add`, so the number that
+                // reaches `/metrics` is the number that happened, whatever else is publishing.
+                crate::accumulate::cascade_held_gauge().decide_n(budget_events);
                 // Freshness (review O-01): a view left with nothing buffered has applied every
                 // change it was handed, so its stamp is the head it was fed to — one `u64` store
                 // per flush per view, never per event. A view with work kept, a build in flight,
@@ -550,6 +579,7 @@ impl Engine {
                     flush: std::mem::take(&mut s.stats),
                     pending,
                     cascade_cached_rows: cached,
+                    cascade_cached_bytes: kept_bytes,
                     // The streak the alerting reads (O-02): one u32 read per view per flush,
                     // no new per-event work (`Slot::refresh_failures` moves only on a refresh
                     // outcome; its zeroing is the success path's `std::mem::take`).
@@ -570,6 +600,12 @@ impl Engine {
                 }
             })
             .collect();
+        // The cascade cache's kept bytes are NOT published here (review R-7.2 / #599): the shared
+        // `cascade` gauge is charged by `accumulate::KeptBytes` when a row is kept and released when
+        // it leaves, including when the cache leaves with its buffer, and `/metrics` loads it at
+        // scrape time. What used to happen — sum the live versions' counters and `Metrics::set` the
+        // result — could publish bytes an engine had already given back, up to the next flush, and
+        // it cost this pass a read per live version per flush for a number nobody was reading then.
         self.stats_tx.send(views);
     }
 
@@ -944,32 +980,8 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
     use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
     use crate::engine::startup::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
 
     /// The served-rebuild floor a restart keeps covers exactly the rows `meta::serve_rebuild`

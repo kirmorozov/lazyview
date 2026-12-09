@@ -1,30 +1,23 @@
 //! flushes: when the buffers go out, what a flush still owes, and the dedup job it hands work to.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::datum::{Datum, Key};
+use crate::accumulate::{UnitSet, ViewDirty};
+use crate::analyze::Mode;
+use crate::binlog::{self, Item, Position};
 use crate::engine::connect::connect_retry_delay;
-use crate::engine::lag::since_after_round;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::state::OTEL_CORE;
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::*;
 use crate::engine::{BuildDone, Drained};
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta;
 use crate::metrics::Metrics;
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, Reader, SourceCaps, SourceItem};
-use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use crate::source::{mysql, Reader, SourceItem};
+use anyhow::{anyhow, Result};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn, Level};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
 
 /// Flushes taking longer are logged (debug) with their slowest steps.
 pub(super) const SLOW_FLUSH: Duration = Duration::from_secs(1);
@@ -932,32 +925,9 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
+    use crate::datum::{Datum, Key};
     use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
     use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
 
     /// `Version::since` belongs to the buffer it is the oldest position of, so the round that

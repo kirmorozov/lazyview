@@ -1,21 +1,15 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{self, KeySet, ViewDirty};
+use crate::analyze::{Mode, ViewPlan};
+use crate::binlog::{self, Position};
 use crate::cascade;
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::datum::{Datum, Key};
+use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{
-    lag_entry_held, lower_since, save_floor_of, stale_from, LAG_MAX_FAILURES,
-};
+use crate::engine::lag::{lag_entry_held, lower_since, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
@@ -23,22 +17,20 @@ use crate::engine::{
     BuildDone, BuildKind, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier, Slot, Version,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::mv::{self, BuildTarget, Layout};
 use crate::plan_swap;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
-use crate::supervisor::{self, Supervisor};
+use crate::source;
+use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::binlog::events::{Event, EventData};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use mysql_async::{Conn, Opts};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn, Level};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, error, info, warn};
 
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
@@ -149,11 +141,12 @@ impl Engine {
                     .await;
             }
         }
-        // A full-mode view has nothing to apply to the shadow table: a rebuild, or the first
-        // build of a view without a live version, swaps it in itself, keeping the DDL off the
-        // binlog loop.
-        let first = self.slots[idx].live.is_none() && !partial;
-        let swap = (routine || first) && matches!(plan.mode, Mode::Full(_));
+        // A full-mode view has nothing to apply to the shadow table, so every build of one swaps
+        // it in itself, off the binlog loop and while the target answers: a routine rebuild, a
+        // first build, a re-plan, and the whole-view catch-up of a lagging or rejoining target
+        // (#645: that catch-up's rename ran on the loop under a fixed bound, which a target whose
+        // DDL is slow but answering failed on every attempt, so the debt was never paid).
+        let swap = matches!(plan.mode, Mode::Full(_));
         // LAZYVIEW_TEST_BUILD_DELAY: a long build, for tests.
         let test_delay = self
             .cfg
@@ -887,6 +880,7 @@ impl Engine {
             swapped,
             lock_wait,
             cache,
+            seed_gap,
             refused,
             buffered: _,
             // Already folded onto `n.carry` by `apply_build_report`, which every report of this
@@ -901,7 +895,43 @@ impl Engine {
                 return;
             }
         };
-        let log = n.dirty.cache.install(cache);
+        // R-8: the pot, re-checked at the one instant this build's cache becomes live. `seed_cache`
+        // reserved its rows against the room the shared `cascade` gauge had when the seed read ran;
+        // other views may have taken that room while this build was still reading the source. Installing
+        // anyway would put a whole seeded cache on the gauge past the pot, and nothing is ever evicted,
+        // so the overshoot would sit there for the version's whole life. So the install is refused as a
+        // unit: the version goes live with an EMPTY cache and every cascade route latched as a budget
+        // gap — the same state a refused keep produces, so the view is correct and merely pays the
+        // bounded name read or the whole-view refresh on a parent change, never a rebuild and never a
+        // wrongly-trusted map. `drain` below then replays the seeding log through the budget-checked
+        // call sites, which refuse it for the same reason.
+        let budget = accumulate::cascade_budget();
+        let others = n
+            .dirty
+            .cache_bytes
+            .gauge()
+            .held()
+            .saturating_sub(n.dirty.cache_bytes.get());
+        let install_refused =
+            budget > 0 && others.saturating_add(accumulate::cache_bytes(&cache)) > budget;
+        let log = n.dirty.cache.install(if install_refused {
+            cascade::Cache::default()
+        } else {
+            cache
+        });
+        // The seeded cache arrived whole and its read already enforced the byte budget, so the
+        // buffer accounts it with the one walk (R-01); `drain` below replays the seeding log
+        // through the budget-checked child/parent call sites and adjusts from there. A route the
+        // seed skipped keeps its gap (latched, warned once) — and a refused install latches all of
+        // them, because it kept none.
+        n.dirty
+            .cache_bytes
+            .set(accumulate::cache_bytes(&n.dirty.cache));
+        for (ci, &skipped) in seed_gap.iter().enumerate() {
+            if skipped || install_refused {
+                accumulate::note_cascade_over_budget(&mut n.dirty, ci);
+            }
+        }
         accumulate::drain(&n.plan, &mut n.dirty, log);
         n.refused.extend(refused);
         n.swapped.extend(swapped);
@@ -1172,30 +1202,22 @@ impl Engine {
                         continue;
                     }
                 }
-                let timeout = self.cfg.target_timeout;
-                // The tail of a swap the swap task already tried (or gave up on): the shared
-                // reader never waits for a lock it cannot get, so this single try uses the
-                // shortest wait the server allows and no retry (N-02). The operator's bounded
-                // wait (`swap_lock_wait_s`) is spent in the swap task, off the loop.
+                // The tail of a swap the build task or the swap task already tried (or left to the
+                // engine): the shared reader never waits for a lock it cannot get, so this single
+                // try uses the shortest wait the server allows and no retry (N-02). The operator's
+                // bounded wait (`swap_lock_wait_s`) is spent off the loop. The statements run as
+                // every round trip of the loop does (`on_target`, #527): a target whose DDL is slow
+                // is waited for, and only one that stops answering ends the swap with a timeout.
                 let (swap_wait, session_wait, m) = (
                     Self::LOOP_SWAP_LOCK_WAIT_S,
                     self.cfg.lock_wait_s,
                     self.metrics.clone(),
                 );
-                match self.target_conn(&t).await {
-                    Ok(c) => {
-                        match tokio::time::timeout(
-                            timeout,
-                            target::swap(c, kind, &ts, &n.name, swap_wait, session_wait, true, &m),
-                        )
-                        .await
-                        {
-                            Ok(r) => r,
-                            Err(_) => Err(anyhow!("timed out after {timeout:?}")),
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
+                let name = n.name.clone();
+                self.on_target(&t, async |c, _| {
+                    target::swap(c, kind, &ts, &name, swap_wait, session_wait, true, &m).await
+                })
+                .await
             };
             match r {
                 Ok(()) => {
@@ -1267,12 +1289,17 @@ impl Engine {
                     // A first build (no live version yet) or a partial add: there is no
                     // serving table to keep, so the target fails as for any other swap error
                     // — but the connection is healthy (a lock timeout is not a connection
-                    // fault) and the retry runs as a new build task, never on the loop.
+                    // fault) and the retry runs as a new build task, never on the loop. A
+                    // Full-mode target that owes the whole view keeps owing it (#214, the
+                    // same rule as the arm below): its entry's backoff builds again, rather
+                    // than `retry_down` rebuilding onto a target that only met a reader.
                     warn!(view = %n.name, target = %t, "the swap gave up on the table lock: {e:#}");
                     let e = e.context(format!("swapping in new version on target {t}"));
                     n.targets.retain(|x| *x != t);
                     let plan = n.plan.clone();
-                    self.target_down(i, &n.name, &t, Some(&plan), &e).await;
+                    if !self.lag_after_build_fail(i, &t, &plan) {
+                        self.target_down(i, &n.name, &t, Some(&plan), &e).await;
+                    }
                     first_err.get_or_insert(e);
                 }
                 Err(e) => {
@@ -1510,6 +1537,13 @@ impl Engine {
             ..Default::default()
         };
         live_dirty.cache = std::mem::take(&mut n.dirty.cache);
+        // The byte-budget bookkeeping belongs to the cache, so it moves with it (R-01);
+        // `merge` below deliberately does not fold these (the `cache` rule).
+        live_dirty
+            .cache_bytes
+            .absorb(std::mem::take(&mut n.dirty.cache_bytes));
+        live_dirty.cascade_budget_gap = std::mem::take(&mut n.dirty.cascade_budget_gap);
+        live_dirty.cascade_budget_events = std::mem::take(&mut n.dirty.cascade_budget_events);
         live_dirty.merge(n.dirty);
         live_dirty.all |= full_again;
         // Changes not applied to the shadow (a swap that was retried, or ran in the background)
@@ -2006,6 +2040,7 @@ pub(super) async fn swap_task(
             swapped,
             lock_wait,
             cache: cascade::Cache::default(),
+            seed_gap: Vec::new(),
             refused: Vec::new(),
             buffered: None,
             // Nothing to carry: this path swaps a table the caller already prepared.
@@ -2116,8 +2151,29 @@ pub(super) async fn prepare_target(
 /// cascade after this read is in the binlog this version replays, so none falls between the
 /// two reads. Plain reads, no transaction: the caller reads the binlog position AFTER the seed,
 /// so the gap window covers every change the seed may have seen (replay re-derives the rest).
-pub(super) async fn seed_cache(conn: &mut Conn, plan: &ViewPlan) -> Result<cascade::Cache> {
+pub(super) async fn seed_cache(
+    conn: &mut Conn,
+    plan: &ViewPlan,
+    skipped: &mut Vec<bool>,
+) -> Result<cascade::Cache> {
     let mut cache = cascade::Cache::default();
+    // The byte budget (R-01, budget PR M4): the seed read keeps rows only while they fit it,
+    // cumulatively over the routes, so a build of a view over a huge child table cannot fill
+    // the cache from the source alone. A route that had to skip is returned in `skipped` so the
+    // install site latches its gap (`ViewDirty::cascade_budget_gap`); the rows a skip drops are
+    // the rows a later parent change names or refreshes for, bounded work, never a rebuild.
+    let budget = crate::accumulate::cascade_budget();
+    // R-8: the budget is ONE process-wide pot, not a per-build ceiling. The seed fills this build's
+    // cache only up to the room the shared `cascade` gauge leaves — `budget - gauge.held()`, where
+    // the gauge's bytes are every OTHER live version's (this build's `next` version holds none of
+    // the pot yet) — so `V` builds of `V` views together stay inside the one pot instead of each
+    // topping it up on its own. `held` still counts this build's rows cumulatively over the routes.
+    // First-come and no fairness beyond that: the builds that run first take the room, later ones
+    // seed less and their routes latch as a gap (correct, repaired on a parent change). The read is a
+    // relaxed load on the build task; the authoritative per-event gate is `cache_child` on the engine
+    // task, which checks the same pot whenever a kept row actually moves the counter.
+    let room = budget.saturating_sub(crate::accumulate::cascade_held_gauge().held());
+    let mut held: u64 = 0;
     for (ci, c) in plan.cascades.iter().enumerate() {
         let Some(sql) = cascade::seed_sql(c) else {
             continue;
@@ -2129,6 +2185,15 @@ pub(super) async fn seed_cache(conn: &mut Conn, plan: &ViewPlan) -> Result<casca
         while let Some(row) = result.next().await? {
             let vals = row.unwrap();
             let (key, kept) = cascade::seed_row(c, vals);
+            let e = crate::accumulate::kept_entry_bytes(&key, &kept) as u64;
+            if budget > 0 && held + e > room {
+                if skipped.len() <= ci {
+                    skipped.resize(ci + 1, false);
+                }
+                skipped[ci] = true;
+                continue;
+            }
+            held += e;
             cache.put(ci, key, kept);
         }
     }
@@ -2267,7 +2332,14 @@ pub(super) async fn build_task(
                     .with_context(|| format!("the build of `{name}` cannot read its source"))?;
             }
         }
-        let cache = on_source(&src_peer, every, m, seed_cache(&mut src, &plan)).await?;
+        let mut seed_gap = Vec::new();
+        let cache = on_source(
+            &src_peer,
+            every,
+            m,
+            seed_cache(&mut src, &plan, &mut seed_gap),
+        )
+        .await?;
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -2522,6 +2594,7 @@ pub(super) async fn build_task(
             swapped,
             lock_wait,
             cache,
+            seed_gap,
             refused,
             buffered: None,
             carry: carry_all,
@@ -2554,32 +2627,9 @@ pub(super) async fn build_task(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
+    use crate::datum::Datum;
     use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
     use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
 
     /// A build whose task is over without its report is abandoned — but only once the report has
@@ -2751,6 +2801,7 @@ pub(super) mod tests {
                     swapped: Vec::new(),
                     lock_wait: Vec::new(),
                     cache: cascade::Cache::default(),
+                    seed_gap: Vec::new(),
                     refused: Vec::new(),
                     buffered: None,
                     carry: Vec::new(),
@@ -2962,6 +3013,9 @@ pub(super) mod tests {
                     swapped: swapped.into_iter().map(str::to_string).collect(),
                     lock_wait: Vec::new(),
                     cache: cascade::Cache::default(),
+                    // The cache is empty here, so no cascade route had to skip a row for the byte
+                    // budget: nothing for the install site to latch.
+                    seed_gap: Vec::new(),
                     refused: Vec::new(),
                     buffered: None,
                     carry,

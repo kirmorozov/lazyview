@@ -430,6 +430,21 @@ reads.
   replays them as the deletes, or foreign-key updates, the storage engine made: every way the
   view reads that table (units, lookups, further cascades) follows them as logged changes, and
   only the affected rows are refreshed.
+* That cache's memory is **one byte budget for the whole process**, not one per view or per live
+  version: half a hold of `LAZYVIEW_MEMORY_BUDGET_BYTES` (`U / 8`, `U` being the total less its
+  reserve), one pot every view and every live version of it draws from, so the number of cascade
+  views does not scale what the process holds there. A child row that would take the aggregate past
+  the pot is not kept (nothing already kept is evicted, which is why the pot reads at its budget
+  plus one row) and the route is latched as a **budget gap**: from then on a parent change on that
+  route does not trust the cache — it names the units from the materialized table where the route
+  can (a cascade `DELETE` whose foreign key the view projects as a bare column), else it refreshes
+  the whole view in place. Correct either way, and slower; never a rebuild. The pot is first-come,
+  so one view over a large child table can fill it and leave the views that come after keeping
+  nothing new; the latch heals when the route is seeded again (a build of the view). What it costs
+  this view is counted per view (`cascade_budget_decisions` in
+  [/stats](operations.md#per-view-update-statistics)) and [metrics](operations.md#metrics) says how
+  to read the pot itself. The remedy is more memory to the process, or fewer views whose cascade the
+  plan cannot trace through the parent's row.
 * Where the cache cannot keep the child — no primary or NOT NULL unique key, or a foreign key
   compared by collation or type conversion — a delete or key update on the parent triggers an
   online rebuild of the view (at most once per `LAZYVIEW_FULL_REFRESH_MS`, never more than one at
@@ -521,6 +536,19 @@ INSERT INTO _lazyview (name, definition, targets) VALUES
   needs its rows: the engine logs `build failed: the source read stopped after N row(s): the peer
   stopped answering …` at WARN, the view's row reads `error` with that reason, and the build is
   retried with backoff once the source answers again.
+* The catch-up after a build follows the same rule. It applies the changes buffered while the build
+  ran on a source connection of its own, and while one of its round trips there waits — a lookup
+  that names the units those changes moved, or the position read that closes them — the engine
+  opens a connection of its own to the source every `LAZYVIEW_TARGET_TIMEOUT_MS`; one that gets
+  through the 10 s connect bound means the source is only busy and the read runs on. A source that
+  answers nothing fails that catch-up. The binlog loop takes its report in once the source answers
+  again (the flush that reads it checks visibility on the source first), and then the catch-up
+  fails the way any failed catch-up does: the engine logs ``applying the changes buffered during
+  the build of `<view>`: … the peer stopped answering while a long statement ran …`` at ERROR, the
+  view's row reads `error` with that reason, and the version that never served is built again with
+  backoff; that build reads the changes the catch-up held from the source, so none is lost. Nothing
+  else is failed for it: the loop's own source connection is not replaced, and the other views are
+  not touched.
 * The engine's own work on the source follows the same rule. While one of the binlog loop's round
   trips to the source waits — a flush's reads and its visibility fence, the catalog and position
   reads of a re-plan, the loop's 30 s `DO 1` ping, the start checks, the resume seed — the engine
@@ -646,7 +674,13 @@ business (`src/target/decls.rs:4-17`):
    never logs one, and none is ever an error. Its only service to them is to carry one across a
    rebuild, because a rebuild swaps in a NEW table and an index the operator made on the old one
    would otherwise vanish with it (trigger 2 of [when the reconciler
-   runs](#when-the-reconciler-runs)).
+   runs](#when-the-reconciler-runs)). A name the view declares is never one of them, whatever the
+   table carries under it: the declaration owns its name, so the rebuild's read of the table it
+   replaces leaves out every index the definition declares and every index `built_indexes` says
+   lazyview built (`owned_names` at `src/target/decls.rs:1702`, read at `src/engine/build.rs:2341`);
+   and a `carry_indexes` entry an older version could leave behind under such a name is not created
+   a second time — the declaration's own index is built once and the carry record is cleared behind
+   it (`with_carry` at `src/target/decls.rs:1682`, spent at `src/engine/indexes.rs:519-533`, #624).
 
 The line between what the reconcile drops and what it leaves is its **own record, never a
 shape**: an index the table carries that lazyview built from a declaration the definition no
@@ -819,6 +853,15 @@ maintaining the view without it. The view stays `ready`; `last_error` is not use
 is rebuilt; the declaration is never tried again — not by a later pass, not by a restart — until
 it changes. Changing the declaration (its text, or the view's own statement) clears its record and
 gives it one new attempt. Fix the data or the statement, then edit the declaration.
+
+**On PostgreSQL, a name another relation holds is refused — and its relation is never touched.**
+Index names are schema-wide there, so a declaration whose name the target's schema already carries
+— an operator's index on another table, say — is refused with `42P07 … already exists` like any
+other refusal: one `ERROR` line, a `failed_indexes` record, the view runs without it
+(`src/target/postgres.rs:1154`, #624). A refusal cleanup drops only what the refused statement
+itself left: an INVALID index of this very table under that name, and only when the catalog says
+there is one — a refusal raised before the build created nothing, and the relation the name then
+points at is somebody else's (`invalid_index_on` at `src/target/postgres.rs:1214`).
 
 **What counts as text the grammar cannot read.** A follow-up statement that is neither spelling
 (`DROP TABLE items;` after the view), a `CREATE` with no `INDEX`, an `ON` missing before the table,

@@ -1,12 +1,9 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::accumulate::{KeySet, ViewDirty};
+use crate::analyze::{self, ViewPlan};
+use crate::binlog::{self, Position};
+use crate::catalog::Catalog;
+use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::build::seed_cache;
 use crate::engine::connect::{
@@ -15,29 +12,26 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat};
 use crate::engine::plan::mode_name;
-use crate::engine::stream::stream_pause;
 use crate::engine::*;
 use crate::engine::{
     BuildKind, CatalogFailures, Engine, ImageRefusals, LeaderState, LeaderWriteGate,
-    LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, StreamEnd, StreamingGauge,
-    Target, Version, Writes,
+    LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, Target, Version, Writes,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
+use crate::mv;
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::{self, mysql, Cursor};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
+use anyhow::{bail, Context, Result};
+use mysql_async::{Conn, Opts};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn, Level};
+use std::time::Instant;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, error, info, warn};
 
 /// Run the service until `shutdown` turns true (or, for `once`, until done). With
 /// `cfg.sync == false` this is the setup and migration run (`lazyview setup`): create and
@@ -671,6 +665,10 @@ impl Engine {
         // The one total every byte budget was derived from, and where it came from (the line an
         // operator reads when comparing the container's limit with the buffers, review N-06).
         info!("{}", cfg.mem.summary());
+        // The cascade cache's byte budget travels with the other budgets resolved once here
+        // (R-01, budget PR M4): the counter and stop-keep at the put/child/parent call sites of
+        // `crate::accumulate` read it as one relaxed load per keep, never resolve anything.
+        crate::accumulate::set_cascade_budget(cfg.mem.cascade_hold_bytes as u64);
         let mut dedup = crate::exec::Dedup::new(
             zero.clone(),
             cfg.batch_max_keys.max(1),
@@ -711,6 +709,16 @@ impl Engine {
             target_bytes: cfg.mem.lag_target_bytes,
             hold_max: cfg.lag_hold_max,
         });
+        // Every engine carries the budget it was configured with, and this is the only place an
+        // engine is built: `Engine` is private to this module with one construction site (below),
+        // `Engine::start` is `pub(super)` with one caller (`run`), so no path reaches an `Engine`
+        // without the `set_cascade_budget` above having run. Pinned here because the alternative is
+        // silent — `CASCADE_BUDGET` starts at 0, which means the bound is off.
+        debug_assert_eq!(
+            crate::accumulate::cascade_budget(),
+            cfg.mem.cascade_hold_bytes as u64,
+            "the cascade cache's byte budget is resolved where the engine is built"
+        );
         // Detached: the task ends when the engine, owner of its only sender, is dropped.
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
@@ -1737,7 +1745,11 @@ impl Engine {
         // reader's own snapshot coordinates name its relaying log, never the writer's stream,
         // so under the read split the position is read on the writer connection.
         self.read_barrier().await?;
-        let mut cache = self.src.run(async |c| seed_cache(c, plan).await).await?;
+        let mut seed_gap = Vec::new();
+        let mut cache = self
+            .src
+            .run(async |c| seed_cache(c, plan, &mut seed_gap).await)
+            .await?;
         cache.gap_until = Some(match &mut self.read_role {
             Some(rr) => {
                 rr.ctrl
@@ -1895,6 +1907,19 @@ impl Engine {
             table_heads: HashMap::new(),
         });
         self.slots[idx].sync_declared_keys();
+        // The seed read above enforced the cascade cache's byte budget (R-01, budget PR M4):
+        // account the resumed version's cache with the one walk and latch the gap on every route
+        // the seed had to skip (warned once per route by the note).
+        if let Some(l) = self.slots[idx].live.as_mut() {
+            l.dirty
+                .cache_bytes
+                .set(crate::accumulate::cache_bytes(&l.dirty.cache));
+            for (ci, &skipped) in seed_gap.iter().enumerate() {
+                if skipped {
+                    crate::accumulate::note_cascade_over_budget(&mut l.dirty, ci);
+                }
+            }
+        }
         Ok(rest)
     }
 }
@@ -1902,31 +1927,6 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod managed_service_tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
     use crate::engine::stream::*;
     use crate::engine::*;
 

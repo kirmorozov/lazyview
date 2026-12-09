@@ -561,7 +561,7 @@ pub(crate) async fn fence_and_wait(
         // gone), so a reset that lands on the fence's own connect or terminate is retried under
         // the one network-edge policy instead of parking the zombie until the next settle. The
         // `pg_stat_activity` deadline poll below stays a poll.
-        let c = crate::target::with_retry(
+        let c = crate::supervisor::retrying(
             metrics,
             "fencing a target backend",
             crate::supervisor::Policy::STATEMENTS,
@@ -1294,20 +1294,6 @@ impl PgConn {
             metrics,
         )
         .await
-    }
-
-    /// The DELETEs of `keys` by row key (T4.3), batched like `crate::mv::delete_keys`.
-    #[allow(dead_code)] // no caller yet: the flush deletes in-transaction through `write_tx` -> `delete_keys_on`, so only this method's shape mirrors `crate::mv::delete_keys`
-    pub(crate) async fn delete_keys(
-        &self,
-        schema: &str,
-        table: &str,
-        layout: &Layout,
-        keys: &[Key],
-        w: &WriteOpts,
-        metrics: &Metrics,
-    ) -> Result<()> {
-        delete_keys_on(&self.client, schema, table, layout, keys, w, metrics).await
     }
 
     /// The current rows of the units in `chunk` (all rows when `None`), for a diff (T4.4). Every

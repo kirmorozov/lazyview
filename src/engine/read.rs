@@ -1,27 +1,23 @@
 //! the read endpoint: the barrier, the position a read must see, and the lookups a refresh asks it.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::analyze::{self, ViewPlan};
+use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
-use crate::engine::connect::{connect_source, server_code, ReadTimedOut};
+use crate::engine::connect::{server_code, ReadTimedOut};
 use crate::engine::indexes::without_collate;
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::mv::{self, Layout};
+use crate::source::{self, mysql};
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use tracing::{debug, error, info, warn, Level};
+use anyhow::{anyhow, bail, Result};
+use mysql_async::{Conn, Value};
+use std::collections::BTreeMap;
+use tracing::warn;
 
 impl ReadRole {
     /// The bound in whole seconds, rounded up, floor 1: the wait's own timeout argument.
@@ -1108,33 +1104,6 @@ impl Iterator for LookupRun<'_> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
-    use crate::engine::*;
 
     /// The bounded name read's chunk split for a two-column route: `query_chunk` keys, capped by the
     /// statement's placeholder budget divided by the COLUMNS per key — so `cols == 2` splits at

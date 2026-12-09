@@ -1,17 +1,13 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::analyze::{Mode, ViewPlan};
+use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     hand_kept_keys, hand_rebuild_to_build, holds_at_read, kept_after_no_target_round, lower_since,
     owe_excluded_target, since_after_round, stale_from,
 };
-use crate::engine::startup::run;
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::SweepRound;
 use crate::engine::*;
@@ -19,18 +15,17 @@ use crate::engine::{
     BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, Refreshed, RoundDebt,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta;
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
+use crate::mv::{self, Layout};
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::Cursor;
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn, Level};
+use tracing::{debug, info, warn};
 
 /// Consecutive failed refreshes of a live view after which its state rows show the error (it is
 /// retried with backoff all the same, never re-planned or rebuilt).
@@ -684,6 +679,24 @@ impl Engine {
                 }
             }
             Ok(r) => {
+                // The gap-window fallback this flush's feed decided, charged where the Metrics live
+                // (never in accumulate, lv-super ruling). Taken from the view's OWN buffer, not
+                // from the flush's copy: `finish_refresh` (and the sweep's arm) replace that copy
+                // with `ViewDirty { ..Default::default() }` on the way here, so a decision that
+                // rode with the flush was already gone — the reason `take` keeps this fact beside
+                // `cascade_budget_events`. Whichever of this arm and `publish_stats` comes first
+                // takes it, so the one decision is published once; the view's tally gains the same
+                // count, which is how `/stats` says WHICH view the latch cost the read of.
+                if let Some(l) = self.slots[i].live.as_mut() {
+                    let gap_mark_all = std::mem::take(&mut l.dirty.gap_mark_all);
+                    if gap_mark_all != 0 {
+                        l.dirty.tally.cascade_gap_mark_all += gap_mark_all;
+                        crate::metrics::Metrics::add(
+                            &self.metrics.cascade_gap_mark_all,
+                            gap_mark_all,
+                        );
+                    }
+                }
                 let s = &mut self.slots[i];
                 s.retry_at = None;
                 let shown = std::mem::take(&mut s.refresh_failures) >= REFRESH_ERROR_SHOWN_AFTER;
@@ -884,14 +897,12 @@ impl Engine {
         since: Option<&Position>,
     ) -> Result<Refreshed> {
         // The feed (accumulate) decided a gap window's vanished children could not be named and
-        // reported the whole-view fallback on the buffer; count it here, where the Metrics live, not
-        // in accumulate (lv-super ruling), and before the supervised dispatch so both refresh paths
-        // charge it. Taken from the buffer so a retried refresh of the same changes does not count
-        // the one decision twice.
-        Metrics::add(
-            &self.metrics.cascade_gap_mark_all,
-            std::mem::take(&mut dirty.gap_mark_all),
-        );
+        // reported the whole-view fallback on the buffer. It is not consumed here: the two
+        // consumers that fold the view's facts — [`Self::live_end`] (which also charges the
+        // process counter here, where the Metrics live and never in accumulate, lv-super ruling)
+        // and the flush's `publish_stats` — take it from the buffer when they take everything
+        // else, so the per-view tally (`/stats`' `cascade_gap_mark_all`) sees the decision the
+        // refresh itself already paid for.
         if self.sup.is_some() {
             let mut p = self
                 .prepare_refresh(plan, layout, dirty, targets, table, recent, since, true)
@@ -899,6 +910,12 @@ impl Engine {
             let out = run_pending(self.sup.as_ref().expect("supervised"), &mut p).await;
             self.metrics.beat();
             self.note_sweep(i, &out);
+            // The whole-view ask of this round answered (a unit-based view refreshed whole, or a
+            // global aggregate's read): counted once per answered ask, beside the sweep's own
+            // record. A run that failed is not an answer — the retry counts it when it lands.
+            if out.is_ok() && !p.idle && (p.whole || p.global) {
+                self.slots[i].stats.whole_read();
+            }
             return finish_refresh(dirty, p, out);
         }
         let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
@@ -937,6 +954,9 @@ impl Engine {
                 }
             }
             dirty.all = false;
+            // The global aggregate's whole read: one answered whole-view ask (see
+            // [`crate::stats::Flush::whole_reads`]).
+            self.slots[i].stats.whole_read();
             return Ok(Refreshed {
                 units: UnitSet::default(),
                 partial: Vec::new(),
@@ -1021,6 +1041,9 @@ impl Engine {
                     // holds is later work, not work the sweep covered.
                     dirty.all = false;
                     swept = true;
+                    // The sweep is this view's one whole-view refresh (R-02): counted here, once
+                    // at its completion, never per chunk (the chunk tally is `sweep_chunks`).
+                    self.slots[i].stats.whole_read();
                 }
             }
             if !swept {
@@ -1054,6 +1077,8 @@ impl Engine {
                     rebuild,
                     ..Default::default()
                 };
+                // The whole read that the sweep could not serve: one answered whole-view ask.
+                self.slots[i].stats.whole_read();
                 return Ok(Refreshed {
                     units: UnitSet::default(),
                     partial: Vec::new(),
@@ -1369,6 +1394,15 @@ impl Engine {
                 // reach the view's `/stats`.
                 if let Some(out) = out.as_ref() {
                     self.note_sweep(i, out);
+                    // The whole-view ask of this round, ANSWERED: one read per answered ask (see
+                    // [`crate::stats::Flush::whole_reads`]). This is the dispatch a supervised
+                    // flush actually takes, so without it the number that says "this view had to be
+                    // read whole" lived only in the single-view path of [`Self::refresh`] and the
+                    // unsupervised sweep, and stayed 0 where an operator reads it. A run that
+                    // failed is not an answer: the retry counts it when it lands.
+                    if out.is_ok() && p.as_ref().is_ok_and(|p| !p.idle && (p.whole || p.global)) {
+                        self.slots[i].stats.whole_read();
+                    }
                 }
                 let r = match (p, out) {
                     (Ok(p), Some(out)) => finish_refresh(&mut st.dirty, p, out),

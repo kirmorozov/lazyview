@@ -1,19 +1,15 @@
 //! routes: which table a change is a route on, what its guard omits, and the caches that follow them.
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::engine::lag::stale_from;
-use crate::engine::stream::absent_exactly;
+use crate::analyze::{Mode, ViewPlan};
+use crate::binlog::Position;
+use crate::catalog::TableRef;
 use crate::engine::*;
 use crate::engine::{ImageRefusals, NeedAcc, RouteKind, RouteT, Slot, TableNeed};
 use crate::metrics::Metrics;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
 use crate::target;
-use mysql_async::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn, Level};
+use std::time::Instant;
+use tracing::{info, Level};
 
 /// Folds one plan's reading of a per-table fact into `acc`: equal readings keep it, two different
 /// ones (an ALTER between the plans' catalog reads) keep nothing.
@@ -344,6 +340,12 @@ impl Engine {
             if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
                 if !l.dirty.cache.is_seeding() {
                     l.dirty.cache = cache;
+                    // The cache arrives whole from the core's keeping: one walk re-derives the
+                    // byte-budget counter on this rare path (per sync, never per event, R-01);
+                    // the budget-gap latches stay with the engine's buffer, where they were set.
+                    l.dirty
+                        .cache_bytes
+                        .set(crate::accumulate::cache_bytes(&l.dirty.cache));
                 }
             }
         }
@@ -514,31 +516,6 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
     use crate::engine::stream::*;
     use crate::engine::*;
 

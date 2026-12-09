@@ -1,13 +1,11 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, KeySet, UnitSet, ViewDirty,
 };
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::cascade;
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::analyze::ViewPlan;
+use crate::binlog::{self, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::catalog::TableRef;
+use crate::config::MissingBinlog;
 use crate::datum::{Datum, Key, RowImage};
 use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
@@ -17,23 +15,20 @@ use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
 use crate::engine::*;
 use crate::engine::{
-    CatalogFailures, Drained, ImageRefusal, ImageRefusals, LeaderState, Read, RouteKind, RouteT,
-    Slot, SourceClock, StreamEnd, StreamingGauge, TableNeed, XaTxn, MAX_CATALOG_WARN_KINDS,
+    Drained, ImageRefusal, ImageRefusals, LeaderState, Read, RouteKind, RouteT, SourceClock,
+    StreamEnd, StreamingGauge, TableNeed, XaTxn,
 };
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta;
 use crate::metrics::Metrics;
-use crate::source::{self, mysql, Cursor, FenceState, Reader, SourceCaps, SourceItem};
-use crate::supervisor::{self, Supervisor};
-use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::source::{self, mysql, Cursor, Reader, SourceItem};
+use crate::supervisor;
+use anyhow::{anyhow, bail, Result};
 use mysql_async::binlog::events::{Event, EventData};
 use mysql_async::binlog::row::BinlogRow;
-use mysql_async::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn, Level};
 
 impl NeedAcc {
@@ -322,32 +317,7 @@ impl SourceClock {
 
 #[cfg(test)]
 pub(super) mod clock_tests {
-    use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
+
     use crate::engine::*;
 
     /// Ruling 1, "idle: 0": a stream at its head with a view that has applied everything reads
@@ -2777,30 +2747,7 @@ pub(super) fn stmt_dml_gate(slot: &mut (Option<Instant>, u64), now: Instant) -> 
 pub(super) mod tests {
     use super::*;
     use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
     use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
     use crate::engine::*;
 
     /// The drain queue keeps its byte total and the file of its oldest events in step with
