@@ -145,6 +145,14 @@ line naming what was ignored (`src/config.rs`).
   ```
 * Every scenario runs against every listed server in parallel, in fresh schemas
   (`lvt_<tag>_<random>`). These are dropped on success and kept on failure for debugging.
+* The harness creates `_lazyview` the way the release before the `rebuild` counter left it
+  (`ensure_lazyview_table`, `tests/common/meta.rs:7-14`), deliberately: every scenario that pre-loads
+  definitions gets a table the harness's own setup step has to migrate, because `EngineProc::start`
+  runs `setup_run` (`tests/common/mod.rs:1078`, called at `tests/common/engineproc.rs:1034-1036`)
+  exactly as an upgrade of an installed deployment does. Syncing the fixture with `CREATE_DEFS`
+  (`src/meta.rs:62-73`) would look like a tidy-up and would silently leave the `ADD COLUMN`
+  migrations of `MIGRATIONS` (`src/meta.rs:109-205`), and the way two setup runs converge on a
+  column the other added first (#602), with nothing covering them.
 * Engine logs go to `tmp/out/test-logs/<schema>/engine-<n>.log` (kept on failure).
 * `LAZYVIEW_TEST_SEED` reproduces a randomized run (the seed is printed on failure).
   `LAZYVIEW_TEST_SCALE` (default 1) scales the size, and `LAZYVIEW_TEST_TIMEOUT_S` sets the per-run
