@@ -211,6 +211,21 @@ pub(crate) fn save_position_sql(schema: &str) -> String {
     )
 }
 
+/// The read-back that follows [`save_position_sql`]'s `UPDATE`: the width the server kept for
+/// the cursor and the epoch the row carries — the two facts the save measures rather than
+/// assumes. `octet_length` returns `integer`, and the read below takes one `i64` per column,
+/// so the statement asks for `bigint` by name: a `tokio_postgres` row hands out what the
+/// server says it returned, and asking for another width there is a panic in the service
+/// rather than an error (which is how the servers answered the first run of
+/// `tests/pgsrc_meta_ddl.rs` — the statement, and with it every position save, was dead).
+pub(crate) fn saved_position_sql(schema: &str) -> String {
+    format!(
+        "SELECT pg_catalog.octet_length(\"binlog_cursor\")::pg_catalog.int8, \"epoch\" \
+         FROM {} WHERE \"instance_id\" = $1",
+        qname(schema, STATUS)
+    )
+}
+
 /// The columns the operations run requires of one table on this family: the MySQL list
 /// minus the two pre-cursor columns of the status row, which this family never had
 /// (see [`create_status`]). The fence table is not in it at all — that fence is not
@@ -611,11 +626,9 @@ pub async fn save_position(
     client
         .execute(&save_position_sql(schema), &[&canonical, &instance, &epoch])
         .await?;
-    let sql = format!(
-        "SELECT octet_length(\"binlog_cursor\"), \"epoch\" FROM {} WHERE \"instance_id\" = $1",
-        qname(schema, STATUS)
-    );
-    let row = client.query_opt(&sql, &[&instance]).await?;
+    let row = client
+        .query_opt(&saved_position_sql(schema), &[&instance])
+        .await?;
     let row = row.context(format!(
         "the status row of instance {instance} is gone: the saved position cannot be verified"
     ))?;
@@ -685,7 +698,7 @@ mod tests {
                 "the overview carries {forbidden}"
             );
         }
-        assert!(view.contains("'#' || d.\"id\"::text"));
+        assert!(view.contains("'#' || d.\"id\"::pg_catalog.text"));
         assert!(view.contains("\"mgmt\".\"_lazyview\" d LEFT JOIN \"app\".\"_lazyview_state\" s"));
     }
 
@@ -802,6 +815,32 @@ mod tests {
         let sql = save_position_sql("app");
         assert!(sql.starts_with("UPDATE \"app\".\"_lazyview_status\" SET \"binlog_cursor\" = $1"));
         assert!(sql.contains("WHERE \"instance_id\" = $2 AND \"epoch\" = $3"));
+    }
+
+    /// The width the save reads back is a question about the server, not about the column:
+    /// `octet_length` returns `integer`, while the read takes an `i64` per column, so the
+    /// statement has to ask for `bigint` by name — the servers answered the first run of
+    /// `tests/pgsrc_meta_ddl.rs` with a panic in `save_position` (a `tokio_postgres` row
+    /// refuses to hand out a width it did not return, and panicking is not `Err`, so the
+    /// service would have died on its first position save). The qualification is the same
+    /// statement's other half: a name read without its schema can be redirected (the guard's
+    /// #668 finding, lv-super's addendum D).
+    #[test]
+    fn pg_saved_position_asks_for_the_width_the_server_returns() {
+        let sql = saved_position_sql("app");
+        assert!(
+            sql.contains("pg_catalog.octet_length(\"binlog_cursor\")::pg_catalog.int8"),
+            "the read-back must name the width it reads: {sql}"
+        );
+        assert!(sql.contains("\"epoch\""), "the read-back re-checks the fence: {sql}");
+        assert!(
+            sql.starts_with("SELECT ") && sql.contains("FROM \"app\".\"_lazyview_status\""),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("WHERE \"instance_id\" = $1"),
+            "one row, by its key: {sql}"
+        );
     }
 
     /// `position` is a `TEXT` column and nothing else decides it: no `MEDIUMTEXT`

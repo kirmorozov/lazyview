@@ -458,7 +458,13 @@ async fn check_declared(client: &Client, schema: &str, defs_schema: &str) -> Res
                 got_len == len,
                 "{sch}.{table}.{name} length {got_len:?}, want {len:?}"
             );
-            let got_def: Option<String> = row.get(4);
+            let got_def: Option<String> = row
+                .get(4)
+                // The server prints a `pg_catalog` function unqualified when it is visible on
+                // the search path, so the rendering of `DEFAULT pg_catalog.now()` is the
+                // deparser's choice, not the code's: what this assertion is about is which
+                // function fills the column, and dropping the schema from both sides says that.
+                .map(|d| d.replace("pg_catalog.", ""));
             match def.strip_prefix('~') {
                 Some(prefix) => ensure!(
                     got_def.as_deref().is_some_and(|d| d.starts_with(prefix)),
