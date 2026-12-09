@@ -1885,12 +1885,21 @@ fn lifecycle_two_overlapping_setup_runs_converge() {
 /// The chaos suite SIGKILLs `lazyview setup` while its `ALTER TABLE … ADD COLUMN \`rebuild\`` runs,
 /// and the replacement dies with `ERROR 1060 (42S21): Duplicate column name 'rebuild'`. The kill is
 /// not what stops the statement: `LOCK TABLES … READ` parks that `ALTER`, the child dies in the queue
-/// (asserted below — SIGKILL, and the column is still absent when the lock goes), and the server then
-/// runs the statement its dead client left in the queue. The replacement — the harness's own setup
-/// step, the same one `EngineProc::start` and `rec_m1_kill` run next — reads its `information_schema`
-/// guard inside that window, is told there is no `rebuild` column, and it is its own `ALTER` that
-/// answers 1060. The guard did not misread; it was two statements late, which is what `ensure` now
-/// forgives, and nothing else.
+/// with the column still absent (asserted below, with the lock still held — no `ALTER` can finish
+/// behind it), and the server then runs the statement its dead client left there. The replacement —
+/// the harness's own setup step, the same one `EngineProc::start` and `rec_m1_kill` run next — reads
+/// its `information_schema` guard inside that window, is told there is no `rebuild` column, and it is
+/// its own `ALTER` that answers 1060. The guard did not misread; it was two statements late, which is
+/// what `ensure` now forgives, and nothing else.
+///
+/// The window is driven, not waited for. The read lock stays held across the kill *and* across the
+/// replacement's guard read, until both `ADD COLUMN rebuild` statements stand in the lock queue
+/// together — the same `wait_setup_alters_parked` the race test above uses, polling the server's own
+/// statement list. Letting the lock go then runs them in that order: the dead pass's commits, the
+/// replacement's is told the column already exists. The scenario used to unlock first and then assert
+/// the column was still absent, and on CI that assertion lost the race (all seven mariadb flavours
+/// plus mysql97, run 48247553975): the server had already run the queued `ALTER` of a one-row table,
+/// the replacement's guard read honestly, and the run proved nothing.
 #[test]
 fn lifecycle_kill_during_setup_add_column_converges() {
     scenario("lc_setup_kill", |ctx| async move {
@@ -1899,7 +1908,8 @@ fn lifecycle_kill_during_setup_add_column_converges() {
         exec(&mut c, DEFS_BEFORE_THE_COUNTER).await?;
         c.disconnect().await.ok();
         // Park the setup child's ADD COLUMN behind a read lock, as the race test parks two of them,
-        // so the kill lands on a statement the server has not started yet.
+        // so the kill lands on a statement the server has not started. The lock stays held until the
+        // pass that comes after the kill is queued behind that very statement.
         let mut hold = db.conn().await?;
         exec(&mut hold, "SET SESSION lock_wait_timeout = 60").await?;
         exec(&mut hold, "LOCK TABLES `_lazyview` READ").await?;
@@ -1914,14 +1924,15 @@ fn lifecycle_kill_during_setup_add_column_converges() {
             wait_setup_alters_parked(&db, "ADD COLUMN `rebuild`", 1, Duration::from_secs(60)).await;
         eng.kill_now()?;
         let killed = eng.wait_exit(Duration::from_secs(60))?;
-        exec(&mut hold, "UNLOCK TABLES").await?;
-        hold.disconnect().await.ok();
-        parked?;
+        let texts = parked?;
         ensure!(
             killed.signal() == Some(9),
             "the setup child was not SIGKILLed ({killed:?}); log:\n{}",
             eng.log_tail(40)
         );
+        // The killed pass committed nothing, and with the lock still held that is a fact rather than
+        // a race: the `ALTER` its dead client left in the queue cannot finish behind the read lock, so
+        // the column is absent because no `ALTER` has run, not because this one happened to be slow.
         let mut c = db.conn().await?;
         let left = scalar_i64(
             &mut c,
@@ -1932,13 +1943,43 @@ fn lifecycle_kill_during_setup_add_column_converges() {
         c.disconnect().await.ok();
         ensure!(
             left == 0,
-            "the killed pass had already committed its `rebuild` when the lock went ({left} \
-             column(s) there): the pass after it would then read its guard honestly and this would \
-             no longer be the window `rec_m1_kill` walks into"
+            "the killed pass had already committed its `rebuild` ({left} column(s) there) while its \
+             `ALTER` still stood in the lock queue: the pass after it would then read its guard \
+             honestly and this would no longer be the window `rec_m1_kill` walks into"
         );
-        // The pass that comes after it — what `EngineProc::start` runs — has to bring the schema all
-        // the way up over the ALTER the killed pass left running.
-        setup_run(&db).await?;
+        // The pass that comes after the kill — the harness's own setup step, what `EngineProc::start`
+        // runs — comes up here, still under the lock: a READ lock parks writes, not reads, so its
+        // guard reads the old shape, answers "missing", and it is its own `ADD COLUMN \`rebuild\``
+        // that joins the queue behind the dead pass's. Waiting for that second statement is what pins
+        // the window open: both are queued before either can run, and the lock then goes.
+        let replacement = {
+            let db = db.clone();
+            tokio::spawn(async move { setup_run(&db).await })
+        };
+        let parked =
+            wait_setup_alters_parked(&db, "ADD COLUMN `rebuild`", 2, Duration::from_secs(60)).await;
+        // The table goes back whichever way the wait went: a schema left locked would hold every
+        // later scenario on a server the whole suite shares.
+        exec(&mut hold, "UNLOCK TABLES").await?;
+        hold.disconnect().await.ok();
+        let queued = parked?;
+        ensure!(
+            queued
+                .iter()
+                .filter(|t| t.contains("ADD COLUMN `rebuild`"))
+                .count()
+                == 2,
+            "the dead pass's and the replacement's ADD COLUMN rebuild never stood in the lock \
+             queue together (saw {queued:?}, after {texts:?}): this is no longer the window \
+             `rec_m1_kill` walks into"
+        );
+        let outcome = replacement.await.context("setup pass task")?;
+        ensure!(
+            outcome.is_ok(),
+            "the setup run that came after a SIGKILLed one died instead of converging over the \
+             `ALTER` its dead predecessor left running: {}",
+            outcome.err().map(|e| format!("{e:#}")).unwrap_or_default()
+        );
         let reference = ctx.new_db("lc_kill_ref").await?;
         setup_run(&reference).await?;
         let mut rc = reference.conn().await?;
@@ -1953,8 +1994,8 @@ fn lifecycle_kill_during_setup_add_column_converges() {
              want {want:?}\n  got {got:?}"
         );
         ctx.log(
-            "killed setup pass: the server ran the ALTER its dead client left behind, and the pass \
-             after it converged on the full schema",
+            "killed setup pass: its `ALTER` and the replacement's stood in the lock queue together, \
+             the server ran the dead client's, and the pass after it converged on the full schema",
         );
         Ok(())
     });
