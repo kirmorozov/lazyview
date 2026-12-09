@@ -962,6 +962,13 @@ async fn ensure_asks_no_privilege(client: &Client, schema: &str, defs_schema: &s
     let reset = client.batch_execute("RESET ROLE").await;
     ran.with_context(|| format!("ensure as the read-only role {role}: it asked for a privilege"))?;
     reset.with_context(|| format!("RESET ROLE after the {role} run"))?;
+    // The grants go before the role: the server refuses to drop a role objects still carry
+    // privileges for, and `DROP OWNED BY` is the statement that takes both the grants and any
+    // object the role itself made (it made none — it could not) out of the way in this database.
+    client
+        .execute(&format!("DROP OWNED BY {}", qid(&role)), &[])
+        .await
+        .with_context(|| format!("revoke {role}'s grants before dropping it"))?;
     client
         .execute(&format!("DROP ROLE IF EXISTS {}", qid(&role)), &[])
         .await
