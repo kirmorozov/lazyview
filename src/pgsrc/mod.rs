@@ -1,6 +1,7 @@
 //! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader, the walsender transport
-//! of PR S2a, the slot lifecycle of PR S2c and the `Relation`-message cache of PR S2f; the stream
-//! that reads them, the preflight and the fence join them in the later PRs of the S-series.
+//! of PR S2a, the slot lifecycle of PR S2c, the `Relation`-message cache of PR S2f and the
+//! connect-time preflight of PR S2e; the stream that reads them and the fence join them in the
+//! later PRs of the S-series.
 //!
 //! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
 //! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
@@ -8,6 +9,10 @@
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
 pub(crate) mod catalog;
+/// What a source table must look like, checked at connect (PR S2e): the five probes, the refusals
+/// that print the DBA's own statement, and the one home of this family's `SourceCaps` answers.
+/// `pub(crate)`: the reader that calls it at connect is the crate's own.
+pub(crate) mod preflight;
 /// The `Relation` message → catalog cache and the old-image rule (PR S2f). `pub(crate)`: like the
 /// loader, it is reached only from the crate's own reader, which S2g's stream becomes.
 pub(crate) mod relation;

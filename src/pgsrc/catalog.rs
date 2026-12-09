@@ -164,38 +164,14 @@ pub(crate) fn columns_from_pg_rows(rows: Vec<AttributeRow>) -> Vec<Column> {
         .collect()
 }
 
-/// The `SourceCaps` the public `Column` constructor takes until S2e picks the real PostgreSQL
-/// answers at connect. None of them reads a source capability today except the JSON param
-/// spelling, and the PostgreSQL rendering of every param belongs to the dialect (A5). The six
-/// flags of #57 are stated here as placeholders too — they reach a `Column` and nothing reads
-/// them from one — with the answers issue #57 and the lead decisions record for this family, so
-/// the PR that connects a real PostgreSQL source confirms or corrects them at connect.
+/// The `SourceCaps` the public `Column` constructor takes: this family's answers, from the one
+/// home they have — the connect preflight of PR S2e, which is what reads the two of them the
+/// server answers and what set `generated_in_image` to its real `false` (lv-super 2026-12-03).
+/// None of them reads a source capability today except the JSON param spelling, and the PostgreSQL
+/// rendering of every param belongs to the dialect (A5). The six flags of #57 reach a `Column` and
+/// nothing reads them from one; the reader holds the probed copy [`preflight::preflight`] returns.
 fn pg_caps() -> SourceCaps {
-    SourceCaps {
-        fresh_snapshot: false,
-        json_cast: false,
-        sql_generation_expressions: false,
-        // A PostgreSQL slot loses WAL past its retain window, so a lost resume point is an
-        // expected event here; `Config::on_missing_binlog` decides what it costs (unlike the
-        // placeholders above, this one reads from the source on the fail path).
-        cursor_purgeable: true,
-        // PostgreSQL has no MySQL-family GTIDs; nothing here resumes by a GTID set.
-        gtid: false,
-        // The table is refused at connect unless its `REPLICA IDENTITY` logs the whole old row.
-        old_image: true,
-        // A cascade runs on the server and its child rows are logged as rows of their own, so
-        // no parent preload is needed (issue #57).
-        cascades_logged: true,
-        // A `TRUNCATE` arrives as a message of the stream, never as a statement.
-        truncate_logged: true,
-        // Logical decoding sends no DDL: the per-flush catalog re-check is what notices.
-        ddl_in_stream: false,
-        // No two-phase in v1 (lead decision D2.9): the slot is created without `two_phase`.
-        two_phase: false,
-        // A STORED generated column is an ordinary column of the tuple; PostgreSQL has no
-        // virtual ones, so an image carries every generated column the catalog names.
-        generated_in_image: true,
-    }
+    crate::pgsrc::preflight::pg_caps()
 }
 
 /// The inverse of [`crate::target::postgres::pg_type`]: for each PostgreSQL type text
