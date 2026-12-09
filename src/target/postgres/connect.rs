@@ -81,8 +81,13 @@ impl PgConn {
 /// unverified PostgreSQL target connection — there is no code path here that installs an
 /// accepting verifier — so the mode is refused with a clear message instead of silently connecting
 /// unverified or silently doing `verify-full`. An unknown `sslmode` is refused for the same reason.
+///
+/// `pub`, and re-exported from `target::postgres`, because the integration harness reads a target
+/// DSN's policy with this same function (`tests/common/pg.rs`): the PostgreSQL rows of the weekly
+/// AWS matrix are reached over TLS only (`rds.force_ssl=1`), and a second parser next to this one
+/// would drift from these rules the first time one of them changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TlsPolicy {
+pub enum TlsPolicy {
     Disable,
     Prefer,
     Require,
@@ -92,7 +97,7 @@ enum TlsPolicy {
 /// `sslrootcert` and the original `sslmode` removed, and a value it accepts re-appended when the
 /// policy names TLS on), the [`TlsPolicy`] the original `sslmode` asked for, and the percent-decoded
 /// `sslrootcert` path (if any). This is the one place the target's TLS parameters are interpreted.
-fn parse_target_dsn(dsn: &str) -> Result<(String, TlsPolicy, Option<String>)> {
+pub fn parse_target_dsn(dsn: &str) -> Result<(String, TlsPolicy, Option<String>)> {
     let (mut d, rootcert, sslmode) = split_tls_params(dsn);
     let (policy, keep) = tls_policy(sslmode.as_deref())?;
     if let Some(m) = keep {
