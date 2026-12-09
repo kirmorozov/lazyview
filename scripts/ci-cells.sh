@@ -91,6 +91,17 @@ Cargo.toml                               full
 Cargo.lock                               full
 # workflows a pull request run cannot execute (push, label, schedule)
 .github/workflows/publish-image.yml      base e2e
+# The two advisory reports of the nightly (nightly.yml runs them itself): that workflow has only a
+# schedule and a manual trigger, so no pull request can ever reach them, and the base jobs are the whole
+# cost a change to these files can cause a pull request. Named explicitly (rather than left to `.github/*`
+# and `scripts/*`) because rule 11 pins this scope: widened to `full`, a typo in a nightly report would
+# cost the comprehensive matrix; narrowed to `none`, the self-test of the report script would stop
+# running (lint is where it runs). Rule 11 also pins the job itself: its script, its three legs, its
+# release build, its rounds, its continue-on-error, and that the correctness gate of a pull request for
+# tests/bench_throughput.rs (the cell that runs it for real) stays where it is.
+.github/workflows/nightly.yml            base
+scripts/scale-check.sh                   base
+scripts/throughput-check.sh              base
 .github/*                                base
 .claude/*                                base
 # prose
@@ -1097,6 +1108,67 @@ src/totally_new_module.rs                 | full                                
     [ "$y_n" = "$n_full" ] \
       || err "ci.yml says the comprehensive set is $y_n cells; --cells full gives $n_full (a push to main, a manual run and a ci:full pull request run exactly that): fix the line in ci.yml's header"
   fi
+  # 11. the nightly throughput report (lv-super's brief of 2026-12-09, in the shape #622's scale check
+  #     established): the ADVISORY nightly job that publishes the rates docs/performance.md cites from
+  #     tests/bench_throughput.rs. It has one contract and four things that must stay true: it runs on
+  #     the schedule and a manual run ONLY (never a pull request, never required), it is continue-on-error
+  #     and needs nothing, it runs scripts/throughput-check.sh (the script that refuses to publish a run
+  #     that cannot be trusted and holds no rate budget at all), and it measures the three legs of the
+  #     flavor families in release, with the rounds the script is told to require. A job can drift out of
+  #     every one of those without any test failing, which is what this rule is for: the report a doc
+  #     cites is only as good as the gate that keeps saying what it measures.
+  #     The last pins are the two halves the owner's brief separates: the nightly REPORT is advisory and
+  #     costs a pull request nothing (base), while the suite's own CORRECTNESS gate stays a pull
+  #     request's (the cells that run it for real), so a nightly that goes quiet cannot hide a broken
+  #     throughput suite and a red nightly cannot block one.
+  local nl tp tp_if want pin_u
+  nl=.github/workflows/nightly.yml
+  [ -f "$nl" ] || err "$nl is gone: the nightly, and the two advisory reports it runs itself, live there"
+  local on_block
+  on_block=$(awk '/^on:/ { f = 1 } f && /^[a-z]/ && !/^on:/ { exit } f { print }' "$nl" 2>/dev/null)
+  [ -n "$on_block" ] || err "$nl has no readable on: block: rule 11 cannot say what triggers the nightly"
+  case $on_block in
+    *pull_request*) err "$nl's on: names pull_request: the nightly throughput table is the schedule's and a manual run's, NEVER a pull request's (the owner's brief: never on a pull request, never required)";;
+  esac
+  case $on_block in *schedule*) ;; *) err "$nl's on: has no schedule: the throughput table would never run unattended, so the number a doc cites would never be re-measured";; esac
+  case $on_block in *workflow_dispatch*) ;; *) err "$nl's on: has no workflow_dispatch: a branch could not prove the throughput check before merge (the scale check of #622 has the same two triggers)";; esac
+  tp=$(awk '/^  throughput:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl" 2>/dev/null)
+  [ -n "$tp" ] || err "$nl has no throughput job: the nightly publishes no throughput table, so docs/performance.md has no run id to cite"
+  grep -qxF '    continue-on-error: true' <<<"$tp" \
+    || err "the nightly throughput job is not continue-on-error: an advisory report that cannot be trusted is an ::error:: to read, never a red that blocks (the owner: a slower number is never red)"
+  grep -qxF '    needs: []' <<<"$tp" \
+    || err "the nightly throughput job needs another job: an advisory report is judged on nothing (the same shape as the scale job)"
+  tp_if=$(awk '/^  throughput:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }' "$nl" 2>/dev/null)
+  case $tp_if in *pull_request*) err "the nightly throughput job's if names pull_request ($tp_if): no pull request runs it";; esac
+  for want in 'scripts/throughput-check.sh' '--summary "$GITHUB_STEP_SUMMARY"' '--leg' '--flavor' '--rounds 3' '--json' \
+              'cargo build --locked --release --bins --test bench_throughput' 'cargo test --locked --release --test bench_throughput' \
+              'LAZYVIEW_TEST_ENGINE_BIN: target/release/lazyview' 'LAZYVIEW_TEST_BENCH_REPS: "3"' \
+              'flavor: mysql97' 'flavor: mariadb123' 'leg: source' 'leg: pg' 'pg_dsn: pg19=' \
+              'name: throughput-${{ matrix.name }}'; do
+    grep -qF -- "$want" <<<"$tp" \
+      || err "the nightly throughput job lost '$want': the table, the trust gate, the release build, the engine it spawns, the rounds it promises, the three legs or the artifact -- the report a doc cites is exactly this list"
+  done
+  # the two files of the report cost a pull request the base jobs (they run no pull request job at all),
+  # and the suite keeps its real correctness gate in the cells (a nightly that goes quiet must not be
+  # able to hide a broken throughput suite).
+  for want in "$nl" scripts/throughput-check.sh scripts/scale-check.sh; do
+    pin_u=$(select_units "$want")
+    [ "$pin_u" = base ] \
+      || err "$want selects [$pin_u]: the nightly reports run no pull request job, so the base jobs are the whole cost a change to them may cause -- widened, a typo in a report costs the comprehensive matrix; narrowed to none, scripts/throughput-check.sh --self-test stops running (lint is where it runs)"
+  done
+  local bu
+  bu=$(select_units tests/bench_throughput.rs)
+  case " $bu " in *" full "*|*" groups "*|*" lts "*) ;; *) err "tests/bench_throughput.rs selects [$bu], which runs no integration cell: the nightly report is advisory, and the pull request's correctness gate for this suite is the cell that runs it for real";; esac
+  # one rustc per measurement: nightly.yml's own pins are ci.yml's (the scale job drifted to 1.100.0
+  # beside ci.yml's 1.100.1 once, and a report measured by another compiler is not comparable).
+  local ci_tc nl_tc
+  ci_tc=$(grep -m1 -E '^  RUST_TOOLCHAIN:' "$CI_YML" | sed -E 's/.*"([^"]+)".*/\1/')
+  [ -n "$ci_tc" ] || err "ci.yml pins no env RUST_TOOLCHAIN: rule 11 cannot say what the nightly should build with"
+  while read -r nl_tc; do
+    [ -z "$nl_tc" ] && continue
+    [ "$nl_tc" = "$ci_tc" ] \
+      || err "$nl builds the nightly reports with rust $nl_tc while ci.yml pins $ci_tc: the same measurement made by two compilers"
+  done < <(grep -oE 'RUST_TOOLCHAIN: "[^"]+"' "$nl" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/')
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }

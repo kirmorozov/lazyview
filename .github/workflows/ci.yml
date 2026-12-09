@@ -1440,6 +1440,16 @@ jobs:
         # deltas, and that the below-bar ::warning:: guards the COMBINED figure alone (the owner's 90 % bar of
         # 2026-11-05 was measured on that shape). Fixtures only: no cargo, no llvm, no servers.
         run: scripts/coverage.sh --self-test
+      - name: throughput-check.sh self-test
+        # scripts/throughput-check.sh publishes the nightly throughput table (nightly.yml's `throughput`
+        # job) that docs/performance.md cites, and its own contract is the one nothing else tests: the
+        # rates a run measured must reach the summary, and a run that cannot be trusted — a shape missing
+        # from the table, no libtest result line, a skipped leg, a round count no window line backs — must
+        # be an `::error::` a human reads, while a slower number must NEVER be red (the owner's brief:
+        # advisory, schedule and manual dispatch only). Fixtures only: no cargo, no servers. The other
+        # half of the contract, that the nightly job still runs THIS script with these legs and rounds, is
+        # scripts/ci-cells.sh --self-test rule 11.
+        run: scripts/throughput-check.sh --self-test
 
   helm:
     name: helm chart (lint + render)
