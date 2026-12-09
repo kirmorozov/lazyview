@@ -410,7 +410,7 @@ impl HeldGauge {
     /// reconciliation): a bound that only *measures* after the fact is a bound that was never
     /// applied, so the code that would take the bytes asks here first. It deliberately does not
     /// count a decision: the caller knows which kind of no it was told (a refused keep and a refused
-    /// whole-view read are read as different things), so it calls [`Self::decide`] itself and says
+    /// whole-view read are read as different things), so it calls [`Self::decide_n`] itself and says
     /// which in a comment.
     pub fn try_admit(&self, bytes: u64) -> bool {
         if bytes == 0 {
@@ -450,16 +450,10 @@ impl HeldGauge {
         );
     }
 
-    /// Counts one decision the byte budget made (a keep refused, a route latched as a gap, a
-    /// parent change that paid the bounded read or the refresh because of it). One per decision,
-    /// never per event.
-    pub fn decide(&self) {
-        self.decisions.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Reports `n` decisions at once: for a caller that accumulated them on its own buffer and
-    /// publishes them per flush (`publish_stats` reporting the cascade cache's budget facts), so
-    /// the number that reaches the gauge is the number that happened.
+    /// Reports `n` decisions the byte budget made (a keep refused, a route latched as a gap, a
+    /// parent change that paid the bounded read or the refresh because of it), accumulated on the
+    /// caller's own buffer and published per flush (`publish_stats` reporting the cascade cache's
+    /// budget facts), so the number that reaches the gauge is the number that happened.
     pub fn decide_n(&self, n: u64) {
         if n != 0 {
             self.decisions.fetch_add(n, Ordering::Relaxed);
@@ -826,7 +820,7 @@ mod tests {
 
         a.charge(1000);
         a.charge(500);
-        a.decide();
+        a.decide_n(1);
         assert_eq!(a.held(), a_held + 1500, "the charges are the number");
         assert_eq!(b.held(), b_held, "the other kind did not move");
         assert_eq!(a.decisions(), a_decided + 1);

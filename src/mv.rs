@@ -336,24 +336,6 @@ fn epoch_exprs(
     )
 }
 
-/// Session settings for every connection the service opens (the target module renders them:
-/// [`crate::target::init_source_session`]).
-pub async fn init_session(conn: &mut Conn, lock_wait_s: u64) -> Result<()> {
-    crate::target::init_source_session(conn, lock_wait_s).await
-}
-
-/// The statements that give a MySQL-family connection the service's session settings (see
-/// [`crate::target::source_session_setup`]).
-pub fn session_setup(sql_mode: &str, lock_wait_s: u64) -> [String; 3] {
-    crate::target::source_session_setup(sql_mode, lock_wait_s)
-}
-
-/// `mode` without the flags that reject values the source holds and the flags that change how
-/// SQL text is parsed (see [`crate::target::permissive_sql_mode`]).
-pub fn permissive_sql_mode(mode: &str) -> String {
-    crate::target::permissive_sql_mode(mode)
-}
-
 /// Derives the materialized layout by creating a temporary view on the source and reading its
 /// column types from `information_schema`.
 pub async fn probe(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Layout> {
@@ -505,7 +487,7 @@ fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
 }
 
 /// Session time zone in which TIMESTAMPs are written (see [`Layout::epoch_timestamps`]).
-pub(crate) use crate::target::UTC_SESSION;
+use crate::target::mysql::UTC_SESSION;
 
 pub(crate) fn rows_per_insert(layout: &Layout, batch_rows: usize) -> usize {
     (MAX_PARAMS / layout.cols.len().max(1)).clamp(1, batch_rows.max(1))
@@ -540,8 +522,8 @@ pub struct WriteOpts {
 
 impl WriteOpts {
     /// For a server reporting `version` (`@@version`) and `max_packet`
-    /// (`@@max_allowed_packet`); the target module decides the upsert form (see
-    /// [`crate::target::for_server`]).
+    /// (`@@max_allowed_packet`); the target module decides the upsert form of both families (see
+    /// [`crate::target::mysql::for_server`]).
     pub fn for_server(
         kind: crate::target::Kind,
         version: &str,
@@ -549,7 +531,7 @@ impl WriteOpts {
         batch_rows: usize,
         batch_bytes: usize,
     ) -> WriteOpts {
-        crate::target::for_server(kind, version, max_packet, batch_rows, batch_bytes)
+        crate::target::mysql::for_server(kind, version, max_packet, batch_rows, batch_bytes)
     }
 }
 

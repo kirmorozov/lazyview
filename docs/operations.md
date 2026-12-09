@@ -183,36 +183,42 @@ curl -s -H "Authorization: Bearer $(cat /run/secrets/lazyview_health_token)" \
 
 How long a catch-up may take. `applied` moves only when a flush finishes, so two of the engine's
 own retry bounds say how long a healthy instance can stand still. Both numbers are the harness's
-own public bounds, `statement_op` and `connect_cycle` (`tests/common/engine.rs:458` and `:446`),
+own public bounds, `statement_op` and `connect_cycle` (`tests/common/engine.rs:472` and `:461`),
 which is also how the suites size their waits. One statement of a refresh, on a target that
 answers nothing until the timeout, costs `LAZYVIEW_TARGET_TIMEOUT_MS` (60 s) for every try the
-statement policy allows: `Policy::STATEMENTS` is 3 retries on top of the first try
-(`src/supervisor.rs:58-66`), and `retrying` runs the operation once per `attempt` up to
-`policy.attempts` (`src/supervisor.rs:1087-1107`), so `STATEMENT_ATTEMPTS + 1` tries — what the
-constant's own comment prices as `(STATEMENT_ATTEMPTS + 1) × target_timeout`
-(`src/supervisor.rs:135-140`) — plus the waits between them, `base · 2^(n−1)` capped and jittered
-±50 % (`backoff`, `src/supervisor.rs:341-354`): about 240.5 s. One failed reconnect round of the
+statement policy allows: the live `Policy::STATEMENTS` (`src/supervisor.rs:65-73`,
+`pub const STATEMENTS`) is 3 retries on top of the first try, and `retrying` runs the operation
+until `next_try` says no more (`src/supervisor.rs:1327-1349`), so
+`Policy::STATEMENTS.attempts + 1` tries — priced the same way by the policy's own comment as
+`(Policy::STATEMENTS.attempts + 1) × target_timeout` (`src/supervisor.rs:43-52`) — plus the
+`backoff` waits between the tries, `base · 2^(n−1)` capped and jittered ±50 %
+(`src/supervisor.rs:312-325`; `supervisor::backoff_max` gives the widest case, `:327-336`):
+about 240.5 s. Both loops, `retrying` and `retrying_mut`, decide through that one shared step
+`supervisor::next_try` (`src/supervisor.rs:1299-1325`) — the overload predicate, the two
+counters, the folding WARN and the liveness beat — so the statement retry never repeats a failed
+write connect or a zombie fence that could not confirm. One failed reconnect round of the
 binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
-`src/engine/connect.rs:229`), the waits between them (1 s doubling, capped at 30 s;
-`src/supervisor.rs:75-82`) and the one cap wait that follows a run which failed entirely
-(`src/engine/stream.rs:706-710`): about 152.5 s. That bound counts the policy's attempts as tries; the
-stream loop runs the same policy through `retrying` (`src/engine/stream.rs:672-692`), so a run that
+`src/engine/connect.rs:226`), the waits between them (1 s doubling, capped at 30 s;
+`src/supervisor.rs:82-89`) and the one cap wait that follows a run which failed entirely
+(`src/engine/stream.rs:678-682`): about 152.5 s. That bound counts the policy's attempts as tries; the
+stream loop runs the same policy through `retrying` (`src/engine/stream.rs:643-664`), so a run that
 goes to its widest is one timeout and one wait longer. The two can follow one another — a flush
 whose statement times out, then the stream's own reconnect — so an engine can go a little over
 393 s by these bounds without advancing `applied` and be perfectly healthy: the retry loop beats
 the liveness heartbeat every round, so `/livez` stays up while it retries. A source that goes
 silent under one of the engine's own statements is bounded the same way: the statement is given
 up after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound
-(`supervisor::CONNECT_TIMEOUT`, 10 s, `src/supervisor.rs:110`) — the engine ends it only when a
+(`supervisor::CONNECT_TIMEOUT`, 10 s, `src/supervisor.rs:117`) — the engine ends it only when a
 connect of its own to the source gets no answer — and the reconnect that follows costs one more
-connect bound every 30 s while the silence lasts (`SRC_PING`, `src/engine/connect.rs:288`). A
+connect bound every 30 s while the silence lasts (`SRC_PING`, `src/engine/connect.rs:285`). A
 silent metadata endpoint is bounded the same way: a position save or a state-row write on it ends
 after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound, and the reconnect that
 follows costs one more connect bound at every save the loop attempts while that endpoint stays
 silent — the metadata role has no ping, so it is the next failed position save or definitions read
-that opens the new connection. The constants are public (`supervisor::STATEMENT_*`,
-`supervisor::CONNECT_*`, `engine::BINLOG_CONNECT_TIMEOUT`, `config::DEFAULT_TARGET_TIMEOUT_MS`), so
-a dashboard can compute the same bound instead of hard-coding a number.
+that opens the new connection. The policy is public (`supervisor::Policy`, with
+`supervisor::backoff_max` for the widest wait, `engine::BINLOG_CONNECT_TIMEOUT` and
+`config::DEFAULT_TARGET_TIMEOUT_MS`), so a dashboard can compute the same bound instead of
+hard-coding a number.
 
 ## Metrics
 

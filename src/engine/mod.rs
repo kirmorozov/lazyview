@@ -6,43 +6,32 @@
 //!   the background into shadow tables. Changes arriving meanwhile are buffered for it, applied
 //!   once the build finishes, and then the shadow is swapped in atomically (`RENAME TABLE`).
 
-#![allow(unused_imports)]
-
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{UnitSet, ViewDirty};
+use crate::analyze::{self, ViewPlan};
+use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::catalog::{Catalog, TableRef};
+use crate::config::Config;
 use crate::coord;
-use crate::datum::{Datum, Key};
 use crate::engine::indexes::decl_fingerprint;
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
+use crate::mv::{self, Layout};
 use crate::otel;
-use crate::plan_swap;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps, SourceItem};
+use crate::source::{self, Cursor, SourceCaps, SourceItem};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::binlog::events::{Event, EventData};
+use anyhow::Result;
 use mysql_async::binlog::row::BinlogRow;
 use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
+use mysql_async::Opts;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn, Level};
+use tracing::{info, warn};
 
 mod build;
 mod catchup;
@@ -64,13 +53,9 @@ mod stream;
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
 pub(crate) mod sweep;
 
-pub(crate) use self::connect::is_tls_error;
-pub(crate) use self::connect::server_identity;
 use self::connect::SourceConn;
 pub use self::connect::BINLOG_CONNECT_TIMEOUT;
-pub(crate) use self::fence::leader_holds;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
-pub(crate) use self::indexes::without_collate;
 pub use self::startup::run;
 
 struct Target {

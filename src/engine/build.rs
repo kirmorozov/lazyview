@@ -1,21 +1,15 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{self, KeySet, ViewDirty};
+use crate::analyze::{Mode, ViewPlan};
+use crate::binlog::{self, Position};
 use crate::cascade;
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::datum::{Datum, Key};
+use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{
-    lag_entry_held, lower_since, save_floor_of, stale_from, LAG_MAX_FAILURES,
-};
+use crate::engine::lag::{lag_entry_held, lower_since, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
@@ -23,22 +17,20 @@ use crate::engine::{
     BuildDone, BuildKind, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier, Slot, Version,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::mv::{self, BuildTarget, Layout};
 use crate::plan_swap;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
-use crate::supervisor::{self, Supervisor};
+use crate::source;
+use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::binlog::events::{Event, EventData};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use mysql_async::{Conn, Opts};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn, Level};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, error, info, warn};
 
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
@@ -2620,32 +2612,9 @@ pub(super) async fn build_task(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
+    use crate::datum::Datum;
     use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
     use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
 
     /// A build whose task is over without its report is abandoned — but only once the report has
