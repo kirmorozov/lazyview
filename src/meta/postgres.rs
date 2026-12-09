@@ -72,14 +72,18 @@ pub(crate) fn create_defs(defs_schema: &str) -> String {
     )
 }
 
-/// The per-view, per-target state. The primary key is case-exact as PostgreSQL compares
-/// `VARCHAR` by its collation: `Lz_Case` and `lz_case` are different views without the
-/// MySQL arm's `utf8mb4_bin` dance, so [`verify`] checks no collation.
+/// The per-view, per-target state. The key pins `COLLATE "C"`, the PostgreSQL twin of the
+/// MySQL arm's `utf8mb4_bin` on the same column: a `VARCHAR` compares under the *database's*
+/// collation, so an install created with a case-insensitive ICU collation would fold
+/// `Lz_Case` and `lz_case` into one view, and a non-deterministic one would refuse the
+/// primary key outright. `"C"` is byte-wise and takes the server's default out of the
+/// contract, so [`verify`] checks no collation. Only the key needs it: the other columns
+/// hold mode and status words, never an identity.
 pub(crate) fn create_state(schema: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {} (
-  \"name\" VARCHAR(64) NOT NULL,
-  \"target\" VARCHAR(64) NOT NULL,
+  \"name\" VARCHAR(64) COLLATE \"C\" NOT NULL,
+  \"target\" VARCHAR(64) COLLATE \"C\" NOT NULL,
   \"definition_id\" BIGINT NOT NULL,
   \"definition_hash\" CHAR(16) NOT NULL,
   \"mode\" VARCHAR(16) NOT NULL,
@@ -171,6 +175,20 @@ pub(crate) fn migration_sql(schema: &str, table: &str, col: &str, def: &str) -> 
         qname(schema, table),
         quote_ident(col),
         def
+    )
+}
+
+/// The name's uniqueness as an `ALTER`, for the one path that lacks it: `create_defs` makes
+/// it a table constraint, while the table that came up through [`MIGRATIONS`] got its
+/// `name` from a plain `ADD COLUMN` and has no index at all (the same reconciliation the
+/// MySQL arm of [`crate::meta::ensure`] does at the end of its list). PostgreSQL has no
+/// `ADD CONSTRAINT IF NOT EXISTS`, so [`ensure`] asks `pg_indexes` first — the way it asks
+/// `information_schema` before every `ADD COLUMN` — and issues nothing on a converged
+/// schema (rule #666: a run with nothing to migrate issues no DDL and asks no privilege).
+pub(crate) fn add_uq_name_sql(defs_schema: &str) -> String {
+    format!(
+        "ALTER TABLE {} ADD CONSTRAINT \"uq_lazyview_name\" UNIQUE (\"name\")",
+        qname(defs_schema, DEFS)
     )
 }
 
@@ -277,20 +295,24 @@ pub async fn verify(client: &Client, schema: &str, defs_schema: &str) -> Result<
         }
         if *table == DEFS {
             // `rebuild` must be the counter the request grows (`SET rebuild = rebuild + 1`):
-            // a narrow integer from an early install stops asking once it saturates.
-            let ty: Option<String> = client
-                .query_opt(
-                    "SELECT data_type FROM information_schema.columns \
-                     WHERE table_schema = $1 AND table_name = $2 AND column_name = 'rebuild'",
-                    &[&sch, &table],
-                )
-                .await?
-                .and_then(|r| r.get(0));
-            if ty.as_deref() != Some("bigint") {
-                missing.push(format!(
-                    "{}.rebuild is not a counter yet (widening migration)",
-                    qname(sch, DEFS)
-                ));
+            // a narrow integer from an early install stops asking once it saturates. Asked
+            // only of a column that is there: a missing one is the loop above's report, and
+            // naming the same column twice reads to the operator as two problems to fix.
+            if have.iter().any(|c| c == "rebuild") {
+                let ty: Option<String> = client
+                    .query_opt(
+                        "SELECT data_type FROM information_schema.columns \
+                         WHERE table_schema = $1 AND table_name = $2 AND column_name = 'rebuild'",
+                        &[&sch, &table],
+                    )
+                    .await?
+                    .and_then(|r| r.get(0));
+                if ty.as_deref() != Some("bigint") {
+                    missing.push(format!(
+                        "{}.rebuild is not a counter yet (widening migration)",
+                        qname(sch, DEFS)
+                    ));
+                }
             }
         }
     }
@@ -350,19 +372,31 @@ pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<
             own_ddl(client, sch, table, &migration_sql(sch, table, col, def)).await?;
         }
     }
-    // Recreate the convenience view only when it is missing or outdated (avoids DDL per
-    // start). `pg_get_viewdef` is NULL for no view; a view built for another definitions
-    // schema names that schema in its text, so the check reads for it and for the newest
-    // column the current text carries. A convenience only: never fatal.
-    let reg = qname(schema, OVERVIEW);
-    let current: Option<String> = client
-        .query_opt("SELECT pg_get_viewdef(to_regclass($1), true)", &[&reg])
+    // The name's uniqueness, for the path the migrations brought up: asked through
+    // `pg_indexes` (a read the service account may do) so a table that already has the
+    // index — every fresh one, and every migrated one after the first such run — sees no
+    // DDL here at all. Without it the two paths would not end alike: `create_defs` carries
+    // the constraint, [`MIGRATIONS`] only the column, and a name the request looks up by
+    // would be scanned instead of sought.
+    let named: bool = client
+        .query_opt(
+            "SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 \
+             AND indexname = 'uq_lazyview_name'",
+            &[&defs_schema, &DEFS],
+        )
         .await?
-        .and_then(|r| r.get(0));
-    let up_to_date = current
-        .as_deref()
-        .is_some_and(|d| d.contains("route") && d.contains(&quote_ident(defs_schema)));
-    if !up_to_date {
+        .is_some();
+    if !named {
+        own_ddl(client, defs_schema, DEFS, &add_uq_name_sql(defs_schema)).await?;
+    }
+    // Recreate the convenience view only when it is missing or outdated (avoids DDL per
+    // start). What the view that exists reads is a catalog question, not a text question:
+    // `pg_get_viewdef` prints a plain lowercase schema *unquoted*, so a test for the
+    // quoted name `quote_ident` always renders is false for exactly the installs that have
+    // no quoting to test, and such an install re-issued `CREATE OR REPLACE VIEW` — a lock
+    // on the view — at every start. Ask `pg_depend` which definitions table the view reads
+    // and keep the one text test for the newest column, which no catalog row carries.
+    if !overview_is_current(client, schema, defs_schema).await? {
         if let Err(e) = client
             .execute(&create_overview(schema, defs_schema), &[])
             .await
@@ -371,6 +405,40 @@ pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<
         }
     }
     Ok(())
+}
+
+/// Whether the overview view that exists is the one this build wants: it must read *this*
+/// definitions table (the same view may have been made for another one, and a definitions
+/// table the management user moved leaves the old view behind), and its text must carry
+/// `route`, the newest column of the current rendering. Both halves name the objects by
+/// schema and relation through the catalog: the rendered text is never matched against a
+/// quoted identifier, because the server quotes there only where quoting is needed.
+async fn overview_is_current(client: &Client, schema: &str, defs_schema: &str) -> Result<bool> {
+    let row = client
+        .query_opt(
+            "SELECT pg_get_viewdef(v.oid, true), d.reads \
+               FROM (SELECT c.oid FROM pg_class c \
+                       JOIN pg_namespace n ON n.oid = c.relnamespace \
+                      WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'v') v \
+          LEFT JOIN LATERAL (SELECT true AS reads FROM pg_depend dep \
+                       JOIN pg_rewrite rw ON rw.oid = dep.objid \
+                      WHERE rw.ev_class = v.oid \
+                        AND dep.classid = 'pg_rewrite'::regclass \
+                        AND dep.refclassid = 'pg_class'::regclass \
+                        AND dep.refobjid = to_regclass($3) \
+                      LIMIT 1) d ON TRUE",
+            &[
+                &schema.to_string(),
+                &OVERVIEW.to_string(),
+                &qname(defs_schema, DEFS),
+            ],
+        )
+        .await?;
+    Ok(row.is_some_and(|r| {
+        r.get::<_, bool>(1)
+            && r.get::<_, Option<String>>(0)
+                .is_some_and(|d| d.contains("route"))
+    }))
 }
 
 /// The definitions, read on the PostgreSQL meta connection (the rows map through the
@@ -655,6 +723,56 @@ mod tests {
         }
     }
 
+    /// The state key pins the byte-wise collation — the twin of the MySQL arm's
+    /// `utf8mb4_bin` on the same column. A `VARCHAR` compares under the database's
+    /// collation, so an install created with a case-insensitive ICU collation would fold
+    /// `Lz_Case` and `lz_case` into one view, and a non-deterministic one would refuse the
+    /// primary key outright; `"C"` takes the server's default out of the contract.
+    #[test]
+    fn pg_state_key_pins_the_c_collation() {
+        let state = create_state("app");
+        for key in ["name", "target"] {
+            assert!(
+                state.contains(&format!("\"{key}\" VARCHAR(64) COLLATE \"C\" NOT NULL")),
+                "{key} does not pin COLLATE \"C\": {state}"
+            );
+            assert!(
+                !MIGRATIONS.iter().any(|(t, c, _)| *t == STATE && *c == key),
+                "the key column {key} must never come from a migration: a table the \
+                 migrations brought up would hold it in the database's own collation"
+            );
+        }
+        // Only the key: the mode and status words are never identities, and pinning them
+        // would be a promise nobody has to keep.
+        assert!(state.contains("\"mode\" VARCHAR(16) NOT NULL"));
+        assert!(!state.contains("\"mode\" VARCHAR(16) COLLATE"));
+    }
+
+    /// The uniqueness of a definition's name is the one piece the two paths cannot get from
+    /// the same text: `create_defs` makes it a table constraint, while the list is additive
+    /// and gives a migrated table the column alone. So `ensure` reconciles the index — the
+    /// same reconciliation the MySQL arm does at the end of its list — or the two paths
+    /// would not end alike and the name the request looks up by would be scanned.
+    #[test]
+    fn pg_ensure_reconciles_the_name_index() {
+        let def = MIGRATIONS
+            .iter()
+            .find(|(t, c, _)| *t == DEFS && *c == "name")
+            .map(|&(_, _, def)| def)
+            .expect("the list carries defs.name");
+        assert!(
+            !def.to_uppercase().contains("UNIQUE"),
+            "the migration carries the uniqueness itself, which ADD COLUMN IF NOT EXISTS \
+             could never give a table that already has the column: {def}"
+        );
+        assert_eq!(
+            add_uq_name_sql("mgmt"),
+            "ALTER TABLE \"mgmt\".\"_lazyview\" ADD CONSTRAINT \"uq_lazyview_name\" UNIQUE (\"name\")"
+        );
+        // The same object under the same name as the constraint the fresh DDL makes.
+        assert!(create_defs("mgmt").contains("CONSTRAINT \"uq_lazyview_name\""));
+    }
+
     /// `save_position` round-trips an LSN string: the text it stores is the canonical
     /// [`crate::pgsrc::slot::cursor_text`] rendering, `parse_cursor` reads it back to
     /// the same position, and a cursor the family does not speak — above all a MySQL
@@ -718,6 +836,7 @@ mod tests {
             create_status("app"),
             create_overview("app", "mgmt"),
             migration_sql("app", STATE, "name", "TEXT"),
+            add_uq_name_sql("mgmt"),
             save_position_sql("app"),
         ];
         for text in all {
