@@ -226,7 +226,10 @@ SELECT 'vw|' || n.nspname || '|' || c.relname || '|' || pg_catalog.pg_get_viewde
 /// for an added column, a new `adbin` for a changed default, a new oid and rewrite for a replaced
 /// view, a new `description` for a commented one), and nothing a backend does to the data is (no
 /// `reltuples`, no `relallvisible`, no statistics — the stats collector must not be able to make
-/// a clean run look like a migrating one).
+/// a clean run look like a migrating one). The comment branch picks the table's own comment by
+/// `objsubid = 0`, not by the catalog the row describes: that column answers to `classid` up to
+/// pg16 and to `classoid` from pg17 (the servers found the first name), so naming either would
+/// pin this suite to a major — and the pg16 leg here is CI's, not a local one.
 const WATERMARK_SQL: &str = "
 SELECT 'cls|' || n.nspname || '|' || c.relname || '|' || c.relkind::text || '|' || c.oid::text || '|'
        || COALESCE(c.relfilenode::text, '0') || '|' || c.relnatts::text || '|' || COALESCE(c.relam::text, '-')
@@ -275,7 +278,7 @@ SELECT 'cmt|' || n.nspname || '|' || c.relname || '|' || COALESCE(d.description,
   FROM pg_catalog.pg_description d
   JOIN pg_catalog.pg_class c ON c.oid = d.objoid
   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
- WHERE n.nspname = ANY($1) AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass";
+ WHERE n.nspname = ANY($1) AND d.objsubid = 0";
 
 fn qid(id: &str) -> String {
     format!("\"{}\"", id.replace('"', "\"\""))
