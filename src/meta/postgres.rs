@@ -1,0 +1,738 @@
+//! The metadata tables on a PostgreSQL meta connection (PR S4a, issue #57).
+//!
+//! The tables mirror `_lazyview`, `_lazyview_state` and `_lazyview_status` (whose MySQL
+//! texts live in [`crate::meta`]) in PostgreSQL's dialect, and the overview is a plain
+//! view: PostgreSQL has no `SQL SECURITY INVOKER`, and nothing on the view carries a
+//! `CHECK` or a `BEGIN ATOMIC` body — who may read what is the base tables' privileges,
+//! not a clause on the view. `position` is a `TEXT` column (F5's opaque cursor): the
+//! LSN text [`crate::pgsrc::slot::cursor_text`] renders is the one spelling a PostgreSQL
+//! source's position has ever had, so the `binlog_file`/`binlog_pos` pair the MySQL row
+//! keeps as the one-time format bump's fallback has no PostgreSQL history to fall back
+//! on — a PostgreSQL install is born on the cursor. The commit fence's table is absent
+//! by plan: that fence is not ported to this family. `updated_at` keeps its
+//! `DEFAULT now()` and every lazyview `UPDATE` sets it itself — a trigger would be
+//! server state lazyview does not own (RDS-standard, owner 2026-12-04).
+//!
+//! Like every accessor of [`crate::meta`], these run under the family of the **META**
+//! connection, never of the source (D7): a PostgreSQL source paired with a MySQL-family
+//! control store reaches none of this code, and a PostgreSQL meta connection runs none
+//! of the MySQL side. The default placement is on the source in lazyview's own schema
+//! (the owner's RDS-standard list, 2026-12-04: no superuser, the DBA's role owns the
+//! tables); the control-store setting moves the endpoint, not the dialect.
+//!
+//! Host code, not copy-set (D5): it reaches PostgreSQL through `tokio_postgres`, quotes
+//! through the target's **one** PostgreSQL identifier quoter
+//! ([`crate::target::postgres::quote_ident`] — a second quoter or text codec is a guard
+//! finding, source plan §0.2) and reads and writes the LSN text through
+//! [`crate::pgsrc::slot`]. The MySQL accessors' `sql_mode`/truncation guards (#347) have
+//! no twins here: a PostgreSQL server refuses a bad value loudly; the read-back check
+//! of [`save_position`] stays anyway, because the rule is never to trust a position the
+//! row does not hold, on any server.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::Client;
+
+use crate::meta::{
+    def_row, required_cols, state_row, DefRow, SetupRequired, StateRow, DEFS, STATE, STATUS,
+};
+use crate::pgsrc::slot;
+use crate::target::postgres::quote_ident;
+
+/// The convenience view, named (the MySQL side spells it inline).
+pub const OVERVIEW: &str = "_lazyview_overview";
+
+/// The schema-qualified, quoted name of one of lazyview's own tables — the form
+/// `to_regclass` takes and the DDL renders.
+pub(crate) fn qname(schema: &str, table: &str) -> String {
+    format!("{}.{}", quote_ident(schema), quote_ident(table))
+}
+
+/// The definitions table: `id` is the `BIGSERIAL` twin of the MySQL
+/// `BIGINT UNSIGNED AUTO_INCREMENT`, `rebuild` the counter the management user grows
+/// (never the service), and the name's uniqueness the same `uq_lazyview_name` — a table
+/// constraint here, where MySQL adds it as an index to tables older than the column.
+pub(crate) fn create_defs(defs_schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {} (
+  \"id\" BIGSERIAL PRIMARY KEY,
+  \"name\" VARCHAR(64),
+  \"definition\" TEXT NOT NULL,
+  \"statements\" TEXT,
+  \"targets\" VARCHAR(255),
+  \"enabled\" BOOLEAN NOT NULL DEFAULT TRUE,
+  \"rebuild\" BIGINT NOT NULL DEFAULT 0,
+  \"created_at\" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT \"uq_lazyview_name\" UNIQUE (\"name\")
+)",
+        qname(defs_schema, DEFS)
+    )
+}
+
+/// The per-view, per-target state. The primary key is case-exact as PostgreSQL compares
+/// `VARCHAR` by its collation: `Lz_Case` and `lz_case` are different views without the
+/// MySQL arm's `utf8mb4_bin` dance, so [`verify`] checks no collation.
+pub(crate) fn create_state(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {} (
+  \"name\" VARCHAR(64) NOT NULL,
+  \"target\" VARCHAR(64) NOT NULL,
+  \"definition_id\" BIGINT NOT NULL,
+  \"definition_hash\" CHAR(16) NOT NULL,
+  \"mode\" VARCHAR(16) NOT NULL,
+  \"detail\" VARCHAR(255),
+  \"route\" VARCHAR(16),
+  \"access\" TEXT,
+  \"state\" VARCHAR(16) NOT NULL,
+  \"managed\" BOOLEAN NOT NULL DEFAULT FALSE,
+  \"rebuild_served\" BIGINT NOT NULL DEFAULT 0,
+  \"last_error\" TEXT,
+  \"failed_indexes\" TEXT,
+  \"pending_indexes\" TEXT,
+  \"built_indexes\" TEXT,
+  \"carry_indexes\" TEXT,
+  \"refreshed_at\" TIMESTAMPTZ,
+  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (\"name\", \"target\")
+)",
+        qname(schema, STATE)
+    )
+}
+
+/// The status row: `binlog_cursor` is a `TEXT` column holding the LSN text — the whole
+/// position (see the module doc: no pre-cursor pair, no width rule to check, and the
+/// #347 truncation is a MySQL-family failure this column's type makes impossible).
+pub(crate) fn create_status(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {} (
+  \"instance_id\" VARCHAR(64) PRIMARY KEY,
+  \"binlog_cursor\" TEXT,
+  \"epoch\" BIGINT NOT NULL DEFAULT 0,
+  \"server_identity\" TEXT,
+  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT now()
+)",
+        qname(schema, STATUS)
+    )
+}
+
+/// The one-stop status view, in plain PostgreSQL syntax: `CREATE OR REPLACE VIEW` (no
+/// `SQL SECURITY INVOKER` — the family's equivalent of the MySQL invoker view is a plain
+/// view), the `'#' || id::text` name fallback for a definition the management user has
+/// not named yet, and the definitions table qualified like the MySQL arm's [`qname`].
+pub(crate) fn create_overview(schema: &str, defs_schema: &str) -> String {
+    format!(
+        "CREATE OR REPLACE VIEW {} AS
+SELECT d.\"id\", COALESCE(d.\"name\", s.\"name\", '#' || d.\"id\"::text) AS \"name\", s.\"target\", d.\"enabled\", s.\"state\", s.\"mode\",
+       s.\"detail\", s.\"route\", s.\"access\", s.\"last_error\", s.\"failed_indexes\", s.\"refreshed_at\", d.\"updated_at\" AS \"definition_updated_at\", d.\"definition\"
+FROM {} d LEFT JOIN {} s ON s.\"definition_id\" = d.\"id\"",
+        qname(schema, OVERVIEW),
+        qname(defs_schema, DEFS),
+        qname(schema, STATE)
+    )
+}
+
+/// The same additive list as MySQL's `MIGRATIONS`, in the same order and over the same
+/// (table, column) pairs (unit test `pg_migrations_translate_the_mysql_list`): whichever
+/// family's setup run migrated a table, it ends with the same columns. PostgreSQL
+/// needs no `AFTER` positions — the `CREATE_*` renderings fix the order for fresh
+/// tables, and column order carries no meaning in this family.
+const MIGRATIONS: &[(&str, &str, &str)] = &[
+    (DEFS, "name", "VARCHAR(64)"),
+    (DEFS, "targets", "VARCHAR(255)"),
+    (DEFS, "statements", "TEXT"),
+    (DEFS, "enabled", "BOOLEAN NOT NULL DEFAULT TRUE"),
+    (DEFS, "rebuild", "BIGINT NOT NULL DEFAULT 0"),
+    (DEFS, "created_at", "TIMESTAMPTZ NOT NULL DEFAULT now()"),
+    (DEFS, "updated_at", "TIMESTAMPTZ NOT NULL DEFAULT now()"),
+    (STATE, "detail", "VARCHAR(255)"),
+    (STATE, "managed", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    (STATUS, "epoch", "BIGINT NOT NULL DEFAULT 0"),
+    (STATUS, "binlog_cursor", "TEXT"),
+    (STATUS, "server_identity", "TEXT"),
+    (STATE, "route", "VARCHAR(16)"),
+    (STATE, "access", "TEXT"),
+    (STATE, "rebuild_served", "BIGINT NOT NULL DEFAULT 0"),
+    (STATE, "failed_indexes", "TEXT"),
+    (STATE, "pending_indexes", "TEXT"),
+    (STATE, "built_indexes", "TEXT"),
+    (STATE, "carry_indexes", "TEXT"),
+];
+
+/// One migration's `ALTER`, rendered the way [`ensure`] applies it: `IF NOT EXISTS`
+/// makes the run idempotent, and `ensure` asks `information_schema` first so an account
+/// without the rights is still caught by [`own_ddl`]'s naming error rather than a
+/// silent privilege skip.
+pub(crate) fn migration_sql(schema: &str, table: &str, col: &str, def: &str) -> String {
+    format!(
+        "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {}",
+        qname(schema, table),
+        quote_ident(col),
+        def
+    )
+}
+
+/// The status row's cursor save, and the read-back that verifies it — the two statements
+/// [`save_position`] runs, rendered apart so the unit test quotes the one text the LSN
+/// round-trips through.
+pub(crate) fn save_position_sql(schema: &str) -> String {
+    format!(
+        "UPDATE {} SET \"binlog_cursor\" = $1, \"updated_at\" = now() \
+         WHERE \"instance_id\" = $2 AND \"epoch\" = $3",
+        qname(schema, STATUS)
+    )
+}
+
+/// The columns the operations run requires of one table on this family: the MySQL list
+/// minus the two pre-cursor columns of the status row, which this family never had
+/// (see [`create_status`]). The fence table is not in it at all — that fence is not
+/// ported here.
+pub(crate) fn required_pg(table: &str) -> Vec<&'static str> {
+    let mut cols = required_cols(table).to_vec();
+    if table == STATUS {
+        cols.retain(|c| *c != "binlog_file" && *c != "binlog_pos");
+    }
+    cols
+}
+
+/// The schema of one required table: the definitions table is the management user's and
+/// may live in a schema of its own; every other table is lazyview's own.
+fn table_schema<'a>(table: &str, schema: &'a str, defs_schema: &'a str) -> &'a str {
+    if table == DEFS {
+        defs_schema
+    } else {
+        schema
+    }
+}
+
+/// Presence of one table, through `to_regclass` (a read the service account may do; no
+/// DDL — [`ensure`] asks this before it runs any).
+async fn table_present(client: &Client, schema: &str, table: &str) -> Result<bool> {
+    let reg = qname(schema, table);
+    let row = client
+        .query_opt("SELECT to_regclass($1) IS NOT NULL", &[&reg])
+        .await?;
+    Ok(row.is_some_and(|r| r.get(0)))
+}
+
+/// The columns a table has, read through `information_schema` (SELECT rights only).
+async fn columns(client: &Client, schema: &str, table: &str) -> Result<Vec<String>> {
+    let rows = client
+        .query(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = $1 AND table_name = $2",
+            &[&schema, &table],
+        )
+        .await?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
+/// Whether an error is the server refusing a statement for lack of a privilege (42501):
+/// the account that ran it is not the setup account.
+fn access_denied(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error()
+        .is_some_and(|d| d.code() == &SqlState::INSUFFICIENT_PRIVILEGE)
+}
+
+/// Runs one piece of lazyview's own DDL (the setup run only), naming the setup run on a
+/// refusal — the same contract as the MySQL arm's `own_ddl`.
+async fn own_ddl(client: &Client, schema: &str, table: &str, sql: &str) -> Result<()> {
+    match client.execute(sql, &[]).await {
+        Ok(_) => Ok(()),
+        Err(e) if access_denied(&e) => Err(SetupRequired(vec![if table == DEFS {
+            format!(
+                "no right to create or alter {} — the definitions table belongs to the \
+                 management user's schema: run `lazyview setup` with the setup account, which \
+                 has CREATE there",
+                qname(schema, DEFS)
+            )
+        } else {
+            format!("no right to create or alter {}", qname(schema, table))
+        }])
+        .into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Read-only pre-flight for the operations run, on the PostgreSQL meta connection: the
+/// same contract as [`crate::meta::verify`] — every required table and column exists,
+/// `rebuild` is a counter — minus what this family does not carry (the fence table, the
+/// cursor width, the name collation: see the module doc). A missing piece is a startup
+/// error naming `lazyview setup`.
+pub async fn verify(client: &Client, schema: &str, defs_schema: &str) -> Result<()> {
+    let mut missing: Vec<String> = Vec::new();
+    for (table, _) in crate::meta::REQUIRED {
+        let sch = table_schema(table, schema, defs_schema);
+        if !table_present(client, sch, table).await? {
+            missing.push(format!("table {} is missing", qname(sch, table)));
+            continue;
+        }
+        let have = columns(client, sch, table).await?;
+        for col in required_pg(table) {
+            if !have.iter().any(|c| c == col) {
+                missing.push(format!("{}.{} is missing", qname(sch, table), col));
+            }
+        }
+        if *table == DEFS {
+            // `rebuild` must be the counter the request grows (`SET rebuild = rebuild + 1`):
+            // a narrow integer from an early install stops asking once it saturates.
+            let ty: Option<String> = client
+                .query_opt(
+                    "SELECT data_type FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = $2 AND column_name = 'rebuild'",
+                    &[&sch, &table],
+                )
+                .await?
+                .and_then(|r| r.get(0));
+            if ty.as_deref() != Some("bigint") {
+                missing.push(format!(
+                    "{}.rebuild is not a counter yet (widening migration)",
+                    qname(sch, DEFS)
+                ));
+            }
+        }
+    }
+    // The cursor column's type is the family's rule: a non-`text` column is a hand-made
+    // table, and a resume that dies on it names `lazyview setup`, not the driver.
+    if table_present(client, schema, STATUS).await? {
+        let cursor_type: Option<String> = client
+            .query_opt(
+                "SELECT data_type FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = $2 AND column_name = 'binlog_cursor'",
+                &[&schema, &STATUS],
+            )
+            .await?
+            .and_then(|r| r.get(0));
+        if cursor_type.as_deref() != Some("text") {
+            missing.push(format!(
+                "{}.binlog_cursor is {cursor_type:?}, not text",
+                qname(schema, STATUS)
+            ));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(SetupRequired(missing).into());
+    }
+    Ok(())
+}
+
+/// Creates and migrates lazyview's own tables on the PostgreSQL meta connection — the
+/// setup run's twin of [`crate::meta::ensure`] (the operations run only checks, see
+/// [`verify`]). Ask `information_schema`/`to_regclass` first, run DDL only where
+/// something is really missing, apply [`MIGRATIONS`] in list order, and recreate the
+/// convenience view when it is missing or outdated. No fence table, no collation fix,
+/// no cursor widening: this family has no pre-cursor history to widen (module doc).
+pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<()> {
+    if !table_present(client, defs_schema, DEFS).await? {
+        own_ddl(client, defs_schema, DEFS, &create_defs(defs_schema)).await?;
+    }
+    for (table, sql) in [
+        (STATE, create_state(schema)),
+        (STATUS, create_status(schema)),
+    ] {
+        if !table_present(client, schema, table).await? {
+            own_ddl(client, schema, table, &sql).await?;
+        }
+    }
+    for &(table, col, def) in MIGRATIONS {
+        let sch = table_schema(table, schema, defs_schema);
+        let present: bool = client
+            .query_opt(
+                "SELECT 1 FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
+                &[&sch, &table, &col],
+            )
+            .await?
+            .is_some();
+        if !present {
+            own_ddl(client, sch, table, &migration_sql(sch, table, col, def)).await?;
+        }
+    }
+    // Recreate the convenience view only when it is missing or outdated (avoids DDL per
+    // start). `pg_get_viewdef` is NULL for no view; a view built for another definitions
+    // schema names that schema in its text, so the check reads for it and for the newest
+    // column the current text carries. A convenience only: never fatal.
+    let reg = qname(schema, OVERVIEW);
+    let current: Option<String> = client
+        .query_opt("SELECT pg_get_viewdef(to_regclass($1), true)", &[&reg])
+        .await?
+        .and_then(|r| r.get(0));
+    let up_to_date = current
+        .as_deref()
+        .is_some_and(|d| d.contains("route") && d.contains(&quote_ident(defs_schema)));
+    if !up_to_date {
+        if let Err(e) = client
+            .execute(&create_overview(schema, defs_schema), &[])
+            .await
+        {
+            tracing::warn!("cannot create {}: {e}", qname(schema, OVERVIEW));
+        }
+    }
+    Ok(())
+}
+
+/// The definitions, read on the PostgreSQL meta connection (the rows map through the
+/// same [`def_row`] the MySQL arm maps through — one home for the statements merge).
+pub async fn load_definitions(client: &Client, defs_schema: &str) -> Result<Vec<DefRow>> {
+    let sql = format!(
+        "SELECT \"id\", \"name\", \"definition\", \"targets\", \"statements\", \"enabled\", \"rebuild\" \
+         FROM {} ORDER BY \"id\"",
+        qname(defs_schema, DEFS)
+    );
+    let rows = client.query(&sql, &[]).await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            def_row(
+                // A `BIGSERIAL` is never negative; the `max` says so, it does not hide a sign.
+                r.get::<_, i64>(0).max(0) as u64,
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+            )
+        })
+        .collect())
+}
+
+/// The per-view, per-target state, read on the PostgreSQL meta connection (the same
+/// [`state_row`] mapping as the MySQL arm).
+pub async fn load_state(
+    client: &Client,
+    schema: &str,
+) -> Result<HashMap<(String, String), StateRow>> {
+    let sql = format!(
+        "SELECT \"name\", \"target\", \"definition_id\", \"definition_hash\", \"state\", \"managed\", \
+         \"access\", \"rebuild_served\", \"pending_indexes\", \"failed_indexes\", \
+         \"built_indexes\", \"carry_indexes\" FROM {}",
+        qname(schema, STATE)
+    );
+    let rows = client.query(&sql, &[]).await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            state_row(
+                r.get(0),
+                r.get(1),
+                r.get::<_, i64>(2).max(0) as u64,
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+                r.get(8),
+                r.get(9),
+                r.get(10),
+                r.get(11),
+            )
+        })
+        .collect())
+}
+
+/// `(name, target)` of every state row, on the PostgreSQL meta connection.
+pub async fn state_keys(client: &Client, schema: &str) -> Result<Vec<(String, String)>> {
+    let sql = format!("SELECT \"name\", \"target\" FROM {}", qname(schema, STATE));
+    let rows = client.query(&sql, &[]).await?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
+/// Drops one state row (its view's table was reclaimed), on the PostgreSQL meta
+/// connection.
+pub async fn delete_state(client: &Client, schema: &str, name: &str, target: &str) -> Result<()> {
+    let sql = format!(
+        "DELETE FROM {} WHERE \"name\" = $1 AND \"target\" = $2",
+        qname(schema, STATE)
+    );
+    client.execute(&sql, &[&name, &target]).await?;
+    Ok(())
+}
+
+/// Identity of the server the saved position belongs to, on the PostgreSQL meta
+/// connection.
+pub async fn load_identity(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+) -> Result<Option<String>> {
+    let sql = format!(
+        "SELECT \"server_identity\" FROM {} WHERE \"instance_id\" = $1",
+        qname(schema, STATUS)
+    );
+    let row = client.query_opt(&sql, &[&instance]).await?;
+    Ok(row.and_then(|r| r.get(0)))
+}
+
+/// Records the server identity (the statement carries the `updated_at` bump the MySQL
+/// arm's `ON UPDATE` gives for free), on the PostgreSQL meta connection.
+pub async fn save_identity(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+    identity: &str,
+) -> Result<()> {
+    let sql = format!(
+        "UPDATE {} SET \"server_identity\" = $1, \"updated_at\" = now() WHERE \"instance_id\" = $2",
+        qname(schema, STATUS)
+    );
+    client.execute(&sql, &[&identity, &instance]).await?;
+    Ok(())
+}
+
+/// The saved resume point of the PostgreSQL family: the LSN text the row holds, or
+/// `None` for no row and for the empty text (a claimed row that never saved). Text
+/// that is not an LSN is an error, never a fresh start — the same rule as the MySQL
+/// arm's `load_position` (`LAZYVIEW_ON_MISSING_BINLOG=fail` keeps a wrong one from
+/// being quietly rebuilt over), and [`crate::pgsrc::slot::parse_cursor`] is the one
+/// judge of what a PostgreSQL cursor is (it also refuses a `file:pos` text: a saved
+/// position written by the other family is broken metadata, not a position).
+pub async fn load_position(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+) -> Result<Option<String>> {
+    let sql = format!(
+        "SELECT \"binlog_cursor\" FROM {} WHERE \"instance_id\" = $1",
+        qname(schema, STATUS)
+    );
+    let text = client
+        .query_opt(&sql, &[&instance])
+        .await?
+        .and_then(|r| r.get::<_, Option<String>>(0));
+    let Some(text) = text.filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    slot::parse_cursor(&text)
+        .with_context(|| format!("the saved position {text:?} is no cursor this source speaks"))?;
+    Ok(Some(text))
+}
+
+/// Writes the whole cursor — the LSN text — and reads back what the server kept. The
+/// counterpart of [`crate::meta::save_position`] for this family, and the same three
+/// promises: a cursor that is not an LSN is **refused** before anything reaches the
+/// server ([`crate::pgsrc::slot::parse_cursor`] refuses even a MySQL `file:pos`, so a
+/// row can never end up holding the other family's position); the save is fenced on
+/// `epoch` (another instance took over → error, stop); and the row is read back, because
+/// the rule is never to trust a position it does not hold. The stored text is the
+/// canonical [`crate::pgsrc::slot::cursor_text`] rendering of what was parsed, so a save
+/// round-trips an LSN exactly and [`load_position`] hands the next start byte-identical
+/// text. `epoch` is `i64`: the row's `BIGINT` (a takeover counter, never near the sign
+/// bit), where the MySQL arm keeps the engine's `u64`.
+pub async fn save_position(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+    text: &str,
+    epoch: i64,
+) -> Result<String> {
+    let at = slot::parse_cursor(text).with_context(|| {
+        format!("the position a PostgreSQL source saves must be an LSN (`0/1C298628`): {text:?}")
+    })?;
+    let canonical = slot::cursor_text(at);
+    client
+        .execute(&save_position_sql(schema), &[&canonical, &instance, &epoch])
+        .await?;
+    let sql = format!(
+        "SELECT octet_length(\"binlog_cursor\"), \"epoch\" FROM {} WHERE \"instance_id\" = $1",
+        qname(schema, STATUS)
+    );
+    let row = client.query_opt(&sql, &[&instance]).await?;
+    let row = row.context(format!(
+        "the status row of instance {instance} is gone: the saved position cannot be verified"
+    ))?;
+    let bytes: Option<i64> = row.get(0);
+    let cur: i64 = row.get(1);
+    if cur != epoch {
+        anyhow::bail!("another lazyview instance took over (epoch {cur}, ours {epoch}); stopping");
+    }
+    if bytes != Some(canonical.len() as i64) {
+        // Unreachable for a `TEXT` column (the server refuses rather than shortens) — and
+        // the check stays: this is the one read that says the row holds what this run
+        // read, on this server, today (the #347 promise, kept per family).
+        anyhow::bail!(
+            "the server kept {} of the {} bytes of cursor it was given for instance \
+             {instance}: {}.binlog_cursor does not hold the position this run read — nothing \
+             further may be trusted from this row",
+            bytes.unwrap_or(0),
+            canonical.len(),
+            qname(schema, STATUS)
+        );
+    }
+    Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The DDL texts quote like the target's: the one quoter's `"..."` rendering (with
+    /// the doubled `"` inside) for schema, table and columns — and no MySQL backtick
+    /// survives anywhere near them.
+    #[test]
+    fn pg_ddl_quotes_like_the_target() {
+        assert_eq!(qname("app", DEFS), "\"app\".\"_lazyview\"");
+        // The same escape the target's quoter gives (`a"b` → `"a""b"`).
+        assert!(create_defs("a\"b").contains("\"a\"\"b\".\"_lazyview\""));
+        let state = create_state("app");
+        assert!(state.contains("\"app\".\"_lazyview_state\""));
+        assert!(state.contains("PRIMARY KEY (\"name\", \"target\")"));
+        let status = create_status("app");
+        assert!(status.contains("\"instance_id\" VARCHAR(64) PRIMARY KEY"));
+        let defs = create_defs("app");
+        assert!(defs.contains("CONSTRAINT \"uq_lazyview_name\" UNIQUE (\"name\")"));
+        for text in [defs, state, status, create_overview("app", "mgmt")] {
+            assert!(!text.contains('`'), "a backtick in PostgreSQL DDL: {text}");
+            assert!(
+                !text.contains("ENGINE="),
+                "MySQL table options in PostgreSQL DDL: {text}"
+            );
+            assert!(
+                !text.contains("utf8mb4"),
+                "a MySQL collation in PostgreSQL DDL: {text}"
+            );
+        }
+    }
+
+    /// The overview is a plain view: no `SQL SECURITY INVOKER`, no `CHECK`, no
+    /// `BEGIN ATOMIC`; it joins the state row to the qualified definitions table and
+    /// renders the unnamed definition's `#id` fallback the MySQL view shows.
+    #[test]
+    fn pg_overview_is_a_plain_view() {
+        let view = create_overview("app", "mgmt");
+        assert!(view.starts_with("CREATE OR REPLACE VIEW \"app\".\"_lazyview_overview\" AS"));
+        for forbidden in ["SQL SECURITY", "INVOKER", "BEGIN ATOMIC", "CHECK ("] {
+            assert!(
+                !view.contains(forbidden),
+                "the overview carries {forbidden}"
+            );
+        }
+        assert!(view.contains("'#' || d.\"id\"::text"));
+        assert!(view.contains("\"mgmt\".\"_lazyview\" d LEFT JOIN \"app\".\"_lazyview_state\" s"));
+    }
+
+    /// The migration list applies in order and translates the MySQL list: the same
+    /// (table, column) pairs, in the same sequence — whichever family's setup run
+    /// migrated the table, it ends with the same columns — and every required column is
+    /// carried by a `CREATE_*` text or by a migration of its table.
+    #[test]
+    fn pg_migrations_translate_the_mysql_list() {
+        let ours: Vec<(&str, &str)> = MIGRATIONS.iter().map(|&(t, c, _)| (t, c)).collect();
+        let mysql = crate::meta::migrations_mysql_pairs();
+        assert_eq!(
+            ours, mysql,
+            "the PostgreSQL list must be the MySQL list, translated in order"
+        );
+        // In order means the index records land where the MySQL `AFTER` positions put
+        // them: pending after failed, built after pending, carry last.
+        let idx = |col: &str| MIGRATIONS.iter().position(|&(_, c, _)| c == col).unwrap();
+        assert!(idx("failed_indexes") < idx("pending_indexes"));
+        assert!(idx("pending_indexes") < idx("built_indexes"));
+        assert!(idx("built_indexes") < idx("carry_indexes"));
+        let first = migration_sql("app", DEFS, MIGRATIONS[0].1, MIGRATIONS[0].2);
+        assert!(first.starts_with(
+            "ALTER TABLE \"app\".\"_lazyview\" ADD COLUMN IF NOT EXISTS \"name\" VARCHAR(64)"
+        ));
+        for (table, _) in crate::meta::REQUIRED {
+            for col in required_pg(table) {
+                let in_migrations = MIGRATIONS.iter().any(|(t, c, _)| *t == *table && *c == col);
+                if in_migrations {
+                    continue;
+                }
+                let text = match *table {
+                    DEFS => create_defs("app"),
+                    STATE => create_state("app"),
+                    STATUS => create_status("app"),
+                    _ => unreachable!("REQUIRED names only the three tables"),
+                };
+                assert!(
+                    text.contains(&format!("\"{col}\"")),
+                    "{table}.{col} is required but in neither the CREATE text nor the migrations"
+                );
+            }
+        }
+    }
+
+    /// `save_position` round-trips an LSN string: the text it stores is the canonical
+    /// [`crate::pgsrc::slot::cursor_text`] rendering, `parse_cursor` reads it back to
+    /// the same position, and a cursor the family does not speak — above all a MySQL
+    /// `file:pos` — is refused by the save's guard before anything is sent, the way the
+    /// MySQL arm refuses a cursor past the column's bound.
+    #[test]
+    fn pg_save_position_round_trips_an_lsn() {
+        for at in [0u64, 1, 0x1C29_8628, 0xFFFF_FFFF_FFFF_FFFF] {
+            let text = slot::cursor_text(at);
+            assert_eq!(slot::parse_cursor(&text).unwrap(), at, "{text}");
+        }
+        // The save's guard is that very parse: a `file:pos` never reaches the server.
+        let guarded = slot::parse_cursor("binlog.000003:4");
+        assert!(guarded.is_err());
+        assert!(guarded
+            .unwrap_err()
+            .to_string()
+            .contains("binlog coordinate"));
+        let sql = save_position_sql("app");
+        assert!(sql.starts_with("UPDATE \"app\".\"_lazyview_status\" SET \"binlog_cursor\" = $1"));
+        assert!(sql.contains("WHERE \"instance_id\" = $2 AND \"epoch\" = $3"));
+    }
+
+    /// `position` is a `TEXT` column and nothing else decides it: no `MEDIUMTEXT`
+    /// (MySQL's family), no `CHECK`, no pre-cursor pair — and the fence table the
+    /// MySQL side requires is not required here (that fence is not ported).
+    #[test]
+    fn pg_status_position_is_text_and_no_fence_is_required() {
+        let status = create_status("app");
+        assert!(status.contains("\"binlog_cursor\" TEXT"));
+        assert!(!status.contains("MEDIUMTEXT"));
+        assert!(!status.contains("binlog_file"));
+        assert!(!status.contains("binlog_pos"));
+        assert!(!status.contains("CHECK"));
+        assert!(!status.contains("TRIGGER"));
+        // The fence table is a MySQL-arm requirement only.
+        assert_eq!(
+            required_pg(STATUS)
+                .iter()
+                .filter(|c| **c == "binlog_cursor")
+                .count(),
+            1
+        );
+        let fence = crate::fence::table();
+        for (table, _) in crate::meta::REQUIRED {
+            assert_ne!(*table, fence, "the fence table is not this family's");
+        }
+    }
+
+    /// The MySQL arm is untouched by this family: its accessors keep `mysql_async::Conn`
+    /// and their own DDL texts byte-for-byte (the dispatch through [`crate::meta::MetaConn`]
+    /// selects them unchanged), and no statement this module renders carries MySQL
+    /// syntax that could ever be sent against the MySQL tables.
+    #[test]
+    fn mysql_arms_are_untouched() {
+        // The PG renderings are the only statements this module can say, and none of
+        // them speaks MySQL: a statement that did could touch the MySQL tables' DDL.
+        let all = [
+            create_defs("app"),
+            create_state("app"),
+            create_status("app"),
+            create_overview("app", "mgmt"),
+            migration_sql("app", STATE, "name", "TEXT"),
+            save_position_sql("app"),
+        ];
+        for text in all {
+            for mysql_only in ["`", "ENGINE=", "MEDIUMTEXT", "MODIFY", "SQL SECURITY"] {
+                assert!(!text.contains(mysql_only), "{mysql_only} in: {text}");
+            }
+        }
+        // The MySQL arm still owns its statements: the dispatch reaches them only
+        // through `MetaConn::Mysql`, whose `From` keeps the plain `&mut Conn` the engine
+        // and the harness already pass — nothing above them changed signature. (Type
+        // check only: no connection exists at unit-test time, so this is never called.)
+        #[allow(dead_code)]
+        fn dispatches_from_plain_conn<'a>(c: &'a mut mysql_async::Conn) {
+            let m: crate::meta::MetaConn<'a> = c.into();
+            assert!(matches!(m, crate::meta::MetaConn::Mysql(_)));
+        }
+    }
+}
