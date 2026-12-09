@@ -1,23 +1,19 @@
 //! fencing: the leadership lock, the write gate, and what an instance that lost both must not do.
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::catalog::{Catalog, TableInfo, TableRef};
+use crate::binlog::{self, Position};
+use crate::catalog::TableRef;
 use crate::coord;
 use crate::engine::connect::retry_src;
 use crate::engine::read::read_wait_target;
 use crate::engine::*;
 use crate::engine::{Beat, LeaderState, LeaderWriteGate, LockSessionBeat, Writes, XaTxn};
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
-use crate::source::{self, mysql, Cursor, FenceState, Reader, SourceCaps};
-use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::source::{self, mysql, FenceState, Reader};
+use anyhow::{anyhow, Result};
 use mysql_async::binlog::row::BinlogRow;
-use mysql_async::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn, Level};
 
@@ -783,32 +779,6 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod lock_task_tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
     use crate::supervisor::LeaderGate;
     use std::collections::VecDeque;
