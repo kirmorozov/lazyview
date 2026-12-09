@@ -607,8 +607,15 @@ the counter check at `src/meta.rs:450-466`). Something missing is a startup erro
 (`table `x`.`_lazyview` is missing`, `src/meta.rs:435`), exit `2` (`src/main.rs:169-174`). It
 runs no DDL on them: which run checks and which run creates is decided at one branch
 (`src/engine/startup.rs:475-483`), the setup run is the only caller of `ensure` (`src/meta.rs:510`),
-and `ensure` is the only place these tables are created or altered, every statement of it through
-`own_ddl` (`src/meta.rs:512`, `:521`, `:537`, `:572`, `:624`). The service's one statement against
+and `ensure` is the only place these tables are created or altered. Its CREATEs, `ADD COLUMN`
+migrations, `rebuild` widening and `ADD UNIQUE KEY` run through `own_ddl` (`src/meta.rs:512`,
+`:521`, `:537`, `:572`, `:624`), so a refused privilege on one of those is still the `SetupRequired`
+`no right to create or alter` message (`src/meta.rs:405-414`); the other two widenings go directly
+to the server — `_lazyview_status.binlog_cursor` (`src/meta.rs:604`) and `_lazyview_state.name`
+(`src/meta.rs:616-619`) — so there a refused privilege reaches the operator as the server's own
+privilege error, not that message. The convenience view is issued directly too (`src/meta.rs:662`),
+but there a refusal is only a `warn!` (`src/meta.rs:663`), never a failed run. The service's one
+statement against
 the definitions table is the read (`load_definitions`, `src/meta.rs:771`). The one crossover goes
 the other way: a setup run that converged on an `ADD` another setup run had already made did not
 issue every statement this schema is made of, so `ensure` runs this same `verify` over the whole
