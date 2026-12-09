@@ -12,7 +12,7 @@
 //! of an account that holds none, the rule #666 kept (4).
 //!
 //! The server found both defects this round fixes, and the suite is the proof of each: the
-//! overview's freshness check compared `pg_get_viewdef`'s text against the **quoted** name of
+//! overview's freshness check compared `pg_catalog.pg_get_viewdef`'s text against the **quoted** name of
 //! the definitions schema, which the server prints unquoted for a plain lowercase one, so every
 //! start of a lowercase install re-created the view (a lock on it, for nothing); and a table
 //! that came up through the migrations kept no `uq_lazyview_name` index at all, because the
@@ -155,7 +155,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
 ];
 
 /// The whole index footprint of the three tables: two primary keys, the definitions' name
-/// uniqueness, and nothing else. `unique`/`primary` are `pg_index`'s flags, `cols` the key
+/// uniqueness, and nothing else. `unique`/`primary` are `pg_catalog.pg_index`'s flags, `cols` the key
 /// columns in key order.
 const INDEXES: &[(&str, &str, bool, bool, &str)] = &[
     (DEFS, "_lazyview_pkey", true, true, "id"),
@@ -188,8 +188,8 @@ const VIEW_COLUMNS: &[&str] = &[
 /// and the serial's sequence. A set, and deliberately without any physical number (oids, attnums,
 /// filenodes): this is what the fresh path and every migrated path must agree on.
 const SHAPE_SQL: &str = "
-SELECT 'rel|' || n.nspname || '|' || c.relname || '|' || c.relkind
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+SELECT 'rel|' || n.nspname || '|' || c.relname || '|' || c.relkind::text
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1) AND c.relkind IN ('r','v','S')
 UNION ALL
 SELECT 'col|' || col.table_schema || '|' || col.table_name || '|' || col.column_name
@@ -199,26 +199,26 @@ SELECT 'col|' || col.table_schema || '|' || col.table_name || '|' || col.column_
   FROM information_schema.columns col
  WHERE col.table_schema = ANY($1)
 UNION ALL
-SELECT 'idx|' || n.nspname || '|' || t.relname || '|' || ic.relname || '|' || i.indisunique
-       || '|' || i.indisprimary || '|' ||
+SELECT 'idx|' || n.nspname || '|' || t.relname || '|' || ic.relname || '|' || i.indisunique::text
+       || '|' || i.indisprimary::text || '|' ||
        (SELECT string_agg(a.attname, ',' ORDER BY k.ord)
           FROM unnest(i.indkey) WITH ORDINALITY k(at, ord)
-          JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.at)
-  FROM pg_index i
-  JOIN pg_class t ON t.oid = i.indrelid AND t.relkind = 'r'
-  JOIN pg_class ic ON ic.oid = i.indexrelid
-  JOIN pg_namespace n ON n.oid = t.relnamespace
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.at)
+  FROM pg_catalog.pg_index i
+  JOIN pg_catalog.pg_class t ON t.oid = i.indrelid AND t.relkind = 'r'
+  JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
  WHERE n.nspname = ANY($1)
 UNION ALL
-SELECT 'con|' || n.nspname || '|' || c.relname || '|' || con.conname || '|' || con.contype
-       || '|' || pg_get_constraintdef(con.oid)
-  FROM pg_constraint con
-  JOIN pg_class c ON c.oid = con.conrelid
-  JOIN pg_namespace n ON n.oid = c.relnamespace
+SELECT 'con|' || n.nspname || '|' || c.relname || '|' || con.conname || '|' || con.contype::text
+       || '|' || pg_catalog.pg_get_constraintdef(con.oid)
+  FROM pg_catalog.pg_constraint con
+  JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1)
 UNION ALL
-SELECT 'vw|' || n.nspname || '|' || c.relname || '|' || pg_get_viewdef(c.oid, true)
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+SELECT 'vw|' || n.nspname || '|' || c.relname || '|' || pg_catalog.pg_get_viewdef(c.oid, true)
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1) AND c.relkind = 'v'";
 
 /// The physical state of both schemas, for the before/after pair that proves a run issued no
@@ -228,54 +228,54 @@ SELECT 'vw|' || n.nspname || '|' || c.relname || '|' || pg_get_viewdef(c.oid, tr
 /// `reltuples`, no `relallvisible`, no statistics — the stats collector must not be able to make
 /// a clean run look like a migrating one).
 const WATERMARK_SQL: &str = "
-SELECT 'cls|' || n.nspname || '|' || c.relname || '|' || c.relkind || '|' || c.oid || '|'
-       || COALESCE(c.relfilenode::text, '0') || '|' || c.relnatts || '|' || COALESCE(c.relam::text, '-')
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+SELECT 'cls|' || n.nspname || '|' || c.relname || '|' || c.relkind::text || '|' || c.oid::text || '|'
+       || COALESCE(c.relfilenode::text, '0') || '|' || c.relnatts::text || '|' || COALESCE(c.relam::text, '-')
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1) AND c.relkind IN ('r','v','S')
 UNION ALL
 SELECT 'att|' || n.nspname || '|' || c.relname || '|' || a.attname || '|' || a.attnum || '|'
-       || a.atttypid::regtype::text || '|' || a.attnotnull || '|' || COALESCE(a.atttypmod::text, '-')
-       || '|' || a.attisdropped || '|'
-       || COALESCE((SELECT o.collname FROM pg_collation o WHERE o.oid = a.attcollation), '-')
-  FROM pg_attribute a
-  JOIN pg_class c ON c.oid = a.attrelid AND c.relkind IN ('r','v','S')
-  JOIN pg_namespace n ON n.oid = c.relnamespace
+       || a.atttypid::regtype::text || '|' || a.attnotnull::text || '|' || COALESCE(a.atttypmod::text, '-')
+       || '|' || a.attisdropped::text || '|'
+       || COALESCE((SELECT o.collname FROM pg_catalog.pg_collation o WHERE o.oid = a.attcollation), '-')
+  FROM pg_catalog.pg_attribute a
+  JOIN pg_catalog.pg_class c ON c.oid = a.attrelid AND c.relkind IN ('r','v','S')
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1) AND a.attnum > 0
 UNION ALL
-SELECT 'def|' || n.nspname || '|' || c.relname || '|' || d.adnum || '|' || d.adbin::text
-  FROM pg_attrdef d
-  JOIN pg_class c ON c.oid = d.adrelid
-  JOIN pg_namespace n ON n.oid = c.relnamespace
+SELECT 'def|' || n.nspname || '|' || c.relname || '|' || d.adnum::text || '|' || d.adbin::text
+  FROM pg_catalog.pg_attrdef d
+  JOIN pg_catalog.pg_class c ON c.oid = d.adrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1)
 UNION ALL
-SELECT 'con|' || n.nspname || '|' || c.relname || '|' || con.conname || '|' || con.contype
-       || '|' || con.oid || '|' || con.conkey::text
-  FROM pg_constraint con
-  JOIN pg_class c ON c.oid = con.conrelid
-  JOIN pg_namespace n ON n.oid = c.relnamespace
+SELECT 'con|' || n.nspname || '|' || c.relname || '|' || con.conname || '|' || con.contype::text
+       || '|' || con.oid::text || '|' || con.conkey::text
+  FROM pg_catalog.pg_constraint con
+  JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1)
 UNION ALL
-SELECT 'idx|' || n.nspname || '|' || t.relname || '|' || ic.relname || '|' || i.indrelid || '|'
-       || i.indexrelid || '|' || i.indisunique || '|' || i.indisprimary || '|'
-       || i.indkey::text || '|' || i.indnatts
-  FROM pg_index i
-  JOIN pg_class t ON t.oid = i.indrelid AND t.relkind = 'r'
-  JOIN pg_class ic ON ic.oid = i.indexrelid
-  JOIN pg_namespace n ON n.oid = t.relnamespace
+SELECT 'idx|' || n.nspname || '|' || t.relname || '|' || ic.relname || '|' || i.indrelid::text || '|'
+       || i.indexrelid::text || '|' || i.indisunique::text || '|' || i.indisprimary::text || '|'
+       || i.indkey::text || '|' || i.indnatts::text
+  FROM pg_catalog.pg_index i
+  JOIN pg_catalog.pg_class t ON t.oid = i.indrelid AND t.relkind = 'r'
+  JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
  WHERE n.nspname = ANY($1)
 UNION ALL
-SELECT 'rw|' || n.nspname || '|' || c.relname || '|' || r.oid || '|'
-       || COALESCE(pg_get_viewdef(c.oid, true), '-')
-  FROM pg_rewrite r
-  JOIN pg_class c ON c.oid = r.ev_class
-  JOIN pg_namespace n ON n.oid = c.relnamespace
+SELECT 'rw|' || n.nspname || '|' || c.relname || '|' || r.oid::text || '|'
+       || COALESCE(pg_catalog.pg_get_viewdef(c.oid, true), '-')
+  FROM pg_catalog.pg_rewrite r
+  JOIN pg_catalog.pg_class c ON c.oid = r.ev_class
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = ANY($1) AND c.relkind = 'v'
 UNION ALL
 SELECT 'cmt|' || n.nspname || '|' || c.relname || '|' || COALESCE(d.description, '-')
-  FROM pg_description d
-  JOIN pg_class c ON c.oid = d.objoid
-  JOIN pg_namespace n ON n.oid = c.relnamespace
- WHERE n.nspname = ANY($1) AND d.classid = 'pg_class'::regclass";
+  FROM pg_catalog.pg_description d
+  JOIN pg_catalog.pg_class c ON c.oid = d.objoid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = ANY($1) AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass";
 
 fn qid(id: &str) -> String {
     format!("\"{}\"", id.replace('"', "\"\""))
@@ -410,6 +410,9 @@ async fn run_scenario(db: &pg::PgDb, defs_schema: &str) -> Result<()> {
     ensure_asks_no_privilege(&client, schema, defs_schema)
         .await
         .context("step 4: a run with nothing to migrate asked for a privilege")?;
+    search_path_changes_nothing(&client, schema, defs_schema)
+        .await
+        .context("step 4: a shadowed catalog on the search path changed the answer")?;
 
     // The operations run accepts the converged schema, and reports one absent column once.
     meta::verify(arm(&client, schema), schema, defs_schema)
@@ -500,8 +503,8 @@ async fn check_declared(client: &Client, schema: &str, defs_schema: &str) -> Res
     // object left behind by a CREATE that should not have run.
     let rels = client
         .query(
-            "SELECT n.nspname, c.relname FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
+            "SELECT n.nspname, c.relname FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = ANY($1) AND c.relkind IN ('r','v','S')",
             &[&both],
         )
@@ -526,11 +529,11 @@ async fn check_declared(client: &Client, schema: &str, defs_schema: &str) -> Res
             "SELECT t.relname, ic.relname, i.indisunique, i.indisprimary, \
                     (SELECT string_agg(a.attname, ',' ORDER BY k.ord) \
                        FROM unnest(i.indkey) WITH ORDINALITY k(at, ord) \
-                       JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.at) \
-             FROM pg_index i \
-             JOIN pg_class t ON t.oid = i.indrelid AND t.relkind = 'r' \
-             JOIN pg_class ic ON ic.oid = i.indexrelid \
-             JOIN pg_namespace n ON n.oid = t.relnamespace \
+                       JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.at) \
+             FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid AND t.relkind = 'r' \
+             JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
              WHERE n.nspname = ANY($1)",
             &[&both],
         )
@@ -576,8 +579,8 @@ async fn check_declared(client: &Client, schema: &str, defs_schema: &str) -> Res
     );
     let text: Option<String> = client
         .query_opt(
-            "SELECT pg_get_viewdef(c.oid, true) FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
+            "SELECT pg_catalog.pg_get_viewdef(c.oid, true) FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'v'",
             &[&schema.to_string(), &postgres::OVERVIEW.to_string()],
         )
@@ -1017,6 +1020,90 @@ async fn verify_names_the_counter_once(
     meta::verify(arm(client, schema), schema, defs_schema)
         .await
         .context("verify after rebuild came back whole")?;
+    Ok(())
+}
+
+/// (4)'s third half, the guard's `search_path` lesson from #668 (lv-super's addendum D): every
+/// catalog reference `ensure` makes names `pg_catalog`, so an object that shadows a catalog name
+/// cannot redirect an answer. The case builds a schema whose `pg_class`, `pg_namespace`,
+/// `pg_attribute`, `pg_index`, `pg_constraint`, `pg_depend`, `pg_rewrite`, `pg_attrdef`,
+/// `pg_collation` and `pg_indexes` are empty stand-ins and whose `pg_get_viewdef` and
+/// `to_regclass` are lies, puts it FIRST on the search path with `pg_catalog` listed after it —
+/// the one ordering where an unqualified name would resolve to the stand-in — and runs the same
+/// start again. A redirected read answers one of two ways, and both are caught here: it fails
+/// (the stand-ins have no `oid`/`nspname` to read, the lying `to_regclass` finds no table to
+/// migrate), or it decides something is missing and writes DDL (the watermark moves, and a
+/// `CREATE OR REPLACE VIEW` on a view that is already current is the very thing finding (A) was).
+async fn search_path_changes_nothing(
+    client: &Client,
+    schema: &str,
+    defs_schema: &str,
+) -> Result<()> {
+    let shadow = format!("lv_shadow_{}", schema);
+    let sq = qid(&shadow);
+    client
+        .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {sq}"))
+        .await
+        .with_context(|| format!("CREATE SCHEMA {shadow}"))?;
+    for rel in [
+        "pg_class",
+        "pg_namespace",
+        "pg_attribute",
+        "pg_index",
+        "pg_constraint",
+        "pg_depend",
+        "pg_rewrite",
+        "pg_attrdef",
+        "pg_collation",
+        "pg_indexes",
+    ] {
+        client
+            .execute(
+                &format!("CREATE TABLE {sq}.{} (LIKE pg_catalog.{})", qid(rel), rel),
+                &[],
+            )
+            .await
+            .with_context(|| format!("the shadowing stand-in for {rel}"))?;
+    }
+    // The two functions `ensure` calls by name. Both would be found before `pg_catalog`'s under
+    // this search path if the calls were unqualified — a viewdef with nothing in it says "not the
+    // current rendering", and a `to_regclass` that finds nothing says "no table to migrate".
+    client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {sq}.pg_get_viewdef(oid, boolean) RETURNS text AS $$ \
+             SELECT 'CREATE VIEW nothing'::pg_catalog.text $$ LANGUAGE sql;\
+             CREATE FUNCTION {sq}.to_regclass(text) RETURNS pg_catalog.regclass AS $$ \
+             SELECT NULL::pg_catalog.regclass $$ LANGUAGE sql;"
+        ))
+        .await
+        .with_context(|| format!("the shadowing {shadow}.pg_get_viewdef / to_regclass"))?;
+    let before = watermark(client, schema, defs_schema)
+        .await
+        .context("the catalog before the shadowed run")?;
+    client
+        .batch_execute(&format!("SET search_path = {sq}, pg_catalog, public"))
+        .await
+        .with_context(|| format!("SET search_path = {shadow}, pg_catalog, public"))?;
+    let ensured = meta::ensure(arm(client, schema), schema, defs_schema).await;
+    let checked = meta::verify(arm(client, schema), schema, defs_schema).await;
+    let reset = client.batch_execute("RESET search_path").await;
+    ensured.with_context(|| format!("ensure under the shadowed search path ({shadow})"))?;
+    checked.with_context(|| format!("verify under the shadowed search path ({shadow})"))?;
+    reset.with_context(|| format!("RESET search_path after the {shadow} run"))?;
+    let after = watermark(client, schema, defs_schema)
+        .await
+        .context("the catalog after the shadowed run")?;
+    ensure!(
+        before == after,
+        "a start under a shadowed search_path wrote DDL.\n  only after the run:{}\n  only before \
+         it:{}",
+        list_diff(&after, &before),
+        list_diff(&before, &after)
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS {sq} CASCADE"))
+        .await
+        .with_context(|| format!("DROP SCHEMA {shadow}"))?;
     Ok(())
 }
 

@@ -10,7 +10,7 @@
 //! keeps as the one-time format bump's fallback has no PostgreSQL history to fall back
 //! on — a PostgreSQL install is born on the cursor. The commit fence's table is absent
 //! by plan: that fence is not ported to this family. `updated_at` keeps its
-//! `DEFAULT now()` and every lazyview `UPDATE` sets it itself — a trigger would be
+//! `DEFAULT pg_catalog.now()` and every lazyview `UPDATE` sets it itself — a trigger would be
 //! server state lazyview does not own (RDS-standard, owner 2026-12-04).
 //!
 //! Like every accessor of [`crate::meta`], these run under the family of the **META**
@@ -64,8 +64,8 @@ pub(crate) fn create_defs(defs_schema: &str) -> String {
   \"targets\" VARCHAR(255),
   \"enabled\" BOOLEAN NOT NULL DEFAULT TRUE,
   \"rebuild\" BIGINT NOT NULL DEFAULT 0,
-  \"created_at\" TIMESTAMPTZ NOT NULL DEFAULT now(),
-  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  \"created_at\" TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
   CONSTRAINT \"uq_lazyview_name\" UNIQUE (\"name\")
 )",
         qname(defs_schema, DEFS)
@@ -99,7 +99,7 @@ pub(crate) fn create_state(schema: &str) -> String {
   \"built_indexes\" TEXT,
   \"carry_indexes\" TEXT,
   \"refreshed_at\" TIMESTAMPTZ,
-  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
   PRIMARY KEY (\"name\", \"target\")
 )",
         qname(schema, STATE)
@@ -116,7 +116,7 @@ pub(crate) fn create_status(schema: &str) -> String {
   \"binlog_cursor\" TEXT,
   \"epoch\" BIGINT NOT NULL DEFAULT 0,
   \"server_identity\" TEXT,
-  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT now()
+  \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
 )",
         qname(schema, STATUS)
     )
@@ -129,7 +129,7 @@ pub(crate) fn create_status(schema: &str) -> String {
 pub(crate) fn create_overview(schema: &str, defs_schema: &str) -> String {
     format!(
         "CREATE OR REPLACE VIEW {} AS
-SELECT d.\"id\", COALESCE(d.\"name\", s.\"name\", '#' || d.\"id\"::text) AS \"name\", s.\"target\", d.\"enabled\", s.\"state\", s.\"mode\",
+SELECT d.\"id\", COALESCE(d.\"name\", s.\"name\", '#' || d.\"id\"::pg_catalog.text) AS \"name\", s.\"target\", d.\"enabled\", s.\"state\", s.\"mode\",
        s.\"detail\", s.\"route\", s.\"access\", s.\"last_error\", s.\"failed_indexes\", s.\"refreshed_at\", d.\"updated_at\" AS \"definition_updated_at\", d.\"definition\"
 FROM {} d LEFT JOIN {} s ON s.\"definition_id\" = d.\"id\"",
         qname(schema, OVERVIEW),
@@ -149,8 +149,16 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     (DEFS, "statements", "TEXT"),
     (DEFS, "enabled", "BOOLEAN NOT NULL DEFAULT TRUE"),
     (DEFS, "rebuild", "BIGINT NOT NULL DEFAULT 0"),
-    (DEFS, "created_at", "TIMESTAMPTZ NOT NULL DEFAULT now()"),
-    (DEFS, "updated_at", "TIMESTAMPTZ NOT NULL DEFAULT now()"),
+    (
+        DEFS,
+        "created_at",
+        "TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()",
+    ),
+    (
+        DEFS,
+        "updated_at",
+        "TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()",
+    ),
     (STATE, "detail", "VARCHAR(255)"),
     (STATE, "managed", "BOOLEAN NOT NULL DEFAULT FALSE"),
     (STATUS, "epoch", "BIGINT NOT NULL DEFAULT 0"),
@@ -197,7 +205,7 @@ pub(crate) fn add_uq_name_sql(defs_schema: &str) -> String {
 /// round-trips through.
 pub(crate) fn save_position_sql(schema: &str) -> String {
     format!(
-        "UPDATE {} SET \"binlog_cursor\" = $1, \"updated_at\" = now() \
+        "UPDATE {} SET \"binlog_cursor\" = $1, \"updated_at\" = pg_catalog.now() \
          WHERE \"instance_id\" = $2 AND \"epoch\" = $3",
         qname(schema, STATUS)
     )
@@ -230,7 +238,7 @@ fn table_schema<'a>(table: &str, schema: &'a str, defs_schema: &'a str) -> &'a s
 async fn table_present(client: &Client, schema: &str, table: &str) -> Result<bool> {
     let reg = qname(schema, table);
     let row = client
-        .query_opt("SELECT to_regclass($1) IS NOT NULL", &[&reg])
+        .query_opt("SELECT pg_catalog.to_regclass($1) IS NOT NULL", &[&reg])
         .await?;
     Ok(row.is_some_and(|r| r.get(0)))
 }
@@ -380,7 +388,7 @@ pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<
     // would be scanned instead of sought.
     let named: bool = client
         .query_opt(
-            "SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 \
+            "SELECT 1 FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = $2 \
              AND indexname = 'uq_lazyview_name'",
             &[&defs_schema, &DEFS],
         )
@@ -416,16 +424,16 @@ pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<
 async fn overview_is_current(client: &Client, schema: &str, defs_schema: &str) -> Result<bool> {
     let row = client
         .query_opt(
-            "SELECT pg_get_viewdef(v.oid, true), d.reads \
-               FROM (SELECT c.oid FROM pg_class c \
-                       JOIN pg_namespace n ON n.oid = c.relnamespace \
+            "SELECT pg_catalog.pg_get_viewdef(v.oid, true), d.reads \
+               FROM (SELECT c.oid FROM pg_catalog.pg_class c \
+                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                       WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'v') v \
-          LEFT JOIN LATERAL (SELECT true AS reads FROM pg_depend dep \
-                       JOIN pg_rewrite rw ON rw.oid = dep.objid \
+          LEFT JOIN LATERAL (SELECT true AS reads FROM pg_catalog.pg_depend dep \
+                       JOIN pg_catalog.pg_rewrite rw ON rw.oid = dep.objid \
                       WHERE rw.ev_class = v.oid \
-                        AND dep.classid = 'pg_rewrite'::regclass \
-                        AND dep.refclassid = 'pg_class'::regclass \
-                        AND dep.refobjid = to_regclass($3) \
+                        AND dep.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass \
+                        AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+                        AND dep.refobjid = pg_catalog.to_regclass($3) \
                       LIMIT 1) d ON TRUE",
             &[
                 &schema.to_string(),
@@ -543,7 +551,7 @@ pub async fn save_identity(
     identity: &str,
 ) -> Result<()> {
     let sql = format!(
-        "UPDATE {} SET \"server_identity\" = $1, \"updated_at\" = now() WHERE \"instance_id\" = $2",
+        "UPDATE {} SET \"server_identity\" = $1, \"updated_at\" = pg_catalog.now() WHERE \"instance_id\" = $2",
         qname(schema, STATUS)
     );
     client.execute(&sql, &[&identity, &instance]).await?;
