@@ -11,8 +11,11 @@
 pub(crate) mod catalog;
 /// What a source table must look like, checked at connect (PR S2e): the five probes, the refusals
 /// that print the DBA's own statement, and the one home of this family's `SourceCaps` answers.
-/// `pub(crate)`: the reader that calls it at connect is the crate's own.
-pub(crate) mod preflight;
+/// Public, not `pub(crate)`, for the same reason as [`slot`] and [`transport`]: the gated
+/// integration test (`tests/pgsrc_preflight.rs`) drives the probes as a caller would, against the
+/// live servers of the CI source grid. Only the seam a caller needs is public — the `preflight`
+/// function and what it takes and returns; the probes' row types stay `pub(crate)` with it.
+pub mod preflight;
 /// The `Relation` message → catalog cache and the old-image rule (PR S2f). `pub(crate)`: like the
 /// loader, it is reached only from the crate's own reader, which S2g's stream becomes.
 pub(crate) mod relation;

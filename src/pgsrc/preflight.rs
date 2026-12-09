@@ -22,10 +22,11 @@
 //! PostgreSQL source, `S(pg16)` deferred per Q1); the async half is the same SQL over
 //! `tokio_postgres`, on the [`crate::pgsrc::slot::Slot`] session.
 
-// Staged: the reader that calls this at connect is the S-series' own (S5d-2 is what opens a
-// `postgres://` source), so the `dead_code` lint cannot see the caller — the same reason
-// [`crate::pgsrc::catalog`] carries this line.
-#![allow(dead_code)]
+// Every item here has a caller the lint can see: `preflight` is what the gated integration test
+// (`tests/pgsrc_preflight.rs`) drives against the live servers of the CI source grid, and the rest
+// is reachable from it. What stops being reachable when a row moves is an item-level
+// `allow(dead_code)` on that item, naming the row that wires it (S5d-2 is the reader that calls
+// these probes at connect) — never a module-wide one, which hides a probe nobody calls.
 
 use anyhow::{anyhow, bail, Result};
 use tokio_postgres::GenericClient;
@@ -36,7 +37,7 @@ use crate::target::postgres::quote_ident;
 
 /// One table the run plans to stream, as much of it as the caller knows before connecting.
 #[derive(Debug, Clone)]
-pub(crate) struct Planned {
+pub struct Planned {
     /// The schema `pg_publication_tables` names for it.
     pub(crate) schema: String,
     /// The table itself.
@@ -52,12 +53,7 @@ pub(crate) struct Planned {
 
 impl Planned {
     /// A table one view streams.
-    pub(crate) fn new(
-        schema: &str,
-        table: &str,
-        view: Option<&str>,
-        needs_before_image: bool,
-    ) -> Self {
+    pub fn new(schema: &str, table: &str, view: Option<&str>, needs_before_image: bool) -> Self {
         Self {
             schema: schema.to_string(),
             table: table.to_string(),
@@ -164,15 +160,15 @@ pub(crate) struct Observed {
 /// What one pass of the probes found: the flags the reader holds, and the headroom the docs and
 /// the metrics note.
 #[derive(Debug, Clone)]
-pub(crate) struct Report {
+pub struct Report {
     /// The capabilities to hold for this source, from [`caps`].
-    pub(crate) caps: SourceCaps,
+    pub caps: SourceCaps,
     /// `max_slot_wal_keep_size` as the server prints it.
-    pub(crate) max_slot_wal_keep_size: Option<String>,
+    pub max_slot_wal_keep_size: Option<String>,
     /// `max_replication_slots` (this run costs one).
-    pub(crate) max_replication_slots: Option<i64>,
+    pub max_replication_slots: Option<i64>,
     /// `max_wal_senders` (this run costs one).
-    pub(crate) max_wal_senders: Option<i64>,
+    pub max_wal_senders: Option<i64>,
 }
 
 /// The PostgreSQL family's [`SourceCaps`], with the two probed flags out of `observed`. This is
@@ -485,7 +481,7 @@ fn kind_refusal(probe: &TableProbe, relkind: &str) -> anyhow::Error {
 /// Five queries, in the order that fails cheapest first: the settings, the role, the publication,
 /// the tables it covers, the planned tables' identities. The result is the one [`Report`] the
 /// reader holds for the life of the connection.
-pub(crate) async fn preflight<C: GenericClient>(
+pub async fn preflight<C: GenericClient>(
     client: &C,
     publication: &str,
     planned: &[Planned],
