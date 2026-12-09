@@ -443,7 +443,7 @@ reads.
   nothing new; the latch heals when the route is seeded again (a build of the view). What it costs
   this view is counted per view (`cascade_budget_decisions` in
   [/stats](operations.md#per-view-update-statistics)) and [metrics](operations.md#metrics) says how
-  to read the pot itself. The remedy is more memory to the process, or fewer views whose cascade the
+  to read the pot itself. The remedy is more memory to the process ([performance](performance.md#memory-what-is-bounded-and-by-what)), or fewer views whose cascade the
   plan cannot trace through the parent's row.
 * Where the cache cannot keep the child — no primary or NOT NULL unique key, or a foreign key
   compared by collation or type conversion — a delete or key update on the parent triggers an
