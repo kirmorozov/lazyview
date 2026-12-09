@@ -1543,9 +1543,10 @@ impl Engine {
                 // the buffer can no longer pass the memory the process was given, whatever a stuck
                 // `XA PREPARE` does.
                 //
-                // The gate is asked ONCE per rows event, by the arm this event actually takes: this
-                // arm asks for an unrouted event, the routed arm below asks for a routed one, and an
-                // event takes exactly one of the two (`xa_keep_rows` is not a pure compare — at a
+                // The gate is asked ONCE per rows event OF THE XA TRANSACTION BEING READ, by the arm
+                // this event actually takes: this arm asks for an unrouted one, the routed arm below
+                // for a routed one, and an event takes exactly one of the two; an event outside an
+                // XA transaction asks neither (`xa_keep_rows` is not a pure compare — at a
                 // full pot it gives up an aged prepared transaction's rows for good, so asking it
                 // twice would pay that shed pass twice and could evict a victim whose rows the
                 // answer nobody used had already refused).
@@ -1557,9 +1558,20 @@ impl Engine {
                     // positional and which columns that future view would read is not known yet,
                     // so it must not be fed compacted ones later: the table joins the rows-dropped
                     // path and `xa_committed` refreshes a view defined on it from the source.
-                    // This event's one ask of the budget (`own` tables keep nothing, so they do not
-                    // ask at all; with no unresolved transaction the ask is two emptiness checks).
-                    let keep_xa_rows = !own && self.xa_keep_rows(xa_size);
+                    // This event's one ask of the budget — and ONLY an event of the XA transaction
+                    // being read asks, the same condition the routed arm below asks under: an
+                    // autocommit change, or one of an ordinary transaction, has nothing to keep
+                    // whether or not another transaction is prepared, and `own` tables keep
+                    // nothing either. PR #588 round 5: this arm asked for every unrouted event, so
+                    // with no XA transaction at all the answer was the gate's `true` and every
+                    // event of a table no view reads paid `image_full`'s decode of its rows (and
+                    // counted a short image for a non-full one: a `short_row_images` and a WARN about
+                    // views nobody has), and with a prepared transaction holding a full pot each
+                    // such event counted a refusal on `decisions{kind="xa"}` (the engine's own writes
+                    // to its views among them) and ran the aged-shed pass for an answer nobody uses.
+                    // Cost for an event outside an XA transaction: one `is_some`, as on main.
+                    let keep_xa_rows =
+                        !own && self.xa_current.is_some() && self.xa_keep_rows(xa_size);
                     let short = keep_xa_rows && !Self::image_full(&event);
                     if short {
                         let at = self.boundary.to_position();
@@ -1691,7 +1703,7 @@ impl Engine {
                     // the budget is ever kept, so an unresolved prepared transaction cannot push it
                     // further than one rows event over it. This is the event's ONE ask of the gate
                     // (the unrouted arm above asks for the events that never reach here). Cost on
-                    // the path that fits: two emptiness checks, one compare and the `bytes` add, no
+                    // the path that fits: one load of the pot, one compare and the `bytes` add, no
                     // pass and no allocation; the pass over the prepared set runs only while a
                     // transaction is unresolved and once the budget is full (`xa_keep_rows`), and it
                     // is this arm's rows that are refused then — they were decoded for the feeds
@@ -2134,17 +2146,19 @@ impl Engine {
     /// refuses, so a stuck `XA PREPARE` costs whole-view refreshes for its own tables and not for
     /// every table written while it stays unresolved.
     ///
-    /// Cost: with no unresolved transaction, two emptiness checks and a `true` — nothing is kept
-    /// then, so nothing can be over budget and there is nobody to shed, which is why the fast path
-    /// is correct rather than merely cheap (an event whose rows no transaction exists to keep them
-    /// for is refused by its caller, not by this gate). Once one is unresolved: one load of the pot
-    /// per ask, one pass over the prepared set only when it is full, and at most one transaction is
-    /// given up per call (see [`Self::shed_aged_xa_rows`], which the housekeeping tick asks the same
-    /// way for the source-gone-quiet case).
+    /// Asked only for a rows event of the XA transaction being read (`xa_current` is `Some`): both
+    /// callers check that first, because an event outside one has nothing to keep — and an ask is
+    /// not free of effects, it counts a refusal and may give an aged transaction's rows up, so an
+    /// answer nobody uses must never be asked for (PR #588 round 5: the unrouted arm asked for every
+    /// event, see its comment). Cost: one load of the pot per ask, one pass over the prepared set
+    /// only when it is full, and at most one transaction is given up per call (see
+    /// [`Self::shed_aged_xa_rows`], which the housekeeping tick asks the same way for the
+    /// source-gone-quiet case).
     pub(super) fn xa_keep_rows(&mut self, size: usize) -> bool {
-        if self.xa_current.is_none() && self.xa_pending.is_empty() {
-            return true;
-        }
+        debug_assert!(
+            self.xa_current.is_some(),
+            "the XA keep gate is asked only for an event of the open XA transaction"
+        );
         if self.xa_holds_more(size) {
             return true;
         }

@@ -315,12 +315,49 @@ fn xa_rows_beyond_the_budget_are_shed_and_refresh_the_views() {
             &[
                 "CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR(16) NOT NULL, qty INT NOT NULL)",
                 "INSERT INTO items VALUES (1, 'seed', 1)",
+                // A table no view reads, written OUTSIDE any XA transaction by the legs below.
+                "CREATE TABLE aside (id INT PRIMARY KEY, n INT NOT NULL, note VARCHAR(32) NOT NULL)",
+                "INSERT INTO aside VALUES (1, 0, 'a'), (2, 0, 'b'), (3, 0, 'c'), (4, 0, 'd')",
             ],
             &specs,
             &[("LAZYVIEW_TEST_XA_HOLD_BYTES", "32768")],
         )
         .await?;
         let mut c = db.conn().await?;
+        // A change outside an XA transaction is nothing the hold keeps, so it never asks the keep
+        // gate — with no XA transaction at all, and while a prepared one holds a full pot (the leg
+        // after the prepare below). Here the first: twenty changes of a table no view reads, written
+        // with `binlog_row_image=MINIMAL` (a non-full image, which only a KEPT image would have to
+        // refuse) by a session that is not the engine's business. Round 5 of PR #588: the unrouted
+        // arm asked the gate for every event, got its no-transaction `true`, decoded each event's
+        // image and counted every one of these as a short row image (`short_row_images` +20, a WARN
+        // about views that do not exist). Driven twenty times so that "nothing" is a count.
+        const ASIDE: u64 = 20;
+        let mut ca = db.conn().await?;
+        exec(&mut ca, "SET SESSION binlog_row_image=MINIMAL").await?;
+        let quiet0 = eng.snapshot();
+        let decided0 = lazyview::metrics::xa_held_gauge().decisions();
+        for k in 0..ASIDE {
+            exec(
+                &mut ca,
+                &format!("UPDATE aside SET n = n + 1 WHERE id = {}", 1 + k % 4),
+            )
+            .await?;
+        }
+        exec(&mut ca, "SET SESSION binlog_row_image=FULL").await?;
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        let d = eng.snapshot().since(&quiet0);
+        ensure!(
+            d.short_row_images == 0
+                && d.xa_rows_dropped == 0
+                && lazyview::metrics::xa_held_gauge().decisions() == decided0,
+            "{ASIDE} changes outside any XA transaction asked the XA keep gate: short_row_images \
+             +{}, xa_rows_dropped +{}, decisions{{kind=\"xa\"}} +{} (a table no view reads, \
+             written with a MINIMAL image, is none of the hold's business)",
+            d.short_row_images,
+            d.xa_rows_dropped,
+            lazyview::metrics::xa_held_gauge().decisions() - decided0
+        );
         // ~1 MiB of row images in one prepared transaction, in statements of 200 rows: each event
         // is a few KiB, far under the 64 KiB the assertion below allows as "one more event".
         let mut body = vec!["XA START 'over'".to_string()];
@@ -369,6 +406,34 @@ fn xa_rows_beyond_the_budget_are_shed_and_refresh_the_views() {
             m.snapshot().xa_rows_dropped,
             m.snapshot().binlog_backpressure
         ));
+        // The second leg of the changes outside an XA transaction: the prepared transaction now
+        // holds a full pot, and a change no transaction keeps must still not be a refusal of it.
+        // `wait_caught_up` first, so every event of the prepared body has asked and the baseline
+        // below moves by nothing of it. Round 5 of PR #588: each of these events asked the gate,
+        // found the pot full and counted a refusal on `decisions{kind="xa"}` (and ran the aged-shed
+        // pass, for an answer nobody used) — so did the engine's own writes to its views.
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        let full0 = eng.snapshot();
+        let decided0 = lazyview::metrics::xa_held_gauge().decisions();
+        for k in 0..ASIDE {
+            exec(
+                &mut ca,
+                &format!("UPDATE aside SET n = n + 1 WHERE id = {}", 1 + k % 4),
+            )
+            .await?;
+        }
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        let d = eng.snapshot().since(&full0);
+        let decided = lazyview::metrics::xa_held_gauge().decisions() - decided0;
+        ensure!(
+            decided == 0 && d.xa_rows_dropped == 0 && d.xa_txn_shed == 0,
+            "{ASIDE} changes outside any XA transaction were counted against the full XA pot: \
+             decisions{{kind=\"xa\"}} +{decided}, xa_rows_dropped +{}, xa_txn_shed +{} (only an \
+             event of the transaction being read may ask the keep gate)",
+            d.xa_rows_dropped,
+            d.xa_txn_shed
+        );
+        ca.disconnect().await.ok();
         // Nothing of the prepared transaction is visible yet.
         verify(&ctx, &mut eng, &db, &specs, "XA prepared over budget").await?;
         exec_all(&mut c, &["XA COMMIT 'over'"]).await?;
