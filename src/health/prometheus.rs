@@ -100,11 +100,11 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
         "# HELP lazyview_lag_bytes_held Estimated bytes of the keys kept for targets that are behind; compare it with the derived lag budget; the bound that acts is per target (lazyview_lag_keys_dropped counts the behind targets whose kept key sets were shed, so the streamed catch-up build fills the view instead; lazyview_lag_targets_released counts the behind targets released when even that build never landed and the reported position stopped waiting for them. Neither holds the binlog reader: only a building version over its byte budget does, and that wait is the build budget's, not a lagging target's).\n# TYPE lazyview_lag_bytes_held gauge\nlazyview_lag_bytes_held {}",
         Metrics::get(&m.gauges.lag_bytes_held)
     );
-    let _ = writeln!(
-        out,
-        "# HELP lazyview_xa_bytes_held Estimated bytes the unresolved XA transactions keep for this run (the open one plus every prepared one, charged by the logged size of their rows events); compare it with the derived XA budget. Past it the rows of a table are no longer kept and a prepared transaction past LAZYVIEW_XA_HOLD_WAIT_MS is shed (lazyview_xa_rows_dropped, lazyview_xa_txn_shed); every view reading such a table takes one whole-view refresh at the commit, never a rebuild, and the binlog reader never waits for a prepared transaction.\n# TYPE lazyview_xa_bytes_held gauge\nlazyview_xa_bytes_held {}",
-        Metrics::get(&m.gauges.xa_bytes_held)
-    );
+    // What the unresolved XA transactions keep, and what a whole-view read charged against the same
+    // pot, are the shared `xa` kind of `lazyview_bytes_held` below (`crate::metrics::xa_held_gauge`,
+    // review R-7.2 / #599): no hand-written gauge for this bound, and no value of it that is a copy
+    // somebody computed. What the bound gave up stays a pair of counters (`xa_rows_dropped`,
+    // `xa_txn_shed`).
     // Per connection pool of the refresh supervisor (src/supervisor.rs).
     let pools = m.pool_gauges();
     if let Some(first) = pools.first() {

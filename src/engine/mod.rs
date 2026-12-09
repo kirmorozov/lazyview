@@ -60,7 +60,9 @@ mod slots;
 mod startup;
 mod state;
 mod stream;
-mod sweep;
+// `pub(crate)` for two readers outside the engine, both of them about the same fact this file owns:
+// the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
+pub(crate) mod sweep;
 
 pub(crate) use self::connect::is_tls_error;
 pub(crate) use self::connect::server_identity;
@@ -412,6 +414,13 @@ struct Slot {
     /// `lazyview_view_refresh_failures` (see [`Self::publish_stats`] and src/stats.rs): a view
     /// whose refresh fails on every attempt stays `ready`, so this is its alert signal (O-02).
     refresh_failures: u32,
+    /// Times this slot's whole-view read was refused by the XA pot in a row (review R-2'1 of the
+    /// 2026-12-05 reconciliation, PR #588): the attempt number of the refusal's backoff, reset by the
+    /// round whose read the pot admitted. It is NOT [`Self::refresh_failures`] and must not share that
+    /// field: that one counts a refresh that was tried and errored (and after a few of them puts the
+    /// error in the view's state row), while a refused read never began, cost nothing, and says
+    /// something an operator reads differently — the bound is acting, the view is not failing.
+    whole_refusals: u32,
     /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
     replan_after: bool,
     /// A rebuild was asked for when the binlog was here: cleared once a build started at or
@@ -627,13 +636,18 @@ struct XaTxn {
     /// is whether the transaction has a start at all.
     start: Cursor,
     rows: Vec<XaRow>,
-    /// Memory of `rows`, charged as they are kept: one rows event adds its own logged size
+    /// Memory of `rows`, as the shared `xa` gauge holds it ([`crate::accumulate::KeptBytes`],
+    /// review R-7.2 / #599): charged as each rows event is kept, by that event's own logged size
     /// (`BinlogEventHeader::event_size`, the same number the position advances by), which counts
     /// the image bytes the kept rows actually occupy — the `rows.len() × KEY_BYTES` estimate this
     /// replaced counted wide images low (review R-01 fact 6). One field read per kept rows event,
-    /// no allocation. `Engine::xa_holds_more` keeps everything the unresolved transactions hold
-    /// (this one's plus every prepared one's) inside `Config::mem.xa_hold_bytes`.
-    bytes: usize,
+    /// no allocation. It is a *record of this transaction's share*, never a copy of the pot: the
+    /// pot is the gauge's own atomic, which is what `Engine::xa_held` reads and every check below
+    /// compares against, and `Drop` gives whatever this transaction still stands for back — so no
+    /// path that ends a transaction (commit, rollback, a shed, a dropped engine) can leave the
+    /// gauge holding bytes nothing holds. `Engine::xa_holds_more` keeps the pot inside
+    /// `Config::mem.xa_hold_bytes`.
+    bytes: crate::accumulate::KeptBytes,
     /// Tables with rows that were not kept (no view read them at the time).
     other_tables: HashSet<TableRef>,
     /// Tables whose rows were kept and then given up by the XA byte bound, or refused while the
@@ -1484,6 +1498,13 @@ struct LiveRefresh {
     def_id: u64,
     replan_pending: bool,
     full_due: bool,
+    /// The round owes its view a whole-view read no unit cursor can walk, and the XA pot admitted
+    /// it: the share stays charged for the round's whole duration — the rows the read returns and the
+    /// `Prepared` converted from them exist exactly as long as this record does
+    /// ([`sweep::WholeRead`], review R-2'1 of the 2026-12-05 reconciliation). `None` for every other
+    /// round: a sweep is bounded by its chunks and a global aggregate is one row, so neither draws on
+    /// the pot and neither can be refused by it.
+    whole_read: Option<sweep::WholeRead>,
 }
 
 /// One lagging target's catch-up between [`Engine::lag_due`] and [`Engine::lag_end`] (the retry

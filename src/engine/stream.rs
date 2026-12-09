@@ -1546,9 +1546,9 @@ impl Engine {
                 // The gate is asked ONCE per rows event, by the arm this event actually takes: this
                 // arm asks for an unrouted event, the routed arm below asks for a routed one, and an
                 // event takes exactly one of the two (`xa_keep_rows` is not a pure compare — at a
-                // full budget it gives up an aged prepared transaction's rows for good, so asking it
-                // twice would pay the prepared-set pass twice and could evict a victim whose rows
-                // the answer nobody used had already refused).
+                // full pot it gives up an aged prepared transaction's rows for good, so asking it
+                // twice would pay that shed pass twice and could evict a victim whose rows the
+                // answer nobody used had already refused).
                 if route.is_none() && src.is_none() {
                     // No view reads it now; one defined while this transaction is prepared may.
                     // Keep its rows so `xa_committed` can feed that view instead of rebuilding it
@@ -1568,7 +1568,7 @@ impl Engine {
                     if let Some((_, xa)) = self.xa_current.as_mut() {
                         if keep_xa_rows && !short {
                             let rows = reader.decoded_rows(table_id, &event)?.rows;
-                            xa.bytes.charge(xa_size as u64);
+                            xa.bytes.add(xa_size as u64);
                             xa.rows
                                 .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
                         } else {
@@ -1698,7 +1698,7 @@ impl Engine {
                     // above anyway, so refusing them saves the retain alone.
                     if self.xa_keep_rows(xa_size) {
                         if let Some((_, xa)) = self.xa_current.as_mut() {
-                            xa.bytes += xa_size;
+                            xa.bytes.add(xa_size as u64);
                             xa.rows
                                 .extend(rows.into_iter().map(|(b, a)| (key.clone(), kind, b, a)));
                         }
@@ -1716,7 +1716,9 @@ impl Engine {
                     XaTxn {
                         start: self.boundary.clone(),
                         rows: Vec::new(),
-                        bytes: 0,
+                        // Charged to the shared `xa` kind, like every other owner of that pot
+                        // (review R-7.2); see [`XaTxn::bytes`].
+                        bytes: crate::accumulate::KeptBytes::in_kind(crate::metrics::XA_HELD_KIND),
                         other_tables: HashSet::new(),
                         shed: HashSet::new(),
                         prepared_at: Instant::now(),
@@ -2104,26 +2106,30 @@ impl Engine {
         }
     }
 
-    /// Everything the XA transactions read but not resolved keep in memory: the rows of the open
-    /// one plus every prepared one ([`XaTxn::bytes`], charged per kept rows event by the event's own
-    /// logged size). The number the `xa_bytes_held` gauge publishes and the two checks below act on.
-    /// Cost: one pass over the prepared set, which holds what a source logged prepared and has not
-    /// resolved (0 or 1 in a healthy run). Callers are [`Self::xa_keep_rows`] — which reaches it only
-    /// while some transaction is unresolved, once per rows event — and the housekeeping tick.
-    pub(super) fn xa_bytes_held(&self) -> usize {
-        self.xa_current.as_ref().map_or(0, |(_, xa)| xa.bytes)
-            + self.xa_pending.values().map(|xa| xa.bytes).sum::<usize>()
+    /// Everything the XA transactions read but not resolved keep in memory: the open one plus every
+    /// prepared one, loaded from the shared `xa` gauge's OWN atomic at this moment
+    /// ([`crate::metrics::xa_held_gauge`], review R-7.2 / issue #599).
+    ///
+    /// This is deliberately not a pass over `xa_current` and `xa_pending` summing their `bytes`
+    /// fields. Those records are each owner's share of the pot (and what returns the bytes at their
+    /// `Drop`); the pot itself is the gauge, maintained by deltas on the charge and release paths.
+    /// A second number computed from the first and *stored* somewhere is the shape #599 was filed
+    /// against — one whose last writer can be the thread whose value went stale first, publishing
+    /// bytes no transaction holds. There is no such store here: one atomic, one way in, one way out.
+    /// Cost: one relaxed load. Callers are [`Self::xa_holds_more`] (through [`Self::xa_keep_rows`],
+    /// once per rows event at most) and [`Self::shed_aged_xa_rows`].
+    pub(super) fn xa_held(&self) -> u64 {
+        crate::metrics::xa_held_gauge().held()
     }
 
-    /// Whether one more rows event's images may be kept for the transaction being read: everything
-    /// the unresolved transactions keep plus this event's logged size, inside
-    /// `Config::mem.xa_hold_bytes`.
+    /// Whether one more rows event's images may be kept for the transaction being read: the pot plus
+    /// this event's logged size, inside `Config::mem.xa_hold_bytes`.
     pub(super) fn xa_holds_more(&self, size: usize) -> bool {
-        self.xa_bytes_held().saturating_add(size) <= self.cfg.mem.xa_hold_bytes
+        self.xa_held().saturating_add(size as u64) <= self.cfg.mem.xa_hold_bytes as u64
     }
 
     /// The keep gate of the XA hold ([`Self::on_item`], once per rows event: the unrouted arm or the
-    /// routed one, never both). When the budget is full it asks for room the honest way first — a
+    /// routed one, never both). When the pot is full it asks for room the honest way first — a
     /// prepared transaction past `Config::xa_hold_wait` gives its kept rows up — and only then
     /// refuses, so a stuck `XA PREPARE` costs whole-view refreshes for its own tables and not for
     /// every table written while it stays unresolved.
@@ -2131,10 +2137,10 @@ impl Engine {
     /// Cost: with no unresolved transaction, two emptiness checks and a `true` — nothing is kept
     /// then, so nothing can be over budget and there is nobody to shed, which is why the fast path
     /// is correct rather than merely cheap (an event whose rows no transaction exists to keep them
-    /// for is refused by its caller, not by this gate). Once one is unresolved: one pass over the
-    /// prepared set per ask, and at most one transaction is given up per call (see
-    /// [`Self::shed_aged_xa_rows`], which the housekeeping tick asks the same way for the
-    /// source-gone-quiet case).
+    /// for is refused by its caller, not by this gate). Once one is unresolved: one load of the pot
+    /// per ask, one pass over the prepared set only when it is full, and at most one transaction is
+    /// given up per call (see [`Self::shed_aged_xa_rows`], which the housekeeping tick asks the same
+    /// way for the source-gone-quiet case).
     pub(super) fn xa_keep_rows(&mut self, size: usize) -> bool {
         if self.xa_current.is_none() && self.xa_pending.is_empty() {
             return true;
@@ -2143,6 +2149,10 @@ impl Engine {
             return true;
         }
         if self.shed_aged_xa_rows(true) == 0 {
+            // The budget decision: this rows event's images were not kept. The kind's `decisions`
+            // is the operator's number for "the pot is full and something is being refused"; the
+            // per-unit tallies (`xa_rows_dropped`, `xa_txn_shed`) stay counters beside it.
+            crate::metrics::xa_held_gauge().decide();
             return false;
         }
         self.xa_holds_more(size)
@@ -2167,12 +2177,12 @@ impl Engine {
     /// illegal (`never wait for the lagging target`, lv-super ruling 2026-11-29). The bound needs
     /// no stall to be a bound: nothing is kept past the budget at all, and what a stuck prepared
     /// transaction pays after its deadline is the same either way — one whole-view refresh per view
-    /// that reads its tables. Cost: one pass over the prepared set per call, and it returns
-    /// immediately whenever there is room or nobody is old enough.
+    /// that reads its tables. Cost: one load of the pot, then one pass over the prepared set per call,
+    /// and it returns immediately whenever there is room or nobody is old enough.
     pub(super) fn shed_aged_xa_rows(&mut self, for_new_event: bool) -> u64 {
         if self.xa_pending.is_empty()
             || (!for_new_event
-                && self.xa_bytes_held().saturating_mul(2) < self.cfg.mem.xa_hold_bytes)
+                && self.xa_held().saturating_mul(2) < self.cfg.mem.xa_hold_bytes as u64)
             || self
                 .xa_pending
                 .values()
@@ -2198,11 +2208,13 @@ impl Engine {
         Self::shed_rows(&self.metrics, xa)
     }
 
-    /// Gives up everything one XA transaction keeps, for good: its rows go, its bytes go, and every
-    /// table they came from is recorded in [`XaTxn::shed`] so [`Engine::xa_committed`] can answer it
-    /// with one whole-view refresh. Returns the row images given up, which is what `xa_rows_dropped`
-    /// counts. Cost: one pass over the transaction's rows and one `HashSet` insert per table, on the
-    /// path that drops them and nowhere else.
+    /// Gives up everything one XA transaction keeps, for good: its rows go, its bytes go (back to
+    /// the shared `xa` pot, as the exact delta they came in — [`crate::accumulate::KeptBytes::set`]
+    /// with `0`, never a stored total), and every table they came from is recorded in
+    /// [`XaTxn::shed`] so [`Engine::xa_committed`] can answer it with one whole-view refresh.
+    /// Returns the row images given up, which is what `xa_rows_dropped` counts. Cost: one pass over
+    /// the transaction's rows and one `HashSet` insert per table, on the path that drops them and
+    /// nowhere else.
     fn shed_rows(metrics: &Metrics, xa: &mut XaTxn) -> u64 {
         let rows = xa.rows.len() as u64;
         let tables: Vec<TableRef> = xa.rows.iter().map(|(t, ..)| t.clone()).collect();
@@ -2210,8 +2222,11 @@ impl Engine {
             xa.shed.insert(t);
         }
         xa.rows.clear();
-        xa.bytes = 0;
+        xa.bytes.set(0);
         Metrics::add(&metrics.xa_rows_dropped, rows);
+        // One decision of the budget, however many rows images it gave up: `decisions` answers "the
+        // bound acted", `xa_rows_dropped` answers "by how much".
+        crate::metrics::xa_held_gauge().decide();
         rows
     }
 
@@ -2225,8 +2240,9 @@ impl Engine {
             return;
         };
         Metrics::add(&self.metrics.xa_rows_dropped, rows);
+        crate::metrics::xa_held_gauge().decide();
         if xa.shed.insert(key.clone()) {
-            warn!(%xid, schema = %key.0, table = %key.1, kept_bytes = xa.bytes,
+            warn!(%xid, schema = %key.0, table = %key.1, kept_bytes = xa.bytes.get(),
                 budget = self.cfg.mem.xa_hold_bytes, wait = ?self.cfg.xa_hold_wait,
                 "the rows the unresolved XA transactions keep are at their budget; this transaction's \
                  rows of the table are not kept, so every view that reads it takes one whole-view \
@@ -2235,10 +2251,11 @@ impl Engine {
     }
 
     /// Periodic one-line activity summary, the keepalives of the connections the loop owns, the
-    /// `lag_bytes_held` and `xa_bytes_held` gauges, and the tick that gives a behind target's hold
-    /// its END (see [`lag_retry_due`]: the bound is asked on this tick, not only when a flush
-    /// happens to run for that view) and the same for a prepared transaction's kept XA rows (see
-    /// [`Engine::shed_aged_xa_rows`], which is also what the keep gate of a rows event asks).
+    /// `lag_bytes_held` gauge, and the tick that gives a behind target's hold its END (see
+    /// [`lag_retry_due`]: the bound is asked on this tick, not only when a flush happens to run for
+    /// that view) and the same for a prepared transaction's kept XA rows (see
+    /// [`Engine::shed_aged_xa_rows`], which is also what the keep gate of a rows event asks; the
+    /// `xa` pot itself is never published from here — see the shared gauge at its call below).
     /// Leadership is not checked here any more (review A-06): the lock's own task beats
     /// its own session and this reads, for free, what that task published.
     pub(super) async fn housekeeping(&mut self) -> Result<()> {
@@ -2316,15 +2333,14 @@ impl Engine {
         // the whole view (`owed_whole_view`), which is the difference between "a retry driver stopped
         // driving it" and "the fill cannot land". Measured: the residual that cost a run to diagnose by
         // hand is one grep for this line.
-        // What the unresolved XA transactions keep is published here, and this is one of the two
-        // places that takes it back down: a prepared transaction past `Config::xa_hold_wait` with
-        // the budget full gives its rows up (`shed_aged_xa_rows`; the other place is the keep gate
-        // of a rows event). One pass over the prepared set per tick, never per binlog event (review
-        // R-01, the XA bound). The tick is also what ends the hold when the source goes quiet: with
-        // no rows events arriving there is no keep gate to ask, and a stuck `XA PREPARE` would
-        // otherwise sit on its rows for the rest of the run.
-        let xa_held = self.xa_bytes_held() as u64;
-        Metrics::set(&self.metrics.gauges.xa_bytes_held, xa_held);
+        // A prepared transaction past `Config::xa_hold_wait` with the pot full gives its rows up here
+        // — one of the two places that takes the pot back down (the other is the keep gate of a rows
+        // event). One pass over the prepared set per tick, never per binlog event (review R-01, the XA
+        // bound). The tick is also what ends the hold when the source goes quiet: with no rows events
+        // arriving there is no keep gate to ask, and a stuck `XA PREPARE` would otherwise sit on its
+        // rows for the rest of the run. What the pot holds is NOT published from here: the `xa` kind's
+        // `held` is its own atomic, loaded by the endpoint as it renders (review R-7.2 / #599), so this
+        // tick has no gauge to keep up to date and no chance to publish a stale one.
         self.shed_aged_xa_rows(false);
         let holders = self.lag_holder_rows();
         let held: usize = holders.iter().map(|h| h.bytes).sum();

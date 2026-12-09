@@ -1038,11 +1038,13 @@ impl Supervisor {
     /// refresh, never per binlog event; each is one statement on a connection of its own, and
     /// the vanished-unit pass is one bounded key-only read per chunk of a target's units.
     fn sweep_permits(&self, job: &Job) -> bool {
-        self.read.max >= 2
-            && job
-                .targets
-                .iter()
-                .all(|t| matches!(t.kind, crate::target::Kind::Mysql) && t.endpoint.max >= 2)
+        crate::engine::sweep::pool_permits(
+            self.read.max,
+            job.targets.iter().map(|t| t.endpoint.max),
+        ) && job
+            .targets
+            .iter()
+            .all(|t| matches!(t.kind, crate::target::Kind::Mysql))
     }
 
     /// The whole-view refresh of a unit-based view (R-02: no path may hold a whole view in

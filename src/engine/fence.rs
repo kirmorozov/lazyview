@@ -484,8 +484,19 @@ impl Engine {
         // read | no bound", and the reason a bound could be put on them at all: these rows used to be
         // kept without a limit because losing them cost the view a rebuild, which the owner rule
         // forbids. A refresh is allowed in its place, and it is exact: the commit is already in the
-        // source (the rows became visible at it), and the refresh of an incremental view runs from
-        // the unit cursors a chunk at a time (`crate::engine::sweep`), so no path holds the view.
+        // source (the rows became visible at it).
+        //
+        // What this does NOT deliver, and what PR #588's review R-7 made the comment say out loud:
+        // "the refresh runs from the unit cursors a chunk at a time, so no path holds the view" is
+        // true only of a view a cursor can walk (`crate::engine::sweep`). The marking below is the
+        // fan-out itself — one transaction, up to `2k` versions of `k` views all owing a whole read at
+        // the same moment — and the views whose plan no cursor can walk (no unit list, a window or a
+        // top-N, a non-MySQL target, or pools too small for the cursors) take one `SELECT` over their
+        // whole source and hold it, with its converted rows, until the apply returns. That peak is
+        // bounded here only in AGGREGATE: `live_begin` admits those reads against the XA pot, so the
+        // `2k` of them cannot all be in memory at once, and a read that does not fit the pot does not
+        // start (its view keeps this `all` flag and asks again on the slot's `retry_at`). The peak of
+        // ONE such read stays `O(view size)` until it is chunked (`02-mem-chunk-whole-read`).
         // The saved position keeps waiting for the transaction (`save_floor_of`), so a crash before
         // the refresh lands replays it and the rows are fed as the transaction's own.
         //
