@@ -165,8 +165,10 @@ impl Engine {
         // lane died at its first read while the flush's own wait, rendering the same set the
         // wait's way, was answered normally. `last_gtid` is one transaction's own id, which both
         // grammars spell the same.
+        // `ask` is this run's own read-role answer, asked before the render: a run with no read
+        // endpoint builds no barrier at all below, so it renders no text for it either.
         let rb_target = self
-            .executed_wait_text()
+            .executed_wait_text(self.read_role.is_some())
             .or_else(|| self.last_gtid.clone())
             .filter(|t| !t.is_empty());
         let rb = self.read_role.as_ref().map(|rr| ReadBarrier {

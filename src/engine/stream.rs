@@ -1146,8 +1146,7 @@ impl Engine {
                 // XA gap that barred the dump belonged to the old anchor: the snapshot covers
                 // that transaction too, so the bar goes away with the re-anchor.
                 self.executed = source::mysql::GtidSet::new();
-                self.executed_text = None;
-                self.executed_dirty = true;
+                self.executed_renders.reset();
                 self.gtid_seed_hiw = None;
                 // The re-anchor is a fresh start at the snapshot, so the old run's verdict on
                 // the seed goes with the old anchor: the seed read below is taken after the new
@@ -1163,8 +1162,7 @@ impl Engine {
                         .on_stream(async |c| binlog::current_position(c).await)
                         .await?;
                     self.executed = seed;
-                    self.executed_text = None;
-                    self.executed_dirty = true;
+                    self.executed_renders.reset();
                     self.gtid_seed_hiw = Some(hiw);
                 }
                 // The row still names the purged cursor and the set that went with it: owed until a
@@ -1922,7 +1920,9 @@ impl Engine {
     /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
     pub(super) fn consume_gtid(&mut self, g: &str) {
         if source::merge_gtid(self.flavor, &mut self.executed, g) {
-            self.executed_dirty = true;
+            // The set grew: both render caches are stale (flags only — the render itself waits for
+            // a save or a fence to ask, never the event path; see [`ExecutedRenders`]).
+            self.executed_renders.changed();
         }
     }
 

@@ -10,7 +10,7 @@ use crate::engine::connect::{
     connect_source, connect_wait, retry_src, role_opts, same_endpoint, server_identity,
     session_sql_mode, with_access_hint, SourceConn,
 };
-use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat};
+use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
 use crate::engine::*;
 use crate::engine::{
@@ -805,8 +805,7 @@ impl Engine {
             xa_gap_no_gtid_dump: false,
             in_xa_txn: false,
             executed: source::mysql::GtidSet::new(),
-            executed_text: None,
-            executed_dirty: false,
+            executed_renders: ExecutedRenders::new(),
             read_hold: None,
             read_asked: true,
             gtid_seed_hiw: None,
@@ -1107,8 +1106,7 @@ impl Engine {
                 }
             }
         };
-        e.executed_text = None;
-        e.executed_dirty = true;
+        e.executed_renders.reset();
         // The status row already holds this cursor: `persisted` starts from it, so a save held
         // below the boundary keeps the set the row carries instead of losing it. The two pre-cursor
         // columns start from what the ROW says they hold, not from `start`: a takeover's row is

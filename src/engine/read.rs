@@ -148,12 +148,15 @@ impl Engine {
     /// The read endpoint's batch wait on this connection (PR G §3): `Ok(())` lets the batch's
     /// reads run; `Err` is the §5 error (endpoint, bounded position, bound, operator's path) —
     /// the caller fails the attempt, never reads stale, never rebuilds. No-op with no read
-    /// endpoint: zero statements, zero allocations (the set text is the flush's cached render,
-    /// borrowed into one prepared statement by the wait itself).
+    /// endpoint: zero statements **and zero allocations** — the run's own `read_role` answer is
+    /// asked before the set is rendered, so the default deployment pays neither the walk of the
+    /// consumed set nor its `String` per flush (see `ExecutedRenders::wait_text`); with one, the
+    /// text is the flush's cached render, borrowed into one prepared statement by the wait itself.
     pub(super) async fn read_barrier(&mut self) -> Result<()> {
+        let wait = self.executed_wait_text(self.read_role.is_some());
         let Some(t) = read_wait_target(
             self.read_role.is_some(),
-            self.executed_wait_text().as_deref(),
+            wait.as_deref(),
             self.last_gtid.as_deref(),
         ) else {
             return Ok(());

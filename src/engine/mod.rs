@@ -53,6 +53,7 @@ mod sweep;
 
 use self::connect::SourceConn;
 pub use self::connect::BINLOG_CONNECT_TIMEOUT;
+use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
 
@@ -1138,10 +1139,9 @@ struct Engine {
     /// on `Item::Gtid` (in place — the only per-transaction cost), never re-rendered there.
     /// Rendered only where a cursor is persisted or a fence waits (ruling 6).
     executed: source::mysql::GtidSet,
-    /// Render cache for `executed`: dirtied by a merge, rebuilt on the first reader that needs
-    /// the text in a flush (the position save, the fence), never on the event path.
-    executed_text: Option<String>,
-    executed_dirty: bool,
+    /// The two render caches of `executed` — the cursor's `[g=…]` text and the read endpoint's
+    /// wait text — rendered on demand and invalidated together, never on the event path.
+    executed_renders: ExecutedRenders,
     /// The read endpoint's wait that failed last, and until when the same position is not asked
     /// again (one batch window: see [`Engine::read_wait_on`]).
     read_hold: Option<(String, Instant)>,

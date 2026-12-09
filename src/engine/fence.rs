@@ -549,7 +549,8 @@ impl Engine {
         if self.read_role.is_some() {
             let t = read_wait_target(
                 true,
-                self.executed_wait_text().as_deref(),
+                // Inside the read-role check: the wait is going to run, so the render is wanted.
+                self.executed_wait_text(true).as_deref(),
                 self.last_gtid.as_deref(),
             );
             let Some(g) = t else { return true };
@@ -779,29 +780,184 @@ impl Engine {
     /// the event path); `None` until the reader has consumed a GTID — a pre-GTID cursor text,
     /// byte for byte. `None` for the whole run too when the seed's claim could not be proven
     /// (`gtid_seed_unproven`): an unproven set must ride no save and anchor no dump.
+    pub(super) fn executed_gtid_text(&mut self) -> Option<String> {
+        self.executed_renders
+            .set_text(self.flavor, &self.executed, self.gtid_seed_unproven)
+    }
+
     /// The consumed set in the shape the read endpoint's wait parses ([`source::render_wait`]).
     /// The same set as [`Engine::executed_gtid_text`], rendered for the reader's function rather
     /// than for the cursor: MariaDB's `MASTER_GTID_WAIT` refuses the interval form the `[g=…]`
     /// text carries, and the cursor must keep its intervals (the dump anchors on them), so the
-    /// wait gets its own render. Rendered on demand — once per flush's wait, on a path that
-    /// already builds the wait's statement; nothing on the event path.
-    pub(super) fn executed_wait_text(&mut self) -> Option<String> {
-        if self.executed.is_empty() || self.gtid_seed_unproven {
-            return None;
+    /// wait gets its own render. Cached the same way the set text is (see [`ExecutedRenders`]):
+    /// rendered once per change of the set, not once per flush, and never on the event path.
+    ///
+    /// `ask` is the caller's answer to "is there a reader to send this to". The flush's read
+    /// barrier passes its own `read_role.is_some()`, so a deployment without a read endpoint — the
+    /// default — is answered `None` **before any rendering**: no walk of the set, no `String`,
+    /// nothing per flush. A caller that holds the endpoint (the flush's own fence, a read
+    /// endpoint's build) passes `true`.
+    pub(super) fn executed_wait_text(&mut self, ask: bool) -> Option<String> {
+        self.executed_renders
+            .wait_text(ask, self.flavor, &self.executed, self.gtid_seed_unproven)
+    }
+}
+
+/// The two render caches of the consumed set (ruling 6, and the owner's rule that the hot path
+/// allocate nothing). The set is merged into in place once per transaction; its texts are what a
+/// position save, the writer fence's wait, the read barrier's wait and a read endpoint's build ask
+/// for, and none of them may render on the event path. `Engine` keeps one beside the set: each
+/// text renders on demand and is kept, and `changed` (a merge) / `reset` (the set replaced by a
+/// re-anchor or the start's seeding) invalidate both together, so no text can outlive the set it
+/// was rendered from. `renders` counts the renders that actually ran (a cache hit is not one): the
+/// flush's own accounting, and the unit assertions' witness for "this path built no string".
+pub(super) struct ExecutedRenders {
+    /// The `[g=…]` cursor text: the grammar a resume anchors a dump on.
+    set: Option<String>,
+    set_dirty: bool,
+    /// The same set in the grammar the reader's timed wait parses (see
+    /// [`Engine::executed_wait_text`]: MariaDB's `MASTER_GTID_WAIT` refuses the interval form).
+    wait: Option<String>,
+    wait_dirty: bool,
+    /// Texts this run rendered.
+    renders: u64,
+}
+
+impl ExecutedRenders {
+    /// A fresh cache for a fresh engine: nothing rendered, both getters due to render on their
+    /// first call — against the empty set that answer is `None`, built by one comparison.
+    pub(super) fn new() -> Self {
+        Self {
+            set: None,
+            set_dirty: true,
+            wait: None,
+            wait_dirty: true,
+            renders: 0,
         }
-        Some(source::render_wait(self.flavor, &self.executed))
     }
 
-    pub(super) fn executed_gtid_text(&mut self) -> Option<String> {
-        if self.executed_dirty {
-            self.executed_text = if self.executed.is_empty() || self.gtid_seed_unproven {
+    /// The consumed set grew (a merge: the transaction path). Flags only, so the event path builds
+    /// and frees nothing — each getter replaces its `String` the next time something actually asks
+    /// for one, exactly as the set text's single flag did before the wait text joined it.
+    pub(super) fn changed(&mut self) {
+        self.set_dirty = true;
+        self.wait_dirty = true;
+    }
+
+    /// The consumed set was **replaced** (a re-anchor at a snapshot, the start's seeding): the
+    /// texts of the old set are not merely stale but describe a set this run no longer has, so
+    /// both caches go with it.
+    pub(super) fn reset(&mut self) {
+        self.set = None;
+        self.wait = None;
+        self.changed();
+    }
+
+    /// See [`Engine::executed_gtid_text`].
+    pub(super) fn set_text(
+        &mut self,
+        flavor: crate::binlog::Flavor,
+        executed: &mysql::GtidSet,
+        unproven: bool,
+    ) -> Option<String> {
+        if self.set_dirty {
+            self.set = if executed.is_empty() || unproven {
                 None
             } else {
-                Some(source::render_set(self.flavor, &self.executed))
+                self.renders += 1;
+                Some(source::render_set(flavor, executed))
             };
-            self.executed_dirty = false;
+            self.set_dirty = false;
         }
-        self.executed_text.clone()
+        self.set.clone()
+    }
+
+    /// See [`Engine::executed_wait_text`]. The `ask` check runs **before** the cache, so the run
+    /// that has no one to ask does not even look at the set.
+    pub(super) fn wait_text(
+        &mut self,
+        ask: bool,
+        flavor: crate::binlog::Flavor,
+        executed: &mysql::GtidSet,
+        unproven: bool,
+    ) -> Option<String> {
+        if !ask {
+            return None;
+        }
+        if self.wait_dirty {
+            self.wait = if executed.is_empty() || unproven {
+                None
+            } else {
+                self.renders += 1;
+                Some(source::render_wait(flavor, executed))
+            };
+            self.wait_dirty = false;
+        }
+        self.wait.clone()
+    }
+}
+
+#[cfg(test)]
+mod render_cache_tests {
+    use super::*;
+    use crate::binlog::Flavor;
+
+    /// The owner's zero-allocation rule for the default deployment, asserted rather than read off
+    /// the call order: a run **without** a read endpoint asks its barrier and renders nothing —
+    /// `renders` is the witness that no walk of the set and no `String` happened, and the wait
+    /// cache stays empty and still dirty, so a later heal that gains an endpoint renders normally.
+    #[test]
+    fn a_run_without_a_read_endpoint_renders_no_wait_text() {
+        let mut r = ExecutedRenders::new();
+        let executed = source::parse_set(Flavor::MariaDb, "1-2-3");
+        assert!(
+            !executed.is_empty(),
+            "the set must hold something for a render to be due"
+        );
+        assert_eq!(r.wait_text(false, Flavor::MariaDb, &executed, false), None);
+        assert_eq!(
+            r.renders, 0,
+            "a run with no read endpoint built no text at all"
+        );
+        assert!(
+            r.wait.is_none() && r.wait_dirty,
+            "the barrier touched the wait cache it never needed"
+        );
+    }
+
+    /// Both renders cache until the set changes (the flush asks both in one window and pays for
+    /// each text once), and `changed` re-arms the pair together — so a merged set can never be
+    /// answered from the text of the set before it. An unproven seed renders nothing at all.
+    #[test]
+    fn both_renders_cache_until_the_set_changes() {
+        let uuid = "3e123456-1111-1111-1111-111111111111";
+        let mut r = ExecutedRenders::new();
+        let executed = source::parse_set(Flavor::MySql, &format!("{uuid}:1-9"));
+        for _ in 0..2 {
+            assert!(r.set_text(Flavor::MySql, &executed, false).is_some());
+            assert!(r.wait_text(true, Flavor::MySql, &executed, false).is_some());
+        }
+        assert_eq!(
+            r.renders, 2,
+            "two texts asked twice each: two renders, two cache hits"
+        );
+        r.changed();
+        assert!(r.set_text(Flavor::MySql, &executed, false).is_some());
+        assert!(r.wait_text(true, Flavor::MySql, &executed, false).is_some());
+        assert_eq!(
+            r.renders, 4,
+            "a changed set re-renders both texts, once each"
+        );
+        let mut unproven = ExecutedRenders::new();
+        assert_eq!(unproven.set_text(Flavor::MySql, &executed, true), None);
+        assert_eq!(
+            unproven.wait_text(true, Flavor::MySql, &executed, true),
+            None
+        );
+        assert_eq!(
+            unproven.renders, 0,
+            "an unproven set renders no text in either grammar"
+        );
     }
 }
 
