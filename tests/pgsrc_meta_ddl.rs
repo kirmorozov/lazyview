@@ -918,9 +918,12 @@ async fn position_round_trip(client: &Client, schema: &str) -> Result<()> {
 
 /// (4)'s second half, the half the watermark cannot see: the same run as an account that holds no
 /// DDL rights at all. `SET ROLE` leaves the objects owned by the harness's account, so a
-/// `CREATE TABLE` or `CREATE INDEX` in either schema is refused — and so is
-/// `CREATE OR REPLACE VIEW`, which needs the owner. A run with nothing to migrate asks for
-/// nothing: the rule #666 kept, from the other side of the grant table.
+/// `CREATE TABLE` or `CREATE INDEX` in either schema is refused — and `own_ddl` turns that
+/// refusal into `SetupRequired`, so a start that reached for DDL it did not need fails here
+/// rather than shrugging it off. (`CREATE OR REPLACE VIEW` is the one statement the start treats
+/// as non-fatal, by design: that is the watermark's to catch, and finding (A) is its proof.) The
+/// rule #666 kept, from the other side of the grant table: a run with nothing to migrate asks
+/// for nothing.
 async fn ensure_asks_no_privilege(client: &Client, schema: &str, defs_schema: &str) -> Result<()> {
     // Named after this scenario's database, so a run that dies before the drop leaves an inert
     // NOLOGIN role behind rather than one the next run trips over.
