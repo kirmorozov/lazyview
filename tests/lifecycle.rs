@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -1672,6 +1673,289 @@ fn lifecycle_setup_run_is_idempotent() {
             "setup wrote a saved position"
         );
         ctx.log("setup run twice: identical metadata, nothing else written");
+        Ok(())
+    });
+}
+
+/// `_lazyview` as the release before the rebuild counter left it: `CREATE_DEFS` (`src/meta.rs`)
+/// with the `rebuild` line removed, every other column exactly as a fresh table gets it — so the
+/// only thing the setup run finds to do is the counter's `ADD COLUMN`.
+const DEFS_BEFORE_THE_COUNTER: &str = "CREATE TABLE `_lazyview` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `name` VARCHAR(64) NULL DEFAULT NULL,
+  `definition` MEDIUMTEXT NOT NULL,
+  `statements` MEDIUMTEXT NULL DEFAULT NULL,
+  `targets` VARCHAR(255) NULL DEFAULT NULL,
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_lazyview_name` (`name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+
+/// The same table with the counter and without `uq_lazyview_name`: the only thing left for the
+/// setup run is the key's `ADD UNIQUE KEY`, which `ensure` guards the same way (#602's other arm).
+const DEFS_BEFORE_THE_KEY: &str = "CREATE TABLE `_lazyview` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `name` VARCHAR(64) NULL DEFAULT NULL,
+  `definition` MEDIUMTEXT NOT NULL,
+  `statements` MEDIUMTEXT NULL DEFAULT NULL,
+  `targets` VARCHAR(255) NULL DEFAULT NULL,
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `rebuild` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+
+/// The rows of `information_schema` that say what lazyview's own tables are: every column of every
+/// `_lazyview*` table with its type, nullability and default, and every index with its columns.
+async fn meta_shape(c: &mut mysql_async::Conn) -> Result<Vec<String>> {
+    let mut shape = rows(
+        c,
+        "SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME, ':', COLUMN_TYPE, ':', IS_NULLABLE, ':', \
+                COALESCE(COLUMN_DEFAULT, '-')) \
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+           AND TABLE_NAME LIKE '\\_lazyview%' ORDER BY 1",
+    )
+    .await?
+    .into_iter()
+    .flat_map(|r| r.into_iter().flatten())
+    .collect::<Vec<_>>();
+    let indexes = rows(
+        c,
+        "SELECT CONCAT(TABLE_NAME, '.', INDEX_NAME, ':', GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX)) \
+         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() \
+           AND TABLE_NAME LIKE '\\_lazyview%' GROUP BY TABLE_NAME, INDEX_NAME ORDER BY 1",
+    )
+    .await?
+    .into_iter()
+    .flat_map(|r| r.into_iter().flatten())
+    .collect::<Vec<_>>();
+    shape.extend(indexes);
+    Ok(shape)
+}
+
+/// Waits until `want` setup passes stand in the metadata-lock queue with an ALTER of the definitions
+/// table naming `needle` — an ALTER is issued only after the `information_schema` read that decided
+/// it, so both passes standing in the queue proves both have already answered "missing". Polls the
+/// server's own statement list, never the clock (#597's rule).
+async fn wait_setup_alters_parked(
+    db: &Db,
+    needle: &str,
+    want: usize,
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    let t0 = std::time::Instant::now();
+    let like = q(&format!(
+        "ALTER TABLE `{}`.`_lazyview`%",
+        db.name.replace('`', "``")
+    ));
+    loop {
+        let mut c = db.conn().await?;
+        let texts = rows(
+            &mut c,
+            &format!(
+                "SELECT INFO FROM information_schema.PROCESSLIST \
+                 WHERE ID <> CONNECTION_ID() AND INFO LIKE {like}"
+            ),
+        )
+        .await?
+        .into_iter()
+        .flat_map(|r| r.into_iter().flatten())
+        .collect::<Vec<_>>();
+        c.disconnect().await.ok();
+        let found = texts.iter().filter(|t| t.contains(needle)).count();
+        if found >= want {
+            return Ok(texts);
+        }
+        if t0.elapsed() > timeout {
+            bail!(
+                "only {found} of {want} setup passes reached their `{needle}` ALTER within \
+                 {timeout:?} (ALTERs of the definitions table on the server: {texts:?})"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Runs two `lazyview setup` passes (the product's `meta::ensure`, the same call the harness's setup
+/// step makes) against one schema, and makes them overlap the way two real setup runs do: a
+/// `LOCK TABLES … READ` on the definitions table parks the `ALTER` each pass issues for `needle`,
+/// while the guard's `information_schema` read goes through — that asymmetry is the race. Both
+/// passes have decided "add it" by the time the lock is let go, and their ALTERs then land in the
+/// order the metadata lock queues them: the first commits, the second finds the column or the key
+/// its own guard said was absent.
+async fn two_overlapping_setup_runs(db: &Db, needle: &str) -> Result<Vec<Result<()>>> {
+    let mut hold = db.conn().await?;
+    exec(&mut hold, "SET SESSION lock_wait_timeout = 60").await?;
+    exec(&mut hold, "LOCK TABLES `_lazyview` READ").await?;
+    let passes: Vec<_> = (0..2)
+        .map(|_| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut c = db.conn().await.context("setup pass connecting")?;
+                lazyview::meta::ensure(&mut c, &db.name, &db.name).await
+            })
+        })
+        .collect();
+    let parked = wait_setup_alters_parked(db, needle, 2, Duration::from_secs(60)).await;
+    // The table goes back whichever way the wait went: a schema left locked would hold every later
+    // scenario on a server the whole suite shares.
+    exec(&mut hold, "UNLOCK TABLES").await?;
+    hold.disconnect().await.ok();
+    let _texts = parked?;
+    let mut outcomes = Vec::new();
+    for p in passes {
+        outcomes.push(p.await.context("setup pass task")?);
+    }
+    Ok(outcomes)
+}
+
+/// #602: two setup runs must both come up clean when one adds what the other is adding.
+///
+/// Each `ADD` in `src/meta.rs` is guarded by an `information_schema` read (a restricted account must
+/// not be asked for a privilege it lacks, and a run must do no DDL per start), and the read and the
+/// statement are two statements, so an overlapping pass can complete its own `ADD` between them.
+/// Two `lazyview setup` runs at once — two pods, each with its own initContainer — is that window
+/// with nothing unusual about it, and a `LOCK TABLES … READ` drives the server into it on purpose:
+/// the lock parks both `ALTER`s (each issued only after its own guard read, so both have answered
+/// "missing" by the time the lock goes), while the guard's reads go through. On the build before
+/// #602 the second `ALTER` then dies with the issue's own error — `1060 Duplicate column name
+/// 'rebuild'`, `1061 Duplicate key name 'uq_lazyview_name'` — and here both passes have to finish,
+/// on the schema a single clean run creates (checked below, columns and types and nullability and
+/// defaults and indexes), so the tolerance cannot be earned by a half-migrated table.
+#[test]
+fn lifecycle_two_overlapping_setup_runs_converge() {
+    scenario("lc_setup_race", |ctx| async move {
+        for (what, old_shape, needle) in [
+            (
+                "the rebuild counter",
+                DEFS_BEFORE_THE_COUNTER,
+                "ADD COLUMN `rebuild`",
+            ),
+            (
+                "the definitions unique key",
+                DEFS_BEFORE_THE_KEY,
+                "ADD UNIQUE KEY `uq_lazyview_name`",
+            ),
+        ] {
+            let db = ctx.new_db("lc_race").await?;
+            let mut c = db.conn().await?;
+            exec(&mut c, old_shape).await?;
+            c.disconnect().await.ok();
+            let outcomes = two_overlapping_setup_runs(&db, needle).await?;
+            for (i, o) in outcomes.iter().enumerate() {
+                ensure!(
+                    o.is_ok(),
+                    "setup pass {i} died adding {what} under a concurrent pass: {}",
+                    o.as_ref()
+                        .err()
+                        .map(|e| format!("{e:#}"))
+                        .unwrap_or_default()
+                );
+            }
+            // And what they converged on is what one run creates: same columns, same types, same
+            // nullability and defaults, same indexes — not a half-migrated table one pass walked
+            // away from.
+            let reference = ctx.new_db("lc_race_ref").await?;
+            setup_run(&reference).await?;
+            let mut rc = reference.conn().await?;
+            let want = meta_shape(&mut rc).await?;
+            rc.disconnect().await.ok();
+            let mut gc = db.conn().await?;
+            let got = meta_shape(&mut gc).await?;
+            gc.disconnect().await.ok();
+            ensure!(
+                want == got,
+                "two overlapping setup runs left a different schema than one run does \
+                 (missing {what}):\n want {want:?}\n  got {got:?}"
+            );
+            ctx.log(format!(
+                "two setup runs overlapping while {what} was missing: both came up clean on \
+                 {} metadata rows",
+                got.len()
+            ));
+        }
+        Ok(())
+    });
+}
+
+/// #602 as `rec_m1_kill` throws it: the setup child killed mid-migration, and the pass that has to
+/// bring the schema up after it.
+///
+/// The chaos suite SIGKILLs `lazyview setup` while its `ALTER TABLE … ADD COLUMN \`rebuild\`` runs,
+/// and the replacement dies with `ERROR 1060 (42S21): Duplicate column name 'rebuild'`. The kill is
+/// not what stops the statement: `LOCK TABLES … READ` parks that `ALTER`, the child dies in the queue
+/// (asserted below — SIGKILL, and the column is still absent when the lock goes), and the server then
+/// runs the statement its dead client left in the queue. The replacement — the harness's own setup
+/// step, the same one `EngineProc::start` and `rec_m1_kill` run next — reads its `information_schema`
+/// guard inside that window, is told there is no `rebuild` column, and it is its own `ALTER` that
+/// answers 1060. The guard did not misread; it was two statements late, which is what `ensure` now
+/// forgives, and nothing else.
+#[test]
+fn lifecycle_kill_during_setup_add_column_converges() {
+    scenario("lc_setup_kill", |ctx| async move {
+        let db = ctx.new_db("lc_kill").await?;
+        let mut c = db.conn().await?;
+        exec(&mut c, DEFS_BEFORE_THE_COUNTER).await?;
+        c.disconnect().await.ok();
+        // Park the setup child's ADD COLUMN behind a read lock, as the race test parks two of them,
+        // so the kill lands on a statement the server has not started yet.
+        let mut hold = db.conn().await?;
+        exec(&mut hold, "SET SESSION lock_wait_timeout = 60").await?;
+        exec(&mut hold, "LOCK TABLES `_lazyview` READ").await?;
+        let mut eng = common::engineproc::EngineProc::start_with(
+            &ctx,
+            &db,
+            &[("LAZYVIEW_TEST_SKIP_SETUP", "1")],
+            &["setup"],
+        )
+        .await?;
+        let parked =
+            wait_setup_alters_parked(&db, "ADD COLUMN `rebuild`", 1, Duration::from_secs(60)).await;
+        eng.kill_now()?;
+        let killed = eng.wait_exit(Duration::from_secs(60))?;
+        exec(&mut hold, "UNLOCK TABLES").await?;
+        hold.disconnect().await.ok();
+        parked?;
+        ensure!(
+            killed.signal() == Some(9),
+            "the setup child was not SIGKILLed ({killed:?}); log:\n{}",
+            eng.log_tail(40)
+        );
+        let mut c = db.conn().await?;
+        let left = scalar_i64(
+            &mut c,
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+             AND TABLE_NAME = '_lazyview' AND COLUMN_NAME = 'rebuild'",
+        )
+        .await?;
+        c.disconnect().await.ok();
+        ensure!(
+            left == 0,
+            "the killed pass had already committed its `rebuild` when the lock went ({left} \
+             column(s) there): the pass after it would then read its guard honestly and this would \
+             no longer be the window `rec_m1_kill` walks into"
+        );
+        // The pass that comes after it — what `EngineProc::start` runs — has to bring the schema all
+        // the way up over the ALTER the killed pass left running.
+        setup_run(&db).await?;
+        let reference = ctx.new_db("lc_kill_ref").await?;
+        setup_run(&reference).await?;
+        let mut rc = reference.conn().await?;
+        let want = meta_shape(&mut rc).await?;
+        rc.disconnect().await.ok();
+        let mut gc = db.conn().await?;
+        let got = meta_shape(&mut gc).await?;
+        gc.disconnect().await.ok();
+        ensure!(
+            want == got,
+            "a SIGKILLed setup pass left the metadata short of a clean run's:\n \
+             want {want:?}\n  got {got:?}"
+        );
+        ctx.log(
+            "killed setup pass: the server ran the ALTER its dead client left behind, and the pass \
+             after it converged on the full schema",
+        );
         Ok(())
     });
 }
