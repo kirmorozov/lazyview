@@ -1964,7 +1964,7 @@ mod tests {
     /// the mysql97 CI log of proof run 48215694941). The reader that knew only `"key"` called the
     /// v2 plan a plan with no index, which is the red that case showed on the 9.x flavors only.
     #[test]
-    fn the_chosen_index_reads_from_both_plan_shapes() {
+    fn explain_plan_reader_reads_the_chosen_index_from_both_shapes() {
         // The 8.x / MariaDB shape: the access node is the `table` object, its index is `key`.
         let v1 = serde_json::json!({
             "query_block": {
@@ -2021,7 +2021,7 @@ mod tests {
     /// `possible_keys` list is what the optimizer had, not what it took — the reason an access node
     /// is the object that must carry the name.
     #[test]
-    fn a_plan_that_chose_nothing_reads_as_choosing_nothing() {
+    fn explain_plan_reader_refuses_a_plan_that_chose_nothing() {
         let scan = serde_json::json!({
             "query_block": {
                 "table": {
