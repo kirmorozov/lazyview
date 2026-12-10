@@ -739,8 +739,10 @@ fn reg_crash_between_a_chunks_statements_keeps_its_units() {
 /// run logs is the runner's load, not the engine's choice (#687, CI run 48360008831: the laggard
 /// of the six flavor legs sharing one runner reached the second form), so what is judged is the
 /// refusal both forms share — the held table answered nothing to the replay and stayed exactly as
-/// the crashed run left it — and the rows both forms must reach: once the lock is gone, both
-/// targets are compared exactly.
+/// the crashed run left it — and the rows both forms must reach. Those rows are the crashed run's
+/// own by construction: the order that arrives after the build is waited for on `t1` while its
+/// tables are still writable, so the cut cannot go up before it landed there. Once the lock is
+/// gone, both targets are compared exactly.
 #[test]
 fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
     scenario("reg_cut_targets", |ctx| async move {
@@ -804,6 +806,21 @@ fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
         wait_until("a position past the build saved", t_ready(), || {
             let built = built.clone();
             async move { Ok(soakchaos::saved_position(dbr).await? >= built) }
+        })
+        .await?;
+        // What forces `late == 1` on the held table below: the first run must have applied order
+        // 9998 to `t1`'s `r_tg_keyed` BEFORE the triggers go up, because from that statement every
+        // write to `t1`'s view tables is refused and the row could never arrive — a run that had
+        // not applied it yet would be correct and the read below would report 0 of the 1 expected.
+        // The wait above cannot force it: it asks only for a persisted position at or past
+        // `built`, and `built` was read before the insert, so it returns while 9998 is still
+        // unapplied. So wait for the row itself, on the target that must hold it, here.
+        let t1r = &t1;
+        wait_until("the late order 9998 on t1", t_ready(), || async move {
+            let mut wc = t1r.conn().await?;
+            let n = scalar_i64(&mut wc, "SELECT COUNT(*) FROM r_tg_keyed WHERE id = 9998").await?;
+            wc.disconnect().await.ok();
+            Ok(n == 1)
         })
         .await?;
         for s in &specs {
@@ -905,8 +922,12 @@ fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
         // replay wrote `t1` nothing there — every write that was attempted (the retry path of
         // #687) is itself held by the lock — while `source` holds the truth. This is the refusal
         // both log forms of the wait above share, judged on state rather than on which of them
-        // the runner's load happened to surface. One table reference per statement: a session
-        // that holds a `LOCK TABLES` may not name the held table twice in one query (1100).
+        // the runner's load happened to surface. The two counts are the crashed run's own: the 2
+        // rows of the deleted customer are here because the cut refused their delete on `t1` (the
+        // wait above saw `source` take it), and the 9998 row because the wait before the triggers
+        // made the first run apply it while this table was still writable. One table reference per
+        // statement: a session that holds a `LOCK TABLES` may not name the held table twice in one
+        // query (1100).
         let ann = scalar_i64(
             &mut lk,
             "SELECT COUNT(*) FROM r_tg_keyed WHERE name = 'ann'",
@@ -917,8 +938,9 @@ fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
             ann == 2 && late == 1,
             "t1's held `r_tg_keyed` answered {ann} rows of the deleted customer and {late} of \
              the order that arrived after the build (expected the 2 + 1 the crashed run left: \
-             `source` took the cut, `t1` was refused it) — the replay wrote the held table while \
-             its lock stood"
+             `source` took the cut, `t1` was refused it) — either the replay wrote to the held \
+             table while its lock stood, or the first run never applied the late order to `t1` \
+             while its tables were still writable: the wait before the cut would not have ended"
         );
         exec(&mut lk, "UNLOCK TABLES").await?;
         lk.disconnect().await.ok();
