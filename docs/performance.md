@@ -36,7 +36,7 @@ wall time — is the measure the nightly's verdict reads
 | **declared-index reconcile** | never on the event path: four triggers — a declaration change, a rebuild/swap, every start, and a periodic `RECHECK` every **8 s** — and every round trip runs off the binlog loop on a task of its own; a target reads the catalog once per turn for all views queued for it | [`src/engine/indexes.rs:16-26`](../src/engine/indexes.rs), [`src/engine/reconcile.rs:1-22`](../src/engine/reconcile.rs) |
 | **catch-up** after a build (the buffered set applied to the shadow before the swap) | the supervisor's chunked run on a task of its own with connections of its own: "the task holds one chunk at a time"; work is linear in the buffered changes at the per-id costs above; the loop keeps beating, so `/livez` needs nothing from it. How long a healthy stall of any kind may last (the retry-bound arithmetic, ≈ 393 s by the shipped defaults) is in [operations](operations.md#health-endpoints) | [`src/engine/catchup.rs:1-15`](../src/engine/catchup.rs) |
 | **lagging target** (keys kept while it is behind) | its keys are kept to its share of the lag hold and `LAZYVIEW_LAG_HOLD_MAX_MS`; past that the keys are shed and the target is owed the whole view, which a **streamed** catch-up build fills — that build's buffer is bounded (a quarter of the build hold) and dropped when it passes its budget, so a starved target never pauses the shared reader | [`src/exec.rs:102-113`](../src/exec.rs), [`src/engine/stream.rs:894-902`](../src/engine/stream.rs), [`src/mem.rs`](../src/mem.rs) (`lag_build_hold_bytes`) |
-| a prepared **XA transaction**, per rows event | rows of tables **no** view reads are kept only while the transaction's XA hold lasts (then dropped; a view defined on such a table is rebuilt); rows of tables a view **does** read are always kept — and that side is **not bounded yet** | [`src/engine/stream.rs:1497-1508`](../src/engine/stream.rs), [`src/engine/stream.rs:1642-1645`](../src/engine/stream.rs); PR #588 (open) adds the bound |
+| a prepared **XA transaction**, per rows event | everything the unresolved transactions keep is held to **one shared `xa` pot** (PR #588, [the hold below](#memory-what-is-bounded-and-by-what)): the rows of tables **no** view reads *and* the rows of tables a view **does** read. An event of such a transaction asks the gate **once**, on the arm its routing takes, and on the path that fits pays **one relaxed load of the pot plus one `fetch_add`**; at a full pot the same ask additionally looks at **one** prepared transaction — the oldest that still keeps rows — and compares its age with [`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), never at every unresolved one, whatever the pot holds (the age order is maintained where its entries come and go, not recomputed per ask). Giving somebody up costs the pass over *that* transaction's rows, and that is the shed's cost, not the event's | [`src/engine/stream.rs:1523-1561`](../src/engine/stream.rs) (the unrouted arm), [`src/engine/stream.rs:1670-1693`](../src/engine/stream.rs) (the routed one), [`src/engine/stream.rs:2100-2138`](../src/engine/stream.rs) (`xa_holds_more`, `xa_keep_rows`), [`src/engine/mod.rs:689-823`](../src/engine/mod.rs) (`XaPending` and its age order), [`src/accumulate.rs:1886-1893`](../src/accumulate.rs) (`KeptBytes::add`); the counted proof: `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds` ([`src/engine/stream.rs:3378`](../src/engine/stream.rs)) |
 
 ## Measured scaling: the nightly scale check
 
@@ -103,6 +103,15 @@ is what the budgets are cut from. The startup log names the total, where it came
 from and the budgets it gave. The setting and its syntax:
 [`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes).
 
+Two facts of the rule matter when you size the total: every budget has a floor of **1 MiB**,
+so a limit too small for the split still starts — with buffers a fraction of what the rule
+would give ([`src/mem.rs:87,240-241`](../src/mem.rs)); and to survive an outage during which
+the changes of one view touch `E` distinct ids, the lag hold wants
+`U / 4 ≥ E × 96 B` (`16 B` per id for integer keys) times the `1.5` margin the engine's byte
+estimate carries for wide images ([`src/mem.rs:18-25`](../src/mem.rs)). Missing that second
+one is not an outage: the behind target's keys are shed and it is owed the whole view, which
+the streamed catch-up build fills ([metrics](operations.md#metrics)).
+
 On Kubernetes and Docker this means **the container's memory limit *is* the engine's
 budget** — they cannot disagree. The chart ships `requests.memory: 128Mi` and
 `limits.memory: 512Mi` ([`deploy/helm/lazyview/values.yaml`](../deploy/helm/lazyview/values.yaml),
@@ -114,7 +123,7 @@ wide rows, since the limit is what every bound below derives from.
 | binlog read-ahead queue (read while a flush runs) | 100 000 events (`DRAIN_MAX_EVENTS`, a constant) **and** `U / 32` bytes (32 MiB at the fallback); the stream waits past it (`binlog_backpressure`) | [`src/engine/stream.rs:255-268`](../src/engine/stream.rs) |
 | dedup core buffers (pending ids + running chunks + hop cache) | `U / 4` (256 MiB at the fallback): `Core::over_bound` forces a flush past it | [`src/dedup/mod.rs:85-86,1156-1158`](../src/dedup/mod.rs), [`src/engine/flush.rs:453-459`](../src/engine/flush.rs) |
 | changes buffered while a **build** runs (the build hold) | `U / 4`; past it the reader pauses until a build is applied (`binlog reading paused until a build is applied`) — the engine's only remaining reader hold | [`src/engine/stream.rs`](../src/engine/stream.rs) (`hold_for_builds`, [lines 894-909](../src/engine/stream.rs)) |
-| rows of a prepared XA of tables **no** view reads (the XA hold) | `U / 4` (256 MiB at the fallback); past it they are dropped and only a view defined while the transaction was prepared pays a rebuild | [`src/engine/stream.rs:1497-1508`](../src/engine/stream.rs) |
+| the rows the **unresolved XA transactions** keep — of tables no view reads *and* of tables a view reads (the **XA hold**) | **one pot of `U / 4` (256 MiB at the fallback) for both kinds**, the process's `xa` kind ([`crate::metrics::xa_held_gauge`](../src/metrics.rs)): nothing at all is kept past it, so an unresolved prepared transaction cannot grow it. Past it, the prepared transaction that has waited longest ([`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), default 60 000 ms) gives its kept rows up — the binlog reader never waits for one — and each of its tables a view reads is answered with **one whole-view refresh**, never a rebuild. `/metrics`: `lazyview_bytes_held{kind="xa"}`, `lazyview_budget_decisions_total{kind="xa"}`, `lazyview_xa_rows_dropped_total`, `lazyview_xa_txn_shed_total` ([metrics](operations.md#metrics)) | [`src/engine/stream.rs:2100-2138`](../src/engine/stream.rs) (the keep gate), [`src/engine/stream.rs:2140-2188`](../src/engine/stream.rs) (the aged shed), [`src/engine/mod.rs:689-823`](../src/engine/mod.rs) (`XaPending`), [`src/engine/fence.rs:477-539`](../src/engine/fence.rs) (the refresh at the commit) |
 | keys kept for **behind targets** (the lag hold) | `U / 4` in total, with a per-target share (`Config::mem::lag_target_bytes`) and the `LAZYVIEW_LAG_HOLD_MAX_MS` deadline; at the deadline the target is shed and reported (`lazyview_lag_keys_dropped`) — it never holds the reader ([`src/engine/stream.rs:898-902`](../src/engine/stream.rs)) | [`src/exec.rs:102-113`](../src/exec.rs), [`src/mem.rs`](../src/mem.rs) |
 | a behind target's whole-view **catch-up build** buffer | a quarter of the build hold (`lag_build_hold_bytes`), all such builds together; dropped past it rather than pausing the reader | [`src/mem.rs`](../src/mem.rs) (module docs), [`src/engine/stream.rs:894-906`](../src/engine/stream.rs) |
 | the in-memory **cascade caches** (child rows kept for mapped FK cascades) | **one pot of `U / 8` for the whole process** (PR #592): every view and live version draws from the same counter, so the number of views cannot multiply it; first-come, nothing is evicted, so it sits at `U / 8` plus one row's overshoot; a refused keep costs a bounded name read or the whole-view refresh, never a rebuild | [`src/mem.rs`](../src/mem.rs) (module docs, "What that sum actually commits"), [`src/accumulate.rs`](../src/accumulate.rs) (`cache_child`); metrics: [`operations.md#metrics`](operations.md#metrics) |
@@ -129,20 +138,20 @@ wide rows, since the limit is what every bound below derives from.
 
 Named openly, with the open work that closes each:
 
-* **Rows of a prepared XA transaction on tables a view *does* read** are kept in
-  full until the transaction resolves — dropping them would cost every live view a
-  rebuild, so the keep is unconditional
-  ([`src/engine/stream.rs:1642-1645`](../src/engine/stream.rs)). One huge
-  prepared-but-unresolved XA on a hot table therefore costs its row volume in
-  engine memory. PR [#588](https://github.com/kirmorozov/lazyview/pull/588) (open)
-  adds the XA-row bound; until it lands, this is unbounded.
 * **The whole read of a view no cursor can walk** — a window-function or top-N view,
   a plan with no unit, a non-incremental plan, or a unit cursor owed to a PostgreSQL
   target — reads the view at once, so its peak is `O(view size)`
   ([`src/engine/sweep.rs:34-40`](../src/engine/sweep.rs),
-  [`src/mv.rs:1182-1207`](../src/mv.rs)). The chunked form of that read is open
-  task `02-mem-chunk-whole-read`, and PR #588 (open) adds a refusal gate that
-  defuses the peak rather than removing it.
+  [`src/mv.rs:1182-1207`](../src/mv.rs)). PR
+  [#588](https://github.com/kirmorozov/lazyview/pull/588) landed the refusal gate that
+  defuses that peak rather than removing it: each such read asks the `xa` pot for its
+  share before it starts, so the many-small case is bounded and the refused views keep
+  their debt and ask again after a backoff; when the pot has no share left, exactly one
+  read goes through alone and uncharged — the progress guarantee that a view bigger than
+  the pot can still pay what it owes
+  ([`admit_whole_read`](../src/engine/sweep.rs),
+  [`src/engine/sweep.rs:406-463`](../src/engine/sweep.rs)). The chunked form of the read
+  itself is open task `02-mem-chunk-whole-read`.
 
 Everything else above the line is bounded by a setting or a constant named with its
 file:line — and the bounds derive from the process's memory total, so a container

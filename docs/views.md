@@ -459,22 +459,42 @@ reads.
 
 Changes that arrive while a view is being built are kept, however many, and applied to the new
 table before it is swapped in; they never cause a rebuild. If the changes buffered for all views
-being built exceed about 256 MiB, lazyview stops reading the binlog until a build is applied (a
-warning; `binlog_backpressure`): every view lags meanwhile.
+being built exceed their byte budget (the build hold, derived from
+[`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); 256 MiB where nothing
+derives it), lazyview stops reading the binlog until a build is applied (a warning;
+`binlog_backpressure`): every view lags meanwhile. The changes buffered for one **behind target's**
+whole-view catch-up are a separate, smaller budget and never pause the reader: past it the largest
+attempts are dropped, the target keeps its whole-view debt and asks again at its own connect backoff
+(`lag_over_budget`, a warning naming the view and the target —
+[metrics](operations.md#metrics)).
 
 ## XA transactions
 
 Rows of an XA transaction are held back until `XA COMMIT`, including a commit from another session
 after the preparing session disconnected, and `XA COMMIT … ONE PHASE`. `XA ROLLBACK` discards
-them. Prepared but unresolved XA data never appears in a view. Its rows are kept for every table
-of the source, so a view *defined* while the transaction is prepared is fed from them at the
-commit rather than rebuilt (the rows of a table some view already reads are always kept). Only if
-one prepared transaction holds more than its XA-hold budget (256 MiB where nothing derives it from
-`LAZYVIEW_MEMORY_BUDGET_BYTES`) of rows of tables no view read are those rows dropped: a view
-reading such a table is then rebuilt online, and a warning names it and the transaction's xid.
-lazyview never saves a position
-inside an open `XA PREPARE`. If it still sees an `XA COMMIT` for a transaction prepared before the
-current run, it logs a warning and rebuilds all views.
+them. Prepared but unresolved XA data never appears in a view. Its rows are kept so that the commit
+can apply them again: the rows of the tables the views read (the transaction's own changes) and, for
+the case of a view *defined* while the transaction is prepared, the rows of tables no view reads yet.
+Everything the unresolved transactions keep — the open one plus every prepared one — shares one byte
+budget, the XA hold (derived from
+[`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); 256 MiB where nothing
+derives it, [performance](performance.md#memory-what-is-bounded-and-by-what)). Past it nothing more
+is kept at all, and the prepared transaction that has waited longest gives up what it holds once it
+is past [`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), so the kept rows cannot
+pass the memory the process was given however long a session keeps a transaction prepared. What the
+given-up rows cost depends on who needed them: a view that already read the table takes **one
+whole-view refresh** at the commit — a refresh, never a rebuild of the view's table — and only a
+version that was still being built when the rows went up pays a rebuild, which is the shape of a view
+*defined* while the transaction was prepared: its build read the source without them. A warning names
+the table and the transaction's xid where the rows were refused, and
+`lazyview_xa_rows_dropped_total` with `lazyview_xa_txn_shed_total` count what the bound gave up
+([metrics](operations.md#metrics)). Reading the binlog is **never** paused for a prepared transaction:
+with no room left the rows simply are not kept, so `binlog_backpressure` says nothing about this
+bound. The saved position does keep waiting for an unresolved prepared transaction (lazyview never
+saves a position inside an open `XA PREPARE`), so a restart before the refresh lands re-reads the
+transaction and its rows are applied as the transaction's own; one prepared for over an hour stops
+holding the position back and logs that. If it still sees an `XA COMMIT` for a transaction prepared
+before the current run, it logs a warning and rebuilds all views.
 
 ## Chained views
 
