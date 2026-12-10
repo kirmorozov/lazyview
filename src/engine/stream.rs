@@ -3367,9 +3367,11 @@ pub(super) mod tests {
     ///
     /// Red on `7d1ad13`, where the ask was a pass over the whole prepared map — `all(...)` to answer
     /// the "nobody is old enough" conjunct, a second pass to name the victim. Measured there with
-    /// `tmp/lv-worker-mem-xa-bound-r8-red.sh` (the body swapped back, nothing else moved): 11 per
-    /// event at the small set and 1 001 at the large one, i.e. ONE ROWS EVENT PAID FOR EVERY
-    /// UNRESOLVED TRANSACTION of the run. Green now at ONE prepared transaction per event at all
+    /// `tmp/lv-worker-mem-xa-bound-r8-red.sh` (that body swapped back into `XaPending::aged_victim`,
+    /// nothing else moved, `tmp/out/lv-worker-mem-xa-bound/r8-red/red-lib.log`): ONE rows event
+    /// looked at **10** prepared transactions at the small set and **1 000** at the large one when
+    /// nobody was old enough, and **16** / **1 396** when somebody was — one event paying for every
+    /// unresolved transaction of the run. Green now at **ONE** prepared transaction per event at all
     /// four, because the age order is kept where its entries come and go instead of being recomputed
     /// per event.
     #[test]
