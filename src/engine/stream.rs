@@ -3360,59 +3360,85 @@ pub(super) mod tests {
     /// question the keep gate asks at a full pot, per rows event, costs the same at 10 unresolved
     /// prepared transactions as at 1000. The state is the one the finding named: the pot is at its
     /// budget (which is what makes `Engine::xa_keep_rows` reach the shed at all), the transaction
-    /// being read is still reading, and NOBODY is old enough — so nothing is ever given up and every
-    /// event asks again. Red on `7d1ad13`: there the ask was two passes over the whole prepared set
-    /// per event (one to answer "nobody is old enough", one to name a victim that was never there),
-    /// so the count read 20 per event at the first size and 2000 at the second; green after, at ONE
-    /// prepared transaction per event at both, because the age order is kept where its entries come
-    /// and go instead of being recomputed per event.
+    /// being read is still reading, and the rows events keep coming. BOTH answers the ask can give
+    /// are measured at both sizes, because both were paid per event on the path that reads a busy
+    /// table: nobody is old enough (nothing is ever given up, so every event asks again) and somebody
+    /// is (the gate gives it up, and the next event asks again).
+    ///
+    /// Red on `7d1ad13`, where the ask was a pass over the whole prepared map — `all(...)` to answer
+    /// the "nobody is old enough" conjunct, a second pass to name the victim. Measured there with
+    /// `tmp/lv-worker-mem-xa-bound-r8-red.sh` (the body swapped back, nothing else moved): 11 per
+    /// event at the small set and 1 001 at the large one, i.e. ONE ROWS EVENT PAID FOR EVERY
+    /// UNRESOLVED TRANSACTION of the run. Green now at ONE prepared transaction per event at all
+    /// four, because the age order is kept where its entries come and go instead of being recomputed
+    /// per event.
     #[test]
     fn the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds() {
         const EVENTS: u64 = 50;
         const WAIT: Duration = Duration::from_secs(60);
-        let mut per_ask = Vec::new();
-        for size in [10usize, 1000] {
-            // `size` unresolved prepared transactions, each keeping row images, none of them past
-            // the deadline. Their `prepared_at`s are distinct (one microsecond apart) so the order
-            // the record keeps is the one the ask reads, and every one of them is young: the ask has
-            // to consult the oldest and answer `nobody`, which is the case that used to walk.
-            let base = Instant::now();
-            let mut pending = XaPending::default();
-            for i in 0..size {
-                pending.insert(
-                    format!("branch-{i}"),
-                    prepared_holding(4, base + Duration::from_micros(i as u64)),
-                );
+        let mut asks = Vec::new();
+        for (shape, aged) in [
+            ("nobody is old enough", false),
+            ("the oldest one is past its deadline", true),
+        ] {
+            for size in [10usize, 1000] {
+                // `size` unresolved prepared transactions, each keeping row images, every one of them
+                // prepared in the PAST of the clock the ask is given (10 µs apart, oldest first): a
+                // fixture prepared *after* `now` would measure `checked_duration_since` answering
+                // `None`, which is the clock, not the age order. `aged` puts the oldest past its
+                // deadline; the rest stay inside it.
+                let now = Instant::now();
+                let mut pending = XaPending::default();
+                for i in 0..size {
+                    let at = now - Duration::from_micros(((size - i) * 10) as u64);
+                    let at = if aged && i == 0 { now - WAIT * 2 } else { at };
+                    pending.insert(format!("branch-{i}"), prepared_holding(4, at));
+                }
+                assert!(!pending.is_empty());
+                crate::metrics::work::take_prepared_asks();
+                for event in 0..EVENTS {
+                    let victim = pending.aged_victim(now, WAIT);
+                    if aged {
+                        assert_eq!(
+                            victim.map(|(_, x)| x),
+                            Some("branch-0"),
+                            "event {event}: the oldest prepared transaction that keeps rows and is \
+                             past the deadline is the one to give up, and every event of this shape \
+                             has one (nothing is shed here: this counts the ASK, and the giving-up \
+                             is `the_age_order_agrees_with_the_walk_it_replaced`)"
+                        );
+                    } else {
+                        assert!(
+                            victim.is_none(),
+                            "event {event} of the transaction being read found someone old enough \
+                             in a set of {size} transactions all prepared inside the deadline: the \
+                             fixture would be measuring a shed instead of the ask that finds nobody"
+                        );
+                    }
+                }
+                let counted = crate::metrics::work::take_prepared_asks();
+                asks.push((
+                    format!("{shape}, {size} unresolved prepared transactions"),
+                    counted,
+                ));
             }
-            assert!(!pending.is_empty());
-            crate::metrics::work::take_prepared_asks();
-            for event in 0..EVENTS {
-                assert!(
-                    pending.aged_victim(base, WAIT).is_none(),
-                    "event {event} of the transaction being read found someone old enough in a \
-                     set of {size} transactions prepared this instant: the fixture would be \
-                     measuring a shed instead of the ask that finds none"
-                );
-            }
-            let seen = crate::metrics::work::take_prepared_asks();
-            assert_eq!(
-                seen,
-                EVENTS,
-                "{size} unresolved prepared transactions: {EVENTS} asks of the keep gate looked at \
-                 {seen} prepared transactions. The ask reads the age order's ONE oldest entry and \
-                 compares its age, so it costs one look per rows event whatever the set holds; a \
-                 pass over the set moves this number with the set's size, and that is the per-event \
-                 work the owner's rule forbids (the #311 shape: work bounded by pending work). \
-                 See `the_age_order_agrees_with_the_walk_it_replaced` for what the same ask must \
-                 ANSWER."
-            );
-            per_ask.push(seen / EVENTS);
         }
-        assert_eq!(
-            per_ask[0], per_ask[1],
-            "the per-event ask grew with the number of unresolved prepared transactions \
-             ({per_ask:?}): what one rows event pays cannot depend on how much other work is \
-             unresolved"
+        // ONE assertion for all four measurements, so a red run names what the ask cost at every
+        // size in one message instead of stopping at the first.
+        let read: Vec<String> = asks
+            .iter()
+            .map(|(what, n)| format!("{what}: {EVENTS} asks looked at {n}"))
+            .collect();
+        let per_event: Vec<String> = asks.iter().map(|(_, n)| (n / EVENTS).to_string()).collect();
+        assert!(
+            asks.iter().all(|(_, n)| *n == EVENTS),
+            "the keep gate's ask is one comparison against the age order's ONE oldest entry, so one \
+             rows event must look at ONE prepared transaction whatever the prepared set holds; it \
+             looked at {per_event:?} per event ({}). A pass over the set moves this number with the \
+             set's size, and that is the per-event work the owner's rule forbids — the #311 shape: \
+             work bounded by pending work rather than by a plan-time or config bound. See \
+             `the_age_order_agrees_with_the_walk_it_replaced` for what the same ask must ANSWER.",
+            read.join("; ")
         );
     }
 
