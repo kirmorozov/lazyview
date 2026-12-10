@@ -414,6 +414,7 @@ pub(super) mod tests {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            whole_refusals: 0,
             replan_after: false,
             rebuild_asked: None,
             rebuild_served: 0,

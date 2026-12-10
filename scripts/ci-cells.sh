@@ -153,6 +153,12 @@ tests/indexes.rs                         base lts slow pg
 # tier boots, so the route is the one tests/indexes.rs uses -- the cheap tier cells plus the pgall job
 # that runs them. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/tls_harness.rs                     base lts slow pgall
+# tests/xa.rs (the XA rows bound, review R-01) holds one test whose subject is a PostgreSQL TARGET, so
+# its rule selects the pg job exactly the way tests/indexes.rs two lines above does -- the LEGS line
+# below hands that test to integration-pg and the cells --skip it, and rule 2 of the self-test fails a
+# rule narrowed back to `base lts slow`: a change to this suite would then stop running the leg, while
+# the cells stay green (the #588 shard-D class, run 47557707367, seen from the other side).
+tests/xa.rs                              base lts slow pg
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -319,6 +325,22 @@ src/lib.rs                               base lts
 # also catches the file's one remaining skip path: the control case on a server that turns out not to
 # require TLS). One more gate sits under the servers themselves: the job's skip guard, red on any SKIP
 # line in any log.
+# tests/xa.rs (the XA rows bound of review R-01, PR #588) is that shape again on the PostgreSQL TARGET
+# side: xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read measures what the bound costs
+# a view whose target is PostgreSQL -- the whole view in ONE read, because the unit cursors refuse that
+# family (src/engine/sweep.rs) -- so it needs a PostgreSQL server next to its MySQL source. A group cell
+# has none (LAZYVIEW_TEST_PG_DSNS unset), so there tests/common/pg.rs servers_or_skip can only print a
+# SKIP, and the job-ending skip guard of #285 turns a SKIP in a job that holds the test into a red with no
+# allowlist: run 47557707367 lost "integration (latest-lts group, shard D)" and "integration
+# (supervisor-off group, shard D, supervisor off)" exactly that way, while every local run had the test
+# for real. So it is a leg of `pg`: the cells lose it to --skips by the rule above (neither shard-D leg is
+# given it any more) and integration-pg runs it for real in its step "XA rows shed on a PostgreSQL target"
+# -- mysql84 next to pg16 on the full tier, next to pg19 on the fast tier, the pair its precedent uses
+# (the indexes PostgreSQL leg, ci.yml step "indexes (postgres target)", with the require-by-name gate of
+# the #521 TLS leg). `pg` and not `pgall`: the step runs in BOTH tiers of that one job, and integration-
+# pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
+# this suite. LAZYVIEW_TEST_STRICT=xa_ plus REQUIRE_PG=1 make a skip of this test a failure there, so the
+# number the finding rests on (that read count does not grow with the view) is proven in CI, not assumed.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -362,6 +384,7 @@ tls_harness         harness_pg_tls_                                 pgall
 tls_harness         harness_mysql_                                  pgall
 tls_harness         common::                                        none tests/common unit tests, compiled into this suite too: the cells run them in the other binaries, and this step names only the six harness cases
 tls_harness         *                                               -
+xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
@@ -677,7 +700,7 @@ explain() {
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\`: the nightly's and a manual run's, never a pull request's (rule 6)"
-  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) on the same pair"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) and the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
