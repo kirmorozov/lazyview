@@ -4422,6 +4422,843 @@ async fn case_rekey_kept(eng: &mut Engine, sc: &mut Conn) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// #652 r5 (guard R4, findings 1 and 2): a view that declares TWO UNIQUEs, and the value shapes the
+// order plan does not order.
+//
+// `order::plan` walks `layout.declared_unique` as a LIST (`for (s, u) in sets.iter().enumerate()`,
+// order.rs:115, 121, 166), one frees/takes map per index, and `describe` names every index a cycle's
+// edges span (order.rs:447). Every earlier case of this suite declared ONE index per view, so the
+// two things only a list produces were untested at the level of a real server: a value handed to a
+// row that the OTHER index puts in a later group, and a cycle no single index contains — each index
+// alone orders the same writes in place, so only their union has no order.
+//
+// And every UNIQUE those cases declared sat on a NOT NULL text column, so the two branches that
+// decide what the plan does NOT order met no real move on a server: `order::value`'s
+// `Datum::Null => None` (a NULL never conflicts in a unique index, order.rs:601) and `order::fold`'
+// "folds only `Datum::Bytes`" (a non-text UNIQUE column's value is compared as it is, order.rs:613).
+// The WHERE of a keyless move depends on the same shapes: `exact_conj` (mv.rs:792) binds a NULL
+// component as `(col) IS NULL` and a JSON one as `(col) <=> CAST(? AS JSON)`, and PostgreSQL's
+// `filter_bind` (postgres.rs:209) binds the same key as `IS NULL`.
+//
+// The corpus therefore carries a NULLable `sku` (both arms above and the keyless move whose old row
+// is NULL in the unique column) and a `ts TIMESTAMP(6)` plus a `doc JSON` (the non-text `fold` and
+// `value` arms, and the JSON/NULL components of one move's WHERE). MySQL refuses to index JSON at
+// all (3152) and PostgreSQL's `jsonb` has no b-tree operator class (postgres.rs:791), so the
+// non-text UNIQUE sits on the TIMESTAMP and the JSON column is what a move's WHERE compares.
+// The hour-widening arm of `exact_conj`'s TIMESTAMP branch belongs to a layout read without epochs
+// (`epoch_prefix`, dialect/mysql.rs:683, gives every known-expression TIMESTAMP column of an
+// incremental view its epoch companion, so a keyless move of one compares it as an instant); that
+// arm is the unit case at mv.rs:4506 and its PostgreSQL twin.
+//
+// No source table carries a UNIQUE of its own: a person's own unique key would make the source
+// refuse the very exchange the case writes in its one transaction, while every FINAL state here
+// satisfies both of the view's declarations — which is what makes a retired index a lazyview bug
+// and not a data bug (owner 2026-12-01).
+// ---------------------------------------------------------------------------------------------
+
+/// #652 r5's corpus: five parents, reached one row each by a keyed LEFT JOIN (`addr_id` -> `addrs`,
+/// which makes the row key `(p.id, a.id)`: every parent has a matching address, so no row key holds
+/// a NULL and every changed row is an upsert in place) and by a keyless one (`children`, reached
+/// through the unit, which leaves the view's rows without a row key). `sku` is NULL in parents 4 and
+/// 5, `doc` is NULL in parents 3 and 5, and the six `ts` instants are distinct.
+const TW: &[&str] = &[
+    "CREATE TABLE parents (id INT PRIMARY KEY, code VARCHAR(16) NOT NULL, part INT NOT NULL, \
+     sku VARCHAR(16) NULL, ts TIMESTAMP(6) NULL DEFAULT NULL, doc JSON, addr_id INT NOT NULL)",
+    "CREATE TABLE addrs (id INT PRIMARY KEY, city VARCHAR(16) NOT NULL)",
+    "CREATE TABLE children (id INT PRIMARY KEY, parent_id INT NOT NULL, note VARCHAR(16) NOT \
+     NULL, KEY (parent_id))",
+    "INSERT INTO addrs VALUES (1,'a1'),(2,'a2')",
+    "INSERT INTO parents VALUES \
+     (1,'c1',1,'s1','2026-03-01 10:00:00.000000','{\"a\": 1}',1), \
+     (2,'c2',2,'s2','2026-03-01 11:00:00.000000','{\"b\": 2}',1), \
+     (3,'c3',3,'s3','2026-03-02 09:00:00.000000',NULL,2), \
+     (4,'c4',4,NULL,'2026-03-03 08:00:00.000000','{\"c\": 3}',2), \
+     (5,'c5',5,NULL,'2026-03-04 07:00:00.000000',NULL,1)",
+    "INSERT INTO children VALUES (10,1,'n10'),(20,2,'n20')",
+];
+
+/// The keyed shape: every changed parent is an upsert of its own row, so the writes the plan orders
+/// are the rows of one multi-row statement (which both families check row by row).
+const CASE_TWO_KEYED: Case = Case {
+    id: "E12-two",
+    tag: "idx_e12_two",
+    ddl: TW,
+    view: "parent_sku",
+    select: "SELECT p.id AS id, p.code AS code, p.part AS part, p.sku AS sku, a.city AS j \
+             FROM parents p LEFT JOIN addrs a ON a.id = p.addr_id",
+    decls: &[
+        "CREATE UNIQUE INDEX u_code_part ON parent_sku (code, part)",
+        "CREATE UNIQUE INDEX u_sku ON parent_sku (sku)",
+    ],
+    declared: &[
+        unique("u_code_part", &["code", "part"]),
+        unique("u_sku", &["sku"]),
+    ],
+    err: &[],
+    pg: true,
+};
+
+/// The keyless shape (`pair_moves`' home): the children are reached through the unit, so a changed
+/// unit is a multiset — its new row values in, its surplus old ones after them — and a row that goes
+/// while a new row of the same unit comes is one `UPDATE` of the old row in place.
+const CASE_TWO_GRID: Case = Case {
+    id: "E12-twog",
+    tag: "idx_e12_twog",
+    ddl: TW,
+    view: "parent_notes",
+    select: "SELECT p.id AS id, p.code AS code, p.part AS part, p.sku AS sku, c.note AS j \
+             FROM parents p LEFT JOIN children c ON c.parent_id = p.id",
+    decls: &[
+        "CREATE UNIQUE INDEX u_code ON parent_notes (code)",
+        "CREATE UNIQUE INDEX u_sku ON parent_notes (sku)",
+    ],
+    declared: &[unique("u_code", &["code"]), unique("u_sku", &["sku"])],
+    err: &[],
+    pg: true,
+};
+
+/// The same keyless view with the NULLable `u_sku` ALONE declared: the case for `value`'s NULL arm
+/// and for the keyless move whose old row is NULL in the unique column.
+const CASE_NULL_GRID: Case = Case {
+    id: "E12-null",
+    tag: "idx_e12_null",
+    ddl: TW,
+    view: "parent_notes",
+    select: CASE_TWO_GRID.select,
+    decls: &["CREATE UNIQUE INDEX u_sku ON parent_notes (sku)"],
+    declared: &[unique("u_sku", &["sku"])],
+    err: &[],
+    pg: true,
+};
+
+/// The non-text UNIQUE: `u_ts` over the TIMESTAMP column, with the JSON and the NULLable column
+/// beside it in the same keyless rows.
+const CASE_TS_GRID: Case = Case {
+    id: "E12-ts",
+    tag: "idx_e12_ts",
+    ddl: TW,
+    view: "parent_ts",
+    select: "SELECT p.id AS id, p.code AS code, p.ts AS ts, p.sku AS sku, p.doc AS doc, \
+             c.note AS j FROM parents p LEFT JOIN children c ON c.parent_id = p.id",
+    decls: &["CREATE UNIQUE INDEX u_ts ON parent_ts (ts)"],
+    declared: &[unique("u_ts", &["ts"])],
+    err: &[],
+    pg: true,
+};
+
+/// The keyed view again under a tag of its own: the cycle leg retires the declaration the server
+/// refused, so it needs a table no other case shares.
+const CASE_TWO_CYCLE: Case = Case {
+    id: "E12-twox",
+    tag: "idx_e12_twox",
+    ddl: TW,
+    view: "parent_sku",
+    select: CASE_TWO_KEYED.select,
+    decls: CASE_TWO_KEYED.decls,
+    declared: CASE_TWO_KEYED.declared,
+    err: &[],
+    pg: true,
+};
+
+/// The three reads of one r5 case's rows — the source's own SELECT, the view's on the MySQL family,
+/// and the view's on PostgreSQL — every column as text so the three agree byte for byte and the
+/// comparison says what the flush wrote and nothing else. `{schema}` is the case's PostgreSQL
+/// schema; a TIMESTAMP is read through `+00:00` on both families (the engine writes its rows under
+/// `UTC_SESSION`, so an instant is the same instant on both sides of the session's own zone) and a
+/// JSON value as the canonical text the engine writes it in.
+struct Read {
+    src: &'static str,
+    mf: &'static str,
+    pg: &'static str,
+    cols: usize,
+}
+
+/// The keyed view's reads: `(id, code, part, sku, j)` with the address's city.
+const READ_KEYED: Read = Read {
+    src: "SELECT p.id, p.code, p.part, p.sku, a.city FROM parents p \
+          LEFT JOIN addrs a ON a.id = p.addr_id ORDER BY p.id",
+    mf: "SELECT id, code, part, sku, j FROM parent_sku ORDER BY id",
+    pg: "SELECT id::text, code::text, part::text, sku::text, j::text \
+         FROM \"{schema}\".parent_sku ORDER BY id",
+    cols: 5,
+};
+
+/// The keyless view's reads: the same columns, the child's `note` in place of the city.
+const READ_GRID: Read = Read {
+    src: "SELECT p.id, p.code, p.part, p.sku, c.note FROM parents p \
+          LEFT JOIN children c ON c.parent_id = p.id ORDER BY p.id",
+    mf: "SELECT id, code, part, sku, j FROM parent_notes ORDER BY id",
+    pg: "SELECT id::text, code::text, part::text, sku::text, j::text \
+         FROM \"{schema}\".parent_notes ORDER BY id",
+    cols: 5,
+};
+
+/// `parent_ts`'s reads: `ts` in one fixed layout on both families (`%f` is MySQL's six fractional
+/// digits, `US` PostgreSQL's) and `doc` as text.
+const READ_TS: Read = Read {
+    src: "SELECT p.id, p.code, \
+          DATE_FORMAT(CONVERT_TZ(p.ts, @@SESSION.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s.%f'), \
+          p.sku, CAST(p.doc AS CHAR), c.note FROM parents p LEFT JOIN children c \
+          ON c.parent_id = p.id ORDER BY p.id",
+    mf: "SELECT id, code, \
+         DATE_FORMAT(CONVERT_TZ(ts, @@SESSION.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s.%f'), \
+         sku, CAST(doc AS CHAR), j FROM parent_ts ORDER BY id",
+    pg: "SELECT id::text, code::text, \
+         to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), sku, doc::text, j::text \
+         FROM \"{schema}\".parent_ts ORDER BY id",
+    cols: 6,
+};
+
+/// Waits (bounded, 50 ms polls) until the view holds exactly the source's rows. Every caller writes
+/// and then stops, so this compares at convergence — the only comparison that proves anything.
+async fn conv(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    what: &str,
+    pg: Option<(&Client, &str)>,
+    r: &Read,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        eng.check_alive()?;
+        let want = rows(c, r.src).await?;
+        let got = match pg {
+            None => rows(c, r.mf).await?,
+            Some((client, schema)) => {
+                let sql = r.pg.replace("{schema}", schema);
+                client
+                    .query(&sql, &[])
+                    .await?
+                    .iter()
+                    .map(|row| {
+                        (0..r.cols)
+                            .map(|i| row.get::<_, Option<String>>(i))
+                            .collect::<Vec<Option<String>>>()
+                    })
+                    .collect::<Vec<Vec<Option<String>>>>()
+            }
+        };
+        if got == want {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c) after {what}: the view never reached the source's rows (a flush must never \
+             stall on a declared index, and no row may take another's place through one): view \
+             {got:?}, source {want:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A case's start: `ready`, every declared UNIQUE of the case built, and the table's engine keys
+/// proving the shape the case is written for (`_lv_row` on the keyed view only).
+async fn two_setup(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    case: &Case,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+    keyed: bool,
+) -> Result<()> {
+    settle(eng, sc, case.id, case.view, target, "ready", t_ready()).await?;
+    for d in case.declared {
+        idx_built(eng, sc, case.id, pg, case.view, d.name).await?;
+    }
+    let all = match pg {
+        None => myf_idx(sc, case.view).await?,
+        Some((client, schema)) => pg_idx(client, schema, case.view).await?,
+    };
+    let has_row_key = all.iter().any(|(n, ..)| n.ends_with("lv_row"));
+    ensure!(
+        has_row_key == keyed,
+        "{} (a): the view was meant to be {} and its table carries {:?}",
+        case.id,
+        if keyed { "keyed" } else { "keyless" },
+        all.iter().map(|(n, ..)| n).collect::<Vec<_>>(),
+    );
+    Ok(())
+}
+
+/// #652 r5 (c) after a step whose every state satisfies the declarations: EVERY declared UNIQUE of
+/// the case is still on the table — an order that let a row take a value another row still held
+/// would have been refused, and the refusal retires the index for good.
+async fn all_kept(
+    sc: &mut Conn,
+    case: &Case,
+    pg: Option<(&Client, &str)>,
+    target: &str,
+    what: &str,
+) -> Result<()> {
+    for d in case.declared {
+        idx_kept(sc, case.id, pg, case.view, target, d.name, what).await?;
+    }
+    Ok(())
+}
+
+/// #652 r5 at the end of a kept case: nothing recorded, no ERROR line for any declaration, nothing
+/// rebuilt.
+async fn all_quiet(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    case: &Case,
+    target: &str,
+    snap: &lazyview::Snapshot,
+) -> Result<()> {
+    for d in case.declared {
+        idx_kept_quietly(eng, sc, case.id, case.view, target, d.name, snap).await?;
+    }
+    Ok(())
+}
+
+/// One r5 leg: the case, the shape its table must carry (`_lv_row` on it for the keyed view, not
+/// for the keyless one), and the three reads that compare its rows on the source and on both target
+/// families.
+#[derive(Clone, Copy)]
+struct Leg {
+    case: &'static Case,
+    keyed: bool,
+    read: &'static Read,
+}
+
+/// Runs one case's steps on one target: (a) the view with its declarations built and the shape the
+/// case is written for, (b) one source transaction per step, (c) at every convergence the view is
+/// the source and the indexes are kept, and in the end nothing was recorded, logged or rebuilt.
+async fn steps_kept(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    leg: &Leg,
+    steps: Steps,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+) -> Result<()> {
+    let (case, read) = (leg.case, leg.read);
+    two_setup(eng, sc, case, target, pg, leg.keyed).await?;
+    conv(eng, sc, case.id, "the corpus", pg, read).await?;
+    let snap = eng.snapshot();
+    for &(what, sqls) in steps {
+        for sql in sqls {
+            exec(sc, sql).await?;
+        }
+        conv(eng, sc, case.id, what, pg, read)
+            .await
+            .with_context(|| format!("{} (b) {what}", case.id))?;
+        all_kept(sc, case, pg, target, what).await?;
+    }
+    all_quiet(eng, sc, case, target, &snap).await
+}
+
+/// #652 r5 (guard R4 finding 1) — a view that declares TWO UNIQUEs, keyed: the edges of both are
+/// satisfied by one order, and neither index alone needs the order the merged plan gives. `edge · MYF · PG`
+/// (a) `u_code_part (code, part)` and `u_sku (sku)` declared on `parent_sku` (the keyed shape:
+///     `_lv_row` on its table, every changed parent an upsert of its own row), corpus `TW`;
+/// (b) two steps, each ONE source transaction:
+///     - row 1 takes `('c3', 3)` from row 3 and row 2 takes `'s3'` from row 3 (row 3 gives both up
+///       in the same transaction) while row 4 takes `'s1'` from row 1: `u_code_part` alone puts row
+///       1 in a later group (3 hands to 1, after the statement's own row-key order), `u_sku` alone
+///       puts row 2 in one (3 hands to 2), and the 1 -> 4 hand-off runs in place inside the one
+///       statement, whose rows the server checks against the UNIQUE one after the other;
+///     - row 1 hands `('c3', 3)` to row 4 — in place, 1 sorts first, so `u_code_part` alone needs
+///       no later group at all — while row 2 takes `'s1'` from row 4, after that order: that edge
+///       is `u_sku`'s alone, and it is what makes the plan write row 2 in a group of its own;
+/// (c) at every convergence the view is the source and BOTH indexes are still on the table; nothing
+///     is recorded, no ERROR is logged, nothing is rebuilt. RED before #650: both steps wrote their
+///     upserts in key order in one statement, so the row that took a value was written while the row
+///     that freed it still held it — step 1 is refused on `u_code_part` and step 2 on `u_sku`, and
+///     the first 1062/23505 retired the index it named.
+#[test]
+fn idx_unique_two_declared_keyed_moves_keep_both() {
+    scenario(
+        "idx_unique_two_declared_keyed_moves_keep_both",
+        |ctx| async move {
+            let steps: Steps = &[
+                (
+                    "one index orders a row in place, the second forces a later group",
+                    &[
+                        "START TRANSACTION",
+                        "UPDATE parents SET code = 'c3', part = 3, sku = 'n1' WHERE id = 1",
+                        "UPDATE parents SET code = 'c2b', part = 2, sku = 's3' WHERE id = 2",
+                        "UPDATE parents SET code = 'x3', part = 9, sku = NULL WHERE id = 3",
+                        "UPDATE parents SET sku = 's1' WHERE id = 4",
+                        "COMMIT",
+                    ],
+                ),
+                (
+                    "a hand-off in place on one index and a later group on the other",
+                    &[
+                        "START TRANSACTION",
+                        "UPDATE parents SET code = 'q1', part = 1 WHERE id = 1",
+                        "UPDATE parents SET code = 'c2c', part = 2, sku = 's1' WHERE id = 2",
+                        "UPDATE parents SET code = 'c3', part = 3, sku = 'k4' WHERE id = 4",
+                        "COMMIT",
+                    ],
+                ),
+            ];
+            let leg = Leg {
+                case: &CASE_TWO_KEYED,
+                keyed: true,
+                read: &READ_KEYED,
+            };
+            let (_db, mut eng, mut sc) = open(
+                &ctx,
+                CASE_TWO_KEYED.tag,
+                TW,
+                &spec_of(&CASE_TWO_KEYED, None),
+                &[],
+            )
+            .await?;
+            steps_kept(&mut eng, &mut sc, &leg, steps, "source", None).await?;
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                &CASE_TWO_KEYED,
+                Some("pg"),
+                &[],
+                move |client, schema, mut eng, mut sc| async move {
+                    let pg = Some((&client, schema.as_str()));
+                    steps_kept(&mut eng, &mut sc, &leg, steps, "pg", pg).await?;
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
+/// #652 r5 (guard R4 finding 1) — the same two declarations over the KEYLESS view, where a row that
+/// goes and a new row of its unit that comes become ONE move in place (`pair_moves`), including the
+/// leftovers its value test does not pair. `edge · MYF · PG`
+/// (a) `u_code (code)` and `u_sku (sku)` on `parent_notes` (no `_lv_row`: the children are reached
+///     through the unit); (b) two steps, each ONE source transaction:
+///     - parent 2's joined child changes AND parent 2 takes `'c4'` from parent 4 and `'s3'` from
+///       parent 3, which give both up: parent 2's row is ONE `UPDATE`, and both indexes put it in a
+///       later group because the units that free its values sort after it;
+///     - parent 1 gives up `'s1'` and parent 2 takes it while both rows change: the plan keeps the
+///       two moves in the one group, in the unit order, so the free precedes the take inside the one
+///       statement (no later group: the order the plan needed is the one it already had);
+/// (c) as the keyed case: the view is the source at every convergence, both indexes are kept,
+///     nothing is recorded, logged or rebuilt. RED before #650: #399 writes a changed unit's new
+///     rows before its old ones go, so a new row carried a `code` or a `sku` another unit's old row
+///     still held, and the refusal retired the index it named.
+#[test]
+fn idx_unique_two_declared_keyless_moves_keep_both() {
+    scenario(
+        "idx_unique_two_declared_keyless_moves_keep_both",
+        |ctx| async move {
+            let steps: Steps = &[
+                (
+                    "one move taking a value from a later unit on both indexes",
+                    &[
+                        "START TRANSACTION",
+                        "UPDATE children SET note = 'n21' WHERE id = 20",
+                        "UPDATE parents SET code = 'c4', sku = 's3' WHERE id = 2",
+                        "UPDATE parents SET code = 'q4' WHERE id = 4",
+                        "UPDATE parents SET sku = 'w3' WHERE id = 3",
+                        "COMMIT",
+                    ],
+                ),
+                (
+                    "two moves ordered in place by the unit order",
+                    &[
+                        "START TRANSACTION",
+                        "UPDATE children SET note = 'n22' WHERE id = 10",
+                        "UPDATE parents SET sku = 't1' WHERE id = 1",
+                        "UPDATE parents SET sku = 's1' WHERE id = 2",
+                        "COMMIT",
+                    ],
+                ),
+            ];
+            let leg = Leg {
+                case: &CASE_TWO_GRID,
+                keyed: false,
+                read: &READ_GRID,
+            };
+            let (_db, mut eng, mut sc) = open(
+                &ctx,
+                CASE_TWO_GRID.tag,
+                TW,
+                &spec_of(&CASE_TWO_GRID, None),
+                &[],
+            )
+            .await?;
+            steps_kept(&mut eng, &mut sc, &leg, steps, "source", None).await?;
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                &CASE_TWO_GRID,
+                Some("pg"),
+                &[],
+                move |client, schema, mut eng, mut sc| async move {
+                    let pg = Some((&client, schema.as_str()));
+                    steps_kept(&mut eng, &mut sc, &leg, steps, "pg", pg).await?;
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
+/// #652 r5 (guard R4 finding 1) — the cross-index cycle: TWO UNIQUEs whose writes every SINGLE index
+/// orders in place, and which only their LIST puts in a cycle. `edge · MYF · PG`
+/// (a) `u_code_part (code, part)` and `u_sku (sku)` on `parent_sku`, corpus `TW`; (b) ONE source
+/// transaction: row 1 takes `('c3', 3)` from row 3 and row 3 takes `'s1'` from row 1. Over
+/// `(code, part)` alone the two writes need one edge, 3 before 1; over `(sku)` alone they need the
+/// other, 1 before 3; no single declaration contains a cycle, and `u_sku`'s edge is what closes one
+/// in the union — so `describe` names both indexes for it;
+/// (c) the one order the plan writes is refused (1062 / 23505), so the exchange is recorded once
+/// with an ERROR line and the refused index is dropped; the text names BOTH declarations, since it
+/// is their union that has no order; the index the server did not name stays on the table with no
+/// record and no ERROR of its own; the view reaches the source's rows exactly (a refusal costs a
+/// write, it never takes a row over another through a UNIQUE) and nothing is rebuilt;
+/// (d) afterwards a hand-off across both indexes still applies, with no new record: whatever
+/// survived still orders its own writes.
+#[test]
+fn idx_unique_two_declared_cycle_names_both_declarations() {
+    scenario(
+        "idx_unique_two_declared_cycle_names_both_declarations",
+        |ctx| async move {
+            let case = &CASE_TWO_CYCLE;
+            let id = case.id;
+            let read: &'static Read = &READ_KEYED;
+            let cycle: &[&str] = &[
+                "START TRANSACTION",
+                "UPDATE parents SET code = 'c3', part = 3, sku = 'k1' WHERE id = 1",
+                "UPDATE parents SET code = 'y3', part = 8, sku = 's1' WHERE id = 3",
+                "COMMIT",
+            ];
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, TW, &spec_of(case, None), &[]).await?;
+            two_setup(&mut eng, &mut sc, case, "source", None, true).await?;
+            conv(&mut eng, &mut sc, id, "the corpus", None, read).await?;
+            let snap = eng.snapshot();
+            for sql in cycle {
+                exec(&mut sc, sql).await?;
+            }
+            // (c) no order of autocommit writes applies, so the flush ends as a recorded failure. The
+            // record comes first (the batch cannot land until the refused declaration is off the
+            // table) and then the view is the source: the refusal cost a write, it took no row over
+            // another through a UNIQUE.
+            let rec = expect_recorded(
+                &mut eng,
+                &mut sc,
+                id,
+                case.view,
+                "source",
+                &[],
+                &["without a transaction"],
+            )
+            .await?;
+            conv(&mut eng, &mut sc, id, "the cross-index cycle", None, read).await?;
+            let got = idx_names(&mut sc, None, case.view).await?;
+            let has = |n: &str| got.iter().any(|g| g.ends_with(n));
+            ensure!(
+                ["u_code_part", "u_sku"].iter().any(|n| !has(n)),
+                "{id} (c): a cycle no single declaration contains must retire the index the server \
+                 refused; the table still carries {got:?}"
+            );
+            // The union of the two declarations is what has no order, so the text names both.
+            for f in &rec {
+                for n in ["u_code_part", "u_sku"] {
+                    ensure!(
+                        f.reason.contains(&format!("`{n}`")),
+                        "{id} (c): the failure of `{}` must name BOTH declarations (the cycle \
+                         exists only in their union); its reason is {:?}",
+                        f.index,
+                        f.reason,
+                    );
+                }
+                ensure!(
+                    !has(&f.index),
+                    "{id} (c): `{}` was refused and recorded, so it is off the table; {got:?}",
+                    f.index,
+                );
+            }
+            for n in ["u_code_part", "u_sku"] {
+                if has(n) {
+                    // The survivor: never refused, so never recorded and never said.
+                    ensure!(
+                        rec.iter().all(|f| f.index != n),
+                        "{id} (c): `{n}` is still on the table but is in the record {rec:?}"
+                    );
+                    let lines = failed_error_lines(&eng.log_path, n)?;
+                    ensure!(
+                        lines == 0,
+                        "{id} (c): `{n}` was not the index the server refused, yet its retirement \
+                         is said {lines} time(s) in the engine log"
+                    );
+                }
+            }
+            let d = eng.snapshot().since(&snap);
+            ensure!(
+                d.full_rebuilds == 0,
+                "{id} (c): the cycle rebuilt the view ({})",
+                d.full_rebuilds
+            );
+            // (d) a hand-off across both indexes still applies afterwards: what survived still
+            // orders its writes, and no new failure is recorded.
+            let before = rec.len();
+            for sql in [
+                "START TRANSACTION",
+                "UPDATE parents SET sku = 'm1' WHERE id = 1",
+                "UPDATE parents SET code = 'c4b', part = 6, sku = 'k1' WHERE id = 4",
+                "COMMIT",
+            ] {
+                exec(&mut sc, sql).await?;
+            }
+            conv(
+                &mut eng,
+                &mut sc,
+                id,
+                "the hand-off after the cycle",
+                None,
+                read,
+            )
+            .await?;
+            let now = failed_record(&mut sc, case.view, "source").await?;
+            ensure!(
+                now.len() == before,
+                "{id} (d): the writes after the retired declaration added a failure: {now:?}"
+            );
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                case,
+                Some("pg"),
+                &[],
+                move |client, schema, mut eng, mut sc| async move {
+                    let view = case.view;
+                    let pg = Some((&client, schema.as_str()));
+                    two_setup(&mut eng, &mut sc, case, "pg", pg, true).await?;
+                    conv(&mut eng, &mut sc, id, "the corpus", pg, read).await?;
+                    let snap = eng.snapshot();
+                    for sql in cycle {
+                        exec(&mut sc, sql).await?;
+                    }
+                    let rec = expect_recorded(
+                        &mut eng,
+                        &mut sc,
+                        id,
+                        view,
+                        "pg",
+                        &[],
+                        &["without a transaction"],
+                    )
+                    .await?;
+                    conv(&mut eng, &mut sc, id, "the cross-index cycle", pg, read).await?;
+                    ensure!(
+                        rec.iter().all(|f| {
+                            f.reason.contains("`u_code_part`") && f.reason.contains("`u_sku`")
+                        }),
+                        "{id} (c) PG: every retired declaration's reason names BOTH of them (their \
+                         union is the cycle): {rec:?}",
+                    );
+                    let got = idx_names(&mut sc, pg, view).await?;
+                    ensure!(
+                        got.len() < 2,
+                        "{id} (c) PG: a cycle no single declaration contains must retire the index \
+                         23505 named; the table still carries {got:?}",
+                    );
+                    let d = eng.snapshot().since(&snap);
+                    ensure!(
+                        d.full_rebuilds == 0,
+                        "{id} (c) PG: the cycle rebuilt the view ({})",
+                        d.full_rebuilds
+                    );
+                    // (d) the hand-off across both indexes still applies afterwards.
+                    let before = rec.len();
+                    for sql in [
+                        "START TRANSACTION",
+                        "UPDATE parents SET sku = 'm1' WHERE id = 1",
+                        "UPDATE parents SET code = 'c4b', part = 6, sku = 'k1' WHERE id = 4",
+                        "COMMIT",
+                    ] {
+                        exec(&mut sc, sql).await?;
+                    }
+                    conv(
+                        &mut eng,
+                        &mut sc,
+                        id,
+                        "the hand-off after the cycle",
+                        pg,
+                        read,
+                    )
+                    .await?;
+                    let now = failed_record(&mut sc, view, "pg").await?;
+                    ensure!(
+                        now.len() == before,
+                        "{id} (d) PG: the writes after the retired declaration added a failure: \
+                         {now:?}",
+                    );
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
+/// #652 r5 (guard R4 finding 2) — the UNIQUE over a NULLABLE column: the shapes the order plan does
+/// not order, reached through real keyless moves on a server. `edge · MYF · PG`
+/// (a) `u_sku (sku)` ALONE on `parent_notes`, with `sku` NULL in parents 4 and 5 of corpus `TW`;
+/// (b) two steps, each ONE source transaction:
+///     - parent 1 takes `'s2'` from parent 2 while parent 4 holds NULL and changes another column
+///       and parent 5 holds NULL untouched: `value` is `None` for every NULL row, so the plan puts
+///       no edge on them and orders the one pair (2 before 1, a later group against the unit order);
+///     - parent 4, whose `sku` is NULL, takes `'s3'` from parent 3 and parent 3 gains a child at the
+///       same time: parent 4's row is one `UPDATE` whose WHERE matches its old row with
+///       `(sku) IS NULL` (`exact_conj`; PostgreSQL's `filter_bind` binds the same key as `IS NULL`),
+///       the NULL is no value the plan moves, and parent 3's surplus new copy still waits behind its
+///       unit's own move (#399);
+/// (c) at every convergence the view is the source, the index is kept, and nothing is recorded,
+///     logged or rebuilt; at the end `sku` is NULL exactly where it was and holds what each step
+///     handed it. RED before #650 in both steps: a new row took a value an old row still held.
+#[test]
+fn idx_unique_nullable_move_ignores_the_null_rows() {
+    scenario("idx_unique_nullable_move_ignores_the_null_rows", |ctx| {
+        async move {
+            let steps: Steps = &[
+                (
+                    "a value moving between two rows while two others hold NULL",
+                    &[
+                        "START TRANSACTION",
+                        "UPDATE parents SET sku = 's2' WHERE id = 1",
+                        "UPDATE parents SET sku = 's5' WHERE id = 2",
+                        "UPDATE parents SET code = 'c4b' WHERE id = 4",
+                        "COMMIT",
+                    ],
+                ),
+                (
+                    "a keyless move whose old row is NULL in the unique column",
+                    &[
+                        "START TRANSACTION",
+                        "INSERT INTO children VALUES (30, 3, 'n30')",
+                        "UPDATE parents SET sku = 'w3' WHERE id = 3",
+                        "UPDATE parents SET sku = 's3' WHERE id = 4",
+                        "COMMIT",
+                    ],
+                ),
+            ];
+            let leg = Leg {
+                case: &CASE_NULL_GRID,
+                keyed: false,
+                read: &READ_GRID,
+            };
+            let (_db, mut eng, mut sc) = open(
+                &ctx,
+                CASE_NULL_GRID.tag,
+                TW,
+                &spec_of(&CASE_NULL_GRID, None),
+                &[],
+            )
+            .await?;
+            steps_kept(&mut eng, &mut sc, &leg, steps, "source", None).await?;
+            // The NULLs are still there and no row took one over: `sku` is NULL exactly for the row
+            // that never held a value, and the moved ones hold what the step handed them.
+            let skus = rows(&mut sc, "SELECT id, sku FROM parent_notes ORDER BY id").await?;
+            ensure!(
+                skus == vec![
+                    vec![Some("1".into()), Some("s2".into())],
+                    vec![Some("2".into()), Some("s5".into())],
+                    vec![Some("3".into()), Some("w3".into())],
+                    vec![Some("4".into()), Some("s3".into())],
+                    vec![Some("5".into()), None],
+                ],
+                "E12-null (c): a NULL is no value a move takes or gives, yet the column reads \
+                 {skus:?}"
+            );
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                &CASE_NULL_GRID,
+                Some("pg"),
+                &[],
+                move |client, schema, mut eng, mut sc| async move {
+                    let pg = Some((&client, schema.as_str()));
+                    steps_kept(&mut eng, &mut sc, &leg, steps, "pg", pg).await?;
+                    eng.stop().await
+                },
+            )
+            .await
+        }
+    });
+}
+
+/// #652 r5 (guard R4 finding 2) — the UNIQUE over a non-text column: `u_ts` over
+/// `ts TIMESTAMP(6)`, with the JSON and the NULLable column in the same keyless rows. `edge · MYF · PG`
+/// (a) `u_ts` on `parent_ts`, which projects `ts`, the NULLable `sku` and `doc JSON` (the JSON is a
+///     WHERE component and not a key: MySQL refuses to index JSON, 3152, and PostgreSQL's `jsonb`
+///     has no b-tree operator class); (b) two steps, each ONE source transaction:
+///     - parent 1 takes parent 2's instant and parent 2 takes a fresh one, against the unit order,
+///       so the instant must be freed before it is taken — and `fold` compares the two `Datum::Date`
+///       values as they are (no case or space folding is defined for a TIMESTAMP);
+///     - parent 3 takes parent 5's instant (again against the unit order) while parent 4's `doc` goes
+///       from NULL to a value: the moves' WHEREs match their old rows with `(sku) IS NULL` and
+///       `(doc) IS NULL` — `exact_conj`'s null-key arms on the MySQL family, `IS NULL` in
+///       `filter_bind` on PostgreSQL — and with `(doc) <=> CAST(? AS JSON)` for the rows that hold
+///       one;
+/// (c) at every convergence the view is the source, the `ts` and `doc` texts included, read the same
+///     way on both families; the index is kept, nothing is recorded, logged or rebuilt. RED before
+///     #650: the new row carried an instant another unit's old row still held.
+#[test]
+fn idx_unique_timestamp_move_keeps_the_index() {
+    scenario(
+        "idx_unique_timestamp_move_keeps_the_index",
+        |ctx| async move {
+            let steps: Steps = &[
+                (
+                    "an instant handed from a later unit to an earlier one",
+                    &[
+                        "START TRANSACTION",
+                        "UPDATE parents SET ts = '2026-03-01 11:00:00.000000' WHERE id = 1",
+                        "UPDATE parents SET ts = '2026-03-05 08:00:00.000000' WHERE id = 2",
+                        "COMMIT",
+                    ],
+                ),
+                (
+                    "an instant against the unit order and a JSON value from NULL",
+                    &[
+                        "START TRANSACTION",
+                        "UPDATE parents SET doc = '{\"d\": 4}' WHERE id = 4",
+                        "UPDATE parents SET ts = '2026-03-04 07:00:00.000000' WHERE id = 3",
+                        "UPDATE parents SET ts = '2026-03-06 06:00:00.000000' WHERE id = 5",
+                        "COMMIT",
+                    ],
+                ),
+            ];
+            let leg = Leg {
+                case: &CASE_TS_GRID,
+                keyed: false,
+                read: &READ_TS,
+            };
+            let (_db, mut eng, mut sc) = open(
+                &ctx,
+                CASE_TS_GRID.tag,
+                TW,
+                &spec_of(&CASE_TS_GRID, None),
+                &[],
+            )
+            .await?;
+            steps_kept(&mut eng, &mut sc, &leg, steps, "source", None).await?;
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                &CASE_TS_GRID,
+                Some("pg"),
+                &[],
+                move |client, schema, mut eng, mut sc| async move {
+                    let pg = Some((&client, schema.as_str()));
+                    steps_kept(&mut eng, &mut sc, &leg, steps, "pg", pg).await?;
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
 /// #471 — a declaration appended to a definition that ends in `;`. `edge · MYF · PG`
 /// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` (one statement ended
 /// by its `;`, as `script` writes it; nothing declared), then `CREATE INDEX i_status` appended;
