@@ -126,13 +126,21 @@ fi
 # whether the runner itself was stalled on cpu or io while the window ran, which is the difference
 # between "the engine is slow" and "the machine was busy" (the owner's rule that a number cites its
 # measurement). None of it is a verdict except as a `::warning::`.
+#
+# The PSI root is a variable (env `PSI_ROOT`, default /proc/pressure) rather than a literal so those
+# readings can be pinned: a shared machine over --psi-warn makes its own cpu `some avg10` reach the
+# report, and the starvation warning carries the same `Nightly throughput` title as the spread warning,
+# so a busy host used to decide a self-test case that is about the spread bound (#694). --self-test
+# points this at a fixture dir of fixed readings; a real run reads the real /proc/pressure.
 first_of() { [ -r "$1" ] && head -1 "$1" 2>/dev/null | tr -s ' ' || echo unavailable; }
+
+PSI_ROOT=${PSI_ROOT:-/proc/pressure}
 
 psi_line() {
   local f out=""
   for f in cpu memory io; do
-    [ -r "/proc/pressure/$f" ] || continue
-    out="$out $f=$(head -1 "/proc/pressure/$f" 2>/dev/null | tr -s ' ' | sed 's/ *$//')"
+    [ -r "$PSI_ROOT/$f" ] || continue
+    out="$out $f=$(head -1 "$PSI_ROOT/$f" 2>/dev/null | tr -s ' ' | sed 's/ *$//')"
   done
   [ -n "$out" ] && printf '%s' "${out# }" || printf 'unavailable (PSI not enabled on this kernel)'
 }
@@ -431,6 +439,16 @@ self_test() {
   # shellcheck disable=SC2064  # expand $dir now, so every exit path cleans its own fixtures
   trap "rm -rf '$dir'" EXIT
 
+  # The host's own pressure must not reach any case (#694): every $SELF below reads these fixed
+  # readings instead of /proc/pressure, so the self-test decides the same way on a saturated machine as
+  # on an idle one. Calm here (under the default --psi-warn 25); the busy side is case 9.
+  mkdir -p "$dir/pressure" \
+    || { echo "::error title=throughput-check self-test::cannot make the PSI fixture dir" >&2; return 1; }
+  printf 'some avg10=1.20 avg60=1.10 avg300=1.05 total=1234567\n'  > "$dir/pressure/cpu"
+  printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'        > "$dir/pressure/memory"
+  printf 'some avg10=0.35 avg60=0.77 avg300=2.53 total=8901234\n'  > "$dir/pressure/io"
+  export PSI_ROOT="$dir/pressure"
+
   # The shapes this script requires by default are the ones the suite measures. The pair can disagree,
   # and when it does the nightly reports a shape it no longer measures, or drops one silently.
   measured=$(sed -n 's/^[[:space:]]*name: "\([a-z_]*\)".*/\1/p' tests/common/benchwork.rs | tr '\n' ' ' | sed 's/^ *//; s/ *$//')
@@ -644,12 +662,38 @@ self_test() {
     || err "a wide spread was red: a noisy runner is a warning, never a gate"
   grep -q '::warning title=Nightly throughput::.*the rounds disagree by' <<<"$out" \
     || err "a spread of 178 percent on events/s earned no ::warning:: naming the spread: the nightly would publish a rough median silently"
+  # asserted on ITS OWN message, not on the absence of every warning: other warnings share this title (the
+  # runner-starvation one of case 9 does), and a case about the spread bound has to stay about the bound.
   out=$("$SELF" --leg source --flavor mysql97 --rounds 3 --spread-warn 200 --json "$dir/bench.json" "$dir/noisy.log")
-  grep -q '::warning title=Nightly throughput::' <<<"$out" \
+  grep -q '::warning title=Nightly throughput::.*the rounds disagree by' <<<"$out" \
     && err "a spread of 178 percent warned at --spread-warn 200: the bound is not read"
   say "a noisy shape warns and stays green"
 
-  # 9. the CLI refuses to guess: no log, no flavor, a bad leg, an empty log.
+  # 9. the runner-starvation warnings read the PSI root of the run, which --self-test pins to a fixture
+  # (case 8's title is shared with them, and a host over --psi-warn used to make this script's own
+  # self-test red: #694). Under the bound: no starvation warning, and the calm numbers are the fixture's.
+  # Over it: one warning per resource, naming it and its percent, and still nothing red.
+  out=$("$SELF" --leg source --flavor mysql97 --rounds 3 --json "$dir/bench.json" "$good") \
+    || { err "a calm fixture PSI was red: runner starvation is a warning, never a gate: $out"; }
+  grep -q 'psi=cpu=some avg10=1.20 ' <<<"$out" \
+    || err "the report did not take its PSI from $PSI_ROOT (the fixture says cpu some avg10=1.20): $out"
+  grep -qE '::warning title=Nightly throughput::.*the runner stalled on (CPU|IO) for' <<<"$out" \
+    && err "the calm fixture (cpu 1.20, io 0.35) earned a runner-starvation warning: the case read the real /proc/pressure, not $PSI_ROOT"
+  mkdir -p "$dir/pressure-busy" \
+    || { echo "::error title=throughput-check self-test::cannot make the busy PSI fixture dir" >&2; return 1; }
+  printf 'some avg10=61.5 avg60=55.0 avg300=50.0 total=1234567\n' > "$dir/pressure-busy/cpu"
+  printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'       > "$dir/pressure-busy/memory"
+  printf 'some avg10=72.0 avg60=60.0 avg300=55.0 total=8901234\n' > "$dir/pressure-busy/io"
+  out=$(PSI_ROOT="$dir/pressure-busy" \
+        "$SELF" --leg source --flavor mysql97 --rounds 3 --json "$dir/bench.json" "$good") \
+    || err "a busy runner was red: a stalled runner is context for the rates, never a gate (#694): $out"
+  grep -q '::warning title=Nightly throughput::.*the runner stalled on CPU for 61.5%' <<<"$out" \
+    || err "PSI cpu some avg10=61.5 over --psi-warn 25 earned no ::warning:: naming CPU and its percent: a night of CPU-starved rates would go out as the engine being slow"
+  grep -q '::warning title=Nightly throughput::.*the runner stalled on IO for 72.0%' <<<"$out" \
+    || err "PSI io some avg10=72.0 over --psi-warn 25 earned no ::warning:: naming IO and its percent: a night of IO-bound rates would go out as the engine being slow"
+  say "runner starvation warns from the run's PSI root, under the bound it stays quiet"
+
+  # 10. the CLI refuses to guess: no log, no flavor, a bad leg, an empty log.
   "$SELF" --leg source --flavor mysql97 >/dev/null 2>&1; [ $? = 2 ] || err "no log named exited $? (usage is 2)"
   "$SELF" --leg source "$good" >/dev/null 2>&1; [ $? = 2 ] || err "no --flavor exited $? (usage is 2): the table must say which server it measured"
   "$SELF" --leg oracle --flavor mysql97 "$good" >/dev/null 2>&1; [ $? = 2 ] || err "an unknown --leg exited $? (usage is 2)"
