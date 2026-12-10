@@ -8,8 +8,11 @@
 //! column (1); that the translated migration list really converges a table of an earlier
 //! install onto the fresh one, rows included, whichever prefix of the list is still missing
 //! (2); that the LSN text survives the column it is stored in, guards and epoch fence included
-//! (3); and that a run with nothing to migrate touches nothing — no DDL, and no privilege asked
-//! of an account that holds none, the rule #666 kept (4).
+//! (3); that a run with nothing to migrate touches nothing — no DDL, and no privilege asked
+//! of an account that holds none, the rule #666 kept (4); and that the overview an older build
+//! made over a definitions table that has since moved is noticed through the catalog and
+//! replaced, on the question that answers `NULL` for it — a `NULL` read as `bool` is a panic in
+//! `tokio_postgres`, and this is the case that says so (5).
 //!
 //! The server found both defects this round fixes, and the suite is the proof of each: the
 //! overview's freshness check compared `pg_catalog.pg_get_viewdef`'s text against the **quoted** name of
@@ -342,7 +345,7 @@ async fn pgsrc_meta_ddl_full_schema_migrations_and_position_converge() {
     }
 }
 
-/// The four steps, on one fresh database of one server, with the definitions table in
+/// The five steps, on one fresh database of one server, with the definitions table in
 /// `defs_schema` — a schema of its own, as on any install whose management user keeps one.
 async fn run_scenario(db: &pg::PgDb, defs_schema: &str) -> Result<()> {
     let client = db.client().await?;
@@ -417,6 +420,13 @@ async fn run_scenario(db: &pg::PgDb, defs_schema: &str) -> Result<()> {
         .await
         .context("step 4: a shadowed catalog on the search path changed the answer")?;
 
+    // (5) The overview an older build made, over a definitions table the management user has
+    // since moved: the catalog question is what says it is stale, and for such a view that
+    // answer is NULL — the case that must not panic (lv-super's guard finding on #667).
+    stale_overview_is_recreated(&client, schema, defs_schema)
+        .await
+        .context("step 5: the overview of a moved definitions table")?;
+
     // The operations run accepts the converged schema, and reports one absent column once.
     meta::verify(arm(&client, schema), schema, defs_schema)
         .await
@@ -424,6 +434,120 @@ async fn run_scenario(db: &pg::PgDb, defs_schema: &str) -> Result<()> {
     verify_names_the_counter_once(&client, schema, defs_schema)
         .await
         .context("verify does not report the definitions counter as it should")?;
+    Ok(())
+}
+
+/// Whether the overview's rewrite rule depends on *this* definitions table — the suite's own
+/// reading of the question the start asks, restated on purpose: if the two ever disagree, the
+/// case below stops meaning what it says.
+async fn overview_reads(client: &Client, schema: &str, defs_schema: &str) -> Result<bool> {
+    let rows = client
+        .query(
+            "SELECT 1 FROM pg_catalog.pg_depend dep \
+               JOIN pg_catalog.pg_rewrite rw ON rw.oid = dep.objid \
+               JOIN pg_catalog.pg_class c ON c.oid = rw.ev_class \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'v' \
+                AND dep.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass \
+                AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+                AND dep.refobjid = pg_catalog.to_regclass($3)",
+            &[
+                &schema.to_string(),
+                &postgres::OVERVIEW.to_string(),
+                &format!("{}.{}", qid(defs_schema), qid(DEFS)),
+            ],
+        )
+        .await
+        .context("asking which definitions table the overview reads")?;
+    Ok(!rows.is_empty())
+}
+
+/// The moved-definitions case: the view an older build left behind, reading a definitions table
+/// in the schema the management user has moved on from. `ensure` must notice through the catalog
+/// and replace it — and must not die doing it: the dependency question for such a view answers
+/// `NULL`, and a `NULL` read as `bool` is a panic in `tokio_postgres` (lv-super's guard finding on
+/// #667, the same class as the `octet_length` panic the servers found first). The rewrite rule is
+/// the one thing that may move, which is also the proof it moved for *this* reason.
+async fn stale_overview_is_recreated(
+    client: &Client,
+    schema: &str,
+    defs_schema: &str,
+) -> Result<()> {
+    // The schema the definitions table used to live in, with a copy of the table in it: same
+    // columns and defaults, so the view over it is a rendering the current code would accept in
+    // every other respect — only its dependency is wrong.
+    let moved = format!("{defs_schema}_moved");
+    let mq = qid(&moved);
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {mq};\
+             CREATE TABLE {mq}.{} (LIKE {}.{} INCLUDING DEFAULTS)",
+            qid(DEFS),
+            qid(defs_schema),
+            qid(DEFS)
+        ))
+        .await
+        .with_context(|| format!("the moved definitions table in {moved}"))?;
+    client
+        .batch_execute(&format!(
+            "CREATE OR REPLACE VIEW {}.{} AS
+SELECT d.\"id\", COALESCE(d.\"name\", s.\"name\", '#' || d.\"id\"::text) AS \"name\", s.\"target\", \
+       d.\"enabled\", s.\"state\", s.\"mode\", s.\"detail\", s.\"route\", s.\"access\", \
+       s.\"last_error\", s.\"failed_indexes\", s.\"refreshed_at\", \
+       d.\"updated_at\" AS \"definition_updated_at\", d.\"definition\"
+FROM {}.{} d LEFT JOIN {}.{} s ON s.\"definition_id\" = d.\"id\"",
+            qid(schema),
+            qid(postgres::OVERVIEW),
+            mq,
+            qid(DEFS),
+            qid(schema),
+            qid(STATE)
+        ))
+        .await
+        .context("the overview the old build made, over the moved definitions table")?;
+    ensure!(
+        !overview_reads(client, schema, defs_schema).await?,
+        "the stale view this case built already reads {}.{} — it proves nothing",
+        qid(defs_schema),
+        DEFS
+    );
+    let before = watermark(client, schema, defs_schema)
+        .await
+        .context("the catalog before the moved-definitions run")?;
+    // The call that used to panic: the dependency answer for this view is `NULL`.
+    meta::ensure(arm(client, schema), schema, defs_schema)
+        .await
+        .with_context(|| format!("ensure over the moved definitions table in {moved}"))?;
+    let after = watermark(client, schema, defs_schema)
+        .await
+        .context("the catalog after the moved-definitions run")?;
+    ensure!(
+        overview_reads(client, schema, defs_schema).await?,
+        "ensure left {}.{} reading the moved definitions table instead of {}.{}",
+        qid(schema),
+        postgres::OVERVIEW,
+        qid(defs_schema),
+        DEFS
+    );
+    // The view's own rewrite rule, and nothing beside it.
+    let turned: Vec<&String> = after.difference(&before).collect();
+    let gone: Vec<&String> = before.difference(&after).collect();
+    let names_the_view =
+        |line: &str| line.starts_with(&format!("rw|{schema}|{}|", postgres::OVERVIEW));
+    ensure!(
+        turned.len() == 1
+            && gone.len() == 1
+            && names_the_view(turned[0])
+            && names_the_view(gone[0]),
+        "the moved-definitions run changed more than the overview's rewrite rule.\n  \
+         appeared:{}\n  disappeared:{}",
+        list_diff(&after, &before),
+        list_diff(&before, &after)
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS {mq} CASCADE"))
+        .await
+        .with_context(|| format!("DROP SCHEMA {moved}"))?;
     Ok(())
 }
 
@@ -1078,11 +1202,20 @@ async fn search_path_changes_nothing(
     // finds nothing there, and the start answers by reaching for DDL — which the watermark below
     // measures and the read-only leg would refuse outright.
     for (rel, columns) in [
-        ("pg_class", "oid oid, relname text, relnamespace oid, relkind text"),
+        (
+            "pg_class",
+            "oid oid, relname text, relnamespace oid, relkind text",
+        ),
         ("pg_namespace", "oid oid, nspname text"),
-        ("pg_depend", "classid oid, objid oid, refclassid oid, refobjid oid"),
+        (
+            "pg_depend",
+            "classid oid, objid oid, refclassid oid, refobjid oid",
+        ),
         ("pg_rewrite", "oid oid, ev_class oid"),
-        ("pg_indexes", "schemaname text, tablename text, indexname text"),
+        (
+            "pg_indexes",
+            "schemaname text, tablename text, indexname text",
+        ),
     ] {
         client
             .execute(
@@ -1107,16 +1240,33 @@ async fn search_path_changes_nothing(
     let before = watermark(client, schema, defs_schema)
         .await
         .context("the catalog before the shadowed run")?;
+    let had: String = client
+        .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
+        .await
+        .context("reading this session's search_path")?
+        .get(0);
     client
         .batch_execute(&format!("SET search_path = {sq}, pg_catalog, public"))
         .await
         .with_context(|| format!("SET search_path = {shadow}, pg_catalog, public"))?;
     let ensured = meta::ensure(arm(client, schema), schema, defs_schema).await;
     let checked = meta::verify(arm(client, schema), schema, defs_schema).await;
-    let reset = client.batch_execute("RESET search_path").await;
+    // The session's own path goes back by value, not by `RESET`: the harness connection set it
+    // itself (`SET search_path TO <schema>`), and `RESET` would hand the session the server's
+    // default instead of what it had.
+    let restored = client
+        .execute(
+            "SELECT pg_catalog.set_config('search_path', $1, false)",
+            &[&had],
+        )
+        .await
+        .with_context(|| format!("restoring the session's search_path ({had:?})"));
     ensured.with_context(|| format!("ensure under the shadowed search path ({shadow})"))?;
     checked.with_context(|| format!("verify under the shadowed search path ({shadow})"))?;
-    reset.with_context(|| format!("RESET search_path after the {shadow} run"))?;
+    // Reported after the start's own answer: the shadowed run is what this leg is about, and a
+    // failure to put the path back must not hide it.
+    restored
+        .with_context(|| format!("the {shadow} run left the session without its search_path"))?;
     let after = watermark(client, schema, defs_schema)
         .await
         .context("the catalog after the shadowed run")?;
@@ -1144,16 +1294,39 @@ async fn watermark(client: &Client, schema: &str, defs_schema: &str) -> Result<B
     read_set(client, WATERMARK_SQL, schema, defs_schema).await
 }
 
+/// Reads one of the two catalog queries as a set of lines.
+///
+/// The read pins its own `search_path` and rolls it straight back: `pg_get_viewdef` prints a
+/// relation unqualified when it is visible on the session's path, so the *same* stored rule
+/// renders two different ways, and a rendering difference is not DDL (the servers said so when
+/// the shadow leg's `RESET search_path` dropped the harness's own `SET search_path TO <schema>`
+/// between the two snapshots, and the state table's schema appeared in the deparse). Pinning the
+/// read keeps the comparison a statement about the catalog; `SET LOCAL` inside a transaction that
+/// is rolled back leaves the session's path exactly as the harness set it.
 async fn read_set(
     client: &Client,
     sql: &str,
     schema: &str,
     defs_schema: &str,
 ) -> Result<BTreeSet<String>> {
-    let rows = client
-        .query(sql, &[&vec![schema.to_string(), defs_schema.to_string()]])
+    client
+        .batch_execute("BEGIN")
         .await
-        .context("reading the catalog")?;
+        .context("opening the catalog read's transaction")?;
+    client
+        .batch_execute("SET LOCAL search_path = pg_catalog")
+        .await
+        .context("pinning the catalog read's search_path")?;
+    let read = client
+        .query(sql, &[&vec![schema.to_string(), defs_schema.to_string()]])
+        .await;
+    // Rolled back whatever the read cost: this is the harness's own connection, and the legs
+    // after this one expect the session's path back.
+    client
+        .batch_execute("ROLLBACK")
+        .await
+        .context("closing the catalog read's transaction")?;
+    let rows = read.context("reading the catalog")?;
     Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
 }
 

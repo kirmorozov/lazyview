@@ -33,7 +33,8 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::Client;
+use tokio_postgres::types::FromSql;
+use tokio_postgres::{Client, Row};
 
 use crate::meta::{
     def_row, required_cols, state_row, DefRow, SetupRequired, StateRow, DEFS, STATE, STATUS,
@@ -48,6 +49,23 @@ pub const OVERVIEW: &str = "_lazyview_overview";
 /// `to_regclass` takes and the DDL renders.
 pub(crate) fn qname(schema: &str, table: &str) -> String {
     format!("{}.{}", quote_ident(schema), quote_ident(table))
+}
+
+/// One column of one row, as this statement's error rather than as a panic.
+///
+/// `tokio_postgres` panics when a row is asked for a type it did not return — a `NULL` read as
+/// `bool`, an `integer` read as `i64` — and a panic is not an `Err`: it takes the service down
+/// mid-statement instead of failing the setup run or the flush beat that asked. The servers found
+/// one of each in this module on the first run of `tests/pgsrc_meta_ddl.rs` ([`saved_position_sql`])
+/// and on the guard's pass over it ([`overview_is_current`]'s `d.reads`, `NULL` for a view reading
+/// another definitions table), so no read here touches `Row::get` any more: each one names the
+/// column it expects, by table and name, and a mismatch is reported as that statement's failure.
+fn field<'a, T>(row: &'a Row, at: usize, column: &str) -> Result<T>
+where
+    T: FromSql<'a>,
+{
+    row.try_get::<usize, T>(at)
+        .with_context(|| format!("reading {column} from the row"))
 }
 
 /// The definitions table: `id` is the `BIGSERIAL` twin of the MySQL
@@ -255,7 +273,10 @@ async fn table_present(client: &Client, schema: &str, table: &str) -> Result<boo
     let row = client
         .query_opt("SELECT pg_catalog.to_regclass($1) IS NOT NULL", &[&reg])
         .await?;
-    Ok(row.is_some_and(|r| r.get(0)))
+    match row {
+        Some(r) => field::<bool>(&r, 0, "the to_regclass presence test"),
+        None => Ok(false),
+    }
 }
 
 /// The columns a table has, read through `information_schema` (SELECT rights only).
@@ -267,7 +288,15 @@ async fn columns(client: &Client, schema: &str, table: &str) -> Result<Vec<Strin
             &[&schema, &table],
         )
         .await?;
-    Ok(rows.iter().map(|r| r.get(0)).collect())
+    let mut names = Vec::with_capacity(rows.len());
+    for r in &rows {
+        names.push(field::<String>(
+            r,
+            0,
+            "information_schema.columns.column_name",
+        )?);
+    }
+    Ok(names)
 }
 
 /// Whether an error is the server refusing a statement for lack of a privilege (42501):
@@ -329,7 +358,11 @@ pub async fn verify(client: &Client, schema: &str, defs_schema: &str) -> Result<
                         &[&sch, &table],
                     )
                     .await?
-                    .and_then(|r| r.get(0));
+                    .as_ref()
+                    .map(|r| {
+                        field::<String>(r, 0, "information_schema.columns.data_type for rebuild")
+                    })
+                    .transpose()?;
                 if ty.as_deref() != Some("bigint") {
                     missing.push(format!(
                         "{}.rebuild is not a counter yet (widening migration)",
@@ -349,7 +382,15 @@ pub async fn verify(client: &Client, schema: &str, defs_schema: &str) -> Result<
                 &[&schema, &STATUS],
             )
             .await?
-            .and_then(|r| r.get(0));
+            .as_ref()
+            .map(|r| {
+                field::<String>(
+                    r,
+                    0,
+                    "information_schema.columns.data_type for binlog_cursor",
+                )
+            })
+            .transpose()?;
         if cursor_type.as_deref() != Some("text") {
             missing.push(format!(
                 "{}.binlog_cursor is {cursor_type:?}, not text",
@@ -430,6 +471,26 @@ pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<
     Ok(())
 }
 
+/// The question [`overview_is_current`] asks, rendered apart so the lib test can quote it.
+///
+/// The dependency is a `LEFT JOIN LATERAL`, which is what makes the answer three-valued: a view
+/// that reads *another* definitions table has no such row, so `d.reads` comes back `NULL` and not
+/// `false` — the read in [`overview_is_current`] is an `Option<bool>` because of it (see
+/// [`field`]: a `NULL` read as `bool` is a panic, and this one is the ordinary case of a moved
+/// definitions table, not an edge).
+pub(crate) const OVERVIEW_STATE_SQL: &str =
+    "SELECT pg_catalog.pg_get_viewdef(v.oid, true), d.reads \
+   FROM (SELECT c.oid FROM pg_catalog.pg_class c \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'v') v \
+  LEFT JOIN LATERAL (SELECT true AS reads FROM pg_catalog.pg_depend dep \
+               JOIN pg_catalog.pg_rewrite rw ON rw.oid = dep.objid \
+              WHERE rw.ev_class = v.oid \
+                AND dep.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass \
+                AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+                AND dep.refobjid = pg_catalog.to_regclass($3) \
+              LIMIT 1) d ON TRUE";
+
 /// Whether the overview view that exists is the one this build wants: it must read *this*
 /// definitions table (the same view may have been made for another one, and a definitions
 /// table the management user moved leaves the old view behind), and its text must carry
@@ -439,17 +500,7 @@ pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<
 async fn overview_is_current(client: &Client, schema: &str, defs_schema: &str) -> Result<bool> {
     let row = client
         .query_opt(
-            "SELECT pg_catalog.pg_get_viewdef(v.oid, true), d.reads \
-               FROM (SELECT c.oid FROM pg_catalog.pg_class c \
-                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                      WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'v') v \
-          LEFT JOIN LATERAL (SELECT true AS reads FROM pg_catalog.pg_depend dep \
-                       JOIN pg_catalog.pg_rewrite rw ON rw.oid = dep.objid \
-                      WHERE rw.ev_class = v.oid \
-                        AND dep.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass \
-                        AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
-                        AND dep.refobjid = pg_catalog.to_regclass($3) \
-                      LIMIT 1) d ON TRUE",
+            OVERVIEW_STATE_SQL,
             &[
                 &schema.to_string(),
                 &OVERVIEW.to_string(),
@@ -457,11 +508,17 @@ async fn overview_is_current(client: &Client, schema: &str, defs_schema: &str) -
             ],
         )
         .await?;
-    Ok(row.is_some_and(|r| {
-        r.get::<_, bool>(1)
-            && r.get::<_, Option<String>>(0)
-                .is_some_and(|d| d.contains("route"))
-    }))
+    let Some(r) = row else {
+        // No such view: `ensure` has one to create.
+        return Ok(false);
+    };
+    // `NULL` here is the moved-definitions case, and it is the reason this line is not
+    // `r.get::<_, bool>(1)`: that panics on it (the guard's finding on #667, and the class of
+    // the `octet_length` panic the servers found first). No dependency row means the view does
+    // not read this definitions table, which is exactly "not current".
+    let reads = field::<Option<bool>>(&r, 1, "the overview's dependency on the definitions table")?;
+    let text = field::<Option<String>>(&r, 0, "the overview's own rendering")?;
+    Ok(reads == Some(true) && text.is_some_and(|d| d.contains("route")))
 }
 
 /// The definitions, read on the PostgreSQL meta connection (the rows map through the
@@ -473,21 +530,23 @@ pub async fn load_definitions(client: &Client, defs_schema: &str) -> Result<Vec<
         qname(defs_schema, DEFS)
     );
     let rows = client.query(&sql, &[]).await?;
-    Ok(rows
-        .iter()
+    rows.iter()
         .map(|r| {
-            def_row(
+            Ok(def_row(
                 // A `BIGSERIAL` is never negative; the `max` says so, it does not hide a sign.
-                r.get::<_, i64>(0).max(0) as u64,
-                r.get(1),
-                r.get(2),
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-            )
+                field::<i64>(r, 0, "_lazyview.id")?.max(0) as u64,
+                // The nullable halves are read as `Option`, because that is what the column is:
+                // an unnamed definition and a definition without a target list are ordinary rows,
+                // not a type error (and a `NULL` read as `String` would be a panic, not an `Err`).
+                field::<Option<String>>(r, 1, "_lazyview.name")?,
+                field::<String>(r, 2, "_lazyview.definition")?,
+                field::<Option<String>>(r, 3, "_lazyview.targets")?,
+                field::<Option<String>>(r, 4, "_lazyview.statements")?,
+                field::<bool>(r, 5, "_lazyview.enabled")?,
+                field::<i64>(r, 6, "_lazyview.rebuild")?,
+            ))
         })
-        .collect())
+        .collect()
 }
 
 /// The per-view, per-target state, read on the PostgreSQL meta connection (the same
@@ -503,32 +562,41 @@ pub async fn load_state(
         qname(schema, STATE)
     );
     let rows = client.query(&sql, &[]).await?;
-    Ok(rows
-        .iter()
+    rows.iter()
         .map(|r| {
-            state_row(
-                r.get(0),
-                r.get(1),
-                r.get::<_, i64>(2).max(0) as u64,
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-                r.get(7),
-                r.get(8),
-                r.get(9),
-                r.get(10),
-                r.get(11),
-            )
+            Ok(state_row(
+                // The key's two halves are NOT NULL (they are the primary key), the four index
+                // lists and `access` are the nullable ones, and each is read as the type the
+                // column is — see [`field`].
+                field::<String>(r, 0, "_lazyview_state.name")?,
+                field::<String>(r, 1, "_lazyview_state.target")?,
+                field::<i64>(r, 2, "_lazyview_state.definition_id")?.max(0) as u64,
+                field::<String>(r, 3, "_lazyview_state.definition_hash")?,
+                field::<String>(r, 4, "_lazyview_state.state")?,
+                field::<bool>(r, 5, "_lazyview_state.managed")?,
+                field::<Option<String>>(r, 6, "_lazyview_state.access")?,
+                field::<i64>(r, 7, "_lazyview_state.rebuild_served")?,
+                field::<Option<String>>(r, 8, "_lazyview_state.pending_indexes")?,
+                field::<Option<String>>(r, 9, "_lazyview_state.failed_indexes")?,
+                field::<Option<String>>(r, 10, "_lazyview_state.built_indexes")?,
+                field::<Option<String>>(r, 11, "_lazyview_state.carry_indexes")?,
+            ))
         })
-        .collect())
+        .collect()
 }
 
 /// `(name, target)` of every state row, on the PostgreSQL meta connection.
 pub async fn state_keys(client: &Client, schema: &str) -> Result<Vec<(String, String)>> {
     let sql = format!("SELECT \"name\", \"target\" FROM {}", qname(schema, STATE));
     let rows = client.query(&sql, &[]).await?;
-    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    let mut keys = Vec::with_capacity(rows.len());
+    for r in &rows {
+        keys.push((
+            field::<String>(r, 0, "_lazyview_state.name")?,
+            field::<String>(r, 1, "_lazyview_state.target")?,
+        ));
+    }
+    Ok(keys)
 }
 
 /// Drops one state row (its view's table was reclaimed), on the PostgreSQL meta
@@ -554,7 +622,12 @@ pub async fn load_identity(
         qname(schema, STATUS)
     );
     let row = client.query_opt(&sql, &[&instance]).await?;
-    Ok(row.and_then(|r| r.get(0)))
+    match row {
+        // `server_identity` is the nullable column; no row at all and a row that never recorded
+        // one are the same answer to the caller (the identity has not been settled yet).
+        Some(r) => field::<Option<String>>(&r, 0, "_lazyview_status.server_identity"),
+        None => Ok(None),
+    }
 }
 
 /// Records the server identity (the statement carries the `updated_at` bump the MySQL
@@ -589,10 +662,12 @@ pub async fn load_position(
         "SELECT \"binlog_cursor\" FROM {} WHERE \"instance_id\" = $1",
         qname(schema, STATUS)
     );
-    let text = client
-        .query_opt(&sql, &[&instance])
-        .await?
-        .and_then(|r| r.get::<_, Option<String>>(0));
+    let text = match client.query_opt(&sql, &[&instance]).await? {
+        // `binlog_cursor` is the nullable column: a claimed row that never saved holds `NULL`,
+        // and that is the same "no position yet" as no row.
+        Some(r) => field::<Option<String>>(&r, 0, "_lazyview_status.binlog_cursor")?,
+        None => None,
+    };
     let Some(text) = text.filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
@@ -632,8 +707,8 @@ pub async fn save_position(
     let row = row.context(format!(
         "the status row of instance {instance} is gone: the saved position cannot be verified"
     ))?;
-    let bytes: Option<i64> = row.get(0);
-    let cur: i64 = row.get(1);
+    let bytes = field::<Option<i64>>(&row, 0, "the width the server kept for binlog_cursor")?;
+    let cur = field::<i64>(&row, 1, "_lazyview_status.epoch")?;
     if cur != epoch {
         anyhow::bail!("another lazyview instance took over (epoch {cur}, ours {epoch}); stopping");
     }
@@ -656,6 +731,111 @@ pub async fn save_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one question the view's currency is decided by, and the shape that decides it: a
+    /// `LEFT JOIN LATERAL`, which is what makes `d.reads` three-valued — `NULL` for a view
+    /// reading another definitions table, the ordinary shape of a moved definitions schema. The
+    /// read on the other side of this text is an `Option<bool>` for that reason ([`field`]); a
+    /// `bool` read there is a panic in the setup run, which is the finding this pins.
+    #[test]
+    fn pg_overview_currency_is_a_catalog_question() {
+        let sql = OVERVIEW_STATE_SQL;
+        assert!(
+            sql.contains("LEFT JOIN LATERAL"),
+            "a plain join would drop the view that reads another definitions table instead of \
+             answering it: {sql}"
+        );
+        for required in [
+            "pg_catalog.pg_depend",
+            "pg_catalog.pg_rewrite",
+            "dep.refobjid = pg_catalog.to_regclass($3)",
+            "c.relkind = 'v'",
+        ] {
+            assert!(sql.contains(required), "{required} missing: {sql}");
+        }
+        assert!(
+            !sql.contains("||"),
+            "the currency test is not a text comparison: {sql}"
+        );
+    }
+
+    /// The whole row-read class, closed: no read in this module asks a `Row` for a column
+    /// directly, because `Row::get` **panics** on a type or nullability mismatch (two of them
+    /// did — `octet_length` read as `i64`, the view's `NULL` dependency read as `bool` — and the
+    /// servers found both, one per pass over the code). Every column goes through [`field`],
+    /// which is `try_get` plus the column's name, so a mismatch is the statement's `Err`.
+    #[test]
+    fn pg_reads_no_column_without_an_error() {
+        // Only the shipped part of the file: the line that asks this question contains one of
+        // the very texts it looks for.
+        let src = include_str!("postgres.rs");
+        let shipped = src
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("the module's own text, up to its tests");
+        let direct = shipped
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| line.contains(".get(") || line.contains(".get::"))
+            .collect::<Vec<_>>();
+        assert!(
+            direct.is_empty(),
+            "a row read that can panic (use `field`, which reports): {direct:?}"
+        );
+    }
+
+    /// The one question that decides the view's currency, and the shape that makes it
+    /// three-valued: a `LEFT JOIN LATERAL` answers `NULL`, not `false`, for a view reading
+    /// *another* definitions table — the ordinary case of a schema the management user moved, and
+    /// the reason the read beside it is an `Option<bool>` ([`field`]: a `NULL` read as `bool`
+    /// panics). Pinned as text because everything the function decides hangs off these clauses;
+    /// the live case is step 5 of `tests/pgsrc_meta_ddl.rs`, which builds exactly that view.
+    #[test]
+    fn pg_overview_currency_is_a_catalog_question() {
+        let sql = OVERVIEW_STATE_SQL;
+        for required in [
+            "LEFT JOIN LATERAL",
+            "pg_catalog.pg_depend",
+            "pg_catalog.pg_rewrite",
+            "dep.refobjid = pg_catalog.to_regclass($3)",
+            "c.relkind = 'v'",
+        ] {
+            assert!(
+                sql.contains(required),
+                "{required} missing from the currency question: {sql}"
+            );
+        }
+        assert!(
+            !sql.contains("||"),
+            "the currency question is not a text match on a rendered name (finding (A)): {sql}"
+        );
+    }
+
+    /// The whole row-read class, closed: no read in this module asks a `Row` for a column
+    /// directly. `Row::get` **panics** on a type or nullability mismatch, and two of them did —
+    /// `octet_length` read as `i64` (the servers) and the view's `NULL` dependency read as `bool`
+    /// (the guard's pass) — where a panic in a setup run or on a flush beat is a dead service
+    /// rather than a failed statement. Every column goes through [`field`] now: `try_get` plus the
+    /// column's name, so a mismatch is the statement's `Err`.
+    #[test]
+    fn pg_reads_no_column_without_an_error() {
+        // Only the shipped part of the file: the line that asks this question contains one of the
+        // very texts it looks for.
+        let src = include_str!("postgres.rs");
+        let shipped = src
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("the module's own text, up to its tests");
+        let direct = shipped
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| line.contains(".get(") || line.contains(".get::"))
+            .collect::<Vec<_>>();
+        assert!(
+            direct.is_empty(),
+            "a row read that can panic (use `field`, which reports): {direct:?}"
+        );
+    }
 
     /// The DDL texts quote like the target's: the one quoter's `"..."` rendering (with
     /// the doubled `"` inside) for schema, table and columns — and no MySQL backtick
