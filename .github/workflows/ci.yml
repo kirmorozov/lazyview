@@ -31,10 +31,17 @@ name: ci
 #                             selected set still runs ONCE per head; a red or missing check on the head
 #                             never covers, so the ready run runs its set (no required check is skipped
 #                             without a SUCCESS on the exact head).
-#   workflow_dispatch      -> the COMPREHENSIVE set plus the 30-minute soak (that is how a branch with no
-#                             pull request proves itself before merge); a pull request never runs that
-#                             soak, ci:full included: the nightly runs it on main (scripts/ci-cells.sh rule 6).
-#   push (main, v*)        -> the comprehensive set without the 30-minute soak (the nightly runs that on main):
+#   workflow_dispatch      -> the COMPREHENSIVE set of THIS file (that is how a branch with no pull
+#                             request proves itself before merge). No run of this file runs the 30-minute
+#                             soak, and no pull request does either, ci:full included
+#                             (scripts/ci-cells.sh rule 6): the smoke and the two advisory cluster legs
+#                             are soak.yml's jobs since #327, and a branch proves them with
+#                             `gh workflow run nightly.yml --ref <branch> -f long_soak=true`, the wrapper
+#                             forwarding that box to soak.yml (`gh workflow run soak.yml --ref <branch>`
+#                             is the same run direct, but GitHub lets a workflow file be dispatched by
+#                             name only once it is on the default branch, so the wrapper is the way for a
+#                             branch that predates soak.yml's first merge).
+#   push (main, v*)        -> the comprehensive set (the nightly adds the soak, from soak.yml):
 #                             every supported flavor in the group cells with the slow tier included, the
 #                             chaos binary on EVERY flavor (one cell each), multi-server, every PostgreSQL
 #                             grid, the bounded soak, the image. Pushes to main queue (the concurrency group
@@ -54,13 +61,15 @@ name: ci
 #   * a covering run must have run AT LEAST what this run runs, so full >= ready >= fast: the check names
 #     this run needs (scripts/ci-cells.sh --jobs, the same names `ci ok` reads) must all be among the
 #     candidate's SUCCESSFUL job names. A tier is read off the candidate's own job names, never off a label.
-#   * a manual run needs its 30-minute soak too, and no pull request ever runs it (rule 6), so a pull
-#     request can never be the proof for a manual run; the same for the two advisory legs when the
-#     `long_soak` box is checked.
+#   * no ci.yml run has a manual-only check any more: the 30-minute soak and the two advisory legs
+#     moved to soak.yml (#327), which is a different workflow and no pull request runs its jobs
+#     either (rule 6), so a completed successful pull request run of the head can cover a manual
+#     run of this file (the same all-or-nothing rule as every other tier).
 #   * a stale proof is no proof: the candidate must have started within LV_COVER_MAX_AGE_HOURS (24) and
 #     at or after the PR's base commit date, so a run from before main moved -- which tested an OLDER
 #     merge ref -- cannot cover anything.
-#   * a push to main or a tag and the nightly NEVER short-circuit: main proves its own tree every time.
+#   * a push to main or a tag NEVER short-circuits: main proves its own tree every time (the nightly is
+#     soak.yml's, and a run of that file is never covered either — see its header).
 #   * THE DRAFT PROVES THE READY RUN (owner 2026-12-06 "will it speed up ci/cd?"): a DRAFT pull request
 #     labelled `ci:selected` (or a `selected=true` dispatch) ran the path-selected required set on the
 #     head, and its check-runs sit on that head; when the lander marks the PR ready, the ready_for_review
@@ -137,15 +146,18 @@ name: ci
 # integration-pg
 # (integration-pg-multi pins that target and rotates the sources, so the faults are not paid for
 # twice; its legs are the targets_pg_ gates).
-# The soak jobs (bottom of the file) are the two bounded soaks: `soak-pr`, a bounded 5-minute smoke
-# on mysql84 and mariadb1011, runs on pushes, ci:full and the pull requests whose paths select it (a
-# check per flavor, so its log shows soak_smoke_30m passing for real); `soak-smoke` (30 minutes,
-# mysql84 + mariadb1011) runs for the nightly and a manual run only: no pull request runs it, not
-# ci:full and not a diff of tests/soak.rs or tests/common/soak* (scripts/ci-cells.sh rule 6), and
-# `report` opens or updates the one open issue
-# labelled `nightly` after a failed nightly. The nightly is nightly.yml calling this workflow on the schedule: the schedule event then
-# runs the soak jobs only (every regular job skips), because a push to main has already run the
-# full set on this very commit (#236) and the nightly adds only what that push does not run. The
+# The soak jobs are the two bounded soaks, split by who runs them (this split is #327): `soak-pr`
+# (bottom of this file), a bounded 5-minute smoke on mysql84 and mariadb1011, runs on pushes, ci:full
+# and the pull requests whose paths select it (a check per flavor, so its log shows soak_smoke_30m
+# passing for real); `soak-smoke` (30 minutes, mysql84 + mariadb1011), the two advisory cluster legs
+# and `report` live in soak.yml, the graph nightly.yml calls on the schedule — no pull request runs
+# them, not ci:full and not a diff of tests/soak.rs or tests/common/soak* (scripts/ci-cells.sh rule
+# 6), and a branch with no pull request proves them through the wrapper:
+# `gh workflow run nightly.yml --ref <branch> -f long_soak=true`, whose box the `soak` job forwards to
+# soak.yml's input of the same name (dispatching soak.yml by name needs it on the default branch first).
+# A run of this file never includes them, and the schedule never calls this file at all (#327): a push
+# to main has already run the full set on this very commit (#236), and the nightly adds only what that
+# push does not run, which is the soak graph and nothing else. The
 # long soak (tests/soak.rs `soak_long`) is not a CI job: GitHub Actions have time limits, so it
 # runs locally as a release gate through the repo's own runner, scripts/soak.sh: `scripts/soak.sh
 # long [hours]` (its `smoke [flavor]` is the same 30-minute smoke, run by hand). That runner
@@ -189,14 +201,9 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
-      # The two advisory cluster legs (gr84 in multi-primary, Galera RSU/IST churn) are best-effort
-      # and slow, so they are not part of a normal run: check this box to run them too. nightly.yml's
-      # schedule runs them without a box (see each job's `if`).
-      long_soak:
-        description: 'also run the advisory cluster legs (gr84 multi-primary, Galera RSU churn)'
-        required: false
-        type: boolean
-        default: false
+      # There is no `long_soak` box here any more (#327): the 30-minute soak and the two advisory
+      # cluster legs moved to soak.yml, the graph nightly.yml calls, where the same box lives — reached
+      # as `gh workflow run nightly.yml --ref <branch> -f long_soak=true`, which forwards it to soak.yml.
       # `selected=true` runs the PATH-SELECTED set of the pull request named by `pr_number` on the
       # branch head -- the set a ready pull request runs -- instead of the comprehensive set, and never
       # the 30-minute soak (scripts/ci-cells.sh rule 6). It is `ci:selected`'s dispatch: ci-selected-label.yml
@@ -215,16 +222,11 @@ on:
         required: false
         type: string
         default: ''
-  # Called by nightly.yml (the nightly on main HEAD). Its caller's event is `schedule`, so every
-  # regular job skips and only the soak jobs and report run; workflow_call is listed alongside
-  # schedule in those `if`s so the split holds whichever event name the called workflow sees.
-  workflow_call:
-    inputs:
-      long_soak:
-        description: 'also run the advisory cluster legs (gr84 multi-primary, Galera RSU churn)'
-        required: false
-        type: boolean
-        default: false
+  # No `workflow_call` (#327): the only caller was nightly.yml, and it called this file for the soak
+  # jobs alone. That forced the schedule's ceiling to carry the publish scopes the `image`/`release`
+  # jobs of this graph request (GitHub checks every job of a called graph, `if`-skipped ones
+  # included). Those jobs now live in soak.yml, which nothing but the schedule calls, so this file is
+  # triggered only by its own events and its ceiling is the one a push needs.
 
 # A newer run for the same ref and event cancels the superseded one, except on main, where
 # cancel-in-progress stays false: a running main verification is never cancelled. On main the
@@ -253,16 +255,17 @@ env:
   # there and never blocks a run.
   LV_TEST_LOGS: tmp/out/ci-test-logs
 
-# The cluster lanes below (failover-async, galera114, pxc84, gr84 and the two advisory nightly legs)
-# share these steps; YAML anchors are resolved before Actions reads the file.
+# The cluster lanes below (failover-async, galera114, pxc84, gr84) share these steps; YAML anchors
+# are resolved before Actions reads the file.
 #
 # Which of them block, and the only continue-on-error in the family (lv-super's ruling on item 1 and
 # item 2, 2026-11-27): failover-async, galera114, pxc84 and gr84 are the owner's four contractual
 # topologies (async + Multi-AZ, Galera, PXC 8.4, GR single-primary), so all four are BLOCKING - a
 # contractual lane behind continue-on-error reports a failure nobody acts on, which is "fix later".
-# gr84-mp (multi-primary) and galera114-rsu (RSU / IST churn) are best-effort topologies: they stay
-# advisory and nightly, and they are the only two jobs here that carry continue-on-error.
-# The cluster lanes below (failover-async, galera114, pxc84, gr84 and the two advisory nightly legs)
+# gr84-mp (multi-primary) and galera114-rsu (RSU / IST churn), the two best-effort topologies, are the
+# only whole JOBS of this family that ever carried continue-on-error; they are nightly legs and live in
+# soak.yml (#327). What stays advisory here is only the integration matrix's 4 non-contractual cells.
+# The cluster lanes below (failover-async, galera114, pxc84, gr84)
 # repeat their six shared steps (checkout, rust, the shared cargo cache, collect logs, upload logs,
 # stop the family) the way the rest of this file is written: Actions accepts anchors only inside
 # jobs, and a top-level key of its own (`x-cluster-steps`) makes the whole workflow file invalid -
@@ -282,10 +285,10 @@ jobs:
     # the SAME head sha already ran what this run would run. If one did, the run keys above come back
     # EMPTY (code=false, cells=[], every flag false), which is what skips every job of the run -- each
     # one already gates on a scope output -- and `covered=true` with the covering run's id, tier and
-    # URL names the proof. A run of main, a tag or the nightly is never covered: they prove their own
-    # tree, and they run their set every time.
+    # URL names the proof. A run of main or a tag is never covered: they prove their own tree, and they
+    # run their set every time. (The nightly used to be in that list too: it called this file for the
+    # soak jobs and skipped `scope`, and now it calls soak.yml instead, #327.)
     name: run scope
-    if: github.event_name != 'schedule' && github.event_name != 'workflow_call'  # the nightly runs only the soak jobs
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -334,7 +337,6 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           RUN: ${{ github.run_id }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          LONG_SOAK: ${{ inputs.long_soak }}
           # The `ci:selected` / selected-dispatch path (scripts/ci-cells.sh scope): a selected run proves
           # the PATH-SELECTED required set of `PR_INPUT` on this head rather than the cheap draft base
           # set or the comprehensive set. Empty for a normal run; scripts/ci-cover.sh still decides
@@ -377,7 +379,7 @@ jobs:
             # `units` may name soak30 (the map routes the soak's own files there) while no check of this
             # run is the 30-minute smoke: say so, so nobody waits for a job a pull request never gets.
             if grep -q '^soak30=false$' <<<"$want" && grep -E '^units=' <<<"$want" | grep -q soak30; then
-              echo "\`soak30=false\`: the 30-minute soak is not a pull request's check, the nightly and a manual run run it (scripts/ci-cells.sh rule 6). The bounded 5-minute soak is the PR's."
+              echo "\`soak30=false\`: the 30-minute soak is no check of this file at all — it is soak.yml's \`soak-smoke\`, which the nightly runs and a branch proves with \`gh workflow run nightly.yml --ref <branch> -f long_soak=true\` (#327, scripts/ci-cells.sh rule 6). The bounded 5-minute soak is the pull request's."
             fi
             if [ -n "$files" ]; then
               echo '<details><summary>how each changed path routes (scripts/ci-cells.sh)</summary>'; echo; echo '```'
@@ -1137,199 +1139,6 @@ jobs:
         if: always()
         run: docker compose down -v
 
-  gr84-mp:
-    # ADVISORY nightly: Group Replication in multi-primary mode (the same three services started with
-    # the interpolated single-primary/consistency/isolation flags). Tested, not supported (the GTID
-    # plan's Q-O1 recommendation, accepted by lv-super's ruling 5), so it annotates and never blocks.
-    name: cluster (group replication, multi-primary, advisory)
-    # Runs on the nightly (schedule) and on a manual run only with the long_soak box; never on a PR
-    # or a push to main, where the four contractual lanes are the whole story. `inputs`, not
-    # `github.event.inputs`: the box is declared under on.workflow_dispatch / on.workflow_call.
-    # `!cancelled()` and `covered != 'true'` (scripts/ci-cover.sh): it needs `scope` to read the cover,
-    # and on the nightly `scope` is skipped -- the nightly runs only the soak jobs -- so the job must not
-    # be dragged down with it, and a manual run whose proof already exists starts no lane either.
-    needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.covered != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && (inputs.long_soak == true || github.event_name == 'schedule') }}
-    # Best-effort leg, and one of only two `continue-on-error: true` in these lanes (lv-super's ruling on item 2, 2026-11-27): multi-primary GR is a best-effort topology, not one of the owner's four contractual ones, so it annotates the nightly and never blocks.
-    continue-on-error: true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      COMPOSE_FILE: docker-compose.test.yml
-      COMPOSE_PROFILES: cluster
-      SERVICES: gr84-1 gr84-2 gr84-3
-      GR_SINGLE_PRIMARY: "OFF"
-      GR_ENFORCE_EVERYWHERE: "ON"
-      GR_ISOLATION: READ-COMMITTED
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: pull the cluster's images (one bounded retry)
-        # #489: one bounded retry of the registry pull (pull, bounded wait for the registry, pull),
-        # then a clear failure naming the image if the second pull also fails -- a transient registry
-        # EOF must not be reported as a multi-primary failure. The step's own `--quiet-pull` starts
-        # are local after it (compose pulls only what is missing).
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
-      - name: start node 1 and bootstrap the group (multi-primary)
-        shell: bash
-        run: |
-          q() { docker compose exec -T -e Q="$2" "$1" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -uroot -proot -NB -e "$Q"'; }
-          # The container, not a guessed name: compose's own ps gives it, so this holds whatever
-          # project name the runner used.
-          addr() { local c; c=$(docker compose ps -aq "$1" | head -1); [ -n "$c" ] || { echo "::error::no container for $1" >&2; return 1; }; docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$c" | awk '{print; exit}'; }
-          docker compose up -d --quiet-pull gr84-1
-          docker compose up -d --wait --wait-timeout 300 gr84-1
-          R1=$(addr gr84-1); [ -n "$R1" ] || { echo "::error::no address for gr84-1"; exit 1; }
-          q gr84-1 "SET GLOBAL group_replication_local_address='$R1:33061'; SET GLOBAL group_replication_group_seeds='$R1:33061'; SET GLOBAL group_replication_bootstrap_group=ON; START GROUP_REPLICATION USER='lvdoc', PASSWORD='doc'; SET GLOBAL group_replication_bootstrap_group=OFF;"
-          for n in 2 3; do
-            docker compose up -d --quiet-pull gr84-$n
-            docker compose up -d --wait --wait-timeout 300 gr84-$n
-            R=$(addr gr84-$n); [ -n "$R" ] || { echo "::error::no address for gr84-$n"; exit 1; }
-            q gr84-$n "RESET BINARY LOGS AND GTIDS;" || { echo "::error::gr84-$n could not be emptied"; exit 1; }
-            q gr84-$n "SET GLOBAL group_replication_local_address='$R:33061'; SET GLOBAL group_replication_group_seeds='$R1:33061'; START GROUP_REPLICATION USER='lvdoc', PASSWORD='doc';"
-          done
-          for n in 1 2 3; do
-            got=0
-            for _ in $(seq 1 24); do
-              got=$(q gr84-$n "SELECT COUNT(*) FROM performance_schema.replication_group_members WHERE MEMBER_STATE='ONLINE'")
-              [ "$got" = 3 ] && break
-              sleep 5
-            done
-            [ "$got" = 3 ] || { echo "::error::gr84-$n never saw 3 ONLINE members in multi-primary mode"; exit 1; }
-            [ "$(q gr84-$n "SELECT @@GLOBAL.group_replication_single_primary_mode")" = 0 ] || { echo "::error::gr84-$n is not in multi-primary mode"; exit 1; }
-          done
-          # every member takes writes: the row a member wrote itself must reach the other two.
-          n=0
-          for w in 1 2 3; do
-            n=$((n+1))
-            q gr84-$w "CREATE DATABASE IF NOT EXISTS lvcl; CREATE TABLE IF NOT EXISTS lvcl.entities (id INT PRIMARY KEY, v INT NOT NULL); INSERT INTO lvcl.entities VALUES (10$n,$n);"
-          done
-          for n in 1 2 3; do
-            [ "$(q gr84-$n "SELECT COUNT(*) FROM lvcl.entities WHERE id IN (101,102,103)")" = 3 ] || { echo "::error::gr84-$n did not receive every member's write"; exit 1; }
-          done
-          echo ":warning: multi-primary GR is advisory (tested, not supported): see the GTID plan Q-O1." >> "$GITHUB_STEP_SUMMARY"
-      - name: collect server logs
-        if: failure()
-        run: |
-          mkdir -p server-logs
-          for s in $SERVICES; do
-            docker compose logs --no-color --timestamps "$s" > "server-logs/$s.log" 2>&1 || true
-          done
-          docker compose ps --all > server-logs/compose-ps.txt 2>&1 || true
-      - name: upload logs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cluster-logs-${{ github.job }}
-          path: |
-            server-logs/
-            tmp/out/test-logs/
-          retention-days: 7
-          if-no-files-found: ignore
-      - name: stop the family
-        if: always()
-        run: docker compose down -v
-
-  galera114-rsu:
-    # ADVISORY nightly: the Galera churn the blocking lane cannot afford the time for - an RSU DDL
-    # (which replicates nothing, so the plan's rule is "run it on every node"), and a node that leaves
-    # and rejoins through IST. Advisory: it annotates the nightly and never blocks a release.
-    name: cluster (galera, RSU and rejoin churn, advisory)
-    # Runs on the nightly (schedule) and on a manual run only with the long_soak box; never on a PR
-    # or a push to main, where the four contractual lanes are the whole story. `inputs`, not
-    # `github.event.inputs`: the box is declared under on.workflow_dispatch / on.workflow_call.
-    # `!cancelled()` and `covered != 'true'` (scripts/ci-cover.sh): it needs `scope` to read the cover,
-    # and on the nightly `scope` is skipped -- the nightly runs only the soak jobs -- so the job must not
-    # be dragged down with it, and a manual run whose proof already exists starts no lane either.
-    needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.covered != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && (inputs.long_soak == true || github.event_name == 'schedule') }}
-    # Best-effort leg, and the other of only two `continue-on-error: true` in these lanes (lv-super's ruling on item 2, 2026-11-27): Galera RSU/IST churn is best-effort, not one of the owner's four contractual topologies, so it annotates the nightly and never blocks.
-    continue-on-error: true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      COMPOSE_FILE: docker-compose.test.yml
-      COMPOSE_PROFILES: cluster
-      SERVICES: galera114-1 galera114-2 galera114-3
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: pull the cluster's images (one bounded retry)
-        # #489: one bounded retry of the registry pull (pull, bounded wait for the registry, pull),
-        # then a clear failure naming the image if the second pull also fails -- a transient registry
-        # EOF must not be reported as an RSU churn failure. The step's own `--quiet-pull` starts are
-        # local after it (compose pulls only what is missing), and its wsrep asserts are the gate
-        # that no churn runs against a node that never booted.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
-      - name: bootstrap the cluster and run the churn
-        shell: bash
-        run: |
-          q() { docker compose exec -T -e Q="$2" "$1" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -uroot -proot -NB -e "$Q"'; }
-          # The container, not a guessed name: compose's own ps gives it, so this holds whatever
-          # project name the runner used.
-          addr() { local c; c=$(docker compose ps -aq "$1" | head -1); [ -n "$c" ] || { echo "::error::no container for $1" >&2; return 1; }; docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$c" | awk '{print; exit}'; }
-          export GALERA_BOOTSTRAP=ON GALERA_ADDRESS_1=gcomm://
-          docker compose up -d --quiet-pull galera114-1
-          docker compose up -d --wait --wait-timeout 300 galera114-1
-          G1=$(addr galera114-1)
-          export GALERA_ADDRESS_2=gcomm://$G1
-          docker compose up -d --quiet-pull galera114-2
-          docker compose up -d --wait --wait-timeout 300 galera114-2
-          G2=$(addr galera114-2)
-          export GALERA_ADDRESS_3=gcomm://$G1,$G2
-          docker compose up -d --quiet-pull galera114-3
-          docker compose up -d --wait --wait-timeout 300 galera114-3
-          for n in 1 2 3; do
-            [ "$(q galera114-$n "SHOW GLOBAL STATUS LIKE 'wsrep_cluster_size'" | awk '{print $2}')" = 3 ] || { echo "::error::galera114-$n does not see 3 members"; exit 1; }
-          done
-          q galera114-1 "CREATE DATABASE IF NOT EXISTS lvcl; CREATE TABLE IF NOT EXISTS lvcl.entities (id INT PRIMARY KEY, v INT NOT NULL); INSERT INTO lvcl.entities VALUES (1,1),(2,2);"
-          # RSU: the DDL is applied on this node only, so the plan's rule is that the operator runs it
-          # on every node; the lane runs it on all three and asserts the schema matches everywhere.
-          for n in 1 2 3; do
-            q galera114-$n "SET SESSION wsrep_OSU_method=RSU; ALTER TABLE lvcl.entities ADD COLUMN note VARCHAR(32) NULL;"
-          done
-          for n in 1 2 3; do
-            [ "$(q galera114-$n "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='lvcl' AND table_name='entities' AND column_name='note'")" = 1 ] || { echo "::error::the RSU DDL did not reach galera114-$n"; exit 1; }
-          done
-          # a node leaves, the cluster keeps writing, the node rejoins through IST and still covers the
-          # state the others advanced to.
-          docker compose stop galera114-3
-          q galera114-1 "INSERT INTO lvcl.entities VALUES (777,777,'written-while-down');"
-          docker compose up -d galera114-3
-          docker compose up -d --wait --wait-timeout 300 galera114-3
-          for _ in $(seq 1 24); do
-            [ "$(q galera114-3 "SHOW GLOBAL STATUS LIKE 'wsrep_cluster_size'" | awk '{print $2}')" = 3 ] && break
-            sleep 5
-          done
-          [ "$(q galera114-3 "SHOW GLOBAL STATUS LIKE 'wsrep_cluster_size'" | awk '{print $2}')" = 3 ] || { echo "::error::galera114-3 never rejoined the cluster"; exit 1; }
-          [ "$(q galera114-3 "SET SESSION wsrep_sync_wait=1; SELECT COUNT(*) FROM lvcl.entities WHERE id=777")" = 1 ] || { echo "::error::the rejoined node missed the write it was down for"; exit 1; }
-          echo ":warning: Galera RSU / IST churn is advisory: see the GTID plan 3.3." >> "$GITHUB_STEP_SUMMARY"
-      - name: collect server logs
-        if: failure()
-        run: |
-          mkdir -p server-logs
-          for s in $SERVICES; do
-            docker compose logs --no-color --timestamps "$s" > "server-logs/$s.log" 2>&1 || true
-          done
-          docker compose ps --all > server-logs/compose-ps.txt 2>&1 || true
-      - name: upload logs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cluster-logs-${{ github.job }}
-          path: |
-            server-logs/
-            tmp/out/test-logs/
-          retention-days: 7
-          if-no-files-found: ignore
-      - name: stop the family
-        if: always()
-        run: docker compose down -v
-
   lint:
     name: lint (fmt + clippy)
     # `scope` first (scripts/ci-cover.sh): `lint` is the one expensive job that does not read a scope
@@ -1338,7 +1147,7 @@ jobs:
     # own green run (the draft's, or the `ci:selected` proof) already carries a SUCCESS `lint (fmt +
     # clippy)` check-run on this exact sha, and `base_covered` is scripts/ci-cover.sh saying so.
     needs: scope
-    if: github.event_name != 'schedule' && github.event_name != 'workflow_call' && needs.scope.outputs.covered != 'true' && needs.scope.outputs.base_covered != 'true'  # the nightly runs only the soak jobs
+    if: ${{ needs.scope.outputs.covered != 'true' && needs.scope.outputs.base_covered != 'true' }}
     runs-on: ubuntu-24.04
     # 30, not 20: the two feature clippy runs build their own dependency trees on a cache miss,
     # and the aws-secrets one (aws-config / aws-sdk-secretsmanager and the smithy stack) is large.
@@ -1347,6 +1156,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # the "guard (mechanical)" step below grades the pull request's own commits, so it needs the
+          # merge base with the base branch, which a depth-1 checkout cannot see; the repository is
+          # ~11 MiB of pack, so the full history costs seconds here and nothing else in this job reads
+          # more than HEAD
+          fetch-depth: 0
       - name: rust ${{ env.RUST_TOOLCHAIN }}
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
@@ -1379,6 +1193,33 @@ jobs:
         # this to the one step beside the other lint-level cargo runs, and the unit-tests job
         # compiles nothing (it runs the build-tests artifact).
         run: 'cargo test --locked --lib --features copyset-serde-compat otel::'
+      - name: guard (mechanical)
+        # The MECHANICAL half of the generic guard (.claude/agents/generic-guard.md), as one step of the
+        # job scripts/ci-cells.sh --required already names for every code diff: no model call, no
+        # secret, no new job, no new required check, nothing to mute (lv-super and the owner,
+        # 2026-12-09, after two LLM reviews of one code disagreed twice: a check with one fixed answer
+        # does not belong in a brief that can read it two ways). What runs here is the part that is a
+        # grep: the application names of S2, the copy-set layering of S3, the opaque names of S3b, the
+        # three SQL shapes of S5 whose server rules are known, the record of removed assertions (the
+        # #663 class), the test paths CI pins by name (#664: a unit test moved module, ci.yml kept the
+        # old path, and the step that greps its own log for `^test <path> ... ok$` failed hours later)
+        # and the panicking PostgreSQL row reads (#667: an int vs int8 mismatch and an unexpected NULL,
+        # both a `row.get`). Everything that needs READING the code stays in the guard brief, unchanged:
+        # R1 rebuild paths, R3 hot-path cost verification, R4 structure, R5 executor hooks, the
+        # magic-literal half of H1, the "may be JSON" half of R2. It grades HEAD against the merge base
+        # with the base branch, which is why the job's checkout above carries `fetch-depth: 0`: in a
+        # pull_request run HEAD is the merge commit GitHub builds for the PR, so its first parent is
+        # the base branch's tip and only a merge base says which commits are the pull request's own.
+        # With no base commit to read, the step FAILS here rather than passing vacuously on an empty
+        # diff it cannot see.
+        run: scripts/guard-mechanical.sh
+      - name: guard (mechanical) self-test
+        # The same script's own fixtures: every check RED on a planted violation in a throwaway git
+        # repo, GREEN on a clean diff and on the definition's allowed exceptions (a check that is only
+        # ever red is as useless as one that is only ever green, and the pair is what pins its VOCAB).
+        # No cargo, no servers, no network: like the CI-script self-tests beside it, the gate checking
+        # its own eyes.
+        run: scripts/guard-mechanical.sh --self-test
       - name: chaos-gate self-test
         # scripts/chaos-gate.sh gates the chaos and integration steps of this workflow: a failing
         # chaos test that tests/chaos-known-red.txt (or tests/integration-known-red.txt) does not
@@ -1499,7 +1340,7 @@ jobs:
     # Not part of the #647 base group, and it has no `base_covered` clause: this job runs the binaries
     # of THIS run's `build test binaries` artifact, so a run that builds must also run them (and `unit
     # tests` is a required check of every pull request, which `ci ok` insists on below).
-    if: ${{ always() && github.event_name != 'schedule' && github.event_name != 'workflow_call' && needs.scope.result == 'success' && needs.scope.outputs.covered != 'true' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
+    if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.covered != 'true' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -1975,8 +1816,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: integration
-          # The ONE writer of the shared cache (the run jobs never compile; soak-smoke, the only job
-          # that still builds its own binary, reads this cache on the nightly).
+          # The ONE writer of the shared cache (the run jobs never compile; soak.yml's `soak-smoke`, the
+          # only job that still builds its own binary, reads this cache on the nightly, #327).
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: build the engine, the lib tests and every integration suite
@@ -2382,15 +2223,62 @@ jobs:
         # this step's filters now sits where the m3/m1 prose already lives -- outside the script.)
         # (The prose lives here, not in the script: a run: block that contains ${{ }} is parsed as
         # one GitHub expression, capped at 21000 characters.)
+        # (The C3 + D1 paragraph below moved out of the run: script, the way #482 moved the filter
+        #  prose: a run: block that contains ${{ }} is parsed as ONE GitHub expression and has a
+        #  length cap, and this file's shard-d script had reached it -- the two pgsrc_items legs of
+        #  tests/pgsrc_items.rs needed the room their table entries take. Comments only moved.)
+        # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
+        # Both are tests of this shard whose own source skips a leg the server cannot serve, so
+        # they print SKIP and the guard below would refuse the cell:
+        #   ddl_generated_and_invisible_columns_mid_table (C3, lv-super ack msg_5131fdd5110c)
+        #     the STORED part needs generated columns in the row image; MariaDB >= 11.4 leaves them
+        #     out of WRITE_ROWS -> issue #7. Its gate: tests/ddl.rs:157-163 images_carry_stored()
+        #     = !is_mariadb() || server_version < (11,4), used at :186-192.
+        #   lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid (D1)
+        #     the scenario grows a GTID set and asks the server to resume by it; a server that
+        #     assigns no GTIDs answers the injector's SET @@SESSION.GTID_NEXT with ERROR 1781, so
+        #     the leg cannot run (tests/lifecycle.rs:1982-1991, `if !maria { gtid_mode != ON ->
+        #     skip }`; CI pins mysql80 and percona84 without --gtid-mode=ON).
+        # How each is filtered follows the owner rule lv-super quoted in its defect-4 ruling (max
+        # coverage: no filter may take a test away from a flavor that can pass it):
+        #   ddl: the binary is taken OUT of the group-wide invocation and run ONCE PER FLAVOR below
+        #     (lv_shard_d_ddl), so the --skip can name the exact flavors that cannot serve the test
+        #     and nothing else. Every flavor of the group that decodes generated columns in its row
+        #     image runs the whole ddl suite for real in this cell; a MariaDB >= 11.4 is the only
+        #     flavor that loses that one test, and its line says so and lists the flavors that run
+        #     it. That is also the proof: the loop asserts the unfiltered flavor's log holds
+        #     `... ok` for the test and the filtered flavor's log holds `N filtered out` >= 1, so
+        #     the filter cannot outlive the test and cannot widen by accident.
+        #   lifecycle: no per-flavor loop, because the filtered set is already exact -- the only
+        #     group where a flavor can be gtid_mode=OFF is the mysql group, and there the OFF
+        #     flavors (mysql80, percona84) are exactly the ones that cannot pass the leg, while the
+        #     group's other four and every MariaDB flavor take the test (its own source exempts
+        #     MariaDB, tests/lifecycle.rs:1982 `if !maria`). A group-wide --skip therefore removes
+        #     it only where it cannot pass; the proof loop after the gate (lv_shard_d_proof) still
+        #     re-runs it --exact against each flavor that can pass, so the read is in this cell.
+        # Both lists are decided from the server itself -- VERSION() and @@GLOBAL.gtid_mode, the two
+        # predicates the tests themselves use -- so a flavor that starts or stops behaving that way
+        # moves between the lists by itself, and filter and proof live in one place, so neither goes
+        # missing alone.
+        # STILL TRUE after the ruling, and said plainly: while the ddl filter is applied to a
+        # MariaDB >= 11.4 flavor, that flavor runs NONE of the test -- a libtest --skip is
+        # all-or-nothing, while the test's own skip prints SKIP and CONTINUES (tests/common/mod.rs
+        # :959-965), so its INVISIBLE and reorder legs would have run there. The ruling chose the
+        # narrowed filter over changing that line, so on >= 11.4 those two legs are a coverage gap;
+        # issue #7 owns the server behaviour. tests/ is untouched by this PR.
+        # (Also prose, so also outside the script, for the same length reason: why ddl is not in
+        #  shard d's catch-all, and where indexes' by-design reds are declared.)
+        # ddl and indexes are not in shard d's catch-all (scripts/ci-cells.sh SHARDS `own`): ddl runs
+        # once PER FLAVOR in its own loop below, because lv-super's defect-4 ruling (msg_5606ac298ef6)
+        # requires its filter to apply to the exact flavors that cannot serve the test, and ONE
+        # group-wide invocation cannot express that (a libtest --skip speaks for the whole run, not
+        # for one DSN). indexes (#278) runs in its own gated step below, so its by-design reds are
+        # declared through tests/indexes-known-red.txt and never folded into
+        # integration-known-red.txt, whose entries are real, temporary, owner-approved failures.
         run: |
           export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
-          # ddl and indexes are not in shard d's catch-all (scripts/ci-cells.sh SHARDS `own`): ddl runs
-          # once PER FLAVOR in its own loop below, because lv-super's defect-4 ruling (msg_5606ac298ef6)
-          # requires its filter to apply to the exact flavors that cannot serve the test, and ONE
-          # group-wide invocation cannot express that (a libtest --skip speaks for the whole run, not
-          # for one DSN). indexes (#278) runs in its own gated step below, so its by-design reds are
-          # declared through tests/indexes-known-red.txt and never folded into
-          # integration-known-red.txt, whose entries are real, temporary, owner-approved failures.
+          # (why ddl runs per flavor, and where indexes' reds are declared: the paragraph above
+          #  this run: block.)
           # Plain assignments, so a failing script stops the step (bash -e) instead of leaving an empty,
           # green shard.
           shard_suites=$(scripts/ci-cells.sh --binaries "${{ matrix.run }}")
@@ -2401,45 +2289,10 @@ jobs:
             || { echo "::error::scripts/ci-cells.sh named no suite for shard ${{ matrix.run }} or no --skip list"; exit 1; }
           set +o pipefail
           mkdir -p "$LV_TEST_LOGS"
-          # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
-          # Both are tests of this shard whose own source skips a leg the server cannot serve, so
-          # they print SKIP and the guard below would refuse the cell:
-          #   ddl_generated_and_invisible_columns_mid_table (C3, lv-super ack msg_5131fdd5110c)
-          #     the STORED part needs generated columns in the row image; MariaDB >= 11.4 leaves them
-          #     out of WRITE_ROWS -> issue #7. Its gate: tests/ddl.rs:157-163 images_carry_stored()
-          #     = !is_mariadb() || server_version < (11,4), used at :186-192.
-          #   lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid (D1)
-          #     the scenario grows a GTID set and asks the server to resume by it; a server that
-          #     assigns no GTIDs answers the injector's SET @@SESSION.GTID_NEXT with ERROR 1781, so
-          #     the leg cannot run (tests/lifecycle.rs:1982-1991, `if !maria { gtid_mode != ON ->
-          #     skip }`; CI pins mysql80 and percona84 without --gtid-mode=ON).
-          # How each is filtered follows the owner rule lv-super quoted in its defect-4 ruling (max
-          # coverage: no filter may take a test away from a flavor that can pass it):
-          #   ddl: the binary is taken OUT of the group-wide invocation and run ONCE PER FLAVOR below
-          #     (lv_shard_d_ddl), so the --skip can name the exact flavors that cannot serve the test
-          #     and nothing else. Every flavor of the group that decodes generated columns in its row
-          #     image runs the whole ddl suite for real in this cell; a MariaDB >= 11.4 is the only
-          #     flavor that loses that one test, and its line says so and lists the flavors that run
-          #     it. That is also the proof: the loop asserts the unfiltered flavor's log holds
-          #     `... ok` for the test and the filtered flavor's log holds `N filtered out` >= 1, so
-          #     the filter cannot outlive the test and cannot widen by accident.
-          #   lifecycle: no per-flavor loop, because the filtered set is already exact -- the only
-          #     group where a flavor can be gtid_mode=OFF is the mysql group, and there the OFF
-          #     flavors (mysql80, percona84) are exactly the ones that cannot pass the leg, while the
-          #     group's other four and every MariaDB flavor take the test (its own source exempts
-          #     MariaDB, tests/lifecycle.rs:1982 `if !maria`). A group-wide --skip therefore removes
-          #     it only where it cannot pass; the proof loop after the gate (lv_shard_d_proof) still
-          #     re-runs it --exact against each flavor that can pass, so the read is in this cell.
-          # Both lists are decided from the server itself -- VERSION() and @@GLOBAL.gtid_mode, the two
-          # predicates the tests themselves use -- so a flavor that starts or stops behaving that way
-          # moves between the lists by itself, and filter and proof live in one place, so neither goes
-          # missing alone.
-          # STILL TRUE after the ruling, and said plainly: while the ddl filter is applied to a
-          # MariaDB >= 11.4 flavor, that flavor runs NONE of the test -- a libtest --skip is
-          # all-or-nothing, while the test's own skip prints SKIP and CONTINUES (tests/common/mod.rs
-          # :959-965), so its INVISIBLE and reorder legs would have run there. The ruling chose the
-          # narrowed filter over changing that line, so on >= 11.4 those two legs are a coverage gap;
-          # issue #7 owns the server behaviour. tests/ is untouched by this PR.
+          # (C3 + D1: why each of shard D's two server-decided SKIPs is filtered this way, and
+          #  where each is proved, is the paragraph above this step's run: -- #482's rule that
+          #  prose stays out of the block, because an interpolation in it makes the whole block
+          #  one GitHub expression with a length cap.)
           LV_DDL_SKIP_FILTER=""; lv_ddl_run=""; lv_ddl_skip=""
           LV_LIFECYCLE_FILTER=""; lv_lc_run=""; lv_lc_skip=""
           if [ "${{ matrix.run }}" = d ]; then
@@ -2535,7 +2388,7 @@ jobs:
           # tmp/out/lv-worker-skipguard-285/inventory.md:
           #   soak_smoke_30m                         -> runs for real: soak-pr (job "soak smoke (5
           #                                            minutes)", step "soak smoke (5 minutes)"), and
-          #                                            the nightly soak-smoke leg
+          #                                            soak.yml's nightly `soak-smoke` leg (#327)
           #   soak_long                              -> runs for real: not in CI at all by design,
           #                                            it is the local release gate
           #                                            scripts/soak.sh long (GitHub Actions have time
@@ -3337,6 +3190,40 @@ jobs:
             pgtarget pg19 35437
           else
             pgtarget pg19 35437  # fast tier: the newest GA major
+          fi
+      # lazyview's own metadata tables on PostgreSQL (src/meta/postgres.rs, PR #667): its DDL,
+      # its translated migration list, its name index, its convenience view and its position
+      # column, proven against the servers that have to run them. One leg per major, the same
+      # ports the target legs above use -- pg16 included, because these are ordinary tables, not
+      # a replication slot, so the source floor that keeps pg16 out of the SOURCE legs does not
+      # apply here. LAZYVIEW_TEST_REQUIRE_PG=1 plus the require-by-name gate below mean a major
+      # that is not up cannot leave this step green, and the suite's own no-DDL and no-privilege
+      # proofs (its step 4) run on every one of them.
+      - name: postgres metadata DDL tests (pg16 + pg17 + pg18 + pg19, blocking)
+        env:
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_PG: "1"
+          # No pgsrc_meta_ddl_ test may report SKIP here (the rule the targets_pg_ legs use).
+          LAZYVIEW_TEST_STRICT: "pgsrc_meta_ddl_"
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          pgmeta() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pg-meta-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_meta_ddl -- \
+              --test-threads=1 --color never pgsrc_meta_ddl_ 2>&1 \
+              | tee "$log"
+            grep -q "^test pgsrc_meta_ddl_full_schema_migrations_and_position_converge \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_meta_ddl_full_schema_migrations_and_position_converge did not run and pass"; exit 1; }
+          }
+          if [ "$FULL" = true ]; then
+            pgmeta pg16 35432
+            pgmeta pg17 35433
+            pgmeta pg18 35434
+            pgmeta pg19 35437
+          else
+            pgmeta pg19 35437  # fast tier: the newest GA major
           fi
       # The chaos_tgt_pg_ scenarios of #242 for real, where the PostgreSQL target actually is: the
       # same faults the matrix jobs arm against their own server, here against pg16 through the
@@ -4618,13 +4505,13 @@ jobs:
       id-token: write
     uses: ./.github/workflows/publish-image.yml
 
-  # ---- Soak jobs (tests/soak.rs). All strict: LAZYVIEW_TEST_STRICT=soak_ is the harness's own
-  # strict mode (tests/common, from the tests-strict-targets PR), so a skipped soak scenario
-  # fails the job instead of printing a green SKIP line. soak-pr (bounded) runs where the scope
-  # selects it; soak-smoke (30 minutes) is the nightly's (nightly.yml calls this workflow on the
-  # schedule) and a manual run's: NEVER a pull request's, not ci:full and not a diff of the soak's own
-  # files (scripts/ci-cells.sh rule 6 keeps it that way). Both are bounded: the
-  # long soak (tests/soak.rs soak_long) runs locally, not here (see the header). ----
+  # ---- The bounded soak (tests/soak.rs), the pull request's half. Strict: LAZYVIEW_TEST_STRICT=soak_
+  # is the harness's own strict mode (tests/common, from the tests-strict-targets PR), so a skipped
+  # soak scenario fails the job instead of printing a green SKIP line. soak-pr (bounded 5 minutes) runs
+  # where the scope selects it. The 30-minute smoke (`soak-smoke`), the two advisory cluster legs and
+  # `report` are in soak.yml, the graph nightly.yml calls (#327): NEVER a pull request's, not ci:full
+  # and not a diff of the soak's own files (scripts/ci-cells.sh rule 6 keeps it that way). The long
+  # soak (tests/soak.rs soak_long) runs locally, not in either file (see the header). ----
 
   soak-pr:
     # The bounded soak: 5 minutes (LAZYVIEW_TEST_SOAK_MINUTES) on mysql84 and mariadb1011 (the
@@ -4632,7 +4519,8 @@ jobs:
     # job per flavor so the PR shows each as a check that runs, and tee+grep makes a run that never
     # executed the soak impossible: soak_smoke_30m must show as passed in the log. What the 5-minute
     # bound proves: the writers, the views and the checks run and settle for that window. The full
-    # five kinds of smoke chaos need the 30-minute smoke below (10 events per hour).
+    # five kinds of smoke chaos need the 30-minute smoke, which is soak.yml's nightly job (10 events
+    # per hour).
     name: soak smoke (${{ matrix.flavor }}, bounded 5 min)
     if: needs.scope.outputs.soak == 'true'  # scope (unit soak, or the comprehensive set); it needs the build-tests binaries
     needs: [scope, build-tests]
@@ -4785,114 +4673,6 @@ jobs:
         if: always()
         run: docker compose down -v
 
-  soak-smoke:
-    # Nightly (and a manual run): the 30-minute smoke on both LTS flavors, each on its own
-    # server. The test runs its own clock (tests/soak.rs SMOKE_MINUTES): 30 minutes plus the
-    # test's 30-minute margin, then the build and the server start inside the 75-minute job.
-    name: soak smoke (${{ matrix.flavor }})
-    # The nightly (schedule / workflow_call: `scope` is skipped there, hence !cancelled() and not the
-    # default success()), and a manual run, which is how a branch proves the smoke before merge.
-    # NEVER a pull request: not ci:full and not a diff of the soak's own files. `scope` keeps soak30
-    # false for every pull_request (scripts/ci-cells.sh rule 6 fails the map if it ever stops doing
-    # that). #449's first ready run 46774329279 ran this job on a CI-only diff because the unit set
-    # `full` was read as "soak30 too", and the soak's own 3600s cap turned the PR red.
-    needs: scope
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_call' || needs.scope.outputs.soak30 == 'true') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - flavor: mysql84
-            port: 33084
-          - flavor: mariadb1011
-            port: 33111
-    env:
-      COMPOSE_FILE: docker-compose.test.yml
-      FLAVOR: ${{ matrix.flavor }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: pull the soak server's image (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails -- a
-        # transient manifest EOF costs a retry here, not a lost soak smoke (the start below is local
-        # after it: compose pulls only what is missing).
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh "$FLAVOR"
-      - name: start ${{ matrix.flavor }} (in the background)
-        run: docker compose up -d --quiet-pull "$FLAVOR"
-      - name: rust ${{ env.RUST_TOOLCHAIN }}
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Reads the shared `integration` cache (build-tests is its one writer, on pushes and
-          # ready PRs); on the nightly this job is the only builder, but it stays a reader so the
-          # cache has a single writer.
-          shared-key: integration
-          save-if: false
-      - name: build the soak tests
-        run: cargo test --locked --test soak --no-run
-      - name: wait for ${{ matrix.flavor }}
-        run: docker compose up -d --wait --wait-timeout 300 "$FLAVOR"
-      - name: prove the soak server is up before any test
-        # #489: the 30-minute soak writes through the source and compares the view at convergence --
-        # meaningless without the server, so it runs only once this check says running and healthy.
-        timeout-minutes: 10
-        id: servers-up
-        run: scripts/ci-compose-require-up.sh "$FLAVOR"
-      - name: server version
-        run: docker compose exec -T "$FLAVOR" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"'
-      - name: soak smoke (30 minutes)
-        timeout-minutes: 65
-        env:
-          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
-          LAZYVIEW_TEST_SOAK: smoke
-          LAZYVIEW_TEST_STRICT: soak_
-        run: |
-          set -o pipefail
-          mkdir -p "$LV_TEST_LOGS"
-          cargo test --locked --test soak -- --test-threads=1 soak_smoke_30m 2>&1 \
-            | tee "$LV_TEST_LOGS/soak-smoke-${{ matrix.flavor }}.log"
-      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
-      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
-      # only way to keep this job green is to run every test for real in a job that has its subject.
-      - name: skip guard (no SKIP, no ignored tests)
-        run: |
-          set -o pipefail
-          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
-          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
-          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
-          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
-          if [ -n "$found" ]; then
-            echo "$found"
-            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
-            exit 1
-          fi
-          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
-      # The same two paths as soak-pr: report.md under tmp/out/lvs-soak/, and the engine logs under
-      # tmp/out/test-logs/ for the DEADLINE-DEATH case (the harness killed at its timeout writes no
-      # report.md, so only those logs are left — run 46274238858's mariadb1011 smoke left nothing).
-      - name: upload the soak report
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: soak-smoke-${{ matrix.flavor }}
-          path: |
-            tmp/out/lvs-soak/
-            tmp/out/test-logs/
-          retention-days: 14
-          if-no-files-found: warn
-      - name: stop ${{ matrix.flavor }}
-        if: always()
-        run: docker compose down -v
-
   ci-ok:
     # The ONE check a branch ruleset needs (owner 2026-11-27: "is there final ok job, whether its a
     # doc only change or code with fast run?"). It reports on every pull request -- docs-only, draft,
@@ -4909,19 +4689,19 @@ jobs:
     # though `decide` sets base_covered=true there too (the covering run carries the base check-runs with
     # the rest): demanding `unit` on it would fail the run for a job the cover skipped (#654).
     # Advisory matrix legs are continue-on-error and already report success; the known-red gate inside the
-    # cells already turns declared reds into success; publish/release/report are not here (not part of a
+    # cells already turns declared reds into success; publish/release are not here (not part of a
     # PR's verdict).
-    # soak-smoke is here for the runs that have it (a manual run): on a pull request it is always
-    # skipped, because no PR runs the 30-minute soak (scripts/ci-cells.sh rule 6), and skipped passes.
+    # The bounded soak (`soak-pr`) IS here: a PR can run it, and skipped still passes on the tiers that
+    # do not select it. The 30-minute smoke and the two advisory cluster legs are not: since #327 they
+    # live in soak.yml, the graph nightly.yml calls, so they are not jobs of this run at all -- a PR
+    # never ran them (scripts/ci-cells.sh rule 6) and `ci ok` judges only what this file can run.
     # The four contractual cluster lanes ARE here (this PR): they are jobs a PR can run -- the path
     # filter's own `if` decides -- and under a ruleset that requires only this check, a lane left out of
     # the list could report a failure nobody has to act on, which is exactly what "blocking" must not
-    # mean. Skipped still passes, so a PR that does not touch the resume-by-GTID path pays nothing. The
-    # two advisory legs are not here: gr84-mp and galera114-rsu never run on a PR at all (nightly only),
-    # so they belong with the nightly's own jobs, not with a PR's verdict.
+    # mean. Skipped still passes, so a PR that does not touch the resume-by-GTID path pays nothing.
     name: ci ok
-    needs: [scope, failover-async, galera114, pxc84, gr84, lint, helm, unit, deny, features, nodefault, build-tests, integration, integration-multi, integration-pg, integration-pg-multi, integration-pgsrc, e2e, scan-image, soak-pr, soak-smoke]
-    if: ${{ always() && github.event_name != 'schedule' && github.event_name != 'workflow_call' }}
+    needs: [scope, failover-async, galera114, pxc84, gr84, lint, helm, unit, deny, features, nodefault, build-tests, integration, integration-multi, integration-pg, integration-pg-multi, integration-pgsrc, e2e, scan-image, soak-pr]
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -4973,41 +4753,3 @@ jobs:
             fi
             echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
-
-  report:
-    # The nightly's own reporter (schedule and the nightly call only; a manual run never writes
-    # to the issue tracker): a failed nightly opens or updates the one open issue labelled
-    # `nightly` (GITHUB_TOKEN with issues: write; no secret). Only the soak jobs are in needs:
-    # a scheduled run is the soak (the regular jobs above already ran on the push to main), and the
-    # network-chaos scenarios run inside those integration jobs on the push, so they are not here.
-    name: report failed nightly
-    needs: [soak-smoke]
-    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_call') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      RESULTS: ${{ toJSON(needs) }}
-    steps:
-      - name: open or update the nightly issue
-        run: |
-          set -euo pipefail
-          body="Nightly soak run failed on main: $RUN_URL
-
-          Job results (from the run): $RESULTS
-
-          The network-chaos scenarios run inside the integration jobs of the push to main, not here: check their logs in that push's run."
-          gh label create nightly --repo "$GITHUB_REPOSITORY" --color B60205 \
-            --description "Failed nightly run on main" --force
-          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --label nightly --state open \
-            --json number --jq '.[0].number // empty')
-          if [ -n "$num" ]; then
-            gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body "$body"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --label nightly \
-              --title "Nightly soak run failed on main" --body "$body"
-          fi

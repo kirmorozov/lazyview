@@ -14,7 +14,9 @@ pub(crate) mod catalog;
 pub(crate) mod relation;
 /// The slot of the source: its name from `LAZYVIEW_INSTANCE_ID`, its lifecycle over an ordinary
 /// session, its position as the text a `Cursor` holds, and the flush point a keepalive may carry
-/// (PR S2c). Public, not `pub(crate)`, for the same reason as [`transport`]: the gated integration
+/// (PR S2c). The metadata tables that persist that text on a PostgreSQL meta connection are
+/// `crate::meta::postgres` (PR S4a), which guards every save with [`slot::parse_cursor`].
+/// Public, not `pub(crate)`, for the same reason as [`transport`]: the gated integration
 /// test (`tests/pgsrc_slot.rs`) drives it as a caller would.
 pub mod slot;
 /// The stream that turns the transport's events into items: the reader of the PostgreSQL family,
