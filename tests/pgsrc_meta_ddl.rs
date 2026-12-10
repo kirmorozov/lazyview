@@ -1052,15 +1052,14 @@ async fn verify_names_the_counter_once(
 
 /// (4)'s third half, the guard's `search_path` lesson from #668 (lv-super's addendum D): every
 /// catalog reference `ensure` makes names `pg_catalog`, so an object that shadows a catalog name
-/// cannot redirect an answer. The case builds a schema whose `pg_class`, `pg_namespace`,
-/// `pg_attribute`, `pg_index`, `pg_constraint`, `pg_depend`, `pg_rewrite`, `pg_attrdef`,
-/// `pg_collation` and `pg_indexes` are empty stand-ins and whose `pg_get_viewdef` and
-/// `to_regclass` are lies, puts it FIRST on the search path with `pg_catalog` listed after it —
-/// the one ordering where an unqualified name would resolve to the stand-in — and runs the same
-/// start again. A redirected read answers one of two ways, and both are caught here: it fails
-/// (the stand-ins have no `oid`/`nspname` to read, the lying `to_regclass` finds no table to
-/// migrate), or it decides something is missing and writes DDL (the watermark moves, and a
-/// `CREATE OR REPLACE VIEW` on a view that is already current is the very thing finding (A) was).
+/// cannot redirect an answer. The case builds a schema holding empty stand-ins of `pg_class`,
+/// `pg_namespace`, `pg_depend`, `pg_rewrite` and `pg_indexes` — the five the module reads — plus a
+/// lying `pg_get_viewdef` and `to_regclass`, puts it FIRST on the search path with `pg_catalog`
+/// listed after it (the one ordering where an unqualified name would resolve to the stand-in), and
+/// runs the same start again. A redirected read answers one of two ways, and both are caught here:
+/// it finds nothing where the catalog has rows, so the start concludes a piece is missing and
+/// writes DDL — which the watermark sees move, and which is the very `CREATE OR REPLACE VIEW`
+/// finding (A) was about — or the start stops on the missing table the lying `to_regclass` reports.
 async fn search_path_changes_nothing(
     client: &Client,
     schema: &str,
@@ -1072,21 +1071,22 @@ async fn search_path_changes_nothing(
         .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {sq}"))
         .await
         .with_context(|| format!("CREATE SCHEMA {shadow}"))?;
-    for rel in [
-        "pg_class",
-        "pg_namespace",
-        "pg_attribute",
-        "pg_index",
-        "pg_constraint",
-        "pg_depend",
-        "pg_rewrite",
-        "pg_attrdef",
-        "pg_collation",
-        "pg_indexes",
+    // The stand-ins carry only the columns the module's catalog reads name, with the same types
+    // the catalog gives them (`LIKE pg_catalog.pg_attribute` is not an option: its
+    // `attmissingval` is an `anyarray`, and a pseudo-type cannot be a table column). Empty is
+    // enough: an unqualified read that should have found the view, the dependency or the index
+    // finds nothing there, and the start answers by reaching for DDL — which the watermark below
+    // measures and the read-only leg would refuse outright.
+    for (rel, columns) in [
+        ("pg_class", "oid oid, relname text, relnamespace oid, relkind text"),
+        ("pg_namespace", "oid oid, nspname text"),
+        ("pg_depend", "classid oid, objid oid, refclassid oid, refobjid oid"),
+        ("pg_rewrite", "oid oid, ev_class oid"),
+        ("pg_indexes", "schemaname text, tablename text, indexname text"),
     ] {
         client
             .execute(
-                &format!("CREATE TABLE {sq}.{} (LIKE pg_catalog.{})", qid(rel), rel),
+                &format!("CREATE TABLE {sq}.{} ({})", qid(rel), columns),
                 &[],
             )
             .await
