@@ -234,7 +234,8 @@ line naming what was ignored (`src/config.rs`).
   `cargo test --lib` always plans every statement of the block planner's and the analyzer's test
   corpus under 8 fixed renamings (`src/analyzer/tests_rename.rs`); the known differences (RI-1 to
   RI-4) run in the ignored `rename_findings`.
-   The same file holds the strictest offline check,
+   The same `tests/rename_invariance.rs` (an integration binary, so `cargo test` runs it, not
+   `cargo test --lib`) holds the strictest offline check,
    `ri_renamer_round_trips_the_suites_statements`: every `.rs` under `tests/` and `tests/common/`
    is a **statement corpus** it reads off disk at run time, and every string literal that starts
    like SQL and parses is a statement the renamer must round-trip. A literal that *uses* a name
