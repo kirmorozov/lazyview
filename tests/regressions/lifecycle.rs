@@ -933,29 +933,35 @@ fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
             "replayed after a crash between two targets' writes",
         )
         .await?;
-        // Which answer each view took: the held table was never called current — the run refused
-        // `t1` there, either owing it the whole view (`write failed …`, #393, its rows did not
-        // answer) or holding its refresh's keys on the retry path (a `write failed …` whose write
-        // timed out); the view whose rows did answer (`r_tg_units`, never held) is caught up from
-        // the units its own rows named and must never be owed the whole view. Which refusal the
-        // log carries for the held table is the runner's load (#687); that it carries one, and
-        // that a refusal by unanswered rows comes with its whole-view debt, is the engine.
+        // Which answer each view took, judged on the two log facts that are the engine's and not
+        // the runner's load: the held table was never called current — the run refused `t1` on it,
+        // which of the two refusals it logged being the load's choice (#687) — and the view whose
+        // rows did answer (`r_tg_units`, never held) is caught up from the units its own rows
+        // named, so it must never be owed the whole view. The #393 whole-view debt is not proved
+        // by scraping this log, and no scrape of it could prove it: the two phrases such a scrape
+        // would compare, "did not answer" and "is owed the whole view", always stand together,
+        // because each record that names this refusal carries both — the `warn!` with which
+        // `Engine::note_refresh` hands the debt writes them in its one message
+        // (src/engine/refresh.rs), and so does the anyhow message of `replay_unread_failed`
+        // (src/engine/read.rs), which reaches the log as the error text of the `write failed …`
+        // line. A run that logged one logged the other, so an implication between them is a clause
+        // that cannot fail. What proves that a target whose rows did not answer is handed that
+        // debt and ends exact is the chaos.rs lock scenarios (`chaos_lock_blackhole_takeover`,
+        // `chaos_lock_fenced_instance_builds_nothing`) and `verify_targets` above, which compares
+        // both views on both targets once the lock is gone.
         let text = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
         let line = |needle: &str, v: &str| {
             text.lines()
                 .any(|l| l.contains(needle) && l.contains(&format!("view={v} target=t1")))
         };
         let refused = line("write failed", "r_tg_keyed");
-        let unanswered = line("did not answer", "r_tg_keyed");
-        let owed_keyed = line("is owed the whole view", "r_tg_keyed");
         let owed_units = line("is owed the whole view", "r_tg_units");
         ensure!(
-            refused && (!unanswered || owed_keyed) && !owed_units,
-            "the run did not keep t1 behind on the held table: refused it: {refused} (expected \
-             one `write failed … view=r_tg_keyed target=t1` — the whole-view refusal of #393 or \
-             the timed-out write of the retry path), its rows did not answer: {unanswered} with \
-             the whole-view debt logged: {owed_keyed} (a refusal by unanswered rows must owe the \
-             whole view); t1 owed the whole view of the view whose rows answered (r_tg_units): \
+            refused && !owed_units,
+            "the run did not keep t1 behind on the held table: it refused `t1` there: {refused} \
+             (expected one `write failed … view=r_tg_keyed target=t1` — either refusal of the \
+             held table: the whole-view one of #393 or the timed-out write of the retry path, \
+             #687); t1 owed the whole view of the view whose rows answered (r_tg_units): \
              {owed_units} (expected never — it is caught up from its own rows' units) — log {}",
             eng.log_path.display()
         );
