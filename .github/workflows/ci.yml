@@ -1407,6 +1407,21 @@ jobs:
         run: |
           scripts/ci-compose-pull.sh --self-test
           scripts/ci-compose-require-up.sh --self-test
+      - name: image build carve-out self-tests (#376)
+        # The two build steps of the `image smoke + end-to-end` job build through
+        # scripts/ci-image-build.sh (the pinned buildx, the log tee'd): a pull_request run whose
+        # PR was merged while the leg was queued gets a token with NO writable cache scopes, and
+        # buildx's unconditional cache-to export died AFTER the image was built and loaded (runs
+        # 45582567735 and 45548822450), reding the job before its smoke step ever ran. The script
+        # passes ONLY that failure -- its exact error string AND the tagged image in docker -- and
+        # these fixtures run every state through a stubbed docker: build ok, denial with the image
+        # loaded (pass), denial without it (red), a compile break (red), and a failure after the
+        # load with no denial (red: the case a continue-on-error on the step would have swallowed).
+        # They also check the buildx call kept the platform/tag/REVISION and the per-arch gha
+        # cache scopes publish-image.yml assembles from, that ci.yml still calls the script with
+        # unconditional smoke steps behind it, and that no cache-to crept back into the workflow.
+        # No docker, no buildx, no cache service: the gate checking its own eyes.
+        run: scripts/ci-image-build.sh --self-test
       - name: ci map self-test
         # scripts/ci-cells.sh decides what every run runs, so its gaps are checked before anything
         # else: every tracked src/ and tests/ path has its own rule (none falls to the full set
@@ -4153,21 +4168,21 @@ jobs:
 
       # The per-platform GitHub Actions caches written here are what the publish
       # job (publish-image.yml) builds from, so it only assembles and pushes.
+      # #376: the build goes through scripts/ci-image-build.sh (the pinned buildx of
+      # setup-buildx-action above) instead of docker/build-push-action, so the build log is
+      # tee'd to a file and the job can tell the post-merge cache-write denial -- the token
+      # of a run whose PR was already merged or closed has no writable cache scopes, and the
+      # unconditional cache-to export died AFTER the image was built and loaded, before the
+      # smoke step ever ran (runs 45582567735 and 45548822450) -- from a real build break.
+      # The script passes exactly that one failure (its exact error string AND the loaded
+      # image) and keeps everything else red; the platform, tag, REVISION, and the per-arch
+      # cache scopes and mode=max export are the ones the step had. scripts/ci-image-build.sh
+      # --self-test (the lint step "#376") pins both halves, so this cannot rot back.
       - name: build linux/amd64
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          tags: ${{ env.AMD64_IMAGE }}
-          build-args: |
-            REVISION=${{ github.sha }}
-          provenance: false
-          sbom: false
-          cache-from: |
-            type=gha,scope=image-amd64
-          cache-to: type=gha,scope=image-amd64,mode=max
+        run: scripts/ci-image-build.sh linux/amd64 "$AMD64_IMAGE"
       - name: smoke test linux/amd64
+        # Unconditional on purpose: the build step exits 0 only when the image is really
+        # loaded, so reaching this step IS the proof that a passed leg smoked a built image.
         run: make docker-smoke IMAGE="$AMD64_IMAGE"
       - name: binary version matches the tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -4255,21 +4270,9 @@ jobs:
         if: always()
         run: docker compose -f docker-compose.example.yml down -v
 
+      # #376: the same script and the same exact tolerance as the amd64 build above.
       - name: build linux/arm64
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/arm64
-          load: true
-          tags: ${{ env.ARM64_IMAGE }}
-          build-args: |
-            REVISION=${{ github.sha }}
-          provenance: false
-          sbom: false
-          cache-from: |
-            type=gha,scope=image-amd64
-            type=gha,scope=image-arm64
-          cache-to: type=gha,scope=image-arm64,mode=max
+        run: scripts/ci-image-build.sh linux/arm64 "$ARM64_IMAGE"
       - name: smoke test linux/arm64 (QEMU)
         run: |
           test "$(docker image inspect "$ARM64_IMAGE" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
