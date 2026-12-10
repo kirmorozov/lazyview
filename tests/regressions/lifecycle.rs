@@ -732,9 +732,15 @@ fn reg_crash_between_a_chunks_statements_keeps_its_units() {
 /// before the next run starts. Two views take the two answers of the replay window: on
 /// `r_tg_units` (no row identity, the CI view's shape) `t1` answers the replay's read, and its own
 /// rows name the orders it still owes; on `r_tg_keyed`, `t1`'s table is held by `LOCK TABLES …
-/// WRITE` while the replay reads it, so `t1` cannot say what it owes there, and it must be owed
-/// the whole view (the streamed catch-up) rather than the units `source` alone can name. Both are
-/// compared exactly on both targets once the lock is gone and the new run caught up.
+/// WRITE` while the replay runs, so `t1` may not be called current there at all: the run must
+/// keep it behind until the table frees — owed the whole view (the streamed catch-up) when its
+/// rows did not answer the replay's read (#393), or held on the retry path with the refresh's
+/// keys when its write could not finish inside the target timeout. Which of the two refusals a
+/// run logs is the runner's load, not the engine's choice (#687, CI run 48360008831: the laggard
+/// of the six flavor legs sharing one runner reached the second form), so what is judged is the
+/// refusal both forms share — the held table answered nothing to the replay and stayed exactly as
+/// the crashed run left it — and the rows both forms must reach: once the lock is gone, both
+/// targets are compared exactly.
 #[test]
 fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
     scenario("reg_cut_targets", |ctx| async move {
@@ -871,14 +877,16 @@ fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
                 exec(&mut tc, &format!("DROP TRIGGER lv_cut_{}_{op}", s.name)).await?;
             }
         }
-        // `t1`'s `r_tg_keyed` cannot answer the replay's read: a session of ours holds it.
+        // `t1` cannot be called current on `r_tg_keyed` while this run replays: a session of ours
+        // holds the table, so neither its rows nor its writes answer from here on.
         let mut lk = t1.conn().await?;
         exec(&mut lk, "LOCK TABLES r_tg_keyed WRITE").await?;
         let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
         // The lock is held until the replay is past the customer's delete, which a run shows one
         // of two ways: it asked `t1` about the locked table, got no answer and wrote `t1` nothing
         // there (`write failed … view=r_tg_keyed target=t1` — its position then waits for `t1`);
-        // or it never asked `t1` and reports itself applied past the delete.
+        // or its write to the held table could not finish inside the target timeout and went to
+        // the retry path (which likewise waits for `t1`, with the refresh's keys held).
         let behind = "view=r_tg_keyed target=t1";
         let log = eng.log_path.clone();
         let m = eng.metrics.clone();
@@ -893,6 +901,25 @@ fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
             }
         })
         .await?;
+        // While the lock stands, the held table is exactly what the crashed run left it: the
+        // replay wrote `t1` nothing there — every write that was attempted (the retry path of
+        // #687) is itself held by the lock — while `source` holds the truth. This is the refusal
+        // both log forms of the wait above share, judged on state rather than on which of them
+        // the runner's load happened to surface. One table reference per statement: a session
+        // that holds a `LOCK TABLES` may not name the held table twice in one query (1100).
+        let ann = scalar_i64(
+            &mut lk,
+            "SELECT COUNT(*) FROM r_tg_keyed WHERE name = 'ann'",
+        )
+        .await?;
+        let late = scalar_i64(&mut lk, "SELECT COUNT(*) FROM r_tg_keyed WHERE id = 9998").await?;
+        ensure!(
+            ann == 2 && late == 1,
+            "t1's held `r_tg_keyed` answered {ann} rows of the deleted customer and {late} of \
+             the order that arrived after the build (expected the 2 + 1 the crashed run left: \
+             `source` took the cut, `t1` was refused it) — the replay wrote the held table while \
+             its lock stood"
+        );
         exec(&mut lk, "UNLOCK TABLES").await?;
         lk.disconnect().await.ok();
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
@@ -906,20 +933,30 @@ fn reg_crash_between_two_targets_keeps_the_behind_targets_units() {
             "replayed after a crash between two targets' writes",
         )
         .await?;
-        // Which answer each view took: the locked table is owed the whole view, the one that
-        // answered is caught up from the units its own rows named.
+        // Which answer each view took: the held table was never called current — the run refused
+        // `t1` there, either owing it the whole view (`write failed …`, #393, its rows did not
+        // answer) or holding its refresh's keys on the retry path (a `write failed …` whose write
+        // timed out); the view whose rows did answer (`r_tg_units`, never held) is caught up from
+        // the units its own rows named and must never be owed the whole view. Which refusal the
+        // log carries for the held table is the runner's load (#687); that it carries one, and
+        // that a refusal by unanswered rows comes with its whole-view debt, is the engine.
         let text = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
-        let owed = |v: &str| {
-            text.lines().any(|l| {
-                l.contains("is owed the whole view") && l.contains(&format!("view={v} target=t1"))
-            })
+        let line = |needle: &str, v: &str| {
+            text.lines()
+                .any(|l| l.contains(needle) && l.contains(&format!("view={v} target=t1")))
         };
+        let refused = line("write failed", "r_tg_keyed");
+        let unanswered = line("did not answer", "r_tg_keyed");
+        let owed_keyed = line("is owed the whole view", "r_tg_keyed");
+        let owed_units = line("is owed the whole view", "r_tg_units");
         ensure!(
-            owed("r_tg_keyed") && !owed("r_tg_units"),
-            "the run owed t1 the whole view of r_tg_keyed: {}, of r_tg_units: {} (expected \
-             only the table whose rows could not answer) — log {}",
-            owed("r_tg_keyed"),
-            owed("r_tg_units"),
+            refused && (!unanswered || owed_keyed) && !owed_units,
+            "the run did not keep t1 behind on the held table: refused it: {refused} (expected \
+             one `write failed … view=r_tg_keyed target=t1` — the whole-view refusal of #393 or \
+             the timed-out write of the retry path), its rows did not answer: {unanswered} with \
+             the whole-view debt logged: {owed_keyed} (a refusal by unanswered rows must owe the \
+             whole view); t1 owed the whole view of the view whose rows answered (r_tg_units): \
+             {owed_units} (expected never — it is caught up from its own rows' units) — log {}",
             eng.log_path.display()
         );
         tc.disconnect().await.ok();
