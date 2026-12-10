@@ -277,8 +277,8 @@ src/lib.rs                               base lts
 # reads the filters a job holds, so a leg nobody's job selects is an error (run 47493182175:
 # "3 test(s) belong to [cluster], but no job of those units selects them"). Three of the four
 # steps are gated off with `if: false` while their issues block them (#568 galera, #569 pxc,
-# #570 gr; the promote leg awaits the owner ruling on #576) -- blocked legs, recorded as such in
-# ci.yml, not passing ones; one line each re-arms them when the issues land.
+# #570 gr; the mysql84 promote leg runs again since the #576 fix) -- blocked legs, recorded as
+# such in ci.yml, not passing ones; one line each re-arms them when the issues land.
 #
 # public_surface (the crates plan, 2026-12-07) is the compile-and-call pin on the API lazy-wire-fire
 # builds against: the seven items that were `pub(crate)` when lwf's host code was measured by rustc

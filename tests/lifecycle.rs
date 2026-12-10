@@ -717,6 +717,134 @@ fn lifecycle_crash_consistency() {
     });
 }
 
+/// #572 asked whether a load landing inside the first build can be lost for good. Its claim: the
+/// build's snapshot predates the load, the file/pos dump starts after the load, and the view stays
+/// short while it reads zero lag. The engine's order rules that out. The dump's start is read
+/// before any build reads, so a change is in a build's read, in the stream, or in both, and the
+/// stream's delete-before-insert absorbs the "both". This test pins it on a real server.
+///
+/// A fresh schema starts on the file/pos dump: no saved cursor, and on a GTID server the seed's
+/// high-water mark holds the set back, which is the `held_back` of the issue's log. While the
+/// engine starts, a session of the test holds every table the views read under
+/// `LOCK TABLES … WRITE`, so the first read of them waits on the metadata lock. That session then
+/// commits a load, after the dump's start and before any build has read it. It also starts a paced
+/// writer, whose statements queue behind the same lock. Once the lock goes, the builds read while
+/// the writer keeps committing until every view is live, so some changes land after a build's
+/// read, where only the stream carries them. The writer then stops. At convergence every view is
+/// exact against its own definition, and the dump started at or before the gated load.
+#[test]
+fn lifecycle_first_build_racing_a_load_converges_exact() {
+    scenario("lc_first_build_race", |ctx| async move {
+        const T: Duration = Duration::from_secs(180);
+        let db = ctx.new_db("lc_fbrace").await?;
+        let views = common::recovery::neutral_views();
+        {
+            let mut c = db.conn().await?;
+            exec_all(&mut c, &common::recovery::neutral_ddl()).await?;
+            ensure_lazyview_table(&mut c).await?;
+            add_views(&mut c, &common::recovery::specs(&views)).await?;
+            exec_all(
+                &mut c,
+                &common::recovery::seed_statements(ctx.sub_seed("fbrace"), 200),
+            )
+            .await?;
+            c.disconnect().await.ok();
+        }
+        // The setup run validates the definitions against these tables, so it runs before the
+        // gate; the engine then skips its own.
+        setup_run(&db).await?;
+        let mut gate = db.conn().await?;
+        exec(
+            &mut gate,
+            "LOCK TABLES entities WRITE, items WRITE, links WRITE",
+        )
+        .await?;
+        let mut e =
+            common::engineproc::EngineProc::start(&ctx, &db, &[("LAZYVIEW_TEST_SKIP_SETUP", "1")])
+                .await?;
+        let waiting = format!(
+            "DB = '{}' AND STATE LIKE 'Waiting for table metadata lock%'",
+            db.name
+        );
+        let (dbr, wr) = (&db, &waiting);
+        wait_until(
+            "the engine's first read of the views' tables to wait on the gate",
+            T,
+            || async move {
+                let mut p = dbr.conn().await?;
+                let n = session_ids(&mut p, wr).await?.len();
+                p.disconnect().await.ok();
+                Ok(n > 0)
+            },
+        )
+        .await?;
+        // The load: committed after the dump's start was read, before any build read the tables.
+        let before = server_position(&mut gate).await?;
+        for id in 72_000..72_040 {
+            exec(
+                &mut gate,
+                &format!(
+                    "INSERT INTO items (id, entity_id, qty, price) VALUES ({id}, {}, 20, '10.00')",
+                    1 + id % 8
+                ),
+            )
+            .await?;
+            if id % 2 == 0 {
+                exec(
+                    &mut gate,
+                    &format!("INSERT INTO links (id, item_id, tag) VALUES ({id}, {id}, 'tz')"),
+                )
+                .await?;
+            }
+        }
+        let writer = common::recovery::Writer::start(
+            &db,
+            ctx.sub_seed("fbrace-writer"),
+            2,
+            Duration::from_millis(20),
+        )?;
+        exec(&mut gate, "UNLOCK TABLES").await?;
+        gate.disconnect().await.ok();
+        e.wait_ready(T).await?;
+        let ran = writer.stop().await?;
+        ensure!(ran > 0, "the writer ran no statement while the builds read");
+        common::recovery::recover(&mut e, &db, T).await?;
+        common::recovery::assert_views_exact(&db, &views).await?;
+        let line = common::engineproc::first_line_with(
+            &e.log_path,
+            "binlog dump anchored on the file and position",
+            &mut 0,
+        )
+        .with_context(|| {
+            format!(
+                "a fresh start did not dump by file and position; log tail:\n{}",
+                e.log_tail(30)
+            )
+        })?;
+        let at = line
+            .split_once(" position=")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|p| p.rsplit_once(':'))
+            .and_then(|(file, pos)| {
+                Some(lazyview::source::Position {
+                    file: file.to_string(),
+                    pos: pos.parse().ok()?,
+                })
+            })
+            .with_context(|| format!("no position in the anchor line: {line}"))?;
+        ensure!(
+            at <= before,
+            "the dump started at {at}, after the gated load's first commit at {before}: the gate did \
+             not hold the engine where the race is"
+        );
+        ctx.log(format!(
+            "dump anchored at {at}; gated load from {before}; {ran} writer statements raced the builds"
+        ));
+        e.stop()?;
+        Ok(())
+    });
+}
+
 /// Chained views whose definitions arrive together with (or before) their upstream view — at
 /// startup and while streaming — must still be built (in dependency order) and become ready.
 #[test]

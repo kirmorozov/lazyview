@@ -1141,6 +1141,22 @@ struct Engine {
     /// file/pos rules answer alone, which is how a position this server never wrote is caught by
     /// the server's own dump error instead of being resumed over.
     gtid_seed_unproven: bool,
+    /// The run resumed on a server other than the one that wrote its cursor (an adoption by the
+    /// GTID set, `Adopt::Resume` at start, #576), and the boundary still stands on the cursor's
+    /// file and position: that server's coordinates. A binlog position means something only on
+    /// the server whose binlog it names. Compared with this server's positions it is above or
+    /// below them by the accident of file numbering, so nothing may compare it with them. The
+    /// start normally clears this at once ([`Self::adopted_start`] puts the cursor into this
+    /// server's coordinates before anything reads it). It stays set only when the set cannot
+    /// anchor a dump here, and then it keeps the identity owed and the #393 window open.
+    foreign_start: bool,
+    /// This server's identity, owed to the status row after an adopted start until the row holds
+    /// a position in this server's own coordinates: saved right after the first whole save of
+    /// one (`persist_position`), never before it. A row that named this server next to another
+    /// server's file and position would send the next start down the file/pos resume path,
+    /// where that file is either missing ("no longer available", and with
+    /// `LAZYVIEW_ON_MISSING_BINLOG=fail` the views marked unusable) or holds other contents.
+    identity_owed: Option<String>,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog
     /// end, read once at the start. The run before this one saved its position only after a
     /// flush had written every target, so it may have left the targets of one view at different

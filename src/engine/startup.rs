@@ -795,6 +795,8 @@ impl Engine {
             executed_dirty: false,
             gtid_seed_hiw: None,
             gtid_seed_unproven: false,
+            foreign_start: false,
+            identity_owed: None,
             replay_until: None,
             catchup_hooks,
             replay_unread: Vec::new(),
@@ -977,6 +979,10 @@ impl Engine {
                         "resuming on server {identity}: its GTID state covers the saved set of \
                          {start} (written by server {saved}); the stream opens by GTID"
                     );
+                    // #576: from here until the dump names this server's own coordinates, the
+                    // boundary is the cursor's file and position, which belong to server
+                    // `saved`. See `Engine::foreign_start`.
+                    e.foreign_start = true;
                     None
                 }
                 Adopt::Stop(why) => Some((
@@ -1024,6 +1030,27 @@ impl Engine {
                 }
             }
         }
+        // #576: an adopted cursor's file and position belong to the server that wrote it. Before
+        // anything takes a position from the start (the boundary, the builds' `started`, the saves,
+        // the applied position `/metrics` reports), the cursor moves into this server's own
+        // coordinates and keeps its set. Left as it was, every comparison with this server's
+        // positions came out by the accident of file numbering: an applied position frozen above
+        // this server's binlog, which a caught-up check believes, and a status row naming this
+        // server next to another server's file.
+        if e.foreign_start {
+            if let Some(at) = e.adopted_start(&start).await {
+                info!(
+                    adopted = %start.to_position(),
+                    position = %at,
+                    "the adopted cursor's file and position belong to the server that wrote it; \
+                     on this server its set starts the stream at this position, which every \
+                     position this run saves and reports follows from"
+                );
+                start = Cursor::from_position(e.flavor, &at)
+                    .with_gtid(start.gtid().map(str::to_string));
+                e.foreign_start = false;
+            }
+        }
         // #393: what the run before this one applied lies between the saved position and the
         // binlog end read here — it held the lock this run has now taken, and a replaced instance
         // starts no write once its lock is unproven — so until the saved position passes it, the
@@ -1041,7 +1068,12 @@ impl Engine {
                    may hold different rows until the saved position passes this mark");
             e.replay_until = Some(until);
         }
-        if !identity.is_empty() {
+        // An adopted cursor keeps the identity of the server that wrote it until this server's own
+        // position goes into the row (`Engine::identity_owed`): the row's identity and its position
+        // are one pair.
+        if e.foreign_start {
+            e.identity_owed = Some(identity.clone());
+        } else if !identity.is_empty() {
             e.meta
                 .run(async |c| meta::save_identity(c, &e.cfg.instance_id, &identity).await)
                 .await?;
@@ -1147,6 +1179,75 @@ impl Engine {
         e.persist_position(true).await?;
         e.update_gauges();
         Ok(Some((e, Some(start.to_position()))))
+    }
+
+    /// #576: where an adopted cursor (`foreign_start`) starts on this server, in this server's
+    /// own coordinates. The server answers that itself. Asked for a dump by the set, it starts in
+    /// the first of its binlog files that holds a transaction outside the set, and the dump's
+    /// opening rotate names that file. Everything before it is in the set, so the position is a
+    /// boundary the set covers: a resume by the set starts there anyway, and a file/pos resume
+    /// from it re-reads only transactions the views already hold (delete-before-insert absorbs
+    /// them) and never skips one.
+    ///
+    /// `None` keeps the cursor as it was. That happens when the set cannot anchor a dump on this
+    /// server, which the adoption rules leave open only on MariaDB (a `domain-server` pair the set
+    /// never saw, the stream's fourth condition), or when no dump could be opened. The stream then
+    /// meets the same refusal and answers it as before.
+    ///
+    /// Cost: one dump connection, opened and closed once per adopted start, on the start path.
+    pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Option<Position> {
+        let set = start.gtid()?.to_string();
+        if self.flavor == source::Flavor::MariaDb {
+            let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
+                Ok(st) => source::maria::dump_state_unnamed(
+                    st.binlog_state.as_deref().unwrap_or(""),
+                    &set,
+                ),
+                Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
+            };
+            if unnamed.is_some() {
+                return None;
+            }
+        }
+        let from = start.to_position();
+        let opened = supervisor::retrying(
+            &self.metrics,
+            "locating the adopted cursor on this server",
+            supervisor::Policy::CONNECT,
+            || async {
+                tokio::time::timeout(
+                    BINLOG_CONNECT_TIMEOUT,
+                    source::Reader::connect(
+                        self.cfg.source_family,
+                        self.binlog_opts.clone(),
+                        self.cfg.server_id,
+                        self.flavor,
+                        &from,
+                        Some(&set),
+                        self.cfg.heartbeat,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "timed out after {BINLOG_CONNECT_TIMEOUT:?}"
+                    ))
+                })
+            },
+        )
+        .await;
+        match opened {
+            // The reader starts at `from` and only the opening rotate moves it: a reader still at
+            // `from` heard nothing from this server about where it starts.
+            Ok(reader) => Some(reader.position().clone()).filter(|at| *at != from),
+            Err(err) => {
+                warn!(
+                    "cannot locate the adopted cursor on this server: {err:#}; the stream asks \
+                       again from the cursor as it was saved"
+                );
+                None
+            }
+        }
     }
 
     pub(super) fn idx_of(&self, def_id: u64) -> Option<usize> {
