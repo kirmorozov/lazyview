@@ -185,6 +185,14 @@ tests/pgsrc_slot.rs                      base lts pgsrc
 # rule 7 pins both sides from the map. (No apostrophe: this block sits inside a single-quoted
 # assignment.)
 tests/pgsrc_meta_ddl.rs                  base lts pg
+# the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
+# PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
+# Relation message a row depends on, which a replication session refuses to answer. It is a `pgsrc`
+# leg of the step "items + descriptions + ack (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
+# with the same require-by-name gate. A group cell has no source, so there it would only print a
+# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
+# instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
+tests/pgsrc_items.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -337,6 +345,15 @@ src/lib.rs                               base lts
 # is the step "postgres source code", which names each of them again — rule 5 fails if the step stops
 # naming one, the same gate #482 built for the transport's two tests.
 #
+# S2g (#57) is the same shape a third time, on the layer above the transport. The one test of
+# tests/pgsrc_items.rs reads a real slot through PgReader, so it needs a source twice over: the
+# walsender session for the changes, and a catalog read for the Relation message every row depends on
+# (a replication session answers no such query, which is why the reader opens a second session — the
+# test proves that design by its effect). The cells skip it; the step "items + descriptions + ack
+# (pg17 + pg18 + pg19, blocking)" runs it by name with the same gate. Its other half, the mapping of
+# events to items, needs no server and is the six lib tests under pgsrc::stream::tests::, which the
+# step "postgres source code" names one by one.
+#
 # failover_source (PR #558), the four filters after binlog_stream: the purge scenario is its own
 # step of the integration job (ci.yml, one flavor at a time: a live dump pins the binlogs of a
 # MariaDB server while it purges), so the cells must not run it. The three topology filters are
@@ -429,6 +446,7 @@ pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   
 pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
+pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster

@@ -1,0 +1,438 @@
+//! The PostgreSQL source's stream (issue #57, PR S2g): the transport's events become **items**.
+//!
+//! [`crate::pgsrc::transport`] delivers what a walsender session says: `Data`, `Begin`, `Commit`,
+//! `Heartbeat`, in the server's order. This turns those into what a consumer of a *logical* stream
+//! consumes — one item per change, the transaction's boundaries around them, and the description of
+//! every relation that appeared cached on the way — and it is the shape
+//! [`crate::source::SourceItem`]'s PostgreSQL arm carries to the engine. A `Reader` of this family owns one
+//! [`PgReader`], the way the MySQL family's owns [`crate::binlog::BinlogReader`].
+//!
+//! # What a session owns
+//!
+//! Two sessions, because PostgreSQL will not do both on one:
+//!
+//! - the **walsender** ([`ReplicationStream`]), which streams the changes and answers the server's
+//!   keepalives. It cannot run a catalog query: an ordinary statement on a replication session is
+//!   refused (`crate::pgsrc::catalog`'s premise, and the reason S2f's loader takes a `GenericClient`
+//!   rather than a walsender).
+//! - one **ordinary** session, which owns the slot's lifecycle ([`Slot`]) and reads `pg_catalog` for
+//!   every [`crate::pgoutput::Relation`] message the stream describes ([`RelationMaps::on_relation`]). It is opened
+//!   once, at connect, and idle between descriptions: pgoutput describes a relation once per session
+//!   (pinned live by `pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits`), so on
+//!   a steady stream this connection does nothing at all.
+//!
+//! # The cost, stated (owner's rule: no hidden cost on the per-event path)
+//!
+//! - **Per row**: nothing. The payload's [`Bytes`] is handed over unmoved (one refcount bump), the
+//!   operation and the relation OID are a tag byte and four bytes read off its front, and the
+//!   relation's catalog entry is one `HashMap` probe made by the caller. No allocation, no copy, no
+//!   tuple parse.
+//! - **Per transaction**: one [`Open`] — the `u32` transaction id and the `u64` position its changes
+//!   end at — stored on the reader, plus the one small `String` the commit's cursor renders to
+//!   ([`crate::pgsrc::slot::cursor_text`], the single definition of that text). That is the whole of
+//!   what knowing the xid costs: per *transaction*, never per row.
+//! - **Per relation description**: one catalog read, and only when the definition is not the one
+//!   already cached ([`RelationMaps::needs`]).
+//!
+//! The queue the events ride is the transport's, bounded by bytes under #482's guard note; this layer
+//! holds at most one event at a time (it takes an event and returns its item), so it adds no bound of
+//! its own to state.
+//!
+//! # What is NOT here yet
+//!
+//! - **Reading a value out of a row**: [`PgItem::Row`]'s `data` is the pgoutput record, and the
+//!   tuple → value conversion of pgoutput's text format (what
+//!   [`crate::binlog::BinlogReader::decoded_rows`] answers for the binlog) is PR S2h's, together with the
+//!   [`crate::datum::RowImage`] arm that carries a PostgreSQL image to the feeds. This layer
+//!   resolves a relation and refuses an unknown one; it never looks at cells.
+//! - **Resuming from a saved position**: the reader starts where the slot says, which is right while
+//!   the engine's saved position for this family can only be the slot's own. PR S3c adds the fence
+//!   ([`Open`]'s two values are what it compares) and the re-anchor.
+//! - **The publication**: S2d's preflight creates and checks it; this layer only names it.
+
+use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
+
+use super::relation::RelationMaps;
+use super::slot::Slot;
+use super::transport::{Event, Options, ReplicationStream};
+use crate::binlog::ImageRead;
+use crate::catalog::TableInfo;
+use crate::pgoutput;
+
+/// How long the catalog session lets a read block: it only ever reads `pg_catalog`, and the stream
+/// must not wait forever behind a lock someone holds on the source. The same setting the target's
+/// sessions get ([`crate::target::postgres::session_setup`]), chosen for a reader rather than a
+/// writer.
+const CATALOG_LOCK_WAIT_S: u64 = 5;
+
+/// One pgoutput row record's operation, as [`PgItem::Row`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgOp {
+    /// pgoutput's `'I'`.
+    Insert,
+    /// pgoutput's `'U'`. The old tuple rides in `data`; whether it is a usable row is
+    /// [`RelationMaps::old_image`]'s answer, which is `REPLICA IDENTITY`'s question.
+    Update,
+    /// pgoutput's `'D'`.
+    Delete,
+}
+
+impl PgOp {
+    /// The operation a pgoutput record's tag byte names, or `None` for a record that is not a row.
+    fn of_tag(tag: u8) -> Option<Self> {
+        match tag {
+            b'I' => Some(PgOp::Insert),
+            b'U' => Some(PgOp::Update),
+            b'D' => Some(PgOp::Delete),
+            _ => None,
+        }
+    }
+}
+
+/// One item of the PostgreSQL source: a change, or the boundary of the transaction it belongs to.
+///
+/// The engine holds these through [`crate::source::SourceItem`]'s PostgreSQL arm (the enum arm
+/// itself is the next row of the S-series). Like the MySQL family's
+/// items, an item borrows nothing that can move under it: a row owns its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgItem {
+    /// The transaction the following [`PgItem::Row`] items belong to has begun.
+    ///
+    /// `xid` is what a consumer keys its per-transaction state on — it exists on the wire only in
+    /// this record, which is why the transport decodes it and this layer keeps it
+    /// ([`PgReader::open_txn`]). `final_lsn` is where the transaction's changes end, below the `end`
+    /// of the [`PgItem::Commit`] that closes it by the size of the commit record.
+    Begin { xid: u32, final_lsn: u64 },
+    /// One row changed in `rel_id` — the publisher-side `pg_class` OID, which is the key the
+    /// `Relation` message described it under ([`PgReader::table`], [`PgReader::image`]).
+    ///
+    /// `data` is the whole pgoutput record, tag byte and all: reading cells out of it is PR S2h's.
+    Row {
+        /// The relation the row is of, as the `Relation` message named it.
+        rel_id: u32,
+        /// Which statement changed it.
+        op: PgOp,
+        /// The pgoutput record, from the socket unmoved.
+        data: Bytes,
+    },
+    /// The transaction ended, at a position the consumer may ack and resume from.
+    ///
+    /// `end` is the number to hand [`PgReader::acknowledge`] — the end of the commit record, the only
+    /// position that is safe to release WAL up to; `cursor` is the same position in the text the
+    /// metadata tables store. Both are carried because the engine needs the text for
+    /// `materialized_views.source_cursor` and the number for the protocol, and rendering it here
+    /// keeps [`crate::pgsrc::slot::cursor_text`] the only definition of that text.
+    Commit { end: u64, cursor: String },
+    /// A `TRUNCATE` of one or more relations, which pgoutput reports as its own record in a
+    /// transaction of its own. The engine's handling is the one a MySQL `TRUNCATE` gets (a `Query`
+    /// event): every view that reads one of the relations is rebuilt, because its rows are gone
+    /// without a delete per row to follow.
+    Truncate,
+    /// The session is alive and had nothing to send (S2g). The engine's silence arm is its own and
+    /// stays in the engine (issue #669 moves it from a binlog-position test to byte counting); this
+    /// is the fact the transport reports, handed across unchanged so the item layer is not the place
+    /// a stalled source hides.
+    Heartbeat,
+    /// A record the engine has no handling for: a `Type` description, an `Origin` (a transaction
+    /// replayed from another node), a `pg_logical_emit_message` message. Not an error — PostgreSQL is
+    /// allowed to say things, and a record that cannot change a row must not stop a stream.
+    Other,
+}
+
+/// The transaction the stream is inside: the two values its `Begin` carried, which a commit's cursor
+/// and PR S3c's fence are built from. One per open transaction, on the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Open {
+    /// The server's transaction id. What the engine's per-transaction state keys on; storing it here
+    /// is the whole of this layer's per-event cost.
+    xid: u32,
+    /// Where the transaction's changes end, as its `Begin` record reported it.
+    final_lsn: u64,
+}
+
+impl PgItem {
+    /// One transport event, as an item — or `None` when the event is not a consumer's business (a
+    /// `Relation` message, which the reader applies to its cache instead).
+    ///
+    /// This is the whole of the mapping that needs no session, which is why it is a function rather
+    /// than lines inside [`PgReader::next_item`]: the tests of this module pin the contract — the
+    /// order, what each item carries, what is refused — with no server in sight.
+    ///
+    /// `open` is the transaction the stream is inside, updated as the boundaries pass: a `Commit`'s
+    /// cursor is rendered against the `Begin` that opened the transaction it closes.
+    fn from_event(event: Event, open: &mut Option<Open>) -> Result<Option<Self>> {
+        match event {
+            Event::Begin { xid, final_lsn } => {
+                *open = Some(Open { xid, final_lsn });
+                Ok(Some(PgItem::Begin { xid, final_lsn }))
+            }
+            Event::Commit { end } => {
+                // A commit that arrived with no Begin before it is a stream whose boundaries were
+                // cut — the reader would hand out a cursor for a transaction it never saw open.
+                // Loud, rather than a cursor built from a transaction id of zero.
+                let opened = open.take().ok_or_else(|| {
+                    anyhow!(
+                        "a Commit at {end} arrived with no Begin before it: the stream's \
+                         transaction boundaries are cut (issue #57)"
+                    )
+                })?;
+                debug_assert!(
+                    opened.final_lsn <= end,
+                    "the Commit at {end} closed a transaction whose changes end at {}: the \
+                     boundaries are out of order",
+                    opened.final_lsn
+                );
+                Ok(Some(PgItem::Commit {
+                    end,
+                    cursor: crate::pgsrc::slot::cursor_text(end),
+                }))
+            }
+            Event::Heartbeat => Ok(Some(PgItem::Heartbeat)),
+            Event::Data { payload, .. } => {
+                // Every pgoutput record is a tag byte, and every record this layer reads has the
+                // relation OID right after it. Nothing here parses a tuple.
+                let tag = payload
+                    .first()
+                    .copied()
+                    .ok_or_else(|| anyhow!("a pgoutput record with no tag byte at all"))?;
+                match PgOp::of_tag(tag) {
+                    Some(op) => Ok(Some(PgItem::Row {
+                        rel_id: rel_id_of(&payload, tag)?,
+                        data: payload,
+                        op,
+                    })),
+                    None => match tag {
+                        // Applied to the relation cache by the caller, which holds the catalog
+                        // session: a description is not an item.
+                        b'R' => Ok(None),
+                        b'T' => Ok(Some(PgItem::Truncate)),
+                        // `Type`, `Origin`, `Message`, and any tag this pgoutput does not send: the
+                        // stream saying something that cannot change a row.
+                        _ => Ok(Some(PgItem::Other)),
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// The relation OID a pgoutput row record names: the big-endian `u32` right after its tag byte.
+fn rel_id_of(payload: &[u8], tag: u8) -> Result<u32> {
+    let short = || {
+        anyhow!(
+            "a pgoutput `{}` record shorter than its tag and relation OID ({} bytes)",
+            tag as char,
+            payload.len()
+        )
+    };
+    let bytes = payload.get(1..5).ok_or_else(short)?;
+    let bytes: [u8; 4] = bytes.try_into().map_err(|_| short())?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+/// The PostgreSQL source's reader: the two sessions, the relation cache, and the items between them.
+///
+/// ```text
+///   walsender ──Event──▶ PgReader::next_item ──PgItem──▶ Reader::next_item ──▶ the engine
+///                                ▲
+///   ordinary session ─catalog─────┘  only when a Relation message describes a definition
+///                                     the cache does not already have
+/// ```
+pub struct PgReader {
+    /// The slot's lifecycle, and the session its statements and the catalog reads run on.
+    slot: Slot<tokio_postgres::Client>,
+    /// The walsender session.
+    stream: ReplicationStream,
+    /// The `Relation` messages of this session, resolved against the catalog.
+    maps: RelationMaps,
+    /// The transaction whose `Begin` has been delivered and whose `Commit` has not.
+    open: Option<Open>,
+    /// Where the stream started, from the slot: the baseline a resume decision is measured against.
+    start: u64,
+}
+
+/// What a stream is opened on: where, as what, and how long to wait for it.
+pub struct Config<'a> {
+    /// The source's connection string — the same form the target's is, TLS rules included.
+    pub dsn: &'a str,
+    /// `LAZYVIEW_INSTANCE_ID`, whose slot this stream reads ([`super::slot::slot_name`] names it).
+    pub instance_id: &'a str,
+    /// The publication to read. S2d's preflight creates and checks it; the name reaches
+    /// `START_REPLICATION` unchanged, exactly as the transport's tests send it.
+    pub publication: &'a str,
+    /// How long a session may take to open.
+    pub connect_timeout: std::time::Duration,
+    /// How often to tell the server what we have durably read.
+    pub status_interval: std::time::Duration,
+}
+
+impl PgReader {
+    /// Opens both sessions and starts streaming, leaving nothing behind when it fails.
+    ///
+    /// The slot is created if it does not exist ([`Slot::create`], failover-ready) and reused when
+    /// the server already has it under this instance's name — the normal case after a restart, where
+    /// the slot's `confirmed_flush_lsn` IS the resume point (S2c's documented caller's half). A slot
+    /// of someone else's name is never touched: the name this uses carries this instance's id.
+    pub async fn connect(cfg: &Config<'_>) -> Result<Self> {
+        // The target's own connect: one definition of what a PostgreSQL session's TLS means in this
+        // crate (`crate::tls` is the one client-config builder), and the same session settings,
+        // which for a read-only catalog session cost five no-op `SET`s.
+        let conn = crate::target::postgres::PgConn::connect(
+            cfg.dsn,
+            CATALOG_LOCK_WAIT_S,
+            cfg.connect_timeout,
+        )
+        .await
+        .context("opening the catalog session of the PostgreSQL source")?;
+        let slot = Slot::for_instance(conn.client, cfg.instance_id);
+        let start = match slot.create().await {
+            Ok(at) => at,
+            // The restart case: the slot is the one we want, and its position is where we resume.
+            Err(e) if is_already_there(&e) => slot
+                .current()
+                .await
+                .with_context(|| format!("reading back the existing slot `{}`", slot.name()))?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "the slot `{}` answered `already exists` and then was not there to read",
+                        slot.name()
+                    )
+                })?
+                .confirmed_flush_lsn
+                .unwrap_or_default(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating the slot `{}`", slot.name()))
+            }
+        };
+        let opts = Options {
+            connect_timeout: cfg.connect_timeout,
+            status_interval: cfg.status_interval,
+        };
+        let mut stream = ReplicationStream::open(cfg.dsn, slot.name(), cfg.publication, &opts)
+            .await
+            .with_context(|| {
+                format!(
+                    "opening the walsender session for the slot `{}`",
+                    slot.name()
+                )
+            })?;
+        stream
+            .start()
+            .await
+            .with_context(|| format!("START_REPLICATION SLOT {}", slot.name()))?;
+        Ok(Self {
+            slot,
+            stream,
+            maps: RelationMaps::default(),
+            open: None,
+            start,
+        })
+    }
+
+    /// The next item, waiting for it. `Ok(None)` means the session ended — the server closed it, or
+    /// [`PgReader::close`] asked it to.
+    ///
+    /// One event is held at a time: a `Relation` message is applied to the cache and the loop takes
+    /// the next event, so a description never surfaces as an item and nothing is buffered ahead.
+    pub async fn next_item(&mut self) -> Result<Option<PgItem>> {
+        loop {
+            let Some(event) = self.stream.next().await? else {
+                return Ok(None);
+            };
+            if let Event::Data { payload, .. } = &event {
+                if payload.first() == Some(&b'R') {
+                    let msg = pgoutput::parse(payload).map_err(|e| {
+                        anyhow!("a Relation message pgoutput's parser refused: {e}")
+                    })?;
+                    let pgoutput::Message::Relation(r) = msg else {
+                        return Err(anyhow!(
+                            "the stream said a record was a Relation message and pgoutput's parser \
+                             read it as something else"
+                        ));
+                    };
+                    // The only place this layer reaches the catalog, and the only reason the ordinary
+                    // session exists. A definition the cache has costs a probe
+                    // (`RelationMaps::needs`), so a steady stream leaves that connection alone.
+                    self.maps
+                        .on_relation(self.slot.client(), &r)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "the Relation message of `{}`.`{}` (oid {})",
+                                r.namespace, r.name, r.rel_id
+                            )
+                        })?;
+                    continue;
+                }
+            }
+            if let Some(item) = PgItem::from_event(event, &mut self.open)? {
+                return Ok(Some(item));
+            }
+        }
+    }
+
+    /// The catalog entry of a relation the stream described, for resolving a row's `rel_id`.
+    ///
+    /// A relation no `Relation` message described is an error naming what probably happened (a
+    /// publication changed mid-stream) — never a row skipped, which is a view that stays wrong.
+    ///
+    /// The answer borrows the reader: a caller that needs it across [`PgReader::next_item`] copies
+    /// what it wants out of it, the way the engine's MySQL arm copies its `(schema, table)` key.
+    pub fn table(&self, rel_id: u32) -> Result<&TableInfo> {
+        self.maps.table(rel_id).map(AsRef::as_ref)
+    }
+
+    /// How to read a row image of `rel_id` that is `width` cells wide: the `Relation` message's own
+    /// column list against the catalog, which is the rule [`crate::pgsrc::relation`] exists for.
+    #[allow(dead_code)] // the value feed that asks it is PR S2h (`RowImage`'s PostgreSQL arm)
+    pub(crate) fn image(&self, rel_id: u32, width: usize) -> Result<ImageRead> {
+        self.maps.image(rel_id, width)
+    }
+
+    /// The open transaction's id and where its changes end: what PR S3c's fence compares against the
+    /// server's answer before the engine acks past a position it was never given.
+    #[allow(dead_code)] // the fence that reads it is PR S3c
+    pub(crate) fn open_txn(&self) -> Option<(u32, u64)> {
+        self.open.map(|o| (o.xid, o.final_lsn))
+    }
+
+    /// Where this stream started: the slot's own position, which is the resume point until the engine
+    /// can hold a PostgreSQL cursor (PR S3c).
+    #[allow(dead_code)] // the startup decision that reads it is PR S3c
+    pub(crate) fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// The slot this stream reads, by name: what the live leg asserts (it is the name the reader
+    /// built from the instance id, so asserting it pins `slot_name` against the server too).
+    pub fn slot_name(&self) -> &str {
+        self.slot.name()
+    }
+
+    /// Tells the server how far the consumer has durably read: a [`PgItem::Commit`]'s `end`, never a
+    /// `Begin`'s `final_lsn` — the WAL of a transaction that was not finished has to stay. Fire and
+    /// forget, as the protocol means it: the proof is the slot's `confirmed_flush_lsn`, which
+    /// [`Slot::current`] reads on the ordinary session.
+    pub fn acknowledge(&self, durable: u64) {
+        self.stream.acknowledge(durable);
+    }
+
+    /// Ends both sessions: the walsender's (a `'X'` and the server's reply, bounded inside the
+    /// transport) and then the catalog session, whose driver task ends when the client is dropped.
+    pub async fn close(self) -> Result<()> {
+        let Self { slot, stream, .. } = self;
+        let r = stream.close().await;
+        drop(slot.into_client());
+        r
+    }
+}
+
+/// Whether `e` is the server saying it already has this slot — reuse rather than failure. Matched on
+/// the server's own words, which `Slot::create`'s context keeps whole.
+fn is_already_there(e: &anyhow::Error) -> bool {
+    e.to_string().contains("already exists")
+}
+
+#[cfg(test)]
+mod tests;
