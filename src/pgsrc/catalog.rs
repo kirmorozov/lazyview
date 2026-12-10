@@ -251,7 +251,7 @@ pub(crate) fn catalog_types(pg: &str) -> (String, String) {
 const KEYS_SQL: &str = "SELECT CASE WHEN i.indisprimary THEN 'PRIMARY' ELSE ic.relname::text END, \
      k.ord, a.attname, CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END \
    FROM pg_index i \
-   JOIN pg_constraint con ON con.indrelid = i.indrelid AND con.indexrelid = i.indexrelid \
+   JOIN pg_constraint con ON con.conrelid = i.indrelid AND con.conindid = i.indexrelid \
      AND con.contype IN ('p', 'u') \
    JOIN pg_class ic ON ic.oid = i.indexrelid \
    JOIN pg_class tc ON tc.oid = i.indrelid \
