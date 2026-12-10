@@ -10,6 +10,15 @@
 //! setup is unchanged. The service never writes `_lazyview`: the view name is derived from the
 //! definition (never stored back) and a rebuild request is acknowledged in
 //! `_lazyview_state.rebuild_served`.
+//!
+//! The tables have a PostgreSQL dialect too ([`postgres`], PR S4a): the lifecycle
+//! accessors below dispatch on [`MetaConn`] — one `match` per call (per statement),
+//! never per row, following the target plan's finding 11. The MySQL arm keeps
+//! `mysql_async::Conn` exactly as it was; the PostgreSQL arm runs on the driver's
+//! `Client` behind `meta::postgres`. The dispatch reads the family of the **META**
+//! connection (the endpoint holding these tables — `LAZYVIEW_META_DSN`, the source
+//! when unset), never the source's family (decision D7): a PostgreSQL source paired
+//! with a MySQL-family control store runs all of this on the MySQL arm.
 
 use std::collections::HashMap;
 
@@ -30,6 +39,34 @@ pub const STATUS: &str = "_lazyview_status";
 
 /// Name usable in `_lazyview.targets` for the source instance itself.
 pub const SOURCE_TARGET: &str = "source";
+
+/// One connection to lazyview's own tables, per family (PR S4a). The accessors below
+/// dispatch on it — one `match` per call, never per row (the target plan's finding 11:
+/// no trait objects, no boxed statements). The MySQL variant keeps the plain
+/// `mysql_async::Conn` every caller already passes (its schema is the connection's own
+/// database, carried by the DSN); the PostgreSQL variant carries the driver `Client` —
+/// the one behind the target's [`crate::target::postgres::PgConn`] — plus the schema
+/// holding the tables, because a PostgreSQL DSN selects a database, not a schema. The
+/// family that decides is the **META** connection's (decision D7), never the source's.
+pub enum MetaConn<'a> {
+    /// The MySQL-family arm, unchanged from before #57 S4a.
+    Mysql(&'a mut mysql_async::Conn),
+    /// The PostgreSQL arm: the driver client and the schema of lazyview's own tables.
+    /// Reached only once a PostgreSQL meta connection is wired (the control-store and
+    /// source-lift PRs); until then every start is `Mysql`.
+    Postgres {
+        client: &'a tokio_postgres::Client,
+        schema: &'a str,
+    },
+}
+
+impl<'a> From<&'a mut mysql_async::Conn> for MetaConn<'a> {
+    fn from(c: &'a mut mysql_async::Conn) -> Self {
+        MetaConn::Mysql(c)
+    }
+}
+
+pub mod postgres;
 
 /// The largest value a `MEDIUMTEXT` column holds whole: 2^24-1 **bytes** (the width
 /// [`CREATE_STATUS`] and the `MIGRATIONS` entry give `binlog_cursor`).
@@ -245,8 +282,9 @@ fn create_fence() -> String {
 /// Tables and columns the operations run needs before it starts. Keep in sync with the
 /// `CREATE_*` constants and `MIGRATIONS` above and with `create_fence` (enforced by the unit
 /// tests below). The fence table's name is `fence::table()` — checked separately because it is
-/// configurable.
-const REQUIRED: &[(&str, &[&str])] = &[
+/// configurable. The PostgreSQL family reads this list through [`required_cols`] and drops
+/// what it does not carry (`meta::postgres::required_pg`).
+pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
     (
         DEFS,
         &[
@@ -305,6 +343,25 @@ const REQUIRED: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+/// The required columns of one of lazyview's own tables from [`REQUIRED`], empty for no
+/// known table: the per-family reading of the list lives with the family
+/// (`meta::postgres::required_pg`), not in a branch here.
+pub(crate) fn required_cols(table: &str) -> &'static [&'static str] {
+    REQUIRED
+        .iter()
+        .find(|(t, _)| *t == table)
+        .map(|(_, cols)| *cols)
+        .unwrap_or_default()
+}
+
+/// The `(table, column)` pairs of `MIGRATIONS` in list order — the shape the
+/// PostgreSQL list must translate one for one (unit test
+/// `meta::postgres::tests::pg_migrations_translate_the_mysql_list`).
+#[cfg(test)]
+pub(crate) fn migrations_mysql_pairs() -> Vec<(&'static str, &'static str)> {
+    MIGRATIONS.iter().map(|(t, c, _)| (*t, *c)).collect()
+}
 
 /// The operations run refuses to start when its own tables are missing or older than this
 /// build: only `lazyview setup` (the setup account) creates and migrates them. Display names
@@ -422,7 +479,22 @@ async fn own_ddl(conn: &mut Conn, schema: &str, table: &str, sql: &str) -> Resul
 /// table in `defs_schema`, lazyview's own tables in `schema`. A missing one is a startup error
 /// naming the fix. The convenience view `_lazyview_overview` is not required (it is a `setup`
 /// nicety).
-pub async fn verify(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<()> {
+pub async fn verify<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    schema: &str,
+    defs_schema: &str,
+) -> Result<()> {
+    match conn.into() {
+        MetaConn::Mysql(c) => verify_mysql(c, schema, defs_schema).await,
+        MetaConn::Postgres {
+            client,
+            schema: meta_schema,
+        } => postgres::verify(client, meta_schema, defs_schema).await,
+    }
+}
+
+/// The MySQL arm of [`verify`].
+async fn verify_mysql(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<()> {
     let fence = crate::fence::table();
     let mut need: Vec<(&str, &str, &[&str])> = REQUIRED
         .iter()
@@ -507,7 +579,22 @@ pub async fn verify(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<
 /// that calls it (the operations run checks instead — see [`verify`]). `_lazyview` is created in
 /// `defs_schema`, where the setup account holds the DDL rights; the status tables, the commit
 /// fence and the convenience view stay in `schema`, the service's own schema.
-pub async fn ensure(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<()> {
+pub async fn ensure<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    schema: &str,
+    defs_schema: &str,
+) -> Result<()> {
+    match conn.into() {
+        MetaConn::Mysql(c) => ensure_mysql(c, schema, defs_schema).await,
+        MetaConn::Postgres {
+            client,
+            schema: meta_schema,
+        } => postgres::ensure(client, meta_schema, defs_schema).await,
+    }
+}
+
+/// The MySQL arm of [`ensure`].
+async fn ensure_mysql(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<()> {
     if !table_present(conn, defs_schema, DEFS).await? {
         own_ddl(conn, defs_schema, DEFS, &create_defs(defs_schema)).await?;
     }
@@ -768,33 +855,68 @@ pub async fn serve_rebuild(
     Ok(())
 }
 
-pub async fn load_definitions(conn: &mut Conn, defs_schema: &str) -> Result<Vec<DefRow>> {
+pub async fn load_definitions<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    defs_schema: &str,
+) -> Result<Vec<DefRow>> {
+    match conn.into() {
+        MetaConn::Mysql(c) => load_definitions_mysql(c, defs_schema).await,
+        MetaConn::Postgres { client, .. } => postgres::load_definitions(client, defs_schema).await,
+    }
+}
+
+/// The MySQL arm of [`load_definitions`].
+async fn load_definitions_mysql(conn: &mut Conn, defs_schema: &str) -> Result<Vec<DefRow>> {
     let rows: Vec<(u64, Option<String>, String, Option<String>, Option<String>, i64, i64)> = conn
         .query(format!("SELECT `id`, CAST(`name` AS CHAR), CAST(`definition` AS CHAR), CAST(`targets` AS CHAR), CAST(`statements` AS CHAR), `enabled`, `rebuild` FROM {} ORDER BY `id`", defs_table(defs_schema)))
         .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(id, name, definition, targets, statements, enabled, rebuild)| DefRow {
-                id,
-                name: name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
-                definition: match statements {
-                    // The declarations of D1 have their own column (`statements`, the store's
-                    // honest home) and ride to the planner inside the definition: the one
-                    // funnel `effective_definition` hands the whole script, and a row written
-                    // by an adapter that already keeps the statements in the query is not
-                    // asked for them twice.
-                    Some(s) if !s.trim().is_empty() && !definition.contains(s.trim()) => {
-                        format!("{definition}; {s}")
-                    }
-                    _ => definition,
-                },
-                targets: parse_targets(targets.as_deref()),
-                enabled: enabled != 0,
-                rebuild: rebuild.max(0) as u64,
+            |(id, name, definition, targets, statements, enabled, rebuild)| {
+                def_row(
+                    id,
+                    name,
+                    definition,
+                    targets,
+                    statements,
+                    enabled != 0,
+                    rebuild,
+                )
             },
         )
         .collect())
+}
+
+/// One `_lazyview` row as the engine sees it — the one mapping both families'
+/// `load_definitions` arms map through (statements merge, name trim, targets parse).
+pub(crate) fn def_row(
+    id: u64,
+    name: Option<String>,
+    definition: String,
+    targets: Option<String>,
+    statements: Option<String>,
+    enabled: bool,
+    rebuild: i64,
+) -> DefRow {
+    DefRow {
+        id,
+        name: name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+        definition: match statements {
+            // The declarations of D1 have their own column (`statements`, the store's
+            // honest home) and ride to the planner inside the definition: the one
+            // funnel `effective_definition` hands the whole script, and a row written
+            // by an adapter that already keeps the statements in the query is not
+            // asked for them twice.
+            Some(s) if !s.trim().is_empty() && !definition.contains(s.trim()) => {
+                format!("{definition}; {s}")
+            }
+            _ => definition,
+        },
+        targets: parse_targets(targets.as_deref()),
+        enabled,
+        rebuild: rebuild.max(0) as u64,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -829,7 +951,17 @@ pub struct StateRow {
     pub carry_indexes: Vec<CarryIndex>,
 }
 
-pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
+pub async fn load_state<'a>(
+    conn: impl Into<MetaConn<'a>>,
+) -> Result<HashMap<(String, String), StateRow>> {
+    match conn.into() {
+        MetaConn::Mysql(c) => load_state_mysql(c).await,
+        MetaConn::Postgres { client, schema } => postgres::load_state(client, schema).await,
+    }
+}
+
+/// The MySQL arm of [`load_state`].
+async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
         String,
@@ -857,28 +989,62 @@ pub async fn load_state(conn: &mut Conn) -> Result<HashMap<(String, String), Sta
         .into_iter()
         .map(
             |(n, t, id, hash, state, managed, access, served, pending, failed, built, carried)| {
-                let pending_indexes = parse_pending_indexes(&t, pending.as_deref());
-                let failed_indexes = parse_failed_indexes(&t, failed.as_deref());
-                let built_indexes = parse_built_indexes(&t, built.as_deref());
-                let carry_indexes = parse_carry_indexes(&t, carried.as_deref());
-                (
-                    (n, t),
-                    StateRow {
-                        definition_id: id,
-                        hash,
-                        state,
-                        managed: managed != 0,
-                        access,
-                        rebuild_served: served.max(0) as u64,
-                        pending_indexes,
-                        failed_indexes,
-                        built_indexes,
-                        carry_indexes,
-                    },
+                state_row(
+                    n,
+                    t,
+                    id,
+                    hash,
+                    state,
+                    managed != 0,
+                    access,
+                    served,
+                    pending,
+                    failed,
+                    built,
+                    carried,
                 )
             },
         )
         .collect())
+}
+
+/// One `_lazyview_state` row as the engine sees it — the one mapping both families'
+/// `load_state` arms map through (the index records parse from the target's text here,
+/// so both families read them identically).
+#[allow(clippy::type_complexity)]
+pub(crate) fn state_row(
+    n: String,
+    t: String,
+    id: u64,
+    hash: String,
+    state: String,
+    managed: bool,
+    access: Option<String>,
+    served: i64,
+    pending: Option<String>,
+    failed: Option<String>,
+    built: Option<String>,
+    carried: Option<String>,
+) -> ((String, String), StateRow) {
+    let pending_indexes = parse_pending_indexes(&t, pending.as_deref());
+    let failed_indexes = parse_failed_indexes(&t, failed.as_deref());
+    let built_indexes = parse_built_indexes(&t, built.as_deref());
+    let carry_indexes = parse_carry_indexes(&t, carried.as_deref());
+    (
+        (n, t),
+        StateRow {
+            definition_id: id,
+            hash,
+            state,
+            managed,
+            access,
+            rebuild_served: served.max(0) as u64,
+            pending_indexes,
+            failed_indexes,
+            built_indexes,
+            carry_indexes,
+        },
+    )
 }
 
 /// `_lazyview_state.failed_indexes`: a JSON array of `{index, fingerprint, reason, since_unix}`
@@ -1242,19 +1408,33 @@ pub async fn touch_refreshed(conn: &mut Conn, names: &[String]) -> Result<()> {
 }
 
 /// `(name, target)` of every state row.
-pub async fn state_keys(conn: &mut Conn) -> Result<Vec<(String, String)>> {
-    Ok(conn
-        .query("SELECT CAST(`name` AS CHAR), CAST(`target` AS CHAR) FROM `_lazyview_state`")
-        .await?)
+pub async fn state_keys<'a>(conn: impl Into<MetaConn<'a>>) -> Result<Vec<(String, String)>> {
+    match conn.into() {
+        MetaConn::Mysql(c) => Ok(c
+            .query("SELECT CAST(`name` AS CHAR), CAST(`target` AS CHAR) FROM `_lazyview_state`")
+            .await?),
+        MetaConn::Postgres { client, schema } => postgres::state_keys(client, schema).await,
+    }
 }
 
-pub async fn delete_state(conn: &mut Conn, name: &str, target: &str) -> Result<()> {
-    conn.exec_drop(
-        "DELETE FROM `_lazyview_state` WHERE `name` = ? AND `target` = ?",
-        (name, target),
-    )
-    .await?;
-    Ok(())
+pub async fn delete_state<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    name: &str,
+    target: &str,
+) -> Result<()> {
+    match conn.into() {
+        MetaConn::Mysql(c) => {
+            c.exec_drop(
+                "DELETE FROM `_lazyview_state` WHERE `name` = ? AND `target` = ?",
+                (name, target),
+            )
+            .await?;
+            Ok(())
+        }
+        MetaConn::Postgres { client, schema } => {
+            postgres::delete_state(client, schema, name, target).await
+        }
+    }
 }
 
 /// The saved resume point. `binlog_cursor` holds the [`Cursor`]'s text; the two pre-cursor
@@ -1322,23 +1502,44 @@ pub async fn load_position_row(
 }
 
 /// Identity of the server the saved position belongs to (see `engine::server_identity`).
-pub async fn load_identity(conn: &mut Conn, instance: &str) -> Result<Option<String>> {
-    let row: Option<Option<String>> = conn
-        .exec_first(
-            "SELECT CAST(`server_identity` AS CHAR) FROM `_lazyview_status` WHERE `instance_id` = ?",
-            (instance,),
-        )
-        .await?;
-    Ok(row.flatten())
+pub async fn load_identity<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    instance: &str,
+) -> Result<Option<String>> {
+    match conn.into() {
+        MetaConn::Mysql(c) => {
+            let row: Option<Option<String>> = c
+                .exec_first(
+                    "SELECT CAST(`server_identity` AS CHAR) FROM `_lazyview_status` WHERE `instance_id` = ?",
+                    (instance,),
+                )
+                .await?;
+            Ok(row.flatten())
+        }
+        MetaConn::Postgres { client, schema } => {
+            postgres::load_identity(client, schema, instance).await
+        }
+    }
 }
 
-pub async fn save_identity(conn: &mut Conn, instance: &str, identity: &str) -> Result<()> {
-    conn.exec_drop(
-        "UPDATE `_lazyview_status` SET `server_identity` = ? WHERE `instance_id` = ?",
-        (identity, instance),
-    )
-    .await?;
-    Ok(())
+pub async fn save_identity<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    instance: &str,
+    identity: &str,
+) -> Result<()> {
+    match conn.into() {
+        MetaConn::Mysql(c) => {
+            c.exec_drop(
+                "UPDATE `_lazyview_status` SET `server_identity` = ? WHERE `instance_id` = ?",
+                (identity, instance),
+            )
+            .await?;
+            Ok(())
+        }
+        MetaConn::Postgres { client, schema } => {
+            postgres::save_identity(client, schema, instance, identity).await
+        }
+    }
 }
 
 /// The decision [`save_position`] makes before it hands the server anything: whether a cursor text
