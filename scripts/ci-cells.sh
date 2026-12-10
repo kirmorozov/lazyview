@@ -1140,6 +1140,22 @@ src/totally_new_module.rs                 | full                                
     || err "the nightly throughput job needs another job: an advisory report is judged on nothing (the same shape as the scale job)"
   tp_if=$(awk '/^  throughput:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }' "$nl" 2>/dev/null)
   case $tp_if in *pull_request*) err "the nightly throughput job's if names pull_request ($tp_if): no pull request runs it";; esac
+  # The three jobs are the whole nightly, and each manual `*_only` input gates the OTHER two: a branch that
+  # proves one report must not pay the runner minutes of the other two (a cold release build of the lib
+  # tests is ~40 min of it). A dropped gate is not wrong, it is just a nightly that costs three times what
+  # it was asked for, so nothing but this pin would ever notice.
+  job_block() { awk -v key="  $1:" 'index($0, key) == 1 { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl"; }
+  local jb j want_if block
+  for jb in 'scale:inputs.throughput_only != true' \
+            'throughput:inputs.scale_only != true' \
+            'full:inputs.scale_only != true && inputs.throughput_only != true'; do
+    j=${jb%%:*}; want_if=${jb#*:}
+    block=$(job_block "$j")
+    [ -n "$block" ] || { err "$nl has no $j job: rule 11 cannot check what a manual run of one report skips"; continue; }
+    grep -qF -- "if: \${{ $want_if }}" <<<"$block" \
+      || err "$nl's $j job is not gated by 'if: \${{ $want_if }}': a manual run of the other report(s) would run it anyway, so proving one advisory report pays for all three"
+  done
+  unset -f job_block 2>/dev/null || true
   for want in 'scripts/throughput-check.sh' '--summary "$GITHUB_STEP_SUMMARY"' '--leg' '--flavor' '--rounds 3' '--json' \
               'cargo build --locked --release --bins --test bench_throughput' 'cargo test --locked --release --test bench_throughput' \
               'LAZYVIEW_TEST_ENGINE_BIN: target/release/lazyview' 'LAZYVIEW_TEST_BENCH_REPS: "3"' \

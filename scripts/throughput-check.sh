@@ -19,7 +19,8 @@
 #     --json FILE        also check the run's LAZYVIEW_TEST_BENCH_JSON artifact (present, non-empty,
 #                        a window for every shape, and it names the build sha)
 #     --title TEXT       the heading of the summary section
-#     --self-test        run the fixtures of this script's own line shapes (no cargo, no servers)
+#     --self-test        run the fixtures of this script's own line shapes (no cargo, no servers) and
+#                        pin --shapes and the four log names against tests/ (see the two blocks below)
 #
 # ADVISORY, and it stays that way (lv-super's brief of 2026-12-09, the same shape as #622's scale
 # check): NO rate threshold exists in this script, so a slower number is never red — the table is a
@@ -51,6 +52,14 @@ set -uo pipefail
 # fails when the two lists disagree, so this one cannot drift from the suite silently.
 DEFAULT_SHAPES="simple join aggregate cascade setop"
 SHAPES=$DEFAULT_SHAPES
+# The four names of tests/bench_throughput.rs this script reads, and they are NOT interchangeable: the
+# `bench start` header and the SKIP line carry the label `run(Leg::Source, ...)` passes down to scenario()
+# (`bench_throughput`), while libtest prints the `fn` name of the test (`bench_throughput_shapes`). A
+# script that looks for one where the other is printed finds nothing: a source-leg nightly would publish
+# no table at all while a self-test that invented its own fixture name stayed green. --self-test reads all
+# four out of the suite and refuses to stay green when one of them moves here without moving there.
+HDR_SOURCE=bench_throughput;          TEST_SOURCE=bench_throughput_shapes
+HDR_PG=bench_throughput_pg_target;    TEST_PG=bench_throughput_pg_target
 LEG=source
 FLAVOR=""
 ROUNDS=3
@@ -87,8 +96,16 @@ while [ $# -gt 0 ]; do
 done
 
 case $LEG in
-  source|Source) LEG=source; LEG_LABEL=Source; TEST=bench_throughput_shapes;;
-  pg|PgTarget) LEG=pg; LEG_LABEL=PgTarget; TEST=bench_throughput_pg_target;;
+  source|Source)
+    LEG=source; LEG_LABEL=Source
+    TEST=$TEST_SOURCE      # the name libtest prints for the test this leg runs
+    HDR_TEST=$HDR_SOURCE   # the `test=` the suite prints in its `bench start` header and its SKIP line
+    ;;
+  pg|PgTarget)
+    LEG=pg; LEG_LABEL=PgTarget
+    TEST=$TEST_PG
+    HDR_TEST=$HDR_PG
+    ;;
   *) echo "throughput-check: --leg must be source or pg (got '$LEG')" >&2; exit 2;;
 esac
 
@@ -144,7 +161,7 @@ report() {
   local ctx_line
   ctx_line=$(runner_context)
   awk -v required="$SHAPES" -v leg_label="$LEG_LABEL" -v flavor="$FLAVOR" \
-      -v test_name="$TEST" -v rounds="$ROUNDS" -v spread_warn="$SPREAD_WARN" -v psi_warn="$PSI_WARN" \
+      -v test_name="$TEST" -v hdr_test="$HDR_TEST" -v rounds="$ROUNDS" -v spread_warn="$SPREAD_WARN" -v psi_warn="$PSI_WARN" \
       -v title="$TITLE" -v ctx="$ctx_line" -v logs="$(printf '%s ' "${logs[@]}")" '
   # One key=value token lookup in a slice of the line, the way scripts/scale-check.sh reads its report.
   # A bracketed value (loadavg=[a b c]) is taken from inside the brackets, not up to the space.
@@ -183,10 +200,14 @@ report() {
     line = $0
 
     # 1. The run header: the comparability controls of the plan (seed, budget, rounds, writers,
-    #    pinning, governor) plus the engine binary and the sha the rates belong to.
+    #    pinning, governor) plus the engine binary and the sha the rates belong to. The `test=` it carries
+    #    is the scenario name tests/bench_throughput.rs passes to run() — `bench_throughput` for this leg —
+    #    which is NOT the name libtest prints for it (`bench_throughput_shapes`): two different things, and
+    #    --self-test pins both against the source of the suite so neither can drift into a nightly that
+    #    finds no header (see HDR_SOURCE at the top of this file).
     if (index(line, "bench start test=")) {
       s = substr(line, index(line, "bench start test="))
-      if (kv(s, "leg") == leg_label && kv(s, "test") == test_name) {
+      if (kv(s, "leg") == leg_label && kv(s, "test") == hdr_test) {
         hdr = 1
         h_seed = kv(s, "seed"); h_rows = kv(s, "rows"); h_reps = kv(s, "reps")
         h_writers = kv(s, "writers"); h_minw = kv(s, "min_window_s"); h_pin = kv(s, "pin")
@@ -243,7 +264,9 @@ report() {
       if (index(line, "0 ignored;") == 0) ignored = 1
     }
     if (index(line, "test " test_name " ...")) started = 1
-    if (index(line, "SKIP " test_name)) skipped = 1
+    # The SKIP line carries the name tests/bench_throughput.rs passes to scenario() — `run(Leg::Source,
+    # "bench_throughput")` — not the name libtest prints, the same two-name rule as the header above.
+    if (index(line, "SKIP " hdr_test)) skipped = 1
   }
   END {
     printf "## %s\n\n", title
@@ -252,10 +275,10 @@ report() {
     if (failed) { printf "::error::%s: the suite %s did not pass (a `test result:` line without `0 failed;`): a window that failed its own sanity floor measures nothing\n", logs, test_name; bad++ }
     if (ignored) { printf "::error::%s: %s was counted ignored by libtest: an ignored test never ran, and this job has no allowlist for a skipped measurement\n", logs, test_name; bad++ }
     if (!started) { printf "::error::%s: no `test %s ...` line: the run step did not run this leg at all (renamed, or filtered out of the cargo invocation)\n", logs, test_name; bad++ }
-    if (skipped) { printf "::error::%s: %s printed SKIP: the leg skipped instead of measuring (its servers or its DSNs were not there)\n", logs, test_name; bad++ }
+    if (skipped) { printf "::error::%s: %s printed SKIP: the leg skipped instead of measuring (its servers or its DSNs were not there)\n", logs, hdr_test; bad++ }
     if (malformed) { printf "::error::%s: %d TABLE line(s) do not have the flavor=/leg=/n= columns this script reads: the report format of tests/bench_throughput.rs changed and the parser has to move with it\n", logs, malformed; bad++ }
     if (!hdr) {
-      printf "::error::%s holds no `bench start test=%s leg=%s` header: the suite never started this leg, so the table below has no comparability controls (seed, budget, rounds) and cannot be published\n", logs, test_name, leg_label
+      printf "::error::%s holds no `bench start test=%s leg=%s` header: the suite never started this leg, so the table below has no comparability controls (seed, budget, rounds) and cannot be published\n", logs, hdr_test, leg_label
       bad++
     } else {
       if (h_engine == "" || h_engine ~ /^none/) {
@@ -394,7 +417,11 @@ check_json() {
 # ---- the self-test -------------------------------------------------------------------------------------
 # The line shapes are the contract of tests/bench_throughput.rs and tests/common/engineproc.rs: a
 # fixture per case the gate must decide, each one a log with libtest's verdict interleaved with the
-# suite's own MEASURED output. Fixtures only: no cargo, no servers. `lint` runs it.
+# suite's own MEASURED output. Two blocks before the fixtures pin this script's vocabulary to that source
+# — the shapes it must require, and the four names it greps the log for — because a fixture that invents a
+# name asserts a line the real run never writes: the guard's finding on #676, where a source-leg header
+# name taken from the script's own expectation made a self-test green and a nightly publish nothing.
+# Fixtures only: no cargo, no servers. `lint` runs it.
 self_test() {
   local rc=0 dir good measured
   err() { echo "::error title=throughput-check self-test::$*" >&2; rc=1; }
@@ -412,19 +439,37 @@ self_test() {
     || err "tests/common/benchwork.rs measures [$measured] and the default of --shapes is [$DEFAULT_SHAPES]: move them together"
   say "the default --shapes is tests/common/benchwork.rs shapes() ($measured)"
 
+  # And the four log names are the suite's, not this script's — a fixture that printed the script's own
+  # guess would assert a header no real run ever writes (the guard of #676 found exactly that: the source
+  # leg's header carries the label `run(Leg::Source, ...)` hands scenario(), while libtest prints the
+  # test's `fn` name, and those two differ for that leg). So every name is read back out of
+  # tests/bench_throughput.rs: `run(Leg::X, "label")` for the header and SKIP lines, `fn name()` for the
+  # libtest lines. Rename either side and the self-test goes red instead of the nightly going quiet.
+  [ -f tests/bench_throughput.rs ] \
+    || { echo "::error title=throughput-check self-test::tests/bench_throughput.rs is not here: run it from the repo root (it is where every name this script greps the log for is written)" >&2; return 1; }
+  pin_name() { # <grep -E pattern> <what it is> <the name this script uses>
+    grep -Eq "$1" tests/bench_throughput.rs \
+      || err "tests/bench_throughput.rs has no $2 for [$3]: this script would grep the log for a name the suite never prints (looked for: $1)"
+  }
+  pin_name "run\(Leg::Source, *\"$HDR_SOURCE\"\)" "source-leg scenario label" "$HDR_SOURCE"
+  pin_name "run\(Leg::PgTarget, *\"$HDR_PG\"\)" "target-leg scenario label" "$HDR_PG"
+  pin_name "^fn $TEST_SOURCE\(\)" "source-leg test function" "$TEST_SOURCE"
+  pin_name "^fn $TEST_PG\(\)" "target-leg test function" "$TEST_PG"
+  say "the four log names are the suite's: headers $HDR_SOURCE / $HDR_PG, libtest $TEST_SOURCE / $TEST_PG"
+
   # A fixture log of one leg: header, one window line per round plus one TABLE line per shape, the
   # libtest verdict pushed onto its own line by the suite printing while it ran.
   mk_log() {  # <file> <source|pg> <flavor> <rounds> [drop-shape] [tail]
-    local f=$1 legkind=$2 flavor=$3 rounds=$4 drop=${5:-} tail=${6:-} sh rep tn lbl winlbl
-    if [ "$legkind" = source ]; then tn=bench_throughput_shapes; lbl=Source; winlbl=source
-    else tn=bench_throughput_pg_target; lbl=PgTarget; winlbl=pg; fi
+    local f=$1 legkind=$2 flavor=$3 rounds=$4 drop=${5:-} tail=${6:-} sh rep tn lbl winlbl htn
+    if [ "$legkind" = source ]; then tn=$TEST_SOURCE; lbl=Source; winlbl=source; htn=$HDR_SOURCE
+    else tn=$TEST_PG; lbl=PgTarget; winlbl=pg; htn=$HDR_PG; fi
     {
       echo "   Compiling lazyview v0.1.0 (/home/runner/work/lazyview/lazyview)"
       echo "    Finished release profile [optimized] target(s) in 4m 12s"
       echo "     Running tests/bench_throughput.rs (target/release/deps/bench_throughput-1a2b3c4d)"
       echo ""
       echo "running 1 test"
-      echo "test $tn ... MEASURED bench start test=$tn leg=$lbl engine_bin=target/release/lazyview seed=9160420757268868486 rows=6000 reps=$rounds writers=2 full_ms=0 min_window_s=5 pin=off ncpu=4 loadavg=[5.62 2.72 1.06] governor=performance sha=abc1234 epoch=1795642778 elapsed=5.09ms"
+      echo "test $tn ... MEASURED bench start test=$htn leg=$lbl engine_bin=target/release/lazyview seed=9160420757268868486 rows=6000 reps=$rounds writers=2 full_ms=0 min_window_s=5 pin=off ncpu=4 loadavg=[5.62 2.72 1.06] governor=performance sha=abc1234 epoch=1795642778 elapsed=5.09ms"
       for sh in $SHAPES; do
         [ "$sh" = "$drop" ] && continue
         for rep in $(seq 1 "$rounds"); do
@@ -523,7 +568,7 @@ self_test() {
   sed 's/0 failed; 0 ignored/0 failed; 1 ignored/' "$good" > "$dir/ignored.log"
   must_refuse "a result line that counts the leg ignored" "was counted ignored by libtest" \
     --leg source --flavor mysql97 --rounds 3 "$dir/ignored.log"
-  { echo "SKIP bench_throughput_shapes: no MySQL server in LAZYVIEW_TEST_DSNS"; cat "$good"; } > "$dir/skip.log"
+  { echo "SKIP bench_throughput: LAZYVIEW_TEST_DSNS is not set"; cat "$good"; } > "$dir/skip.log"
   must_refuse "a log with a SKIP of the leg" "printed SKIP" \
     --leg source --flavor mysql97 --rounds 3 "$dir/skip.log"
   say "a failed, ignored or skipped leg is an ::error::"
@@ -560,7 +605,7 @@ self_test() {
     --leg source --flavor mariadb123 --rounds 3 "$good"
   must_refuse "a source-leg log reported as the pg leg" "this job is the" \
     --leg pg --flavor mysql97 --rounds 3 "$good"
-  mk_log "$dir/nobin.log" source mysql97 3 "" "MEASURED bench start test=bench_throughput_shapes leg=Source engine_bin=none (no binary) seed=1 rows=6000 reps=3 writers=2 full_ms=0 min_window_s=5 pin=off ncpu=4 loadavg=[1 1 1] governor=unknown sha=abc1234"
+  mk_log "$dir/nobin.log" source mysql97 3 "" "MEASURED bench start test=bench_throughput leg=Source engine_bin=none (no binary) seed=1 rows=6000 reps=3 writers=2 full_ms=0 min_window_s=5 pin=off ncpu=4 loadavg=[1 1 1] governor=unknown sha=abc1234"
   must_refuse "a run whose header says engine_bin=none" "reports engine_bin=" \
     --leg source --flavor mysql97 --rounds 3 "$dir/nobin.log"
   say "a wrong flavor, a wrong leg or no engine binary is an ::error::"

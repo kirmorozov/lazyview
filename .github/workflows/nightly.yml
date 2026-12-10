@@ -75,6 +75,10 @@ jobs:
     # scripts/ci-cells.sh), because the same sweep in debug costs minutes and proves nothing more.
     name: dedup core scale (per-unique-id, advisory)
     needs: []
+    # A `throughput_only` dispatch asked for the throughput table, not this sweep: without this gate it
+    # would pay a cold release build of the lib tests (~40 min of runner) on the way. scripts/ci-cells.sh
+    # --self-test rule 11 pins the gate.
+    if: ${{ inputs.throughput_only != true }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     # The cold release build of the lib tests is the whole cost (the shared cache below makes a
