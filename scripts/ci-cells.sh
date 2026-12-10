@@ -91,6 +91,11 @@ MAP='
 .github/workflows/ci.yml                 full
 scripts/ci-*.sh                          full
 scripts/chaos-gate.sh                    full
+# the mechanical half of the generic guard, one step of `lint` (and lint is what --required names for
+# every code diff, so a finding there is a red `ci ok`): the route is the unit that CONTAINS that job,
+# because a change to the gate has to run the job that runs it -- rule 7 pins it, and lint runs its
+# --self-test. Not `full`: nothing outside the diff, .github/ and scripts/ reads it.
+scripts/guard-mechanical.sh              base
 tests/*-known-red.txt                    full
 docker-compose.test.yml                  full
 docker/initdb/*                          full
@@ -1025,6 +1030,10 @@ self_test() {
   #    to `base` here, a broken gate would ship while every job it guards stayed green. lint runs
   #    both --self-tests.
   local pin_path pin_need pin_u pin_req pin_x pin_hit
+  #    The last pin is scripts/guard-mechanical.sh, the mechanical half of the generic guard: it runs as
+  #    a step of `lint`, the job scripts/ci-cells.sh --required names for every code diff, so the route
+  #    must keep containing that unit -- narrowed to `none`, a changed gate would ship having never run
+  #    itself (the #664 and #667 regressions it exists for would be invisible again).
   while read -r pin_path pin_need; do
     [ -n "$pin_path" ] || continue
     pin_u=$(select_units "$pin_path")
@@ -1045,6 +1054,7 @@ tests/pgsrc_slot.rs      pgsrc/full
 src/pgsrc/slot.rs        pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
+scripts/guard-mechanical.sh      base/full
 PINS
   # 8. `ci:full` on a DRAFT runs the comprehensive set (lv-super, 2026-12-03): the label is the author's
   #    way to get the full proof from the PR's OWN run, so a draft must not clear `heavy` under it (it
