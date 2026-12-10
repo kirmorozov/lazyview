@@ -25,8 +25,11 @@ use anyhow::{ensure, Context};
 
 /// What one killed process took to come back, in seconds **from its spawn** (the owner's ruling:
 /// "process start" is the health port answering, and spawn→answer is the other half of that
-/// number). `PR2 records these; it asserts no budget — PR5 sets budgets from the nightly
-/// distribution.
+/// number). PR2 records these; it asserts no budget — PR5 of the plan sets budgets from the
+/// distribution these times build up across the suite's runs: the integration cells run it at the
+/// harness defaults (no workflow sets `LAZYVIEW_TEST_RECOVERY_KILLS` or
+/// `LAZYVIEW_TEST_RECOVERY_LOOP`, so 3 kills and a loop of 5 is what CI measures), and a hand run
+/// before a release can size the loops by env instead.
 #[derive(Debug, Clone, Copy)]
 pub struct Times {
     /// Spawn → `/startupz` answered: spawn, config parse, first listen.
@@ -685,9 +688,11 @@ fn failed(stmt: &str, e: &anyhow::Error) {
     );
 }
 
-/// `LAZYVIEW_TEST_RECOVERY_KILLS` (default 3, the gate's N; the nightly job runs 20): how many
-/// kills a mode measures. Kept out of the scenario bodies so the gate and the nightly differ only
-/// by env.
+/// `LAZYVIEW_TEST_RECOVERY_KILLS` (default 3, and 3 is the N every CI run measures: no workflow of
+/// this repo sets it, so the gate runs the default and a bigger N is a hand run's dial —
+/// `LAZYVIEW_TEST_RECOVERY_KILLS=20` beside `tmp/lvs-suite.sh` is how a run before a release sizes
+/// the loops): how many kills a mode measures. Kept out of the scenario bodies so the gate and a
+/// hand run differ only by env.
 pub fn kills_n() -> usize {
     std::env::var("LAZYVIEW_TEST_RECOVERY_KILLS")
         .ok()
