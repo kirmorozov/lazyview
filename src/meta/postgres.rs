@@ -732,58 +732,6 @@ pub async fn save_position(
 mod tests {
     use super::*;
 
-    /// The one question the view's currency is decided by, and the shape that decides it: a
-    /// `LEFT JOIN LATERAL`, which is what makes `d.reads` three-valued — `NULL` for a view
-    /// reading another definitions table, the ordinary shape of a moved definitions schema. The
-    /// read on the other side of this text is an `Option<bool>` for that reason ([`field`]); a
-    /// `bool` read there is a panic in the setup run, which is the finding this pins.
-    #[test]
-    fn pg_overview_currency_is_a_catalog_question() {
-        let sql = OVERVIEW_STATE_SQL;
-        assert!(
-            sql.contains("LEFT JOIN LATERAL"),
-            "a plain join would drop the view that reads another definitions table instead of \
-             answering it: {sql}"
-        );
-        for required in [
-            "pg_catalog.pg_depend",
-            "pg_catalog.pg_rewrite",
-            "dep.refobjid = pg_catalog.to_regclass($3)",
-            "c.relkind = 'v'",
-        ] {
-            assert!(sql.contains(required), "{required} missing: {sql}");
-        }
-        assert!(
-            !sql.contains("||"),
-            "the currency test is not a text comparison: {sql}"
-        );
-    }
-
-    /// The whole row-read class, closed: no read in this module asks a `Row` for a column
-    /// directly, because `Row::get` **panics** on a type or nullability mismatch (two of them
-    /// did — `octet_length` read as `i64`, the view's `NULL` dependency read as `bool` — and the
-    /// servers found both, one per pass over the code). Every column goes through [`field`],
-    /// which is `try_get` plus the column's name, so a mismatch is the statement's `Err`.
-    #[test]
-    fn pg_reads_no_column_without_an_error() {
-        // Only the shipped part of the file: the line that asks this question contains one of
-        // the very texts it looks for.
-        let src = include_str!("postgres.rs");
-        let shipped = src
-            .split("\n#[cfg(test)]")
-            .next()
-            .expect("the module's own text, up to its tests");
-        let direct = shipped
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .filter(|line| line.contains(".get(") || line.contains(".get::"))
-            .collect::<Vec<_>>();
-        assert!(
-            direct.is_empty(),
-            "a row read that can panic (use `field`, which reports): {direct:?}"
-        );
-    }
-
     /// The one question that decides the view's currency, and the shape that makes it
     /// three-valued: a `LEFT JOIN LATERAL` answers `NULL`, not `false`, for a view reading
     /// *another* definitions table — the ordinary case of a schema the management user moved, and
