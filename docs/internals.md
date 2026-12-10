@@ -97,7 +97,7 @@
   synthesized child events for a parent delete or key update); per flush, nothing; in memory,
   one entry per kept child row, with every view's rows together bounded by ONE process-wide pot
   (`Config::mem.cascade_hold_bytes`, half a hold: `U / 8` of the memory budget; the sizing rule and
-  its arithmetic are in `src/mem.rs`). Each version charges its own counter
+  its arithmetic: [performance](performance.md#memory-what-is-bounded-and-by-what), `src/mem.rs`). Each version charges its own counter
   (`ViewDirty::cache_bytes`) to the shared `cascade` gauge
   (`crate::metrics::HeldGauge`, one registry per process), and the keep site
   (`accumulate::cache_child`) refuses the child row the moment the gauge's aggregate — every
