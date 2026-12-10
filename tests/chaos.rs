@@ -809,22 +809,6 @@ fn chaos_src_binlog_reset_mid_txn() {
     });
 }
 
-// The engine's own connect bounds, mirrored here because the product keeps them `pub(crate)`:
-// `BINLOG_CONNECT_TIMEOUT` (src/engine/connect.rs:224) and `Policy::CONNECT` (src/supervisor.rs).
-// Every wait below is sized from these numbers, never from a guess.
-const BH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20); // connect.rs: BINLOG_CONNECT_TIMEOUT
-const BH_CONNECT_ATTEMPTS: u32 = 5; // supervisor.rs: Policy::CONNECT.attempts
-const BH_CONNECT_BASE: Duration = Duration::from_secs(1); // supervisor.rs: Policy::CONNECT.base
-const BH_CONNECT_CAP: Duration = Duration::from_secs(30); // supervisor.rs: Policy::CONNECT.cap
-
-/// The widest the engine's `backoff(n, base, cap, jitter)` (supervisor.rs) gets for retry `n`:
-/// `min(base · 2^(n−1), cap)` times the +50 % top of the CONNECT policy's jitter.
-fn bh_backoff_max(n: u32) -> Duration {
-    (BH_CONNECT_BASE * (1u32 << (n - 1).min(6)))
-        .min(BH_CONNECT_CAP)
-        .mul_f64(1.5)
-}
-
 /// What a failed recovery proof of the black-hole scenario reports (#264): how many times the
 /// stream actually came back (each successful reconnect logs one `streaming binlog` line,
 /// src/engine/stream.rs:742; the attempts themselves log at debug only), the
@@ -932,7 +916,9 @@ fn chaos_src_binlog_blackhole() {
         // and never at all once the toxic is gone before the run ends. One failed attempt plus
         // the backoff that follows it bounds the wait for the first tick.
         let started = m.snapshot();
-        let one_attempt = BH_CONNECT_TIMEOUT + bh_backoff_max(1);
+        let p = lazyview::supervisor::Policy::CONNECT;
+        let one_attempt = lazyview::engine::BINLOG_CONNECT_TIMEOUT
+            + lazyview::supervisor::backoff_max(1, p.base, p.cap, p.jitter);
         wait_until("the engine to attempt the reconnect", one_attempt, || {
             let m = m.clone();
             async move { Ok(m.snapshot().supervisor_retries > started.supervisor_retries) }
@@ -941,7 +927,7 @@ fn chaos_src_binlog_blackhole() {
         .with_context(|| {
             format!(
                 "the black-holed stream was never retried: no supervisor retry within \
-                 {one_attempt:?} (one {BH_CONNECT_TIMEOUT:?} connect attempt plus its backoff) \
+                 {one_attempt:?} (one connect attempt plus its backoff) \
                  after the silence detector fired"
             )
         })?;
@@ -967,13 +953,9 @@ fn chaos_src_binlog_blackhole() {
         // attempt (≤ the connect timeout) or inside the one-cap wait that follows a whole
         // failed run (src/engine/stream.rs:716), so the recovery waits cover the rest of a
         // run — every attempt plus every backoff between attempts — plus one cap, before the
-        // run that connects succeeds. All three proofs below share this one budget (#264).
-        let connect_run =
-            Duration::from_secs(u64::from(BH_CONNECT_ATTEMPTS) * BH_CONNECT_TIMEOUT.as_secs())
-                + (1..BH_CONNECT_ATTEMPTS)
-                    .map(bh_backoff_max)
-                    .sum::<Duration>();
-        let reconnect = connect_run + BH_CONNECT_CAP;
+        // run that connects succeeds ([`engine_bounds::connect_cycle`]). All three proofs below
+        // share this one budget (#264).
+        let reconnect = engine_bounds::connect_cycle();
         let deadline = Instant::now() + reconnect;
         let left = || {
             deadline
@@ -1801,6 +1783,360 @@ fn chaos_src_blackhole_mid_loop_read() {
             return Ok(());
         };
         src_blackhole_mid_loop_read(&ctx, &toxi).await
+    });
+}
+
+/// #639: the off-loop catch-up's round trips on its source session run while the source answers,
+/// and no longer. #601 moved the apply of the changes a build buffered to a task of its own, with a
+/// session of its own on the query role (`catchup::BufferedCtx`). Its lookups and its position read
+/// went to the server on that raw connection with nothing on the client side to bound them, so a
+/// source that went silent under one left the catch-up waiting for as long as the silence lasted.
+/// The binlog loop went on (the task is off it), and the version never caught up and never
+/// reported.
+///
+/// The statement is the catch-up's lookup of `w_cu_silent`: the view groups orders by the NAME of
+/// their customer, so a moved order names its units through `customers`, a table the changed row
+/// is not in, which is a statement on the source. It is put in flight deterministically, with gates
+/// the server and the engine keep:
+///
+/// 1. The view's build is held on the test's lock of `customers` (`LOCK TABLES customers WRITE`:
+///    its layout probe opens the table), so the order the test moves meanwhile is buffered for the
+///    version. A row of `b_side`, a live view's table, committed after the move, is the witness
+///    that the loop read past the move before the lock is let go: the move is in the buffer the
+///    build hands to the catch-up.
+/// 2. The catch-up stands at its park (`LAZYVIEW_TEST_CATCHUP_PARK`), its source session open. The
+///    test locks `customers` again and lets the catch-up go: its lookup parks on the lock, which the
+///    test waits for in `information_schema.PROCESSLIST`.
+/// 3. The query role's link goes silent in both directions, and the arm is read back. The test
+///    checks again that the lookup is still parked, and only then releases the lock. The server
+///    answers, and the answer never reaches lazyview.
+///
+/// The silence is a `latency` toxic that outlasts every wait the test takes while it is armed (the
+/// reason it is not the `timeout` toxic: see [`src_blackhole_mid_build_read`]).
+///
+/// The catch-up must give up on its silent source and report while the silence lasts: its own
+/// `catch-up report: sending` line, which the task writes itself (the binlog loop takes the report
+/// in only once the source answers again, because the flush that reads it fences on the query
+/// role first). Then the report must take the existing arm of a failed catch-up, the one outcome
+/// #531's silent build has too (lv-super's ruling on #639): ONE line at ERROR naming the silence,
+/// the view's state rows `error` with that reason, the live view next to it still `ready`, the
+/// loop's own query-role session not healed or replaced (a silence is not
+/// `binlog::is_transient`), and the version that never served built again on the replan backoff.
+/// Both views must then be exact at convergence, the changes the failed run held included.
+async fn src_blackhole_mid_catchup_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
+    const VIEW: &str = "w_cu_silent";
+    const WITNESS: &str = "w_cu_bside";
+    // The catch-up's own failure, as the engine words it (`catchup::buffered_task`).
+    const CATCHUP_FAILED: &str = "applying the changes buffered during the build";
+    let tag = "chaos_bhcu";
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+    let mut c = db.conn().await?;
+    exec_all(
+        &mut c,
+        &[
+            "CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(30) NOT NULL)",
+            "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT NOT NULL, \
+             status VARCHAR(10) NOT NULL)",
+            "CREATE TABLE b_side (id INT PRIMARY KEY, v INT NOT NULL)",
+            "INSERT INTO customers VALUES (1, 'ann'), (2, 'bob'), (3, 'cid')",
+            "INSERT INTO orders VALUES (10, 1, 'new'), (11, 1, 'paid'), (12, 2, 'new'), \
+             (13, 3, 'paid')",
+            "INSERT INTO b_side VALUES (1, 1), (2, 2)",
+        ],
+    )
+    .await?;
+    let witness =
+        ViewSpec::new(WITNESS, Kind::Incremental, "SELECT id, v FROM b_side").with_targets("t1");
+    let view = ViewSpec::new(
+        VIEW,
+        Kind::Incremental,
+        "SELECT c.name, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id \
+         GROUP BY c.name",
+    )
+    .with_targets("t1");
+    let p = toxi
+        .proxy(&db.name, "query", &toxi::upstream(&db.flavor))
+        .await?;
+    toxi.wait_listening(&p).await?;
+    let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+    ov.push((
+        "LAZYVIEW_TEST_QUERY_DSN".into(),
+        proxied_engine_dsn(&db, p.listen)?,
+    ));
+    // The liveness probe's period (#379): a silent source is found within one period plus the
+    // engine's connect bound.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    // The catch-up runs off the loop under the supervisor only (#601), whatever a CI leg sets.
+    ov.push(("LAZYVIEW_SUPERVISOR".into(), "adaptive".into()));
+    ov.push(("LAZYVIEW_TEST_CATCHUP_PARK".into(), VIEW.into()));
+    let (mut eng, _) =
+        start_with_views(ctx, &db, std::slice::from_ref(&witness), &ov_refs(&ov)).await?;
+    let poll = tokio::sync::Mutex::new(db.conn().await?);
+    let tc = tokio::sync::Mutex::new(t1.conn().await?);
+    // A statement of the engine parked on the test's lock of `customers`: the build's layout probe
+    // (`CREATE OR REPLACE VIEW … AS SELECT …`) or the catch-up's lookup (`SELECT …`).
+    let parked_sql = |verb: &str| {
+        format!(
+            "SELECT COUNT(*) FROM information_schema.`PROCESSLIST` p \
+             WHERE p.`ID` <> CONNECTION_ID() AND p.`DB` = {} AND p.`INFO` LIKE '{verb}%' \
+               AND p.`INFO` LIKE '%customers%' AND p.`STATE` LIKE '%metadata lock%'",
+            q(&db.name),
+        )
+    };
+    let (probe_sql, lookup_sql) = (parked_sql("CREATE"), parked_sql("SELECT"));
+    let probe_parked = || {
+        let (poll, sql) = (&poll, &probe_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let lookup_parked = || {
+        let (poll, sql) = (&poll, &lookup_sql);
+        async move { Ok(scalar_i64(&mut *poll.lock().await, sql).await? > 0) }
+    };
+    let sessions = || {
+        let poll = &poll;
+        let sql = "SELECT `DB`, `COMMAND`, `STATE`, LEFT(`INFO`, 80) \
+                   FROM information_schema.`PROCESSLIST` WHERE `ID` <> CONNECTION_ID() \
+                   AND `COMMAND` <> 'Sleep'";
+        async move { rows(&mut *poll.lock().await, sql).await }
+    };
+    // Gate 1: the build of the view stands on the lock while the order moves.
+    let mut gate = db.conn().await?;
+    exec(&mut gate, "LOCK TABLES customers WRITE").await?;
+    add_views(&mut c, std::slice::from_ref(&view)).await?;
+    if let Err(e) = wait_until(
+        "the view's build to park on the test's lock of customers",
+        FAULT_BUDGET,
+        probe_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    exec(&mut c, "UPDATE orders SET customer_id = 2 WHERE id = 10").await?;
+    exec(&mut c, "INSERT INTO b_side VALUES (3, 3)").await?;
+    let witness_sql = format!("SELECT COUNT(*) FROM {} WHERE id = 3", ident(WITNESS));
+    wait_until(
+        "the live view to take the row committed after the move (the loop read past the move, so \
+         the build's buffer holds it)",
+        FAULT_BUDGET,
+        || {
+            let (tc, sql) = (&tc, &witness_sql);
+            async move { Ok(scalar_i64(&mut *tc.lock().await, sql).await? == 1) }
+        },
+    )
+    .await?;
+    exec(&mut gate, "UNLOCK TABLES").await?;
+    eng.wait_log_line(
+        "the catch-up stands parked inside its lookup phase",
+        t_catchup(),
+    )
+    .await?;
+    // Gate 2: the catch-up's lookup stands on the lock.
+    exec(&mut gate, "LOCK TABLES customers WRITE").await?;
+    eng.release_catchup_park()?;
+    if let Err(e) = wait_until(
+        "the catch-up's lookup to park on the test's lock of customers",
+        FAULT_BUDGET,
+        lookup_parked,
+    )
+    .await
+    {
+        return Err(e.context(format!("{tag}: sessions: {:?}", sessions().await?)));
+    }
+    // The window the fault owns, opened before it is armed: a heal, a reconnect line or a failed
+    // catch-up logged before this point cannot satisfy (or excuse) anything below.
+    let before = eng.snapshot();
+    let log = eng.log_path.clone();
+    let armed_at = log_len(&log);
+    // Longer than every wait the test takes while it is armed, so the silence never ends on its
+    // own: the test ends it.
+    let hole = 2 * FAULT_BUDGET.as_millis() as u64;
+    for (name, dir) in [("hole_up", Dir::Upstream), ("hole_down", Dir::Downstream)] {
+        toxi.arm(&p, &Toxic::latency(hole, 0, dir).named(name))
+            .await?;
+    }
+    ensure!(
+        lookup_parked().await?,
+        "{tag}: the catch-up's lookup left the lock of customers before the silence was read \
+         back, so this run proves nothing"
+    );
+    exec(&mut gate, "UNLOCK TABLES").await?;
+    gate.disconnect().await.ok();
+    // The run's own word that it is over: `buffered_task` logs it as it sends its report, on the
+    // task, so nothing the binlog loop waits on can hide it. (The loop cannot read the report while
+    // its query role is silent: the visibility fence of the flush that takes it in is a round trip
+    // on that role, so the engine's own answer comes once the source answers again.)
+    let reported = |text: &str| {
+        text.lines()
+            .any(|l| l.contains(VIEW) && l.contains("catch-up report: sending"))
+    };
+    let gave_up = || {
+        let log = &log;
+        async move { Ok(reported(&log_tail(log, armed_at)?)) }
+    };
+    if let Err(e) = wait_until(
+        "the catch-up to give up on its silent source and report (its own `catch-up report: \
+         sending` line)",
+        FAULT_BUDGET,
+        gave_up,
+    )
+    .await
+    {
+        // Red on #601's code: the catch-up still waits for the answer the silence holds, while the
+        // binlog loop beats on.
+        let beat = eng.metrics.gauges.heartbeat_unix.load(Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        return Err(e.context(format!(
+            "{tag}: the binlog loop last beat {}s ago; state rows of the view: {:?}; sessions: \
+             {:?}",
+            now.saturating_sub(beat),
+            view_state(&mut c, VIEW).await?,
+            sessions().await?
+        )));
+    }
+    ctx.log("the catch-up gave up on its silent source and reported");
+    // The silence ends here. The one statement of the loop's own it can hold by now is the fence
+    // the report asked for, sent a moment ago: answered once the toxics go, long before its own
+    // probe would give its session up.
+    for name in ["hole_up", "hole_down"] {
+        toxi.remove_toxic(&p, name).await?;
+    }
+    // The shape of a failed catch-up (lv-super's ruling on #639): the existing arm, the one
+    // outcome #531's silent build has too. ONE line, at ERROR, naming the silence…
+    let failed_lines = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.contains(VIEW) && l.contains(CATCHUP_FAILED))
+            .map(str::to_string)
+            .collect()
+    };
+    wait_until(
+        "the engine to report the failed catch-up for the view",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move { Ok(!failed_lines(&log_tail(log, armed_at)?).is_empty()) }
+        },
+    )
+    .await?;
+    let failed = failed_lines(&log_tail(&log, armed_at)?);
+    ensure!(
+        failed.len() == 1 && failed[0].contains("ERROR") && failed[0].contains("stopped answering"),
+        "{tag}: the catch-up's failure is not one ERROR line naming the silence: {failed:?}"
+    );
+    ctx.log(format!("the failed catch-up: {}", failed[0]));
+    // …the view's rows say `error` with that reason (they do from that line until the retry's
+    // `start_next` writes `building`, no sooner than the first replan backoff, 1 s, later), and
+    // the live view next to it stays `ready`.
+    let failed_row = |rows: &[StateRow]| {
+        !rows.is_empty()
+            && rows.iter().all(|r| {
+                r.state == "error"
+                    && r.last_error.as_deref().is_some_and(|e| {
+                        e.contains(CATCHUP_FAILED) && e.contains("stopped answering")
+                    })
+            })
+    };
+    if let Err(e) = wait_until(
+        "the view's state rows to say `error` with the catch-up's silence",
+        FAULT_BUDGET,
+        || {
+            let poll = &poll;
+            async move {
+                Ok(failed_row(
+                    &view_state(&mut *poll.lock().await, VIEW).await?,
+                ))
+            }
+        },
+    )
+    .await
+    {
+        return Err(e.context(format!(
+            "{tag}: state rows: {:?}",
+            view_state(&mut c, VIEW).await?
+        )));
+    }
+    let rows_b = view_state(&mut c, WITNESS).await?;
+    ensure!(
+        !rows_b.is_empty() && rows_b.iter().all(|r| r.state == "ready"),
+        "{tag}: the live view did not stay ready while the catch-up next to it failed: {rows_b:?}"
+    );
+    // The retry: the version that never served is built again on the replan backoff, and serves.
+    wait_ready_tolerant(&mut c, &mut eng, &[VIEW, WITNESS], t_ready()).await?;
+    let after_failure = log_tail(&log, armed_at)?;
+    let rebuilt = after_failure
+        .lines()
+        .skip_while(|l| !(l.contains(VIEW) && l.contains(CATCHUP_FAILED)))
+        .any(|l| l.contains(" INFO ") && l.contains(": building ") && l.contains(VIEW));
+    ensure!(
+        rebuilt,
+        "{tag}: the view is ready again, but no build of it started after its catch-up failed"
+    );
+    exec_all(
+        &mut c,
+        &[
+            "UPDATE orders SET customer_id = 3 WHERE id = 11",
+            "INSERT INTO orders VALUES (14, 1, 'late')",
+            "INSERT INTO b_side VALUES (4, 4)",
+        ],
+    )
+    .await?;
+    // Nothing the failed run held is lost (the move of order 10 included: the rebuild that stands
+    // for the run reads it from the source), and the live view took every change: exact at
+    // convergence, no writer running.
+    let tmysql = tmap(&t1);
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &HashMap::new(),
+        &[witness, view],
+        "final, the source answering again",
+    )
+    .await?;
+    let text = log_tail(&log, armed_at)?;
+    // One silence, one failed catch-up: the retry's own catch-up went through.
+    let failed = failed_lines(&text);
+    ensure!(
+        failed.len() == 1,
+        "{tag}: {} failed catch-ups of the view for one silence: {failed:?}",
+        failed.len()
+    );
+    // The loop's own session on the query role is the catch-up's business in no way: a silence
+    // is not `binlog::is_transient`, so the failed run heals nothing of the engine's. The window
+    // is short enough that the loop's own 30 s ping and clock read find no silence of their own
+    // (a statement of theirs started under it is answered once the toxics go, well inside its
+    // probe's connect bound).
+    let heals = eng.snapshot().since(&before).src_heals;
+    let reconnects: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.contains("reconnected to source database")
+                || l.contains("source database still unreachable")
+        })
+        .collect();
+    ensure!(
+        heals == 0 && reconnects.is_empty(),
+        "{tag}: the catch-up's failure touched the loop's own source session: {heals} heals, \
+         {reconnects:?}"
+    );
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn chaos_src_blackhole_mid_catchup_read() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhcu", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        src_blackhole_mid_catchup_read(&ctx, &toxi).await
     });
 }
 
@@ -3368,10 +3704,9 @@ fn chaos_tgt_blackhole_during_flush() {
 ///
 /// There are two shapes, one per task that swaps, and `change` picks how the rebuild starts.
 /// `w_union_kinds` (Full) gets a source change (`Some`), which starts its routine rebuild, and that
-/// rebuild swaps inside the build task. A requested rebuild of a Full view is a new version, and
-/// the binlog loop's own tail swaps it under the statement bound main already had. That is why the
-/// Full shape does not use one. `w_items_direct` (incremental) gets a requested rebuild (`None`),
-/// which the swap task swaps, with a connection of its own.
+/// rebuild swaps inside the build task, as every build of a Full view does (#645).
+/// `w_items_direct` (incremental) gets a requested rebuild (`None`), which the swap task swaps,
+/// with a connection of its own.
 ///
 /// The view's new rows must reach `source` and `t2` while `t1` is still black-holed. Once `t1`
 /// answers again, it must catch up too.
@@ -4468,6 +4803,20 @@ const LAG_AGGREGATE_ABOVE_ALL: u64 = 1 << 30;
 /// the bound declining to act while a target is legitimately behind.
 const LAG_KEEP_TARGET_BUDGET: u64 = 1 << 30;
 
+/// How many rows the `drop` scenario's bulk writes behind the cut, per table: rows of DISTINCT
+/// keys, so the key set the behind target is left owing is this many keys per table (the whole
+/// bulk is one transaction, and a transaction's rows are one flush round — the round whose write
+/// to the cut target fails, which is the round whose keys the shed then reports). Far above
+/// [`LAG_PROOF_BUDGET`]'s eight keys on purpose: the shed has to report a set that passed the
+/// bound it was dropped for, and not the two keys a trickle happened to have in flight (#636).
+///
+/// Kept small on purpose too: this is one transaction, and a transaction big enough to make the
+/// writes to the HEALTHY targets outlive `LAZYVIEW_TARGET_TIMEOUT_MS` (measured with 2000 rows per
+/// table: `writing to target source: timed out after 2s`, four of them) stops being a debt and
+/// becomes a round of abandoned writes — a different scenario's subject, and one this suite does
+/// not need to prove twice. 200 rows are 200 unit keys = 3200 B at the engine's own estimate.
+const LAG_BULK_ROWS: usize = 200;
+
 /// What the engine itself says is holding the behind-target bytes: the `lag hold:` lines of its
 /// housekeeping tick (see `lag_holder_rows` in `src/engine/lag.rs:924`), deduplicated per
 /// (view, target, where) and printed with the total against the gauge. Read back from the log and not
@@ -5084,6 +5433,33 @@ fn chaos_tgt_lag_never_returns_sheds_one_target() {
     });
 }
 
+/// What the engine's own shed lines account for one target: the key sets it dropped and the bytes
+/// it named. `Engine::lag_shed_to_build` logs `freed_bytes=` with the number it freed and raises
+/// `lazyview_lag_keys_dropped` for it (`src/engine/lag.rs`) — a bound that acts silently is not a
+/// bound — and nothing else in the log carries that number, so this is the engine's own account of
+/// the drop, read off the line it is required to write. A line whose `freed_bytes=` is 0 is the
+/// engine shedding an entry it had already emptied, which is not a key set: the counter does not
+/// count it either, and neither does this.
+fn lag_shed_report(log: &str, target: &str) -> (usize, u64) {
+    let mut sets = 0usize;
+    let mut freed = 0u64;
+    for l in log
+        .lines()
+        .filter(|l| l.contains("the keys kept for this behind target passed its own budget"))
+        .filter(|l| l.contains(&format!("target={target}")))
+    {
+        let bytes = l
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("freed_bytes="))
+            .and_then(|v| v.parse::<u64>().ok());
+        if let Some(v) = bytes.filter(|v| *v > 0) {
+            sets += 1;
+            freed += v;
+        }
+    }
+    (sets, freed)
+}
+
 /// R-01 / M2b: `LAZYVIEW_LAG_OVER_BUDGET=drop_refresh` is accepted (the bounded sweep it ends in
 /// landed with 03-stream-refresh, PR D `engine-sweep` + PR E `sup-sweep`) and decides at once
 /// where `pause` waits: on the SAME numbers that keep everything under `pause` — a per-target
@@ -5095,6 +5471,17 @@ fn chaos_tgt_lag_never_returns_sheds_one_target() {
 /// ends exact with no release and no rebuild: its whole-view debt keeps the pause arm's
 /// deadline, so `lag_targets_released` stays 0 — releasing at the first ask would answer a
 /// coming-back replica with a report instead of the refresh that makes the drop safe.
+///
+/// The premise is built, not waited for: the paced writers stop and their rows are APPLIED
+/// before the link is cut, and the debt behind the cut is one bulk of [`LAG_BULK_ROWS`] rows of
+/// distinct keys per table. The shed is then priced by the round that failed — a transaction the
+/// test wrote, hundreds of keys — rather than by whatever the writers happened to be accruing
+/// during the one retry attempt the bound is asked on (#636: a cut that landed mid-trickle shed
+/// 32 B, two keys, and the scenario's "many times its budget" claim was resting on the traffic
+/// pattern of the moment). The gate is the engine's own shed lines and the bytes they name, at the
+/// size that bulk makes them; the `Full`-mode view of [`chaos_specs`] is filtered out of the
+/// scenario's set (see the note at its `specs`), because the drop arm is never asked about a whole
+/// view's entry and that view's own catch-up is an engine question of its own.
 #[test]
 fn chaos_tgt_lag_drop_refresh_sheds_at_once() {
     let _one = toxi::exclusive();
@@ -5113,7 +5500,25 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let t2 = ctx.new_db(&format!("{tag}_t2")).await?;
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::scaled()).await?;
-    let specs = chaos_specs("source,t1,t2");
+    // The `Full`-mode views are not part of this premise and are not in this scenario's set:
+    // their entry is owed the WHOLE view (`all`), the bound is never asked for such an entry
+    // (`exec::Dedup::lag_overflow` answers a `Keys` debt with `ShedToBuild` and nothing else), so
+    // the drop arm can neither shed it nor be blamed for it. And the one `Full` view of
+    // `chaos_specs` is the view whose whole-view catch-up wedges behind a repaired link on
+    // mariadb118: its build finishes in milliseconds and its swap times out at `target_timeout`
+    // round after round (`slow flush: swap w_union_kinds 200xms`, no lock-wait warning), which
+    // pins the reported position for as long as the engine is willing to wait. A view this
+    // scenario can neither drop nor fill has no business deciding whether its `wait_applied`
+    // passes, so it is filtered here and the wedge is reported as the engine finding it is.
+    let specs: Vec<ViewSpec> = chaos_specs("source,t1,t2")
+        .into_iter()
+        .filter(|s| s.kind != Kind::Full)
+        .collect();
+    ensure!(
+        specs.len() == 5,
+        "{tag}: the drop scenario runs the five key-set views of `chaos_specs`, got {}",
+        specs.len()
+    );
     let p1 = toxi
         .proxy(&db.name, "t1", &toxi::upstream(&db.flavor))
         .await?;
@@ -5174,55 +5579,103 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         },
     )
     .await?;
+    // The pressure stops and its work is APPLIED before the link is cut, and the debt the arm
+    // sheds is the bulk below and nothing else (#636). The first version cut while the paced
+    // writers were mid-trickle: the flush round whose write failed then carried whatever two
+    // keys happened to be in flight, the retry's one attempt was over before the writers had
+    // accrued anything for the entry, and the shed reported 32 B — a bound that freed less than
+    // eight keys proves nothing about a view "many times larger than its budget". With the
+    // source idle at the cut, the round that fails is the bulk's by construction: the premise is
+    // a state the test waited for, not a moment it hoped to catch.
+    stop_writers(ctx, tx, writers).await?;
+    let mut c = db.conn().await?;
+    let drained = server_position(&mut c).await?;
+    drop(c);
+    wait_until(
+        "the engine to apply every row the writers left (the cut has to land on an idle source: \
+         a round already in flight would be what decides the size of the shed)",
+        FAULT_BUDGET,
+        || {
+            let a = eng.applied();
+            let p = drained.clone();
+            async move { Ok(a.as_ref().is_some_and(|a| a >= &p)) }
+        },
+    )
+    .await?;
     let before = eng.snapshot();
     // Cut, and this time the scenario REPAIRS it: the drop arm is the arm that answers with a
     // refresh, so it is proven to its end — the target comes back and is found exact.
     toxi.arm(&p1, &Toxic::reset_peer(300).on(Dir::Upstream).named("drop"))
         .await?;
+    // The debt, in one known bulk behind the cut: [`LAG_BULK_ROWS`] `items` rows (each its own
+    // unit key of `w_items_direct`, each its own joined row of `w_item_entity_grp`) and the same
+    // number of `links` rows for `w_hop_partners`, in ONE transaction. A transaction's rows are
+    // one flush round, so the key set the behind target is left owing is the bulk's — the round
+    // that failed priced it, not whatever the writers were accruing at the moment of the cut.
+    let (mut stmts, _) = items_txn(&ids, LAG_BULK_ROWS);
+    let entities = ids.seed_entities.max(2);
+    let from = SoakIds::reserve(&ids.link_seq, LAG_BULK_ROWS as i64);
+    let vals: Vec<String> = (0..LAG_BULK_ROWS)
+        .map(|k| {
+            format!(
+                "({}, {}, {}, 'bulk')",
+                (k as i64 % entities) + 1,
+                ((k as i64 + 1) % entities) + 1,
+                from + k as i64
+            )
+        })
+        .collect();
+    stmts.push(format!(
+        "INSERT INTO links (src_id, dst_id, seq, kind) VALUES {}",
+        vals.join(",")
+    ));
+    let mut c = db.conn().await?;
+    txn(&mut c, &stmts, false).await?;
+    drop(c);
     // The drop arm acts at once: the key sets go at the target's first failed catch-up although
-    // neither its share (a headroom of 1 GiB) nor the hold's default hour was ever passed.
-    // `lag_keys_dropped >= 1` is exactly the difference from `pause` on these same numbers.
+    // neither its share (a headroom of 1 GiB) nor the hold's default hour was ever passed, which
+    // is exactly the difference from `pause` on these same numbers. But the counter alone is not
+    // this premise: ONE entry shedding ONE trickle key moves it too, and that is #636's 32 B. The
+    // gate is the engine's own account of the drop — the key sets it named and the bytes it named
+    // on the line it is required to write — at the size the bulk behind this cut makes it: the
+    // three `items`-family views, and half the bulk's keys in bytes.
+    const SHED_SETS: usize = 3;
+    const SHED_FLOOR: u64 = LAG_BULK_ROWS as u64 / 2 * LAG_PROOF_BUDGET;
+    let (sets, freed) = (
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    );
     wait_until(
-        "the behind target's keys to be dropped at once, past neither share nor deadline (the \
-         drop arm waits for neither — if this hangs, it has started waiting)",
+        "three of the behind target's key sets to be dropped at once for the bulk's bytes, past \
+         neither share nor deadline (the drop arm waits for neither — if this hangs, it has \
+         started waiting; if it stops short of the bulk's bytes, the fault did not land on the \
+         debt it was shed for)",
         FAULT_BUDGET,
         || {
-            let m = eng.metrics.clone();
-            async move { Ok(m.snapshot().lag_keys_dropped >= 1) }
+            let (sets, freed) = (&sets, &freed);
+            let path = eng.log_path.clone();
+            async move {
+                let log = std::fs::read_to_string(&path).unwrap_or_default();
+                let (s, f) = lag_shed_report(&log, "t1");
+                sets.store(s, Ordering::Relaxed);
+                freed.store(f, Ordering::Relaxed);
+                Ok(s >= SHED_SETS && f >= SHED_FLOOR)
+            }
         },
     )
     .await?;
-    // The engine named whom it dropped and what it freed (a bound acting silently is not a
-    // bound), and the bytes it freed were many times the 16 B integer-key estimate — the plan's
-    // "a view many times larger than its budget", measured off the engine's own line.
-    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    let (sets, freed) = (sets.load(Ordering::Relaxed), freed.load(Ordering::Relaxed));
+    // The counter and the log are the engine's two accounts of the same drop (both are raised in
+    // `lag_shed_to_build`, the counter only for a set that really held keys): they agree.
+    let dropped = eng.snapshot().since(&before).lag_keys_dropped;
     ensure!(
-        log.lines().any(|l| {
-            l.contains("the keys kept for this behind target passed its own budget")
-                && l.contains("target=t1")
-        }),
-        "{tag}: {} key set(s) were dropped with no line naming the target they were dropped for",
-        eng.snapshot().since(&before).lag_keys_dropped
-    );
-    let freed: u64 = log
-        .lines()
-        .filter(|l| l.contains("the keys kept for this behind target passed its own budget"))
-        .filter_map(|l| {
-            l.split_whitespace()
-                .find_map(|w| w.strip_prefix("freed_bytes="))
-                .and_then(|v| v.parse::<u64>().ok())
-        })
-        .sum();
-    ensure!(
-        freed >= 8 * LAG_PROOF_BUDGET,
-        "{tag}: the drop freed {freed} B — under eight integer unit keys, so the kept keys never \
-         grew many times past the bound they were dropped for (the fault did not land, or the \
-         workload is too small to prove the bound)"
+        dropped >= sets as u64,
+        "{tag}: the log names {sets} key set(s) shed for t1 and the counter moved by {dropped}"
     );
     ctx.log(format!(
-        "{tag}: t1 dropped at once past neither bound — {} key set(s) shed, {freed} B freed, \
-         {} B still held, held by: {}, per-target share {} B, hold_max {:?}, decisions: {}",
-        eng.snapshot().since(&before).lag_keys_dropped,
+        "{tag}: t1 dropped at once past neither bound — {sets} key set(s) shed for it, {freed} B \
+         freed (the bulk is {LAG_BULK_ROWS} keys per table), {dropped} shed since the cut, {} B \
+         still held, held by: {}, per-target share {} B, hold_max {:?}, decisions: {}",
         lazyview::Metrics::get(&eng.metrics.gauges.lag_bytes_held),
         lag_holders(&eng),
         eng.cfg.mem.lag_target_bytes,
@@ -5230,7 +5683,10 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
         lag_decisions(&eng),
     ));
     // The stream runs beside the drop: one target behind never holds the shared reader (guard
-    // S4) — events and flushes keep advancing while t1 is owed its fill.
+    // S4) — events and flushes keep advancing while t1 is owed its fill. The pressure starts
+    // again here, AFTER the shed was measured: it is what the guard watches the pipeline for, and
+    // it must not be what the shed is priced from (see the bulk above for why that mattered).
+    let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_p"), 400);
     let base = eng.snapshot();
     wait_until(
         "the reader and the pipeline to keep working while t1 is dropped and behind (one target \
@@ -5350,6 +5806,181 @@ async fn tgt_lag_drop_refresh_sheds(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     eng.check_alive()?;
     eng.stop().await?;
     Ok(())
+}
+
+/// #645: the whole-view catch-up of a Full-mode view onto a target that answers, but slowly.
+///
+/// The cut makes the debt: `t1`'s link resets every connection, a source change starts the view's
+/// rebuild, and that rebuild fails on `t1`, so `t1` owes the whole view (#214, the engine's own
+/// line says so). The link then comes back slow rather than whole: every answer of `t1` arrives
+/// [`SLOW_LINK_MS`] late, several times per statement over `LAZYVIEW_TARGET_TIMEOUT_MS`'s
+/// 1000 ms in total, while `t1` keeps answering every connect. The catch-up's statements are
+/// held to the one liveness rule (#527): a slow target is waited for. So the catch-up must land
+/// (`target caught up`, `target_catchups`), and `t1` must come out exact at convergence.
+///
+/// Main renamed that catch-up on the binlog loop under a fixed `LAZYVIEW_TARGET_TIMEOUT_MS` bound.
+/// The swap's first statements alone take longer than the bound on this link, so every attempt
+/// was cut before its rename, and the debt was owed for the life of the process.
+async fn tgt_slow_full_catchup(
+    ctx: &Ctx,
+    toxi: &Toxi,
+    pg_server: Option<&pg::Server>,
+) -> Result<()> {
+    const VIEW: &str = "w_union_kinds";
+    let (tag, tname) = match pg_server {
+        Some(_) => ("chaos_tgt_pg_slowsw", PG_TARGET),
+        None => ("chaos_tgt_slowsw", "t1"),
+    };
+    let db = ctx.new_db(tag).await?;
+    let _clean = toxi.for_schema(&db.name);
+    let (base, upstream, t1, pgdb) = match pg_server {
+        Some(s) => {
+            let pgdb = pg::new_pg_db(s, "cx_tpgs").await?;
+            (pgdb.dsn.clone(), toxi::pg_upstream(), None, Some(pgdb))
+        }
+        None => {
+            let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+            (t1.dsn.clone(), toxi::upstream(&db.flavor), Some(t1), None)
+        }
+    };
+    setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    let specs: Vec<ViewSpec> = chaos_specs(&format!("source,{tname}"))
+        .into_iter()
+        .filter(|s| s.name == VIEW)
+        .collect();
+    ensure!(specs.len() == 1, "{tag}: no chaos view named {VIEW}");
+    let p1 = toxi
+        .proxy(
+            &db.name,
+            if pgdb.is_some() { "pgt1" } else { "t1" },
+            &upstream,
+        )
+        .await?;
+    toxi.wait_listening(&p1).await?;
+    let mut ov = toxi::proxied_target_env(&[(tname, base.as_str(), Some(&p1))])?;
+    // The smallest bound the engine takes: the slow link below is several times longer.
+    ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".to_string(), "1000".to_string()));
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
+    let tmysql = match &t1 {
+        Some(t1) => tmap(t1),
+        None => HashMap::new(),
+    };
+    let tpg: HashMap<String, pg::PgDb> = match &pgdb {
+        Some(pgdb) => [(tname.to_string(), pgdb.clone())].into(),
+        None => HashMap::new(),
+    };
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &tpg,
+        &specs,
+        &format!("initial build on {tname}"),
+    )
+    .await?;
+    let before = eng.snapshot();
+    toxi.arm(&p1, &Toxic::reset_peer(0).on(Dir::Upstream).named("cut"))
+        .await?;
+    let mut c = db.conn().await?;
+    exec(
+        &mut c,
+        "INSERT INTO sets (id, name) VALUES (900645, 'slow645')",
+    )
+    .await?;
+    eng.wait_log_line(
+        &format!("it lags the whole view until it answers view={VIEW} target={tname}"),
+        FAULT_BUDGET,
+    )
+    .await
+    .with_context(|| {
+        format!("{tag}: the rebuild over the cut link never left {tname} owing the whole view")
+    })?;
+    // Back, but slow: the server's answers are late, and nothing is ever refused.
+    toxi.remove_toxic(&p1, "cut").await?;
+    toxi.arm(
+        &p1,
+        &Toxic::latency(SLOW_LINK_MS, 0, Dir::Downstream).named("slow"),
+    )
+    .await?;
+    wait_until(
+        &format!(
+            "the whole-view catch-up of {VIEW} to land on {tname} over a link that answers \
+             {SLOW_LINK_MS} ms late (a swap held to a fixed bound never lands here)"
+        ),
+        FAULT_BUDGET,
+        || {
+            let m = eng.metrics.clone();
+            let from = before.clone();
+            async move { Ok(m.snapshot().since(&from).target_catchups >= 1) }
+        },
+    )
+    .await?;
+    let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+    ensure!(
+        log.lines().any(|l| l.contains("target caught up")
+            && l.contains(&format!("view={VIEW}"))
+            && l.contains(&format!("target={tname}"))),
+        "{tag}: target_catchups moved with no 'target caught up' line for {VIEW} on {tname}"
+    );
+    // The view is maintained on t1 again: a change after the catch-up reaches it, and the target
+    // is compared at convergence (writes stopped, the engine past the source's position).
+    toxi.remove_toxic(&p1, "slow").await?;
+    exec(
+        &mut c,
+        "INSERT INTO sets (id, name) VALUES (900646, 'after645')",
+    )
+    .await?;
+    drop(c);
+    verify_targets(
+        ctx,
+        &mut eng,
+        &db,
+        &tmysql,
+        &tpg,
+        &specs,
+        &format!("{tname} exact after its slow catch-up"),
+    )
+    .await?;
+    eng.check_alive()?;
+    eng.stop().await?;
+    Ok(())
+}
+
+/// How late every answer of the slow target arrives in [`tgt_slow_full_catchup`]: a swap's
+/// statements make several round trips, so the swap outlasts the 1000 ms bound however fast the
+/// server itself is, and the link stays far inside every connect bound.
+const SLOW_LINK_MS: u64 = 300;
+
+#[test]
+fn chaos_tgt_slow_full_catchup_lands() {
+    let _one = toxi::exclusive();
+    scenario("chaos_tgt_slowsw", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        tgt_slow_full_catchup(&ctx, &toxi, None).await
+    });
+}
+
+/// #645 against a PostgreSQL target: the same slow link on `lv_<s>_pgt1`, upstream `pg16:5432`.
+/// The PostgreSQL swap is its own statements (`PgConn::swap`), held to the same rule. Skips, not
+/// fails, with no server in `LAZYVIEW_TEST_PG_DSNS` (C1's shape).
+#[test]
+fn chaos_tgt_pg_slow_full_catchup_lands() {
+    let _one = toxi::exclusive();
+    let Some(pgs) = pg::servers_or_skip("chaos_tgt_pg_slowsw") else {
+        return;
+    };
+    scenario("chaos_tgt_pg_slowsw", move |ctx| {
+        let pgs = pgs.clone();
+        async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            tgt_slow_full_catchup(&ctx, &toxi, pgs.first()).await
+        }
+    });
 }
 
 /// #9 (§3): both sides fragmented at once — `slicer{average_size:1,size_variation:0,delay:2000µs}`

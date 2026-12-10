@@ -39,13 +39,6 @@
 //! leg (lv-super's ruling 7), so a view with one is refreshed as it is today rather than half
 //! swept, which would leave the units that vanished from the source in the table.
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use anyhow::{Context, Result};
-use tokio::sync::mpsc;
-use tracing::{info, warn};
-
 use crate::accumulate::{UnitChunk, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::datum::Key;
@@ -55,6 +48,11 @@ use crate::metrics::Metrics;
 use crate::mv::{self, Layout};
 use crate::stats::Work;
 use crate::target::{self, Kind, Opts};
+use anyhow::{Context, Result};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
 
 /// How many chunks one round of a sweep applies before it hands the loop back to the binlog reader
 /// and the other views. The bound is what makes the sweep interleaved; its size is a round's worth

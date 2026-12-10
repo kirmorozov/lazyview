@@ -95,7 +95,23 @@
   rows heal on their next change. Cost: per binlog event, one check of the cascade routes plus,
   for a mapped one, its cache operation (a hash update for a child row, a lookup plus the
   synthesized child events for a parent delete or key update); per flush, nothing; in memory,
-  one entry per kept child row.
+  one entry per kept child row, with every view's rows together bounded by ONE process-wide pot
+  (`Config::mem.cascade_hold_bytes`, half a hold: `U / 8` of the memory budget; the sizing rule and
+  its arithmetic: [performance](performance.md#memory-what-is-bounded-and-by-what), `src/mem.rs`). Each version charges its own counter
+  (`ViewDirty::cache_bytes`) to the shared `cascade` gauge
+  (`crate::metrics::HeldGauge`, one registry per process), and the keep site
+  (`accumulate::cache_child`) refuses the child row the moment the gauge's aggregate — every
+  version's bytes at once — plus that row would pass the pot: `others + after <= budget`, where
+  `others` is every other version's charge on the same gauge. The bound costs one relaxed atomic
+  load per keep (taken only when a row is actually kept with a budget set) and no allocation —
+  `accumulate::tests::shared_pot_check_adds_one_atomic_and_no_allocation` bounds it at one atomic
+  and zero allocations, and
+  `accumulate::tests::the_pot_read_costs_one_load_and_one_row_whatever_the_owners` pins it at one
+  aggregate read and one priced row per keep whether 100 live versions charge the pot or 1000 do.
+  Nothing is evicted, so the pot sits at its budget plus one entry's overshoot, and the refused
+  route latches as a budget gap (`ViewDirty::cascade_budget_gap`, healed by a build's seed): its
+  parent changes take the bounded name read of the materialized table or the whole-view refresh,
+  never a rebuild — the bound never trades correctness for memory.
 * **Full-refresh fallback.** Definitions that cannot be maintained per unit
   ([list](views.md#what-makes-a-view-full)) are rebuilt into a shadow table and swapped in. A
   change marks the view stale; the rebuild starts once `LAZYVIEW_FULL_REFRESH_MS` (60 s) has passed
@@ -113,8 +129,16 @@
   needs it: the first materialized read of a lookup that asks that target — the lineage, presence and
   cascade-name reads, the ones that resolve units from the view's own rows (`presence_lookups`,
   `name_lookups` and `lineage_lookup`, `src/engine/read.rs:612-700`) — or the job's own dial, when no
-  read asked it (`dial`, `src/engine/catchup.rs:612`). The engine's own read dials on demand the same
-  way (`Engine::read_materialized`, `src/engine/read.rs:258`). A target that does not answer one of
+  read asked it (`dial`, `src/engine/catchup.rs:612`). Its source session is a `SourceConn`, the
+  type of the engine's own query and metadata connections (`src/engine/connect.rs`), so each of its
+  round trips — the lookups' statements and the position read (`BufferedCtx::sq`,
+  `BufferedCtx::current_position`, `src/engine/catchup.rs`) — runs under the one liveness rule:
+  while the source answers a connect of its own every `LAZYVIEW_TARGET_TIMEOUT_MS`. A silence ends
+  the run with a timeout, and its report takes the existing arm of a failed catch-up
+  (`finish_next`, `src/engine/build.rs`): a timeout is not `is_transient`, so it heals none of the
+  engine's own connections, the buffer is merged back and the version rebuilds on the replan
+  backoff — no second retry policy (#639). The engine's own read dials on demand the same way
+  (`Engine::read_materialized`, `src/engine/read.rs:258`). A target that does not answer one of
   the run's reads is not asked again by that run's lookups — the next target holds the same rows of
   the shadow — but the job dials it too, and a target that does not answer there either is one the
   run failed on: the round that reads the report takes that target down, its state row carries the

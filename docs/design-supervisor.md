@@ -147,13 +147,14 @@ debt counter, and permits released while debt > 0 are forgotten. In-flight ops a
 **Modes**: `fixed` pins L = max with no adaptation (retries, backoff and fences stay); `off` is L = 1 with no
 pipelining, exactly today's engine.
 
-**4.5 CPU and memory.** The diff per write op is Datum conversion of the old rows, grouping and a sorted
-compare. When old+new rows ≥ 4096 (or ≥ 64k datums) it runs in `spawn_blocking`, gated by a semaphore of
-`LAZYVIEW_CPU_WORKERS` (default `min(4, max(1, cores/4))`); the op keeps its permit meanwhile (a few ms).
-Smaller diffs run inline; binlog decoding stays on its own task. Memory: admission budget
-`LAZYVIEW_MAX_INFLIGHT_ROWS` (200k). A chunk read starts only while the rows read but not yet written
-everywhere are under it, so in-flight rows stay ≤ budget + ⌊L_read⌋ × rows(chunk). A slow target stalls
-admission, then reads, then (§3) the binlog loop.
+**4.5 CPU and memory.** The measured cost of the diff, the offload thresholds and the admission
+budget's bound are documented with their code anchors in [performance](performance.md) (the flush
+row of the complexity table and the bounded-buffer table) — one fact, one place. Design here: the
+diff is Datum conversion of the old rows, grouping and a sorted compare; big diffs run off the
+async threads behind the `LAZYVIEW_CPU_WORKERS` semaphore (the op keeps its permit meanwhile, a few
+ms), smaller ones inline, and binlog decoding stays on its own task. Admission is one row budget
+(`LAZYVIEW_MAX_INFLIGHT_ROWS`): a chunk read starts only while the rows read but not yet written
+everywhere are under it. A slow target stalls admission, then reads, then (§3) the binlog loop.
 
 ## 5. Configuration and metrics
 
@@ -214,10 +215,11 @@ once per 10 s; other changes at `debug`.
 **I3. Swaps, builds, reloads and re-plans keep their semantics.** The control flush is today's code path,
 serialized behind the barrier. Only its refresh calls use the executor (covered by I1(b)).
 
-**I4. Bounded resources.** Connections on the source ≤ 4 (binlog, meta, `src`, control) + `MAX_SOURCE` +
-`MAX_TARGET(source)` + `BUILD_CONCURRENCY`·(1 + targets on source), 20 by default; on each other target
-≤ 1 + `MAX_TARGET` + `BUILD_CONCURRENCY`. Tasks ≤ 1 flush + ⌊L_read⌋ + Σ⌊L_write⌋ + `CPU_WORKERS` + builds,
-each spawned only after it holds a permit. Memory: two key buffers ≤ 2·`BATCH_MAX_KEYS` plus the row budget.
+**I4. Bounded resources.** The connection counts per server (4 dedicated + the two pools + the
+build allowance on the source, 1 + `MAX_TARGET` + `BUILD_CONCURRENCY` on each other target), the
+two key buffers (≤ 2·`BATCH_MAX_KEYS`) and the row budget are stated with their code anchors in
+[performance](performance.md) (the bounded-buffer table). Design here: tasks ≤ 1 flush + ⌊L_read⌋ +
+Σ⌊L_write⌋ + `CPU_WORKERS` + builds, each spawned only after it holds a permit.
 
 **I5. Overload safety.** The limit never goes below 1. Hard errors halve it once per episode; gradient
 decreases are at most ×0.5 per round and increases +1 per round, inside a hysteresis band. Retries queue

@@ -1,20 +1,17 @@
 //! user-declared indexes: the online pass, what it owes each target, and the records that say so.
-use crate::analyze::{self, Mode, ViewPlan};
+use crate::analyze::{self, ViewPlan};
 use crate::engine::connect::{
     connect_retry_delay, connect_target, server_code, TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::*;
 use crate::engine::{CaseClash, Slot};
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
-use crate::supervisor::{self, Supervisor};
+use crate::meta;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn, Level};
+use tracing::{error, info, warn};
 
 /// The period of the declared-index recheck (E4): how soon an index the operator dropped by hand, or
 /// one the definition stopped declaring, is noticed while the engine runs. Every live view is asked
@@ -1111,33 +1108,6 @@ pub(crate) fn without_collate(param: &str) -> &str {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
-    use crate::engine::*;
 
     /// A bound string loses its `COLLATE`; a param that has none, and a param that is not a bound
     /// string, come back as they were (the lookup binds strings without a collation only where the

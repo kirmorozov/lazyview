@@ -85,7 +85,9 @@ pub(crate) async fn prepare_session(conn: &mut Conn, metrics: &Metrics) -> Resul
 }
 
 /// One declared index, in the shape it must have on the table. `parts` is the key as the target
-/// family's DDL renders it, produced by [`super::fit_key`] and therefore already budget-checked.
+/// family's DDL renders it: a B-tree key through [`super::fit_key`] and therefore budget-checked,
+/// a MySQL-family `FULLTEXT` through [`fulltext_key`] — whole columns, checked against the rules of
+/// that index type instead of against the byte budget (#648).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Wanted {
     /// The physical name on the target (PostgreSQL may prefix it, [`Naming`]).
@@ -765,10 +767,12 @@ pub(crate) fn covered_by_pk(decls: &[IndexDecl], layout: &Layout) -> Vec<(String
 }
 
 /// The declared set of one target: every statement validated (its columns are columns of the
-/// view, its kind exists on this target's product, its key fits this family's budget) and
-/// deduplicated by name — E2: the same statement written twice is one index — while the same name
-/// with a different shape is refused rather than applied in some arbitrary order. A statement that
-/// fails a check is refused alone ([`Refusal`]); the others are still wanted.
+/// view, its kind exists on this target's product, and its key satisfies what its index type owes
+/// this family — the byte budget for a B-tree, the FULLTEXT rules of [`fulltext_key`] for a
+/// `FULLTEXT` of the MySQL family, #648) and deduplicated by name — E2: the same statement written
+/// twice is one index — while the same name with a different shape is refused rather than applied
+/// in some arbitrary order. A statement that fails a check is refused alone
+/// ([`Refusal`]); the others are still wanted.
 ///
 /// `srv` is the target's product answer (#332): the kind gate of the MySQL family reads the
 /// **product** ([`rules`]) and only the key budget and the naming rules the SQL [`Kind`], because the
@@ -849,20 +853,6 @@ fn wanted(
                 }
             )
         })?;
-        if d.fulltext {
-            if let Some(p) = srv.product() {
-                let r = rules(p);
-                ensure!(
-                    !r.fulltext_needs_text || fulltext_capable(col),
-                    "index kind FULLTEXT is not supported on target {} for `{view}.{}`: the \
-                     column is `{}`, and InnoDB builds FULLTEXT indexes only over character and \
-                     text columns; index a text column instead",
-                    product_name(p),
-                    col.name,
-                    col.column_type
-                );
-            }
-        }
         parts.push((col, whole_part(col, plan.part(col))));
     }
     if d.fulltext && matches!(kind, Kind::Postgres) {
@@ -873,7 +863,15 @@ fn wanted(
             d.name
         );
     }
-    let parts = fit_or_err(view, d, &parts, &plan)?;
+    // #648: a `FULLTEXT` index of the MySQL family is not a B-tree, so the key budget that gates
+    // every other declared key has no say over it — [`fulltext_key`] checks and renders it by the
+    // rules of its own index type. Every other declaration (both families' B-trees, the UNIQUE
+    // included) keeps the budget seam exactly as it was, and so does PostgreSQL's refusal above.
+    let parts = if d.fulltext && matches!(kind, Kind::Mysql) {
+        fulltext_key(view, d, &parts, srv.product(), &plan)?
+    } else {
+        fit_or_err(view, d, &parts, &plan)?
+    };
     // The key parts are the family's rendering; the compared shape stays the declared columns.
     let cols = d.cols.clone();
     // PG: index names are schema-wide, so two views of one schema that both declare `i_total`
@@ -940,6 +938,75 @@ fn fit_or_err(
     plan: &KeyPlan,
 ) -> Result<String> {
     super::fit_key(parts, plan).ok_or_else(|| budget_error(view, d, plan))
+}
+
+/// The key of one declared `FULLTEXT` index of the MySQL family, checked and rendered by the rules
+/// of THAT index type (#648) instead of by [`super::fit_key`].
+///
+/// `fit_key` answers two questions, and both are questions about a B-tree: does the whole key fit
+/// `MY_KEY_BYTES`, and is every column indexable whole. An InnoDB/MariaDB `FULLTEXT` index is neither
+/// — it is an inverted index kept in its own auxiliary tables, so no byte budget of a key says
+/// anything about it (that is the bug: a seven-column declaration over `VARCHAR(255)`/`TEXT`, which
+/// both products build, was refused "over the key budget"), and a prefix is not even expressible on
+/// one, so the columns here are always rendered whole. What its OWN rules state, from both products'
+/// documentation (MySQL 8.4 §15.1.15 "Full-Text Indexes": a `FULLTEXT` index "can include only
+/// `CHAR`, `VARCHAR`, and `TEXT` columns"; MariaDB's Full-text Indexes page agrees, and both cap an
+/// index at 16 columns):
+///
+/// * at most [`MAX_KEY_PARTS`] columns;
+/// * every column of the character or text family, read from the type the plan's layout carries for
+///   the view's own table — never from the column's name.
+///
+/// A violation is the ONE ERROR line the index-failure rule allows (owner 2026-12-01: "log error,
+/// forget about it"): the named refusal of that one declaration, naming the index, the view and the
+/// rule it breaks, with the view maintained without it. `product` is the target's answer (#332), the
+/// same one the online clauses are read from, so the refusal says who refused it. The
+/// [`super::KeyPart`] half of `parts` is the B-tree's width and is not read here; `plan` is used for
+/// the family's quoting alone.
+fn fulltext_key(
+    view: &str,
+    d: &IndexDecl,
+    parts: &[(&crate::mv::MvCol, super::KeyPart)],
+    product: Option<Product>,
+    plan: &KeyPlan,
+) -> Result<String> {
+    // Whom the refusal names as the one that refused: the product, exactly as E9's gate did, or the
+    // family where no server has been asked yet.
+    let who = match product {
+        Some(p) => format!("target {}", product_name(p)),
+        None => "the MySQL family".to_string(),
+    };
+    ensure!(
+        parts.len() <= MAX_KEY_PARTS,
+        "index `{}` of view `{view}` declares a FULLTEXT index over {} columns: {who} builds a \
+         FULLTEXT index over at most MAX_KEY_PARTS {MAX_KEY_PARTS} of them. Index fewer columns; a \
+         FULLTEXT index is not a B-tree, so its key has no byte budget and its columns are always \
+         indexed whole.",
+        d.name,
+        parts.len(),
+    );
+    for (col, _) in parts {
+        let needs_text = match product {
+            // The rule is documented behaviour of the product, read from the same table the online
+            // clauses are read from (#332) — a product that ever drops it drops it here too.
+            Some(p) => rules(p).fulltext_needs_text,
+            None => true,
+        };
+        ensure!(
+            !needs_text || fulltext_capable(col),
+            "index kind FULLTEXT is not supported on {who} for index `{}` of view `{view}`: it is \
+             over `{}`, which is `{}`, and InnoDB builds FULLTEXT indexes only over character and \
+             text columns (CHAR, VARCHAR, TEXT); index a text column instead",
+            d.name,
+            col.name,
+            col.column_type
+        );
+    }
+    Ok(parts
+        .iter()
+        .map(|(c, _)| plan.quote(&c.name))
+        .collect::<Vec<_>>()
+        .join(", "))
 }
 
 /// The whole-key form of a declared key part.
@@ -1433,7 +1500,7 @@ async fn mysql_stmt(
     sql: String,
     metrics: &Metrics,
 ) -> Result<()> {
-    super::with_retry_mut(metrics, what, DDL_RETRY, conn, |conn| {
+    crate::supervisor::retrying_mut(metrics, what, DDL_RETRY, conn, |conn| {
         let sql = sql.clone();
         Box::pin(async move { conn.query_drop(sql).await.map_err(Into::into) })
     })
@@ -2396,6 +2463,152 @@ mod tests {
             );
             assert!(w[0].fulltext, "and it stays the kind the user wrote");
         }
+    }
+
+    /// #648 — a `FULLTEXT` of the MySQL family is measured by the rules of ITS index type, not by
+    /// the B-tree's byte budget. A seven-column declaration over `VARCHAR(255)`/`TEXT` (5 × 255 × 4
+    /// = 5100 bytes of key before the two `TEXT` columns, which no B-tree indexes whole) is the
+    /// declaration MySQL and MariaDB both build, so it must be WANTED and rendered without one
+    /// prefix — a prefixed `FULLTEXT` part is something neither server accepts. What stays: the
+    /// B-tree over the same columns is refused by the budget exactly as before, and each FULLTEXT
+    /// rule (`MAX_KEY_PARTS`, and character-or-text columns) is one named refusal naming the index,
+    /// the view and the rule it breaks. PostgreSQL's refusal is the family's own and is untouched.
+    #[test]
+    fn fulltext_is_measured_by_its_own_rules_not_by_the_b_tree_budget() {
+        // The shape the issue reports: five `VARCHAR(255)` columns beside two unsized `TEXT`.
+        let ts: Vec<String> = (1..=5).map(|i| format!("t{i}")).collect();
+        let mut cols = vec![col("id", "int")];
+        for n in &ts {
+            cols.push(col(n, "varchar(255)"));
+        }
+        cols.push(col("body", "text"));
+        cols.push(col("notes", "text"));
+        let l = layout(&cols);
+        let mut wide: Vec<&str> = ts.iter().map(String::as_str).collect();
+        wide.extend(["body", "notes"]);
+
+        for (dsn, named) in [(MYSQL, "mysql"), (MARIADB, "mariadb")] {
+            // (a) THE regression: seven wide text columns are a FULLTEXT this family builds.
+            let (w, refused) = desired(
+                "orders",
+                &[ft_decl("ft_wide", &wide)],
+                &l,
+                &srv(dsn),
+                &naming(),
+            );
+            assert!(
+                refused.is_empty() && w.len() == 1,
+                "{dsn}: a FULLTEXT over 7 columns of VARCHAR(255)/TEXT is buildable on the MySQL \
+                 family, so the B-tree key budget has no say over it (#648): want={w:?} \
+                 refused={refused:?}"
+            );
+            assert_eq!(
+                w[0].parts, "`t1`, `t2`, `t3`, `t4`, `t5`, `body`, `notes`",
+                "{dsn}: every column of a FULLTEXT key is rendered WHOLE — no prefix length may \
+                 reach this seam, because neither product expresses one on a FULLTEXT"
+            );
+
+            // (b) the B-tree over the SAME columns keeps the budget it always had: the fix is the
+            // FULLTEXT arm's, nothing else.
+            let (w, refused) =
+                desired("orders", &[decl("i_wide", &wide)], &l, &srv(dsn), &naming());
+            assert!(
+                w.is_empty()
+                    && refused.len() == 1
+                    && refused[0].reason.contains("over the key budget"),
+                "{dsn}: the same 7 columns as a B-tree key are over MY_KEY_BYTES and must still be \
+                 refused by the budget seam: want={w:?} refused={refused:?}"
+            );
+
+            // (c) the rule that DOES govern a FULLTEXT: at most MAX_KEY_PARTS columns. Both sides of
+            // the cap are pinned with columns wide enough (16 × varchar(64) = 4096 bytes) that a
+            // budget left in this seam would refuse the fitting one too.
+            let cs: Vec<String> = (1..=17).map(|i| format!("c{i}")).collect();
+            let mut c17 = cols.clone();
+            for n in &cs {
+                c17.push(col(n, "varchar(64)"));
+            }
+            let l17 = layout(&c17);
+            let many: Vec<&str> = cs.iter().map(String::as_str).collect();
+            let (w, refused) = desired(
+                "orders",
+                &[ft_decl("ft_16", &many[..16])],
+                &l17,
+                &srv(dsn),
+                &naming(),
+            );
+            assert!(
+                refused.is_empty() && w.len() == 1,
+                "{dsn}: MAX_KEY_PARTS is 16, so a FULLTEXT over exactly 16 columns is built: \
+                 want={w:?} refused={refused:?}"
+            );
+            let (w, refused) = desired(
+                "orders",
+                &[ft_decl("ft_17", &many)],
+                &l17,
+                &srv(dsn),
+                &naming(),
+            );
+            assert!(
+                w.is_empty() && refused.len() == 1,
+                "{dsn}: a FULLTEXT over 17 columns is refused ALONE — one refusal, the other \
+                 declarations of the view are still wanted: want={w:?} refused={refused:?}"
+            );
+            let msg = &refused[0].reason;
+            assert!(
+                refused[0].name == "ft_17"
+                    && msg.contains("ft_17")
+                    && msg.contains("orders")
+                    && msg.contains("FULLTEXT")
+                    && msg.contains("MAX_KEY_PARTS 16"),
+                "{dsn}: the refusal of the 17-column FULLTEXT must name the index, the view and \
+                 the rule it breaks: {msg}"
+            );
+
+            // (d) the other FULLTEXT rule: every column of the character or text family, read from
+            // the type the layout carries for the view's table — never from the column's name.
+            let (w, refused) = desired(
+                "orders",
+                &[ft_decl("ft_id", &["id"])],
+                &l,
+                &srv(dsn),
+                &naming(),
+            );
+            assert!(
+                w.is_empty() && refused.len() == 1,
+                "{dsn}: a FULLTEXT over an INT column is refused by the FULLTEXT rules as one named \
+                 error: want={w:?} refused={refused:?}"
+            );
+            let msg = &refused[0].reason;
+            assert!(
+                refused[0].name == "ft_id"
+                    && msg.contains("ft_id")
+                    && msg.contains("orders")
+                    && msg.contains("FULLTEXT")
+                    && msg.contains(&format!("target {named}"))
+                    && msg.contains("int"),
+                "{dsn}: the refusal of the FULLTEXT over `id` must name the index, the view, the \
+                 product that refused and the column type it refused: {msg}"
+            );
+        }
+
+        // (e) PostgreSQL: the refusal the family has always given, word for word.
+        let (w, refused) = desired(
+            "orders",
+            &[ft_decl("ft_wide", &wide)],
+            &l,
+            &srv(POSTGRES),
+            &naming(),
+        );
+        assert!(
+            w.is_empty()
+                && refused.len() == 1
+                && refused[0]
+                    .reason
+                    .contains("PostgreSQL has no FULLTEXT index type"),
+            "postgres: E9's refusal of a FULLTEXT declaration is untouched by #648: want={w:?} \
+             refused={refused:?}"
+        );
     }
 
     /// The per-product half of #332, in the two places the family used to answer alone: the live

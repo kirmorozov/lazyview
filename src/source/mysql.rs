@@ -612,8 +612,16 @@ impl Payload {
 /// TIME2 neither numeric nor character, so the optional metadata still lines up), whose raw bytes
 /// [`DecodeTwin::fix`] decodes as the server does. Applies to both flavors; the bug is in the
 /// decoder, not the server, so this is shared code, not a flavor branch.
+///
+/// The type is `pub` and ungated while its two constructors are `testkit`-only (the
+/// `ColumnMap::for_test_table` shape: the type is nameable, the fixture builder is not):
+/// lazy-wire-fire's allocation-measurement test builds twins to run the row decode with
+/// (lwf-super's crate-switch report, lv-super's ruling of 2026-12-08), so a dependent that calls
+/// a constructor must also name what it got back — and a twin cannot be built without one, so a
+/// shipping dependency carries no twin builder on the default surface. `tests/public_surface.rs`
+/// pins the whole seam.
 #[derive(Debug, Clone)]
-pub(crate) struct DecodeTwin {
+pub struct DecodeTwin {
     tme: TableMapEvent<'static>,
     cols: Vec<usize>,
 }
@@ -621,11 +629,13 @@ pub(crate) struct DecodeTwin {
 impl DecodeTwin {
     /// The twin table map to decode rows with: same widths, empty schema and table names, the
     /// TIME(1)/(2) columns typed BIT.
-    pub(crate) fn tme(&self) -> &TableMapEvent<'static> {
+    pub fn tme(&self) -> &TableMapEvent<'static> {
         &self.tme
     }
 
-    pub(crate) fn fix(&self, row: &mut BinlogRow) {
+    /// Applies the TIME(1)/(2) fix (see the type) to `row` in place: each listed column's raw
+    /// 4 bytes, decoded as the server decodes them. A no-op on a twin with no such columns.
+    pub fn fix(&self, row: &mut BinlogRow) {
         for &c in &self.cols {
             let v = match row.as_ref(c) {
                 Some(BinlogValue::Value(Value::Bytes(b))) => match <[u8; 4]>::try_from(&b[..]) {
@@ -644,12 +654,30 @@ impl DecodeTwin {
 /// (the same rows, at the cost of the name copies). A table with such TIME columns whose body does not
 /// line up is an error rather than a missing twin: reading it without one misreads negative values
 /// with a fraction, silently.
+///
+/// The `testkit` seam (see [`DecodeTwin`]): `pub` only under `test`/`testkit`, the shape of
+/// `ColumnMap::for_test_table`. `ev` is the TABLE_MAP event itself — its raw body is what must
+/// line up with `tme`, and what the twin is cut from.
+#[cfg(any(test, feature = "testkit"))]
+pub fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
+    twin_of(ev, tme, false)
+}
+
+/// The same call, internal-only in a build without `testkit` (see [`decode_twin`]).
+#[cfg(not(any(test, feature = "testkit")))]
 pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
     twin_of(ev, tme, false)
 }
 
 /// As [`decode_twin`], with an empty name for every column too (its COLUMN_NAME optional metadata
 /// field rewritten): the twin of the reader's positional path, whose rows carry no name.
+#[cfg(any(test, feature = "testkit"))]
+pub fn decode_twin_bare(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
+    twin_of(ev, tme, true)
+}
+
+/// The same call, internal-only in a build without `testkit` (see [`decode_twin_bare`]).
+#[cfg(not(any(test, feature = "testkit")))]
 pub(crate) fn decode_twin_bare(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
     twin_of(ev, tme, true)
 }

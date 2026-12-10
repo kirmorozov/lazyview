@@ -71,6 +71,24 @@ name: ci
 #     SUCCEEDED -- a failed, pending or absent check never covers, so a red or missing required check
 #     still runs (scripts/ci-cover.sh --self-test proves each case; the lander only readies a head whose
 #     path-selected checks it has seen green on the exact head, the rule at tmp/lvs-land-ready.sh).
+#   * THE SAME EVIDENCE PER BASE JOB (#647, owner 2026-12-08; measured on PR #644 head 4d9cac0, where
+#     the `ci:selected` proof was green on the head and the ready run still EXECUTED the base jobs,
+#     15-25 min plus queueing where ~1-2 min was promised). `scripts/ci-cover.sh` decides six cheap,
+#     self-contained base jobs PER CHECK instead of only for the run as a whole: `lint (fmt + clippy)`,
+#     `helm chart`, `supply-chain`, `library shape (--no-default-features)` and the two
+#     `optional features` skip when SOME completed successful run of this workflow on the EXACT head sha
+#     has the SUCCESS check-run of every one of them (the scope output `base_covered`, `scripts/ci-cells.sh
+#     --jobs base` naming the group, `scripts/ci-cover.sh --base-need` printing them for this run). The
+#     rule has the same boundary as every other cover: no check is skipped without its own SUCCESS on the
+#     exact head, so a proof missing any one of the six leaves all six running, and a red, in-progress,
+#     stale or foreign-sha candidate covers nothing. `build test binaries` and `unit tests` are NOT in
+#     the group and that is not an oversight: the cells and `unit tests` download THIS run's `test-bins`
+#     artifact (actions/download-artifact carries no run-id), so a run that executes a cell must build
+#     them; they are skipped only by the whole-run cover, where nothing runs at all. `ci ok` still fails
+#     on anything required that lacks a SUCCESS on the head: it demands `scope` + `unit` on a
+#     base-covered run (its own `lint` is the one job that skipped on evidence), `scope` alone on a fully
+#     covered run -- where `base_covered` is true as well, and `unit` skipped with the cover (#654) -- and
+#     only success or skipped passes the allowlist.
 # A covered run is cheap on purpose (2 executed jobs: `run scope` and `ci ok`), and it is still a
 # complete verdict on GitHub: every check-run of the head reports, the skipped ones as SKIPPED.
 # The jobs: lint, helm (deploy/helm/lazyview: `helm lint --strict` and the render checks of
@@ -290,6 +308,14 @@ jobs:
       covered_by: ${{ steps.s.outputs.covered_by }}
       covered_tier: ${{ steps.s.outputs.covered_tier }}
       covered_url: ${{ steps.s.outputs.covered_url }}
+      # #647: the same evidence read per check rather than for the whole run -- true when some completed
+      # successful run of this workflow on the EXACT head sha has the SUCCESS check-run of every cheap
+      # base job this run would run (lint, helm, supply-chain, library shape, the two optional features).
+      # Those six skip on it; `build test binaries` and `unit tests` never do, because the cells and
+      # `unit tests` download THIS run's `test-bins` artifact.
+      base_covered: ${{ steps.s.outputs.base_covered }}
+      base_covered_by: ${{ steps.s.outputs.base_covered_by }}
+      base_covered_url: ${{ steps.s.outputs.base_covered_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -341,6 +367,12 @@ jobs:
               echo "covered: this run runs none of it, $(jq 'length' <<<"$(sed -n 's/^cells=//p' <<<"$want")") integration cells included (scripts/ci-cover.sh names the run that proved them)"
             else
               echo "$(jq 'length' <<<"$(sed -n 's/^cells=//p' <<<"$want")") integration cells"
+              # #647: the base jobs are decided per check, so a run that still owes its cells can be
+              # relieved of lint / helm / supply-chain / library shape / the two feature builds. Say so
+              # here, where anyone reading the run looks first, and name the run that proved them.
+              if [ "$(sed -n 's/^base_covered=//p' <<<"$out")" = true ]; then
+                echo "base jobs covered per check by [$(sed -n 's/^base_covered_by=//p' <<<"$out")]($(sed -n 's/^base_covered_url=//p' <<<"$out")): \`lint\`, \`helm\`, \`supply-chain\`, \`library shape\` and the two \`optional features\` skip (their SUCCESS check-runs sit on this head); \`build test binaries\`, \`unit tests\` and the cells still run here."
+              fi
             fi
             # `units` may name soak30 (the map routes the soak's own files there) while no check of this
             # run is the 30-minute smoke: say so, so nobody waits for a job a pull request never gets.
@@ -1304,9 +1336,11 @@ jobs:
     name: lint (fmt + clippy)
     # `scope` first (scripts/ci-cover.sh): `lint` is the one expensive job that does not read a scope
     # output, so it carries the cover clause itself -- four clippy runs on a commit a green run already
-    # proved is exactly the runner time this rule exists to save.
+    # proved is exactly the runner time this rule exists to save. The second clause is #647: the head's
+    # own green run (the draft's, or the `ci:selected` proof) already carries a SUCCESS `lint (fmt +
+    # clippy)` check-run on this exact sha, and `base_covered` is scripts/ci-cover.sh saying so.
     needs: scope
-    if: github.event_name != 'schedule' && github.event_name != 'workflow_call' && needs.scope.outputs.covered != 'true'  # the nightly runs only the soak jobs
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_call' && needs.scope.outputs.covered != 'true' && needs.scope.outputs.base_covered != 'true'  # the nightly runs only the soak jobs
     runs-on: ubuntu-24.04
     # 30, not 20: the two feature clippy runs build their own dependency trees on a cache miss,
     # and the aws-secrets one (aws-config / aws-sdk-secretsmanager and the smithy stack) is large.
@@ -1390,6 +1424,13 @@ jobs:
         # moved base, a main push and the nightly (they never short-circuit), a manual run's 30-minute
         # soak, ci:full on a draft, and a docs-only run. It also fails if a ci.yml job can still start
         # on a covered run: every job must gate on a scope output or carry the covered clause.
+        # The #647 cases cover the two halves of the base jobs: every candidate of the head reaches the
+        # decision (the loop used to fold them with `jq -n`, which never reads its input, so a covering
+        # proof was invisible), and the six cheap base jobs skip on their own SUCCESS check-runs while the
+        # cells still run -- and do NOT skip when one of the six has no SUCCESS on the exact head, or when
+        # the candidate is red, in progress, or on another sha. The gates are checked too: the six must read
+        # base_covered, `build test binaries` and `unit tests` must not, and `ci ok` must relax its
+        # must-list exactly when the group is covered.
         run: scripts/ci-cover.sh --self-test
       - name: nightly coverage self-test
         # scripts/coverage.sh decides what .github/workflows/coverage.yml publishes, so the two halves of it
@@ -1405,8 +1446,11 @@ jobs:
     # The cheap deploy check: no toolchain, no cluster, no network. `helm` is preinstalled on the
     # ubuntu-24.04 runner image (Package Management), and the version prints first so an image that
     # ever drops it fails here with a name instead of an unknown-command error.
+    # `base_covered` (#647): a completed successful run of this workflow on the EXACT head sha already
+    # holds a SUCCESS `helm chart (lint + render)` check-run -- the chart and the script that renders it
+    # cannot have changed between two runs of one commit, so the second run does not repeat it.
     needs: scope
-    if: needs.scope.outputs.code == 'true'  # a docs-only PR changes no chart (`scope` decides, like deny/features)
+    if: needs.scope.outputs.code == 'true' && needs.scope.outputs.base_covered != 'true'  # a docs-only PR changes no chart (`scope` decides, like deny/features); #647 skips the six base jobs the head already proved
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -1429,6 +1473,9 @@ jobs:
     # `unit tests` is a check every PR has (a required status check).
     name: unit tests
     needs: [scope, build-tests]
+    # Not part of the #647 base group, and it has no `base_covered` clause: this job runs the binaries
+    # of THIS run's `build test binaries` artifact, so a run that builds must also run them (and `unit
+    # tests` is a required check of every pull request, which `ci ok` insists on below).
     if: ${{ always() && github.event_name != 'schedule' && github.event_name != 'workflow_call' && needs.scope.result == 'success' && needs.scope.outputs.covered != 'true' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -1597,9 +1644,10 @@ jobs:
           echo "otel off is free: ${#tests[@]} tests ran and passed in this job, with no server and no DSN" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: the library's public surface (from outside the crate)
         # tests/public_surface.rs, BY NAME (the C4 rule again: a suite no step names can go green
-        # while running nothing). It is the compile-and-call pin on the seven items lazy-wire-fire
+        # while running nothing). It is the compile-and-call pin on the items lazy-wire-fire
         # reaches and the trait impls it builds on — its header lists them and what the host does
-        # with each — and it is a separate crate on purpose: inside `src/` a `pub(crate)` item
+        # with each, the tenth (`binlog::gtid_state`, lv-super's ruling of 2026-12-08) among them
+        # — and it is a separate crate on purpose: inside `src/` a `pub(crate)` item
         # compiles exactly as a `pub` one does, so only a `tests/` file can fail when an item stops
         # being public. The same suite runs again in `nodefault`, in the shape lazy-wire-fire really
         # builds; this is the service shape's copy of the pin, and it costs no compile: the binary
@@ -1616,7 +1664,8 @@ jobs:
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
-                 the_image_map_a_dependent_builds_reads_back_both_ways)
+                 the_image_map_a_dependent_builds_reads_back_both_ways
+                 the_gtid_state_edge_is_public_at_the_binlog_edge)
           for t in "${tests[@]}"; do
             grep -q "^test ${t} \.\.\. ok$" "$log" \
               || { echo "::error::public_surface::${t} did not run and pass: the surface lazy-wire-fire builds against must run here"; exit 1; }
@@ -1646,7 +1695,9 @@ jobs:
   deny:
     name: "supply-chain (cargo-deny: advisories + licenses)"
     needs: scope
-    if: needs.scope.outputs.code == 'true'  # a docs-only PR changes no dependency
+    # `base_covered` (#647): the lockfile is a function of the commit, so a SUCCESS of this check on the
+    # exact head proves it once; the second run of the same sha buys nothing (scripts/ci-cover.sh).
+    if: needs.scope.outputs.code == 'true' && needs.scope.outputs.base_covered != 'true'  # a docs-only PR changes no dependency; #647 skips the six base jobs the head already proved
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -1673,8 +1724,10 @@ jobs:
 
   features:
     name: optional features (${{ matrix.features }})
+    # `base_covered` (#647): the two feature builds are cargo runs over the same commit, so once the head
+    # carries their SUCCESS check-run a second run of that sha proves nothing new (scripts/ci-cover.sh).
     needs: scope
-    if: needs.scope.outputs.code == 'true'  # a docs-only PR builds nothing
+    if: needs.scope.outputs.code == 'true' && needs.scope.outputs.base_covered != 'true'  # a docs-only PR builds nothing; #647 skips the six base jobs the head already proved
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -1731,7 +1784,8 @@ jobs:
   nodefault:
     name: "library shape (--no-default-features)"
     needs: scope
-    if: needs.scope.outputs.code == 'true'  # a docs-only PR builds nothing
+    # `base_covered` (#647): this compiles the commit, so the head's own green run already proved it.
+    if: needs.scope.outputs.code == 'true' && needs.scope.outputs.base_covered != 'true'  # a docs-only PR builds nothing; #647 skips the six base jobs the head already proved
     runs-on: ubuntu-24.04
     # The OTHER shape of the one package (Cargo.toml's `default = ["service"]`: lv-super's plan of
     # 2026-12-06 on the owner's ruling of the same day, "can we deploy only lazyview? and
@@ -1794,6 +1848,10 @@ jobs:
         # feature, which the default shape (the unit job's copy of this suite) does not have. The
         # seventh (the `ImageMap` pin) is ungated and runs in both shapes — a shared module's item
         # must be public with `service` off, which is exactly what `ImageMap` being ungated gives.
+        # The two the crate switch left (lv-super's ruling of 2026-12-08) joined as the eighth
+        # and ninth: `binlog::gtid_state` is ungated and so runs in both shapes, while the
+        # `source::mysql::{decode_twin, decode_twin_bare}` pair is the second `testkit`-only seam
+        # — it exists, and is public, in this run only.
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
@@ -1806,7 +1864,9 @@ jobs:
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
                  the_testkit_seam_hands_a_short_image_to_a_dependent
-                 the_image_map_a_dependent_builds_reads_back_both_ways)
+                 the_image_map_a_dependent_builds_reads_back_both_ways
+                 the_gtid_state_edge_is_public_at_the_binlog_edge
+                 the_decode_twin_constructors_are_public_under_testkit)
           for t in "${tests[@]}"; do
             grep -q "^test ${t} \\.\\.\\. ok$" "$log" \
               || { echo "::error::public_surface::${t} did not run and pass: this is the shape lazy-wire-fire builds, where the surface and the testkit seam must both be public"; exit 1; }
@@ -1871,6 +1931,10 @@ jobs:
     # job before); on a hit ~1-2 min + upload.
     name: build test binaries
     needs: scope
+    # NO `base_covered` clause here, and that is load-bearing (#647): every cell of the integration
+    # matrix and `unit tests` itself download THIS run's `test-bins` artifact
+    # (actions/download-artifact carries no run-id), so a run that executes a cell has to build them.
+    # Skipping this job on another run's SUCCESS would not save the build, it would fail the cell.
     if: needs.scope.outputs.code == 'true'  # not the nightly (scope skips), not a docs-only PR; a DRAFT builds too, `unit tests` runs from this artifact
     runs-on: ubuntu-24.04
     # 30 -> 40 min with #484: the job now also strips and zstd-packs the tree (strip ~70 s, pack
@@ -3952,7 +4016,7 @@ jobs:
             pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
             pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
             pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
-            pgsrc::transport::tests::split_tls_params_leaves_everything_else_as_it_was \
+            tls::tests::split_tls_params_leaves_everything_else_as_it_was \
             2>&1 | tee "$LV_TEST_LOGS/pgsrc-walsender-tests.log"
           for t in pgsrc::walsender::tests::reply_requested_keepalive_is_answered_at_once \
                    pgsrc::walsender::tests::flush_never_moves_ahead_of_the_callers_fence \
@@ -3966,7 +4030,7 @@ jobs:
                    pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
                    pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
                    pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
-                   pgsrc::transport::tests::split_tls_params_leaves_everything_else_as_it_was; do
+                   tls::tests::split_tls_params_leaves_everything_else_as_it_was; do
             grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pgsrc-walsender-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
       # (5) The TLS half of the row, live: the same walsender session over a TLS session the DSN
@@ -4575,9 +4639,15 @@ jobs:
     # whole run covered by a green run of this head sha). `scope`, `lint` and `unit tests` must have
     # SUCCEEDED, so a run whose gate jobs never ran cannot read green -- EXCEPT on a covered run, where
     # `scope` is the only job that ran on purpose and lint/unit are skipped by the cover (their proof is
-    # the covering run, which this job names in the summary with its id, tier and URL). Advisory matrix
-    # legs are continue-on-error and already report success; the known-red gate inside the cells already
-    # turns declared reds into success; publish/release/report are not here (not part of a PR's verdict).
+    # the covering run, which this job names in the summary with its id, tier and URL). On a BASE-covered
+    # run (#647) the list is `scope` + `unit tests`: the six cheap base jobs skipped on SUCCESS check-runs
+    # this exact head already carries, and `unit tests` is not one of them (it runs from this run's own
+    # test-bins artifact). A FULLY covered run keeps the covered branch and its `scope`-only list even
+    # though `decide` sets base_covered=true there too (the covering run carries the base check-runs with
+    # the rest): demanding `unit` on it would fail the run for a job the cover skipped (#654).
+    # Advisory matrix legs are continue-on-error and already report success; the known-red gate inside the
+    # cells already turns declared reds into success; publish/release/report are not here (not part of a
+    # PR's verdict).
     # soak-smoke is here for the runs that have it (a manual run): on a pull request it is always
     # skipped, because no PR runs the 30-minute soak (scripts/ci-cells.sh rule 6), and skipped passes.
     # The four contractual cluster lanes ARE here (this PR): they are jobs a PR can run -- the path
@@ -4599,6 +4669,9 @@ jobs:
           COVERED_BY: ${{ needs.scope.outputs.covered_by }}
           COVERED_TIER: ${{ needs.scope.outputs.covered_tier }}
           COVERED_URL: ${{ needs.scope.outputs.covered_url }}
+          BASE_COVERED: ${{ needs.scope.outputs.base_covered }}
+          BASE_COVERED_BY: ${{ needs.scope.outputs.base_covered_by }}
+          BASE_COVERED_URL: ${{ needs.scope.outputs.base_covered_url }}
         run: |
           jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS" | tee results.txt
           rc=0
@@ -4606,6 +4679,20 @@ jobs:
           # skipped by the cover, and their proof is the run named below (scripts/ci-cover.sh).
           must="scope lint unit"
           [ "$COVERED" != true ] || must="scope"
+          # #647: on a BASE-covered run the six cheap base jobs are skipped on the SUCCESS check-runs a
+          # green run of this exact head already carries, so `lint` cannot be demanded here -- `scope`
+          # decided that on the candidate's own job list, and the allowlist below still fails any job
+          # that is neither success nor skipped. `unit tests` stays in the list: it is not part of the
+          # base group (it runs from this run's own test-bins artifact), so it ran here.
+          # The `COVERED` guard on this line is what keeps the covered fast path green, and it is not
+          # decoration: `decide` sets base_covered=true on EVERY whole-run cover (the covering run proves
+          # the base check-runs along with the rest of this run's set), so without it a FULLY covered run
+          # would land here after the line above set `scope`, and the loop below would demand SUCCESS from
+          # `unit tests` -- a job the cover skips, so `ci ok` would go red on exactly the ~1-2 min run this
+          # rule exists to make cheap (#615; found on #654). A fully covered run's must-list is `scope`:
+          # the one job that runs on every run and the one that read the cover. All three shapes are
+          # driven over these lines by scripts/ci-cover.sh --self-test case 22.
+          [ "$BASE_COVERED" != true ] || [ "$COVERED" = true ] || must="scope unit"
           while read -r job result; do
             case " $must " in *" $job "*)
               [ "$result" = success ] || { echo "::error::$job is $result: it must succeed in every run"; rc=1; };;
@@ -4618,6 +4705,8 @@ jobs:
           { echo "### ci ok"
             if [ "$COVERED" = true ]; then
               echo "Covered: this commit is already proven by [$COVERED_BY]($COVERED_URL) ($COVERED_TIER tier), a completed successful run of this workflow on the same head sha. No job of this run executed; \`run scope\` names the checks the covering run passed."
+            elif [ "$BASE_COVERED" = true ]; then
+              echo "Base jobs covered: \`lint\`, \`helm\`, \`supply-chain\`, \`library shape\` and the two \`optional features\` report SKIPPED because [$BASE_COVERED_BY]($BASE_COVERED_URL) has their SUCCESS check-run on this exact head sha (scripts/ci-cover.sh, #647). Everything this run did run -- \`run scope\`, \`build test binaries\`, \`unit tests\` and the cells the map selected -- had to pass here."
             fi
             echo '```'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"

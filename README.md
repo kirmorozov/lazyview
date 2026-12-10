@@ -205,6 +205,8 @@ https://github.com/kirmorozov/lazyview/issues?q=is:issue%20is:open%20label:%22kn
 * [Configuration](docs/configuration.md): every environment variable, TLS.
 * [Writing views](docs/views.md): definitions, incremental and full mode, joins, targets, metadata.
 * [Operations](docs/operations.md): Docker, health, metrics, logs, restarts, troubleshooting.
+* [Performance](docs/performance.md): what each operation costs, the measured scaling, which
+  memory is bounded by which setting, and how to measure a rate on your own workload.
 * [Upgrading](docs/upgrading.md): what each release changes for an operator, and what to do about it.
 * [Kubernetes](docs/kubernetes.md): the Helm chart, probes, rollouts.
 * [Internals](docs/internals.md): units, de-duplication, diff writes, resume.

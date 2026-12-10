@@ -41,10 +41,17 @@ use crate::mv::{self, Applied, Diff, Layout, Prepared, WriteOpts};
 /// Smallest chunk a view's units are split into (unless `LAZYVIEW_QUERY_CHUNK` is smaller).
 pub const MIN_CHUNK: usize = 100;
 /// One retry policy: how many retries an op gets and the shape of the wait between tries.
-/// Every edge-call retry loop goes through [`retrying`] with one of the three policies below
-/// (target modules reach it through [`crate::target::with_retry`]).
+/// Every edge-call retry loop goes through [`retrying`] (or [`retrying_mut`]) with one of the
+/// policies below.
+///
+/// Public for the harness (issue #248): a catch-up wait is sized from these numbers, never from
+/// a guess or a mirrored literal. The two shapes a *living* engine can be silent inside are one
+/// whole [`Policy::CONNECT`] run of the binlog stream loop (`attempts` tries of
+/// [`crate::engine::BINLOG_CONNECT_TIMEOUT`] with [`backoff`] between them, then one `cap` wait
+/// before the next run), and one statement under [`Policy::STATEMENTS`] (`attempts + 1` tries of
+/// `Config::target_timeout` with [`backoff`] between them).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Policy {
+pub struct Policy {
     /// The policy's name, carried by the overload WARN of [`retrying`] / [`retrying_mut`] so a
     /// log line says which shape was spent (the operator's word for the numbers below).
     pub name: &'static str,
@@ -57,7 +64,7 @@ pub(crate) struct Policy {
 impl Policy {
     /// An idempotent statement (the old `RETRIES` + [`backoff`]): 3 retries,
     /// 50 ms doubling up to 500 ms, jittered.
-    pub(crate) const STATEMENTS: Policy = Policy {
+    pub const STATEMENTS: Policy = Policy {
         name: "statements",
         attempts: 3,
         base: Duration::from_millis(50),
@@ -65,7 +72,7 @@ impl Policy {
         jitter: true,
     };
     /// An idempotent read at a source boundary: 5 retries, 200 ms doubling to 2 s, jittered.
-    pub(crate) const READS: Policy = Policy {
+    pub const READS: Policy = Policy {
         name: "reads",
         attempts: 5,
         base: Duration::from_millis(200),
@@ -73,7 +80,7 @@ impl Policy {
         jitter: true,
     };
     /// A repeat of a connect: 5 retries, 1 s doubling to 30 s, jittered.
-    pub(crate) const CONNECT: Policy = Policy {
+    pub const CONNECT: Policy = Policy {
         name: "connect",
         attempts: 5,
         base: Duration::from_secs(1),
@@ -86,7 +93,7 @@ impl Policy {
     /// A swap that still cannot get the table lock returns the error: the call site reports
     /// it and leaves the swap to the next rebuild; the engine never retries a swap on the
     /// binlog loop (N-02).
-    pub(crate) const SWAP: Policy = Policy {
+    pub const SWAP: Policy = Policy {
         name: "swap",
         attempts: 1,
         base: Duration::from_millis(50),
@@ -108,42 +115,6 @@ pub(crate) const FENCE_WAIT: Duration = Duration::from_secs(5);
 /// 10 s timeout, shared by the pooled connections, the engine's source and metadata connections
 /// and `coord`'s standby.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
-// The retry bounds a catch-up can spend, in the open (issue #248). The test harness used to
-// mirror these as literals (`BH_CONNECT_*` in `tests/chaos.rs`), which can drift; they are the
-// engine's own numbers now, so a wait is sized from them and never from a guess. The two shapes
-// a *living* engine can be silent inside are:
-//
-// * one whole [`Policy::CONNECT`] run of the binlog stream loop: `attempts` tries of
-//   [`crate::engine::BINLOG_CONNECT_TIMEOUT`] each with [`backoff`] between them, and when the
-//   run fails entirely, one [`Self::CONNECT_BACKOFF_CAP`] wait before the next run;
-// * one statement of a refresh under [`Policy::STATEMENTS`]: `attempts + 1` tries of
-//   [`Config::target_timeout`] each with [`backoff`] between them.
-//
-// [`Config::target_timeout`]: crate::config::Config::target_timeout
-/// Attempts one connect gets (`Policy::CONNECT`) — with [`CONNECT_BACKOFF_BASE`],
-/// [`CONNECT_BACKOFF_CAP`] and [`crate::engine::BINLOG_CONNECT_TIMEOUT`], the whole arithmetic of
-/// a failed reconnect cycle.
-pub const CONNECT_ATTEMPTS: u32 = Policy::CONNECT.attempts;
-/// The first wait between two connect attempts (`Policy::CONNECT` doubles it per try).
-pub const CONNECT_BACKOFF_BASE: Duration = Policy::CONNECT.base;
-/// The longest wait between two connect attempts, and the extra wait a wholly failed
-/// `Policy::CONNECT` run pays before the next run (`src/engine/stream.rs:716`, the stream loop).
-pub const CONNECT_BACKOFF_CAP: Duration = Policy::CONNECT.cap;
-/// Whether `Policy::CONNECT` jitters its waits (so a bound must use [`backoff_max`]).
-pub const CONNECT_JITTER: bool = Policy::CONNECT.jitter;
-/// Tries one idempotent statement gets (`Policy::STATEMENTS`): a chunk read or write of a
-/// catch-up that hits `Config::target_timeout` on every try costs
-/// `(STATEMENT_ATTEMPTS + 1) × target_timeout` plus the backoffs in between.
-///
-/// [`Config::target_timeout`]: crate::config::Config::target_timeout
-pub const STATEMENT_ATTEMPTS: u32 = Policy::STATEMENTS.attempts;
-/// The first wait between two tries of one statement (`Policy::STATEMENTS` doubles it per try).
-pub const STATEMENT_BACKOFF_BASE: Duration = Policy::STATEMENTS.base;
-/// The longest wait between two tries of one statement (`Policy::STATEMENTS`).
-pub const STATEMENT_BACKOFF_CAP: Duration = Policy::STATEMENTS.cap;
-/// Whether `Policy::STATEMENTS` jitters its waits (so a bound must use [`backoff_max`]).
-pub const STATEMENTS_JITTER: bool = Policy::STATEMENTS.jitter;
 
 /// An op exceeded `LAZYVIEW_TARGET_TIMEOUT_MS` (an overload error).
 #[derive(Debug)]
@@ -536,22 +507,21 @@ impl Endpoint {
     }
 
     async fn conn(&self) -> Result<WriteConn> {
-        match &self.pool {
-            Pool::Mysql(p) => match tokio::time::timeout(CONNECT_TIMEOUT, p.get_conn()).await {
-                Ok(r) => r
-                    .with_context(|| format!("connecting to {}", self.name))
-                    .map(WriteConn::Mysql),
-                Err(_) => Err(anyhow::Error::new(Timeout(CONNECT_TIMEOUT))
-                    .context(format!("connecting to {}", self.name))),
-            },
-            Pool::Postgres(p) => match tokio::time::timeout(CONNECT_TIMEOUT, p.conn()).await {
-                Ok(r) => r
-                    .with_context(|| format!("connecting to {}", self.name))
-                    .map(WriteConn::Postgres),
-                Err(_) => Err(anyhow::Error::new(Timeout(CONNECT_TIMEOUT))
-                    .context(format!("connecting to {}", self.name))),
-            },
-        }
+        let c = match &self.pool {
+            Pool::Mysql(p) => {
+                within(CONNECT_TIMEOUT, async {
+                    Ok(WriteConn::Mysql(p.get_conn().await?))
+                })
+                .await
+            }
+            Pool::Postgres(p) => {
+                within(CONNECT_TIMEOUT, async {
+                    Ok(WriteConn::Postgres(p.conn().await?))
+                })
+                .await
+            }
+        };
+        c.with_context(|| format!("connecting to {}", self.name))
     }
 
     /// Kills connection `id` (a write op that may still commit) and waits until the server no
@@ -1326,9 +1296,36 @@ fn note_overload(
     Some(count)
 }
 
-/// Runs `op` until it succeeds, the error is not transient, or `attempts` are spent; sleeps
-/// `backoff(attempt)` between tries and beats the liveness heartbeat each round so a retry
-/// loop cannot starve /livez. `op` must be idempotent (see each call site's note).
+/// One failed try of [`retrying`] / [`retrying_mut`]: the wait before the next try, or `None`
+/// when `e` is not repeated or `policy`'s retries are spent. Overload errors are repeated; a
+/// write's failed connect is not one, and neither is a zombie fence that could not confirm (one
+/// retry policy per edge, see [`is_write_connect`] and [`is_unfenced`]). Counts the overload
+/// error and the retry, logs it ([`note_overload`]) and beats the liveness heartbeat, so a retry
+/// loop cannot starve /livez.
+fn next_try(
+    metrics: &Metrics,
+    what: &str,
+    policy: &Policy,
+    attempt: &mut u32,
+    e: &anyhow::Error,
+) -> Option<Duration> {
+    if !is_overload(e) || is_write_connect(e) || is_unfenced(e) {
+        return None;
+    }
+    Metrics::add(&metrics.supervisor_overload_errors, 1);
+    if *attempt >= policy.attempts {
+        return None;
+    }
+    *attempt += 1;
+    Metrics::add(&metrics.supervisor_retries, 1);
+    debug!("{what}: {e:#}; retry {attempt} of {}", policy.attempts);
+    note_overload(metrics, what, policy, *attempt, e);
+    metrics.beat();
+    Some(backoff(*attempt, policy.base, policy.cap, policy.jitter))
+}
+
+/// Runs `op` until it succeeds or [`next_try`] says no more, sleeping `backoff(attempt)` between
+/// tries. `op` must be idempotent (see each call site's note).
 pub(crate) async fn retrying<T, F, Fut>(
     metrics: &Metrics,
     what: &str,
@@ -1342,29 +1339,17 @@ where
     let mut attempt = 0;
     loop {
         match op().await {
-            // Overload errors are retried; a write's failed connect is not one, and neither is
-            // a zombie fence that could not confirm (one retry policy per edge, see
-            // [`is_write_connect`] and [`is_unfenced`]).
-            Err(e) if is_overload(&e) && !is_write_connect(&e) && !is_unfenced(&e) => {
-                Metrics::add(&metrics.supervisor_overload_errors, 1);
-                if attempt >= policy.attempts {
-                    return Err(e);
-                }
-                attempt += 1;
-                Metrics::add(&metrics.supervisor_retries, 1);
-                debug!("{what}: {e:#}; retry {attempt} of {}", policy.attempts);
-                note_overload(metrics, what, &policy, attempt, &e);
-                metrics.beat();
-                tokio::time::sleep(backoff(attempt, policy.base, policy.cap, policy.jitter)).await;
-            }
-            r => return r,
+            Err(e) => match next_try(metrics, what, &policy, &mut attempt, &e) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(e),
+            },
+            ok => return ok,
         }
     }
 }
 
 /// [`retrying`] for ops that need exclusive use of one value: the helper hands `state` to every
-/// try, so the future borrows the caller's value (a `&mut Conn`) and not the closure — the
-/// `retry_src` argument pattern (R4.2). `op` must be idempotent (see each call site's note).
+/// try, so the future borrows the caller's value (a `&mut Conn`) and not the closure.
 pub(crate) async fn retrying_mut<T, S, F>(
     metrics: &Metrics,
     what: &str,
@@ -1381,19 +1366,11 @@ where
     let mut attempt = 0;
     loop {
         match op(&mut *state).await {
-            Err(e) if is_overload(&e) => {
-                Metrics::add(&metrics.supervisor_overload_errors, 1);
-                if attempt >= policy.attempts {
-                    return Err(e);
-                }
-                attempt += 1;
-                Metrics::add(&metrics.supervisor_retries, 1);
-                debug!("{what}: {e:#}; retry {attempt} of {}", policy.attempts);
-                note_overload(metrics, what, &policy, attempt, &e);
-                metrics.beat();
-                tokio::time::sleep(backoff(attempt, policy.base, policy.cap, policy.jitter)).await;
-            }
-            r => return r,
+            Err(e) => match next_try(metrics, what, &policy, &mut attempt, &e) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(e),
+            },
+            ok => return ok,
         }
     }
 }
@@ -1471,15 +1448,11 @@ async fn read_chunk(
                     let (plan, layout, metrics, chunk) =
                         (plan.clone(), layout.clone(), metrics.clone(), chunk.clone());
                     Box::pin(async move {
-                        match tokio::time::timeout(
+                        within(
                             timeout,
                             mv::read_source(c, &plan, &layout, chunk.as_ref(), &metrics, fresh),
                         )
                         .await
-                        {
-                            Ok(r) => r,
-                            Err(_) => Err(anyhow::Error::new(Timeout(timeout))),
-                        }
                     })
                 },
             )
@@ -1495,7 +1468,7 @@ async fn read_chunk(
                     let WriteConn::Mysql(mut c) = run.read.conn().await? else {
                         unreachable!("internal: a read pool built for another family")
                     };
-                    match tokio::time::timeout(
+                    within(
                         job.timeout,
                         mv::read_source(
                             &mut c,
@@ -1507,10 +1480,6 @@ async fn read_chunk(
                         ),
                     )
                     .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(anyhow::Error::new(Timeout(job.timeout))),
-                    }
                 },
             )
             .await
@@ -1594,15 +1563,11 @@ async fn vanished_op(
             let (plan, layout, metrics, chunk) =
                 (plan.clone(), layout.clone(), metrics.clone(), chunk.clone());
             Box::pin(async move {
-                match tokio::time::timeout(
+                within(
                     timeout,
                     mv::vanished(c, &plan, &layout, &chunk, &metrics, fresh),
                 )
                 .await
-                {
-                    Ok(r) => r,
-                    Err(_) => Err(anyhow::Error::new(Timeout(timeout))),
-                }
             })
         },
     )

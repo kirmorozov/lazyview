@@ -1,21 +1,15 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{self, KeySet, ViewDirty};
+use crate::analyze::{Mode, ViewPlan};
+use crate::binlog::{self, Position};
 use crate::cascade;
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::datum::{Datum, Key};
+use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::fence::{leader_holds, LEADER_HOLD_WORDS};
 use crate::engine::flush::buffer_bytes;
-use crate::engine::lag::{
-    lag_entry_held, lower_since, save_floor_of, stale_from, LAG_MAX_FAILURES,
-};
+use crate::engine::lag::{lag_entry_held, lower_since, LAG_MAX_FAILURES};
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
@@ -23,22 +17,20 @@ use crate::engine::{
     BuildDone, BuildKind, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier, Slot, Version,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::mv::{self, BuildTarget, Layout};
 use crate::plan_swap;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
-use crate::supervisor::{self, Supervisor};
+use crate::source;
+use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::binlog::events::{Event, EventData};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use mysql_async::{Conn, Opts};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn, Level};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, error, info, warn};
 
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
@@ -149,11 +141,12 @@ impl Engine {
                     .await;
             }
         }
-        // A full-mode view has nothing to apply to the shadow table: a rebuild, or the first
-        // build of a view without a live version, swaps it in itself, keeping the DDL off the
-        // binlog loop.
-        let first = self.slots[idx].live.is_none() && !partial;
-        let swap = (routine || first) && matches!(plan.mode, Mode::Full(_));
+        // A full-mode view has nothing to apply to the shadow table, so every build of one swaps
+        // it in itself, off the binlog loop and while the target answers: a routine rebuild, a
+        // first build, a re-plan, and the whole-view catch-up of a lagging or rejoining target
+        // (#645: that catch-up's rename ran on the loop under a fixed bound, which a target whose
+        // DDL is slow but answering failed on every attempt, so the debt was never paid).
+        let swap = matches!(plan.mode, Mode::Full(_));
         // LAZYVIEW_TEST_BUILD_DELAY: a long build, for tests.
         let test_delay = self
             .cfg
@@ -1201,30 +1194,22 @@ impl Engine {
                         continue;
                     }
                 }
-                let timeout = self.cfg.target_timeout;
-                // The tail of a swap the swap task already tried (or gave up on): the shared
-                // reader never waits for a lock it cannot get, so this single try uses the
-                // shortest wait the server allows and no retry (N-02). The operator's bounded
-                // wait (`swap_lock_wait_s`) is spent in the swap task, off the loop.
+                // The tail of a swap the build task or the swap task already tried (or left to the
+                // engine): the shared reader never waits for a lock it cannot get, so this single
+                // try uses the shortest wait the server allows and no retry (N-02). The operator's
+                // bounded wait (`swap_lock_wait_s`) is spent off the loop. The statements run as
+                // every round trip of the loop does (`on_target`, #527): a target whose DDL is slow
+                // is waited for, and only one that stops answering ends the swap with a timeout.
                 let (swap_wait, session_wait, m) = (
                     Self::LOOP_SWAP_LOCK_WAIT_S,
                     self.cfg.lock_wait_s,
                     self.metrics.clone(),
                 );
-                match self.target_conn(&t).await {
-                    Ok(c) => {
-                        match tokio::time::timeout(
-                            timeout,
-                            target::swap(c, kind, &ts, &n.name, swap_wait, session_wait, true, &m),
-                        )
-                        .await
-                        {
-                            Ok(r) => r,
-                            Err(_) => Err(anyhow!("timed out after {timeout:?}")),
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
+                let name = n.name.clone();
+                self.on_target(&t, async |c, _| {
+                    target::swap(c, kind, &ts, &name, swap_wait, session_wait, true, &m).await
+                })
+                .await
             };
             match r {
                 Ok(()) => {
@@ -1296,12 +1281,17 @@ impl Engine {
                     // A first build (no live version yet) or a partial add: there is no
                     // serving table to keep, so the target fails as for any other swap error
                     // — but the connection is healthy (a lock timeout is not a connection
-                    // fault) and the retry runs as a new build task, never on the loop.
+                    // fault) and the retry runs as a new build task, never on the loop. A
+                    // Full-mode target that owes the whole view keeps owing it (#214, the
+                    // same rule as the arm below): its entry's backoff builds again, rather
+                    // than `retry_down` rebuilding onto a target that only met a reader.
                     warn!(view = %n.name, target = %t, "the swap gave up on the table lock: {e:#}");
                     let e = e.context(format!("swapping in new version on target {t}"));
                     n.targets.retain(|x| *x != t);
                     let plan = n.plan.clone();
-                    self.target_down(i, &n.name, &t, Some(&plan), &e).await;
+                    if !self.lag_after_build_fail(i, &t, &plan) {
+                        self.target_down(i, &n.name, &t, Some(&plan), &e).await;
+                    }
                     first_err.get_or_insert(e);
                 }
                 Err(e) => {
@@ -2623,32 +2613,9 @@ pub(super) async fn build_task(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
+    use crate::datum::Datum;
     use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
     use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
 
     /// A build whose task is over without its report is abandoned — but only once the report has
