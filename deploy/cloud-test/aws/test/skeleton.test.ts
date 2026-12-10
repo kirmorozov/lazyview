@@ -268,8 +268,15 @@ test('every taggable resource says which run it belongs to and when it may go', 
 test('a run can be narrowed to named targets, and a name that is not a target is an error', () => {
   const template = synth(['rds-pg-17']);
   const instances = propertiesOf(template, 'AWS::RDS::DBInstance');
-  assert.equal(instances.length, 1);
-  assert.equal(instances[0].EngineVersion, '17.12');
+  // The row it named, plus the one MySQL instance a PostgreSQL target has to read from: a target
+  // with no source skips every leg, so narrowing must not narrow the source away with it.
+  assert.equal(instances.length, 2, 'a PostgreSQL row brings its leg source');
+  const target = instances.find((instance) => instance.Engine === 'postgres');
+  const source = instances.find((instance) => instance.Engine === 'mysql');
+  assert.ok(target !== undefined && source !== undefined, `the run deploys one PostgreSQL target and one MySQL source, got ${JSON.stringify(instances.map((instance) => instance.Engine))}`);
+  assert.equal(target.EngineVersion, '17.12');
+
+  assert.equal(propertiesOf(synth(['rds-mysql-84']), 'AWS::RDS::DBInstance').length, 1, 'a MySQL row needs no extra server to be a target');
 
   assert.throws(() => synth(['rds-mysql-99']), /unknown target "rds-mysql-99"/);
   assert.throws(() => synth([]), /no targets/);

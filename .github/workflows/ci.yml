@@ -3152,8 +3152,10 @@ jobs:
       COMPOSE_PROFILES: ${{ needs.scope.outputs.pg == 'full' && 'chaos' || '' }}
       # pg fast starts the source and the newest GA major only (owner 2026-11-27: "the
       # postgres-target job on the newest PG"); pg full every major and the daemon.
-      # pg16-tls (full only) is the TLS-enabled target for the verify-full leg of #521 below.
-      SERVICES: ${{ needs.scope.outputs.pg == 'full' && 'mysql84 pg14 pg15 pg16 pg16-tls pg17 pg18 pg19 toxiproxy' || 'mysql84 pg19' }}
+      # pg16-tls (full only) is the TLS-enabled target for the verify-full leg of #521 below, and
+      # mysql84-tls (full only) is the TLS-REQUIRING MySQL-family server of the harness TLS leg under
+      # it: both are the pair tests/tls_harness.rs needs, so they are in the tier that step is gated on.
+      SERVICES: ${{ needs.scope.outputs.pg == 'full' && 'mysql84 mysql84-tls pg14 pg15 pg16 pg16-tls pg17 pg18 pg19 toxiproxy' || 'mysql84 pg19' }}
       FULL: ${{ needs.scope.outputs.pg == 'full' }}
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-multi: start servers (toxiproxy with them, profile `chaos`),
@@ -3256,6 +3258,11 @@ jobs:
       - name: server versions
         run: |
           echo "mysql84: $(docker compose exec -T mysql84 sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')"
+          # The TLS half states its own precondition out loud: VERSION() plus the server's answer about
+          # whether TLS is mandatory. require_secure_transport=ON is what the harness TLS leg's control
+          # case measures, so a flavor that lost the flag at boot shows here instead of turning that
+          # case's STRICT skip into a mystery later.
+          echo "mysql84-tls: $(docker compose exec -T mysql84-tls sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION(), @@require_secure_transport"')"
           for s in pg14 pg15 pg16 pg16-tls pg17 pg18 pg19; do
             case " $SERVICES " in *" $s "*) ;; *) continue;; esac
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
@@ -3350,6 +3357,71 @@ jobs:
             grep -qF "SKIP $t:" "$log" \
               && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG_TLS=1 must fail, not skip (see $log)"; exit 1; }
             grep -q "^test target::postgres::connect::tests::$t \.\.\. ok$" "$log" \
+              || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
+          done
+      # The harness's own clients speak TLS (PR #673): the proof that the weekly managed matrix can
+      # reach the databases it is pointed at, on BOTH halves of a leg. Until this PR every PostgreSQL
+      # session the test harness opened used `tokio-postgres::NoTls`, so a managed row (its parameter
+      # group sets `rds.force_ssl=1`) would not have failed loudly — the startup would die in a way no
+      # reader recognises as "your client is plaintext", and the row would bill for its hours anyway.
+      # tests/common/pg.rs now reads the DSN with the product's own parser and builds its client with
+      # the product's own rustls builder, and these six cases are what proves that, each assertion made
+      # on the SERVER rather than in the client: four on `pg_stat_ssl` against pg16-tls (TLS for a DSN
+      # that asks, plaintext for one that does not — the case every other PostgreSQL leg is in, so the
+      # change is provably additive — a host the certificate does not name refused, and
+      # `sslmode=verify-ca` refused with the ENGINE's own message: no unverified path anywhere), and two
+      # on `Ssl_cipher` against mysql84-tls, whose second case is the control that makes a non-empty
+      # cipher evidence about the DSN's `require_ssl=true` rather than about a driver default: the same
+      # server with every TLS parameter stripped from that DSN must REFUSE the session. Gated on the
+      # tier that puts both TLS services in SERVICES, and on the servers being up, like the step above.
+      - name: harness TLS leg (pg16-tls + mysql84-tls, six cases, blocking)
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success' && needs.scope.outputs.pg == 'full'
+        timeout-minutes: 10
+        env:
+          # The PostgreSQL pair, from scripts/pg-tls-cert.sh (the cert step above). The leaf names only
+          # `localhost`, which is what makes the refused half meaningful: the connecting case says
+          # `localhost`, the refused case swaps it for `127.0.0.1` (no IP SAN).
+          LAZYVIEW_TEST_PG_TLS_DSN: postgres://lv:lv@localhost:35442/lvtest
+          LAZYVIEW_TEST_PG_TLS_CA: ${{ github.workspace }}/tmp/ci-pg-tls/ca.crt
+          # The MySQL-family pair: this server boots with `require_secure_transport=ON` (see the
+          # service in docker-compose.test.yml — the same flag the managed parameter family sets), and
+          # the DSN asks for TLS the way the managed run's does, with `require_ssl=true`. The two verify
+          # switches are written out here, not hidden in a helper, because they are the exception: the
+          # server presents the certificate `mysqld` self-signs at first boot, chained to nothing the
+          # webpki roots know. A managed row passes NEITHER (Amazon's CA is in that bundle), and a run
+          # that passes them there has stopped authenticating the database it is reading.
+          LAZYVIEW_TEST_MYSQL_TLS_DSN: mysql://lv:lv@127.0.0.1:33684/lvtest?require_ssl=true&verify_ca=false&verify_identity=false
+          # A missing pair is a panic, never a printed SKIP (the switch tests/tls_harness.rs reads), and
+          # the shared strict seam names the suite so that file's one remaining skip path — the control
+          # case, on a server that turns out not to require TLS — fails here too instead of looking green.
+          LAZYVIEW_TEST_REQUIRE_PG_TLS: "1"
+          LAZYVIEW_TEST_STRICT: "harness_"
+          LAZYVIEW_HEALTH_ADDR: "off"
+        run: |
+          set +o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          # --nocapture, the same belt the #521 leg above wears: a SKIP that somehow survived both
+          # switches must land in the log the gate below reads, where the other cells' runs of this
+          # binary never see it (they do not run it at all — its legs name no cell). The two filters are
+          # the two LEGS lines of `tls_harness` in scripts/ci-cells.sh, verbatim: this step runs the six
+          # cases and nothing else — not tests/common's own unit tests, which are compiled into this
+          # binary too (28 of its 34 tests) and belong to the cells, as that file's `common::` leg says.
+          # A seventh case that no leg names is the self-test's error, not an unrun here.
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv tls_harness -- \
+            --test-threads=1 --color never --nocapture harness_pg_tls_ harness_mysql_ 2>&1 \
+            | tee "$LV_TEST_LOGS/harness-tls.log"
+          log="$LV_TEST_LOGS/harness-tls.log"
+          # Every case by name, in this step's own log: the zero-SKIP proof of the leg is these six
+          # lines, not a "6 passed" count that a filtered run could also print.
+          for t in harness_pg_tls_connect_negotiates_tls_on_the_server \
+                   harness_pg_tls_connect_refuses_a_host_the_certificate_does_not_name \
+                   harness_pg_tls_connect_refuses_verify_ca_like_the_engine_does \
+                   harness_pg_tls_connect_leaves_a_dsn_without_sslmode_in_plaintext \
+                   harness_mysql_tls_dsn_negotiates_tls_on_the_server \
+                   harness_mysql_plain_dsn_is_refused_by_a_server_that_requires_tls; do
+            grep -qF "SKIP $t:" "$log" \
+              && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG_TLS=1 / LAZYVIEW_TEST_STRICT=harness_ must fail, not skip (see $log)"; exit 1; }
+            grep -q "^test $t \.\.\. ok$" "$log" \
               || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
           done
       - name: chaos scenarios (postgres target)
