@@ -57,6 +57,15 @@
 //!   other messages this loop builds are standby status updates — 34 bytes of payload in a
 //!   `Vec` plus a 39-byte `CopyData` frame — and they are on the schedule (`status_interval`) or on
 //!   the server's request, never per streamed row.
+//! - **The boundaries of a transaction are events too** (S2g). A `Begin` record's head is decoded
+//!   ([`pgoutput_head`]) and queued as `Begin { xid, final_lsn }`, a `Commit` record as `Commit`,
+//!   and a `KeepAlive` as `Heartbeat`, all through the same queue the data rides, so their order is
+//!   the server's order: every transaction arrives as `Begin`, its rows, `Commit`, in that order,
+//!   which is what the stream's consumer needs to hand a whole transaction up (S2g's item layer).
+//!   A pgoutput `Message` record is still not queued — its content belongs to no consumer until
+//!   S3e — and a beat the queue cannot take right now is dropped rather than waited on
+//!   ([`Walsender::try_heartbeat`]), because answering the server outranks reporting that the
+//!   session is idle.
 //!
 //! # What it does NOT do
 //!
@@ -110,6 +119,12 @@ const DRAIN_BATCH: usize = 256;
 /// slack — the rule that matters is that everything leaving the queue refunds exactly what was
 /// charged, on both sides, from the same function).
 const EVENT_COMMIT_BYTES: u64 = 32;
+/// Bytes a `Begin` event pays (it carries a u32 and a u64). Same rule as `EVENT_COMMIT_BYTES`:
+/// one function, [`event_bytes`], charges and refunds everything, and the number is slack.
+const EVENT_BEGIN_BYTES: u64 = 32;
+/// Bytes a `Heartbeat` event pays (it carries nothing; the charge exists so a flood of beats
+/// from a chatty `wal_sender_timeout` still counts against the queue like anything else).
+const EVENT_HEARTBEAT_BYTES: u64 = 16;
 /// A producer parked on a full byte budget waits on `budget_wake` below, which the consumer
 /// signals from `next()` with every refund — no poll tick, no wake to re-check a counter that
 /// cannot have moved (lv-super's guard note of 2026-12-04). Status updates keep flowing on their
@@ -169,9 +184,18 @@ pub(crate) enum StreamEvent {
         start: u64,
         end: u64,
     },
+    /// The transaction's `Begin` record: its transaction id and final (commit) position, read
+    /// off the record's head (S2g). One of these precedes every row event of the transaction
+    /// and exactly one `Commit` follows it — the pair is what makes whole-transaction delivery
+    /// checkable downstream, which is why the loop queues it instead of dropping it.
+    Begin { xid: u32, final_lsn: u64 },
     /// The enclosing transaction committed (`end` is its commit position — the value to hand to
     /// [`Walsender::acknowledge`] once it is durable).
     Commit { end: u64 },
+    /// A `KeepAlive` arrived: the session is alive and nothing committed since the last beat.
+    /// Advisory, and dropped rather than delayed when the queue is full (see
+    /// [`Walsender::try_heartbeat`]).
+    Heartbeat,
 }
 
 /// What the worker is asked to do between authentication and `START_REPLICATION`, as the crate's
@@ -499,6 +523,8 @@ fn event_bytes(event: &StreamEvent) -> u64 {
     match event {
         StreamEvent::Data { payload, .. } => payload.len() as u64,
         StreamEvent::Commit { .. } => EVENT_COMMIT_BYTES,
+        StreamEvent::Begin { .. } => EVENT_BEGIN_BYTES,
+        StreamEvent::Heartbeat => EVENT_HEARTBEAT_BYTES,
     }
 }
 
@@ -826,9 +852,13 @@ impl Worker {
                 ReplicationCopyData::KeepAlive {
                     reply_requested, ..
                 } => {
+                    // The requested reply goes out first and unconditionally: surfacing the beat
+                    // must never cost the session its `wal_sender_timeout` (ruling of
+                    // 2026-12-09, the test `reply_requested_keepalive_is_answered_at_once`).
                     if reply_requested {
                         self.send_feedback(wire, true).await?;
                     }
+                    self.try_heartbeat();
                     Ok(false)
                 }
                 ReplicationCopyData::XLogData {
@@ -841,10 +871,20 @@ impl Worker {
                         self.send_event(wire, StreamEvent::Commit { end: end.0 })
                             .await
                     }
-                    PgoutputHead::Begin | PgoutputHead::LogicalMessage => {
-                        // Boundary records are not data events: the crate's worker reported them
-                        // as `Begin`/`Message` events, which the transport skipped. Not queueing
-                        // them is the same contract, cheaper.
+                    PgoutputHead::Begin(final_lsn, xid) => {
+                        self.send_event(
+                            wire,
+                            StreamEvent::Begin {
+                                xid,
+                                final_lsn: final_lsn.0,
+                            },
+                        )
+                        .await
+                    }
+                    PgoutputHead::LogicalMessage => {
+                        // Boundary records that carry nothing the item layer needs stay dropped,
+                        // as the crate's contract had them: a `Message`'s content is S3e's, and
+                        // its payload would be charged to a queue no consumer reads.
                         Ok(false)
                     }
                     PgoutputHead::Other => {
@@ -974,6 +1014,23 @@ impl Worker {
         }
     }
 
+    /// Queues a `Heartbeat` if — and only if — the queue can take it RIGHT NOW. A beat is
+    /// advisory, so a full queue drops it instead of parking the loop: parking here would put the
+    /// server's requested status reply behind a consumer that is not reading, the exact failure
+    /// [`Walsender::send_event`]'s careful parking exists to avoid, and answering the server must
+    /// never wait on anything. A dropped beat costs nothing — the server's next keepalive asks
+    /// again, and a consumer that cannot take 16 bytes of metadata is not the one a beat helps.
+    /// Charged through [`event_bytes`] like every other event, so the budget still adds up.
+    fn try_heartbeat(&self) {
+        let Ok(permit) = self.events.try_reserve() else {
+            return; // count-full or closed: advisory, drop it
+        };
+        if self.charge(EVENT_HEARTBEAT_BYTES) {
+            permit.send(Ok(StreamEvent::Heartbeat));
+        }
+        // Not charged: the permit goes back unused with the guard, and the beat is dropped.
+    }
+
     /// Takes `bytes` off the budget, or returns false when the queue is already full. An atomic
     /// compare-and-add, not a load-then-add: the consumer refunds concurrently, and while a
     /// single-producer loop cannot overshoot on its own, the check and the spend must be ONE
@@ -1096,7 +1153,11 @@ fn publication_option_value(names: &[String]) -> String {
 /// exactly this distinction (and its error texts on these truncation checks), so the length checks
 /// mirror its `parse_pgoutput_boundary` message for message.
 enum PgoutputHead {
-    Begin,
+    /// The transaction's `Begin` record, decoded: its final (commit) position and its
+    /// transaction id — the two values S2g's item layer puts on the transaction's boundary
+    /// (the xid is the store that transaction carries, and the only per-event cost the whole
+    /// stream pays for knowing them).
+    Begin(Lsn, u32),
     /// The commit position (`end_lsn`) — the ack point for the transaction.
     Commit(Lsn),
     LogicalMessage,
@@ -1112,8 +1173,15 @@ fn pgoutput_head(data: &Bytes) -> WireResult<PgoutputHead> {
     let p = &data[1..];
     let truncated = |what: &str| PgWireError::Protocol(format!("pgoutput: truncated {what}"));
     match tag {
-        // Begin: final_lsn(8) commit_time(8) xid(4).
-        b'B' if p.len() >= 20 => Ok(PgoutputHead::Begin),
+        // Begin: final_lsn(8) commit_time(8) xid(4) — the layout pgoutput's `pgoutput.c`
+        // `decodeBegin` reads (and `src/pgoutput.rs`'s `Message::Begin` decodes the same
+        // 20 bytes). Both values are returned, not just the tag: the xid exists nowhere else
+        // on the wire, and S2g's item layer stores exactly one per transaction.
+        b'B' if p.len() >= 20 => {
+            let final_lsn = i64::from_be_bytes(p[0..8].try_into().expect("checked above"));
+            let xid = u32::from_be_bytes(p[16..20].try_into().expect("checked above"));
+            Ok(PgoutputHead::Begin(Lsn::from_u64(final_lsn as u64), xid))
+        }
         // Commit: flags(1) lsn(8) end_lsn(8) commit_time(8).
         b'C' if p.len() >= 25 => {
             let end_lsn = i64::from_be_bytes(p[9..17].try_into().expect("checked above"));
@@ -1437,10 +1505,14 @@ mod tests {
         v
     }
 
-    /// A pgoutput `Begin` record: final_lsn(8) commit_time(8) xid(4).
-    fn begin_record() -> Vec<u8> {
+    /// A pgoutput `Begin` record: final_lsn(8) commit_time(8) xid(4). The commit time is left at
+    /// zero — nothing on this side reads it; the two values that matter are the position the
+    /// transaction will end at and its id, the one S2g's item layer stores per transaction.
+    fn begin_record(xid: u32, final_lsn: u64) -> Vec<u8> {
         let mut v = vec![b'B'];
-        v.extend_from_slice(&[0u8; 20]);
+        v.extend_from_slice(&(final_lsn as i64).to_be_bytes());
+        v.extend_from_slice(&0i64.to_be_bytes());
+        v.extend_from_slice(&xid.to_be_bytes());
         v
     }
 
@@ -2067,6 +2139,21 @@ mod tests {
             server.try_msg(QUIET).await.is_none(),
             "an unrequested keepalive must not be answered"
         );
+
+        // Both keepalives above were the stream's news as well, whatever the wire did: a beat is
+        // how the consumer is told the session is alive while nothing commits (S2g's `Heartbeat`),
+        // and that is true whether or not the server asked for a reply.
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Heartbeat),
+            "the requested keepalive surfaced as a beat"
+        );
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Heartbeat),
+            "and so did the unrequested one"
+        );
+        quiet(&mut ws).await;
     }
 
     /// lv-super's condition 2, second case: the flush position is the caller's fence. Streaming data
@@ -2126,24 +2213,35 @@ mod tests {
         assert_status(&server.status().await, 300, true);
     }
 
-    /// A `Commit` record becomes the one event the caller acks from; `Begin` and a logical `Message`
-    /// are the stream layer's business (S2g) and are not data events — but they must not disturb the
-    /// stream either. Pinned because losing the boundary rule here would either lie about
-    /// transaction boundaries or lose the records that ride beside a boundary.
+    /// The transaction is the unit the consumer is handed (S2g), so the loop owes it the
+    /// transaction's own boundaries, in the server's order, carrying the values only these records
+    /// have: `Begin` gives the transaction id and the position it will end at, `Commit` gives the
+    /// position to ack, and the rows ride between them. A pgoutput `Message` is still not data
+    /// (its content is S3e's, and no consumer reads it today) and must not disturb the stream.
+    /// Pinned because losing the boundary rule here would either lie about a transaction's extent
+    /// or drop the records that define it.
     #[tokio::test]
-    async fn commit_is_an_event_and_the_other_boundaries_are_not() {
+    async fn a_transaction_arrives_as_begin_its_rows_and_commit_in_the_servers_order() {
         let cfg = config();
         let (mut ws, mut server) = connected(&cfg).await;
         started(&mut ws, &mut server, &cfg).await;
 
-        server.xlog(10, 20, &begin_record()).await;
+        server.xlog(10, 20, &begin_record(77, 48)).await;
         server.xlog(20, 30, &insert_record(b"row")).await;
-        server.xlog(30, 40, &commit_record(48)).await;
         server
             .xlog(40, 50, &message_record("lazyview", b"abc"))
             .await;
-        server.keepalive(50, false).await;
+        server.xlog(30, 40, &commit_record(48)).await;
 
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Begin {
+                xid: 77,
+                final_lsn: 48
+            }),
+            "the xid exists nowhere else on the wire, and it must precede the rows of its own \
+             transaction"
+        );
         assert_eq!(
             ws.next().await.unwrap(),
             Some(StreamEvent::Data {
@@ -2151,7 +2249,7 @@ mod tests {
                 start: 20,
                 end: 30,
             }),
-            "the record behind the `Begin` still arrives"
+            "the record between the boundaries still arrives, once, in order"
         );
         assert_eq!(
             ws.next().await.unwrap(),
@@ -2159,6 +2257,92 @@ mod tests {
             "the commit's end_lsn is the position to ack once the transaction is durable"
         );
         quiet(&mut ws).await;
+    }
+
+    /// A transaction that changed nothing — PostgreSQL logs a `Begin`/`Commit` pair for a session
+    /// that began and committed without touching a row — is still a transaction: the consumer sees
+    /// its boundary pair, sees no rows, and acks the commit like any other. An item layer that
+    /// opened a batch on `Begin` and closed it on `Commit` must be able to do that with nothing in
+    /// between, which is what this pins.
+    #[tokio::test]
+    async fn an_empty_transaction_is_a_begin_and_a_commit_only() {
+        let cfg = config();
+        let (mut ws, mut server) = connected(&cfg).await;
+        started(&mut ws, &mut server, &cfg).await;
+
+        server.xlog(10, 20, &begin_record(90, 32)).await;
+        server.xlog(20, 30, &commit_record(32)).await;
+
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Begin {
+                xid: 90,
+                final_lsn: 32
+            }),
+            "the empty transaction still announces itself"
+        );
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Commit { end: 32 }),
+            "and its commit is the position to ack, with no row in between"
+        );
+        quiet(&mut ws).await;
+    }
+
+    /// Between two commits the session's only news is that it is alive: a `KeepAlive` becomes a
+    /// `Heartbeat` in the queue, in position, so the consumer can tell an idle stream from a
+    /// stalled one and S2g's item layer has a beat to hand up. In position matters — a beat that
+    /// overtook a commit would read as "the transaction before it never happened".
+    #[tokio::test]
+    async fn a_heartbeat_arrives_between_two_commits() {
+        let cfg = config();
+        let (mut ws, mut server) = connected(&cfg).await;
+        started(&mut ws, &mut server, &cfg).await;
+
+        server.xlog(10, 20, &commit_record(20)).await;
+        server.keepalive(20, false).await;
+        server.xlog(20, 30, &commit_record(30)).await;
+
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Commit { end: 20 })
+        );
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Heartbeat),
+            "the beat sits between the two commits, where the server sent it"
+        );
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Commit { end: 30 })
+        );
+        quiet(&mut ws).await;
+    }
+
+    /// A `Begin` and a beat are queue events like any other: charged on the way in through
+    /// [`event_bytes`] and refunded by `next` on the way out, so the session's stated ceiling
+    /// keeps meaning what it says now that the queue carries three kinds of event, not two.
+    #[tokio::test]
+    async fn begin_and_heartbeat_are_charged_and_refunded() {
+        let cfg = config();
+        let (mut ws, mut server) = connected(&cfg).await;
+        started(&mut ws, &mut server, &cfg).await;
+
+        server.xlog(10, 20, &begin_record(12, 20)).await;
+        server.keepalive(20, false).await;
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Begin {
+                xid: 12,
+                final_lsn: 20
+            })
+        );
+        assert_eq!(ws.next().await.unwrap(), Some(StreamEvent::Heartbeat));
+        assert_eq!(
+            ws.queued.load(Ordering::Relaxed),
+            0,
+            "every charge the worker took for the boundary events was refunded by `next`"
+        );
     }
 
     /// lv-super's condition 2, third case: the wait phase races the read against the report clock,
@@ -2415,10 +2599,99 @@ mod tests {
                 "record {i} arrives once the consumer made room"
             );
         }
+
         assert_eq!(
             ws.queued.load(Ordering::Relaxed),
             0,
             "every charge the worker took was refunded by `next`"
+        );
+    }
+
+    /// The other half of the keepalive rule (ruling of 2026-12-09): a beat is ADVISORY. When the
+    /// queue cannot take it, the loop drops the beat and answers the server anyway — parking on a
+    /// beat would put the requested reply behind a consumer that is not reading, which is the one
+    /// thing this loop must never do. The two records at the bound make the queue full at the
+    /// moment the keepalive is handled (`backpressure_keeps_answering_keepalives` shows the same
+    /// parked state from the reporting side); the reply's promptness is asserted, and `quiet` at
+    /// the end asserts no beat was smuggled into the queue.
+    #[tokio::test]
+    async fn a_beat_the_queue_cannot_take_is_dropped_and_the_reply_is_still_answered() {
+        let cfg = config()
+            .with_buffer_size(8) // the count bound is not the point here; bytes park the producer
+            .with_status_interval(Duration::from_millis(50));
+        let record = insert_record(b"payload");
+        let cost = record.len() as u64; // 9 bytes: two fit, the third parks
+        let budget = QueueBudget {
+            max_queued_bytes: cost * 2,
+            max_message_bytes: 64 * 1024,
+        };
+
+        let (client, server) = duplex(64 * 1024);
+        let mut server = Server::new(server);
+        let (session, _params) = tokio::join!(
+            Walsender::attach_with(Box::new(client), cfg.clone(), None, budget),
+            server.trust_handshake()
+        );
+        let mut ws = session.expect("the session authenticated");
+        let (started, ()) = tokio::join!(ws.start(), async {
+            server.start_streaming(&cfg).await;
+            for i in 0..3u64 {
+                server.xlog(i, i + 1, &record).await;
+            }
+        });
+        started.expect("the server accepted START_REPLICATION");
+
+        // Make room for the parked third charge so the loop is back on the socket, as the
+        // consumer of a slow queue would: the queue is at its bound again the moment that charge
+        // lands, which is when the beat below arrives.
+        assert_eq!(
+            ws.next().await.unwrap(),
+            Some(StreamEvent::Data {
+                payload: Bytes::from(record.clone()),
+                start: 0,
+                end: 1,
+            })
+        );
+
+        let asked = Instant::now();
+        server.keepalive(99, true).await;
+        let status = loop {
+            let m = server
+                .try_msg(WAIT)
+                .await
+                .expect("the loop keeps reading the socket");
+            if m.tag == b'd' && m.payload.first() == Some(&b'r') {
+                let status = parse_status(&m.payload);
+                if status.reply {
+                    break status;
+                }
+            }
+        };
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "a full queue delayed the reply the server asked for ({:?})",
+            asked.elapsed()
+        );
+        assert_status(&status, 0, true);
+
+        for i in 1..3u64 {
+            assert_eq!(
+                ws.next().await.unwrap(),
+                Some(StreamEvent::Data {
+                    payload: Bytes::from(record.clone()),
+                    start: i,
+                    end: i + 1,
+                }),
+                "record {i} arrives once the consumer made room"
+            );
+        }
+        // The beat the queue could not take is gone, and nothing else is left over: the drop is
+        // the whole story, not a delay.
+        quiet(&mut ws).await;
+        assert_eq!(
+            ws.queued.load(Ordering::Relaxed),
+            0,
+            "the dropped beat charged nothing, and every taken charge was refunded"
         );
     }
 
@@ -2730,6 +3003,20 @@ mod tests {
             event_bytes(&StreamEvent::Commit { end: 1 }),
             EVENT_COMMIT_BYTES,
             "a `Commit` event pays its little constant"
+        );
+        assert_eq!(
+            event_bytes(&StreamEvent::Begin {
+                xid: 1,
+                final_lsn: 1
+            }),
+            EVENT_BEGIN_BYTES,
+            "a `Begin` event pays its little constant, not the 20 bytes of the record it came from"
+        );
+        assert_eq!(
+            event_bytes(&StreamEvent::Heartbeat),
+            EVENT_HEARTBEAT_BYTES,
+            "a beat counts against the queue too, so a chatty `wal_sender_timeout` cannot fill it \
+             with metadata for free"
         );
     }
 

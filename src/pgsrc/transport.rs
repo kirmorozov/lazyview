@@ -64,11 +64,13 @@
 //!   [`crate::supervisor`]'s `Policy::CONNECT` run at the network edge
 //!   by whoever wires the stream loop, the way the target's writes do. A transport with its own
 //!   reconnect loop would be the second retry policy the owner rule forbids.
-//! - **It surfaces two events, not six.** `KeepAlive` is the client's own business (it answers
-//!   `reply_requested` itself), and `Begin`, `Message` and `StoppedAt` are the stream layer's (S2g)
-//!   — a transport that dropped them silently into `Data` would lie about transaction boundaries, so
-//!   they are dropped *as events* and documented here, while the commit boundary the caller needs
-//!   to ack from is [`Event::Commit`].
+//! - **It surfaces four events, not six.** `KeepAlive` is still answered here (the caller never
+//!   sees the request), and a pgoutput `Message` and `StoppedAt` remain the stream layer's or
+//!   nobody's — a transport that dropped them silently into `Data` would lie about transaction
+//!   boundaries. What the caller does get, in the server's order, is the transaction's own shape:
+//!   [`Event::Begin`] (the xid and final position, which exist nowhere else on the wire), the rows
+//!   as [`Event::Data`], [`Event::Commit`] as the position to ack from, and [`Event::Heartbeat`]
+//!   whenever the server kept the session alive without a commit in between (S2g).
 //! - **It reads no server below PostgreSQL 17.** The owner's floor for a SOURCE (2026-12-03),
 //!   stated once at [`MIN_SOURCE_MAJOR`] and enforced by [`check_server_version`] inside
 //!   [`ReplicationStream::open`]: the session is refused before a slot or a publication exists,
@@ -142,6 +144,17 @@ pub enum Event {
         /// server sent no position at all for it, so it is never an ack point.
         end: u64,
     },
+    /// The transaction the following [`Event::Data`] events belong to has begun — read off its
+    /// `Begin` record, which the client decodes rather than drops (S2g).
+    Begin {
+        /// The server's transaction id (`u32`, the value `pg_current_xact_id()` prints). What a
+        /// consumer keys a per-transaction state on; the only thing the stream costs per event.
+        xid: u32,
+        /// The position this transaction will end at (`final_lsn` of the record). It equals the
+        /// `end` of the [`Event::Commit`] that closes this transaction — the consumer can assert
+        /// the pair and catch a stream that lost a record between them.
+        final_lsn: u64,
+    },
     /// The transaction the preceding [`Event::Data`] events belong to is committed.
     Commit {
         /// The position to hand to [`ReplicationStream::acknowledge`] once that transaction is
@@ -149,6 +162,12 @@ pub enum Event {
         /// reserving WAL below it.
         end: u64,
     },
+    /// The server kept the session alive (`KeepAlive`) and nothing committed since the previous
+    /// event. Advisory: a beat the queue cannot take is dropped rather than waited on
+    /// ([`crate::pgsrc::walsender`], `a_beat_the_queue_cannot_take_is_dropped_and_the_reply_is_still_answered`),
+    /// so a consumer sees beats when it is keeping up — which is exactly when the distinction
+    /// "idle" versus "stalled" matters.
+    Heartbeat,
 }
 
 /// A live walsender session that streams one logical slot.
@@ -299,6 +318,10 @@ impl ReplicationStream {
                 end,
             })),
             Some(StreamEvent::Commit { end }) => Ok(Some(Event::Commit { end })),
+            Some(StreamEvent::Begin { xid, final_lsn }) => {
+                Ok(Some(Event::Begin { xid, final_lsn }))
+            }
+            Some(StreamEvent::Heartbeat) => Ok(Some(Event::Heartbeat)),
         }
     }
 

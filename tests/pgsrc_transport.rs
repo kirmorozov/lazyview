@@ -126,6 +126,9 @@ async fn read_one_commit(
                     commit_end = Some(end);
                 }
             }
+            // The transaction's own boundaries ride along since S2g; what this helper asks is
+            // only where the row arrived and which commit closes it.
+            Event::Begin { .. } | Event::Heartbeat => {}
         }
     }
     let start = insert_start.expect("the insert's row image arrived as an XLogData payload");
