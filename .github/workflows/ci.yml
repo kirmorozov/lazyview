@@ -521,19 +521,17 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" async-mariadb114a.log || { echo "::error::$t did not run and pass on mariadb114a"; exit 1; }
           done
-      # lv-super-deputy ruling 2026-12-05 (#576): the promote leg reproduces on every CI try --
-      # `view v_items is not exact: the materialized table holds (186, ...), its definition holds
-      # (226, ...)` decided in 1.1 s on mysql84a (run 47493182175 job 145590377605, base seed
-      # 488257863626): a data divergence right after promote + resume, not lag and not the #568
-      # 1236 family. The deputy filed it as #576 with these lines and the open owner question
-      # (is resume on a promoted async replica supported at all -- if yes this is a resume-path
-      # correctness bug, if no the honest answer is a refusal with a clear error, not a passing
-      # test). The step is gated off with `if: false` until the owner rules: the filter stays so
-      # the cell audit still sees this job select the test, and the scenario keeps its exactness
-      # assertion -- nothing here is weakened, the leg is simply blocked, not passing. (The
-      # first-build-vs-load race seen earlier on this pair is #572, a separate finding.)
+      # Re-armed by the #576 fix (lv-super ruling 2026-12-10). The red this step showed on every
+      # try (`view v_items is not exact ... (186, ...) vs (226, ...)` in about 1 s; runs 47473651290,
+      # 47479297251 and 47493182175) was a caught-up check fooled by the writer's coordinates. The
+      # resumed engine kept mysql84a's file and position as its own on mysql84b: it published them
+      # as its applied position, and its status row named mysql84b next to them. mysql84a's binlog
+      # numbering runs ahead (the binlog_stream steps above FLUSH BINARY LOGS there, which does not
+      # replicate), so the check compared mysql84b's position with a larger number and passed before
+      # the engine had applied the writes on the promoted node. Since the fix, an adopted cursor
+      # moves into the new server's own coordinates at start. (#572's "first-build-vs-load race" was
+      # this same step: both of its runs fail after the promote, not in the first build.)
       - name: promote the reader and resume the engine on it (mysql84 pair)
-        if: false
         timeout-minutes: 15
         env:
           LAZYVIEW_TEST_DSNS: mysql84a=mysql://lv:lv@127.0.0.1:33484/lvtest
