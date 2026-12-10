@@ -1850,12 +1850,15 @@ impl Slot {
     /// follow a re-declaration must target the key the table has, and the reconcile pass is what puts
     /// the declared one on it — so the flag cannot lag the definition.
     fn sync_declared_keys(&mut self) {
-        let unique = self.decls.iter().any(|d| d.unique);
-        // Resolved while the slot is only read: the layout the key is checked against is the live
-        // version's own, and the answer is written to it below.
-        let (decl, has_live) = match &self.live {
-            Some(l) => (self.plan_decl_pk(&l.layout).0, true),
-            None => (None, false),
+        // Resolved while the slot is only read: the layout the key and the UNIQUE columns are
+        // checked against is the live version's own, and the answer is written to it below.
+        let (decl, unique, has_live) = match &self.live {
+            Some(l) => (
+                self.plan_decl_pk(&l.layout).0,
+                target::decls::unique_cols(&self.decls, &l.layout),
+                true,
+            ),
+            None => (None, Vec::new(), false),
         };
         if !has_live {
             return;

@@ -195,6 +195,9 @@ src/ddl*                                 base groups pg
 src/dialect/*                            base groups pg multi
 src/target/*                             base groups pg multi
 src/mv.rs                                base groups pg multi
+# the write order of a table with a declared UNIQUE (#650): the part of the diff planner that
+# orders a chunk, so the same routes as src/mv.rs above (self-test rule 1 needs a line here)
+src/mv/order.rs                          base groups pg multi
 src/exec.rs                              base groups pg multi
 src/accumulate.rs                        base groups pg
 src/cascade.rs                           base groups pg

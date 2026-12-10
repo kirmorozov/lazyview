@@ -1355,9 +1355,11 @@ impl PgConn {
 
     /// Brings `table` in line with a diff in autocommit statements, no transaction (owner
     /// 2026-11-26, #331: a transaction holds every row lock until COMMIT, so parallel chunks with
-    /// overlapping keys deadlock). By row key: the old rows of the keys the chunk replaces in
-    /// place, then the upsert of inserted and changed rows, then the DELETE of the keys that
-    /// vanished, keys sorted so no two statements lock in opposite orders. By unit (no row key):
+    /// overlapping keys deadlock). By row key, per group of the diff (one unless a declared UNIQUE
+    /// orders the writes, #650 `crate::mv::order`): the old rows of the keys the chunk replaces in
+    /// place, then the upsert of inserted and changed rows, then the moves of re-keyed rows, then
+    /// the DELETE of the keys that vanished, keys sorted so no two statements lock in opposite
+    /// orders. By unit (no row key):
     /// the surplus new copies, then the surplus old copies deleted by their exact values (see
     /// [`crate::mv::row_deletes`]) — a reader may briefly see the old and the new row of a unit
     /// together, accepted. Both shapes keep the #399 invariant: no statement that commits on its
@@ -1381,7 +1383,7 @@ impl PgConn {
         let out = Applied {
             units_changed: d.changed.len() as u64,
             deleted: d.deleted_rows,
-            inserted: (d.inserts.len() + d.inserts_new.len()) as u64,
+            inserted: d.rows_written(),
             updated: d.updated_rows,
             unchanged: d.unchanged_rows,
         };
@@ -1394,64 +1396,24 @@ impl PgConn {
             // their exact values (see [`crate::mv::row_deletes`]: one statement per unit, and one
             // per value the new state keeps copies of). Deleting the unit first (the shape until
             // #399) lost every unit that only a lineage lookup could reach once the lineage row
-            // itself was gone; a reader may briefly see the old and the new row together.
-            insert_rows_on(c, schema, table, layout, &d.inserts, w, false, metrics).await?;
-            if !d.delete_rows.is_empty() {
-                let plan = crate::mv::row_deletes(layout, w, &d.delete_rows);
-                // The cost line per chunk: the row-value deletes are the price of the order.
-                tracing::debug!(
-                    table,
-                    units = d.changed.len(),
-                    values = d.delete_rows.len(),
-                    statements = plan.len(),
-                    rows = d.deleted_rows,
-                    "keyless chunk: row-value deletes after the inserts"
-                );
-                delete_rows_exact(c, schema, table, layout, &plan, metrics).await?;
+            // itself was gone; a reader may briefly see the old and the new row together. With a
+            // declared UNIQUE (#650, see `crate::mv::order`) a changed row that keeps a unique
+            // value is moved in place between the two, and a value one unit gives up is taken in
+            // a later group; without one there is one group and no moves.
+            for g in d.groups() {
+                write_rows(c, schema, table, layout, d, &g, w, metrics)
+                    .await
+                    .map_err(|e| d.explain(e))?;
             }
             Metrics::add(&metrics.mv_rows_deleted, d.deleted_rows);
         } else {
-            // Sorted by row key; the order is only for lock consistency across chunks.
-            let sorted_rows;
-            let rows: &[Vec<Value>] = match layout.row_key_for(Kind::Postgres) {
-                Some(key) => {
-                    let mut v: Vec<&Vec<Value>> = d.inserts.iter().collect();
-                    v.sort_by_cached_key(|r| {
-                        key.iter()
-                            .map(|&i| {
-                                r.get(i)
-                                    .cloned()
-                                    .map(Datum::from_value)
-                                    .unwrap_or(Datum::Null)
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    sorted_rows = v.into_iter().cloned().collect::<Vec<_>>();
-                    &sorted_rows
-                }
-                None => &d.inserts,
-            };
-            // The keys the chunk replaces in place go first: a key with a NULL never conflicts
-            // in the unique index, so its row cannot be upserted — the old row has to go before
-            // the new one comes, and a key the table holds twice loses its copies the same way.
-            // Their new row carries the same identity, lineage values included, so the source
-            // half of a replay lookup still finds the unit. The keys that vanished — no new row
-            // carries them — are deleted LAST (#399): a crash between the statements leaves the
-            // old row, with its lineage, for the replay to resolve the chunk's units through.
-            // Sorted once, the one key order of #331.
-            let mut replaced = d.delete_keys.clone();
-            replaced.sort_unstable();
-            delete_keys_on(c, schema, table, layout, &replaced, w, metrics).await?;
-            insert_rows_on(c, schema, table, layout, rows, w, true, metrics).await?;
-            // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): the rows
-            // whose key is new to the table, which the MySQL family writes as plain INSERTs
-            // ([`crate::mv::Diff::inserts_new`], already in row-key order). The upsert serves
-            // here: its `ON CONFLICT` names the row key alone, so a collision through a declared
-            // index is the server's 23505 naming it, never an overwrite of the other row.
-            insert_rows_on(c, schema, table, layout, &d.inserts_new, w, true, metrics).await?;
-            let mut gone = d.delete_vanished.clone();
-            gone.sort_unstable();
-            delete_keys_on(c, schema, table, layout, &gone, w, metrics).await?;
+            // One group after the other (a table without a declared UNIQUE has one group and no
+            // moves; #650, see `crate::mv::order`), each in the order of `crate::mv::write_tx_mysql`.
+            for g in d.groups() {
+                write_group(c, schema, table, layout, &g, w, metrics)
+                    .await
+                    .map_err(|e| d.explain(e))?;
+            }
             Metrics::add(&metrics.mv_rows_deleted, d.deleted_rows);
         }
         Metrics::add(&metrics.units_changed, out.units_changed);
@@ -1576,6 +1538,223 @@ async fn exec<C: GenericClient>(c: &C, sql: &str, bound: Vec<Option<String>>) ->
     let params: Vec<Param> = bound.into_iter().map(Param).collect();
     let binds = refs(&params);
     c.execute(sql, &binds).await?;
+    Ok(())
+}
+
+/// The statements of one keyless group of [`PgConn::write_tx`] (see `crate::mv::Group`), in the
+/// order of `crate::mv::write_tx_mysql`: the surplus new copies, the moves, the surplus old copies.
+#[allow(clippy::too_many_arguments)]
+async fn write_rows<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    d: &crate::mv::Diff,
+    g: &crate::mv::Group<'_>,
+    w: &WriteOpts,
+    metrics: &Metrics,
+) -> Result<()> {
+    insert_rows_on(c, schema, table, layout, g.inserts, w, false, metrics).await?;
+    move_rows_exact_on(c, schema, table, layout, g.moves, metrics).await?;
+    if !g.delete_rows.is_empty() {
+        let plan = crate::mv::row_deletes(layout, w, g.delete_rows);
+        // The cost line per chunk: the row-value deletes are the price of the order.
+        tracing::debug!(
+            table,
+            units = d.changed.len(),
+            values = g.delete_rows.len(),
+            statements = plan.len(),
+            rows = d.deleted_rows,
+            "keyless chunk: row-value deletes after the inserts"
+        );
+        delete_rows_exact(c, schema, table, layout, &plan, metrics).await?;
+    }
+    Ok(())
+}
+
+/// The moves of a keyless group (#650, `crate::mv::Move`, its `from` the old row's values): per
+/// row one `UPDATE` that sets every column to the new row's value, its old row picked the way
+/// [`delete_rows_exact`] picks a capped surplus copy — by `ctid` in a subselect of the same
+/// statement, the unit filter ANDed with the whole-row match, `LIMIT 1` (a PostgreSQL `UPDATE` has
+/// no `LIMIT`). One statement per moved row (cost line: changed rows of a keyless table with a
+/// declared UNIQUE only, bounded by the chunk; each replaces its row's share of an INSERT and a
+/// DELETE).
+async fn move_rows_exact_on<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    moves: &[crate::mv::Move],
+    metrics: &Metrics,
+) -> Result<()> {
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let mut all_cols: Vec<String> = Vec::with_capacity(layout.cols.len());
+    let mut all_types: Vec<&MvCol> = Vec::with_capacity(layout.cols.len());
+    for col in &layout.cols {
+        all_cols.push(quote_ident(&col.name));
+        all_types.push(col);
+    }
+    let set = layout
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(i, col)| format!("{} = ${}", quote_ident(&col.name), i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for m in moves {
+        let mut bound: Vec<Option<String>> = layout
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                m.row
+                    .get(i)
+                    .and_then(|v| param_text(v, col).map(Cow::into_owned))
+            })
+            .collect();
+        let assist = if layout.unit_pos.is_empty() {
+            "TRUE".to_string()
+        } else {
+            let (cols, types) = unit_cols(layout, &layout.unit_pos);
+            let unit: Key = layout.unit_pos.iter().map(|&p| m.from[p].clone()).collect();
+            let (f, fb) = filter_bind(
+                &UnitChunk::Keys(vec![unit]),
+                &cols,
+                &layout.write_kinds(&layout.unit_pos),
+                &types,
+                bound.len() + 1,
+            );
+            bound.extend(fb);
+            f
+        };
+        let (e, eb) = filter_bind(
+            &UnitChunk::Keys(vec![m.from.clone()]),
+            &all_cols,
+            &[],
+            &all_types,
+            bound.len() + 1,
+        );
+        bound.extend(eb);
+        let sql = format!(
+            "UPDATE {}.{} SET {set} WHERE ctid IN (SELECT ctid FROM {}.{} WHERE ({assist}) AND \
+             ({e}) LIMIT 1)",
+            quote_ident(schema),
+            quote_ident(table),
+            quote_ident(schema),
+            quote_ident(table),
+        );
+        exec(c, &sql, bound).await?;
+        Metrics::add(&metrics.mv_queries, 1);
+        Metrics::add(&metrics.mv_rows_inserted, 1);
+    }
+    Ok(())
+}
+
+/// The statements of one keyed group of [`PgConn::write_tx`] (see `crate::mv::Group`).
+async fn write_group<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    g: &crate::mv::Group<'_>,
+    w: &WriteOpts,
+    metrics: &Metrics,
+) -> Result<()> {
+    // Sorted by row key; the order is only for lock consistency across chunks.
+    let sorted_rows;
+    let rows: &[Vec<Value>] = match layout.row_key_for(Kind::Postgres) {
+        Some(key) => {
+            let mut v: Vec<&Vec<Value>> = g.inserts.iter().collect();
+            v.sort_by_cached_key(|r| {
+                key.iter()
+                    .map(|&i| {
+                        r.get(i)
+                            .cloned()
+                            .map(Datum::from_value)
+                            .unwrap_or(Datum::Null)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            sorted_rows = v.into_iter().cloned().collect::<Vec<_>>();
+            &sorted_rows
+        }
+        None => g.inserts,
+    };
+    // The keys the chunk replaces in place go first: a key with a NULL never conflicts in the
+    // unique index, so its row cannot be upserted — the old row has to go before the new one
+    // comes, and a key the table holds twice loses its copies the same way. Their new row carries
+    // the same identity, lineage values included, so the source half of a replay lookup still
+    // finds the unit. The keys that vanished — no new row carries them — are deleted LAST (#399):
+    // a crash between the statements leaves the old row, with its lineage, for the replay to
+    // resolve the chunk's units through. Sorted once, the one key order of #331.
+    let mut replaced = g.delete_keys.to_vec();
+    replaced.sort_unstable();
+    delete_keys_on(c, schema, table, layout, &replaced, w, metrics).await?;
+    insert_rows_on(c, schema, table, layout, rows, w, true, metrics).await?;
+    // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): the rows whose key is
+    // new to the table, which the MySQL family writes as plain INSERTs
+    // ([`crate::mv::Diff::inserts_new`], already in row-key order). The upsert serves here: its
+    // `ON CONFLICT` names the row key alone, so a collision through a declared index is the
+    // server's 23505 naming it, never an overwrite of the other row.
+    insert_rows_on(c, schema, table, layout, g.inserts_new, w, true, metrics).await?;
+    // #650: a re-keyed row, moved in place after its unit's inserts and before its vanished keys.
+    move_rows_on(c, schema, table, layout, g.moves, metrics).await?;
+    let mut gone = g.delete_vanished.to_vec();
+    gone.sort_unstable();
+    delete_keys_on(c, schema, table, layout, &gone, w, metrics).await
+}
+
+/// The moves of a keyed group (#650, `crate::mv::Move`): per row one `UPDATE` that sets every
+/// column to the new row's value, its old row found by the exact row key (PostgreSQL compares
+/// keys by their bytes, so no other row can match). One statement per moved row (cost line:
+/// re-keyed rows of a table with a declared UNIQUE only, bounded by the chunk).
+async fn move_rows_on<C: GenericClient>(
+    c: &C,
+    schema: &str,
+    table: &str,
+    layout: &Layout,
+    moves: &[crate::mv::Move],
+    metrics: &Metrics,
+) -> Result<()> {
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let Some(key) = layout.row_key_for(Kind::Postgres) else {
+        bail!("internal: rows of `{table}` have no row key");
+    };
+    let (cols, types) = unit_cols(layout, key);
+    let set = layout
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(i, col)| format!("{} = ${}", quote_ident(&col.name), i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for m in moves {
+        let mut bound: Vec<Option<String>> = layout
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                m.row
+                    .get(i)
+                    .and_then(|v| param_text(v, col).map(Cow::into_owned))
+            })
+            .collect();
+        let chunk = crate::mv::keys_chunk(std::slice::from_ref(&m.from));
+        let (f, fb) = filter_bind(&chunk, &cols, &[], &types, bound.len() + 1);
+        bound.extend(fb);
+        let sql = format!(
+            "UPDATE {}.{} SET {set} WHERE {f}",
+            quote_ident(schema),
+            quote_ident(table)
+        );
+        exec(c, &sql, bound).await?;
+        Metrics::add(&metrics.mv_queries, 1);
+        Metrics::add(&metrics.mv_rows_inserted, 1);
+    }
     Ok(())
 }
 
@@ -2460,7 +2639,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
-            declared_unique: false,
+            declared_unique: Vec::new(),
             decl_pk: None,
         }
     }
@@ -3021,6 +3200,69 @@ mod tests {
              (((\"n\") = $5 AND (\"s\") = $6 AND (\"_lv_u0\") = $7))"
         );
         assert_eq!(bound.len(), 7, "one parameter per value and column, once");
+    }
+
+    /// The keyless move of #650 finds the row to rewrite the way [`delete_rows_exact`] finds a
+    /// surplus copy: the unit filter ANDed with the whole-row match, one `$n` per value, numbered
+    /// after the first filter. For the shapes a declared UNIQUE can sit on: a NULL component is the
+    /// `IS NULL` literal (a NULL bound as a parameter matches nothing, and the old row would stay
+    /// while its new copy is inserted beside it), and a jsonb column compares to an untyped
+    /// parameter by jsonb equality — the `CAST(? AS JSON)` the MySQL family's session needs has no
+    /// place here.
+    #[test]
+    fn a_keyless_move_matches_a_null_and_a_json_row() {
+        let unit = col("_lv_u0", "bigint", "bigint");
+        let code = col("code", "varchar", "varchar(16)");
+        let part = col("part", "int", "int");
+        let note = col("note", "text", "text");
+        let meta = col("meta", "json", "json");
+        let unit_cols: Vec<String> = vec!["\"_lv_u0\"".into()];
+        let (assist, mut bound) = filter_bind(
+            &UnitChunk::Keys(vec![vec![Datum::Int(1)].into_boxed_slice()]),
+            &unit_cols,
+            &[],
+            &[&unit],
+            1,
+        );
+        assert_eq!(assist, "((\"_lv_u0\") = $1)", "the unit filter of #331");
+        let all_cols: Vec<String> = ["\"code\"", "\"part\"", "\"note\"", "\"meta\""]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        let types: Vec<&MvCol> = vec![&code, &part, &note, &meta];
+        let (e, ep) = filter_bind(
+            &UnitChunk::Keys(vec![vec![
+                Datum::Bytes(b"c1".to_vec()),
+                Datum::Int(1),
+                Datum::Null,
+                Datum::Bytes(br#"{"a":1,"b":[2,3]}"#.to_vec()),
+            ]
+            .into_boxed_slice()]),
+            &all_cols,
+            &[],
+            &types,
+            bound.len() + 1,
+        );
+        assert_eq!(
+            e,
+            "((\"code\") = $2 AND (\"part\") = $3 AND (\"note\") IS NULL AND (\"meta\") = $4)"
+        );
+        assert_eq!(
+            ep,
+            vec![
+                Some("c1".into()),
+                Some("1".into()),
+                Some(r#"{"a":1,"b":[2,3]}"#.into())
+            ],
+            "one parameter per value, none for the NULL"
+        );
+        bound.extend(ep);
+        assert_eq!(
+            bound.len(),
+            4,
+            "the whole-row match numbers after the unit filter, once"
+        );
+        assert!(!e.contains("CAST("), "jsonb compares untyped: {e}");
     }
 
     #[test]

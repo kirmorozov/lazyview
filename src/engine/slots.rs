@@ -324,7 +324,7 @@ pub(super) mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: 3072,
-            declared_unique: false,
+            declared_unique: Vec::new(),
             decl_pk: None,
         }
     }
