@@ -2123,6 +2123,12 @@ fn fragmented_set_item(flavor: lazyview::source::Flavor, i: usize) -> String {
         lazyview::source::Flavor::MariaDb => {
             format!("{}-33111-{}", 4_000_000_000u64 + i as u64, i + 1)
         }
+        // This family has no set to fabricate: the legs that call this run the MySQL-family
+        // matrices (the flavor comes from the server under test), and a set-shaped string here
+        // could only ever be a lie about a stream that yields no GTIDs.
+        lazyview::source::Flavor::Postgres => {
+            panic!("PostgreSQL has no MySQL-family GTID sets to fabricate")
+        }
     }
 }
 

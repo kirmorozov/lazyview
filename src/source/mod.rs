@@ -30,6 +30,13 @@ use mysql_async::binlog::row::BinlogRow;
 pub(crate) mod maria;
 pub(crate) mod percona;
 
+/// The PostgreSQL flavor's copy-set rules (D5): the LSN text, the numeric order and the carried
+/// cluster identity of a [`Cursor`], plus the family's capability answers — the siblings of what
+/// `mysql.rs` and `maria.rs` hold for the MySQL family. Everything that reaches the PostgreSQL
+/// server is host code and lives in [`crate::pgsrc`], declared from `src/lib.rs`; this module
+/// shares nothing with it but the text of an LSN, which is what keeps the copy set copyable.
+pub(crate) mod postgres;
+
 /// The MariaDB anchor rule, public because it is the product's own: a run whose saved set does not
 /// name every pair the node's state carries anchors on file and position, not on the set (see
 /// [`maria::dump_state_covers`]). A test that has to say which anchor it expects asks here instead
@@ -89,8 +96,9 @@ impl std::fmt::Display for Position {
 /// ordered piece of text**. The engine compares, logs and persists this; the metadata tables
 /// store the [`Display`] text. What is behind it — a binlog file and offset for the MySQL family,
 /// the same pair for MariaDB too (its offset restarts at every file, so its rule orders by the
-/// file's place in the index as well), later an LSN or xid for PostgreSQL — is the flavor's
+/// file's place in the index as well), an LSN for PostgreSQL — is the flavor's
 /// business: [`mysql::cursor_key`] and [`maria::cursor_key`] hold the ordering rules,
+/// [`postgres::cursor::cursor_key`] the numeric one behind the `0/1C298628` text,
 /// [`mysql::parse`] the spelling, and the 4-byte file-header floor that made a raw offset of a
 /// fresh file meaningless (`pos.max(4)`) is [`mysql::floor_offset`]. The generic side gets
 /// ordering, equality, `Display` and a parse — never a file name or an offset.
@@ -117,6 +125,9 @@ impl Cursor {
             at: match flavor {
                 Flavor::MySql | Flavor::Percona => mysql::normalize(at),
                 Flavor::MariaDb => maria::normalize(at),
+                // The LSN text is stored canonical with its number beside it; a text that is not
+                // one becomes no position (the safe direction, in `postgres::cursor::normalize`).
+                Flavor::Postgres => postgres::cursor::normalize(at),
             },
             gtid: None,
         }
@@ -154,6 +165,12 @@ impl Cursor {
     /// consumed, which is what a resume on another server is checked against. `None` on a cursor
     /// from a source that reports no GTIDs, and on every cursor built before a GTID source put
     /// one here. Ordering and equality ignore it (see [`Cursor`]).
+    ///
+    /// The PostgreSQL flavor carries the same container with a different payload: not a set but
+    /// the cluster identity (`system_identifier:database`, the failover plan §3) that
+    /// `pgsrc::resume::verdict` compares across a promote — which is why the timeline is never
+    /// in it: a field that changes on switchover would turn every switchover into a false stop.
+    /// Ordered never, carried always, exactly the contract this field already kept for GTIDs.
     pub fn gtid(&self) -> Option<&str> {
         self.gtid.as_deref()
     }
@@ -181,6 +198,9 @@ impl Ord for Cursor {
         let key = |c: &Cursor| match c.flavor {
             Flavor::MySql | Flavor::Percona => mysql::cursor_key(&c.at),
             Flavor::MariaDb => maria::cursor_key(&c.at),
+            // The numeric LSN, the server's own order — never the text (`0/10` sorts before
+            // `0/9` as text, after it as LSNs); the rule lives with the flavor.
+            Flavor::Postgres => postgres::cursor::cursor_key(&c.at),
         };
         (self.flavor as u8, key(self), &self.at.file, self.at.pos).cmp(&(
             other.flavor as u8,
@@ -211,9 +231,21 @@ impl std::fmt::Display for Cursor {
         // logs and the saved position read the same across the format bump. The optional `[g=…]`
         // part carries the GTID state where the source has it (flavor-owned grammar, parsed back
         // by the flavor's `parse`); its absence is byte-for-byte the pre-GTID text.
-        match self.gtid.as_deref().filter(|g| !g.is_empty()) {
-            Some(g) => write!(f, "{}:{}[g={}]", self.at.file, self.at.pos, g),
-            None => write!(f, "{}:{}", self.at.file, self.at.pos),
+        match self.flavor {
+            // The PostgreSQL text is the LSN as the server prints it (`0/1C298628`) — never a
+            // `file:pos` — and the `[g=…]` container carries the cluster identity H3 compares
+            // (never orders; see [`Cursor::gtid`]).
+            Flavor::Postgres => postgres::cursor::fmt_text(
+                &self.at,
+                self.gtid.as_deref().filter(|g| !g.is_empty()),
+                f,
+            ),
+            Flavor::MySql | Flavor::MariaDb | Flavor::Percona => {
+                match self.gtid.as_deref().filter(|g| !g.is_empty()) {
+                    Some(g) => write!(f, "{}:{}[g={}]", self.at.file, self.at.pos, g),
+                    None => write!(f, "{}:{}", self.at.file, self.at.pos),
+                }
+            }
         }
     }
 }
@@ -229,6 +261,10 @@ pub async fn can_resume(conn: &mut mysql_async::Conn, cursor: &Cursor) -> anyhow
     match cursor.flavor {
         Flavor::MySql | Flavor::Percona => mysql::can_resume(conn, &at).await,
         Flavor::MariaDb => maria::can_resume(conn, &at).await,
+        // The explicit refusal is the point: `SHOW BINARY LOGS` has nothing to say about a
+        // PostgreSQL slot, and guessing from the cursor text is the silent gap the failover plan
+        // (ha §3) was written against. The slot row answers instead — `pgsrc::resume::verdict`.
+        Flavor::Postgres => postgres::cursor::resume_bails("can_resume", cursor),
     }
 }
 
@@ -245,6 +281,11 @@ pub async fn gtid_covers(conn: &mut mysql_async::Conn, saved: &Cursor) -> anyhow
     match saved.flavor {
         Flavor::MySql | Flavor::Percona => mysql::gtid_covers(conn, saved.gtid.as_deref()).await,
         Flavor::MariaDb => maria::gtid_covers(conn, saved.gtid.as_deref()).await,
+        // A PostgreSQL cursor's carried field is a cluster identity, not a set — `@@GLOBAL.gtid_executed`
+        // is not a question it can be checked against. The identity comparison belongs to the same
+        // verdict as the slot row: `pgsrc::resume::verdict` (ha §3.2), which is also where the
+        // timeline-is-never-identity rule lives.
+        Flavor::Postgres => postgres::cursor::resume_bails("gtid_covers", saved),
     }
 }
 
@@ -255,6 +296,10 @@ pub fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::parse_gtid_set(text),
         Flavor::MariaDb => maria::parse_gtid_set(text),
+        // The flavor has no set grammar: its `[g=…]` carries a cluster identity, never intervals.
+        // The empty set is the safe answer — nothing is claimed covered, and `gtid_covers`
+        // refuses this flavor anyway, so nothing can read the claim.
+        Flavor::Postgres => mysql::GtidSet::new(),
     }
 }
 
@@ -266,6 +311,10 @@ pub fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool 
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::merge_gtid(set, gtid),
         Flavor::MariaDb => maria::merge_gtid(set, gtid),
+        // Not this flavor's grammar — exactly what `false` means (the set stays untouched). A
+        // PostgreSQL stream yields no GTIDs to merge; its stream's identity concern is the slot
+        // row and `pgsrc::resume::verdict`, not this path.
+        Flavor::Postgres => false,
     }
 }
 
@@ -274,6 +323,10 @@ pub fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::render_set(set),
         Flavor::MariaDb => maria::render_list(set),
+        // The flavor renders no set: its `[g=…]` is an identity, written by the reader that owns
+        // the slot, never rendered from this shape. An empty text is what an empty set renders
+        // to, and the engine's GTID path never asks this flavor (its caps say `gtid: false`).
+        Flavor::Postgres => String::new(),
     }
 }
 
@@ -305,6 +358,15 @@ pub enum Flavor {
     /// `percona.rs` only forwards to [`mysql`]. It is its own flavor so that the product name and
     /// whatever Percona starts doing differently have a file of their own (D1 row 1).
     Percona,
+    /// PostgreSQL as a SOURCE (issue #57, the failover plan's H1): a different position grammar
+    /// (an LSN, ordered numerically — `postgres::cursor`), a different capability family
+    /// (`postgres::caps`), and a resume question no cursor text can answer (`can_resume` and
+    /// `gtid_covers` refuse it toward `pgsrc::resume::verdict`). Nothing constructs it yet: the
+    /// config still refuses a `postgres://` source and `Reader::arm_of` refuses the family, so
+    /// the arms added with this variant are the honest floor the S-series wires up, not live
+    /// paths. The source floor is 17+ (owner, 2026-12-03); the version probe that enforces it is
+    /// `crate::pgsrc::transport`.
+    Postgres,
 }
 
 /// The read-endpoint pre-flight (read-endpoint plan PR G §6), on the read connection, asked
@@ -321,6 +383,13 @@ pub(crate) async fn read_preflight(
         Flavor::MySql => mysql::read_preflight(conn, ceil_s).await,
         Flavor::Percona => percona::read_preflight(conn, ceil_s).await,
         Flavor::MariaDb => maria::read_preflight(conn, ceil_s).await,
+        // The read endpoint is the MySQL family's until PR G (read-endpoint plan) says otherwise
+        // for PostgreSQL: its standby check will be the fail-closed per-batch
+        // `pg_last_wal_replay_lsn() >= needed_lsn` on the read connection (ha plan §4), never a
+        // MySQL-shaped wait — so there is no honest answer to give here yet, and none is faked.
+        Flavor::Postgres => Err(anyhow::anyhow!(
+            "PostgreSQL read endpoints are not supported yet (read-endpoint plan PR G)"
+        )),
     }
 }
 
@@ -337,6 +406,11 @@ pub(crate) async fn init_read_session(
         Flavor::MySql => mysql::init_read_session(conn, ceil_s).await,
         Flavor::Percona => percona::init_read_session(conn, ceil_s).await,
         Flavor::MariaDb => maria::init_read_session(conn, ceil_s).await,
+        // Paired with the refusal above: no session is prepared for a topology this flavor does
+        // not serve yet (PR G, ha plan §4).
+        Flavor::Postgres => Err(anyhow::anyhow!(
+            "PostgreSQL read endpoints are not supported yet (read-endpoint plan PR G)"
+        )),
     }
 }
 
@@ -394,6 +468,13 @@ impl Flavor {
             Flavor::MariaDb => maria::snapshot_position_is_watermark(),
             Flavor::MySql => mysql::snapshot_position_is_watermark(),
             Flavor::Percona => percona::snapshot_position_is_watermark(),
+            // `false` is the safe reading of this question for PostgreSQL: its consistent
+            // snapshot comes from the exported replication slot transaction (S3b), not from a
+            // position variable a waiter could trust, and the MySQL-family fences a `false`
+            // triggers are exactly what must never be trusted over a PostgreSQL snapshot. The
+            // engine refuses the PostgreSQL family before it asks (S1c `Reader::arm_of`, and the
+            // config below the lift), so this arm keeps the answer honest without inventing one.
+            Flavor::Postgres => false,
         }
     }
 
@@ -407,6 +488,11 @@ impl Flavor {
             Flavor::MariaDb => maria::caps(),
             Flavor::MySql => mysql::caps(),
             Flavor::Percona => percona::caps(),
+            // The family's own answers, stated in the flavor's copy-set module (the same shape as
+            // the three above: the module answers for the family, which keeps server names out of
+            // behaviour branches); S2e's preflight is what confirms or corrects them against the
+            // server at connect.
+            Flavor::Postgres => postgres::caps(),
         };
         // Never assumed from the flavor: a source has GTIDs only once the connect probe
         // (`crate::binlog::gtid_state`) reports the server runs with them, at which point the
@@ -424,6 +510,10 @@ impl Flavor {
         let (at, gtid) = match self {
             Flavor::MySql | Flavor::Percona => mysql::parse(text)?,
             Flavor::MariaDb => maria::parse(text)?,
+            // The LSN spelling with the optional `[g=…]` carried identity: the one way back from
+            // the text the metadata tables hold for a PostgreSQL source, refusing (not guessing)
+            // anything that is not an LSN — most loudly a `file:pos` written by another family.
+            Flavor::Postgres => postgres::cursor::parse(text)?,
         };
         Some(Cursor::from_position(self, &at).with_gtid(gtid))
     }
@@ -606,6 +696,12 @@ pub(crate) fn image_layouts(flavor: Flavor, version: &str) -> &'static [Skip] {
             &[Skip::None, Skip::NonVirtual, Skip::Base]
         }
         Flavor::MySql | Flavor::Percona | Flavor::MariaDb => &[Skip::None],
+        // The layouts are a binlog TABLE_MAP question, and this flavor sends no binlog: its row
+        // images arrive through `pgoutput` with the columns its `REPLICA IDENTITY` publishes
+        // (S2's decoder), so there is no layout a reconciliation could permit here — the base
+        // layout is the only one, which is also what nothing asks (S1c `Reader::arm_of` refuses
+        // the family before a `Tracker` runs against it).
+        Flavor::Postgres => &[Skip::None],
     }
 }
 
@@ -618,6 +714,10 @@ pub(crate) fn refused_layout(flavor: Flavor, version: &str) -> Option<Skip> {
     match flavor {
         Flavor::MariaDb if !measured_base_only(version) => Some(Skip::Base),
         Flavor::MySql | Flavor::Percona | Flavor::MariaDb => None,
+        // Nothing is a layout this flavor "can write but we are not measured to": the question
+        // is the binlog row-image layouts above, and a PostgreSQL stream has none (S1c refuses
+        // the family before the engine's image-refusal latch could see one).
+        Flavor::Postgres => None,
     }
 }
 
@@ -631,6 +731,12 @@ pub(crate) fn position_rule(flavor: Flavor, header: BinlogEventHeader) -> Step {
     match flavor {
         Flavor::MySql | Flavor::Percona => Step::Keep,
         Flavor::MariaDb => maria::position_rule(header),
+        // A `log_pos = 0` binlog event is a MySQL-family fact; this flavor's stream carries no
+        // binlog events for the `Tracker` to advance on (S1c `Reader::arm_of` refuses the
+        // family, so nothing calls this), and the trivial keep says nothing about a position a
+        // PostgreSQL cursor could ever take — an LSN advances by its own number, in
+        // `postgres::cursor::cursor_key`, never by a `log_pos` rule.
+        Flavor::Postgres => Step::Keep,
     }
 }
 

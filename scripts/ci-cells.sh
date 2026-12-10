@@ -161,6 +161,15 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 # sides from the map. (No apostrophe anywhere in these blocks: they sit inside a single-quoted
 # assignment, so one would end the string and break the script.)
 tests/pgsrc_slot.rs                      base lts pgsrc
+# the H1 cursor grammar (failover plan, #57): its three tests ask the SERVER what an LSN is and
+# how it orders (pg_lsn text and operators) and what the cluster identity is (pg_control_system,
+# current_database), so they are pgsrc legs of the step "cursor grammar live (pg17 + pg18 + pg19,
+# blocking)" of integration-pgsrc over the three pins the floor keeps, with the same
+# require-by-name gate as the smoke, the transport and the slot legs. A group cell has no
+# PostgreSQL source, so there each would only print a SKIP for the guard of #285 to turn red; as
+# legs of pgsrc they land in the --skip list of the cells. Rule 2 fails when the legs run where
+# this rule does not route, and rule 7 pins both sides from the map.
+tests/pgsrc_cursor.rs                    base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # tests/xa.rs (the XA rows bound, review R-01) holds one test whose subject is a PostgreSQL TARGET, so
@@ -183,6 +192,13 @@ src/pgsrc/*                              base pgsrc
 src/pgoutput*                            base pgsrc
 # replication: binlog, positions, GTIDs, fences (version-sensitive: every flavor)
 src/binlog*                              base groups chaos cluster soak pg
+# the PostgreSQL flavor of the copy set (H1, failover plan, #57): the LSN text, the numeric order
+# of Cursor and the capability answers of the family (src/source/postgres/). The rest of the line
+# repeats src/source/* below it, because rule_of takes the FIRST match and rules do not accumulate
+# (the tests/xa.rs pair two screens up): what an edit of these files must run is spelled out in
+# full -- pgsrc included, because the live proof of the grammar is the step "cursor grammar live"
+# of integration-pgsrc (rule 7 pins it), the same way the src/pgsrc/* line keeps its own live legs.
+src/source/postgres/*                    base groups chaos cluster soak pg pgsrc
 src/source/*                             base groups chaos cluster soak pg
 src/fence*                               base groups chaos cluster soak pg
 src/meta.rs                              base groups chaos2 cluster soak pg
@@ -300,6 +316,17 @@ src/lib.rs                               base lts
 # is the step "postgres source code", which names each of them again — rule 5 fails if the step stops
 # naming one, the same gate #482 built for the transport's two tests.
 #
+# H1 (#57, the failover plan) is the same shape a third time: the three tests of
+# tests/pgsrc_cursor.rs ask the server for the LSN text and order (pg_lsn output and operators)
+# and for the cluster identity (pg_control_system, current_database) that the copy-set Cursor
+# (src/source/postgres/cursor.rs) claims to spell and order correctly — facts about PostgreSQL's
+# output that only a server can answer for — so the binary is a pgsrc leg of the step "cursor
+# grammar live (pg17 + pg18 + pg19, blocking)", with the same require-by-name gate. The lib leg
+# `source::postgres::cursor::tests::` is the pure-code half of the same rules (numeric order, the
+# round trip, the carried identity, the refusals), named again by the step "postgres source code"
+# beside the slot ones; the drift test of pgsrc::slot::tests:: pins the copy-set grammar to the
+# slot module's, and the slot leg already names it.
+#
 # failover_source (PR #558), the four filters after binlog_stream: the purge scenario is its own
 # step of the integration job (ci.yml, one flavor at a time: a live dump pins the binlogs of a
 # MariaDB server while it purges), so the cells must not run it. The three topology filters are
@@ -373,6 +400,10 @@ pgsrc_transport     pgsrc_transport_streams_a_transaction_whole_with_beats_betwe
 pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
 pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
+pgsrc_cursor        pgsrc_cursor_lsn_text_is_the_servers_own_spelling  pgsrc
+pgsrc_cursor        pgsrc_cursor_orders_as_the_server_orders          pgsrc
+pgsrc_cursor        pgsrc_cursor_carried_identity_round_trips_the_servers_own_words  pgsrc
+lib                 source::postgres::cursor::tests::                     base pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster
@@ -703,7 +734,7 @@ explain() {
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\`: the nightly's and a manual run's, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) and the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
-  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
+  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
   echo "- e2e: the image (amd64 + arm64 smoke) and docker-compose.example.yml end to end; trivy"
   echo "- cluster: binlog_stream (named tests) on the async pair, Galera 11.4, PXC 8.4, GR 8.4"
@@ -958,6 +989,8 @@ tests/pgsrc_transport.rs pgsrc/full
 src/pgsrc/transport.rs   pgsrc/full
 tests/pgsrc_slot.rs      pgsrc/full
 src/pgsrc/slot.rs        pgsrc/full
+tests/pgsrc_cursor.rs    pgsrc/full
+src/source/postgres/cursor.rs pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
 PINS
@@ -1112,6 +1145,7 @@ src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg 
 src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E
 tests/soak.rs                             | base lts slow soak soak30                    | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 tests/pgsrc_slot.rs                       | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
+tests/pgsrc_cursor.rs                     | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 deploy/k8s/base/deployment.yaml           | base lts slow                                | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 Cargo.toml                                | full                                         | -
 scripts/ci-cells.sh                       | full                                         | -
