@@ -546,7 +546,7 @@ also why the job lives in `nightly.yml` and not in `ci.yml`: a job of `ci.yml` i
 some pull request can reach, and every one of those needs a `scope` output, a check name in
 `scripts/ci-cells.sh --jobs` and a slot in `ci ok`'s allowlist to keep honest about a job that must
 never block anything.
-`scripts/ci-cells.sh --self-test` **rule 11** (`scripts/ci-cells.sh:1149-1215`) is what keeps that
+`scripts/ci-cells.sh --self-test` **rule 11** (`scripts/ci-cells.sh:1179-1255`) is what keeps that
 shape: it fails when the job grows a `pull_request` trigger or a `needs`, loses
 `continue-on-error`, stops running `scripts/throughput-check.sh` with its args, builds in debug,
 changes its three legs, stops naming the engine it spawns, promises rounds it does not measure,
@@ -556,7 +556,7 @@ nightly toolchain to `ci.yml`'s. The two report scripts and `nightly.yml` itself
 pull request — widened to the comprehensive matrix a typo in a table would cost it, and narrowed to
 nothing the reporter's own `--self-test` would stop running. The suite's **correctness** gate is
 separate and stays a pull request's: the `c` shard of the integration cells runs
-`tests/bench_throughput.rs` for real (`scripts/ci-cells.sh:393-397`), so a nightly that goes quiet
+`tests/bench_throughput.rs` for real (`scripts/ci-cells.sh:418-430`), so a nightly that goes quiet
 cannot hide a broken throughput suite and a red nightly blocks nothing.
 
 What one leg does: boot its servers (`mysql97` on :33097, `mariadb123` on :33123, or `mysql97`

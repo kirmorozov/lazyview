@@ -238,11 +238,11 @@ servers' exact versions before measuring
 machine and its server build is an anecdote. The report script's own contract is tested
 by `--self-test` in `lint` ([`.github/workflows/ci.yml:1443-1452`](../.github/workflows/ci.yml)),
 and rule 11 of the path map pins the job to the script, the legs, the release build and
-the rounds it promises ([`scripts/ci-cells.sh:1149-1215`](../scripts/ci-cells.sh)).
+the rounds it promises ([`scripts/ci-cells.sh:1179-1255`](../scripts/ci-cells.sh)).
 
 The pull-request tier of the same suite is unchanged and stays a correctness gate: the
 integration cells run `tests/bench_throughput.rs` for real (its `c` shard,
-[`scripts/ci-cells.sh:393-397`](../scripts/ci-cells.sh)) and the shapes must converge —
+[`scripts/ci-cells.sh:418-430`](../scripts/ci-cells.sh)) and the shapes must converge —
 a quiet nightly cannot hide a broken throughput suite, and a red nightly blocks nothing.
 
 **Cite a rate the way the scale table cites its run**: the nightly's run id, the leg, the

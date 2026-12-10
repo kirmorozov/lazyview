@@ -42,7 +42,7 @@ before the work it describes landed. What measures the shipped engine is in the 
 real binary as its own process against seeded writers, takes every rate from the engine's own
 `/metrics` counters and checks each view against its oracle by the server after every window, and
 [`examples/throughput.rs`](../examples/throughput.rs) (since `c6df52b`, 2026-10-17) covers the two
-scenarios this section names, `spj_single` and `lookup_fanout`, with seven others
+scenarios this section names, `spj_single` and `lookup_fanout`, with six others
 (`--list`). Neither publishes a number by itself: the rates anyone may quote are the ones the
 nightly publishes, with their run id, in
 [performance](performance.md#throughput-the-nightly-report).
