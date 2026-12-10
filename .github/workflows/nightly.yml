@@ -14,10 +14,20 @@ name: nightly
 # PR #363 (its scripts/soak.sh smoke [flavor] is the same 30-minute smoke, run by hand). It has
 # since landed: scripts/soak.sh is on main, so the gate runs from the repo, not from a scratch dir.
 #
-# `scale` below is the ONE job this wrapper runs itself, the exception to "the jobs live in ci.yml":
-# it needs no server, no compose and no artifact of the called graph (an in-process report of the
-# dedup core, src/scale_check.rs), so putting it in ci.yml would only add a job there that every pull
-# request's run has to skip. Its own rule, its own script, its own advisory verdict.
+# Two jobs, and only two, this wrapper runs itself instead of leaving them to ci.yml:
+#   `scale` — the exception since #622: it needs no server, no compose and no artifact of the called
+#     graph (an in-process report of the dedup core, src/scale_check.rs), so putting it in ci.yml would
+#     only add a job there that every pull request's run has to skip.
+#   `throughput` — the nightly throughput table (tests/bench_throughput.rs per shape and flavor, since
+#     2026-12-09). It DOES boot servers, which is what makes it different from every other server job
+#     in the repo: it has no pull request tier at all (not a fast tier, not ci:full, not a path a diff
+#     can select — the owner's brief: schedule and a manual run only, never required, never on a pull
+#     request, a slower number never red). A job of ci.yml is a job some run of some pull request can
+#     reach, and every one of those has a `scope` output, a check name in scripts/ci-cells.sh --jobs
+#     and a slot in `ci ok`'s allowlist to keep honest about a job that must never block anything. Here
+#     the workflow's own `on:` is the gate: this file has no pull_request trigger, so no pull request
+#     can run it, and the rule needs no scope output to keep. Its own script, its own advisory verdict.
+# Both are advisory: `continue-on-error`, no `needs`, nothing requires them.
 on:
   schedule:
     - cron: "17 2 * * *"   # nightly, 02:17 UTC
@@ -25,6 +35,10 @@ on:
     inputs:
       scale_only:
         description: "Run only the dedup core scale report (in-process, no servers): how a branch proves that nightly check without running the soak graph"
+        type: boolean
+        default: false
+      throughput_only:
+        description: "Run only the nightly throughput table (release build, per shape, one LTS MySQL + one MariaDB LTS + the PostgreSQL target leg, advisory): how a branch proves that check without running the soak graph"
         type: boolean
         default: false
 
@@ -61,13 +75,17 @@ jobs:
     # scripts/ci-cells.sh), because the same sweep in debug costs minutes and proves nothing more.
     name: dedup core scale (per-unique-id, advisory)
     needs: []
+    # A `throughput_only` dispatch asked for the throughput table, not this sweep: without this gate it
+    # would pay a cold release build of the lib tests (~40 min of runner) on the way. scripts/ci-cells.sh
+    # --self-test rule 11 pins the gate.
+    if: ${{ inputs.throughput_only != true }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     # The cold release build of the lib tests is the whole cost (the shared cache below makes a
     # re-run of main cheap); the measured run itself is seconds at these n.
     timeout-minutes: 40
     env:
-      RUST_TOOLCHAIN: "1.100.0"   # the same pin ci.yml's env.RUST_TOOLCHAIN builds with
+      RUST_TOOLCHAIN: "1.100.1"   # the same pin ci.yml's env.RUST_TOOLCHAIN builds with (scripts/ci-cells.sh --self-test pins the two together: a scale report measured by another rustc than CI ships is not comparable to anything)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,12 +116,185 @@ jobs:
         if: ${{ !cancelled() }}
         run: scripts/scale-check.sh --summary "$GITHUB_STEP_SUMMARY" scale-core.log
 
+  throughput:
+    # The nightly throughput table (the owner's request of 2026-12-09: docs/performance.md can only
+    # publish a throughput number that a run produced). It runs tests/bench_throughput.rs in RELEASE,
+    # per view shape, on the three legs of the flavor families that answer "how fast is a view of this
+    # shape": one LTS MySQL (mysql97), one MariaDB LTS (mariadb123), and the PostgreSQL target leg
+    # (the same MySQL source with the views on pg19, the newest GA major — the pair the PR `pg` tier
+    # uses). Three rounds per shape (LAZYVIEW_TEST_BENCH_REPS); the median with its min..max spread is
+    # what the suite prints and what the summary publishes, beside the engine's own `/metrics` deltas,
+    # cpu cores and RSS. The harness starts the real `lazyview` binary as its own process and compares
+    # every view with its oracle by the server after every window, so a published rate is a rate the
+    # views were still exactly right at.
+    #
+    # ADVISORY in every sense (lv-super's brief): `continue-on-error`, no `needs`, no scope output, no
+    # check name in scripts/ci-cells.sh --jobs, and nothing reads it as a gate. `scripts/throughput-check.sh`
+    # holds NO rate threshold at all, so a slower number is never red; what it refuses with an `::error::`
+    # is a run that cannot be trusted — a shape missing from the table, no libtest result line, a
+    # skipped leg, a table whose round count no window line backs, a rate of zero. A noisy runner earns
+    # a `::warning::`, and the summary always records the runner type, the build sha and the PSI/IO of
+    # the machine the numbers came from, because a rate without its machine is an anecdote.
+    #
+    # Release, and its own cargo cache key: the debug tree belongs to ci.yml's `build-tests` (its
+    # `integration` cache, debug binaries), and a debug rate measures the harness, not the engine.
+    # 45 min covers a cold release build of the binary plus this one test target; the measured run is
+    # minutes (the same suite in debug took 2 min for 5 shapes x 5 rounds on a 4-core runner, and this
+    # is 3 rounds in release).
+    name: nightly throughput (advisory, ${{ matrix.name }})
+    needs: []
+    continue-on-error: true
+    # `scale_only` asks for the scale report alone; the schedule and an ordinary manual run get this.
+    if: ${{ inputs.scale_only != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mysql97
+            flavor: mysql97
+            port: 33097
+            services: mysql97
+            leg: source
+            test: bench_throughput_shapes
+            pg_dsn: ""
+          - name: mariadb123
+            flavor: mariadb123
+            port: 33123
+            services: mariadb123
+            leg: source
+            test: bench_throughput_shapes
+            pg_dsn: ""
+          - name: mysql97-pg19
+            flavor: mysql97
+            port: 33097
+            services: mysql97 pg19
+            leg: pg
+            test: bench_throughput_pg_target
+            pg_dsn: pg19=postgres://lv:lv@127.0.0.1:35437/lvtest
+    env:
+      RUST_TOOLCHAIN: "1.100.1"   # the same pin ci.yml's env.RUST_TOOLCHAIN builds with
+      COMPOSE_FILE: docker-compose.test.yml
+      SERVICES: ${{ matrix.services }}
+      # The engine the harness spawns (tests/common/engineproc.rs BIN_ENV): named explicitly, because
+      # a harness that quietly ran a stale binary would publish numbers for a build that does not exist.
+      LAZYVIEW_TEST_ENGINE_BIN: target/release/lazyview
+      LV_TEST_LOGS: tmp/out/ci-test-logs
+      LV_BENCH_JSON: tmp/out/ci-test-logs/bench-throughput-${{ matrix.name }}.json
+      # No LAZYVIEW_HEALTH_ADDR here on purpose: the harness binds the engine's health endpoint itself
+      # (tests/common/engineproc.rs sets it to `0.0.0.0:0` and reads the port back from the child's log,
+      # issue #431), and every rate this job publishes is a delta of that endpoint's `/metrics` counters.
+      # A job-level `off` would be overridden by the harness and would only read as if the source of the
+      # numbers were switched off.
+      # 3 rounds per shape: the median of these is the published number, and the script refuses a run
+      # that measured fewer than the job promises.
+      LAZYVIEW_TEST_BENCH_REPS: "3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Its own key, and a reader on a branch: ci.yml's `build-tests` writes the `integration`
+          # cache with DEBUG binaries, and this job needs the release tree. main is the only writer, so
+          # the three legs of one nightly share the cache from the second nightly onward.
+          key: throughput-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: pull the servers' images (one bounded retry)
+        # The same gate every server job of ci.yml runs before it boots anything (#489): a transient
+        # manifest EOF costs a retry here, not a lost night of numbers.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
+      - name: start the servers (in the background)
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --quiet-pull "${services[@]}"
+      - name: wait for the servers
+        run: |
+          read -ra services <<<"$SERVICES"
+          docker compose up -d --wait --wait-timeout 300 "${services[@]}"
+      - name: prove the servers are up before any measurement
+        # Never a rate from a server that did not start: a window against a dead source is not slow,
+        # it is nothing, and the suite would fail for a reason the table cannot report.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh $SERVICES
+      - name: server versions
+        # The exact build the rates belong to (the flavor name alone would not say which image it was).
+        run: |
+          for s in $SERVICES; do
+            case "$s" in
+              pg*) echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')" ;;
+              *) echo "$s: $(docker compose exec -T "$s" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')" ;;
+            esac
+          done
+      - name: build the release binary and the throughput suite
+        # The engine the harness spawns and the suite that drives it, both from this commit, in the
+        # same profile: a release binary beside a debug harness would report a rate of two halves.
+        timeout-minutes: 45
+        run: cargo build --locked --release --bins --test bench_throughput
+      - name: measure ${{ matrix.test }} (${{ matrix.name }}, 3 rounds per shape)
+        timeout-minutes: 35
+        env:
+          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
+          LAZYVIEW_TEST_PG_DSNS: ${{ matrix.pg_dsn }}
+          # Only meaningful on the target leg (tests/common/pg.rs); the source leg lists no target.
+          LAZYVIEW_TEST_REQUIRE_PG: ${{ matrix.leg == 'pg' && '1' || '0' }}
+          # A skip is not a measurement here: the leg runs in a job that has its subject.
+          LAZYVIEW_TEST_STRICT: bench_throughput
+          LAZYVIEW_TEST_BENCH_JSON: ${{ env.LV_BENCH_JSON }}
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          # --test-threads=1: the suite takes the same lock, and a rate is only a rate when nothing
+          # else on the runner was competing for the engine's cpus during its window.
+          cargo test --locked --release --test bench_throughput -- --exact --nocapture --test-threads=1 \
+            "${{ matrix.test }}" 2>&1 | tee "$LV_TEST_LOGS/throughput-${{ matrix.name }}.log"
+      - name: "publish the table (advisory: a slow number is never red)"
+        # !cancelled(): a failed measurement is exactly when the table, the runner context and the
+        # trust verdict matter most. The script is the one that decides what is publishable; an
+        # `::error::` from it makes THIS step red, and `continue-on-error` on the job keeps the run
+        # green — nothing a pull request waits on, and no budget on any rate.
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/throughput-check.sh \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --leg "${{ matrix.leg }}" \
+            --flavor "${{ matrix.flavor }}" \
+            --rounds 3 \
+            --json "${{ env.LV_BENCH_JSON }}" \
+            --title "Nightly throughput, ${{ matrix.name }} (${{ matrix.leg == 'pg' && 'PostgreSQL target' || 'views on the source' }} leg)" \
+            "$LV_TEST_LOGS/throughput-${{ matrix.name }}.log"
+      - name: upload the run (the JSON windows, the log, the engine logs)
+        # Always: the numbers ARE the artifact of an advisory job, a red one included (its JSON holds
+        # the rounds that did measure). tmp/out/test-logs/ is where the harness keeps the engine logs of
+        # a failed run (tests/common/mod.rs logs_root).
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: throughput-${{ matrix.name }}
+          path: |
+            tmp/out/ci-test-logs/
+            tmp/out/test-logs/
+          retention-days: 30
+          if-no-files-found: warn
+      - name: stop the servers
+        if: always()
+        run: docker compose down -v
+
   full:
     name: nightly (ci.yml)
-    # `scale_only` (on.workflow_dispatch.inputs): a branch proving the scale check above needs no soak
-    # graph, and the schedule always runs the full nightly. `inputs`, not `github.event.inputs`: the
-    # input is declared under on.workflow_dispatch, and on a schedule it is absent (null != true).
-    if: ${{ inputs.scale_only != true }}
+    # `scale_only` and `throughput_only` (on.workflow_dispatch.inputs): a branch proving one of the two
+    # advisory checks above needs no soak graph, and the schedule always runs the full nightly.
+    # `inputs`, not `github.event.inputs`: the inputs are declared under on.workflow_dispatch, and on a
+    # schedule they are absent (null != true).
+    if: ${{ inputs.scale_only != true && inputs.throughput_only != true }}
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
