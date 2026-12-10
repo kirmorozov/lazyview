@@ -7,10 +7,13 @@
 #   scripts/ci-cells.sh --select [PATH...]      the units the paths select (args, or one path per line on stdin)
 #   scripts/ci-cells.sh --cells UNIT...         the `integration` matrix (compact JSON) of those units
 #   scripts/ci-cells.sh --jobs UNIT...          the check names those units run on a ready pull request
-#   scripts/ci-cells.sh --names JOB...          ci.yml's `name:` of those job ids (for a check no unit
-#                                               set names on a PR: the manual run's 30-minute soak)
+#   scripts/ci-cells.sh --names JOB...          the workflow `name:` of those job ids, from ci.yml or
+#                                               soak.yml (for a check no unit set names on a PR)
 #   scripts/ci-cells.sh --soak30-names          the check names of the 30-minute smoke (its own matrix;
 #                                               NEVER one a pull request runs, so never from --jobs)
+#   scripts/ci-cells.sh --nightly-jobs          the job ids of soak.yml, the graph nightly.yml calls
+#                                               (soak-smoke and the two advisory legs, #327): the jobs the
+#                                               map knows that are not in ci.yml
 #   scripts/ci-cells.sh --required BASE HEAD    the blocking check names a ready PR with that diff must pass
 #   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT and
 #                                               LABELS in the environment and the PR's files on stdin
@@ -38,8 +41,10 @@
 #   chaos2  the chaos binary on mysql84 and mariadb1011 (one cell per family)
 #   chaos   the chaos binary on every blocking flavor (12 cells)
 #   soak    the bounded 5-minute soak, mysql84 and mariadb1011 (the only soak a pull request runs)
-#   soak30  the 30-minute soak smoke, mysql84 and mariadb1011: NEVER a pull request's job, it is the
-#           nightly's and a manual run's (self_test rule 6)
+#   soak30  the 30-minute soak smoke, mysql84 and mariadb1011: NEVER a pull request's job and not a
+#           job of ci.yml at all -- since #327 it is `.github/workflows/soak.yml`'s `soak-smoke`, the
+#           graph nightly.yml calls (self_test rule 6 keeps it off every pull request and keeps the
+#           names coming from that file)
 #   pg      the PostgreSQL target on its newest GA major (pg19)
 #   pgall   the PostgreSQL target on every major + its chaos scenarios + every MySQL-family source x pg16
 #   pgsrc   the PostgreSQL source: pg17 + pg18 + pg19, the majors the owner's source floor keeps
@@ -53,11 +58,14 @@
 # Events: a DRAFT pull request runs base (or none) UNLESS it is labelled `ci:full`, which runs the full
 # set on EVERY pull_request event, draft included (lv-super 2026-12-03: the author gets the full proof
 # from the PR's own run, with no separate workflow_dispatch for the same commit); a READY one runs what
-# its paths select; a push to main or v* and workflow_dispatch run full (a push without the 30-minute
-# soak: the nightly runs that on main); the nightly (schedule) runs soak30 only. No pull request runs
-# soak30, not ci:full and not a diff of the soak's own files: the 30-minute smoke is the nightly's on
-# main and a manual run's for a branch (that is what main's `soak-smoke` if said before this map, and
-# rule 6 of the self-test keeps it). #449's first ready run 46774329279 broke this: a CI-only diff
+# its paths select; a push to main or v* and workflow_dispatch run full. No run of THIS script's file
+# (.github/workflows/ci.yml) runs the 30-minute soak any more: #327 moved `soak-smoke` and the two
+# advisory cluster legs to .github/workflows/soak.yml, the graph nightly.yml calls on the schedule, so
+# `soak30` is false for every event of ci.yml and a branch proves the smoke with
+# `gh workflow run nightly.yml --ref <branch> -f long_soak=true` (the wrapper forwards that box to
+# soak.yml, whose own dispatch needs the file on the default branch). No pull request runs soak30, not ci:full and not a diff of
+# the soak's own files (that is what main's `soak-smoke` if said before this map, and rule 6 of the
+# self-test keeps it). #449's first ready run 46774329279 broke this: a CI-only diff
 # selects `full`, `full` read as "soak30 too", and the 30-minute soak's own 3600s cap turned the PR red.
 # A DRAFT pull request labelled `ci:selected` (or a workflow_dispatch with `selected=true`) runs the
 # PATH-SELECTED required set -- the units a ready pull request of the same diff runs -- on the draft,
@@ -558,12 +566,25 @@ cells_json() { # units...
     + (if $supoff then [chaos("supervisor-off"; $sup; false) + {supervisor:"off"}] else [] end)'
 }
 
-# the `name:` of a ci.yml job (plain names; the matrix jobs are rendered below). The awks read to the
+# the `name:` of a job (plain names; the matrix jobs are rendered below). The awks read to the
 # end: an early exit would SIGPIPE `git show` and fail the pipeline under pipefail.
 CI_YML=.github/workflows/ci.yml
-ci_text() { if [ -n "${CI_REF:-}" ]; then git show "$CI_REF:$CI_YML"; else cat "$CI_YML"; fi; }
+# #327: the nightly's jobs -- `soak-smoke`, `gr84-mp`, `galera114-rsu` -- live in soak.yml, the graph
+# nightly.yml calls, because a called reusable workflow's WHOLE graph is checked against the caller's
+# permission ceiling, and ci.yml's graph carries the publishing `image`/`release` jobs. The map here
+# is still the one definition of what CI runs, so the name and invocation readers cover BOTH files: a
+# check name of the nightly's smoke is as much this map's as a check name of `integration`.
+SOAK_YML=.github/workflows/soak.yml
+NIGHTLY_JOBS=" soak-smoke gr84-mp galera114-rsu "   # job ids that live in $SOAK_YML, not in $CI_YML
+yml_text() { local f=$1; if [ -n "${CI_REF:-}" ]; then git show "$CI_REF:$f"; else cat "$f"; fi; }
+ci_text() { yml_text "$CI_YML"; }
+# soak.yml at CI_REF may not exist yet (--required asks a branch that predates #327): an empty answer is
+# the truth there -- that ref has no nightly jobs -- and `--required` still prints ci.yml's checks.
+soak_text() { if [ -n "${CI_REF:-}" ]; then git show "$CI_REF:$SOAK_YML" 2>/dev/null || true; else cat "$SOAK_YML"; fi; }
+jobs_text() { ci_text; soak_text; }
+yml_of_job() { case $NIGHTLY_JOBS in *" $1 "*) echo "$SOAK_YML";; *) echo "$CI_YML";; esac; }
 job_name() {
-  ci_text | awk -v id="$1" '
+  jobs_text | awk -v id="$1" '
     done { next }
     $0 ~ "^  " id ":[[:space:]]*$" { inj = 1; next }
     inj && /^  [^ #]/ { done = 1; next }
@@ -571,9 +592,9 @@ job_name() {
 }
 features_of() { ci_text | awk '!done && /^    name: optional features/ { f = 1 } !done && f && /features: \[/ { sub(/.*features: \[/, ""); sub(/\].*/, ""); gsub(/,/, " "); print; done = 1 }'; }
 
-# The check names of the 30-minute soak. Only a manual run (or the nightly) gets it, so it is never a
-# line of `jobs_of` (its rule 6 fails a pull request that runs it) -- scripts/ci-cover.sh asks for it by
-# name when it builds a MANUAL run's proof set.
+# The check names of the 30-minute smoke (soak.yml's `soak-smoke`, #327). No run of ci.yml gets it, so
+# it is never a line of `jobs_of` (its rule 6 fails a pull request that runs it) -- scripts/ci-cover.sh
+# and `--explain` ask for it by name, and rule 4 pins the names against the matrix in soak.yml.
 soak30_names() { for f in $SOAK_FLAVORS; do echo "soak smoke ($f)"; done; }
 
 jobs_of() { # units... -> check names, one per line (advisory ones included, marked by their name)
@@ -643,6 +664,10 @@ skips() { # the filters of the cells' suites that another job runs
 
 # ---- the scope job ------------------------------------------------------------------------------------
 scope() {
+  # `soak30` is the ONE key this function can never turn on, and self_test rule 6 pins it for every
+  # event: the 30-minute smoke is `.github/workflows/soak.yml`'s `soak-smoke` job (#327), a job of no
+  # run of ci.yml. It stays an output because the run's own summary says, in every run, that the smoke
+  # is not part of it and where it lives.
   local ev=${EVENT:-} draft=${DRAFT:-false} labels=${LABELS:-[]} u files code=true heavy=true full=false soak30=false
   # `selected` is true when this run is asked to prove the PATH-SELECTED required set -- the set a ready
   # pull request runs -- rather than the cheap draft base set or the comprehensive ci:full set. Two ways
@@ -654,9 +679,9 @@ scope() {
   case $ev in
     pull_request)
       # soak30 stays false for EVERY pull request: ci:full, ci:selected, an unknown path and a diff of
-      # the soak's own files included. The 30-minute smoke is the nightly's (schedule, workflow_call) and
-      # a manual run's, which is how a branch proves it before merge (`gh workflow run ci.yml --ref
-      # <branch>`). main's `soak-smoke` if never named pull_request, so a PR that ran it was this map
+      # the soak's own files included. The 30-minute smoke is soak.yml's nightly job; a branch proves it
+      # through nightly.yml's `long_soak` box. ci.yml's old `soak-smoke` if never named
+      # pull_request, so a PR that ran it was this map
       # inventing a check main does not have -- and that check's own 3600s cap turned #449's first
       # ready run 46774329279 red on a diff of CI files only. self_test rule 6 keeps it false.
       files=$(cat)
@@ -674,20 +699,21 @@ scope() {
         u=full
       else u=$(select_units <<<"$files"); fi
       ;;
-    push) u=full;;                                   # main and v*: the full set; the nightly adds the 30-minute soak
+    push) u=full;;                                   # main and v*: the full set; the smoke is soak.yml's nightly job
     workflow_dispatch)
       # `selected=true` proves the path-selected set of the PR named by the dispatch, exactly as a ready
       # pull request would -- NOT the comprehensive set, and never the 30-minute soak (rule 6): that is
       # how the lander proves a head as a draft (ci-selected-label.yml dispatches it), so marking the PR
-      # ready is covered and costs ~1-2 min. A plain manual dispatch (no `selected`) is unchanged: the
-      # full set plus the 30-minute soak, the way a branch with no pull request proves itself.
+      # ready is covered and costs ~1-2 min. A plain manual dispatch (no `selected`) is the full set of
+      # THIS file: a branch with no pull request proves the 30-minute smoke and the two advisory cluster
+      # legs through nightly.yml's `long_soak` box (#327), not from here.
       if [ "${SELECTED:-false}" = true ]; then
         selected=true; files=$(cat)
         if [ -z "$files" ]; then
-          echo "::warning title=run scope::a selected dispatch with no PR file list falls back to the full set plus the soak" >&2
-          u=full; soak30=true
+          echo "::warning title=run scope::a selected dispatch with no PR file list falls back to the full set" >&2
+          u=full
         else u=$(select_units <<<"$files"); fi
-      else u=full; soak30=true; fi
+      else u=full; fi
       ;;
     *) die "--scope: EVENT '$ev' is not pull_request, push or workflow_dispatch";;
   esac
@@ -697,8 +723,9 @@ scope() {
   # included (lv-super, 2026-12-03): the author gets the full proof from the PR's own run, with no
   # separate `gh workflow run` and no second run on the same sha. Before it the draft flag won: the
   # label cleared nothing heavy, so a draft with the label ran lint, helm, unit tests, deny and
-  # features only -- and the author dispatched a full run for the same commit. The 30-minute soak
-  # stays a manual run's (rule 6): `soak30` is set for a workflow_dispatch alone.
+  # features only -- and the author dispatched a full run for the same commit. The 30-minute soak is no
+  # part of any of these runs (rule 6): it is soak.yml's `soak-smoke`, so `soak30` is false for every
+  # event, the manual one included.
   # `ci:selected` (or a selected dispatch) is the same shape on the LIGHTER tier: it keeps the heavy
   # set a draft would otherwise drop, but it runs the PATH-SELECTED cells, not the comprehensive set,
   # and it is never the 30-minute soak. A draft whose run is `selected` keeps its cells; an ordinary
@@ -708,12 +735,12 @@ scope() {
   if [ "$heavy" = true ]; then
     cells=$(cells_json $u)
     if has "$u" pgall; then pg=full; elif has "$u" pg; then pg=fast; fi
-  else soak30=false
   fi
   b() { [ "$heavy" = true ] && has "$u" "$1" && echo true || echo false; }
   echo "units=$u"; echo "code=$code"; echo "heavy=$heavy"; echo "full=$full"; echo "cells=$cells"
   echo "pg=$pg"; echo "multi=$(b multi)"; echo "pgsrc=$(b pgsrc)"; echo "e2e=$(b e2e)"
-  echo "soak=$(b soak)"; echo "soak30=$soak30"; echo "cluster=$(b cluster)"
+  echo "soak=$(b soak)"; echo "soak30=$soak30"   # soak30 is rule 6's pinned false: soak.yml's smoke is no job of this file (#327)
+  echo "cluster=$(b cluster)"
 }
 
 # ---- explain ------------------------------------------------------------------------------------------
@@ -734,9 +761,9 @@ explain() {
   echo "- pull_request, ready: base + the units its paths select (the map below); an unknown path selects full."
   echo "- pull_request labelled ci:full: the full set, WITHOUT the 30-minute soak (no pull request runs it: rule 6 of the self-test)."
   echo "- pull_request labelled ci:selected: the PATH-SELECTED required set (a ready pull request's set) on the DRAFT, WITHOUT the 30-minute soak — the lander's way to prove the head before readying so ready reuses it."
-  echo "- workflow_dispatch: the full set WITH the 30-minute soak: this is how a branch proves the smoke before merge. With the \`selected\` input (ci-selected-label.yml): the PR's path-selected set on the branch head, no soak — the draft proof."
-  echo "- push to main or v*: full without the 30-minute soak."
-  echo "- schedule (nightly.yml on main): the 30-minute soak only (soak30), plus the advisory cluster legs."
+  echo "- workflow_dispatch: the full set of ci.yml, WITHOUT the 30-minute soak (#327): a branch proves the smoke and the two advisory cluster legs with \`gh workflow run nightly.yml --ref <branch> -f long_soak=true\` (the wrapper forwards that box to soak.yml, whose own \`long_soak\` box runs the legs once the file is on the default branch). With the \`selected\` input (ci-selected-label.yml): the PR's path-selected set on the branch head, no soak — the draft proof."
+  echo "- push to main or v*: the full set, without the soak."
+  echo "- schedule (nightly.yml on main): NOT this file at all. nightly.yml calls .github/workflows/soak.yml — its \`soak-smoke\` (the 30-minute smoke on $SOAK_FLAVORS) plus the two advisory cluster legs (#327: the nightly used to call ci.yml, which forced its token ceiling to grant the publish scopes ci.yml's image/release jobs ask for)."
   echo
   echo "## Units: check names, test binaries, flavors"
   echo "- none: $(jobs_of none | paste -sd, - | sed 's/,/, /g')"
@@ -746,14 +773,14 @@ explain() {
   echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + the chaos binary"
   echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
-  echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs"
-  echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\`: the nightly's and a manual run's, never a pull request's (rule 6)"
+  echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
+  echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) and the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
   echo "- e2e: the image (amd64 + arm64 smoke) and docker-compose.example.yml end to end; trivy"
-  echo "- cluster: binlog_stream (named tests) on the async pair, Galera 11.4, PXC 8.4, GR 8.4"
+  echo "- cluster: binlog_stream (named tests) on the async pair, Galera 11.4, PXC 8.4, GR 8.4 (the two advisory legs gr84-mp and galera114-rsu are the nightly's, in soak.yml, and no PR runs them)"
   echo "- full: all of the above + the advisory group $(echo "$ADV" | sed "$strip") (cells and chaos, continue-on-error)"
   echo
   echo "## Where every test runs (the legs)"
@@ -770,7 +797,7 @@ required() { # base head -> blocking check names of a ready, unlabelled PR
   CI_REF=$2 jobs_of $u | grep -v ', advisory)$' | sort -u
 }
 
-# Every run of a test binary in ci.yml: "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one line
+# Every run of a test binary in the two workflow files (ci.yml and soak.yml): "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one line
 # per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...` command
 # (continuation lines joined; names held in shell variables, like the cells' own shard list, are not
 # read: the cells are checked through --binaries and --skips instead).
@@ -800,12 +827,13 @@ invocations() {
         if (tok ~ /^-/) continue
         filt = filt (filt == "" ? "" : " ") tok }
       for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\n", id, bins[k], exact, filt, skip }
+    FNR == 1 { j = 0; id = ""; cont = 0 }        # each file starts outside jobs:
     /^jobs:/ { j = 1; next }
     j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
     { line = (cont ? line " " : "") $0
       if (line ~ /\\$/) { sub(/\\$/, "", line); cont = 1; next }
       cont = 0; flush(line) }
-  ' "$CI_YML"
+  ' "$CI_YML" "$SOAK_YML"
 }
 
 # ---- the self-test ------------------------------------------------------------------------------------
@@ -836,13 +864,13 @@ self_test() {
       [ "$hit" = true ] || err "tests/$s.rs runs in [$lu] (its legs) but its own rule selects [$own]: a change to the suite would not run it there"
     done < <( { legs | awk -v b="$s" '$1 == b && $2 != "*" && $3 != "none" && $3 != "child" { $1 = ""; $2 = ""; sub(/^  /, ""); print }'; star_units "$s"; } )
   done
-  # 3. ci.yml runs exactly the binaries the legs say, in the jobs of their units
+  # 3. the two workflow files run exactly the binaries the legs say, in the jobs of their units
   local inv; inv=$(invocations | awk -F'\t' '{ print $1, $2 }' | sort -u)
   while read -r j b; do
     local ok=false
     while read -r u; do for x in $u; do case " $(unit_job_ids "$x") " in *" $j "*) ok=true;; esac; done
     done < <(legs | awk -v b="$b" '$1 == b && $2 != "*" { $1 = ""; $2 = ""; print }'; star_units "$b")
-    [ "$ok" = true ] || err "ci.yml job '$j' runs binary '$b', but no leg of '$b' names a unit of that job: add it to LEGS (and the suite's path rule)"
+    [ "$ok" = true ] || err "the workflow job '$j' runs binary '$b', but no leg of '$b' names a unit of that job: add it to LEGS (and the suite's path rule)"
   done <<<"$inv"
   while read -r b t u; do
     for x in $u; do
@@ -850,7 +878,7 @@ self_test() {
       case $x in cells) case " $(cell_suites) " in *" $b "*) ;; *) err "the leg '$b $t' says the cells run it, but no shard runs '$b'";; esac; continue;; esac
       local found=false
       for j in $(unit_job_ids "$x"); do grep -qx "$j $b" <<<"$inv" && found=true; done
-      [ "$found" = true ] || err "the leg '$b $t' names unit '$x', but none of its jobs ($(unit_job_ids "$x")) runs '$b' in ci.yml"
+      [ "$found" = true ] || err "the leg '$b $t' names unit '$x', but none of its jobs ($(unit_job_ids "$x")) runs '$b' in ci.yml or soak.yml"
     done
   done < <(legs)
   # 3b. a repo file a test reads (a "/<dir>/..." path literal under tests/) routes to the cells, so a
@@ -859,19 +887,20 @@ self_test() {
     r=$(rule_of "$p")
     case " ${r#* } " in *" lts "*|*" groups "*|*" full "*) ;; *) err "a test reads $p, but its rule (${r:-none: full}) selects no integration cell";; esac
   done < <(grep -rhoE '"/(deploy|docker|scripts|examples|docs|src|\.github)/[^" ]+"' tests | tr -d '"' | sed 's|^/||' | sort -u)
-  # 4. the names --required prints are ci.yml's: every job id named here exists, the matrix templates match
-  for j in scope lint helm unit deny nodefault build-tests ci-ok integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84; do
-    [ -n "$(job_name "$j")" ] || err "ci.yml has no job '$j' with a name: (--required would print an empty name)"
+  # 4. the names --required prints are the workflows': every job id named here exists (the nightly's
+  #    three in soak.yml, #327), the matrix templates match
+  for j in scope lint helm unit deny nodefault build-tests ci-ok integration-multi integration-pg integration-pg-multi integration-pgsrc e2e scan-image failover-async galera114 pxc84 gr84 soak-pr soak-smoke gr84-mp galera114-rsu; do
+    [ -n "$(job_name "$j")" ] || err "$(yml_of_job "$j") has no job '$j' with a name: (--required would print an empty name)"
   done
   local want
   for want in "integration:integration (\${{ matrix.group }} group, shard \${{ matrix.shard }}\${{ matrix.supervisor && format(', supervisor {0}', matrix.supervisor) || '' }}\${{ matrix.advisory && ', advisory' || '' }})" \
               "features:optional features (\${{ matrix.features }})" \
               "soak-pr:soak smoke (\${{ matrix.flavor }}, bounded 5 min)" "soak-smoke:soak smoke (\${{ matrix.flavor }})"; do
-    [ "$(job_name "${want%%:*}")" = "${want#*:}" ] || err "ci.yml's ${want%%:*} name is '$(job_name "${want%%:*}")', --jobs renders '${want#*:}'"
+    [ "$(job_name "${want%%:*}")" = "${want#*:}" ] || err "$(yml_of_job "${want%%:*}")'s ${want%%:*} name is '$(job_name "${want%%:*}")', --jobs renders '${want#*:}'"
   done
   for j in soak-pr soak-smoke; do
-    local fl; fl=$(awk -v id="$j" '$0 ~ "^  " id ":" { f = 1; next } f && /^  [^ #]/ { exit } f && /- flavor:/ { printf "%s ", $3 }' "$CI_YML")
-    [ "$fl" = "$SOAK_FLAVORS " ] || err "ci.yml's $j matrix flavors are '$fl', SOAK_FLAVORS is '$SOAK_FLAVORS'"
+    local fl; fl=$(awk -v id="$j" '$0 ~ "^  " id ":" { f = 1; next } f && /^  [^ #]/ { exit } f && /- flavor:/ { printf "%s ", $3 }' "$(yml_of_job "$j")")
+    [ "$fl" = "$SOAK_FLAVORS " ] || err "$(yml_of_job "$j")'s $j matrix flavors are '$fl', SOAK_FLAVORS is '$SOAK_FLAVORS'"
   done
   [ -n "$(features_of)" ] || err "no features: [..] matrix in ci.yml's features job"
   # 5. with the build: every test of every binary belongs to a leg, and a job of that leg really runs
@@ -917,11 +946,13 @@ self_test() {
     ' <(legs) <(printf '%s\n' "$units_jobs") <(invocations) <(printf '%s\n' "$tests"))
     while read -r line; do [ -n "$line" ] && err "$line"; done <<<"$out"
   fi
-  # 6. a pull request never runs a long soak. soak_smoke_30m (30 min) and soak_long (the local release
-  #    gate, scripts/soak.sh long, #424) are not the cells' and not a PR's: shard d's catch-all DOES run
-  #    the soak binary (its `*` leg is `cells`), so the two must stay in the cells' --skip list; no leg
-  #    may hand them to the cells; no unit set a PR can select may name the 30-minute job; the scope job
-  #    may not turn it on for a pull request; and ci.yml's own `if` may not name the event. #449's first
+  # 6. no run of ci.yml runs a long soak. soak_smoke_30m (30 min) and soak_long (the local release
+  #    gate, scripts/soak.sh long, #424) are not the cells' and not a pull request's: shard d's catch-all
+  #    DOES run the soak binary (its `*` leg is `cells`), so the two must stay in the cells' --skip list;
+  #    no leg may hand them to the cells; no unit set a run can select may name the 30-minute job; the
+  #    scope job may not turn it on for ANY event of ci.yml (#327 moved the job to soak.yml, so a
+  #    `soak30=true` here would select nothing at all); and soak.yml's own `if` may not name
+  #    pull_request. #449's first
   #    ready run 46774329279 had all of this open: a CI-only diff selected `full`, `full` read as
   #    "soak30 too", and the soak's own 3600s cap (`soak smoke (mariadb1011)`) turned the PR red.
   case " $(cell_suites) " in
@@ -939,26 +970,33 @@ self_test() {
   while read -r us; do
     [ -n "$us" ] || continue
     local long; long=$(jobs_of $us | grep -E '^soak smoke \(' | grep -v 'bounded 5 min' | paste -sd, - || true)
-    [ -z "$long" ] || err "the unit set [$us], which a pull request can select, gives that run the 30-minute soak ($long): soak30 is the nightly's and a manual run's, never a PR's"
+    [ -z "$long" ] || err "the unit set [$us], which a run can select, gives that run the 30-minute soak ($long): soak-smoke is soak.yml's nightly job, never a ci.yml check"
   done < <( { rules | awk '{ $1 = ""; sub(/^ /, ""); print }'; echo full; echo soak30; } | sort -u)
-  local sc files draft lab
-  for draft in false true; do
-    for lab in '[]' '["ci:full"]' '["ci:selected"]'; do
-      for files in $'tests/soak.rs\ntests/common/soakcheck.rs\n.github/workflows/ci.yml\nsrc/engine.rs' ''; do
-        sc=$(EVENT=pull_request DRAFT=$draft LABELS=$lab scope <<<"$files" 2>/dev/null) \
-          || die "--scope failed inside the self-test"
-        grep -qx 'soak30=false' <<<"$sc" \
-          || err "scope gave a pull request the 30-minute soak (draft=$draft labels=$lab files='$(tr '\n' ' ' <<<"$files")'): $(grep -E '^soak30=' <<<"$sc" || true)"
+  local sc ev files draft lab
+  for ev in pull_request push workflow_dispatch; do
+    for draft in false true; do
+      for lab in '[]' '["ci:full"]' '["ci:selected"]'; do
+        for files in $'tests/soak.rs\ntests/common/soakcheck.rs\n.github/workflows/ci.yml\nsrc/engine.rs' ''; do
+          sc=$(EVENT=$ev DRAFT=$draft LABELS=$lab scope <<<"$files" 2>/dev/null) \
+            || die "--scope failed inside the self-test"
+          grep -qx 'soak30=false' <<<"$sc" \
+            || err "scope gave the 30-minute soak to a $ev run (draft=$draft labels=$lab files='$(tr '\n' ' ' <<<"$files")'): $(grep -E '^soak30=' <<<"$sc" || true) — soak-smoke is soak.yml's job, no run of ci.yml has it (#327)"
+        done
       done
     done
+  done
+  for j in $NIGHTLY_JOBS; do
+    if grep -q "^  $j:[[:space:]]*$" "$CI_YML"; then
+      err "ci.yml has a '$j' job again: the nightly's jobs are soak.yml's (#327), so the map would read them from the wrong file"
+    fi
   done
   local sm_if; sm_if=$(awk '
     !done && /^  soak-smoke:[[:space:]]*$/ { f = 1; next }
     f && /^  [^ #]/ { done = 1; next }
-    f && !done && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; done = 1 }' "$CI_YML")
-  [ -n "$sm_if" ] || err "ci.yml's soak-smoke job has no if: the self-test cannot read which events run it"
-  case $sm_if in *pull_request*) err "ci.yml's soak-smoke if names pull_request ($sm_if): the 30-minute smoke is the nightly's and a manual run's";; esac
-  case $sm_if in *schedule*workflow_call*) ;; *) err "ci.yml's soak-smoke if must keep the nightly, schedule and workflow_call: '$sm_if'";; esac
+    f && !done && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; done = 1 }' "$SOAK_YML")
+  [ -n "$sm_if" ] || err "soak.yml's soak-smoke job has no if: the self-test cannot read which events run it"
+  case $sm_if in *pull_request*) err "soak.yml's soak-smoke if names pull_request ($sm_if): the 30-minute smoke is the nightly's";; esac
+  case $sm_if in *schedule*workflow_call*) ;; *) err "soak.yml's soak-smoke if must keep the nightly, schedule and workflow_call: '$sm_if'";; esac
   # 7. the routes lv-super ruled on after the #449 guard PASS (ruling 2026-12-02): the shared dedup
   #    core (src/dedup/*) and the key-buffer sets (src/intset.rs) run under EVERY view on EVERY
   #    flavor, so a change to them must select at least the latest-LTS cells of every family AND the
@@ -1065,21 +1103,23 @@ PINS
     || die "--scope failed inside the self-test (a selected workflow_dispatch)"
   { grep -qx 'heavy=true' <<<"$sc" && grep -qx 'soak30=false' <<<"$sc" && grep -qx 'full=false' <<<"$sc"; } \
     || err "a selected workflow_dispatch did not get the path-selected set without the 30-minute soak: it is the lander's draft proof, not the comprehensive manual run"
-  # a plain workflow_dispatch (no selected) is unchanged: the full set plus the 30-minute soak
+  # a plain workflow_dispatch (no selected) is the full set of ci.yml — and no longer the 30-minute
+  # soak: since #327 that smoke is soak.yml's job, so a manual run of THIS file has no manual-only
+  # check left (scripts/ci-cover.sh's rule for it, and its self-test's case, read this same fact).
   sc=$(EVENT=workflow_dispatch scope <<<'' 2>/dev/null) \
     || die "--scope failed inside the self-test (a plain workflow_dispatch)"
-  { grep -qx 'full=true' <<<"$sc" && grep -qx 'soak30=true' <<<"$sc"; } \
-    || err "a plain workflow_dispatch lost the comprehensive set or the 30-minute soak (only the selected input changes it)"
-  # 9. --names and --soak30-names: scripts/ci-cover.sh builds a MANUAL run's proof set from them, so the
-  #    ids it asks for must exist and the 30-minute names must be ci.yml's own soak-smoke names -- and
-  #    must never be a line of any --jobs set, which is what makes a pull request unable to cover a
-  #    manual run (rule 6). A typo here would make every manual run un-coverable, silently.
+  { grep -qx 'full=true' <<<"$sc" && grep -qx 'soak30=false' <<<"$sc"; } \
+    || err "a plain workflow_dispatch lost the comprehensive set, or claimed the 30-minute soak: soak-smoke is soak.yml's job now (#327), so no run of ci.yml can have it (only the selected input changes the tier)"
+  # 9. --names and --soak30-names: the check names a run of either file reports must come from the map,
+  #    so the ids asked for must exist in ci.yml or soak.yml, the 30-minute names must be soak.yml's own
+  #    soak-smoke names -- and they must never be a line of any --jobs set, which is what keeps a pull
+  #    request's run from claiming the nightly's check. A typo here would silently un-name a check.
   local n
-  for n in gr84-mp galera114-rsu scope lint unit ci-ok; do
-    [ -n "$(job_name "$n")" ] || err "--names $n prints nothing: ci.yml has no named job '$n' (scripts/ci-cover.sh asks for it by name)"
+  for n in gr84-mp galera114-rsu soak-smoke scope lint unit ci-ok; do
+    [ -n "$(job_name "$n")" ] || err "--names $n prints nothing: $(yml_of_job "$n") has no named job '$n'"
   done
   local s30; s30=$(soak30_names)
-  [ -n "$s30" ] || err "--soak30-names prints nothing: ci-cover could not require the 30-minute smoke of a manual run"
+  [ -n "$s30" ] || err "--soak30-names prints nothing: nothing could name the nightly's 30-minute smoke"
   [ "$(wc -l <<<"$s30")" = "$(wc -w <<<"$SOAK_FLAVORS")" ] \
     || err "--soak30-names prints $(wc -l <<<"$s30") lines for $(wc -w <<<"$SOAK_FLAVORS") flavors ($SOAK_FLAVORS)"
   local full_jobs; full_jobs=$(jobs_of full)   # rules 9 and 10 both read it (each --jobs call re-reads ci.yml)
@@ -1228,7 +1268,8 @@ src/totally_new_module.rs                 | full                                
     || err "the nightly throughput job needs another job: an advisory report is judged on nothing (the same shape as the scale job)"
   tp_if=$(awk '/^  throughput:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }' "$nl" 2>/dev/null)
   case $tp_if in *pull_request*) err "the nightly throughput job's if names pull_request ($tp_if): no pull request runs it";; esac
-  # The three jobs are the whole nightly, and each manual `*_only` input gates the OTHER two: a branch that
+  # The three jobs are the whole nightly (the two reports here and the `soak` call of soak.yml, #327),
+  # and each manual `*_only` input gates the OTHER two: a branch that
   # proves one report must not pay the runner minutes of the other two (a cold release build of the lib
   # tests is ~40 min of it). A dropped gate is not wrong, it is just a nightly that costs three times what
   # it was asked for, so nothing but this pin would ever notice.
@@ -1236,7 +1277,7 @@ src/totally_new_module.rs                 | full                                
   local jb j want_if block
   for jb in 'scale:inputs.throughput_only != true' \
             'throughput:inputs.scale_only != true' \
-            'full:inputs.scale_only != true && inputs.throughput_only != true'; do
+            'soak:inputs.scale_only != true && inputs.throughput_only != true'; do
     j=${jb%%:*}; want_if=${jb#*:}
     block=$(job_block "$j")
     [ -n "$block" ] || { err "$nl has no $j job: rule 11 cannot check what a manual run of one report skips"; continue; }
@@ -1264,15 +1305,28 @@ src/totally_new_module.rs                 | full                                
   bu=$(select_units tests/bench_throughput.rs)
   case " $bu " in *" full "*|*" groups "*|*" lts "*) ;; *) err "tests/bench_throughput.rs selects [$bu], which runs no integration cell: the nightly report is advisory, and the pull request's correctness gate for this suite is the cell that runs it for real";; esac
   # one rustc per measurement: nightly.yml's own pins are ci.yml's (the scale job drifted to 1.100.0
-  # beside ci.yml's 1.100.1 once, and a report measured by another compiler is not comparable).
+  # beside ci.yml's 1.100.1 once, and a report measured by another compiler is not comparable). soak.yml
+  # is read too since #327: its `soak-smoke` builds the engine the 30-minute smoke runs against, so a
+  # drift there would mean the nightly's soak was proven by a compiler CI does not ship.
   local ci_tc nl_tc
   ci_tc=$(grep -m1 -E '^  RUST_TOOLCHAIN:' "$CI_YML" | sed -E 's/.*"([^"]+)".*/\1/')
   [ -n "$ci_tc" ] || err "ci.yml pins no env RUST_TOOLCHAIN: rule 11 cannot say what the nightly should build with"
   while read -r nl_tc; do
     [ -z "$nl_tc" ] && continue
     [ "$nl_tc" = "$ci_tc" ] \
-      || err "$nl builds the nightly reports with rust $nl_tc while ci.yml pins $ci_tc: the same measurement made by two compilers"
-  done < <(grep -oE 'RUST_TOOLCHAIN: "[^"]+"' "$nl" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/')
+      || err "$nl and $SOAK_YML build the nightly with rust $nl_tc while ci.yml pins $ci_tc: the same measurement made by two compilers"
+  done < <(grep -hoE 'RUST_TOOLCHAIN: "[^"]+"' "$nl" "$SOAK_YML" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' | sort -u)
+  # The wrapper is the entry point that proves the nightly's jobs from a branch: GitHub lets
+  # `gh workflow run` reach a workflow file by name only once that file exists on the DEFAULT branch, so
+  # before soak.yml's first merge the call below is the only way to its two advisory legs. A dropped
+  # `with:` (or a dropped input) makes nightly.yml's `long_soak` box ask for the legs and silently get
+  # the smoke only, which is the one coverage the split could lose without anything else noticing.
+  local soak_call
+  soak_call=$(awk '/^  soak:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl")
+  grep -qF -- 'long_soak: ${{ inputs.long_soak }}' <<<"$soak_call" \
+    || err "$nl's soak job does not forward 'long_soak: \${{ inputs.long_soak }}' to $SOAK_YML: the manual box would ask for the two advisory cluster legs and get none, and a branch would have no way to prove them (#327)"
+  grep -qE '^      long_soak:$' <<<"$on_block" \
+    || err "$nl declares no long_soak workflow_dispatch input: $SOAK_YML's box would have nothing to forward, and the legs would be unreachable from a branch"
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }
@@ -1282,6 +1336,7 @@ case ${1:-} in
   --cells) shift; cells_json "$@";;
   --jobs) shift; jobs_of "$@";;
   --names) shift; for j in "$@"; do job_name "$j"; done;;
+  --nightly-jobs) echo $NIGHTLY_JOBS;;   # the job ids of soak.yml, the graph nightly.yml calls (#327)
   --soak30-names) soak30_names;;
   --required) [ $# -eq 3 ] || die "usage: --required BASE HEAD"; required "$2" "$3";;
   --scope) scope;;

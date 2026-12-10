@@ -2,19 +2,32 @@ name: nightly
 
 # Nightly proof of main HEAD (the default branch at schedule time) of what a push to main does
 # not run: since #236 every push runs the full matrix, multi-server, chaos (both flavors) and
-# the PostgreSQL legs on the landed commit itself, so this schedule adds only the soak:
-#   soak-smoke  the 30-minute smoke on mysql84 and mariadb1011, nightly (02:17 UTC)
-#   report      a failed nightly opens or updates the one open issue labelled `nightly`
-# Those jobs live in ci.yml (they run on the schedule, with every regular job skipping there, and on a
-# manual run of ci.yml, which is how a branch proves them before merge: no pull request runs the
-# 30-minute soak, not ci:full and not a diff of the soak's own files (scripts/ci-cells.sh rule 6));
-# this wrapper only owns the schedule and calls ci.yml. The long soak
+# the PostgreSQL legs on the landed commit itself, so this schedule adds what a push does not run: the
+# soak graph, in the reusable workflow this file calls (its jobs, listed below), plus the two advisory
+# reports this wrapper runs itself (see "Two jobs" below). Nightly at 02:17 UTC:
+#   soak-smoke    the 30-minute smoke on mysql84 and mariadb1011, nightly (02:17 UTC)
+#   gr84-mp       the advisory GR multi-primary leg (annotates, never blocks)
+#   galera114-rsu the advisory Galera RSU/IST churn leg (annotates, never blocks)
+#   report        a failed nightly opens or updates the one open issue labelled `nightly`
+# Those jobs live in soak.yml (they run on the schedule and on a manual run — of THIS wrapper, which is
+# how a branch proves them before merge: its `long_soak` box below forwards to soak.yml's input of the
+# same name; no pull request runs the 30-minute soak, not ci:full and
+# not a diff of the soak's own files (scripts/ci-cells.sh rule 6)); this wrapper owns the schedule and
+# the two advisory reports below and calls soak.yml for everything else. #327 moved the call off ci.yml: a called reusable workflow's graph is
+# checked against the caller's permission ceiling at startup (an `if`-skipped job counts), and the
+# ci.yml graph carries the `image`/`release` publish jobs — so calling ci.yml forced this schedule,
+# which runs only read-only work, to grant `packages`, `attestations` and `id-token` write (#326).
+# soak.yml contains exactly what the schedule runs and nothing that publishes, so the ceiling below
+# is the least that covers it, and the publish scopes live only where image provenance is produced.
+# The long soak
 # (tests/soak.rs soak_long) is not scheduled here: GitHub Actions have time limits, so it runs
 # locally as a release gate through scripts/soak.sh long [hours], the repo's own soak runner from
 # PR #363 (its scripts/soak.sh smoke [flavor] is the same 30-minute smoke, run by hand). It has
 # since landed: scripts/soak.sh is on main, so the gate runs from the repo, not from a scratch dir.
 #
-# Two jobs, and only two, this wrapper runs itself instead of leaving them to ci.yml:
+# Two jobs, and only two, this wrapper runs itself; everything else the schedule proves lives in
+# soak.yml, the graph this file calls (which is why the ceiling below is only `contents: read` plus the
+# `issues: write` that one job of that graph needs — see the `soak` job):
 #   `scale` — the exception since #622: it needs no server, no compose and no artifact of the called
 #     graph (an in-process report of the dedup core, src/scale_check.rs), so putting it in ci.yml would
 #     only add a job there that every pull request's run has to skip.
@@ -39,6 +52,10 @@ on:
         default: false
       throughput_only:
         description: "Run only the nightly throughput table (release build, per shape, one LTS MySQL + one MariaDB LTS + the PostgreSQL target leg, advisory): how a branch proves that check without running the soak graph"
+        type: boolean
+        default: false
+      long_soak:
+        description: "In the called soak graph, also run the two advisory cluster legs (gr84 multi-primary, Galera RSU churn): the box that used to sit on ci.yml, forwarded to soak.yml's input of the same name"
         type: boolean
         default: false
 
@@ -288,27 +305,31 @@ jobs:
         if: always()
         run: docker compose down -v
 
-  full:
-    name: nightly (ci.yml)
+  soak:
+    name: nightly (soak.yml)
     # `scale_only` and `throughput_only` (on.workflow_dispatch.inputs): a branch proving one of the two
     # advisory checks above needs no soak graph, and the schedule always runs the full nightly.
     # `inputs`, not `github.event.inputs`: the inputs are declared under on.workflow_dispatch, and on a
     # schedule they are absent (null != true).
     if: ${{ inputs.scale_only != true && inputs.throughput_only != true }}
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/soak.yml
+    with:
+      # Forwarded, not defaulted. The schedule needs no box: inside a called reusable workflow
+      # `github.event_name` is the CALLER's trigger, so on the schedule the two advisory legs match their
+      # `schedule` arm and run. This input is for the manual run that wants to reproduce the schedule
+      # exactly — and for a branch, whose only way to the legs runs through this wrapper: GitHub only lets
+      # `gh workflow run soak.yml` reach a workflow file it has seen on the DEFAULT branch, so before this
+      # file's first merge the wrapper is the entry point that proves the legs (#327).
+      long_soak: ${{ inputs.long_soak }}
     permissions:
-      contents: read
+      contents: read     # every job here checks the repo out (persist-credentials: false)
+      # soak.yml's `report` opens or updates the one open issue labelled `nightly` after a failed
+      # schedule. This is the ceiling for the WHOLE called graph, so it stays the least these jobs
+      # ask for (#327): no `packages` / `attestations` / `id-token` write — the graph holds no
+      # publish job to ask for them. It used to carry all three because the nightly called ci.yml,
+      # whose `image`/`release` jobs request them and GitHub checks every job of a called graph
+      # against the ceiling at startup, `if`-skipped jobs included ("The nested job 'image' is
+      # requesting '… packages: write …', but is only allowed '… packages: none …'"). The publish
+      # scopes now live only in ci.yml's `image`/`release` (which call publish-image.yml), which no
+      # schedule reaches.
       issues: write
-      # ci.yml's `scope` job asks for pull-requests: read; the startup check covers `if`-skipped jobs.
-      pull-requests: read
-      actions: read        # ci.yml's `scope` job (12-03 CI redesign) asks for it, for scripts/ci-cover.sh; the startup check covers this `if`-skipped job too
-      # The nightly is ci.yml called as a reusable workflow, so this caller sets the GITHUB_TOKEN
-      # permission ceiling for the whole called graph, and GitHub checks every job in that graph
-      # against it at startup (a `if`-skipped job counts). ci.yml's `image` and `release` jobs ask
-      # for these three scopes to publish and attest; the schedule skips them (the nightly runs
-      # only the soak jobs), but without the ceiling granted here the whole run is rejected before
-      # any job starts as `startup_failure` with "The nested job 'image' is requesting
-      # '… packages: write …', but is only allowed '… packages: none …'". No soak job uses them.
-      packages: write
-      attestations: write
-      id-token: write

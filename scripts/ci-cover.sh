@@ -10,7 +10,7 @@
 # proven two or three times while the queue was the wall clock.
 #
 #   scripts/ci-cover.sh --decide       (the `scope` job) stdin: the `scripts/ci-cells.sh --scope` lines;
-#                                      env: EVENT, SHA, RUN, REPO, BASE_SHA, LONG_SOAK, GH_TOKEN.
+#                                      env: EVENT, SHA, RUN, REPO, BASE_SHA, GH_TOKEN.
 #                                      Prints the FINAL scope output lines: the same keys plus
 #                                      `covered=true|false` (+ covered_by/covered_tier/covered_url) and
 #                                      `base_covered=true|false` (+ base_covered_by/base_covered_url),
@@ -59,11 +59,17 @@
 #   * in-progress and queued runs never cover (they can still go red), and neither does a failed one.
 #   * a run older than LV_COVER_MAX_AGE_HOURS (24) never covers, and neither does one that started
 #     before this PR's base commit existed: both proved an OLDER merge base, and main has moved.
-#   * a manual run (workflow_dispatch) needs the 30-minute soak in its proof set, because that soak is
-#     a manual run's alone (scripts/ci-cells.sh rule 6): a pull request's run, which never starts it,
-#     can never cover a manual run.
+#   * no ci.yml run has a manual-only check any more (#327): the 30-minute smoke and the two advisory
+#     cluster legs are jobs of .github/workflows/soak.yml, the graph nightly.yml calls, so a manual run's
+#     proof set is exactly the comprehensive set of this file and a completed successful pull request run
+#     of the head can cover a manual run (the same all-or-nothing rule as every other tier). A branch
+#     proves the smoke and the legs with `gh workflow run nightly.yml --ref <branch> -f long_soak=true`
+#     (the wrapper forwards that box to soak.yml), and no pull request
+#     can ever run them (scripts/ci-cells.sh rule 6).
 #   * a push to main or v* and the nightly (schedule / workflow_call) never short-circuit: they are the
-#     proof of main, and they run their set every time.
+#     proof of main, and they run their set every time. No workflow calls ci.yml since #327 (the nightly
+#     calls soak.yml), but the rule stays: whoever triggers a run of this file on main's tree next must
+#     prove it too, not reuse somebody else's green.
 #   * THE DRAFT PROVES THE READY RUN (owner 2026-12-06 "will it speed up ci/cd?"): a DRAFT pull request
 #     labelled `ci:selected` (scripts/ci-cells.sh scope) or a `selected=true` dispatch runs the path-
 #     selected required set on the head, so its check-runs sit there. When the lander marks the PR ready,
@@ -102,6 +108,10 @@ cd "$(dirname "$0")/.."
 CELLS=scripts/ci-cells.sh
 MAX_AGE_HOURS=${LV_COVER_MAX_AGE_HOURS:-24}   # a run older than this proved an older merge base
 WORKFLOW_NAME=ci                              # ci.yml's `name:`
+# The jobs the map knows that are NOT in ci.yml: soak.yml's nightly graph (#327). No proof set of this
+# file may name them (self_test case 10), and none of them may appear among ci.yml's jobs (case 14) --
+# one definition, in scripts/ci-cells.sh, so the two files cannot drift apart.
+NIGHTLY_JOBS=" $("$CELLS" --nightly-jobs) "
 
 die() { echo "ci-cover: $*" >&2; exit 2; }
 
@@ -109,31 +119,22 @@ key() { sed -n "s/^$1=//p"; }   # one key of the scope lines on stdin
 
 # ---- the proof set ---------------------------------------------------------------------------------
 # What a run of one tier must pass: the check names the map gives that tier (`ci-cells.sh --jobs`, the
-# same names `ci ok` reads), plus the jobs only a manual run gets. A docs-only run gets the prose set
-# and a draft the base set, exactly as ci.yml gates them.
-#   proof_set <units> <code> <heavy> <soak30> <long_soak>
+# same names `ci ok` reads). A docs-only run gets the prose set and a draft the base set, exactly as
+# ci.yml gates them. Since #327 no tier adds anything of its own: the 30-minute smoke and the two
+# advisory cluster legs are soak.yml's jobs, so no run of ci.yml — a manual one included — can be
+# short of them, and none may claim them either (self_test case 10 pins both halves).
+#   proof_set <units> <code> <heavy>
 proof_set() {
-  local units=$1 code=$2 heavy=$3 soak30=$4 long_soak=$5
+  local units=$1 code=$2 heavy=$3
   if [ "$code" != true ]; then "$CELLS" --jobs none
   elif [ "$heavy" != true ]; then "$CELLS" --jobs base
   else "$CELLS" --jobs $units; fi
-  # The 30-minute smoke is the nightly's and a manual run's, never a pull request's (ci-cells rule 6),
-  # so it belongs to a manual run's proof set and to no other run's.
-  if [ "$soak30" = true ]; then "$CELLS" --soak30-names; fi
-  # The two advisory cluster legs run on a manual run only with the box checked (and on the nightly).
-  if [ "$long_soak" = true ]; then "$CELLS" --names gr84-mp galera114-rsu; fi
 }
-
-# the checks only a manual run (or the nightly) ever runs: the 30-minute smoke and, with the box
-# checked, the two advisory cluster legs. They are what a pull request's run can NEVER be short of for
-# a manual run: no pull request starts them (scripts/ci-cells.sh rule 6).
-manual_only() { { "$CELLS" --soak30-names; "$CELLS" --names gr84-mp galera114-rsu; } | sort -u; }
 
 # the proof set of the run whose scope lines are on stdin
 current_need() {
   local scope; scope=$(cat)
-  proof_set "$(key units <<<"$scope")" "$(key code <<<"$scope")" "$(key heavy <<<"$scope")" \
-            "$(key soak30 <<<"$scope")" "${LONG_SOAK:-false}"
+  proof_set "$(key units <<<"$scope")" "$(key code <<<"$scope")" "$(key heavy <<<"$scope")"
 }
 
 # ---- the base jobs another run's SUCCESS can stand in for (#647) ------------------------------------
@@ -165,13 +166,13 @@ base_need() {
 # the names a COMPREHENSIVE run legitimately does not have: this run needs them and `--jobs full` does
 # not list them, because the map replaces them (`groups` replaces `lts` and `slow`, `chaos` replaces
 # `chaos2`: scripts/ci-cells.sh normalize). The whole mysql and mariadb group cells prove what those
-# narrower cells prove, so a full run still covers them. The manual run's own checks are taken out of
-# this set: a candidate is never excused for missing the 30-minute soak.
+# narrower cells prove, so a full run still covers them. Nothing else may be missing from a candidate:
+# since #327 there is no manual-only check to excuse (the nightly's smoke is not a check of this file,
+# so it never lands in a need set to begin with).
 #   dropped_by_full <need>
 dropped_by_full() {
   comm -23 <(printf '%s\n' "$1" | grep -v '^$' | sort -u) \
-           <(printf '%s\n' "$("$CELLS" --jobs full)" | grep -v '^$' | sort -u) \
-           | comm -23 - <(manual_only)
+           <(printf '%s\n' "$("$CELLS" --jobs full)" | grep -v '^$' | sort -u)
 }
 
 # ---- the candidates --------------------------------------------------------------------------------
@@ -461,10 +462,12 @@ self_test() {
   # the job lists of each tier, from the map itself
   printf '%s\n' "$("$CELLS" --jobs full)"        > "$dir/full"
   printf '%s\n' "$("$CELLS" --jobs base)"        > "$dir/base"
-  printf '%s\n' "$("$CELLS" --soak30-names)"     > "$dir/soak30"
+  # the nightly's own checks (soak.yml's 30-minute smoke, since #327). They are in NO proof set of this
+  # file -- case 10 pins that, and pins that a pull request's run can therefore cover a manual run.
+  printf '%s\n' "$("$CELLS" --soak30-names)"                > "$dir/soak30"
+  printf '%s\n' "$("$CELLS" --names gr84-mp galera114-rsu)" > "$dir/advisory"
   local units; units=$(EVENT=pull_request DRAFT=false LABELS='[]' "$CELLS" --scope <<<"$FILES" | key units)
-  printf '%s\n' "$(proof_set "$units" true true false false)" > "$dir/ready"
-  cat "$dir/full" "$dir/soak30" > "$dir/full30"
+  printf '%s\n' "$(proof_set "$units" true true)" > "$dir/ready"
   # a ready pull request's run that skipped the cells (the #358 class of a candidate short of a check)
   grep -v '^integration (' "$dir/ready" > "$dir/ready-nocells"
   # the base list minus ONE of the six cheap base jobs (case 19): the shape of a head whose
@@ -533,7 +536,7 @@ self_test() {
   # 1. COVERED BY TIER: a completed successful full run (a manual run) covers a ready pull request,
   #    and the summary names it `full`.
   sc=$(scope_of false '[]' "$FILES")
-  fixture "$(cand 10 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full30")"
+  fixture "$(cand 10 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full")"
   [ "$(covered_of "$sc" "$dir/c.json")" = true ] || err "a completed successful full run on the same head sha did not cover a ready pull request"
   [ "$(out_of "$sc" "$dir/c.json" | sed -n 's/^covered_tier=//p')" = full ] || err "the covering full run was not named tier full"
   out_of "$sc" "$dir/c.json" | grep -qx 'code=false' || err "a covered run still told the jobs to run (code is not false)"
@@ -577,7 +580,7 @@ self_test() {
     || err "a run that started before the base commit was made covered this run"
 
   # 9. a MAIN PUSH and the NIGHTLY never short-circuit, with a covering full run sitting right there.
-  fixture "$(cand 19 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full30")"
+  fixture "$(cand 19 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full")"
   local push_scope='units=full
 code=true
 heavy=true
@@ -598,10 +601,20 @@ cluster=true'
   done
   EV=pull_request
 
-  # 10. a MANUAL run is covered only by a run that also ran the 30-minute soak (a manual run's alone:
-  #     scripts/ci-cells.sh rule 6), so a pull request's run cannot stand in for it.
-  printf '%s\n' "$(EVENT=workflow_dispatch LONG_SOAK=false proof_set full true true true false)" > "$dir/dispatch"
-  grep -q '^soak smoke (' "$dir/dispatch" || err "--needed for a manual run lost the 30-minute soak"
+  # 10. NO MANUAL-ONLY CHECK any more (#327). The 30-minute smoke and the two advisory cluster legs are
+  #     jobs of soak.yml, the graph nightly.yml calls, so a manual run of ci.yml claims no check the
+  #     comprehensive set does not already claim, and a completed successful pull request run of the head
+  #     can stand in for it. Both halves are pinned: a proof set that grew a nightly check back would make
+  #     every manual run un-coverable (nothing here can ever pass those names), and the cover stays
+  #     all-or-nothing -- a smaller run still covers nothing.
+  printf '%s\n' "$(EVENT=workflow_dispatch proof_set full true true)" > "$dir/dispatch"
+  local nn
+  while read -r nn; do
+    [ -n "$nn" ] || continue
+    if grep -qxF "$nn" "$dir/dispatch"; then
+      err "a manual run's proof set names the nightly's '$nn': that job moved to soak.yml in #327, so no run of ci.yml can ever pass it and no manual run could ever be covered"
+    fi
+  done < <(cat "$dir/soak30" "$dir/advisory")
   local dscope='units=full
 code=true
 heavy=true
@@ -612,13 +625,17 @@ multi=true
 pgsrc=true
 e2e=true
 soak=true
-soak30=true
+soak30=false
 cluster=false'
   fixture "$(cand 20 "$SHA" pull_request completed success "$NOW" "$dir/full")"
   EV=workflow_dispatch
-  [ "$(covered_of "$dscope" "$dir/c.json")" = false ] || err "a pull request's run covered a manual run, which alone proves the 30-minute soak"
-  fixture "$(cand 21 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full30")"
+  [ "$(covered_of "$dscope" "$dir/c.json")" = true ] \
+    || err "a completed successful pull request full run did not cover a manual run: with the nightly's jobs in soak.yml a manual run needs exactly the comprehensive set (#327), so the old manual-only exception is gone"
+  fixture "$(cand 21 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full")"
   [ "$(covered_of "$dscope" "$dir/c.json")" = true ] || err "an earlier manual run did not cover this manual run"
+  fixture "$(cand 20 "$SHA" pull_request completed success "$NOW" "$dir/ready")"
+  [ "$(covered_of "$dscope" "$dir/c.json")" = false ] \
+    || err "a path-selected (ready) run covered a manual run: a manual run needs the comprehensive set, the all-or-nothing rule still holds"
   EV=pull_request
 
   # 11. ci:full ON A DRAFT runs the FULL set (lv-super, 2026-12-03), so only a full candidate covers it.
@@ -626,7 +643,7 @@ cluster=false'
   grep -qx 'heavy=true' <<<"$sc" || err "a draft pull request labelled ci:full did not get the heavy set: the label must give the author the full proof from the PR's own run"
   fixture "$(cand 22 "$SHA" pull_request completed success "$NOW" "$dir/base")"
   [ "$(covered_of "$sc" "$dir/c.json")" = false ] || err "a draft's base-only run covered a ci:full draft run"
-  fixture "$(cand 23 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full30")"
+  fixture "$(cand 23 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full")"
   [ "$(covered_of "$sc" "$dir/c.json")" = true ] || err "a full run did not cover a draft pull request labelled ci:full"
   [ "$(out_of "$sc" "$dir/c.json" | sed -n 's/^covered_tier=//p')" = full ] || err "the covering full run was not named tier full for a ci:full draft"
 
@@ -654,12 +671,13 @@ cluster=false'
   #     covered scope comes back empty, which skips it) or carries the covered clause itself. A new job
   #     that forgets both would quietly spend its runners on a commit a green run already proved -- the
   #     exact waste this rule exists to stop, and nothing else would ever notice. Exempt: `scope` (it
-  #     decides) and `ci ok` (the verdict, which must report either way), `report` (the nightly's own)
-  #     and `image`/`release` (a push to main or a tag runs them, and a push never short-circuits).
+  #     decides) and `ci ok` (the verdict, which must report either way) and `image`/`release` (a push to
+  #     main or a tag runs them, and a push never short-circuits). The nightly's jobs (soak-smoke, the two
+  #     advisory legs, report) left this file in #327, so they are nothing to gate here.
   local jid jneeds jif seen_job=''
   while IFS=$'\t' read -r jid jneeds jif; do
     seen_job=$seen_job$jid,
-    case " scope ci-ok report image release " in *" $jid "*) continue;; esac
+    case " scope ci-ok image release " in *" $jid "*) continue;; esac
     [ "$jif" != - ] || { err "ci.yml's job '$jid' has no if: -- a covered run cannot skip it"; continue; }
     case $jif in *covered*) ;; *needs.scope.outputs.*) ;; *)
       err "ci.yml's job '$jid' can start on a covered run: its if reads neither a scope output nor covered (gate it on the scope, or add && needs.scope.outputs.covered != 'true')" ;;
@@ -669,8 +687,11 @@ cluster=false'
     esac
   done < <(yml_jobs)
   [ -n "$seen_job" ] || err "the self-test read no job of ci.yml (the awk found none: a covered run goes unproven)"
-  for jid in lint unit integration ci-ok scope soak-pr soak-smoke failover-async gr84-mp scan-image; do
+  for jid in lint unit integration ci-ok scope soak-pr failover-async scan-image; do
     case ",$seen_job," in *",$jid,"*) ;; *) err "ci.yml's job '$jid' was not read by the self-test (renamed? a covered run would go unproven)";; esac
+  done
+  for jid in $NIGHTLY_JOBS; do
+    case ",$seen_job," in *",$jid,"*) err "ci.yml has a '$jid' job again: the nightly's jobs are soak.yml's (#327), and a job here would need the cover gate this case checks";; esac
   done
 
   # 15. THE DRAFT PROVES THE READY RUN (the `ci:selected` label, owner 2026-12-06 "will it speed up
@@ -975,7 +996,7 @@ TAIL
   # base_covered=false under a whole-run cover): the same `scope`-only list.
   ok_case 'covered run with no base job to cover (covered=true, base_covered=false)' true false 'scope' 0 - scope
 
-  [ $rc = 0 ] && echo "ci-cover self-test: ok (22 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run's soak / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run / every candidate of the head reaches the decision (#647) / the six base jobs covered per check while the cells still run / one base check short covers nothing / a red-or-in-progress-or-foreign proof covers nothing / the ci.yml base gates / ci ok's must-list over all three cover shapes, driven over ci.yml's own step (#654))"
+  [ $rc = 0 ] && echo "ci-cover self-test: ok (22 cases: covered by tier / not by tier / failed run / in-progress / another sha / one check short / itself / stale and moved base / main push and nightly / a manual run owns no nightly check and a PR's full run covers it (#327) / ci:full on a draft / docs-only / a push as candidate / every ci.yml job gated / a ci:selected draft covers the ready run and a red-or-missing or foreign-sha proof does not / a base run never covers a ci:selected run / every candidate of the head reaches the decision (#647) / the six base jobs covered per check while the cells still run / one base check short covers nothing / a red-or-in-progress-or-foreign proof covers nothing / the ci.yml base gates / ci ok's must-list over all three cover shapes, driven over ci.yml's own step (#654))"
   return $rc
 }
 
