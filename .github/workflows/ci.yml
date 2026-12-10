@@ -2536,6 +2536,11 @@ jobs:
           #                                            "transport stream + ack": that binary,
           #                                            --exact on this test, pg17..pg19, with the
           #                                            same require-by-name grep gate as the smoke
+          #   pgsrc_transport_streams_a_transaction..-> runs for real: integration-pgsrc, the step
+          #   _whole_with_beats_between_commits          "transaction boundaries + heartbeat": that
+          #                                            binary, --exact on this test, pg17..pg19, the
+          #                                            same gate (S2g: the xid off the Begin record,
+          #                                            the Begin/Commit pair, the idle-session beats)
           #   pgsrc_slot_lifecycle_create_current_.. -> runs for real: integration-pgsrc, the step
           #   pgsrc_slot_is_created_failover_ready       "slot lifecycle (pg17 + pg18 + pg19,
           #                                            blocking)": that binary, --exact on these two,
@@ -4047,6 +4052,30 @@ jobs:
           transport pg17 35433
           transport pg18 35434
           transport pg19 35437
+      # (3b) The S2g boundary leg, live on the same three pins: a transaction arrives WHOLE and IN
+      # ORDER — Begin { xid, final_lsn }, the row events, then the Commit that closes them (its
+      # end just past the commit record the Begins final_lsn points at) —
+      # an idle session between two commits is heard as Heartbeat beats, and a transaction the
+      # publication does not publish is never heard at all. This is the contract the item layer
+      # (src/pgsrc/stream.rs) is built on, so it is proven on a real slot: the xid PostgreSQL writes
+      # only in the Begin record, the pair that proves nothing between the boundaries was swallowed,
+      # and the beats on a session whose wal_sender_timeout the DSN itself set to 1 s (a loop that
+      # stopped answering a requested keepalive inside that second loses its session). Same gate as
+      # the steps above: REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip cannot be green.
+      - name: transaction boundaries + heartbeat (pg17 + pg18 + pg19, blocking)
+        run: |
+          boundaries() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/boundaries-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_transport -- --color never --exact \
+                pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits 2>&1 | tee "$log"
+            grep -q "^test pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits did not run and pass"; exit 1; }
+          }
+          boundaries pg17 35433
+          boundaries pg18 35434
+          boundaries pg19 35437
       # (4) The walsender loop lazyview owns (S2a-tls, lv-super ruling 2026-12-03: option 4, the
       # loop on the crate's PUBLIC primitives over ring-only tokio-rustls). These are the lib tests
       # that pin what the owned loop owes the transport's observable contract, named one by one so
@@ -4073,6 +4102,11 @@ jobs:
             pgsrc::walsender::tests::dropping_a_read_mid_message_loses_nothing \
             pgsrc::walsender::tests::a_server_close_surfaces_as_a_transient_error \
             pgsrc::walsender::tests::backpressure_keeps_answering_keepalives \
+            pgsrc::walsender::tests::a_beat_the_queue_cannot_take_is_dropped_and_the_reply_is_still_answered \
+            pgsrc::walsender::tests::a_transaction_arrives_as_begin_its_rows_and_commit_in_the_servers_order \
+            pgsrc::walsender::tests::an_empty_transaction_is_a_begin_and_a_commit_only \
+            pgsrc::walsender::tests::a_heartbeat_arrives_between_two_commits \
+            pgsrc::walsender::tests::begin_and_heartbeat_are_charged_and_refunded \
             pgsrc::walsender::tests::a_refund_wakes_the_parked_producer_at_once \
             pgsrc::walsender::tests::a_second_refund_wakes_the_producer_without_a_spin \
             pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
@@ -4087,6 +4121,11 @@ jobs:
                    pgsrc::walsender::tests::dropping_a_read_mid_message_loses_nothing \
                    pgsrc::walsender::tests::a_server_close_surfaces_as_a_transient_error \
                    pgsrc::walsender::tests::backpressure_keeps_answering_keepalives \
+                   pgsrc::walsender::tests::a_beat_the_queue_cannot_take_is_dropped_and_the_reply_is_still_answered \
+                   pgsrc::walsender::tests::a_transaction_arrives_as_begin_its_rows_and_commit_in_the_servers_order \
+                   pgsrc::walsender::tests::an_empty_transaction_is_a_begin_and_a_commit_only \
+                   pgsrc::walsender::tests::a_heartbeat_arrives_between_two_commits \
+                   pgsrc::walsender::tests::begin_and_heartbeat_are_charged_and_refunded \
                    pgsrc::walsender::tests::a_refund_wakes_the_parked_producer_at_once \
                    pgsrc::walsender::tests::a_second_refund_wakes_the_producer_without_a_spin \
                    pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
