@@ -250,6 +250,10 @@ pub struct PgReader {
     open: Option<Open>,
     /// Where the stream started, from the slot: the baseline a resume decision is measured against.
     start: u64,
+    /// Where the stream has got to: the last commit's end, in the pair
+    /// [`crate::source::Reader::position`] answers with. See [`PgReader::position`] for what a
+    /// PostgreSQL stream means by it.
+    pos: crate::source::Position,
 }
 
 /// What a stream is opened on: where, as what, and how long to wait for it.
@@ -327,6 +331,7 @@ impl PgReader {
             maps: RelationMaps::default(),
             open: None,
             start,
+            pos: position_at(start),
         })
     }
 
@@ -367,6 +372,11 @@ impl PgReader {
                 }
             }
             if let Some(item) = PgItem::from_event(event, &mut self.open)? {
+                // A commit is the only item that moves the stream: a row is inside a transaction the
+                // consumer has not finished, and a beat says nothing was read.
+                if let PgItem::Commit { end, .. } = &item {
+                    self.pos = position_at(*end);
+                }
                 return Ok(Some(item));
             }
         }
@@ -404,6 +414,20 @@ impl PgReader {
         self.start
     }
 
+    /// Where this stream has got to, as the source layer's [`crate::source::Position`] pair: the
+    /// last commit's end LSN, as the text the metadata table stores a cursor in *and* as the number.
+    ///
+    /// A PostgreSQL stream has no binlog file and no offset, so this pair is a stand-in the shared
+    /// flush path can hold (`crate::engine` reads a `Position` at a flush's boundaries, where an
+    /// empty file name would be a silent nothing) and it is the same number the
+    /// [`PgItem::Commit`] named — the cursor and the position never disagree. What it is **not** is
+    /// an orderable coordinate: `Position`'s `Ord` is the MySQL family's file-sequence rule, and a
+    /// PostgreSQL stream's resume rule is its slot's cursor, which the engine will hold in PR S3c.
+    /// Until then nothing may compare this.
+    pub fn position(&self) -> &crate::source::Position {
+        &self.pos
+    }
+
     /// The slot this stream reads, by name: what the live leg asserts (it is the name the reader
     /// built from the instance id, so asserting it pins `slot_name` against the server too).
     pub fn slot_name(&self) -> &str {
@@ -425,6 +449,16 @@ impl PgReader {
         let r = stream.close().await;
         drop(slot.into_client());
         r
+    }
+}
+
+/// The `Position` pair of an LSN: the text [`super::slot::cursor_text`] renders (what the metadata
+/// table stores) and the number, so a caller that wants either asks once. Private: the pair is a
+/// stand-in for a flush boundary, not a coordinate — see [`PgReader::position`].
+fn position_at(at: u64) -> crate::source::Position {
+    crate::source::Position {
+        file: super::slot::cursor_text(at),
+        pos: at,
     }
 }
 
