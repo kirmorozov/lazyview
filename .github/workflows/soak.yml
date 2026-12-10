@@ -1,0 +1,405 @@
+name: soak
+
+# The nightly's jobs, in the one graph nightly.yml calls on the schedule (#327, least privilege).
+#
+# Before this file the nightly called ci.yml to reach the soak jobs, which made GitHub check the whole
+# ci.yml graph against the caller's GITHUB_TOKEN ceiling at startup — including the `image`/`release`
+# publish jobs, which are `if`-skipped under a schedule but whose `packages`/`attestations`/`id-token`
+# write requests the caller then had to grant (#326's fix). That forced a read-only caller to hold
+# publish rights. This file is the other shape, the one the issue preferred: the nightly calls ONLY
+# the jobs it runs, so its ceiling is `contents: read` plus the `issues: write` that `report` needs,
+# and the publish scopes live only where image provenance is produced (ci.yml's `image`/`release`
+# calling publish-image.yml on a push to main or a tag).
+#
+# What runs here, on nightly.yml's schedule (the 30-minute smoke on the LTS pair plus the two
+# advisory cluster legs, each on its own servers):
+#   soak-smoke    the 30-minute smoke on mysql84 and mariadb1011 (tests/soak.rs soak_smoke_30m)
+#   gr84-mp       Group Replication multi-primary churn (advisory, continue-on-error)
+#   galera114-rsu Galera RSU DDL + IST rejoin churn (advisory, continue-on-error)
+#   report        a failed nightly opens or updates the one open issue labelled `nightly`
+# The bounded 5-minute soak (`soak-pr`) stays in ci.yml: it is a pull request's check, gated by
+# `scope`, and it is the only soak a pull request ever runs (scripts/ci-cells.sh rule 6).
+#
+# A branch proves the 30-minute smoke and the two advisory legs with a manual run of THIS workflow
+# (`gh workflow run soak.yml --ref <branch>`, the box for the legs): a pull request never runs them,
+# not `ci:full` and not a diff of the soak's own files, so a branch with no pull request proves them
+# here before merge — this used to be a plain `gh workflow run ci.yml`, which no longer carries them.
+# The long soak (tests/soak.rs `soak_long`) is not a CI job here either: GitHub Actions have time
+# limits, so it runs locally as a release gate through scripts/soak.sh long (the header of ci.yml).
+#
+# `github.event_name` in a called reusable workflow is the CALLER's trigger (measured on the nightly
+# runs: the two legs below see `schedule`), so the `if`s read `schedule` for the nightly and
+# `workflow_dispatch` for a manual run of this file or of nightly.yml; `workflow_call` is listed
+# alongside `schedule` so the split holds whichever event name the called workflow sees, the way
+# ci.yml wrote its nightly arms. A manual run never writes to the issue tracker (`report`'s guard).
+on:
+  workflow_call:
+    inputs:
+      long_soak:
+        description: 'also run the advisory cluster legs (gr84 multi-primary, Galera RSU churn)'
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      long_soak:
+        description: 'also run the advisory cluster legs (gr84 multi-primary, Galera RSU churn)'
+        required: false
+        type: boolean
+        default: false
+
+# The ceiling this workflow's own jobs may hold when it runs as a top-level (manual) run, and the
+# pattern nightly.yml must match when it calls this file: no job here asks for more than `report`'s
+# `issues: write`, so the nightly caller needs no publish scopes to start the graph (#327).
+permissions:
+  contents: read
+
+env:
+  # Keep in step with ci.yml's env block (the same toolchain its `build-tests` writes the shared
+  # cargo cache with, and the same test-logs contract the skip guards read).
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  LV_TEST_LOGS: tmp/out/ci-test-logs
+
+jobs:
+  # ---- The soak jobs (tests/soak.rs), the nightly half (scripts/ci-cells.sh rule 6 keeps the
+  # 30-minute smoke off every pull request; the bounded one is ci.yml's `soak-pr`). Both flavors
+  # run strict: LAZYVIEW_TEST_STRICT=soak_ is the harness's own strict mode, so a skipped soak
+  # scenario fails the job instead of printing a green SKIP line. ----
+
+  soak-smoke:
+    # The nightly's 30-minute smoke on both LTS flavors, each on its own server, and a manual run
+    # of this workflow: the way a branch proves the smoke before merge. The test runs its own
+    # clock (tests/soak.rs SMOKE_MINUTES): 30 minutes plus the test's 30-minute margin, then the
+    # build and the server start inside the 75-minute job. NEVER a pull request: not `ci:full` and
+    # not a diff of the soak's own files (`scope` keeps soak30 false for every pull_request, and
+    # scripts/ci-cells.sh rule 6 fails the map if it ever stops doing that). #449's first ready run
+    # 46774329279 ran a 30-minute soak on a PR because the unit set `full` was read as "soak30
+    # too", and the soak's own 3600s cap turned the PR red.
+    name: soak smoke (${{ matrix.flavor }})
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: mysql84
+            port: 33084
+          - flavor: mariadb1011
+            port: 33111
+    env:
+      COMPOSE_FILE: docker-compose.test.yml
+      FLAVOR: ${{ matrix.flavor }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: pull the soak server's image (one bounded retry)
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails -- a
+        # transient manifest EOF costs a retry here, not a lost soak smoke (the start below is local
+        # after it: compose pulls only what is missing).
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh "$FLAVOR"
+      - name: start ${{ matrix.flavor }} (in the background)
+        run: docker compose up -d --quiet-pull "$FLAVOR"
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Reads the shared `integration` cache (ci.yml's `build-tests` is its one writer, on pushes
+          # and ready PRs); on the nightly this job is the only builder, but it stays a reader so the
+          # cache has a single writer.
+          shared-key: integration
+          save-if: false
+      - name: build the soak tests
+        run: cargo test --locked --test soak --no-run
+      - name: wait for ${{ matrix.flavor }}
+        run: docker compose up -d --wait --wait-timeout 300 "$FLAVOR"
+      - name: prove the soak server is up before any test
+        # #489: the 30-minute soak writes through the source and compares the view at convergence --
+        # meaningless without the server, so it runs only once this check says running and healthy.
+        timeout-minutes: 10
+        id: servers-up
+        run: scripts/ci-compose-require-up.sh "$FLAVOR"
+      - name: server version
+        run: docker compose exec -T "$FLAVOR" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"'
+      - name: soak smoke (30 minutes)
+        timeout-minutes: 65
+        env:
+          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_TEST_SOAK: smoke
+          LAZYVIEW_TEST_STRICT: soak_
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          cargo test --locked --test soak -- --test-threads=1 soak_smoke_30m 2>&1 \
+            | tee "$LV_TEST_LOGS/soak-smoke-${{ matrix.flavor }}.log"
+      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+      # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
+      # only way to keep this job green is to run every test for real in a job that has its subject.
+      - name: skip guard (no SKIP, no ignored tests)
+        run: |
+          set -o pipefail
+          logs=$(find "$LV_TEST_LOGS" -maxdepth 1 -name '*.log' -type f 2>/dev/null | sort) || true
+          test -n "$logs" || { echo "::error::no test log in $LV_TEST_LOGS: every cargo test step must tee its output there"; exit 1; }
+          for f in $logs; do grep -q 'test result:' "$f" || { echo "::error::$f holds no test result line: the tee caught no cargo test output"; exit 1; }; done
+          found=$(grep -HE '\bSKIP|test result:.* [1-9][0-9]* ignored' $logs) || true
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::the skip guard found a skipped or ignored test above: it must run for real in a job that has its subject (no allowlist)"
+            exit 1
+          fi
+          echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
+      # The same two paths as ci.yml's soak-pr: report.md under tmp/out/lvs-soak/, and the engine logs
+      # under tmp/out/test-logs/ for the DEADLINE-DEATH case (the harness killed at its timeout writes
+      # no report.md, so only those logs are left — run 46274238858's mariadb1011 smoke left nothing).
+      - name: upload the soak report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-smoke-${{ matrix.flavor }}
+          path: |
+            tmp/out/lvs-soak/
+            tmp/out/test-logs/
+          retention-days: 14
+          if-no-files-found: warn
+      - name: stop ${{ matrix.flavor }}
+        if: always()
+        run: docker compose down -v
+
+  gr84-mp:
+    # ADVISORY nightly: Group Replication in multi-primary mode (the same three services started with
+    # the interpolated single-primary/consistency/isolation flags). Tested, not supported (the GTID
+    # plan's Q-O1 recommendation, accepted by lv-super's ruling 5), so it annotates and never blocks.
+    name: cluster (group replication, multi-primary, advisory)
+    # Runs on the nightly (the caller's `schedule` event, which a called reusable workflow sees) and
+    # on a manual run of this workflow only with the long_soak box; never on a PR or a push to main,
+    # where the four contractual lanes of ci.yml are the whole story. `inputs`, not
+    # `github.event.inputs`: the box is declared under on.workflow_dispatch / on.workflow_call.
+    # `covered != 'true'` (scripts/ci-cover.sh) was ci.yml's half: it read the cover from `scope`.
+    # The cover is a ci.yml-run concept, and a run of THIS workflow is never covered -- the schedule
+    # proves its own tree and a manual run is an explicit ask -- so the clause left with the job.
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.long_soak == true)) }}
+    # Best-effort leg, and one of only two `continue-on-error: true` in these lanes (lv-super's ruling on item 2, 2026-11-27): multi-primary GR is a best-effort topology, not one of the owner's four contractual ones, so it annotates the nightly and never blocks.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      COMPOSE_FILE: docker-compose.test.yml
+      COMPOSE_PROFILES: cluster
+      SERVICES: gr84-1 gr84-2 gr84-3
+      GR_SINGLE_PRIMARY: "OFF"
+      GR_ENFORCE_EVERYWHERE: "ON"
+      GR_ISOLATION: READ-COMMITTED
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: pull the cluster's images (one bounded retry)
+        # #489: one bounded retry of the registry pull (pull, bounded wait for the registry, pull),
+        # then a clear failure naming the image if the second pull also fails -- a transient registry
+        # EOF must not be reported as a multi-primary failure. The step's own `--quiet-pull` starts
+        # are local after it (compose pulls only what is missing).
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
+      - name: start node 1 and bootstrap the group (multi-primary)
+        shell: bash
+        run: |
+          q() { docker compose exec -T -e Q="$2" "$1" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -uroot -proot -NB -e "$Q"'; }
+          # The container, not a guessed name: compose's own ps gives it, so this holds whatever
+          # project name the runner used.
+          addr() { local c; c=$(docker compose ps -aq "$1" | head -1); [ -n "$c" ] || { echo "::error::no container for $1" >&2; return 1; }; docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$c" | awk '{print; exit}'; }
+          docker compose up -d --quiet-pull gr84-1
+          docker compose up -d --wait --wait-timeout 300 gr84-1
+          R1=$(addr gr84-1); [ -n "$R1" ] || { echo "::error::no address for gr84-1"; exit 1; }
+          q gr84-1 "SET GLOBAL group_replication_local_address='$R1:33061'; SET GLOBAL group_replication_group_seeds='$R1:33061'; SET GLOBAL group_replication_bootstrap_group=ON; START GROUP_REPLICATION USER='lvdoc', PASSWORD='doc'; SET GLOBAL group_replication_bootstrap_group=OFF;"
+          for n in 2 3; do
+            docker compose up -d --quiet-pull gr84-$n
+            docker compose up -d --wait --wait-timeout 300 gr84-$n
+            R=$(addr gr84-$n); [ -n "$R" ] || { echo "::error::no address for gr84-$n"; exit 1; }
+            q gr84-$n "RESET BINARY LOGS AND GTIDS;" || { echo "::error::gr84-$n could not be emptied"; exit 1; }
+            q gr84-$n "SET GLOBAL group_replication_local_address='$R:33061'; SET GLOBAL group_replication_group_seeds='$R1:33061'; START GROUP_REPLICATION USER='lvdoc', PASSWORD='doc';"
+          done
+          for n in 1 2 3; do
+            got=0
+            for _ in $(seq 1 24); do
+              got=$(q gr84-$n "SELECT COUNT(*) FROM performance_schema.replication_group_members WHERE MEMBER_STATE='ONLINE'")
+              [ "$got" = 3 ] && break
+              sleep 5
+            done
+            [ "$got" = 3 ] || { echo "::error::gr84-$n never saw 3 ONLINE members in multi-primary mode"; exit 1; }
+            [ "$(q gr84-$n "SELECT @@GLOBAL.group_replication_single_primary_mode")" = 0 ] || { echo "::error::gr84-$n is not in multi-primary mode"; exit 1; }
+          done
+          # every member takes writes: the row a member wrote itself must reach the other two.
+          n=0
+          for w in 1 2 3; do
+            n=$((n+1))
+            q gr84-$w "CREATE DATABASE IF NOT EXISTS lvcl; CREATE TABLE IF NOT EXISTS lvcl.entities (id INT PRIMARY KEY, v INT NOT NULL); INSERT INTO lvcl.entities VALUES (10$n,$n);"
+          done
+          for n in 1 2 3; do
+            [ "$(q gr84-$n "SELECT COUNT(*) FROM lvcl.entities WHERE id IN (101,102,103)")" = 3 ] || { echo "::error::gr84-$n did not receive every member's write"; exit 1; }
+          done
+          echo ":warning: multi-primary GR is advisory (tested, not supported): see the GTID plan Q-O1." >> "$GITHUB_STEP_SUMMARY"
+      - name: collect server logs
+        if: failure()
+        run: |
+          mkdir -p server-logs
+          for s in $SERVICES; do
+            docker compose logs --no-color --timestamps "$s" > "server-logs/$s.log" 2>&1 || true
+          done
+          docker compose ps --all > server-logs/compose-ps.txt 2>&1 || true
+      - name: upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-logs-${{ github.job }}
+          path: |
+            server-logs/
+            tmp/out/test-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: stop the family
+        if: always()
+        run: docker compose down -v
+
+  galera114-rsu:
+    # ADVISORY nightly: the Galera churn the blocking lane cannot afford the time for - an RSU DDL
+    # (which replicates nothing, so the plan's rule is "run it on every node"), and a node that leaves
+    # and rejoins through IST. Advisory: it annotates the nightly and never blocks a release.
+    name: cluster (galera, RSU and rejoin churn, advisory)
+    # Runs on the nightly (the caller's `schedule` event) and on a manual run of this workflow only
+    # with the long_soak box; never on a PR or a push to main. `inputs`, not `github.event.inputs`:
+    # the box is declared under on.workflow_dispatch / on.workflow_call. The `covered != 'true'`
+    # clause left with the job (see gr84-mp above).
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.long_soak == true)) }}
+    # Best-effort leg, and the other of only two `continue-on-error: true` in these lanes (lv-super's ruling on item 2, 2026-11-27): Galera RSU/IST churn is best-effort, not one of the owner's four contractual topologies, so it annotates the nightly and never blocks.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      COMPOSE_FILE: docker-compose.test.yml
+      COMPOSE_PROFILES: cluster
+      SERVICES: galera114-1 galera114-2 galera114-3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: pull the cluster's images (one bounded retry)
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails -- a
+        # transient registry EOF must not be reported as an RSU churn failure. The step's own
+        # `--quiet-pull` starts are local after it (compose pulls only what is missing), and its
+        # wsrep asserts are the gate that no churn runs against a node that never booted.
+        timeout-minutes: 15
+        run: scripts/ci-compose-pull.sh $SERVICES
+      - name: bootstrap the cluster and run the churn
+        shell: bash
+        run: |
+          q() { docker compose exec -T -e Q="$2" "$1" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -uroot -proot -NB -e "$Q"'; }
+          # The container, not a guessed name: compose's own ps gives it, so this holds whatever
+          # project name the runner used.
+          addr() { local c; c=$(docker compose ps -aq "$1" | head -1); [ -n "$c" ] || { echo "::error::no container for $1" >&2; return 1; }; docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$c" | awk '{print; exit}'; }
+          export GALERA_BOOTSTRAP=ON GALERA_ADDRESS_1=gcomm://
+          docker compose up -d --quiet-pull galera114-1
+          docker compose up -d --wait --wait-timeout 300 galera114-1
+          G1=$(addr galera114-1)
+          export GALERA_ADDRESS_2=gcomm://$G1
+          docker compose up -d --quiet-pull galera114-2
+          docker compose up -d --wait --wait-timeout 300 galera114-2
+          G2=$(addr galera114-2)
+          export GALERA_ADDRESS_3=gcomm://$G1,$G2
+          docker compose up -d --quiet-pull galera114-3
+          docker compose up -d --wait --wait-timeout 300 galera114-3
+          for n in 1 2 3; do
+            [ "$(q galera114-$n "SHOW GLOBAL STATUS LIKE 'wsrep_cluster_size'" | awk '{print $2}')" = 3 ] || { echo "::error::galera114-$n does not see 3 members"; exit 1; }
+          done
+          q galera114-1 "CREATE DATABASE IF NOT EXISTS lvcl; CREATE TABLE IF NOT EXISTS lvcl.entities (id INT PRIMARY KEY, v INT NOT NULL); INSERT INTO lvcl.entities VALUES (1,1),(2,2);"
+          # RSU: the DDL is applied on this node only, so the plan's rule is that the operator runs it
+          # on every node; the lane runs it on all three and asserts the schema matches everywhere.
+          for n in 1 2 3; do
+            q galera114-$n "SET SESSION wsrep_OSU_method=RSU; ALTER TABLE lvcl.entities ADD COLUMN note VARCHAR(32) NULL;"
+          done
+          for n in 1 2 3; do
+            [ "$(q galera114-$n "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='lvcl' AND table_name='entities' AND column_name='note'")" = 1 ] || { echo "::error::the RSU DDL did not reach galera114-$n"; exit 1; }
+          done
+          # a node leaves, the cluster keeps writing, the node rejoins through IST and still covers the
+          # state the others advanced to.
+          docker compose stop galera114-3
+          q galera114-1 "INSERT INTO lvcl.entities VALUES (777,777,'written-while-down');"
+          docker compose up -d galera114-3
+          docker compose up -d --wait --wait-timeout 300 galera114-3
+          for _ in $(seq 1 24); do
+            [ "$(q galera114-3 "SHOW GLOBAL STATUS LIKE 'wsrep_cluster_size'" | awk '{print $2}')" = 3 ] && break
+            sleep 5
+          done
+          [ "$(q galera114-3 "SHOW GLOBAL STATUS LIKE 'wsrep_cluster_size'" | awk '{print $2}')" = 3 ] || { echo "::error::galera114-3 never rejoined the cluster"; exit 1; }
+          [ "$(q galera114-3 "SET SESSION wsrep_sync_wait=1; SELECT COUNT(*) FROM lvcl.entities WHERE id=777")" = 1 ] || { echo "::error::the rejoined node missed the write it was down for"; exit 1; }
+          echo ":warning: Galera RSU / IST churn is advisory: see the GTID plan 3.3." >> "$GITHUB_STEP_SUMMARY"
+      - name: collect server logs
+        if: failure()
+        run: |
+          mkdir -p server-logs
+          for s in $SERVICES; do
+            docker compose logs --no-color --timestamps "$s" > "server-logs/$s.log" 2>&1 || true
+          done
+          docker compose ps --all > server-logs/compose-ps.txt 2>&1 || true
+      - name: upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-logs-${{ github.job }}
+          path: |
+            server-logs/
+            tmp/out/test-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: stop the family
+        if: always()
+        run: docker compose down -v
+
+  # The nightly's own reporter (the schedule only; a manual run never writes to the issue tracker):
+  # a failed nightly opens or updates the one open issue labelled `nightly` (GITHUB_TOKEN with
+  # issues: write; no secret). Only the soak job is in needs: a scheduled run is the soak (the
+  # regular jobs ran on the push to main, in ci.yml), and the network-chaos scenarios run inside
+  # those integration jobs on the push, so they are not here. This is the one job here that asks
+  # for more than `contents: read`, and the reason nightly.yml's ceiling carries `issues: write`.
+  report:
+    name: report failed nightly
+    needs: [soak-smoke]
+    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_call') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RESULTS: ${{ toJSON(needs) }}
+    steps:
+      - name: open or update the nightly issue
+        run: |
+          set -euo pipefail
+          body="Nightly soak run failed on main: $RUN_URL
+
+          Job results (from the run): $RESULTS
+
+          The network-chaos scenarios run inside the integration jobs of the push to main, not here: check their logs in that push's run."
+          gh label create nightly --repo "$GITHUB_REPOSITORY" --color B60205 \
+            --description "Failed nightly run on main" --force
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --label nightly --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label nightly \
+              --title "Nightly soak run failed on main" --body "$body"
+          fi
