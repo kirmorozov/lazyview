@@ -150,9 +150,15 @@ pub enum Event {
         /// The server's transaction id (`u32`, the value `pg_current_xact_id()` prints). What a
         /// consumer keys a per-transaction state on; the only thing the stream costs per event.
         xid: u32,
-        /// The position this transaction will end at (`final_lsn` of the record). It equals the
-        /// `end` of the [`Event::Commit`] that closes this transaction — the consumer can assert
-        /// the pair and catch a stream that lost a record between them.
+        /// Where the transaction's changes end - PostgreSQL's `final_lsn` of the `Begin` record,
+        /// the same number the `Commit` record carries as its own `lsn` field (measured on a live
+        /// slot: Begin `final_lsn` = `2/132FE0F8`, the commit record's `lsn` = the same, its
+        /// `end_lsn` = `2/132FE128`). It is therefore always BELOW the `end` of the
+        /// [`Event::Commit`] that closes this transaction, and the gap between the two is the commit
+        /// record itself (48 bytes measured). The pair is what a consumer asserts: no other
+        /// transaction's records can land between a `Begin` and its `Commit`, so a stream that lost a
+        /// record between the boundaries breaks the pairing and the assertion notices. `Commit.end`,
+        /// not this, is the position to ack.
         final_lsn: u64,
     },
     /// The transaction the preceding [`Event::Data`] events belong to is committed.

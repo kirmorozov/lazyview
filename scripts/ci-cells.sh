@@ -130,12 +130,16 @@ tests/supervisor.rs                      base lts slow supoff
 tests/binlog_stream.rs                   base lts slow cluster
 tests/failover_source.rs                 base cluster
 tests/pgsrc_replication.rs               base lts pgsrc
-# the S2a walsender transport (#482): its one test is a `pgsrc` leg, run by the step "transport
-# stream + ack" of integration-pgsrc over the three majors the source floor keeps (pg17..pg19), so
-# the path of this suite must name that job too -- rule 2 of the self-test fails when the legs run
-# somewhere the path does not route, and
-# rule 7 pins it. `lts` is the default `* cells` leg of the binary; the one test of this suite
-# never runs in a cell (a cell has no PostgreSQL source, so it would only print a SKIP, see LEGS).
+# the S2a walsender transport (#482, #57): three tests, all `pgsrc` legs of integration-pgsrc over
+# the three majors the source floor keeps (pg17..pg19), so the path of this suite must name that
+# job too -- rule 2 of the self-test fails when the legs run somewhere the path does not route, and
+# rule 7 pins it. The steps: "transport stream + ack" (the commit and the standby status update),
+# "transport over TLS" (the same session verified against the DSN certificate) and, since S2g,
+# "transaction boundaries + heartbeat" (a transaction arrives as Begin with its xid, its rows, then
+# the Commit whose end is the Begins final_lsn; the idle session between two commits is heard as
+# Heartbeats, and a transaction the publication does not publish is never heard). `lts` is the
+# default `* cells` leg of the binary; none of these tests ever runs in a cell (a cell has no
+# PostgreSQL source, so each would only print a SKIP, see LEGS).
 tests/pgsrc_transport.rs                 base lts pgsrc
 # the S2c slot lifecycle (#57): its two tests create, read and drop a real replication slot on a
 # PostgreSQL SOURCE, so they are `pgsrc` legs of the step "slot lifecycle" of integration-pgsrc over
@@ -250,6 +254,15 @@ src/lib.rs                               base lts
 # leave it out and the cells' skip guard is what catches it, red rather than quietly green. The loop
 # itself (src/pgsrc/walsender.rs) is proven by the lib tests of `pgsrc::walsender::tests::`, named as
 # a `pgsrc` leg because integration-pgsrc's step "walsender loop" runs them by name.
+# S2g (#57) added that third test the paragraph above foretold:
+# pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits reads one transaction off a
+# real slot as Begin (with its xid) plus rows plus the Commit that closes it (its end just past the
+# commit record the Begins final_lsn points at), and
+# hears the idle session as Heartbeats between two commits, so it needs a source and is a `pgsrc`
+# leg of the step "transaction boundaries + heartbeat (pg17 + pg18 + pg19, blocking)". The half of
+# that proof which needs no server — the same events off a scripted walsender, the empty transaction,
+# a beat a full queue drops, the byte charge of the new events — is the new lib tests under
+# `pgsrc::walsender::tests::`, which the same "walsender loop" step names one by one.
 # The #521 TLS legs of `lib` are that shape on the target side: the two verify_full_* tests of
 # src/target/postgres/connect.rs open a real TLS connection to the pg16-tls target, and only the
 # comprehensive set starts that service, so in a group cell they would only print a SKIP. As a leg
@@ -319,6 +332,7 @@ soak                soak_smoke_30m                                  soak soak30
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
 pgsrc_transport     pgsrc_transport_streams_a_commit_and_acks_it_to_the_server  pgsrc
+pgsrc_transport     pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits  pgsrc
 pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
 pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc

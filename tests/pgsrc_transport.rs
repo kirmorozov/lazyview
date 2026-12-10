@@ -37,6 +37,11 @@ const STREAM_DEADLINE: Duration = Duration::from_secs(30);
 /// The bound on the two server-side round trips (the recorded ack, the droppable slot): slack, not
 /// work — each is one query away once the server has caught up.
 const SERVER_DEADLINE: Duration = Duration::from_secs(30);
+/// The bound on hearing the session breathe (the S2g boundary leg): the DSN that leg passes asks
+/// PostgreSQL for a 1 s `wal_sender_timeout`, and an idle walsender sends its keepalive at half of
+/// that, so beats should arrive about twice a second. Ten seconds is the point at which "idle" has
+/// become "stalled" — and the number the transport's own heartbeat exists to answer.
+const BEAT_WAIT: Duration = Duration::from_secs(10);
 
 /// `pg_lsn`'s text (`1/C298450`) as the number the transport's API uses. Read as text because the
 /// crate's `pg_lsn` has no `tokio-postgres` type without a `with-*` feature (see
@@ -64,8 +69,14 @@ async fn confirmed_flush(admin: &Client, slot: &str) -> Result<Option<u64>> {
         .await
         .with_context(|| format!("reading pg_replication_slots for `{slot}`"))?;
     let Some(row) = row else { return Ok(None) };
-    let text: String = row.get(0);
-    Ok(Some(pg_lsn(&text)?))
+    // `try_get`, not `get`, and an exact `Option<String>` (lv-super's rule of 2026-12-09 for every
+    // PostgreSQL row read: `get` PANICS on a type mismatch or an unexpected NULL). The read is
+    // `::text`, and `confirmed_flush_lsn` genuinely is NULL until a slot reaches its consistent
+    // point — a panic there would crash the suite instead of failing one leg.
+    let text: Option<String> = row
+        .try_get(0)
+        .with_context(|| format!("reading confirmed_flush_lsn of `{slot}`"))?;
+    text.map(|t| pg_lsn(&t)).transpose()
 }
 
 /// Drops the slot, retrying while the server still calls it `active`: a walsender told to stop can
@@ -308,6 +319,293 @@ async fn pgsrc_transport_streams_a_commit_and_acks_it_to_the_server() {
         .map(|r| r.get(0))
         .unwrap_or(-1);
     assert_eq!(left, 0, "no slot of this test is left on the server");
+}
+
+/// One transaction, as the transport hands it to the consumer: the `Begin` that opened it, the row
+/// events between the boundaries, the `Commit` that closed it — and the beats that landed on the
+/// way, counted rather than dropped, so a caller can assert the idle stream was heard too.
+///
+/// The fields are collected, not asserted: an invariant the stream broke must fail the test AFTER
+/// this leg's slot, publication and tables are gone, not in the middle of reading (a slot left
+/// behind on a shared server retains WAL for every other leg).
+#[derive(Debug, Default)]
+struct Transaction {
+    /// The xid the `Begin` record carried (`0` = no Begin was seen at all).
+    xid: u32,
+    /// `Begin.final_lsn`, which must be the `Commit`'s `end`.
+    final_lsn: u64,
+    /// The `Commit` that closed this transaction (`0` = none was seen).
+    end: u64,
+    /// pgoutput described our table before its first change.
+    described: bool,
+    /// Row events carrying our value.
+    rows: usize,
+    /// `Heartbeat`s seen before the closing `Commit`.
+    beats: usize,
+    /// A second `Begin` opened a transaction while the first was still open (whole-transaction
+    /// delivery broken).
+    second_begin: bool,
+    /// A commit arrived for a transaction that never carried our row (a filtered transaction leaked).
+    orphan_commit: bool,
+}
+
+/// Reads forward until the transaction carrying `value` for `tbl` is closed, or the bound runs out.
+/// A commit that closed some other transaction (the system commits of its own accord, other legs'
+/// published tables) is skipped — but recorded, because a consumer of a whole-transaction stream
+/// has no business seeing one for a transaction it never got the rows of.
+async fn read_transaction(stream: &mut ReplicationStream, tbl: &str, value: &str) -> Transaction {
+    let mut txn = Transaction::default();
+    let deadline = Instant::now() + STREAM_DEADLINE;
+    while Instant::now() < deadline {
+        let event = tokio::time::timeout(RECV_WAIT, stream.next())
+            .await
+            .expect("an event within the recv bound (the keepalives keep the session alive)")
+            .expect("the stream stays readable")
+            .expect("the server does not end the stream mid-transaction");
+        match event {
+            Event::Begin { xid, final_lsn } => {
+                if txn.xid != 0 && txn.end == 0 {
+                    txn.second_begin = true;
+                }
+                txn.xid = xid;
+                txn.final_lsn = final_lsn;
+            }
+            Event::Data { payload, .. } => match payload.first().copied() {
+                Some(b'R') if contains(&payload, tbl.as_bytes()) => txn.described = true,
+                Some(b'I') if contains(&payload, value.as_bytes()) => txn.rows += 1,
+                _ => {}
+            },
+            Event::Commit { end } => {
+                if txn.rows > 0 {
+                    txn.end = end;
+                    return txn;
+                }
+                txn.orphan_commit = true;
+            }
+            Event::Heartbeat => txn.beats += 1,
+        }
+    }
+    panic!(
+        "the transaction carrying {value} did not arrive whole inside {STREAM_DEADLINE:?} \
+         (so far: {txn:?})"
+    );
+}
+
+/// Waits (bounded) for the session to report itself alive with nothing committed: the beats must
+/// arrive, and nothing else may. The caller has just committed into a table the publication does
+/// not publish, so a `Begin`, a row event or a `Commit` in this window is the stream inventing a
+/// transaction or failing to filter one — returned rather than panicked on, for the same teardown
+/// reason [`read_transaction`] has.
+async fn wait_for_beats(stream: &mut ReplicationStream, wanted: usize) -> Vec<Event> {
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + BEAT_WAIT;
+    while Instant::now() < deadline {
+        let event = tokio::time::timeout(RECV_WAIT, stream.next())
+            .await
+            .expect("the session answers within the recv bound")
+            .expect("the stream stays readable")
+            .expect(
+                "the server does not end the session: a 1 s wal_sender_timeout resets a walsender \
+                 whose requested keepalives go unanswered",
+            );
+        let is_beat = event == Event::Heartbeat;
+        seen.push(event);
+        if !is_beat || seen.len() >= wanted {
+            return seen;
+        }
+    }
+    seen
+}
+
+/// S2g's boundary contract, on a real slot rather than the scripted server: a transaction reaches
+/// the consumer **whole and in order** — `Begin { xid, final_lsn }`, its row records, then the
+/// `Commit` that closes it (its `end` just past the commit record the `final_lsn` points at) —
+/// while the idle session between two commits is heard as
+/// `Heartbeat` beats, and a transaction the publication does not publish is never heard at all.
+///
+/// Four things are proven here that the scripted-server lib tests cannot:
+/// - **The xid is real.** PostgreSQL writes a transaction's id in the `Begin` record and nowhere
+///   else the consumer can see it; `0`, or one id for two transactions, means the record was never
+///   decoded — which is precisely what this loop did before S2g: it dropped the record, and the xid
+///   was invisible above the socket.
+/// - **The pair agrees**: `Begin.final_lsn` (where the changes end) sits just below the `Commit`'s
+///   `end` (just past the commit record), the assertion that nothing between the boundaries was
+///   swallowed and that no other transaction slipped in.
+/// - **Beats are how an idle stream reads**, in position between two commits, on a session whose
+///   `wal_sender_timeout` the DSN itself set to 1 s — a loop that stopped answering the server's
+///   requested keepalive inside that second would have its session reset and fail on the next read.
+/// - **Filtering is honest**: the commit into the unpublished table produced no events, so the
+///   consumer is never handed a transaction that is not there. (The mirror case — a row-less
+///   `Begin`/`Commit` pair, an empty transaction — is the one pgoutput never decodes for a
+///   publication with no changes in the transaction, so that shape is pinned against the scripted
+///   server instead: `walsender::tests::an_empty_transaction_is_a_begin_and_a_commit_only`.)
+#[tokio::test]
+async fn pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits() {
+    const TEST: &str = "pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    // `wal_sender_timeout` is `PGC_USER` (read from the grid's own pg17 `pg_settings`), so the DSN's
+    // own `options` parameter — the one `replication_config` forwards into the startup packet — sets
+    // it for this walsender session. An idle walsender sends its keepalive at half of that, so the
+    // beats this leg asserts on arrive about twice a second instead of once in 30 s.
+    let dsn = format!(
+        "{}?options=-c%20wal_sender_timeout%3D1s",
+        servers[0].base_dsn
+    );
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let sfx: u32 = rand::random();
+    let tbl = format!("lvsrc_events_items_{sfx}");
+    let other = format!("lvsrc_events_other_{sfx}");
+    let publication = format!("lvsrc_events_pub_{sfx}");
+    let slot = format!("lvsrc_events_slot_{sfx}");
+    let v1 = format!("row1-{sfx}");
+    let v2 = format!("row2-{sfx}");
+
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {tbl}(id int primary key, v text); \
+             CREATE TABLE {other}(id int primary key, v text); \
+             CREATE PUBLICATION {publication} FOR TABLE {tbl} WITH (publish = 'insert');"
+        ))
+        .await
+        .expect("create the published table, an unpublished one, and the publication");
+
+    let opts = Options {
+        connect_timeout: Duration::from_secs(10),
+        status_interval: STATUS_INTERVAL,
+    };
+    let mut stream = ReplicationStream::open(&dsn, &slot, &publication, &opts)
+        .await
+        .expect("a walsender session on the DSN that asks for a 1 s wal_sender_timeout");
+    let consistent = stream
+        .create_slot()
+        .await
+        .expect("CREATE_REPLICATION_SLOT … LOGICAL pgoutput on that session");
+    stream
+        .start()
+        .await
+        .expect("START_REPLICATION SLOT ... LOGICAL accepted with CopyBothResponse");
+
+    // --- the first transaction, committed after the stream is up so all of it must still arrive ---
+    admin
+        .execute(&format!("INSERT INTO {tbl}(id, v) VALUES (1, $1)"), &[&v1])
+        .await
+        .expect("the committed INSERT of the first transaction");
+    let txn1 = read_transaction(&mut stream, &tbl, &v1).await;
+
+    // --- a commit the publication does not publish, then the idle session between the commits ---
+    admin
+        .execute(
+            &format!("INSERT INTO {other}(id, v) VALUES (1, $1)"),
+            &[&v2],
+        )
+        .await
+        .expect("a committed INSERT into the table the publication does not publish");
+    let between = wait_for_beats(&mut stream, 2).await;
+
+    // --- the second transaction: a second xid, a second self-consistent boundary pair ---
+    admin
+        .execute(&format!("INSERT INTO {tbl}(id, v) VALUES (2, $1)"), &[&v2])
+        .await
+        .expect("the committed INSERT of the second transaction");
+    let txn2 = read_transaction(&mut stream, &tbl, &v2).await;
+
+    // --- teardown first: a failure must leave no slot, publication or table behind ---
+    stream.acknowledge(txn2.end);
+    let recorded = wait_until(
+        "the server to record the acked position as confirmed_flush_lsn",
+        SERVER_DEADLINE,
+        || {
+            let admin = &admin;
+            let slot = slot.clone();
+            let ack = txn2.end;
+            async move {
+                Ok(confirmed_flush(admin, &slot)
+                    .await?
+                    .is_some_and(|f| f == ack))
+            }
+        },
+    )
+    .await;
+    let closed = stream.close().await;
+    let dropped = drop_slot(&admin, &slot).await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; \
+             DROP TABLE IF EXISTS {tbl}; DROP TABLE IF EXISTS {other};"
+        ))
+        .await;
+
+    // --- now assert ---
+    assert!(
+        txn1.described,
+        "pgoutput described {tbl} before its first change"
+    );
+    assert!(
+        !txn2.described,
+        "pgoutput describes a table ONCE per session: the second transaction repeated the Relation \
+         record, so a consumer that cached the row description per transaction would be wrong here \
+         — and the stream's relmap (S2g's RelationMaps) is what this fact is built on"
+    );
+    assert_eq!(
+        (txn1.rows, txn2.rows),
+        (1, 1),
+        "each transaction carried exactly its own row event"
+    );
+    assert!(
+        !txn1.second_begin && !txn2.second_begin,
+        "one Begin per transaction, never two open: {txn1:?} / {txn2:?}"
+    );
+    assert!(
+        !txn1.orphan_commit,
+        "no commit arrived for a transaction whose rows we never got: {txn1:?}"
+    );
+    assert!(
+        txn1.xid > 0 && txn2.xid > 0,
+        "the Begin records' transaction ids were decoded, not zeroed: {txn1:?} / {txn2:?}"
+    );
+    assert_ne!(
+        txn1.xid, txn2.xid,
+        "two transactions are two ids: {} vs {}",
+        txn1.xid, txn2.xid
+    );
+    // The boundary pair, in the direction PostgreSQL means it: `Begin.final_lsn` is where the
+    // transaction's changes end (the value the commit record itself carries as its `lsn`), and
+    // `Commit.end` is just past the commit record. So the gap between them is the commit record,
+    // tens of bytes (48 measured), and nothing of another transaction can have slipped in between.
+    for txn in [&txn1, &txn2] {
+        assert!(
+            txn.final_lsn < txn.end && txn.end - txn.final_lsn < 4096,
+            "Begin.final_lsn {} does not sit just below the Commit.end {} of the same transaction \
+             (the gap has to be the commit record itself): {txn:?}",
+            txn.final_lsn,
+            txn.end
+        );
+    }
+    assert!(
+        txn1.end < txn2.final_lsn,
+        "the two transactions did not follow one another: {txn1:?} then {txn2:?}",
+    );
+    assert!(
+        txn1.end > consistent && txn2.end > txn1.end,
+        "the commits advanced, from the slot's own starting point: {consistent} < {} < {}",
+        txn1.end,
+        txn2.end
+    );
+    assert!(
+        between.len() >= 2 && between.iter().all(|e| *e == Event::Heartbeat),
+        "between the two commits the session said nothing but {between:?} — it must have said \
+         only that it is alive, at least twice (wal_sender_timeout=1s on a session with nothing to \
+         send)"
+    );
+    closed.expect("the walsender session closed cleanly");
+    recorded.expect("the acked commit position became the slot's confirmed_flush_lsn");
+    dropped.expect("the slot is dropped");
+    cleaned.expect("the publication and both tables are dropped");
 }
 
 /// The TLS half of this row, live (`ssl = on` server, certificate verified against the DSN's

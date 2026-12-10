@@ -58,7 +58,8 @@
 //!   `Vec` plus a 39-byte `CopyData` frame — and they are on the schedule (`status_interval`) or on
 //!   the server's request, never per streamed row.
 //! - **The boundaries of a transaction are events too** (S2g). A `Begin` record's head is decoded
-//!   ([`pgoutput_head`]) and queued as `Begin { xid, final_lsn }`, a `Commit` record as `Commit`,
+//!   ([`pgoutput_head`]) and queued as `Begin { xid, final_lsn }` (the transaction id the wire
+//!   carries nowhere else, and where the transaction's changes end), a `Commit` record as `Commit`,
 //!   and a `KeepAlive` as `Heartbeat`, all through the same queue the data rides, so their order is
 //!   the server's order: every transaction arrives as `Begin`, its rows, `Commit`, in that order,
 //!   which is what the stream's consumer needs to hand a whole transaction up (S2g's item layer).
@@ -184,10 +185,11 @@ pub(crate) enum StreamEvent {
         start: u64,
         end: u64,
     },
-    /// The transaction's `Begin` record: its transaction id and final (commit) position, read
-    /// off the record's head (S2g). One of these precedes every row event of the transaction
-    /// and exactly one `Commit` follows it — the pair is what makes whole-transaction delivery
-    /// checkable downstream, which is why the loop queues it instead of dropping it.
+    /// The transaction's `Begin` record: its transaction id and where its changes end (the
+    /// record's `final_lsn`), read off the record's head (S2g). One of these precedes
+    /// every row event of the transaction and exactly one `Commit` follows it — the pair is what
+    /// makes whole-transaction delivery checkable downstream, which is why the loop queues it
+    /// instead of dropping it.
     Begin { xid: u32, final_lsn: u64 },
     /// The enclosing transaction committed (`end` is its commit position — the value to hand to
     /// [`Walsender::acknowledge`] once it is durable).
@@ -1153,7 +1155,7 @@ fn publication_option_value(names: &[String]) -> String {
 /// exactly this distinction (and its error texts on these truncation checks), so the length checks
 /// mirror its `parse_pgoutput_boundary` message for message.
 enum PgoutputHead {
-    /// The transaction's `Begin` record, decoded: its final (commit) position and its
+    /// The transaction's `Begin` record, decoded: where its changes end (`final_lsn`) and its
     /// transaction id — the two values S2g's item layer puts on the transaction's boundary
     /// (the xid is the store that transaction carries, and the only per-event cost the whole
     /// stream pays for knowing them).
@@ -1506,8 +1508,9 @@ mod tests {
     }
 
     /// A pgoutput `Begin` record: final_lsn(8) commit_time(8) xid(4). The commit time is left at
-    /// zero — nothing on this side reads it; the two values that matter are the position the
-    /// transaction will end at and its id, the one S2g's item layer stores per transaction.
+    /// zero — nothing on this side reads it; the two values that matter are where the
+    /// transaction's changes end (`final_lsn`) and its id, the one S2g's item layer stores per
+    /// transaction.
     fn begin_record(xid: u32, final_lsn: u64) -> Vec<u8> {
         let mut v = vec![b'B'];
         v.extend_from_slice(&(final_lsn as i64).to_be_bytes());
@@ -2215,8 +2218,8 @@ mod tests {
 
     /// The transaction is the unit the consumer is handed (S2g), so the loop owes it the
     /// transaction's own boundaries, in the server's order, carrying the values only these records
-    /// have: `Begin` gives the transaction id and the position it will end at, `Commit` gives the
-    /// position to ack, and the rows ride between them. A pgoutput `Message` is still not data
+    /// have: `Begin` gives the transaction id and where its changes end (`final_lsn`, below the
+    /// commit record's end), `Commit` gives the position to ack, and the rows ride between them. A pgoutput `Message` is still not data
     /// (its content is S3e's, and no consumer reads it today) and must not disturb the stream.
     /// Pinned because losing the boundary rule here would either lie about a transaction's extent
     /// or drop the records that define it.
