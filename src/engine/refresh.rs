@@ -9,7 +9,7 @@ use crate::engine::lag::{
     owe_excluded_target, since_after_round, stale_from,
 };
 use crate::engine::stream::MAX_FILTER_PARAMS;
-use crate::engine::sweep::SweepRound;
+use crate::engine::sweep::{self, SweepRound};
 use crate::engine::*;
 use crate::engine::{
     BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, Refreshed, RoundDebt,
@@ -254,12 +254,22 @@ impl Engine {
         if l.frozen || l.dirty.is_empty() || backing_off {
             return None;
         }
-        let dirty = l.dirty.take();
         let (plan, layout, name) = (l.plan.clone(), l.layout.clone(), l.name.clone());
+        // Does this round owe the read no unit cursor can walk? Read here, BEFORE the buffer leaves
+        // the version, because the XA pot's gate below may refuse it — and a refused round must leave
+        // the version exactly as it was, `all` and the buffered rows and `since` and the remembered
+        // images all still in place ([`sweep::admit_whole_read`], review R-2'1). A round that also
+        // owes a rebuild is not a whole-read round: the rebuild is served by the streamed build, whose
+        // bytes the BUILD budget bounds, and `dirty.all` on such a round is paid by the rebuild.
+        let owes_all = l.dirty.all && !l.dirty.rebuild;
+        let dirty = l.dirty.take();
         // C-01 (#7), R1: this round IS the re-read a refused row image was answered with, so
         // the latch of every table it reads opens again: rows refused from here on are changes
         // this read did not see and earn their own decision (see [`ImageRefusals::release`]).
         // Free while nothing is refused — the map is empty; never per binlog event.
+        // Releasing it and then not reading (the refusal below) costs nothing: the view still owes
+        // `all`, so the round that does read releases it again, and a row image refused in the
+        // window re-arms the latch and earns its own decision then.
         self.image_refusals.release(&plan);
         // Two kinds of excluded target, and they are not alike. `lag` holds the ones whose WRITES
         // failed: the round must not hand them another connection. `behind` holds the ones that
@@ -450,8 +460,98 @@ impl Engine {
             }
             return None;
         }
+        // Last uses of the live version: everything below reads locals, so the round's own decision
+        // can take `self.slots[i]` again (the refusal writes the slot, not the version).
         let recent = std::mem::take(&mut l.recent);
         let since = l.since.clone();
+        // The whole-view read of the live version, asked of the XA pot BEFORE any of its bytes exist
+        // (review R-2'1 of the 2026-12-05 reconciliation, PR #588's guard: "charge AND REFUSE an unfit
+        // whole-view read" — a bound that only measures after the fact bounded nothing). What a unit
+        // cursor can walk is bounded by its chunks and passes free. What none can walk is the read
+        // that holds the view — every row of it, and the `Prepared` converted from them, in this
+        // process at once — and one XA transaction shedding a table that `k` views read marks all of
+        // them `all` in the same tick, so `k` such reads want to start together.
+        // [`sweep::admit_whole_read`] charges one share of the pot for the duration of the round and
+        // says no when there is no share to give.
+        //
+        // A read that is refused does not start, and these next two things are what make that a wait
+        // rather than a freeze — without the second the view would sit on a quiescent source forever:
+        // * what this function took from the version goes back to it exactly as it came: `merge`
+        //   folds the whole buffer (`all`, the units, the base-row keys, the tally) and the lookback
+        //   images go back by assignment, nothing else was touched. The round never began: nothing was
+        //   read, nothing was written, and `since` still holds the replay position of what is
+        //   buffered, so those rows are re-read, never dropped;
+        // * the slot gets `retry_at`, because nothing else can wake it: `flush_deadline`'s sweep arm
+        //   needs `s.sweep.is_some()` and a read that never started started no sweep, its rebuild arm
+        //   needs `rebuild` (or `all` on a `Mode::Full` plan) and this is neither, and a non-empty
+        //   buffer is not a timer. The `retry_at` arm is the only one that fires — its filter is
+        //   `!dirty.is_empty()`, whose first conjunct is `all`.
+        //
+        // What is deliberately NOT asked here: a global aggregate (its whole read is one row, or the
+        // few a `LIMIT` caps), a round that owes a rebuild (`owes_all`, served by the streamed build,
+        // whose bytes the build budget bounds), a `Mode::Full` view (it is rebuilt above), and a
+        // lagging target's catch-up (it owes units and never `all`, `retry_lag`'s debug_assert, guard
+        // R1 of #265). So this is the one place a whole-view read of the LIVE version begins, in either
+        // maintenance mode, which is why one check covers both. Cost: five compares per round, and for
+        // a view that really reads whole two relaxed loads plus one `fetch_update` — once per refresh,
+        // never per binlog event.
+        let mut whole_read = None;
+        if owes_all && !matches!(plan.mode, Mode::Global) {
+            let why = sweep::whole_read_reason(
+                &plan,
+                &layout,
+                targets.iter().map(|t| self.targets[t.as_str()].kind),
+            )
+            .or_else(|| {
+                // The supervisor's conjunct of the same guard, asked here too so the answer this
+                // gate refuses on is the answer `Supervisor::run` would have taken: pools too small
+                // to spare a permit for each cursor mean the run reads the view whole even for a
+                // plan a cursor could walk. The sequential engine dials no cursor pool, so it has
+                // no such conjunct.
+                (self.sup.is_some()
+                    && !sweep::pool_permits(
+                        self.cfg.supervisor.max_source,
+                        targets
+                            .iter()
+                            .map(|t| self.cfg.supervisor.max_for_target(t)),
+                    ))
+                .then_some(sweep::WholeReason::PoolPermits)
+            });
+            if let Some(reason) = why {
+                match sweep::admit_whole_read(reason) {
+                    Some(guard) => {
+                        self.slots[i].whole_refusals = 0;
+                        whole_read = Some(guard);
+                    }
+                    None => {
+                        let n = self.slots[i].whole_refusals + 1;
+                        self.slots[i].whole_refusals = n;
+                        let p = supervisor::Policy::READS;
+                        let delay = supervisor::backoff(n.min(p.attempts), p.base, p.cap, p.jitter);
+                        let view = self.slots[i].name.clone();
+                        self.slots[i].retry_at = Some(Instant::now() + delay);
+                        // What the round would have consumed goes back where it came from, whole: the
+                        // debt is exactly where it was, so the retry re-reads the same rows.
+                        let l = self.slots[i].live.as_mut().expect(
+                            "live: the buffer and the lookback were taken from this version above",
+                        );
+                        l.dirty.merge(dirty);
+                        l.recent = recent;
+                        // One line per refusal, paced by the backoff it installs (so at most one per
+                        // `delay` per view), and it names what the two `/metrics` numbers say: which
+                        // reason made this read whole, and what is holding the pot.
+                        warn!(view = %view, reason = reason.label(), retry_in = ?delay,
+                            held = crate::metrics::xa_held_gauge().held(),
+                            budget = crate::metrics::xa_held_gauge().budget(),
+                            "the whole-view read this view owes does not fit the bytes the XA hold is \
+                             bounded by, so it did not start: the view keeps its whole-view debt and \
+                             asks again after the backoff; the rows it will read stay in the source \
+                             meanwhile, and the saved position keeps waiting for them");
+                        return None;
+                    }
+                }
+            }
+        }
         Some(LiveRefresh {
             plan,
             layout,
@@ -464,6 +564,7 @@ impl Engine {
             def_id,
             replan_pending,
             full_due,
+            whole_read,
         })
     }
 
@@ -627,6 +728,10 @@ impl Engine {
             def_id,
             replan_pending,
             full_due,
+            // The round's share of the XA pot, given back when this function's frame ends: the read it
+            // paid for is over by here (`refresh` returned before this was called), and the bytes the
+            // rows it read occupied must stop counting at the round that ends their life.
+            whole_read: _whole_read,
         } = st;
         if let Some(l) = self.slots[i].live.as_mut() {
             l.recent = recent;
@@ -970,14 +1075,23 @@ impl Engine {
             // and `lag_service` assert it — a `Lag` entry that still says `all` never reaches this
             // branch, in either maintenance mode.
             //
-            // The read is a sweep (R-02): [`crate::engine::sweep`] walks the view's units from two
-            // server cursors, a chunk per statement, across rounds of the flush loop, so no path
-            // here holds the view and no round starves the binlog reader. Only a view no cursor can
-            // walk takes the single read below, unchanged: one with no unit list to stream, or one
-            // with a PostgreSQL target, whose unit cursor is the sweep's deferred PostgreSQL leg
-            // (lv-super's ruling 7) — half-sweeping it would leave the units that vanished from the
-            // source sitting in the table. `swept` says the sweep answered the debt in this round:
-            // then the single read is skipped and the unit path below finishes the round's work.
+            // What the sweep covers, and what it does not (R-02, and the correction PR #588's review
+            // R-7 asked for): [`crate::engine::sweep`] walks a plan a cursor CAN walk from two server
+            // cursors, a chunk per statement, across rounds of the flush loop — for those views no path
+            // holds the view and no round starves the binlog reader. The claim does NOT cover the read
+            // below. A view no cursor can walk — no unit list to stream, a window or a top-N, or a
+            // PostgreSQL target whose unit cursor is the sweep's deferred leg (lv-super's ruling 7, so
+            // it is refreshed as it was rather than half swept, which would leave the units that
+            // vanished from the source sitting in the table) — takes ONE `SELECT` over the whole view
+            // and holds every row of it, plus the `Prepared` converted from them, in this process until
+            // the apply returns. Its peak is `O(view size)`, and that is the one exposure chunking has
+            // left open (lv-super's ruling of 2026-12-06, its own task `02-mem-chunk-whole-read`). What
+            // this PR does bound is how many such reads run at once, and it does it before the read
+            // starts: `live_begin` asked the XA pot for this round's share and would not start the round
+            // without it, so `k` views marked `all` by one shed XA table cannot each hold a whole view in
+            // memory at the same moment. `swept` says the sweep answered the debt in this round: then the
+            // single read is skipped and the unit path below finishes the round's work.
+            let mut whole_reason: Option<sweep::WholeReason> = None;
             match self
                 .sweep_round(
                     i,
@@ -991,7 +1105,10 @@ impl Engine {
                 )
                 .await?
             {
-                SweepRound::Whole => {}
+                // No cursor could walk it, for this reason: the read below is the read, its share of
+                // the pot is already charged (the guard rides on the round's `LiveRefresh`), and the
+                // reason is what the `whole_*` kind of the shared gauge counted it under.
+                SweepRound::Whole(reason) => whole_reason = Some(reason),
                 SweepRound::Running => {
                     // The sweep stands on the slot, and so does `dirty.all`: the view owes the
                     // chunks that are still to come. Everything the round's buffers held goes back
@@ -1033,6 +1150,16 @@ impl Engine {
                 }
             }
             if !swept {
+                // The read no cursor could walk. One line for it, in the same words the `whole_*` kind
+                // of the shared gauge counts it in (review R-7 / #599): the metric says how often each
+                // reason sent a view here, this says which view and at which position — and the share of
+                // the pot this read holds is charged, so `/metrics` can show it.
+                if let Some(r) = whole_reason {
+                    debug!(view = %plan.name, table, read_at = %self.boundary.to_position(),
+                        reason = r.label(), held = crate::metrics::xa_held_gauge().held(),
+                        "whole-view refresh: no unit cursor could walk this plan, reading the source \
+                         whole in one statement");
+                }
                 let fresh = self.caps.fresh_snapshot;
                 // One wait per whole-view read (PR G §3.2): the read endpoint must have applied
                 // the set the engine consumed, at the bound, before any row is read.

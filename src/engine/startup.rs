@@ -655,6 +655,12 @@ impl Engine {
         // (R-01, budget PR M4): the counter and stop-keep at the put/child/parent call sites of
         // `crate::accumulate` read it as one relaxed load per keep, never resolve anything.
         crate::accumulate::set_cascade_budget(cfg.mem.cascade_hold_bytes as u64);
+        // The XA pot's bound travels with them (review R-01 / R-7.2, PR #588): the shared `xa` kind
+        // publishes the bound it enforces next to the bytes it holds, and the two are written from
+        // this one call, so `/metrics` cannot show an operator a budget the engine does not apply.
+        // It also registers the reasons a whole refresh is not a sweep, so those rows exist before
+        // the first whole read asks.
+        crate::engine::sweep::install_xa_bound(cfg.mem.xa_hold_bytes as u64);
         let mut dedup = crate::exec::Dedup::new(
             zero.clone(),
             cfg.batch_max_keys.max(1),
@@ -752,7 +758,7 @@ impl Engine {
             image_refusals: ImageRefusals::default(),
             catalog_failures: CatalogFailures::default(),
             xa_current: None,
-            xa_pending: HashMap::new(),
+            xa_pending: XaPending::default(),
             defs_dirty: false,
             state_check: false,
             shown: HashMap::new(),
@@ -1507,6 +1513,7 @@ impl Engine {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            whole_refusals: 0,
             replan_after: false,
             rebuild_asked: None,
             // The value that decides a rebuild request is set after the plan (load_slots,

@@ -87,6 +87,19 @@ counters!(
     // holding the reported position: a growing number next to a position that finally moves is the
     // bound doing its job, a growing number with the position still is the target's own fault.
     lag_targets_released,
+    // What the XA byte bound cost is not a pair of hand-written counters of this list any more
+    // (review R-7.2 / #599, PR #588): the bytes the unresolved transactions hold are the `held` of
+    // the shared `xa` kind, the times its budget said no are that kind's `decisions`, and the bound
+    // it is held to is rendered beside them — `lazyview_bytes_held{kind="xa"}`,
+    // `lazyview_budget_decisions_total{kind="xa"}`, `lazyview_bytes_budget_bytes{kind="xa"}`
+    // (`crate::metrics::HeldGauge`, `crate::metrics::xa_held_gauge`). What is still counted HERE is what the
+    // bound GAVE UP, in the two units an operator reads it in: row images refused or shed by
+    // `XaPending::shed_victim` / `Engine::xa_shed_table` (`xa_rows_dropped`) and prepared transactions
+    // given up by `Engine::shed_aged_xa_rows` (`xa_txn_shed`). Their units differ — rows and
+    // transactions — which is why they are counters and not the kind's one `decisions` number, the
+    // same split `lag_keys_dropped` and `lag_targets_released` make for the lag hold.
+    xa_rows_dropped,
+    xa_txn_shed,
     // Failed refresh attempts of live views (each retried with backoff, never a rebuild).
     refresh_errors,
     definition_reloads,
@@ -247,8 +260,12 @@ pub struct Gauges {
 /// decisions its budget made, and the budget it is held to — as `kind`s of one type instead of one
 /// hand-written pair of atomics per buffer. `cascade` is the first kind (`crate::accumulate`: the
 /// child rows the cascade cache keeps, the counter `Config::mem.cascade_hold_bytes` bounds, the
-/// decisions reported per flush by `publish_stats`); the rows of a prepared XA transaction are the
-/// next kind and register through the same function without this type changing.
+/// decisions reported per flush by `publish_stats`); the XA hold is the second
+/// ([`crate::engine::stream`]: the rows the unresolved XA transactions keep AND the whole-view reads
+/// charged against the same pot, bounded by `Config::mem.xa_hold_bytes`), and the reasons a view's
+/// whole refresh is not a chunked sweep are kinds of the same type too
+/// ([`crate::engine::sweep::WholeReason`]) — all of them register through [`held_gauge`] without
+/// this type changing.
 ///
 /// # The `cascade` kind, as an operator reads it
 ///
@@ -268,6 +285,46 @@ pub struct Gauges {
 /// gone for the views that arrive after. The remedy is more memory to the process
 /// (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold and so this budget follow) or fewer cascade
 /// views; a held far below budget with no decisions rising says the caches simply are not full.
+///
+/// # The `xa` kind, as an operator reads it
+///
+/// `lazyview_bytes_held{kind="xa"}` is the XA pot, ONE process-wide bound
+/// (`Config::mem.xa_hold_bytes`) with two kinds of debtor drawing from it (review R-1 / R-8 of the
+/// 2026-12-05 reconciliation: one byte budget, not two, and no double-spend of the same bytes):
+///
+/// * the rows the unresolved XA transactions keep — the open one plus every prepared one, each rows
+///   event charged by its own logged size ([`crate::engine::stream`]'s `XaTxn::bytes`);
+/// * the share each whole-view read that no unit cursor could walk holds for the duration of its
+///   read ([`crate::engine::sweep::admit_whole_read`]).
+///
+/// The second debtor is what makes the AGGREGATE peak of `k` concurrent whole reads bounded, which
+/// is what the guard of PR #588 asked for (its exposure: one XA transaction shedding a table read by
+/// `k` views marks all of them `dirty.all` at once, and every view no cursor can walk then reads its
+/// source whole, at the same moment). A read asks the pot for one share of it — the pot divided by
+/// [`crate::engine::sweep::WHOLE_READ_SHARES`] — in one `fetch_update`, so `k` such reads cannot all
+/// start: the ones that do not fit are refused (R-2'1: the view keeps `dirty.all`, stays owed, and
+/// gets the slot's `retry_at` as its wake). What one share buys is concurrency in proportion to the
+/// pot; what the pot cannot answer for is the size of a SINGLE read, which no check before the read
+/// can know (the source answers only when it streams). So one read whose share does not fit may
+/// still start, alone and uncharged, when nothing else is in the pot: that one read's peak is today's
+/// `O(view size)`, and only chunking closes it (lv-super's ruling of 2026-12-06, its own task
+/// `02-mem-chunk-whole-read`). Everything else the pot is a hard bound.
+///
+/// `lazyview_budget_decisions_total{kind="xa"}` counts every time this pot said no: a rows event
+/// whose images were not kept, and a whole-view read that was refused rather than started. `held`
+/// sitting at `budget` with that counter rising is the bound doing its work; what to compare it with
+/// is the `lazyview_xa_*` counters (rows given up, transactions shed) and
+/// `lazyview_bytes_budget_bytes{kind="xa"}`. The remedy for a pot that is always full is more memory
+/// to the process (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the derived holds follow) or fewer XA
+/// transactions and whole-refresh views at once.
+///
+/// The `whole_*` kinds hold no bytes: their `decisions` is the tally of *why* a view's whole refresh
+/// could not be a chunked sweep at all (a non-MySQL target, or which
+/// conjunct of [`crate::engine::sweep::whole_read_reason`] failed —
+/// see [`crate::engine::sweep::WholeReason`]), one per whole-view ask, whether the read was then
+/// admitted or refused. Read `whole_non_mysql` or `whole_not_incremental` rising together with
+/// `kind="xa"` decisions and the answer to "why is this view reading its source whole, and why is
+/// that read waiting" is in two numbers instead of a log search.
 ///
 /// # Why its value is never a stored copy
 ///
@@ -307,17 +364,29 @@ pub struct HeldGauge {
     budget: AtomicU64,
 }
 
-/// Test-only count of the aggregate reads [`HeldGauge::held`] does, counted at the atomic itself —
-/// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614), for the byte bound that
-/// reads this aggregate once per kept child row (`crate::accumulate::cache_child`): what a keep
-/// pays must not grow with how many owners charge the kind. A timer says this host was fast on the
-/// day it ran; this count says the code reads ONE number.
+/// Test-only counts of the work the code that holds bytes does, counted AT the site that does it —
+/// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614). A timer says this host was
+/// fast on the day it ran; these counts say what the code touches, whatever the size of what it
+/// could touch. Three of them, one per site the byte bounds were found to read per event:
+///
+/// * [`load`]: one read of a kind's aggregate ([`HeldGauge::held`]), which the keep site of a
+///   cascade cache pays per kept child row (`crate::accumulate::cache_child`) — what a keep pays
+///   must not grow with how many owners charge the kind;
+/// * [`prepared_ask`]: one prepared XA transaction the XA keep gate looked at
+///   (`crate::engine::stream::Engine::xa_keep_rows`) — the per-rows-event ask must look at ONE
+///   prepared transaction, not at every unresolved one (guard R3, PR #588 round 8, pinned by
+///   `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds`);
+/// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
+///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
+///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`).
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
 
     thread_local! {
         static LOADS: Cell<u64> = const { Cell::new(0) };
+        static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
+        static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
     }
 
     /// One load of a kind's aggregate, from the code that asks for it.
@@ -328,6 +397,26 @@ pub(crate) mod work {
     /// The aggregate loads made on this thread since the last call.
     pub(crate) fn take() -> u64 {
         LOADS.with(|v| v.replace(0))
+    }
+
+    /// One prepared XA transaction looked at by the XA keep gate.
+    pub(crate) fn prepared_ask() {
+        PREPARED_ASKS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The prepared transactions looked at on this thread since the last call.
+    pub(crate) fn take_prepared_asks() -> u64 {
+        PREPARED_ASKS.with(|v| v.replace(0))
+    }
+
+    /// One trip through [`held_gauge`]: its mutex and the scan of the registered kinds.
+    pub(crate) fn registry_lock() {
+        REGISTRY_LOCKS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The registry visits made on this thread since the last call.
+    pub(crate) fn take_registry_locks() -> u64 {
+        REGISTRY_LOCKS.with(|v| v.replace(0))
     }
 }
 
@@ -343,6 +432,29 @@ impl HeldGauge {
         if bytes != 0 {
             self.held.fetch_add(bytes, Ordering::Relaxed);
         }
+    }
+
+    /// The admission form of [`Self::charge`]: charge `bytes` **only if** the kind stays inside the
+    /// budget it is held to, in one `fetch_update` so no other owner of the kind can fill the pot
+    /// between a caller's check and its charge. `false` means nothing was charged — the pot said no.
+    ///
+    /// This is the mechanism behind "do not start an unfit read" (review R-2'1 of the 2026-12-05
+    /// reconciliation): a bound that only *measures* after the fact is a bound that was never
+    /// applied, so the code that would take the bytes asks here first. It deliberately does not
+    /// count a decision: the caller knows which kind of no it was told (a refused keep and a refused
+    /// whole-view read are read as different things), so it calls [`Self::decide_n`] itself and says
+    /// which in a comment.
+    pub fn try_admit(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let budget = self.budget();
+        self.held
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                let after = v.saturating_add(bytes);
+                (after <= budget).then_some(after)
+            })
+            .is_ok()
     }
 
     /// Gives `bytes` back, the exact counterpart of [`Self::charge`]. An unbalanced release — more
@@ -393,8 +505,9 @@ impl HeldGauge {
     }
 
     /// Records the budget this kind is held to, as startup resolved it. Called from the one place
-    /// that installs the bound (`crate::accumulate::set_cascade_budget`), so the gauge and the
-    /// bound an operator is being held to cannot drift apart.
+    /// that installs the bound for that kind (`crate::accumulate::set_cascade_budget` for
+    /// `cascade`, [`crate::engine::sweep::install_xa_bound`] for `xa`), so the gauge and the bound an
+    /// operator is being held to cannot drift apart.
     pub fn set_budget(&self, bytes: u64) {
         self.budget.store(bytes, Ordering::Relaxed);
     }
@@ -424,7 +537,14 @@ static HELD: Mutex<Vec<&'static HeldGauge>> = Mutex::new(Vec::new());
 /// with several engines reading one number. Called at startup by the code that owns the bytes
 /// (`crate::accumulate` for `cascade`) and by a test that wants to prove the kind machinery counts
 /// and renders independently per kind (`tests::a_kind_counts_held_bytes_and_decisions_on_its_own`).
+///
+/// A path that runs per kept row image or per XA transaction must NOT come here: it takes this
+/// registry's mutex and scans the kinds for a number that never changes, which is why
+/// [`crate::accumulate::cascade_held_gauge`] and [`xa_held_gauge`] exist. Every visit is counted
+/// under `cfg(test)` ([`work::registry_lock`]) so the paths that must not pay it can prove it.
 pub fn held_gauge(kind: &'static str) -> &'static HeldGauge {
+    #[cfg(test)]
+    work::registry_lock();
     let mut m = lock(&HELD);
     if let Some(g) = m.iter().copied().find(|g| g.kind == kind) {
         return g;
@@ -442,6 +562,35 @@ pub fn held_gauge(kind: &'static str) -> &'static HeldGauge {
 /// Every registered kind, for the Prometheus endpoint.
 pub fn held_gauges() -> Vec<&'static HeldGauge> {
     lock(&HELD).clone()
+}
+
+/// The kind of the engine's XA hold in the shared registry ([`HeldGauge`], review R-7.2 of the
+/// 2026-12-05 reconciliation): `/metrics` shows `lazyview_bytes_held{kind="xa"}`,
+/// `lazyview_budget_decisions_total{kind="xa"}` and `lazyview_bytes_budget_bytes{kind="xa"}`. The
+/// rows the unresolved XA transactions keep AND the whole-view reads charged against the same pot
+/// are this one number, because they are the one budget (`Config::mem.xa_hold_bytes`) — the type's
+/// operator section says how to read them together.
+pub const XA_HELD_KIND: &str = "xa";
+
+/// The process's `xa` gauge, registered on first use and cached so the charge and admission paths
+/// take no lock — the same arrangement [`crate::accumulate::cascade_held_gauge`] uses for
+/// `cascade`, for the same reason: what the registry costs on a path that runs per kept row image
+/// or per whole-view refresh is a mutex nobody needs to pay.
+pub fn xa_held_gauge() -> &'static HeldGauge {
+    static GAUGE: std::sync::OnceLock<&'static HeldGauge> = std::sync::OnceLock::new();
+    GAUGE.get_or_init(|| held_gauge(XA_HELD_KIND))
+}
+
+/// How many whole-view reads that no unit cursor could walk are in flight in this process, the
+/// other half of what [`admit_whole_read`](crate::engine::sweep::admit_whole_read) decides with:
+/// bytes answer for the many-small case, this answers for the one-big case (at most one read whose
+/// share does not fit may run, and only while this is `0`). Process-wide like the pot, for the same
+/// reason ([`HeldGauge`]'s scope note): the exposure the bound exists for is the process's memory,
+/// not one engine's view of it. Balanced by [`WholeRead::drop`](crate::engine::sweep::WholeRead),
+/// so it cannot drift the way a stored gauge could (#599).
+pub fn unfit_whole_reads() -> &'static AtomicU64 {
+    static N: AtomicU64 = AtomicU64::new(0);
+    &N
 }
 
 /// Gauges of one supervisor connection pool (`pool` = `read` | `write`, `endpoint` = `source` or

@@ -1163,7 +1163,37 @@ where
         return;
     };
     let groups: Vec<Vec<Server>> = servers.into_iter().map(|s| vec![s]).collect();
-    run_groups(test, groups, f);
+    run_groups(test, groups, false, f);
+}
+
+/// [`scenario`], with the flavors run ONE AFTER ANOTHER in this process instead of side by side.
+///
+/// For a test whose subject is state the engine keeps once per PROCESS, not once per engine: the
+/// XA pot (`lazyview::metrics::xa_held_gauge`, one byte budget for every engine of the process, PR
+/// #588) is the case that needed it. Every engine of the process charges that pot, refuses against
+/// it and releases into it, so with the flavors side by side the engines of the other flavors fill
+/// the bytes this flavor's engine is judged on (CI run 48209365068, shard D: `xa_hold_aged_shed`
+/// timed out on mysql80 and percona84 waiting for the pot to come down to half its budget, a pot the
+/// engines of the group's other flavors were charging at the same time). One flavor at a time is the
+/// shape the product runs in — one engine per process — and the price is the flavors' sum of time
+/// instead of their maximum, so keep it to the tests whose assertions are about that process-wide
+/// state. It does not stop the OTHER
+/// tests of the binary from running beside this one (`--test-threads` above 1): a binary with such
+/// tests serializes them itself (`tests/xa.rs`'s `POT` lock).
+pub fn scenario_one_at_a_time<F, Fut>(test: &str, f: F)
+where
+    F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    let Some(servers) = servers() else {
+        skip_scenario(
+            test,
+            "LAZYVIEW_TEST_DSNS is not set (e.g. export LAZYVIEW_TEST_DSNS=$(scripts/test-servers.sh dsns))",
+        );
+        return;
+    };
+    let groups: Vec<Vec<Server>> = servers.into_iter().map(|s| vec![s]).collect();
+    run_groups(test, groups, true, f);
 }
 
 /// Runs `f` once per source flavor with `n_peers` other entries as peers (rotating through the
@@ -1194,7 +1224,7 @@ where
                 .collect()
         })
         .collect();
-    run_groups(test, groups, f);
+    run_groups(test, groups, false, f);
 }
 
 /// Multi-server scenarios skipped so far in this test binary, with what they needed (see
@@ -1259,7 +1289,9 @@ pub fn skip_multi(test: &str, need: usize, have: usize) {
     );
 }
 
-fn run_groups<F, Fut>(test: &str, groups: Vec<Vec<Server>>, f: F)
+/// Runs every group of `groups` as its own scenario context: side by side, or with `one_at_a_time`
+/// each group only after the previous one ended (see [`scenario_one_at_a_time`]).
+fn run_groups<F, Fut>(test: &str, groups: Vec<Vec<Server>>, one_at_a_time: bool, f: F)
 where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
@@ -1274,6 +1306,7 @@ where
     let test_name = test.to_string();
     let failures: Vec<String> = rt.block_on(async move {
         let mut handles = Vec::new();
+        let mut ended = Vec::new();
         for servers in groups {
             let new_ctx = {
                 let test_name = test_name.clone();
@@ -1309,11 +1342,19 @@ where
                 let n = names.lock().unwrap().clone();
                 compare_renamed(&rctx, &n, plain.unwrap(), renamed.unwrap())
             });
-            handles.push((label, h));
+            if one_at_a_time {
+                // The next group starts once this one has ended, its engines included.
+                ended.push((label, h.await));
+            } else {
+                handles.push((label, h));
+            }
+        }
+        for (label, h) in handles {
+            ended.push((label, h.await));
         }
         let mut failures = Vec::new();
-        for (label, h) in handles {
-            match h.await {
+        for (label, r) in ended {
+            match r {
                 Ok(Ok(())) => {}
                 Ok(Err(msg)) => failures.push(msg),
                 Err(e) => failures.push(format!(
