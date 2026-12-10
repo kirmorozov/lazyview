@@ -821,17 +821,54 @@ cluster=false'
   #     run #615 exists for and the path every other case here only reads. Case 21 pins the literal, which
   #     a rewording slips past; this case DRIVES the step. It EXTRACTS ci ok's own verdict script from
   #     ci.yml -- its first line (`jq -r 'to_entries[] ...' | tee results.txt`) through its `exit "$rc"` --
-  #     and runs it over a `needs` fixture built from ci.yml's own `needs:` list for the `ci-ok` job: the
-  #     named jobs report success, every other job `skipped`, which is the shape of a run that executed
-  #     exactly its must-list. Each shape is driven twice: once as it happens (must pass, with no
-  #     `::error::` anywhere in the step's output) and once with one required check missing from the
-  #     successes (must fail, naming that job). Break the `COVERED` guard on the third `must=` line and the
-  #     (covered=true, base_covered=true) shape fails here on both counts.
+  #     ANCHORED to the `ci-ok` job, never by the first match in the file (both anchors are lines any
+  #     step of this workflow can contain; see ok_step_bounds), and runs it over a `needs` fixture built
+  #     from ci.yml's own `needs:` list for the `ci-ok` job: the named jobs report success, every other
+  #     job `skipped`, which is the shape of a run that executed exactly its must-list. Each shape is
+  #     driven twice: once as it happens (must pass, with no `::error::` anywhere in the step's output)
+  #     and once with one required check missing from the successes (must fail, naming that job). Break
+  #     the `COVERED` guard on the third `must=` line and the (covered=true, base_covered=true) shape
+  #     fails here on both counts.
   local okdir="$dir/ci-ok" oksrc="$dir/ci-ok/ci-ok.sh"
   mkdir -p "$okdir"
-  local ok_from ok_to
-  ok_from=$(grep -nF -m1 'tee results.txt' .github/workflows/ci.yml | cut -d: -f1)
-  ok_to=$(grep -nF -m1 'exit "$rc"' .github/workflows/ci.yml | cut -d: -f1)
+  # ok_step_bounds <ci.yml> -> "<tee line>\t<exit line>\t<step name>", the two anchors of the verdict
+  # step, searched for INSIDE the `ci-ok` job and FORWARD only. The anchor is the job id (the same
+  # `ci-ok` id the needs fixture is read by below), not the first match in the file: `exit "$rc"` and
+  # even `tee results.txt` are lines any step of a 4 800-line workflow can contain, and reading the
+  # first match made this case depend on where some other PR happened to put such a line. #588 added a
+  # step to the job ABOVE `ci ok` whose run ends in `rc=${PIPESTATUS[0]} … exit "$rc"`, ~1 230 lines
+  # before the verdict step: `ok_to` landed before `ok_from`, no step was extracted at all, and every
+  # assertion below then read an absent file (0 job results, exit 127). What the step IS is pinned by
+  # content, not by its name, so rewording the step name stays fine.
+  # One action block, all conditions inside it: mawk reads a `/regex/` pattern that FOLLOWS an action
+  # block as a division and the rule silently never fires, so a `/- name:/`-style rule there is a trap.
+  ok_step_bounds() {
+    awk '
+      /^  ci-ok:[[:space:]]*$/ { injob = 1; next }
+      injob && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { exit }   # the next job: the verdict step is behind us
+      !injob { next }
+      {
+        line = $0; sub(/^[[:space:]]+/, "", line)
+        if (index(line, "- name: ") == 1) step = line
+        if (!from && index(line, "tee results.txt")) { from = NR; okstep = step }
+        if (from && !to && line == "exit \"$rc\"") to = NR
+      }
+      END { if (from && to) print from "\t" to "\t" (okstep == "" ? "?" : okstep) }' "$1"
+  }
+  # ok_step_text <ci.yml> -> that step's own lines, dedented (empty when the step is not found)
+  ok_step_text() {
+    local b from to
+    b=$(ok_step_bounds "$1")
+    IFS=$'\t' read -r from to _ <<<"$b"
+    if [ -z "$from" ] || [ -z "$to" ] || [ "$to" -le "$from" ]; then echo ''; return; fi
+    sed -n "${from},$(( to - 1 ))p" "$1" | sed -e 's/^[[:space:]]*//'
+  }
+  local ok_bounds ok_from ok_to ok_step
+  ok_bounds=$(ok_step_bounds .github/workflows/ci.yml)
+  IFS=$'\t' read -r ok_from ok_to ok_step <<<"$ok_bounds"
+  # the step name goes into the two error messages below inside double quotes: no quote, backtick or
+  # dollar can survive into it, or a step named that way would run a command here (\047 is a quote)
+  ok_step=$(printf '%s' "$ok_step" | tr -d '`$"'$'\047''\\')
   if [ -n "$ok_from" ] && [ -n "$ok_to" ] && [ "$ok_to" -gt "$ok_from" ]; then
     sed -n "${ok_from},$(( ok_to - 1 ))p" .github/workflows/ci.yml | sed -e 's/^[[:space:]]*//' > "$oksrc"
     cat >> "$oksrc" <<TAIL
@@ -840,7 +877,7 @@ echo "MUST=[\$must]" > "\$LV_OK_MUST"
 exit "\$rc"
 TAIL
   else
-    err "case 22 could not find ci ok's verdict step in ci.yml (its 'tee results.txt' line or its 'exit \"\$rc\"'): the must-list would go undriven"
+    err "case 22 could not find ci ok's verdict step in ci.yml (the 'tee results.txt' line through the 'exit \"\$rc\"' after it, inside the ci-ok job; it settled on step '${ok_step:-<none>}'): the must-list would go undriven"
   fi
   local pat
   for pat in 'must="scope lint unit"' '[ "$COVERED" != true ] || must="scope"' 'while read -r job result' \
@@ -848,6 +885,24 @@ TAIL
     grep -qF "$pat" "$oksrc" 2>/dev/null \
       || err "the extracted ci ok step does not contain '$pat': case 22 is driving something other than the verdict step"
   done
+  # The #588 red, pinned: a step ABOVE `ci ok` whose run ends in `exit "$rc"` must not move the anchors.
+  # The fixture is ci.yml with such a step appended to the job before `ci ok`, exactly the shape of a PR
+  # that adds a guarded test step anywhere in the workflow. Compared is the step the extractor settles
+  # on, not the line numbers: the fixture shifts every later line by the four it inserts.
+  local ok_decoy="$dir/ci.yml.decoy" ok_decoy_text ok_real_text
+  awk '
+      /^  ci-ok:[[:space:]]*$/ {
+        if (!inserted) {
+          print "      - name: decoy step of the job above ci ok"
+          print "        run: |"
+          print "          rc=0"
+          print "          exit \"$rc\""
+          inserted = 1 } }
+      { print }' .github/workflows/ci.yml > "$ok_decoy"
+  ok_decoy_text=$(ok_step_text "$ok_decoy")
+  ok_real_text=$(ok_step_text .github/workflows/ci.yml)
+  [ -n "$ok_real_text" ] && [ "$ok_decoy_text" = "$ok_real_text" ] \
+    || err "case 22's extractor is not anchored to the ci-ok job: a step above \`ci ok\` that ends with 'exit \"\$rc\"' changed the step it extracts (it settled on '$ok_step'), the way #588 lost its verdict step"
   # the job ids the step reads: `ci ok`'s own `needs:` list, the same set `to_entries` walks there.
   local okneeds="$dir/ci-ok-needs" okn
   yml_jobs | awk -F'\t' '$1 == "ci-ok" { print $2 }' | tr -d '[]' | tr ',' '\n' \
