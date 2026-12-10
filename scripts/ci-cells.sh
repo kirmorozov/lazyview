@@ -342,6 +342,19 @@ src/lib.rs                               base lts
 # pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
 # this suite. LAZYVIEW_TEST_STRICT=xa_ plus REQUIRE_PG=1 make a skip of this test a failure there, so the
 # number the finding rests on (that read count does not grow with the view) is proven in CI, not assumed.
+# The SQL audit (task_e8ea84d243ab, 2026-12-10) adds two lib legs rows below:
+# `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
+# setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
+# reconcile and its INVALID sweep, the write statements, the fence), run by name per major by the
+# ci.yml step "target-side live SQL leg" of integration-pg with LAZYVIEW_TEST_REQUIRE_PG=1 (every
+# major on the full tier, the newest GA on fast). `pg` and not `pgall`: integration-pg-multi runs
+# no such step, and naming it would claim a cell that does not read these tests.
+# `pgsrc::catalog::live::` (unit pgsrc) — the live legs of the pg_catalog reads of
+# src/pgsrc/catalog.rs (COLUMNS_SQL, the relkind probe with its view/matview/sequence refusals,
+# FK_SQL — never KEYS_SQL, whose fix S2g part 2 owns), run by name per major by the ci.yml step
+# "catalog live SQL leg" of integration-pgsrc with LAZYVIEW_TEST_REQUIRE_PG=1, the slot legs'
+# shape above. Both filters are the whole module, so rule 5 requires every new leg by name in its
+# step — a leg that stops running turns that step red instead of vanishing quietly.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -350,6 +363,7 @@ lib                 pgsrc::walsender::tests::                                   
 lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
 lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
 lib                 target::postgres::connect::tests::verify_full_  pgall
+lib                 target::postgres::live::                        pg
 lib                 scale_check::                               none the nightly report of the dedup core: the scale job of .github/workflows/nightly.yml measures it in release, advisory and never on a pull request, and the debug lib steps of ci.yml filter it out
 lazyview            *                                               base
 regressions         reg_multi_target_with_one_down                  cells multi
@@ -371,6 +385,7 @@ pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   
 pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
+lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none

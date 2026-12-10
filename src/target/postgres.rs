@@ -3149,3 +3149,884 @@ mod tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The SQL audit (task_e8ea84d243ab, 2026-12-10): live legs for the statements of this module.
+// The unit tests above prove the rendered SQL; the engine legs (`targets_pg_*`, the PG legs of
+// `tests/indexes.rs`, the chaos target resets) prove the paths the engine drives. These legs
+// close the rest — the statements no engine leg reaches today (the index reconcile and its
+// INVALID sweep, `hand_made`, the ownership marker, the materialized read's two filters, the
+// keyless surplus delete, the fence) — and pin the engine-driven ones directly against a
+// server, one statement family per leg, so a rewrite that breaks a statement on one supported
+// major fails where it is owned instead of surfacing in an engine suite ten minutes later.
+//
+// They live here (not in `tests/`) because every statement they run is private to this module,
+// exactly like the TLS legs of `connect` — and they share its gating: the servers of
+// `LAZYVIEW_TEST_PG_DSNS` (CI `integration-pg`), skip-quietly without them, panic with
+// `LAZYVIEW_TEST_REQUIRE_PG=1` (`crate::livetest`). Teardown runs BEFORE the assertions (the
+// pgsrc convention: a red leaves no objects on a shared server).
+// ---------------------------------------------------------------------------------------------
+#[cfg(all(test, feature = "service"))]
+mod live {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::livetest::{servers, Db, Server};
+
+    fn mvc(name: &str, data_type: &str, column_type: &str) -> MvCol {
+        MvCol {
+            name: name.into(),
+            src_name: name.into(),
+            column_type: column_type.into(),
+            data_type: data_type.into(),
+            charset: None,
+            collation: None,
+            nullable: true,
+        }
+    }
+
+    /// [`mvc`] with `NOT NULL`: what a row-key column must be — its unique index implies it
+    /// (the live identity probe of the pgsrc legs read the same implication).
+    fn mvc_nn(name: &str, data_type: &str, column_type: &str) -> MvCol {
+        MvCol {
+            nullable: false,
+            ..mvc(name, data_type, column_type)
+        }
+    }
+
+    /// The unit-keyed layout of the build/swap leg: `id`/`v` plus one hidden lineage column and
+    /// a partial unit set, so the table carries named secondary indexes for the swap to rename.
+    /// The identity is the integer `id`: a whole `text` column does not fit a PostgreSQL key
+    /// (`KeyPart::full_bytes` is `None` for it), and an identity that cannot be keyed plans NO
+    /// row index at all — which `has_row_index` answers `true` for ("rows are refreshed by
+    /// deleting whole units"), so an unkeyable identity would pin nothing. The integer identity
+    /// gives the built table a real unique row index (the `true` branch), the keyless variant
+    /// below pins the `None`-arm `true`, and the plain table the searched-and-not-found `false`.
+    fn layout_full() -> Layout {
+        Layout {
+            cols: vec![
+                mvc_nn("id", "integer", "int"),
+                mvc("v", "text", "text"),
+                mvc("_lv_a1_pk0", "integer", "int"),
+            ],
+            n_visible: 2,
+            hidden: vec![2],
+            unit_pos: vec![0],
+            primary: false,
+            lineage: vec![vec![2]],
+            epoch: vec![],
+            identity: vec![0],
+            partial: vec![vec![0]],
+            key_budget: PG_KEY_BYTES,
+            declared_unique: false,
+            decl_pk: None,
+        }
+    }
+
+    fn txt(v: &Value) -> String {
+        match v {
+            Value::NULL => "NULL".to_string(),
+            Value::Int(i) => i.to_string(),
+            Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn k(datums: impl IntoIterator<Item = Datum>) -> Key {
+        datums.into_iter().collect()
+    }
+
+    fn wanted(
+        name: &str,
+        parts: &str,
+        unique: bool,
+        cols: &[&str],
+    ) -> crate::target::decls::Wanted {
+        crate::target::decls::Wanted {
+            name: name.into(),
+            declared: name.into(),
+            stmts: vec![],
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            parts: parts.into(),
+            unique,
+            fulltext: false,
+        }
+    }
+
+    /// A fresh [`PgConn`] on the leg's DSN (the write pool's own connect: session settings and
+    /// `pg_backend_pid()` included, T1.4).
+    async fn conn(server: &Server) -> PgConn {
+        PgConn::connect(&server.dsn, 0, Duration::from_secs(30))
+            .await
+            .unwrap()
+    }
+
+    /// Every dedicated backend the pool hands out really carries the session of
+    /// [`session_setup`] and its own `pg_backend_pid()` (T1.4/T5.1): the settings answer from
+    /// the backend itself, and the pid names exactly that backend in `pg_stat_activity`.
+    #[tokio::test]
+    async fn pool_backends_carry_the_session_and_their_pid() {
+        let Some(servers) =
+            servers("target::postgres::live::pool_backends_carry_the_session_and_their_pid")
+        else {
+            return;
+        };
+        for server in &servers {
+            let pool = PgPool::new(server.dsn.clone(), 0);
+            let p = pool.conn().await.unwrap();
+            let tz: String = p
+                .client
+                .query_one("SELECT current_setting('TimeZone')", &[])
+                .await
+                .unwrap()
+                .get(0);
+            let bytea: String = p
+                .client
+                .query_one("SELECT current_setting('bytea_output')", &[])
+                .await
+                .unwrap()
+                .get(0);
+            let lock: String = p
+                .client
+                .query_one("SELECT current_setting('lock_timeout')", &[])
+                .await
+                .unwrap()
+                .get(0);
+            let admin = Db::new(server, "tgt_sess").await.unwrap();
+            // The fence's existence probe for exactly this pid (`LISTED_SQL`'s shape), and the
+            // pool's `disconnect` (the "all of them, which is none" close).
+            let listed = admin
+                .rows(&format!(
+                    "SELECT 'x' FROM pg_stat_activity WHERE pid = {}",
+                    p.pid
+                ))
+                .await
+                .unwrap();
+            pool.disconnect();
+            admin.cleanup().await;
+            let f = &server.flavor;
+            assert_eq!(tz, "UTC", "{f}: TimeZone");
+            assert_eq!(bytea, "hex", "{f}: bytea_output");
+            assert_eq!(
+                lock, "1s",
+                "{f}: lock_timeout (the `max(1)` of `session_setup`)"
+            );
+            assert!(p.pid > 0, "{f}: pg_backend_pid() read at connect");
+            assert_eq!(listed.len(), 1, "{f}: the backend is listed while it lives");
+        }
+    }
+
+    /// The catalog probes of the build and the resume check, against a table the module's own
+    /// DDL built: [`create_shadow`] (the whole [`create_table_sql`] batch), [`PgConn::table_marker`],
+    /// [`PgConn::table_kind`], [`PgConn::table_columns`], [`PgConn::has_row_index`], the index
+    /// names the swap renames ([`index_renames`] through [`PgConn::swap`]), and [`PgConn::drop_table`].
+    #[tokio::test]
+    async fn catalog_probes_read_a_built_table() {
+        let Some(servers) = servers("target::postgres::live::catalog_probes_read_a_built_table")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "tgt_probe").await.unwrap();
+            let s = db.schema.clone();
+            let c = conn(server).await;
+            let layout = layout_full();
+            let marker = format!("{MARKER_PREFIX}audit-probe");
+            // The build's own statements: shadow, then swap (the no-live-table arm first).
+            let shadow = c
+                .create_shadow(&s, "aud_m", &layout, &marker)
+                .await
+                .unwrap();
+            assert_eq!(shadow, "aud_m__lv_new");
+            let marker_shadow = c.table_marker(&s, &shadow).await.unwrap();
+            let kinds_shadow = c.table_kind(&s, &shadow).await.unwrap();
+            let before: Vec<String> = c
+                .index_set(&s, &shadow)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|a| a.name)
+                .collect();
+            // A swap with no shadow at all is `Ok(())` (the interrupted-build arm).
+            c.swap(&s, "aud_absent", 1).await.unwrap();
+            c.swap(&s, "aud_m", 5).await.unwrap();
+            // And a second build over the live table (the `live` arm: rename-replace + renames).
+            c.create_shadow(&s, "aud_m", &layout, &marker)
+                .await
+                .unwrap();
+            c.swap(&s, "aud_m", 5).await.unwrap();
+            let kinds = c.table_kind(&s, "aud_m").await.unwrap();
+            let marker_live = c.table_marker(&s, "aud_m").await.unwrap();
+            let after: Vec<String> = c
+                .index_set(&s, "aud_m")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|a| a.name)
+                .collect();
+            let columns = c.table_columns(&s, "aud_m").await.unwrap();
+            let row_index = c.has_row_index(&s, "aud_m", &layout).await.unwrap();
+            let keyless_layout = Layout {
+                identity: vec![],
+                ..layout_full()
+            };
+            let no_index_needed = c.has_row_index(&s, "aud_m", &keyless_layout).await.unwrap();
+            // The other relkind arms + the columns of a hand table (dropped and added columns).
+            // The view and the materialized view sit on their OWN base table: `aud_m` must be
+            // droppable by `drop_table` (no `CASCADE` — that is the statement under test), so no
+            // object of the leg may depend on it.
+            db.exec(&[
+                &format!("CREATE TABLE {s}.aud_vs (id integer)"),
+                &format!("CREATE VIEW {s}.aud_v AS SELECT id FROM {s}.aud_vs"),
+                &format!("CREATE MATERIALIZED VIEW {s}.aud_mv AS SELECT id FROM {s}.aud_vs"),
+                &format!("CREATE TABLE {s}.aud_plain (id integer, w text, gone text)"),
+                &format!("CREATE INDEX aud_plain_w ON {s}.aud_plain (w)"),
+            ])
+            .await
+            .unwrap();
+            let view_kind = c.table_kind(&s, "aud_v").await.unwrap();
+            let matview_kind = c.table_kind(&s, "aud_mv").await.unwrap();
+            let index_kind = c.table_kind(&s, "aud_plain_w").await.unwrap();
+            let missing_kind = c.table_kind(&s, "aud_nope").await.unwrap();
+            let plain_columns = c.table_columns(&s, "aud_plain").await.unwrap();
+            db.exec(&[
+                &format!("ALTER TABLE {s}.aud_plain DROP COLUMN gone"),
+                &format!("ALTER TABLE {s}.aud_plain ADD COLUMN added double precision"),
+            ])
+            .await
+            .unwrap();
+            let plain_after = c.table_columns(&s, "aud_plain").await.unwrap();
+            let no_row_index = c.has_row_index(&s, "aud_plain", &layout).await.unwrap();
+            // Teardown, then assert.
+            c.drop_table(&s, "aud_m").await.unwrap();
+            let dropped = c.table_kind(&s, "aud_m").await.unwrap();
+            c.drop_table(&s, "aud_m").await.unwrap(); // idempotent (`IF EXISTS`)
+            drop(c);
+            db.cleanup().await;
+            let f = &server.flavor;
+            assert_eq!(
+                kinds_shadow.as_deref(),
+                Some("BASE TABLE"),
+                "{f}: shadow kind"
+            );
+            assert_eq!(
+                marker_shadow.as_deref(),
+                Some(marker.as_str()),
+                "{f}: shadow marker"
+            );
+            assert_eq!(kinds.as_deref(), Some("BASE TABLE"), "{f}: live kind");
+            assert_eq!(
+                marker_live.as_deref(),
+                Some(marker.as_str()),
+                "{f}: marker survives the rename"
+            );
+            assert!(!before.is_empty(), "{f}: the batch built named indexes");
+            assert!(
+                before.iter().all(|n| n.starts_with("aud_m__lv_new_lv_")),
+                "{f}: shadow indexes are named `<shadow>_lv_*`, got {before:?}"
+            );
+            // The swap renamed them all (D7): same set, base table in front, none shadow-prefixed.
+            let expected: Vec<String> = before
+                .iter()
+                .map(|n| n.replacen("aud_m__lv_new_", "aud_m_", 1))
+                .collect();
+            assert_eq!(after, expected, "{f}: index names after the swap");
+            assert_eq!(
+                columns,
+                vec![
+                    ("id".to_string(), "integer".to_string()),
+                    ("v".to_string(), "text".to_string()),
+                    ("_lv_a1_pk0".to_string(), "integer".to_string()),
+                ],
+                "{f}: table_columns (visible and hidden, in attnum order)"
+            );
+            assert!(row_index, "{f}: the built table has its unique row index");
+            assert!(no_index_needed, "{f}: a keyless layout needs no index");
+            assert!(!no_row_index, "{f}: a plain table has no row index to find");
+            assert_eq!(view_kind.as_deref(), Some("VIEW"), "{f}: relkind v");
+            assert_eq!(
+                matview_kind.as_deref(),
+                Some("MATERIALIZED VIEW"),
+                "{f}: relkind m"
+            );
+            assert_eq!(
+                index_kind, None,
+                "{f}: an index is nothing lazyview manages"
+            );
+            assert_eq!(missing_kind, None, "{f}: no table is not a table");
+            assert_eq!(
+                plain_columns,
+                vec![
+                    ("id".to_string(), "integer".to_string()),
+                    ("w".to_string(), "text".to_string()),
+                    ("gone".to_string(), "text".to_string()),
+                ],
+                "{f}: format_type of every column"
+            );
+            assert_eq!(
+                plain_after,
+                vec![
+                    ("id".to_string(), "integer".to_string()),
+                    ("w".to_string(), "text".to_string()),
+                    ("added".to_string(), "double precision".to_string()),
+                ],
+                "{f}: the dropped column is out (attisdropped), the added one in"
+            );
+            assert_eq!(dropped, None, "{f}: drop_table removed the table");
+        }
+    }
+
+    /// The rebuild's carry read ([`PgConn::hand_made`]): everything on the table that is neither
+    /// an engine key nor owned by lazyview is the operator's, and every shape lazyview cannot
+    /// render back carries its `why` (INVALID, hash, partial, expression, a column the new
+    /// layout lacks).
+    #[tokio::test]
+    async fn hand_made_indexes_are_classified() {
+        let Some(servers) = servers("target::postgres::live::hand_made_indexes_are_classified")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "tgt_hand").await.unwrap();
+            let s = db.schema.clone();
+            db.exec(&[
+                &format!("CREATE TABLE {s}.hm (id integer PRIMARY KEY, v text, w text)"),
+                &format!("CREATE INDEX hm_btree ON {s}.hm (v)"),
+                &format!("CREATE UNIQUE INDEX hm_uni ON {s}.hm (id, w)"),
+                &format!("CREATE INDEX hm_hash ON {s}.hm USING hash (w)"),
+                &format!("CREATE INDEX hm_part ON {s}.hm (v) WHERE v IS NOT NULL"),
+                &format!("CREATE INDEX hm_expr ON {s}.hm ((id + 1))"),
+                // An engine-key name on a table this layout does not own: skipped like the real one.
+                &format!("CREATE INDEX hm_lv_row ON {s}.hm (w)"),
+            ])
+            .await
+            .unwrap();
+            let c = conn(server).await;
+            let cols: Vec<String> = ["id", "v", "w"].iter().map(|c| c.to_string()).collect();
+            let all = c.hand_made(&s, "hm", &[], &cols).await.unwrap();
+            let owned: Vec<String> = vec!["hm_uni".to_string()];
+            let with_owned = c.hand_made(&s, "hm", &owned, &cols).await.unwrap();
+            let narrow = c
+                .hand_made(&s, "hm", &[], &["id".to_string()])
+                .await
+                .unwrap();
+            drop(c);
+            db.cleanup().await;
+            let f = &server.flavor;
+            let by = |n: &str| all.iter().find(|h| h.name == n).cloned();
+            assert!(
+                !all.iter().any(|h| h.name == "hm_lv_row"),
+                "{f}: an engine key is never carried"
+            );
+            assert_eq!(
+                by("hm_btree").unwrap().why,
+                None,
+                "{f}: a plain b-tree carries"
+            );
+            let uni = by("hm_uni").unwrap();
+            assert!(
+                uni.unique && uni.cols == ["id", "w"],
+                "{f}: unique carried with its columns"
+            );
+            assert_eq!(
+                by("hm_hash").unwrap().why.as_deref(),
+                Some("hash index"),
+                "{f}: hash cannot render back"
+            );
+            assert!(
+                by("hm_part")
+                    .unwrap()
+                    .why
+                    .as_deref()
+                    .unwrap()
+                    .contains("partial"),
+                "{f}: a partial index is refused by name"
+            );
+            assert!(
+                by("hm_expr")
+                    .unwrap()
+                    .why
+                    .as_deref()
+                    .unwrap()
+                    .contains("expression"),
+                "{f}: an expression index is refused by name"
+            );
+            assert!(
+                !with_owned.iter().any(|h| h.name == "hm_uni"),
+                "{f}: an owned name is skipped"
+            );
+            assert!(
+                narrow
+                    .iter()
+                    .find(|h| h.name == "hm_btree")
+                    .unwrap()
+                    .why
+                    .as_deref()
+                    .unwrap()
+                    .contains("does not exist"),
+                "{f}: a column the new layout lacks names itself"
+            );
+        }
+    }
+
+    /// The declared-index reconcile ([`PgConn::converge_declarations`] with
+    /// `CREATE/DROP INDEX CONCURRENTLY`): a refused `UNIQUE` build (23505 on duplicated data)
+    /// records its [`crate::target::decls::Refusal`] and leaves NO INVALID leftover behind
+    /// ([`PgConn::invalid_index_on`] is the sweep guard), and an INVALID index — the aftermath
+    /// of a failed concurrent build — is visible to [`PgConn::index_set`] and droppable.
+    #[tokio::test]
+    async fn declared_indexes_converge_and_invalid_ones_are_swept() {
+        let Some(servers) =
+            servers("target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "tgt_conv").await.unwrap();
+            let s = db.schema.clone();
+            db.exec(&[
+                &format!("CREATE TABLE {s}.cv (id integer, v text)"),
+                &format!("INSERT INTO {s}.cv VALUES (7, 'dup'), (8, 'dup')"),
+            ])
+            .await
+            .unwrap();
+            let c = conn(server).await;
+            let adds = vec![
+                wanted("cv_ok", "\"id\"", false, &["id"]),
+                wanted("cv_bad", "\"v\"", true, &["v"]), // `dup` twice: the build is refused
+            ];
+            let refused = c
+                .converge_declarations(&s, "cv", &["cv_gone".to_string()], &adds)
+                .await
+                .unwrap();
+            let bad_left = c.invalid_index_on(&s, "cv", "cv_bad").await.unwrap();
+            let set: Vec<(String, bool, bool)> = c
+                .index_set(&s, "cv")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|a| (a.name, a.unique, a.invalid))
+                .collect();
+            // The direct aftermath of a failed concurrent build: INVALID, visible, droppable.
+            let failed = db
+                .client
+                .batch_execute(&format!(
+                    "CREATE UNIQUE INDEX CONCURRENTLY cv_inv ON {s}.cv (v)"
+                ))
+                .await
+                .is_err();
+            let inv_visible = c.invalid_index_on(&s, "cv", "cv_inv").await.unwrap();
+            let refused_again = c
+                .converge_declarations(&s, "cv", &[], &[wanted("cv_inv", "\"v\"", true, &["v"])])
+                .await
+                .unwrap();
+            let inv_swept = c.invalid_index_on(&s, "cv", "cv_inv").await.unwrap();
+            drop(c);
+            db.cleanup().await;
+            let f = &server.flavor;
+            assert_eq!(refused.len(), 1, "{f}: one refusal, got {refused:?}");
+            assert_eq!(
+                refused[0].name, "cv_bad",
+                "{f}: the refusal names the declaration"
+            );
+            assert!(
+                !bad_left,
+                "{f}: the refused build's INVALID leftover was dropped"
+            );
+            assert!(
+                set.iter().any(|(n, u, v)| n == "cv_ok" && !u && !v),
+                "{f}: cv_ok valid: {set:?}"
+            );
+            assert!(
+                !set.iter().any(|(n, _, _)| n == "cv_bad"),
+                "{f}: cv_bad is gone"
+            );
+            assert!(failed, "{f}: the duplicate-key concurrent build failed");
+            assert!(
+                inv_visible,
+                "{f}: the INVALID leftover is visible to the reconcile"
+            );
+            assert_eq!(
+                refused_again.len(),
+                1,
+                "{f}: the retry is refused the same way"
+            );
+            assert!(!inv_swept, "{f}: the sweep dropped the INVALID index");
+        }
+    }
+
+    /// The write statements on a real table: the multi-row `INSERT`/upsert of
+    /// [`PgConn::insert_rows`] (both [`insert_sql`] arms), [`PgConn::write_tx`]'s by-key path
+    /// ([`delete_keys_on`] for vanished keys and NULL row keys — the `IS NULL` arm of
+    /// [`filter_bind`]), its keyless path ([`delete_rows_exact`]'s whole-value and `ctid`-capped
+    /// statements through [`crate::mv::row_deletes`]), [`PgConn::read_old`] (its `BETWEEN`/`IN`
+    /// chunk shapes) and both [`read_materialized`] filters ([`presence_marks`]' two arms).
+    #[tokio::test]
+    async fn write_statements_update_and_read_a_live_table() {
+        let Some(servers) =
+            servers("target::postgres::live::write_statements_update_and_read_a_live_table")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "tgt_w").await.unwrap();
+            let s = db.schema.clone();
+            let mut c = conn(server).await;
+            let w = c.write_opts(Kind::Postgres, 1000, 1 << 20).await.unwrap();
+            let m = Metrics::default();
+
+            // -- the keyed table: upsert, delete-by-key, the chunk read --------------------
+            // The row key is the NOT NULL `id`: a PostgreSQL row key lives in a UNIQUE index (or
+            // the PK), and those imply NOT NULL — the live `delete_keys_on` needs a layout whose
+            // `row_key_for` answers (a nullable identity has no row index and it bails).
+            let keyed = Layout {
+                cols: vec![mvc_nn("id", "integer", "int"), mvc_nn("v", "text", "text")],
+                n_visible: 2,
+                hidden: vec![],
+                unit_pos: vec![0],
+                primary: false,
+                lineage: vec![],
+                epoch: vec![],
+                identity: vec![0],
+                partial: vec![],
+                key_budget: PG_KEY_BYTES,
+                declared_unique: false,
+                decl_pk: None,
+            };
+            db.exec(&[&create_table_sql(&keyed, &s, "wk", None)])
+                .await
+                .unwrap();
+            c.insert_rows(
+                &s,
+                "wk",
+                &keyed,
+                &[
+                    vec![Value::Int(5), Value::Bytes(b"x".to_vec())],
+                    vec![Value::Int(6), Value::Bytes(b"gone".to_vec())],
+                ],
+                &w,
+                false,
+                &m,
+            )
+            .await
+            .unwrap();
+            // The upsert arm: the existing key 5 takes the new bytes through DO UPDATE.
+            c.insert_rows(
+                &s,
+                "wk",
+                &keyed,
+                &[vec![Value::Int(5), Value::Bytes(b"fixed".to_vec())]],
+                &w,
+                true,
+                &m,
+            )
+            .await
+            .unwrap();
+            let d = Diff {
+                changed: vec![k([Datum::Int(7)])],
+                by_unit: false,
+                // Both `delete_keys_on` shapes of `filter_bind` in one statement: the plain key
+                // goes into the row-value list, the NULL key goes `IS NULL` (its own conj arm —
+                // a row key can never BE null, but the filter renders it like any key).
+                delete_keys: vec![k([Datum::Int(6)]), k([Datum::Null])],
+                // The vanished key: no row carries it, the statement still runs.
+                delete_vanished: vec![k([Datum::Int(9)])],
+                delete_rows: vec![],
+                deleted_rows: 1,
+                updated_rows: 0,
+                unchanged_rows: 0,
+                inserts: vec![vec![Value::Int(7), Value::Bytes(b"new".to_vec())]],
+                inserts_new: vec![],
+                compared: 2,
+            };
+            let began = AtomicBool::new(false);
+            let applied = c
+                .write_tx(&s, "wk", &keyed, &d, &w, &m, &began)
+                .await
+                .unwrap();
+            let all = c.read_old(&s, "wk", &keyed, None, &m).await.unwrap();
+            // The chunk exercises both `UnitChunk::Ints` arms: the four-value run becomes one
+            // `BETWEEN`, the singles one `IN`. Only 5 and 7 exist — the read must answer for them
+            // alone.
+            let chunk = UnitChunk::Ints(vec![5, 7, 10, 11, 12, 13, 15]);
+            let read_chunked = c
+                .read_old(&s, "wk", &keyed, Some(&chunk), &m)
+                .await
+                .unwrap();
+
+            // -- the keyless table: the multiset order and both delete arms -----------------
+            // Nullable columns (the multiset values may be NULL): the NULL row drives the
+            // `IS NULL` arm of the row-match half of `delete_rows_exact`.
+            let keyless = Layout {
+                cols: vec![mvc("id", "integer", "int"), mvc("v", "text", "text")],
+                identity: vec![],
+                ..keyed.clone()
+            };
+            db.exec(&[&create_table_sql(&keyless, &s, "wn", None)])
+                .await
+                .unwrap();
+            c.insert_rows(
+                &s,
+                "wn",
+                &keyless,
+                &[
+                    vec![Value::Int(5), Value::Bytes(b"x".to_vec())],
+                    vec![Value::Int(5), Value::Bytes(b"x".to_vec())],
+                    vec![Value::Int(5), Value::Bytes(b"gone".to_vec())],
+                    vec![Value::Int(5), Value::NULL],
+                ],
+                &w,
+                false,
+                &m,
+            )
+            .await
+            .unwrap();
+            let d = Diff {
+                changed: vec![k([Datum::Int(5)])],
+                by_unit: true,
+                delete_keys: vec![],
+                delete_vanished: vec![],
+                delete_rows: vec![
+                    // A value the new state keeps a copy of: capped by `ctid` (`copies` says how
+                    // many of this value go, `keeps` that a new row carries it too).
+                    crate::mv::Surplus {
+                        row: vec![Datum::Int(5), Datum::Bytes(b"x".to_vec())],
+                        copies: 2,
+                        keeps: 1,
+                    },
+                    // A value no new row carries: one uncapped statement.
+                    crate::mv::Surplus {
+                        row: vec![Datum::Int(5), Datum::Bytes(b"gone".to_vec())],
+                        copies: 1,
+                        keeps: 0,
+                    },
+                    // The same shape with a NULL component: the row-match half of the statement
+                    // renders `(v) IS NULL`, the value no `IN` list can ever match.
+                    crate::mv::Surplus {
+                        row: vec![Datum::Int(5), Datum::Null],
+                        copies: 1,
+                        keeps: 0,
+                    },
+                ],
+                deleted_rows: 4,
+                updated_rows: 0,
+                unchanged_rows: 0,
+                inserts: vec![vec![Value::Int(5), Value::Bytes(b"x".to_vec())]],
+                inserts_new: vec![],
+                compared: 5,
+            };
+            let began = AtomicBool::new(false);
+            let applied_keyless = c
+                .write_tx(&s, "wn", &keyless, &d, &w, &m, &began)
+                .await
+                .unwrap();
+            let keyless_rows = c.read_old(&s, "wn", &keyless, None, &m).await.unwrap();
+
+            // -- the materialized read: the keyset filter and the presence filter -----------
+            let read = Layout {
+                cols: vec![mvc("id", "integer", "int"), mvc("_lv_c1", "integer", "int")],
+                n_visible: 2,
+                hidden: vec![],
+                unit_pos: vec![0],
+                primary: true,
+                lineage: vec![],
+                epoch: vec![],
+                identity: vec![0],
+                partial: vec![],
+                key_budget: PG_KEY_BYTES,
+                declared_unique: false,
+                decl_pk: None,
+            };
+            db.exec(&[
+                &create_table_sql(&read, &s, "wr", None),
+                &format!("INSERT INTO {s}.wr VALUES (1, 42), (2, 7), (3, 42), (4, 0)"),
+            ])
+            .await
+            .unwrap();
+            let names = vec!["id".to_string()];
+            let kc = UnitChunk::Keys(vec![
+                k([Datum::Int(1)]),
+                k([Datum::Int(2)]),
+                k([Datum::Int(2)]),
+            ]);
+            let by_keys = c
+                .read_materialized(
+                    &s,
+                    "wr",
+                    &read,
+                    MvFilter::Keys {
+                        chunk: &kc,
+                        cols: &names,
+                    },
+                )
+                .await
+                .unwrap();
+            let pinned = Presence {
+                name: "_lv_c1".into(),
+                expr: String::new(),
+                fk: String::new(),
+                counts: None,
+            };
+            let by_presence = c
+                .read_materialized(
+                    &s,
+                    "wr",
+                    &read,
+                    MvFilter::Presence {
+                        p: &pinned,
+                        value: &Datum::Int(42),
+                    },
+                )
+                .await
+                .unwrap();
+            let counted = Presence {
+                counts: Some(Datum::Int(42)),
+                ..pinned.clone()
+            };
+            let by_count = c
+                .read_materialized(
+                    &s,
+                    "wr",
+                    &read,
+                    MvFilter::Presence {
+                        p: &counted,
+                        value: &Datum::Int(42),
+                    },
+                )
+                .await
+                .unwrap();
+            drop(c);
+            db.cleanup().await;
+            let f = &server.flavor;
+            assert_eq!(applied.units_changed, 1, "{f}: the diff's units");
+            // NULL keys deleted (both copies), the vanished key gone, the upsert moved `x` to
+            // id 6 and the delete took it with it, `fixed` inserted: the surviving rows.
+            let mut rows: Vec<Vec<String>> =
+                all.iter().map(|r| r.iter().map(txt).collect()).collect();
+            rows.sort();
+            assert_eq!(
+                rows,
+                vec![
+                    vec!["5".to_string(), "fixed".to_string()],
+                    vec!["7".to_string(), "new".to_string()],
+                ],
+                "{f}: the keyed chunk's final rows (the upsert rewrote 5, delete_keys took 6, \
+                 the diff's insert added 7, the vanished key deleted nothing)"
+            );
+            let mut ids: Vec<String> = read_chunked.iter().map(|r| txt(&r[0])).collect();
+            ids.sort();
+            assert_eq!(
+                ids,
+                ["5", "7"].map(str::to_string).to_vec(),
+                "{f}: the BETWEEN run 10..13 matched nothing, the IN list carried the only \
+                 existing units 5 and 7 (and the unmatched 15)"
+            );
+            assert_eq!(applied_keyless.deleted, 4, "{f}: the surplus deletes");
+            assert_eq!(
+                keyless_rows
+                    .iter()
+                    .map(|r| r.iter().map(txt).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+                vec![vec!["5".to_string(), "x".to_string()]],
+                "{f}: the multiset converged to the one kept copy"
+            );
+            let un = |rows: &Vec<Vec<Value>>| {
+                let mut v: Vec<String> = rows.iter().map(|r| txt(&r[0])).collect();
+                v.sort();
+                v
+            };
+            assert_eq!(
+                un(&by_keys),
+                ["1", "2"],
+                "{f}: DISTINCT units of the key chunk"
+            );
+            assert_eq!(
+                un(&by_presence),
+                ["1", "3"],
+                "{f}: the presence column equals the key"
+            );
+            assert_eq!(
+                un(&by_count),
+                ["1", "2", "3"],
+                "{f}: a counting presence marks `> 0`"
+            );
+        }
+    }
+
+    /// The zombie fence ([`fence_and_wait`], T5.2): `pg_terminate_backend` on a fresh connection
+    /// kills exactly the fenced backend — here one sitting in `pg_sleep` mid-op, the chaos
+    /// reset's shape — and the `pg_stat_activity` poll returns when it is gone; fencing an
+    /// already-dead pid is the idempotent `false`, not an error.
+    #[tokio::test]
+    async fn fence_terminates_the_fenced_backend() {
+        let Some(servers) = servers("target::postgres::live::fence_terminates_the_fenced_backend")
+        else {
+            return;
+        };
+        for server in &servers {
+            let victim = conn(server).await;
+            let pid = victim.pid;
+            let admin = Db::new(server, "tgt_fence").await.unwrap();
+            let listed = admin
+                .rows(&format!(
+                    "SELECT 'x' FROM pg_stat_activity WHERE pid = {pid} \
+                     AND backend_type = 'client backend'"
+                ))
+                .await
+                .unwrap();
+            // The op: a statement that would run 30 s until the fence terminates it.
+            let op =
+                tokio::spawn(async move { victim.client.query("SELECT pg_sleep(30)", &[]).await });
+            // Give the statement a moment to be the backend's active query (bounded, not a
+            // fixed nap: poll until `pg_stat_activity` reports the backend active).
+            let mut active = false;
+            for _ in 0..100 {
+                let a = admin
+                    .rows(&format!(
+                        "SELECT 'x' FROM pg_stat_activity WHERE pid = {pid} AND state = 'active' \
+                         AND query LIKE '%pg_sleep%'"
+                    ))
+                    .await
+                    .unwrap();
+                if !a.is_empty() {
+                    active = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let opts = crate::target::Opts::Postgres(server.dsn.clone());
+            let fenced = fence_and_wait(&opts, pid as u32, &Metrics::default()).await;
+            let op_result = op.await.unwrap();
+            // The idempotent second shape: a pid that is already gone.
+            let dead = conn(server).await;
+            let dead_pid = dead.pid;
+            drop(dead);
+            let fenced_dead = fence_and_wait(&opts, dead_pid as u32, &Metrics::default()).await;
+            let gone = admin
+                .rows(&format!(
+                    "SELECT 'x' FROM pg_stat_activity WHERE pid = {pid}"
+                ))
+                .await
+                .unwrap();
+            admin.cleanup().await;
+            let f = &server.flavor;
+            assert_eq!(
+                listed.len(),
+                1,
+                "{f}: the fenced backend is a listed client backend before the fence"
+            );
+            assert!(active, "{f}: the fenced backend was running its statement");
+            fenced.unwrap();
+            assert!(
+                op_result.is_err(),
+                "{f}: the fenced statement dies, it does not finish"
+            );
+            fenced_dead.unwrap();
+            assert!(
+                gone.is_empty(),
+                "{f}: the fenced backend is gone from pg_stat_activity"
+            );
+        }
+    }
+}
