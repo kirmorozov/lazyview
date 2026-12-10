@@ -56,7 +56,12 @@
 #      tooling (tmp/out/... is how this project records evidence); every scripts/<name> token
 #      must exist in scripts/, and every tests/<name>.txt token (the known-red and tier lists
 #      CI reads) must exist too. A token with a wildcard or a $ is a pattern or a variable
-#      path, not a name. scripts/chaos-gate.sh keeps the known-red ENTRIES honest at run time;
+#      path, not a name. A redirect on a non-comment line CREATES what it names, so a scratch
+#      the same file writes is not a dangling read (the self-test fixtures of
+#      scripts/guard-mechanical.sh build sandbox scripts with a cat redirect this way) —
+#      only that one file is excused: a reader-command naming the same absent path from
+#      another file still blocks, and the self-test proves both sides.
+#      scripts/chaos-gate.sh keeps the known-red ENTRIES honest at run time;
 #      this gate keeps every other name CI leans on honest at lint time, and the ci-cells
 #      self-test (build-tests, on the binaries --list) keeps the legs and tiers honest.
 #
@@ -374,6 +379,15 @@ nf_known_red_awk='
 #   txtlist   ok|missing   a tests/<name>.txt token
 nf_refs_awk='
   function ltrim(s){ sub(/^[ \t\r]+/, "", s); return s }
+  function flushbuf(   i, st) {                     # per-file: a name this file CREATED is not dangling
+    for (i = 1; i <= nb; i++) {
+      st = buf_status[i]
+      if (st == "missing" && (buf_kind[i] == "script" || buf_kind[i] == "txtlist") && (buf_tok[i] in created)) st = "ok"
+      printf "%s\t%s\t%s\t%s\t%s\n", prev, buf_line[i], buf_kind[i], buf_tok[i], st
+    }
+    nb = 0
+    split("", buf_line); split("", buf_kind); split("", buf_tok); split("", buf_status); split("", created)
+  }
   BEGIN { SQ = sprintf("%c", 39); BT = sprintf("%c", 96)          # the quote and code-span marks
           PC   = "[-A-Za-z0-9_.]"                                  # what a repo path is made of:
                                                                    # no space, no quote (any kind,
@@ -382,21 +396,38 @@ nf_refs_awk='
           RE_BASH = "(^|[^A-Za-z0-9_./-])(bash|sh|source)[ \\t]+\\.?/?tmp/" PC "*\\.sh"
           RE_EXEC = "(^|[^A-Za-z0-9_./-])tmp/" PC "*\\.sh"
           RE_SCR  = "(^|[^A-Za-z0-9_./-])scripts/" PC "*"
-          RE_TXT  = "(^|[^A-Za-z0-9_./-])tests/" PC "*\\.txt" }
+          RE_TXT  = "(^|[^A-Za-z0-9_./-])tests/" PC "*\\.txt"
+          RE_WSCR = ">+[ \\t]*[^ \\t]*scripts/" PC "*"             # a redirect target writing the
+          RE_WTXT = ">+[ \\t]*[^ \\t]*tests/" PC "*\\.txt" }        # file, not reading it
   FILENAME == list_scripts { have_script[$0] = 1; next }
   FILENAME == list_txt     { have_txt[$0] = 1; next }
   /\.(png|jpg|jpeg|gif|ico|gz|tgz|zip|jar|woff2?|pdf|lock)$/ { next }
+  FILENAME != prev { flushbuf(); prev = FILENAME }
   {
     c = $0
     s = ltrim($0)
     is_exec = (substr(FILENAME, 1, 8) == ".github/" || substr(FILENAME, 1, 8) == "scripts/") && s !~ /^#/
+    if (is_exec) {                       # what a file creates itself it may name: the redirect
+      rest = c                           # target of a non-comment line (a self-test sandbox
+      while (match(rest, RE_WSCR)) {     # fixture writes its scripts this way, #681)
+        w = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+        sub(/^>+[ \t]*/, "", w); sub(/^.*scripts\//, "", w); sub(PCLS "$", "", w)
+        if (w != "" && w !~ /[*?$\[{<>\/]/) created["scripts/" w] = 1
+      }
+      rest = c
+      while (match(rest, RE_WTXT)) {
+        w = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+        sub(/^>+[ \t]*/, "", w); sub(/^.*tests\//, "", w); sub(PCLS "$", "", w)
+        if (w != "" && w !~ /[*?$\[{<>\/]/) created["tests/" w] = 1
+      }
+    }
     if (match(c, RE_BASH)) {
       tt = substr(c, RSTART, RLENGTH); sub(/^[^a-z]/, "", tt)
-      printf "%s\t%s\tbash_tmp\t%s\tmissing\n", FILENAME, FNR, tt
+      buf_line[++nb] = FNR; buf_kind[nb] = "bash_tmp"; buf_tok[nb] = tt; buf_status[nb] = "missing"
     }
     if (is_exec && match(c, RE_EXEC)) {
       tt = substr(c, RSTART, RLENGTH); sub(/^[^t]/, "", tt)
-      printf "%s\t%s\ttmp_exec\t%s\tmissing\n", FILENAME, FNR, tt
+      buf_line[++nb] = FNR; buf_kind[nb] = "tmp_exec"; buf_tok[nb] = tt; buf_status[nb] = "missing"
     }
     rest = c
     while (match(rest, RE_SCR)) {
@@ -409,7 +440,8 @@ nf_refs_awk='
       # subdirectories today (scripts/ci-bins/ is a data dir the manifest names, not a script dir),
       # so a separator here is never a real path; if one is ever added, this line is where to say so.
       if (tt == "" || tt ~ /[*?$\[{<>\/]/ || tail ~ /[*?$\[{<>\/]/) continue
-      printf "%s\t%s\tscript\tscripts/%s\t%s\n", FILENAME, FNR, tt, (("scripts/" tt) in have_script) ? "ok" : "missing"
+      buf_line[++nb] = FNR; buf_kind[nb] = "script"; buf_tok[nb] = "scripts/" tt
+      buf_status[nb] = (("scripts/" tt) in have_script) ? "ok" : "missing"
     }
     rest = c
     while (match(rest, RE_TXT)) {
@@ -418,9 +450,11 @@ nf_refs_awk='
       sub(/^[^a-zA-Z]/, "", tt); sub(/^tests\//, "", tt)
       sub(PCLS "$", "", tt)
       if (tt == "" || tt ~ /[*?$\[{<>\/]/ || tail ~ /[*?$\[{<>\/]/) continue
-      printf "%s\t%s\ttxtlist\ttests/%s\t%s\n", FILENAME, FNR, tt, (("tests/" tt) in have_txt) ? "ok" : "missing"
+      buf_line[++nb] = FNR; buf_kind[nb] = "txtlist"; buf_tok[nb] = "tests/" tt
+      buf_status[nb] = (("tests/" tt) in have_txt) ? "ok" : "missing"
     }
   }
+  END { flushbuf() }
 '
 
 # ---------------------------------------------------------------------------------------------
@@ -636,6 +670,7 @@ if [ "$selftest" -eq 1 ]; then
   SCRATCH_EXEC="tmp/phantom_runner${SFX}"      # an executed line invoking a script no clone has
   SCRATCH_DOC="tmp/bench-report${SFX}"         # prose naming host tooling: allowed, and proven so
   FIX_SCRIPT="nf-fixture${SFX}"                # a scripts/ name only this fixture ships
+  FIX_HELPER="nf-helper${SFX}"                 # a scratch a fixture WRITES and runs in one file
   NO_TOOL="no_such_tool${SFX}"                 # the three names below are the fixtures' SUBJECTS:
   NO_LIST="no-such-list.txt"                   # files that must NOT exist, so they are never spelled
                                                # whole in this file. This script is itself scanned by
@@ -897,6 +932,21 @@ EOF
   printf '%s\n' "          scripts/chaos-gate.sh --status 0 --label x x.log tests/${NO_LIST}" \
     >>"$repo/.github/workflows/ci.yml"
   expect "a tests txt list that does not exist blocks" 1 "tests/${NO_LIST}"
+
+  # The other side of rule 4 (#681's shape, seen when #690 merged main): a self-test sandbox
+  # script that a file CREATES itself (a cat redirect to its own scripts/ path) and then names
+  # is not a dangling read — and a name it never writes still blocks from an executed line, so
+  # the exception cannot excuse a typo.
+  fresh_repo
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "cat >scripts/${FIX_HELPER} <<'FIXED'" 'echo made' 'FIXED' \
+    "bash scripts/${FIX_HELPER}" \
+    "printf more >>scripts/${FIX_HELPER}" \
+    >"$repo/scripts/nf-selfmaker.sh"
+  expect "a script may name the scratch it writes itself" 0 "0 findings" "!::error"
+  fresh_repo
+  printf '%s\n' '#!/usr/bin/env bash' "bash scripts/${NO_TOOL}" >"$repo/scripts/nf-reader.sh"
+  expect "an executed phantom scripts name still blocks" 1 "scripts/${NO_TOOL}"
 
   # The fail-closed net: a #[test] attribute the extractor cannot pair with an fn must fail the
   # gate rather than pass on the incomplete view (the chaos-gate #392 lesson).
