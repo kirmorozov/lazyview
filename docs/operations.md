@@ -1,5 +1,9 @@
 # Operations
 
+What lazyview costs — per-operation complexity, the measured scaling, and which memory is
+bounded by which setting — is in [performance](performance.md), the single home for those facts;
+this page is how to run and watch the service.
+
 ## The two runs
 
 lazyview has exactly two kinds of runs, and each account only needs what its run does (the
@@ -7,8 +11,8 @@ accounts and their `GRANT`s: [server setup](server-setup.md#advanced-setup-recom
 
 | run | command | what it does | account |
 |---|---|---|---|
-| setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and it builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
-| operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It never issues DDL on lazyview's own tables: it checks them through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account | consumption (no DDL on lazyview's own tables) |
+| setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and safe to run twice at once or again after a run that was killed: an `ADD` another setup run already made converges, and a run that converged re-checks the whole schema with the operations run's own pre-flight before it says ready. It builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
+| operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It issues no DDL on lazyview's own tables except one `CREATE TABLE IF NOT EXISTS` of the commit fence, which it sends itself when the server orders commits and that table is absent (`src/fence.rs:78-95`); everything else it checks through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account. Because that CREATE runs only while the table is absent, an account without `CREATE` works once the table exists (`src/fence.rs:75-77`) | consumption (no DDL on lazyview's own tables beyond that one fence `CREATE`) |
 
 View tables are **not** lazyview's own tables: their DDL (build, swap, drop) stays in the
 operations run, as always. `lazyview setup` is also a CI check: an invalid definition is exit `1`.
@@ -250,10 +254,12 @@ for [concurrent refreshes](configuration.md#concurrent-refreshes)
 `supervisor_overload_errors` (ops that failed with an overload error), `supervisor_retries`,
 `supervisor_zombie_kills` (writes killed after a timeout inside their transaction) and
 `supervisor_cpu_offloads` (diffs run off the async threads). The binlog keeps being read while a
-flush runs, up to 100,000 events or 32 MiB queued: `flushes_overlapped` counts the flushes during
-which it was read, `binlog_backpressure` those during which the queue was full (the stream then
-waits). `binlog_backpressure` also counts the pauses while the changes buffered for building views
-exceed their byte budget (derived from `LAZYVIEW_MEMORY_BUDGET_BYTES`; logged as
+flush runs, within the read-ahead queue's event and byte bounds
+([performance](performance.md#memory-what-is-bounded-and-by-what)): `flushes_overlapped` counts
+the flushes during which it was read, `binlog_backpressure` those during which the queue was full
+(the stream then waits). `binlog_backpressure` also counts the pauses while the changes buffered
+for building views exceed the build hold (the [budget](performance.md#memory-what-is-bounded-and-by-what)
+it is derived from; logged as
 `binlog reading paused until a build is applied`): every view lags meanwhile. `cascade_rows` sums
 over the views the child rows a mapped cascade changed, replayed from the in-memory cascade cache.
 `short_row_images` counts the rows events lazyview refused because an image left out a column a
@@ -336,8 +342,8 @@ Gauges:
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
 | `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied |
 | `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
-| `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kind today is `cascade`: the child rows the in-memory cascade caches keep, summed over every live version of every view — and that sum IS the budget, because the pot is one for the process: it sits at `lazyview_bytes_budget_bytes{kind="cascade"}` (plus one row's overshoot, since nothing is evicted) however many views keep rows |
-| `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes)). For `cascade` it is the one half-hold pot (`U / 8`) every view and live version draws from, not a per-view or per-version ceiling |
+| `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kind today is `cascade`: the child rows the in-memory cascade caches keep, summed over every live version of every view — and that sum IS the budget, because the pot is one for the process (its size and rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
+| `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); the split rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
 | `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |
 | `lazyview_build_info{version}` | always 1 |
 
@@ -722,8 +728,10 @@ position for the views of its own instance.
    ([the two runs](#the-two-runs)). The new image may need a table or a column the old schema
    lacks, and the operations run no longer migrates: it checks its own tables and refuses to
    start (exit `2`) until the setup run has created or migrated them. The setup run only adds
-   columns and is safe to run repeatedly. On Kubernetes the `setup` initContainer does this by
-   itself on every pod start, so `kubectl apply -k` stays a single copy-paste step
+   columns and is safe to run repeatedly — and, since #666, two of them at once: the `ADD` another
+   setup run made first converges, so pods whose `setup` initContainers overlap all come up. On
+   Kubernetes the `setup` initContainer does this by itself on every pod start, so
+   `kubectl apply -k` stays a single copy-paste step
    ([Kubernetes](kubernetes.md#deploy)).
 3. With `LAZYVIEW_START_MODE=resume` (the default) it continues from the saved position. Views
    whose definition and table layout are unchanged are reused; the rest are rebuilt online.

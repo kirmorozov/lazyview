@@ -11,6 +11,11 @@ probes come from the pod's own node, which NetworkPolicy always allows) and the 
 PrometheusRule for the Prometheus Operator (`prometheus.enabled`, off; needs its CRDs). Credentials
 come from a Secret `lazyview-db` that you create: the chart takes its name and never a value.
 
+Sizing: the service container's `limits.memory` **is** the engine's memory total — unset
+`LAZYVIEW_MEMORY_BUDGET_BYTES` reads the cgroup limit — and the chart ships `requests.memory: 128Mi`
+with `limits.memory: 512Mi`; what every engine budget derives from that number, and when to raise
+it, is in [performance](performance.md#memory-what-is-bounded-and-by-what).
+
 ## Replicas
 
 lazyview runs as a single instance (`replicas: 1`). When it fails it exits, Kubernetes restarts
@@ -56,7 +61,12 @@ namespace once, as above.
   `args: ["setup"]`) creates and migrates lazyview's own tables and validates the definitions, then
   the service container starts. It is idempotent and runs on every pod start, so a rollout with a
   new image is also the upgrade step; a failing setup fails the pod, which the rollout reports
-  (`kubectl -n lazyview rollout undo deployment/lazyview`).
+  (`kubectl -n lazyview rollout undo deployment/lazyview`). The hot standby (`--set replicas=2`)
+  means two `setup` initContainers can be in flight at once, and on an upgrade both can find the
+  same column missing: the `ADD` the other run already made converges instead of failing the pod.
+  Before #666 that race failed the pod with
+  `ERROR 1060 (42S21): Duplicate column name 'rebuild'`
+  ([the two runs](operations.md#the-two-runs)).
 * Simple setup: the initContainer reads the same Secret `lazyview-db` as the service, so the
   install is the one `helm install` above. Advanced setup (three accounts): give it a Secret of its
   own with the setup account — `secret.setupSecret`
@@ -140,8 +150,10 @@ read at container start: after
   `Accept: application/json` returns JSON. `?require_all=1` applies the strict view check for a
   single request. `HEAD` works everywhere.
 * Booting means: connecting to the source (a connect to an unreachable host can take about 130 s),
-  checking lazyview's own tables (the `setup` initContainer has created them; the service issues no
-  DDL there), and after taking the lock loading definitions, resuming views and opening
+  checking lazyview's own tables (the `setup` initContainer has created them; the service's only DDL
+  there is the commit fence's `CREATE TABLE IF NOT EXISTS`, which it sends when commits are ordered
+  and that table is absent — a no-op once `setup` has run, `src/fence.rs:78-95`), and after taking
+  the lock loading definitions, resuming views and opening
   the first binlog stream. A standby boots again when it takes over, long after the startupProbe
   passed, so this budget lives in liveness rather than in the startupProbe. A startupProbe that
   waited for the database would restart pods during a database outage, which does not help.

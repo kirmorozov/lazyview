@@ -442,6 +442,45 @@ async fn table_present(conn: &mut Conn, schema: &str, table: &str) -> Result<boo
     Ok(n.unwrap_or(0) > 0)
 }
 
+/// Presence of one column, read through `information_schema`. [`table_present`]'s sibling: `ensure`
+/// asks it before each `ADD COLUMN` (so a run that has nothing to migrate issues no DDL), and asks
+/// it again when the `ADD` comes back saying the column is already there — the second ask is what
+/// turns a lost race with another setup run into a converged schema ([`ensure`], issue #602).
+async fn column_present(conn: &mut Conn, schema: &str, table: &str, column: &str) -> Result<bool> {
+    let n: Option<u64> = conn
+        .exec_first(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+            (schema, table, column),
+        )
+        .await?;
+    Ok(n.unwrap_or(0) > 0)
+}
+
+/// Presence of one index, read through `information_schema`. Asked the same two times as
+/// [`column_present`], for `uq_lazyview_name`.
+async fn index_present(conn: &mut Conn, schema: &str, table: &str, index: &str) -> Result<bool> {
+    let n: Option<u64> = conn
+        .exec_first(
+            "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = ?",
+            (schema, table, index),
+        )
+        .await?;
+    Ok(n.unwrap_or(0) > 0)
+}
+
+/// Whether the server refused lazyview's own `ADD` because the thing it was adding is already there:
+/// `1060 Duplicate column name` for `ADD COLUMN`, `1061 Duplicate key name` for `ADD UNIQUE KEY`.
+/// Not [`access_denied`]'s case: here the account had the right and the schema simply moved under
+/// the `information_schema` read that decided the statement ([`ensure`], issue #602). Every other
+/// reason an `ADD` can fail stays the error the operator sees.
+fn duplicate_of_our_own_add(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<mysql_async::Error>().is_some_and(
+            |e| matches!(e, mysql_async::Error::Server(s) if matches!(s.code, 1060 | 1061)),
+        )
+    })
+}
+
 /// Runs one piece of lazyview's own DDL (the setup run only). An account without the right to run
 /// it gets an error naming the setup run rather than the server's privilege error, and never a
 /// silent skip: MySQL checks the CREATE privilege even when `IF NOT EXISTS` would make the
@@ -574,21 +613,35 @@ pub async fn ensure(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<
             own_ddl(conn, schema, table, &sql).await?;
         }
     }
+    // What another setup run added under us, so the end of the run can say what it converged on and
+    // check the whole schema before calling it ready (see below).
+    let mut added_under_us: Vec<String> = Vec::new();
     for (table, col, def) in MIGRATIONS {
         let sch = table_schema(table, schema, defs_schema);
-        let n: Option<u64> = conn
-            .exec_first(
-                "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?",
-                (sch, *table, *col),
-            )
-            .await?;
-        if n == Some(0) {
-            let sql = if *table == DEFS {
-                format!("ALTER TABLE {} ADD COLUMN `{col}` {def}", defs_table(sch))
-            } else {
-                format!("ALTER TABLE `{table}` ADD COLUMN `{col}` {def}")
-            };
-            own_ddl(conn, sch, table, &sql).await?;
+        if column_present(conn, sch, table, col).await? {
+            continue;
+        }
+        let sql = if *table == DEFS {
+            format!("ALTER TABLE {} ADD COLUMN `{col}` {def}", defs_table(sch))
+        } else {
+            format!("ALTER TABLE `{table}` ADD COLUMN `{col}` {def}")
+        };
+        if let Err(e) = own_ddl(conn, sch, table, &sql).await {
+            // #602: the read above and this statement are two statements, so an overlapping setup
+            // run — a second `lazyview setup` (two pods, two initContainers), or the one this run is
+            // replacing after a `SIGKILL`, whose `ALTER` the server was still completing when its
+            // client died — can add this very column between them. `ADD COLUMN` then answers 1060
+            // for a column the run was told to create. The migration *is* the column's presence, so
+            // the run reads it back and continues on the column the other run added, provided the
+            // column is one this build can see (a guard that cannot see it at all still fails, with
+            // this error, rather than continuing blind). What a column's *shape* has to be was never
+            // this loop's to judge — a pre-existing column has always been checked by the widening
+            // below and by `verify` — and a run that continued on another's work passes `verify` at
+            // the end of this function before it reports itself ready.
+            if !duplicate_of_our_own_add(&e) || !column_present(conn, sch, table, col).await? {
+                return Err(e);
+            }
+            added_under_us.push(format!("`{sch}`.`{table}`.{col}"));
         }
     }
     // `rebuild` widened from the first release's TINYINT(1) to a counter: the request grows it
@@ -668,14 +721,10 @@ pub async fn ensure(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<
         )
         .await?;
     }
-    let idx: Option<u64> = conn
-        .exec_first(
-            "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'uq_lazyview_name'",
-            (defs_schema, DEFS),
-        )
-        .await?;
-    if idx == Some(0) {
-        own_ddl(
+    // The definitions table's one key, guarded and converged exactly like the columns above: two
+    // overlapping setup runs both adding it is `1061 Duplicate key name` for the second (#602).
+    if !index_present(conn, defs_schema, DEFS, "uq_lazyview_name").await? {
+        if let Err(e) = own_ddl(
             conn,
             defs_schema,
             DEFS,
@@ -684,7 +733,15 @@ pub async fn ensure(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<
                 defs_table(defs_schema)
             ),
         )
-        .await?;
+        .await
+        {
+            if !duplicate_of_our_own_add(&e)
+                || !index_present(conn, defs_schema, DEFS, "uq_lazyview_name").await?
+            {
+                return Err(e);
+            }
+            added_under_us.push(format!("{}.`uq_lazyview_name`", defs_table(defs_schema)));
+        }
     }
     // Recreate the convenience view only when it is missing or outdated (avoids DDL per start).
     let current: Option<Option<String>> = conn
@@ -708,6 +765,18 @@ pub async fn ensure(conn: &mut Conn, schema: &str, defs_schema: &str) -> Result<
         if let Err(e) = conn.query_drop(create_overview(defs_schema)).await {
             tracing::warn!("cannot create _lazyview_overview: {e}");
         }
+    }
+    // A run that finished an `ADD` another setup run had already made did not issue every statement
+    // this schema is made of, so it does not take its own word for the result: the operations run's
+    // own pre-flight is what such a run has to pass before it says the tables are ready. That is the
+    // difference between converging on the schema and walking away from one it never checked (#602).
+    if !added_under_us.is_empty() {
+        tracing::info!(
+            "another setup run added {} first; the schema converged, checking it before \
+             reporting it ready",
+            added_under_us.join(", ")
+        );
+        verify(conn, schema, defs_schema).await?;
     }
     Ok(())
 }
@@ -1852,6 +1921,46 @@ mod tests {
                  (SINGLE_SELECT, src/analyze/parse.rs:208): {e:#}\n  (a): {a}"
             )
         });
+    }
+
+    /// #602: what `ensure` is allowed to converge on is the server's own "that column (1060) / that
+    /// index (1061) is already there", and nothing else. A privilege error stays the `SetupRequired`
+    /// it is, and every other reason an `ADD` failed stays the error the operator reads — otherwise
+    /// the setup path would keep going while not knowing why its own statement was refused.
+    #[test]
+    fn only_a_duplicate_column_or_index_is_a_converged_add() {
+        let server = |code: u16| {
+            anyhow::Error::from(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: format!("error {code}"),
+                state: "42S21".into(),
+            }))
+        };
+        assert!(
+            duplicate_of_our_own_add(&server(1060)),
+            "ADD COLUMN refused as a duplicate"
+        );
+        assert!(
+            duplicate_of_our_own_add(&server(1061)),
+            "ADD UNIQUE KEY refused as a duplicate"
+        );
+        // …also as the source of a wrapped error, the shape `own_ddl` hands back.
+        assert!(
+            duplicate_of_our_own_add(&server(1060).context("ALTER TABLE `_lazyview`")),
+            "the driver's error is what `own_ddl` returns, under context"
+        );
+        for code in [1044u16, 1054, 1062, 1064, 1071, 1142, 1143] {
+            assert!(
+                !duplicate_of_our_own_add(&server(code)),
+                "{code} is not a converged add"
+            );
+        }
+        assert!(
+            !duplicate_of_our_own_add(&anyhow::Error::from(mysql_async::Error::Other(
+                "gone".into()
+            ))),
+            "a driver error is not a converged add"
+        );
     }
 
     /// The fence DDL in `create_fence` mirrors `src/fence.rs`'s private `create_sql` (the file

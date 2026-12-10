@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[path = "rename.rs"]
 mod monkey;
 
-use monkey::{ident_sql, map_words, needs_quote, Names, Quote, Role};
+use monkey::{ident_sql, map_words, name_idents, needs_quote, Names, Quote, Role};
 
 use crate::analyze::{parse_definition, Mode, ViewPlan};
 use crate::analyzer::plan as analyzer_plan;
@@ -796,4 +796,198 @@ fn renaming_rewrites_only_names() {
         "{}",
         s.sql
     );
+}
+
+/// What belongs to the server rather than to the suite is never renamed: a system schema and what
+/// it qualifies, a relation of the PostgreSQL catalog read without a qualifier, a function's name,
+/// and a type written in a cast. Each rule has a statement of the suites behind it: the
+/// `pg_catalog`-qualified probes of `tests/pgsrc_preflight.rs` (PR #668) and
+/// `tests/pgsrc_meta_ddl.rs` (PR #667), the `SELECT VERSION()` of `tests/virtual_image_map.rs`
+/// read next to the `version` another suite takes from `pg_stat_ssl` (`tests/tls_harness.rs`,
+/// PR #673), and a column of `entity` named `user` next to MySQL's `USER()`.
+#[test]
+fn renaming_leaves_the_server_its_own_names() {
+    let mut names = Names::new(8);
+    // The suite's own names first, among them one spelled like a built-in function and one like a
+    // column of a catalog view: both are names of the suite, and both keep being renamed wherever
+    // a name stands.
+    let ddl = names
+        .rename_sql(
+            "CREATE TABLE entity (id INT PRIMARY KEY, `user` INT, version INT, score INT) \
+             ENGINE=InnoDB",
+        )
+        .unwrap();
+    for name in ["entity", "user", "version", "score"] {
+        assert!(
+            names.get(name).is_some(),
+            "{name} is not a name: {}",
+            ddl.sql
+        );
+    }
+
+    // (2) A function's name is not a name, whatever column shares its spelling: MySQL's `USER()`
+    // stays the function while the column `user` is renamed.
+    let u = names.get("user").unwrap();
+    let r = names
+        .rename_sql("select `user`, score from entity where score > USER()")
+        .unwrap();
+    assert!(r.sql.contains("USER()"), "USER() was renamed: {}", r.sql);
+    assert!(
+        r.sql.contains(&u) && r.sql.matches("USER()").count() == 1,
+        "the column was not renamed: {}",
+        r.sql
+    );
+    // The same on the PostgreSQL side, where the word came into the corpus from `pg_stat_ssl`.
+    let v = names.get("version").unwrap();
+    let r = names
+        .rename_sql("SELECT VERSION(), version FROM entity")
+        .unwrap();
+    assert!(
+        r.sql.contains("VERSION()") && r.sql.contains(&v),
+        "{}",
+        r.sql
+    );
+    // (3) A type in a cast is a type even where the suite has a column of that very spelling: the
+    // two column positions are renamed, the two type positions stay.
+    let r = names
+        .rename_sql("SELECT version::version, CAST(version AS version) FROM entity")
+        .unwrap();
+    assert!(
+        r.sql.contains("::version") && r.sql.contains("AS version)"),
+        "a cast type was renamed: {}",
+        r.sql
+    );
+    assert!(
+        !r.sql.contains(&format!("::{v}")) && !r.sql.contains(&format!("AS {v})")),
+        "a cast type was renamed: {}",
+        r.sql
+    );
+
+    // (1) A system schema and what it qualifies, and a catalog relation read without a qualifier,
+    // are the server's own: each statement below comes back exactly as written.
+    // A chain under a system schema stays as written even where the statement is not metadata:
+    // what the suite owns around it is still renamed.
+    let r = names
+        .rename_sql("SELECT version FROM entity WHERE information_schema.tables.table_name = 'x'")
+        .unwrap();
+    assert!(
+        r.sql.contains("information_schema.tables.table_name") && r.sql.contains(&v),
+        "a qualified chain was renamed, or the column was not: {}",
+        r.sql
+    );
+    for (sql, metadata) in [
+        ("SELECT pg_catalog.version()", false),
+        (
+            "SELECT COALESCE(pg_catalog.pg_get_viewdef(1, true), '-')",
+            false,
+        ),
+        (
+            "SELECT rolsuper::pg_catalog.text, rolreplication::pg_catalog.text \
+               FROM pg_catalog.pg_roles WHERE rolname::pg_catalog.text = $1",
+            true,
+        ),
+        (
+            "SELECT (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'wal_level')",
+            true,
+        ),
+        (
+            "select ssl, coalesce(version, '') from pg_stat_ssl where pid = pg_backend_pid()",
+            true,
+        ),
+        (
+            "SELECT COUNT(*) FROM pg_settings WHERE name = 'wal_level'",
+            true,
+        ),
+        ("SELECT COUNT(*) FROM pg_stat_activity", true),
+        ("SELECT relname FROM pg_class WHERE relkind = 'r'", true),
+        (
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'lvtest'",
+            true,
+        ),
+        ("SELECT user FROM mysql.user", true),
+        ("SELECT COUNT(*) FROM performance_schema.threads", true),
+        ("SELECT * FROM sys.schema_auto_increment_columns", true),
+    ] {
+        let r = names
+            .rename_sql(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.sql, sql, "the server's own was renamed: {sql}");
+        assert_eq!(r.metadata, metadata, "metadata flag of: {sql}");
+    }
+
+    // The exception that keeps a suite's own table a table: the MySQL family reserves no `pg_`
+    // prefix, so the `pg_a` of `tests/targets.rs` is renamed like any other relation.
+    let d = names
+        .rename_sql("CREATE TABLE pg_a (id INT PRIMARY KEY, dt DATETIME NOT NULL)")
+        .unwrap();
+    assert!(!d.metadata && names.get("pg_a").is_some(), "{}", d.sql);
+    let q = names.rename_sql("SELECT id, dt FROM pg_a").unwrap();
+    assert!(
+        !q.metadata && !q.sql.contains("pg_a") && !q.sql.contains(" dt"),
+        "a suite's own pg_-prefixed table was left alone: {}",
+        q.sql
+    );
+}
+
+/// The positions a renaming rewrites — the ones a test that checks a renaming has to ask. The
+/// round trip over the suites' statements (`tests/rename_invariance.rs`) asks exactly these, so
+/// these cases pin both halves of it: that no position holding no name is asked for (a correct
+/// renaming reported as a bug), and that the positions holding one still are (a name silently
+/// dropped from the check).
+#[test]
+fn name_positions_are_the_ones_a_renaming_rewrites() {
+    let words = |sql: &str| -> Vec<String> {
+        name_idents(sql)
+            .into_iter()
+            .map(|i| i.value.to_ascii_lowercase())
+            .collect()
+    };
+    // A table and a column are names.
+    assert_eq!(words("SELECT label FROM entity"), ["label", "entity"]);
+    // A function's name is not, its arguments are; the index-column prefix `col(4)`, which the
+    // parser reads as a call, is (the witness `CREATE INDEX i_pre ON item_totals (total(4))` of
+    // `tests/indexes.rs`).
+    assert_eq!(words("SELECT VERSION()"), Vec::<String>::new());
+    assert_eq!(
+        words("SELECT VERSION(), COALESCE(version, '') FROM entity"),
+        ["version", "entity"]
+    );
+    let idx = words("CREATE INDEX i_pre ON item_totals (total(4))");
+    for w in ["i_pre", "item_totals", "total"] {
+        assert!(idx.contains(&w.to_string()), "{w} not asked: {idx:?}");
+    }
+    // And the renaming does rewrite that prefix, not merely ask about it: with `total` a column of
+    // the table, `total(4)` is a column with a prefix length, so the new name must stand there.
+    let mut minted = Names::new(8);
+    minted
+        .rename_sql("CREATE TABLE item_totals (id INT PRIMARY KEY, total INT)")
+        .unwrap();
+    let r = minted
+        .rename_sql("CREATE INDEX i_pre ON item_totals (total(4))")
+        .unwrap();
+    assert!(
+        !r.sql.to_ascii_lowercase().contains("total(4)"),
+        "the index prefix was left alone: {}",
+        r.sql
+    );
+    // A cast's type is not a name; the expression cast is.
+    assert_eq!(
+        words("SELECT score::score FROM entity"),
+        ["score", "entity"]
+    );
+    assert_eq!(
+        words("SELECT CAST(score AS score) FROM entity"),
+        ["score", "entity"]
+    );
+    // Nothing is asked of a statement that reads the server's own; the expression a catalog type
+    // casts is still a column of the suite.
+    for sql in [
+        "SELECT pg_catalog.version()",
+        "SELECT table_name FROM information_schema.tables",
+        "SELECT relname FROM pg_class",
+        "select ssl, coalesce(version, '') from pg_stat_ssl where pid = pg_backend_pid()",
+    ] {
+        assert_eq!(words(sql), Vec::<String>::new(), "{sql} asks a name");
+    }
+    assert_eq!(words("SELECT x::pg_catalog.text"), ["x"]);
 }
