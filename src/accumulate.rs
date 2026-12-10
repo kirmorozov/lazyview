@@ -1798,8 +1798,12 @@ pub(crate) fn cascade_held_gauge() -> &'static crate::metrics::HeldGauge {
     GAUGE.get_or_init(|| crate::metrics::held_gauge(CASCADE_HELD_KIND))
 }
 
-/// One live version's record of the cascade cache's kept bytes: its share of the one process-wide
-/// pot (review R-8), and the only thing that charges the shared `cascade` gauge the pot is held on.
+/// One owner's record of the bytes it keeps out of a byte-bounded buffer: for the cascade cache it
+/// is one live version's share of the one process-wide `cascade` pot (review R-8), and the only
+/// thing that charges that gauge; its second user is the engine's XA hold, where one record belongs
+/// to one unresolved transaction
+/// ([`crate::engine::stream`]'s `XaTxn::bytes`, [`crate::metrics::XA_HELD_KIND`]). Both are held by
+/// the same two rules, which are why this is a type rather than the plain `u64` one of them was.
 ///
 /// Two rules make the shared reading honest, and both are why this is a type rather than the plain
 /// `u64` it was (review R-7.2, issue #599):
@@ -1822,34 +1826,54 @@ pub(crate) fn cascade_held_gauge() -> &'static crate::metrics::HeldGauge {
 #[derive(Debug, Default)]
 pub struct KeptBytes {
     value: u64,
-    /// The kind these bytes are charged to, in the shared registry
-    /// ([`crate::metrics::HeldGauge`]). `None` is the engine's own kind, [`CASCADE_HELD_KIND`],
-    /// resolved through the cached static so the charge path takes no lock; `Some` is a caller's
-    /// own kind, which is what lets a test of the mechanics below assert on an exact number on a
-    /// counter no other test of this binary is moving. Not a general facility: the bytes a view's
-    /// cache holds are the process's `cascade` number, and only a test has a reason to charge them
-    /// somewhere else.
-    kind: Option<&'static str>,
+    /// The counter these bytes are charged to, in the shared registry
+    /// ([`crate::metrics::HeldGauge`]). `None` is the engine's own `cascade` kind
+    /// ([`CASCADE_HELD_KIND`]), resolved through the cached static so the charge path takes no lock;
+    /// `Some` is a caller's own gauge, resolved ONCE here for the same reason — the XA hold is the
+    /// engine's second user of this record ([`crate::metrics::XA_HELD_KIND`], review R-7.2) and its
+    /// charge path runs per kept row image, so it must not pay the registry's mutex per event. A
+    /// test of the mechanics below uses the same field with its own kind, whose assertions are exact
+    /// and therefore must not race with every other test of this binary that keeps rows.
+    gauge: Option<&'static crate::metrics::HeldGauge>,
 }
 
 impl KeptBytes {
-    /// A record that charges `kind` instead of the engine's `cascade` kind: for the tests of the
+    /// A record that charges the kind `kind` instead of the engine's `cascade` kind, resolving the
+    /// name through the registry ([`crate::metrics::held_gauge`]). Its users are the tests of the
     /// mechanics below, whose assertions are exact and therefore must not race with every other
-    /// test of this binary that keeps rows. See [`Self::kind`].
-    #[cfg(test)]
+    /// test of this binary that keeps rows, and any other once-per-process site: the registry costs
+    /// a mutex and a scan, so a record created per kept row image or per XA transaction takes
+    /// [`Self::in_gauge`] with the cached gauge instead (the `xa` hold's `XA START` arm does). The
+    /// gauge is resolved here, once, and stored: see [`Self::gauge`].
     pub fn in_kind(kind: &'static str) -> Self {
         Self {
             value: 0,
-            kind: Some(kind),
+            gauge: Some(crate::metrics::held_gauge(kind)),
+        }
+    }
+
+    /// A record charged to a counter the caller already resolved — the same stored `&'static` as
+    /// [`Self::in_kind`], without the trip through the registry that resolves a name to one. Where
+    /// the record is created once per process, `in_kind` is right: the registry's mutex and its
+    /// scan of the kinds are the price of naming the kind, and nothing else. Where it is created on
+    /// a path that runs again and again, it is not, and the caller passes the cached gauge instead:
+    /// this is how the engine's `XA START` arm charges the `xa` pot
+    /// ([`crate::metrics::xa_held_gauge`], [`crate::engine::stream`] — guard R3, PR #588 round 8),
+    /// exactly as the charge path of every kept row image already does.
+    #[inline]
+    pub fn in_gauge(gauge: &'static crate::metrics::HeldGauge) -> Self {
+        Self {
+            value: 0,
+            gauge: Some(gauge),
         }
     }
 
     /// The counter these bytes are charged to.
     #[inline]
     pub(crate) fn gauge(&self) -> &'static crate::metrics::HeldGauge {
-        match self.kind {
+        match self.gauge {
             None => cascade_held_gauge(),
-            Some(k) => crate::metrics::held_gauge(k),
+            Some(g) => g,
         }
     }
 
@@ -1914,9 +1938,15 @@ impl KeptBytes {
     /// makes a test failure rather than a silent skew of two operators' numbers.
     pub fn absorb(&mut self, mut src: KeptBytes) {
         let moved = std::mem::take(&mut src.value);
-        let from = src.kind;
-        if from == self.kind {
-            // Same kind — the engine's one path (the process has a single `cascade` kind). `src`'s
+        let from = src.gauge;
+        let same = match (from, self.gauge) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            _ => false,
+        };
+        if same {
+            // Same kind — the engine's one path per buffer (the process has a single `cascade` kind
+            // and a single `xa` kind). `src`'s
             // `moved` bytes are ALREADY on the shared gauge: `src` charged them on the way in, and it
             // comes away empty (`value` taken above) so its `Drop` gives nothing back. Fold them into
             // this record's value WITHOUT charging again — the gauge already holds them. The old code
@@ -1931,12 +1961,13 @@ impl KeptBytes {
         }
         // The count moves between kinds: what this record held goes back to the kind it was charged
         // to and what `src` held is given up THERE and charged HERE, so no kind ends up counting
-        // bytes the other one holds. The engine has one kind, so this is the test seam's path; the
-        // one-kind path above is the hot one.
+        // bytes the other one holds. The engine has one kind per buffer, so this is the cross-kind
+        // path (a test's own kind, or a record that changed hands between the two buffers); the
+        // same-kind path above is the hot one.
         let mine = std::mem::take(&mut self.value);
         self.gauge().release(mine);
         src.gauge().release(moved);
-        self.kind = from;
+        self.gauge = from;
         self.value = 0;
         self.set(moved);
     }

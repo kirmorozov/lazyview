@@ -98,6 +98,17 @@ Cargo.toml                               full
 Cargo.lock                               full
 # workflows a pull request run cannot execute (push, label, schedule)
 .github/workflows/publish-image.yml      base e2e
+# The two advisory reports of the nightly (nightly.yml runs them itself): that workflow has only a
+# schedule and a manual trigger, so no pull request can ever reach them, and the base jobs are the whole
+# cost a change to these files can cause a pull request. Named explicitly (rather than left to `.github/*`
+# and `scripts/*`) because rule 11 pins this scope: widened to `full`, a typo in a nightly report would
+# cost the comprehensive matrix; narrowed to `none`, the self-test of the report script would stop
+# running (lint is where it runs). Rule 11 also pins the job itself: its script, its three legs, its
+# release build, its rounds, its continue-on-error, and that the correctness gate of a pull request for
+# tests/bench_throughput.rs (the cell that runs it for real) stays where it is.
+.github/workflows/nightly.yml            base
+scripts/scale-check.sh                   base
+scripts/throughput-check.sh              base
 .github/*                                base
 .claude/*                                base
 # prose
@@ -137,12 +148,16 @@ tests/supervisor.rs                      base lts slow supoff
 tests/binlog_stream.rs                   base lts slow cluster
 tests/failover_source.rs                 base cluster
 tests/pgsrc_replication.rs               base lts pgsrc
-# the S2a walsender transport (#482): its one test is a `pgsrc` leg, run by the step "transport
-# stream + ack" of integration-pgsrc over the three majors the source floor keeps (pg17..pg19), so
-# the path of this suite must name that job too -- rule 2 of the self-test fails when the legs run
-# somewhere the path does not route, and
-# rule 7 pins it. `lts` is the default `* cells` leg of the binary; the one test of this suite
-# never runs in a cell (a cell has no PostgreSQL source, so it would only print a SKIP, see LEGS).
+# the S2a walsender transport (#482, #57): three tests, all `pgsrc` legs of integration-pgsrc over
+# the three majors the source floor keeps (pg17..pg19), so the path of this suite must name that
+# job too -- rule 2 of the self-test fails when the legs run somewhere the path does not route, and
+# rule 7 pins it. The steps: "transport stream + ack" (the commit and the standby status update),
+# "transport over TLS" (the same session verified against the DSN certificate) and, since S2g,
+# "transaction boundaries + heartbeat" (a transaction arrives as Begin with its xid, its rows, then
+# the Commit whose end is the Begins final_lsn; the idle session between two commits is heard as
+# Heartbeats, and a transaction the publication does not publish is never heard). `lts` is the
+# default `* cells` leg of the binary; none of these tests ever runs in a cell (a cell has no
+# PostgreSQL source, so each would only print a SKIP, see LEGS).
 tests/pgsrc_transport.rs                 base lts pgsrc
 # the S2c slot lifecycle (#57): its two tests create, read and drop a real replication slot on a
 # PostgreSQL SOURCE, so they are `pgsrc` legs of the step "slot lifecycle" of integration-pgsrc over
@@ -155,6 +170,12 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 tests/pgsrc_slot.rs                      base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
+# tests/xa.rs (the XA rows bound, review R-01) holds one test whose subject is a PostgreSQL TARGET, so
+# its rule selects the pg job exactly the way tests/indexes.rs two lines above does -- the LEGS line
+# below hands that test to integration-pg and the cells --skip it, and rule 2 of the self-test fails a
+# rule narrowed back to `base lts slow`: a change to this suite would then stop running the leg, while
+# the cells stay green (the #588 shard-D class, run 47557707367, seen from the other side).
+tests/xa.rs                              base lts slow pg
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -257,6 +278,15 @@ src/lib.rs                               base lts
 # leave it out and the cells' skip guard is what catches it, red rather than quietly green. The loop
 # itself (src/pgsrc/walsender.rs) is proven by the lib tests of `pgsrc::walsender::tests::`, named as
 # a `pgsrc` leg because integration-pgsrc's step "walsender loop" runs them by name.
+# S2g (#57) added that third test the paragraph above foretold:
+# pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits reads one transaction off a
+# real slot as Begin (with its xid) plus rows plus the Commit that closes it (its end just past the
+# commit record the Begins final_lsn points at), and
+# hears the idle session as Heartbeats between two commits, so it needs a source and is a `pgsrc`
+# leg of the step "transaction boundaries + heartbeat (pg17 + pg18 + pg19, blocking)". The half of
+# that proof which needs no server — the same events off a scripted walsender, the empty transaction,
+# a beat a full queue drops, the byte charge of the new events — is the new lib tests under
+# `pgsrc::walsender::tests::`, which the same "walsender loop" step names one by one.
 # The #521 TLS legs of `lib` are that shape on the target side: the two verify_full_* tests of
 # src/target/postgres/connect.rs open a real TLS connection to the pg16-tls target, and only the
 # comprehensive set starts that service, so in a group cell they would only print a SKIP. As a leg
@@ -302,6 +332,23 @@ src/lib.rs                               base lts
 # roaring,testkit -- seven, the sixth the testkit seam, which is pub only under that feature, and the
 # seventh the ungated ImageMap pin, which runs in both shapes), and
 # it needs no server, so no cell shard runs it a third time.
+#
+# tests/xa.rs (the XA rows bound of review R-01, PR #588) is that shape again on the PostgreSQL TARGET
+# side: xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read measures what the bound costs
+# a view whose target is PostgreSQL -- the whole view in ONE read, because the unit cursors refuse that
+# family (src/engine/sweep.rs) -- so it needs a PostgreSQL server next to its MySQL source. A group cell
+# has none (LAZYVIEW_TEST_PG_DSNS unset), so there tests/common/pg.rs servers_or_skip can only print a
+# SKIP, and the job-ending skip guard of #285 turns a SKIP in a job that holds the test into a red with no
+# allowlist: run 47557707367 lost "integration (latest-lts group, shard D)" and "integration
+# (supervisor-off group, shard D, supervisor off)" exactly that way, while every local run had the test
+# for real. So it is a leg of `pg`: the cells lose it to --skips by the rule above (neither shard-D leg is
+# given it any more) and integration-pg runs it for real in its step "XA rows shed on a PostgreSQL target"
+# -- mysql84 next to pg16 on the full tier, next to pg19 on the fast tier, the pair its precedent uses
+# (the indexes PostgreSQL leg, ci.yml step "indexes (postgres target)", with the require-by-name gate of
+# the #521 TLS leg). `pg` and not `pgall`: the step runs in BOTH tiers of that one job, and integration-
+# pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
+# this suite. LAZYVIEW_TEST_STRICT=xa_ plus REQUIRE_PG=1 make a skip of this test a failure there, so the
+# number the finding rests on (that read count does not grow with the view) is proven in CI, not assumed.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -326,6 +373,7 @@ soak                soak_smoke_30m                                  soak soak30
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_replication   pgsrc_replication_decodes_insert_update_delete  pgsrc
 pgsrc_transport     pgsrc_transport_streams_a_commit_and_acks_it_to_the_server  pgsrc
+pgsrc_transport     pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits  pgsrc
 pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
 pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
@@ -341,6 +389,7 @@ failover_source     *                                               cells cluste
 otel_off_free       *                                               base cells
 public_surface      *                                               base
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
+xa                  xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read  pg
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
@@ -675,7 +724,7 @@ explain() {
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
-  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) on the same pair"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) and the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
@@ -1136,6 +1185,84 @@ src/totally_new_module.rs                 | full                                
     [ "$y_n" = "$n_full" ] \
       || err "ci.yml says the comprehensive set is $y_n cells; --cells full gives $n_full (a push to main, a manual run and a ci:full pull request run exactly that): fix the line in ci.yml's header"
   fi
+  # 11. the nightly throughput report (lv-super's brief of 2026-12-09, in the shape #622's scale check
+  #     established): the ADVISORY nightly job that publishes the rates docs/performance.md cites from
+  #     tests/bench_throughput.rs. It has one contract and four things that must stay true: it runs on
+  #     the schedule and a manual run ONLY (never a pull request, never required), it is continue-on-error
+  #     and needs nothing, it runs scripts/throughput-check.sh (the script that refuses to publish a run
+  #     that cannot be trusted and holds no rate budget at all), and it measures the three legs of the
+  #     flavor families in release, with the rounds the script is told to require. A job can drift out of
+  #     every one of those without any test failing, which is what this rule is for: the report a doc
+  #     cites is only as good as the gate that keeps saying what it measures.
+  #     The last pins are the two halves the owner's brief separates: the nightly REPORT is advisory and
+  #     costs a pull request nothing (base), while the suite's own CORRECTNESS gate stays a pull
+  #     request's (the cells that run it for real), so a nightly that goes quiet cannot hide a broken
+  #     throughput suite and a red nightly cannot block one.
+  local nl tp tp_if want pin_u
+  nl=.github/workflows/nightly.yml
+  [ -f "$nl" ] || err "$nl is gone: the nightly, and the two advisory reports it runs itself, live there"
+  local on_block
+  on_block=$(awk '/^on:/ { f = 1 } f && /^[a-z]/ && !/^on:/ { exit } f { print }' "$nl" 2>/dev/null)
+  [ -n "$on_block" ] || err "$nl has no readable on: block: rule 11 cannot say what triggers the nightly"
+  case $on_block in
+    *pull_request*) err "$nl's on: names pull_request: the nightly throughput table is the schedule's and a manual run's, NEVER a pull request's (the owner's brief: never on a pull request, never required)";;
+  esac
+  case $on_block in *schedule*) ;; *) err "$nl's on: has no schedule: the throughput table would never run unattended, so the number a doc cites would never be re-measured";; esac
+  case $on_block in *workflow_dispatch*) ;; *) err "$nl's on: has no workflow_dispatch: a branch could not prove the throughput check before merge (the scale check of #622 has the same two triggers)";; esac
+  tp=$(awk '/^  throughput:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl" 2>/dev/null)
+  [ -n "$tp" ] || err "$nl has no throughput job: the nightly publishes no throughput table, so docs/performance.md has no run id to cite"
+  grep -qxF '    continue-on-error: true' <<<"$tp" \
+    || err "the nightly throughput job is not continue-on-error: an advisory report that cannot be trusted is an ::error:: to read, never a red that blocks (the owner: a slower number is never red)"
+  grep -qxF '    needs: []' <<<"$tp" \
+    || err "the nightly throughput job needs another job: an advisory report is judged on nothing (the same shape as the scale job)"
+  tp_if=$(awk '/^  throughput:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }' "$nl" 2>/dev/null)
+  case $tp_if in *pull_request*) err "the nightly throughput job's if names pull_request ($tp_if): no pull request runs it";; esac
+  # The three jobs are the whole nightly (the two reports here and the `soak` call of soak.yml, #327),
+  # and each manual `*_only` input gates the OTHER two: a branch that
+  # proves one report must not pay the runner minutes of the other two (a cold release build of the lib
+  # tests is ~40 min of it). A dropped gate is not wrong, it is just a nightly that costs three times what
+  # it was asked for, so nothing but this pin would ever notice.
+  job_block() { awk -v key="  $1:" 'index($0, key) == 1 { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl"; }
+  local jb j want_if block
+  for jb in 'scale:inputs.throughput_only != true' \
+            'throughput:inputs.scale_only != true' \
+            'soak:inputs.scale_only != true && inputs.throughput_only != true'; do
+    j=${jb%%:*}; want_if=${jb#*:}
+    block=$(job_block "$j")
+    [ -n "$block" ] || { err "$nl has no $j job: rule 11 cannot check what a manual run of one report skips"; continue; }
+    grep -qF -- "if: \${{ $want_if }}" <<<"$block" \
+      || err "$nl's $j job is not gated by 'if: \${{ $want_if }}': a manual run of the other report(s) would run it anyway, so proving one advisory report pays for all three"
+  done
+  unset -f job_block 2>/dev/null || true
+  for want in 'scripts/throughput-check.sh' '--summary "$GITHUB_STEP_SUMMARY"' '--leg' '--flavor' '--rounds 3' '--json' \
+              'cargo build --locked --release --bins --test bench_throughput' 'cargo test --locked --release --test bench_throughput' \
+              'LAZYVIEW_TEST_ENGINE_BIN: target/release/lazyview' 'LAZYVIEW_TEST_BENCH_REPS: "3"' \
+              'flavor: mysql97' 'flavor: mariadb123' 'leg: source' 'leg: pg' 'pg_dsn: pg19=' \
+              'name: throughput-${{ matrix.name }}'; do
+    grep -qF -- "$want" <<<"$tp" \
+      || err "the nightly throughput job lost '$want': the table, the trust gate, the release build, the engine it spawns, the rounds it promises, the three legs or the artifact -- the report a doc cites is exactly this list"
+  done
+  # the two files of the report cost a pull request the base jobs (they run no pull request job at all),
+  # and the suite keeps its real correctness gate in the cells (a nightly that goes quiet must not be
+  # able to hide a broken throughput suite).
+  for want in "$nl" scripts/throughput-check.sh scripts/scale-check.sh; do
+    pin_u=$(select_units "$want")
+    [ "$pin_u" = base ] \
+      || err "$want selects [$pin_u]: the nightly reports run no pull request job, so the base jobs are the whole cost a change to them may cause -- widened, a typo in a report costs the comprehensive matrix; narrowed to none, scripts/throughput-check.sh --self-test stops running (lint is where it runs)"
+  done
+  local bu
+  bu=$(select_units tests/bench_throughput.rs)
+  case " $bu " in *" full "*|*" groups "*|*" lts "*) ;; *) err "tests/bench_throughput.rs selects [$bu], which runs no integration cell: the nightly report is advisory, and the pull request's correctness gate for this suite is the cell that runs it for real";; esac
+  # one rustc per measurement: nightly.yml's own pins are ci.yml's (the scale job drifted to 1.100.0
+  # beside ci.yml's 1.100.1 once, and a report measured by another compiler is not comparable).
+  local ci_tc nl_tc
+  ci_tc=$(grep -m1 -E '^  RUST_TOOLCHAIN:' "$CI_YML" | sed -E 's/.*"([^"]+)".*/\1/')
+  [ -n "$ci_tc" ] || err "ci.yml pins no env RUST_TOOLCHAIN: rule 11 cannot say what the nightly should build with"
+  while read -r nl_tc; do
+    [ -z "$nl_tc" ] && continue
+    [ "$nl_tc" = "$ci_tc" ] \
+      || err "$nl builds the nightly reports with rust $nl_tc while ci.yml pins $ci_tc: the same measurement made by two compilers"
+  done < <(grep -oE 'RUST_TOOLCHAIN: "[^"]+"' "$nl" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/')
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }
