@@ -778,11 +778,40 @@ fn failover_crash_resume_gtid_anchor() {
         assert_no_rebuild("crash resume", &e2, &owed).await?;
         // Exactness at convergence is the dedup oracle: every row once, and only once.
         recovery::assert_views_exact(&db, &views).await?;
+        // The saved row is the last thing to reach the tail, so it is waited for, not sampled
+        // (#686). `recover` ends on the engine's `applied` counter, which `after_boundary` publishes
+        // on the event path unthrottled (`src/engine/lag.rs`), while the row is written by
+        // `persist_position` once per `LAZYVIEW_POSITION_PERSIST_MS` — 500 ms in this suite
+        // ([`engine_env`], `src/engine/state.rs`). The row therefore legitimately trails `applied`
+        // by up to one interval: one read of it is a sample of a value still on its way, and on
+        // CI's runner (which finished this whole binary in 3 s against the 35 s this host needs) the
+        // sample landed 1 407 bytes short while the views above it were already exact. The same
+        // predicate, on the shared bounded wait, is what every other comparison in this file uses.
+        let want = backlog.clone();
+        wait_until("the saved row to reach the backlog", T_SAVE, || {
+            let (db, want) = (db.clone(), want.clone());
+            async move {
+                Ok(recovery::saved_position(&db)
+                    .await?
+                    .is_some_and(|p| p >= want))
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "the saved position never reached the backlog {backlog:?} within {T_SAVE:?} \
+                 (it stood at {before:?} before the kill)"
+            )
+        })?;
         let after = recovery::saved_position(&db).await?;
         ensure!(
             after.as_ref().is_some_and(|p: &Position| *p >= backlog),
             "the saved position did not reach the backlog: {after:?} < {backlog:?} (was {before:?})"
         );
+        // The cursor of that same converged row: `meta::save_position` writes the position and the
+        // cursor text in one statement, and a position-only save (`meta::save_position_pair`) never
+        // publishes a position the row's set does not back, so the row the wait just proved carries
+        // the backlog position is also the row whose cursor the §7.4 shape is judged on.
         let (_, cur) = status_row(&db).await?;
         // The cursor text the flavor must carry after a crash resume — the same §7.4 split as
         // `assert_set_text`, applied to the post-crash save: a set on a GTID server (the anchor
