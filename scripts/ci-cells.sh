@@ -83,6 +83,11 @@ MAP='
 .github/workflows/ci.yml                 full
 scripts/ci-*.sh                          full
 scripts/chaos-gate.sh                    full
+# the #374 gate: it reads the NAMES CI leans on (the by-name gates and strict switches of this
+# workflow, the known-red entries, the scripts and lists those files name) and lint runs it plus its
+# --self-test, so `base` is the whole answer -- nothing it guards runs in a cheaper job, and the
+# data it guards (ci.yml, tests/*-known-red.txt) already selects full above
+scripts/named-flakes-check.sh            base
 tests/*-known-red.txt                    full
 docker-compose.test.yml                  full
 docker/initdb/*                          full

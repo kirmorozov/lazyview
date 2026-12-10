@@ -1415,6 +1415,27 @@ jobs:
         # and the check names --required prints are ci.yml's. No cargo, no servers; the test-level
         # half (every listed test has a job) runs in build-tests, which has the binaries.
         run: scripts/ci-cells.sh --self-test
+      - name: named-flakes check (#374)
+        # CI trusts names it never proves: the entries of tests/*-known-red.txt, the
+        # `grep -q "^test <name> ... ok$"` gates and the LAZYVIEW_TEST_STRICT values of this
+        # workflow, and the script paths its comments and docs tell a reader to run. A name that
+        # matches nothing is not a red, it is an excuse nobody reads. A stale known-red line excuses
+        # whatever the renamed test now is, and scripts/chaos-gate.sh only notices it once the step
+        # that reads the file has RUN: a name that never existed is invisible when the suite fails
+        # before the gate or the job is filtered out. A strict prefix that covers no test is the
+        # switch lost silently -- the step believes it refuses a SKIP it can never refuse. And #368
+        # is the third shape: three tracked comments sent every reader to `tmp/lvs-suite.sh`, a host
+        # scratch script no clone has. This step proves all of it at lint time, from the checkout
+        # alone: every known-red entry is a #[test] of the suite its file names, every name this
+        # workflow asserts on exists in the binary the same step runs (the binary is read from that
+        # step's own ci-run-binaries.sh / cargo test line, so a name cannot hide behind another
+        # cell's suite), every strict prefix covers a test or the label a scenario prints on skip,
+        # and every scripts/ and tests/*.txt path CI names is a file. The gate checks its own eyes
+        # the same way it checks CI: --self-test runs the fixtures, so a fabricated name must fail
+        # and a real one must pass. No cargo, no servers.
+        run: |
+          scripts/named-flakes-check.sh --self-test
+          scripts/named-flakes-check.sh
       - name: one proof per commit self-test
         # scripts/ci-cover.sh decides whether a run runs AT ALL: a completed successful run of this
         # workflow on the same head sha that already proved this run's checks short-circuits it (the
