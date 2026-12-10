@@ -145,6 +145,14 @@ line naming what was ignored (`src/config.rs`).
   ```
 * Every scenario runs against every listed server in parallel, in fresh schemas
   (`lvt_<tag>_<random>`). These are dropped on success and kept on failure for debugging.
+* The harness creates `_lazyview` the way the release before the `rebuild` counter left it
+  (`ensure_lazyview_table`, `tests/common/meta.rs:7-14`), deliberately: every scenario that pre-loads
+  definitions gets a table the harness's own setup step has to migrate, because `EngineProc::start`
+  runs `setup_run` (`tests/common/mod.rs:1078`, called at `tests/common/engineproc.rs:1034-1036`)
+  exactly as an upgrade of an installed deployment does. Syncing the fixture with `CREATE_DEFS`
+  (`src/meta.rs:62-73`) would look like a tidy-up and would silently leave the `ADD COLUMN`
+  migrations of `MIGRATIONS` (`src/meta.rs:109-205`), and the way two setup runs converge on a
+  column the other added first (#602), with nothing covering them.
 * Engine logs go to `tmp/out/test-logs/<schema>/engine-<n>.log` (kept on failure).
 * `LAZYVIEW_TEST_SEED` reproduces a randomized run (the seed is printed on failure).
   `LAZYVIEW_TEST_SCALE` (default 1) scales the size, and `LAZYVIEW_TEST_TIMEOUT_S` sets the per-run
@@ -496,24 +504,10 @@ never ran), or a shape of `all_cases()` missing (a case renamed or dropped, whic
 leave the nightly green over a report that quietly stopped measuring it). The test's own assert is
 that the window really went through the core: every id of every target left it exactly once.
 
-What the numbers looked like when the check landed, on the runner (allocations per unique id of the
-flush, so a 100-target shape is 100x a 1-target one of the same `n`):
-
-| key | n | views | counted work / id | feed / id | flush / id | feed ns / id | flush ns / id |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| int | 1 000 | 1 | 1.02 | 1.01 | 0.01 | 47 | 3 |
-| int | 10 000 | 1 | 1.00 | 1.00 | 0.00 | 58 | 6 |
-| int | 100 000 | 1 | 1.00 | 1.00 | 0.00 | 96 | 42 |
-| tuple | 1 000 | 1 | 4.02 | 2.01 | 2.01 | 86 | 76 |
-| tuple | 10 000 | 1 | 4.00 | 2.00 | 2.00 | 110 | 125 |
-| tuple | 100 000 | 1 | 5.80 | 2.00 | 3.80 | 150 | 438 |
-| tuple | 10 000 | 10 | 40.02 | 20.01 | 20.00 | 1 077 | 1 780 |
-| tuple | 10 000 | 100 | 400.17 | 200.13 | 200.04 | 18 474 | 36 861 |
-
-So: near O(1) per unique id in the window's size, and linear in the number of targets (feed 2.00 →
-20.01 → 200.13), i.e. constant per `(id, target)`. The column worth watching is tuple `flush`,
-2.01/id at 1k against 3.80/id at 100k: 1.89x, under the bound, and the first thing the nightly will
-name if it keeps growing.
+The measured table and what it says about the engine's scaling live in
+[performance](performance.md#measured-scaling-the-nightly-scale-check) — the single
+home for scale numbers; this section keeps only how the check works and how to run
+it.
 
 Run it by hand (the release binary is what makes the wall column mean anything):
 

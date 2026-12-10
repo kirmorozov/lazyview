@@ -20,15 +20,26 @@ planned names.
 * Run `lazyview setup` with the setup account before starting the v0.2 service. It widens
   `_lazyview.rebuild` to `BIGINT UNSIGNED` and adds `_lazyview_state.rebuild_served`; the
   operations run checks both and exits `2` naming the setup run until they exist
-  (`ensure` widens it, `src/meta.rs:448-470`; `verify` checks it, `src/meta.rs:355-370`). The widening is an `ALTER TABLE` on
-  your definitions table, so on a large `_lazyview` plan the upgrade like any `ALTER TABLE`.
+  (`ensure` widens it, `src/meta.rs:562-582`; `verify` checks it, `src/meta.rs:450-466`). The
+  widening is an `ALTER TABLE` on your definitions table, so on a large `_lazyview` plan the upgrade
+  like any `ALTER TABLE`.
+* Repeating `lazyview setup`, or running two of them at once, converges on the same schema instead
+  of failing. What an overlapping setup run added between this run's `information_schema` read and
+  its own statement — `1060 Duplicate column name`, `1061 Duplicate key name` — is read back and
+  accepted, and the run that converged then passes the operations run's own pre-flight over the
+  whole schema before it reports the tables ready (`verify`, `src/meta.rs:425`, called at
+  `src/meta.rs:670-677`). Before this fix the same race failed the run
+  outright: two pods whose `setup` initContainers overlapped while `_lazyview.rebuild` was still
+  missing, or the pass that came after a `SIGKILL`ed `lazyview setup`, died with
+  `ERROR 1060 (42S21): Duplicate column name 'rebuild'`. Nothing for you to do, and no grant
+  changes ([the two runs](operations.md#the-two-runs)).
 * `_lazyview_state` gains two columns: `failed_indexes`, the record of the declared indexes a view
   operates without, and `pending_indexes`, the record of the ones the online pass still owes its
   table ([declared indexes](views.md#declared-indexes)). Both are columns the setup run adds and the
   operations run requires: run `lazyview setup` once before starting the v0.2 service, or the
   operations run refuses to start (`SetupRequired`, exit `2`) naming the missing column
-  (`MIGRATIONS` and `REQUIRED`, `src/meta.rs:163-181` and `257`, `260`; `verify`,
-  `src/meta.rs:356-435`).
+  (`MIGRATIONS` and `REQUIRED`, `src/meta.rs:167-184` and `281`, `284`; `verify`,
+  `src/meta.rs:425-504`).
 * A request the previous release left unserved is served once after the upgrade: `rebuild = 1`
   with a new `rebuild_served` row at `0` is a pending request. Expect one rebuild per view that had
   a flag set when you stopped the old service, and no others.
@@ -38,7 +49,7 @@ planned names.
   and keep its `SELECT` ([the accounts](server-setup.md#advanced-setup-recommended-for-production)).
 * `name` is no longer filled in from a view's `CREATE VIEW` statement: it is your column now, and
   a definition that is a bare `SELECT` fails until you set it (``the definition needs a name: set
-  `_lazyview.name`, or write CREATE VIEW name AS SELECT …``, `src/analyze/parse.rs:104`). Rows
+  `_lazyview.name`, or write CREATE VIEW name AS SELECT …``, `src/analyze/parse.rs:144`). Rows
   written on the old release already carry the name their statement gives them, so they keep it; a
   row you add whose definition is a bare `SELECT` needs `name` from you.
 * To put the definitions in a schema of their own, set `LAZYVIEW_DEFINITIONS_DATABASE` for **both**
