@@ -157,30 +157,114 @@ Everything else above the line is bounded by a setting or a constant named with 
 file:line — and the bounds derive from the process's memory total, so a container
 limit sized for the workload is the whole of the operator's job here.
 
-## Throughput: not published yet
+## Throughput: the nightly report
 
-**No throughput number is published for lazyview today**, and none is quoted on this
-page: the numbers measured so far (a 2–4 % CPU / tens-of-µs-per-change picture on a
-shared development host) live as design evidence in
-[design-supervisor.md](design-supervisor.md) (§1, *Evidence*),
-came from local scripts that are not in the repository, and predate the current
-engine — they are not an expectation anyone should plan against.
+A throughput rate on this page is a rate a **scheduled nightly of `main`** published,
+with the run id of that night — the way the scale table above cites its run. The
+machinery for it is PR #676 (2026-12-10): the advisory `throughput` job of the nightly
+workflow ([`.github/workflows/nightly.yml:119-289`](../.github/workflows/nightly.yml))
+runs [`tests/bench_throughput.rs`](../tests/bench_throughput.rs) in **release**, per view
+shape on three legs, and
+[`scripts/throughput-check.sh`](../scripts/throughput-check.sh) turns that run's lines
+into a table on the job's summary, beside what the numbers were taken on.
 
-What exists instead is the machinery, ready for a citable run:
+**No rate is quoted on this page.** The job landed with #676 on 2026-12-10, and no scheduled
+run of `main` had published a table before that date, so there is nothing here to cite yet. The
+first scheduled run after it that reports its legs gets its run id and its table put here, the way
+the scale table above names run 48069821717 — so check the nightly's runs for a job named
+`nightly throughput (advisory, <leg>)` before quoting a rate: if such a run exists while this page
+still says "no rate", this page is behind, and the fix is to copy that run's table with its run id,
+never to invent a number. The schedule is 02:17 UTC
+([`.github/workflows/nightly.yml:32-33`](../.github/workflows/nightly.yml)). The pre-#676 picture —
+the 2–4 % CPU / tens-of-µs-per-change figures of
+[design-supervisor.md](design-supervisor.md) §1 (*Evidence*) — came from local scripts
+that are not in the repository and predates the current engine: design evidence, not an
+expectation to plan against.
 
-* `tests/bench_throughput.rs` measures the steady state per view shape (`simple`,
-  `join`, `aggregate`, `cascade`, `setop`) and flavor the way a deployment runs:
-  the real `lazyview` binary as its own process, seeded writers, every rate a delta
-  of the engine's own `/metrics` counters over one measured window, CPU and RSS from
-  `/proc`, and the views checked against their oracle by the server after each
-  window. CI runs it as a correctness gate (the shapes must converge), but publishes
-  no rate from it.
+**The three legs** the nightly measures
+([`.github/workflows/nightly.yml:151-175`](../.github/workflows/nightly.yml)), one job per leg, each
+building the release binary and the suite from the same commit
+([`.github/workflows/nightly.yml:237-241`](../.github/workflows/nightly.yml)):
+
+| leg | flavor (image) | where the views live | the test | what it answers |
+|---|---|---|---|---|
+| `mysql97` | `mysql97` (`mysql:9.7.4`) | on the source server | `bench_throughput_shapes` | the steady rate of each shape with source and target together |
+| `mariadb123` | `mariadb123` (`mariadb:12.3.4`) | on the source server | `bench_throughput_shapes` | the same on the MariaDB family |
+| `mysql97-pg19` | `mysql97` (`mysql:9.7.4`) | on a second server, `pg19` (`postgres:19.0`) | `bench_throughput_pg_target` | the rate when the writes go to PostgreSQL and the binlog read does not |
+
+Per shape the run is: build every view to `ready`, write a fixed row budget with the
+seeded writers of [`tests/common/benchwork.rs`](../tests/common/benchwork.rs), wait for
+the engine's applied position to reach the source position, and take the window between
+them; that repeats `LAZYVIEW_TEST_BENCH_REPS` times (the nightly sets 3,
+[`.github/workflows/nightly.yml:190-192`](../.github/workflows/nightly.yml)) and **the median of the
+rounds, with its min..max, is the published number**. Every rate is a delta of the
+engine's own `/metrics` counters over that window, CPU and RSS are sampled from `/proc`
+by the harness, and after every window each view is compared with its oracle by the
+server — so a published rate is a rate the views were still exactly right at
+([`tests/bench_throughput.rs:1-33`](../tests/bench_throughput.rs)).
+
+**What each column of that table is** (the columns `scripts/throughput-check.sh:346`
+prints, read off the suite's `TABLE` lines, `tests/bench_throughput.rs:625-659`):
+
+| column | what it measures |
+|---|---|
+| shape | one of the five shapes of [`tests/common/benchwork.rs:44-130`](../tests/common/benchwork.rs): `simple`, `join`, `aggregate`, `cascade`, `setop` (`setop` is a full-mode view, so its rate is the whole-refresh cadence's, not the incremental path's) |
+| rounds | the measured windows the median is taken over; the nightly promises 3 and the reporter refuses a run that measured fewer (`--rounds`, `.github/workflows/nightly.yml:270`) |
+| events/s | binlog events applied per second — the engine's own counter over the window; the primary rate |
+| rows/s | materialized rows written per second over the same window |
+| spread | `(max − min) / median` of the rounds, in percent, for `events/s` and `rows/s`; over 25 % the reporter calls the night noisy (a `::warning::`) and the median stands |
+| flushes/s, rows/flush | flush windows per second and their mean size: the pace that produced the rate |
+| cpu cores, RSS med MiB, RSS peak MiB | what the engine's process cost during the windows, sampled by the harness from `/proc` so the engine pays nothing for it |
+| rebuilds, cascades | `full_rebuilds` and cascade rows summed over the shape's windows: for an incremental shape a rebuild is a defect, not a cost (the owner's rule, `tests/bench_throughput.rs:15-18`) |
+
+**The job is advisory in every sense**, which is why its numbers are a report and never a
+budget: `continue-on-error: true`, `needs: []`, no scope output and no check
+name in `scripts/ci-cells.sh --jobs`
+([`.github/workflows/nightly.yml:131-146`](../.github/workflows/nightly.yml)), and no pull request can
+reach it at all, because the workflow's own `on:` is the schedule and a manual run
+([`.github/workflows/nightly.yml:31-43`](../.github/workflows/nightly.yml)). `scripts/throughput-check.sh`
+holds **no rate threshold**, so a slower number is never red
+([`scripts/throughput-check.sh:25-28`](../scripts/throughput-check.sh)); what it refuses with an
+`::error::` is a run that cannot be trusted — a shape missing from the table, no libtest
+verdict, a skipped leg, a round count no window line backs, a rate of zero, a `TABLE`
+line of another flavor or leg than the job names
+([`scripts/throughput-check.sh:28-40`](../scripts/throughput-check.sh)) — and a noisy runner
+earns a `::warning::` (round spread or PSI `some avg10` over 25 %,
+`--spread-warn` / `--psi-warn`). Every summary records the runner, its image, cores,
+loadavg, PSI and the build sha the numbers came from
+([`scripts/throughput-check.sh:140-157`](../scripts/throughput-check.sh)), and the job prints the
+servers' exact versions before measuring
+([`.github/workflows/nightly.yml:228-236`](../.github/workflows/nightly.yml)), because a rate without its
+machine and its server build is an anecdote. The report script's own contract is tested
+by `--self-test` in `lint` ([`.github/workflows/ci.yml:1443-1452`](../.github/workflows/ci.yml)),
+and rule 11 of the path map pins the job to the script, the legs, the release build and
+the rounds it promises ([`scripts/ci-cells.sh:1149-1215`](../scripts/ci-cells.sh)).
+
+The pull-request tier of the same suite is unchanged and stays a correctness gate: the
+integration cells run `tests/bench_throughput.rs` for real (its `c` shard,
+[`scripts/ci-cells.sh:393-397`](../scripts/ci-cells.sh)) and the shapes must converge —
+a quiet nightly cannot hide a broken throughput suite, and a red nightly blocks nothing.
+
+**Cite a rate the way the scale table cites its run**: the nightly's run id, the leg, the
+flavor with the image version the run printed, the shape, the round count, and the runner
+context the summary printed with it. Only a **scheduled** run of `main` qualifies: a
+`workflow_dispatch` run proves a branch, on whatever runner took it, sometimes for a
+commit that never merged
+([`.github/workflows/nightly.yml:201-208`](../.github/workflows/nightly.yml) is why the cargo cache is
+written by `main` alone), and a rate from a development host — least of all a debug one,
+which measures the harness and not the engine — is yours, not the project's.
+
+The rest of the machinery, for measuring rather than publishing:
+
+* `tests/bench_throughput.rs` has the two legs by name (`bench_throughput_shapes`,
+  `bench_throughput_pg_target`, [`tests/bench_throughput.rs:68-80`](../tests/bench_throughput.rs)); the
+  PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a note without it.
 * `examples/throughput.rs` is the single-scenario tool: rate, freshness (p50/p95
   probe lag), catch-up capacity and RSS, with `--report` for a machine-readable
-  line.
+  line. It publishes nothing.
 
-A published number will cite the run, the server and its settings, and the machine,
-the way the scale table above cites its run.
+Re-measure it the way the nightly does — the same suite, the same reporter and its
+trust gate: [development](development.md#the-nightly-throughput-report).
 
 ## Measure it yourself
 
@@ -192,9 +276,20 @@ knobs: [development](development.md#the-nightly-scale-report)):
 # the per-unique-id scaling of the core (no server needed; the SCALE_CORE lines):
 cargo test --release --lib -- --exact --nocapture --test-threads=1 scale_check::core_scale
 
-# steady-state throughput per view shape (needs the test servers and
-# LAZYVIEW_TEST_ENGINE_BIN pointing at a release binary):
-cargo test --release --test bench_throughput
+# steady-state throughput per view shape, exactly the nightly's steps on one flavor
+# (the test servers of [development](development.md#local-test-servers) must be up, and
+# LAZYVIEW_TEST_ENGINE_BIN must point at the release binary the same commit built):
+cargo build --release --bins --test bench_throughput
+LAZYVIEW_TEST_ENGINE_BIN=target/release/lazyview \
+LAZYVIEW_TEST_DSNS="mysql97=mysql://lv:lv@127.0.0.1:33097/lvtest" \
+LAZYVIEW_TEST_STRICT=bench_throughput LAZYVIEW_TEST_BENCH_REPS=3 \
+LAZYVIEW_TEST_BENCH_JSON=tmp/out/bench-throughput-mysql97.json \
+  cargo test --release --test bench_throughput -- --exact --nocapture --test-threads=1 \
+    bench_throughput_shapes 2>&1 | tee tmp/out/throughput-mysql97.log
+# the nightly's report step, which also says whether the run can be trusted:
+scripts/throughput-check.sh --summary tmp/out/throughput-mysql97.md \
+  --leg source --flavor mysql97 --rounds 3 \
+  --json tmp/out/bench-throughput-mysql97.json tmp/out/throughput-mysql97.log
 
 # one scenario, with freshness percentiles and RSS:
 cargo run --release --example throughput -- --list
@@ -206,4 +301,6 @@ cargo run --release --example throughput -- \
 When you report a number, say what it ran on: server family and version, the
 machine, and any settings away from their defaults — a rate without its settings is
 not comparable, and the same run on two machines gives two wall columns for one
-count.
+count. `scripts/throughput-check.sh` prints that context for you (runner, image,
+cores, loadavg, PSI, build sha), and exits 1 when the run itself cannot be trusted
+rather than dressing a bad night up as a rate.

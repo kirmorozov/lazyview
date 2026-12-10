@@ -371,6 +371,8 @@ engine's `LAZYVIEW_FULL_REFRESH_MS`, to measure the cadence-bound rate),
 `LAZYVIEW_TEST_BENCH_MIN_WINDOW_S` (5: the shortest window that counts), `LAZYVIEW_TEST_BENCH_PIN`
 (a `taskset` cpu list the run pins), `LAZYVIEW_TEST_BENCH_JSON=<file>` (write the measured windows
 as JSON). The PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a note without it.
+The nightly runs the suite in release and publishes its table —
+[the nightly throughput report](#the-nightly-throughput-report).
 
 ### Chaos tests
 
@@ -525,6 +527,102 @@ scripts/scale-check.sh --summary tmp/out/scale-report.md tmp/out/scale-core.log 
 `LAZYVIEW_SCALE_CASES` (a comma list of the case names — `int1000` … `tuple100000`, `views10`,
 `views100`, or `*`) narrows the sweep for a local round; the nightly never sets it, and
 `scripts/scale-check.sh` fails a run that reported fewer shapes than `all_cases()` holds.
+
+### The nightly throughput report
+
+`tests/bench_throughput.rs` answers the other half of "what does it cost": **how many changes a
+second does a view of a given shape keep current, on this server family, while its rows stay
+exactly right?** It is the owner's request of 2026-12-09 — a document may publish only a throughput
+number a run produced — and the answer comes out of the nightly's advisory `throughput` job
+(`.github/workflows/nightly.yml:119-289`, PR #676), which runs that suite in **release** on three
+legs. The rates themselves, what each column of its table is and the rule for citing one live in
+[performance](performance.md#throughput-the-nightly-report) — the single home for throughput
+numbers; this section keeps only how the job works and how to run it.
+
+The job has **no pull-request tier at all**: not a fast tier, not `ci:full`, not a path a diff can
+select. Its gate is the workflow's own `on:` — `schedule` (02:17 UTC) and `workflow_dispatch`, no
+`pull_request` (`.github/workflows/nightly.yml:31-43`) — so no pull request can run it, which is
+also why the job lives in `nightly.yml` and not in `ci.yml`: a job of `ci.yml` is a job some run of
+some pull request can reach, and every one of those needs a `scope` output, a check name in
+`scripts/ci-cells.sh --jobs` and a slot in `ci ok`'s allowlist to keep honest about a job that must
+never block anything.
+`scripts/ci-cells.sh --self-test` **rule 11** (`scripts/ci-cells.sh:1149-1215`) is what keeps that
+shape: it fails when the job grows a `pull_request` trigger or a `needs`, loses
+`continue-on-error`, stops running `scripts/throughput-check.sh` with its args, builds in debug,
+changes its three legs, stops naming the engine it spawns, promises rounds it does not measure,
+drops the artifact, lets the `*_only` dispatch inputs stop gating each other, or stops pinning the
+nightly toolchain to `ci.yml`'s. The two report scripts and `nightly.yml` itself route to `base`
+(`scripts/ci-cells.sh:101-104`): the base jobs are the whole cost a change to a report can cause a
+pull request — widened to the comprehensive matrix a typo in a table would cost it, and narrowed to
+nothing the reporter's own `--self-test` would stop running. The suite's **correctness** gate is
+separate and stays a pull request's: the `c` shard of the integration cells runs
+`tests/bench_throughput.rs` for real (`scripts/ci-cells.sh:393-397`), so a nightly that goes quiet
+cannot hide a broken throughput suite and a red nightly blocks nothing.
+
+What one leg does: boot its servers (`mysql97` on :33097, `mariadb123` on :33123, or `mysql97`
+plus `pg19` on :35437 for the target leg), prove they are up before any measurement
+(`.github/workflows/nightly.yml:222-227`), print their exact versions so the rates belong to a
+named build and not to a flavor name (`.github/workflows/nightly.yml:228-236`), then build the
+release binary and the suite from the same commit (`.github/workflows/nightly.yml:237-241`) and run
+one test by name — `bench_throughput_shapes` on the two source legs, `bench_throughput_pg_target`
+on the target leg — under
+`LAZYVIEW_TEST_ENGINE_BIN=target/release/lazyview` (a harness that quietly ran a stale binary
+would publish numbers for a build that does not exist), `LAZYVIEW_TEST_BENCH_REPS=3`,
+`LAZYVIEW_TEST_STRICT=bench_throughput` (a skip is not a measurement in a job that owns its
+subject), `LAZYVIEW_TEST_REQUIRE_PG=1` on the target leg, and `LAZYVIEW_TEST_BENCH_JSON` for the
+machine-readable copy (`.github/workflows/nightly.yml:176-192`, env of the run step at
+`.github/workflows/nightly.yml:244-251`). The three legs share a cargo cache keyed
+`throughput-release` that only `main` writes (`.github/workflows/nightly.yml:201-208`), and every
+run uploads its logs and its JSON as the artifact `throughput-<leg>` — 30 days, `if: always()`,
+because the numbers are the artifact of an advisory job and a red one included holds the rounds
+that did measure (`.github/workflows/nightly.yml:274-286`).
+The servers always come down with `docker compose down -v`
+(`.github/workflows/nightly.yml:287-289`).
+
+`scripts/throughput-check.sh` then writes the job-summary table and is the only thing that decides
+what is publishable. It holds **no rate threshold** — a slower number is never red, because the
+table is a report and the budgets belong to a pull request, not to the nightly — and it exits 1
+only over a run that cannot be trusted: a shape of `tests/common/benchwork.rs` missing from the
+table, no libtest `test result:` line, a suite that failed or was counted ignored, a printed `SKIP`,
+no `bench start` header for the leg, an empty `engine_bin`, fewer rounds than `--rounds` promised,
+a median that is not a positive rate, a `TABLE` line of another flavor or leg than the command
+names, or a JSON artifact without a shape's windows or without its build sha
+(`scripts/throughput-check.sh:28-48`). A noisy night earns `::warning::`s instead of an error:
+rounds disagreeing by over `--spread-warn` (default 25 %) on `events/s` or `rows/s`, or a runner
+whose PSI `some avg10` for cpu or io crosses `--psi-warn` (default 25 %), or a loadavg above the
+runner's cpu count (`scripts/throughput-check.sh:17-18`, warning sites at
+`scripts/throughput-check.sh:361-385`). Every summary opens with what
+the numbers were taken on — runner, arch, image, VM, cpu model, cores, memory, loadavg, PSI and the
+build sha (`scripts/throughput-check.sh:140-157`) — because a rate without its machine is an
+anecdote. Two self-tests keep the reporter honest, and `lint` runs both: `--self-test`, whose
+fixtures are made of the real line shapes and which reads the required shapes and the four test and
+header names back out of `tests/` so a renamed test breaks the self-test rather than publishing an
+empty table (`scripts/throughput-check.sh:51-60`, `.github/workflows/ci.yml:1443-1452`), and rule
+11 above, which keeps the nightly running *this* script with *these* legs and rounds.
+
+Run one leg by hand — the release binary is what makes a rate mean anything, and these are the
+job's own commands:
+
+```sh
+cargo build --release --bins --test bench_throughput
+LAZYVIEW_TEST_ENGINE_BIN=target/release/lazyview \
+LAZYVIEW_TEST_DSNS="mysql97=mysql://lv:lv@127.0.0.1:33097/lvtest" \
+LAZYVIEW_TEST_STRICT=bench_throughput LAZYVIEW_TEST_BENCH_REPS=3 \
+LAZYVIEW_TEST_BENCH_JSON=tmp/out/bench-throughput-mysql97.json \
+  cargo test --release --test bench_throughput -- --exact --nocapture --test-threads=1 \
+    bench_throughput_shapes 2>&1 | tee tmp/out/throughput-mysql97.log
+scripts/throughput-check.sh --summary tmp/out/throughput-mysql97.md --leg source \
+  --flavor mysql97 --rounds 3 --json tmp/out/bench-throughput-mysql97.json \
+  tmp/out/throughput-mysql97.log
+```
+
+`--test-threads=1` is not ceremony: a rate is only a rate when nothing else on the machine was
+competing for the engine's cpus during its window. The suite's own knobs (`LAZYVIEW_TEST_BENCH_ROWS`,
+`_REPS`, `_WRITERS`, `_SHAPES`, `_FULL_MS`, `_MIN_WINDOW_S`, `_PIN`, `_JSON`, with their defaults)
+are listed above with the suite. A `workflow_dispatch` of the nightly takes `throughput_only` (and
+`scale_only`, default off) to run one advisory check without the soak graph
+(`.github/workflows/nightly.yml:36-43`) — how a branch proves a change to a report before merge,
+which is what the workflow's manual trigger is for.
 
 ## Coverage
 
@@ -818,8 +916,9 @@ Workflows in `.github/workflows/`:
       older merge ref — never covers.
   * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak jobs only — `soak-smoke` and
     `report`, below — because every push to `main` already ran the comprehensive set on that very
-    commit; the one job it runs outside that called graph is its own advisory
-    `scale` report ([the nightly scale report](#the-nightly-scale-report)).
+    commit; the two jobs it runs outside that called graph are its own advisory reports,
+    `scale` ([the nightly scale report](#the-nightly-scale-report)) and `throughput`
+    ([the nightly throughput report](#the-nightly-throughput-report)).
   * **the soaks**: the 5-minute `soak-pr` on `mysql84` and `mariadb1011` is the pull request's
     soak; it runs wherever the map's `soak` unit leads (`tests/soak.rs`, `tests/common/soak*`,
     the orchestration and the replication core) and in every comprehensive run. The 30-minute
@@ -927,13 +1026,19 @@ Workflows in `.github/workflows/`:
   after a failed nightly. Both soaks are strict: a soak that skipped fails the job. The long soak
   is not a CI job — GitHub Actions have time limits, so it runs locally as the release gate
   ([running the soak](#running-the-soak-the-release-gate)). Besides calling `ci.yml`, the wrapper
-  runs one job of its own: `scale` (check name `dedup core scale (per-unique-id, advisory)`), the
-  in-process report of the dedup core described in
-  [the nightly scale report](#the-nightly-scale-report). It is the exception to "the jobs live in
-  `ci.yml`" because it needs no server, no compose and no artifact of the called graph, so putting
-  it there would only add a job that every pull request's run has to skip. A `workflow_dispatch`
-  of the nightly also gained a `scale_only` input (default off) that runs that job alone: how a
-  branch proves the check without running the soak graph.
+  runs two jobs of its own, both advisory and both outside the called graph: `scale` (check name
+  `dedup core scale (per-unique-id, advisory)`), the in-process report of the dedup core described
+  in [the nightly scale report](#the-nightly-scale-report), and `throughput` (check name
+  `nightly throughput (advisory, <leg>)`, one job per leg — `mysql97`, `mariadb123`,
+  `mysql97-pg19`), the release-build rates of `tests/bench_throughput.rs` described in
+  [the nightly throughput report](#the-nightly-throughput-report). They are the exception to "the
+  jobs live in `ci.yml`": the scale job needs no server, no compose and no artifact of the called
+  graph, and the throughput job boots servers but must never be reachable from a pull request, so
+  for both the gate is `nightly.yml`'s own `on:` (the schedule and a manual run) rather than a
+  `scope` output, a check name in `scripts/ci-cells.sh --jobs` or a slot in `ci ok`'s allowlist —
+  putting either in `ci.yml` would only add a job every pull request's run has to skip. A
+  `workflow_dispatch` of the nightly takes `scale_only` or `throughput_only` (default off) to run
+  one of the two alone: how a branch proves a check without running the soak graph.
 * `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
   offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
   end-to-end run.
