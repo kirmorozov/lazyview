@@ -345,6 +345,8 @@ pub(super) mod tests {
             recent: Lookback::default(),
             catalog_head: None,
             table_heads: HashMap::new(),
+            // No position: every statement is after it (the order of a file-less position).
+            table_from: pos("", 0),
         }
     }
 
