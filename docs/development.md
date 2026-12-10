@@ -176,7 +176,12 @@ line naming what was ignored (`src/config.rs`).
   definition whose text contains `marker` first sleeps `ms` milliseconds, after it took its build
   slot.
 * `LAZYVIEW_TEST_BUILD_HOLD_BYTES=<bytes>` (an engine setting, for tests only): the byte budget of
-  changes buffered for building versions, instead of the engine's constant (256 MiB).
+  changes buffered for building versions, instead of the value the engine derives from the process's
+  memory total (256 MiB at the historical fallback).
+* `LAZYVIEW_TEST_XA_HOLD_BYTES=<bytes>` (an engine setting, for tests only): the byte budget of the
+  rows the unresolved XA transactions keep (the XA hold), instead of the derived value, so a test can
+  drive a transaction past the bound and see what that costs the views (`Engine::xa_keep_rows`,
+  `Engine::shed_aged_xa_rows`; `tests/xa.rs`).
 * `LAZYVIEW_TEST_CATCHUP_PARK=<marker>` (an engine setting, for tests only): the catch-up of a view
   whose name contains `marker` stands still inside its lookup phase — after it took the baseline of
   its own statement tally, before it asks a statement of its own — until the test lets it go
@@ -822,6 +827,25 @@ Workflows in `.github/workflows/`:
     files: `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails
     the map if it ever stops doing that. It is the nightly's on `main` and a manual run's on a
     branch.
+  * a test whose subject is a **PostgreSQL target** (`pg::servers_or_skip`,
+    `LAZYVIEW_TEST_PG_DSNS`) does not belong in the catch-all shard of the integration cells: no
+    cell has a PostgreSQL server, so there it can only print `SKIP`, and the job-ending skip guard
+    of #285 reads a `SKIP` in a job that holds the test as a failure, with no allowlist. Placement
+    is three coordinated pieces — the shape `tests/indexes.rs` and `tests/xa.rs` use: a **legs**
+    line in `scripts/ci-cells.sh` naming the test and the `pg` unit (that is what adds its `--skip`
+    to `scripts/ci-cells.sh --skips`, which every cell passes to its shard, so a test is filtered
+    out of the cells only because another job runs it); a **path rule** for the suite that selects
+    `pg` too (rule 2 of `--self-test` fails when a leg runs where the suite's own rule does not
+    route, so editing the map cannot silently un-run the leg); and a step in `integration-pg` that
+    runs the test BY NAME with `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=<prefix>`,
+    tees into `$LV_TEST_LOGS` and greps its own log, so neither a missing `... ok` nor a printed
+    `SKIP` can leave the step green. `build-tests` runs `scripts/ci-cells.sh --self-test` on the
+    built manifest, so a leg whose filter matches no test, or a test no job selects, breaks the
+    build instead of shipping uncovered. Concretely:
+    `tests/xa.rs::xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read` runs in
+    `integration-pg`, step "XA rows shed on a PostgreSQL target (one whole read)", on pg16 (the
+    comprehensive tier) or pg19 (the fast one) next to the `mysql84` source, and the cells never
+    get it.
 * **What a pull request lands on** (lv-super, 2026-12-03): every check
   `scripts/ci-cells.sh --required BASE HEAD` names for its diff is green on its exact head — the
   checks of `--jobs` for the selected units, minus the advisory legs, which are
