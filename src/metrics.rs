@@ -94,7 +94,7 @@ counters!(
     // `lazyview_budget_decisions_total{kind="xa"}`, `lazyview_bytes_budget_bytes{kind="xa"}`
     // (`crate::metrics::HeldGauge`, `crate::metrics::xa_held_gauge`). What is still counted HERE is what the
     // bound GAVE UP, in the two units an operator reads it in: row images refused or shed by
-    // `Engine::shed_rows` / `Engine::xa_shed_table` (`xa_rows_dropped`) and prepared transactions
+    // `XaPending::shed_victim` / `Engine::xa_shed_table` (`xa_rows_dropped`) and prepared transactions
     // given up by `Engine::shed_aged_xa_rows` (`xa_txn_shed`). Their units differ — rows and
     // transactions — which is why they are counters and not the kind's one `decisions` number, the
     // same split `lag_keys_dropped` and `lag_targets_released` make for the lag hold.
@@ -364,17 +364,29 @@ pub struct HeldGauge {
     budget: AtomicU64,
 }
 
-/// Test-only count of the aggregate reads [`HeldGauge::held`] does, counted at the atomic itself —
-/// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614), for the byte bound that
-/// reads this aggregate once per kept child row (`crate::accumulate::cache_child`): what a keep
-/// pays must not grow with how many owners charge the kind. A timer says this host was fast on the
-/// day it ran; this count says the code reads ONE number.
+/// Test-only counts of the work the code that holds bytes does, counted AT the site that does it —
+/// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614). A timer says this host was
+/// fast on the day it ran; these counts say what the code touches, whatever the size of what it
+/// could touch. Three of them, one per site the byte bounds were found to read per event:
+///
+/// * [`load`]: one read of a kind's aggregate ([`HeldGauge::held`]), which the keep site of a
+///   cascade cache pays per kept child row (`crate::accumulate::cache_child`) — what a keep pays
+///   must not grow with how many owners charge the kind;
+/// * [`prepared_ask`]: one prepared XA transaction the XA keep gate looked at
+///   (`crate::engine::stream::Engine::xa_keep_rows`) — the per-rows-event ask must look at ONE
+///   prepared transaction, not at every unresolved one (guard R3, PR #588 round 8, pinned by
+///   `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds`);
+/// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
+///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
+///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`).
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
 
     thread_local! {
         static LOADS: Cell<u64> = const { Cell::new(0) };
+        static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
+        static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
     }
 
     /// One load of a kind's aggregate, from the code that asks for it.
@@ -385,6 +397,26 @@ pub(crate) mod work {
     /// The aggregate loads made on this thread since the last call.
     pub(crate) fn take() -> u64 {
         LOADS.with(|v| v.replace(0))
+    }
+
+    /// One prepared XA transaction looked at by the XA keep gate.
+    pub(crate) fn prepared_ask() {
+        PREPARED_ASKS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The prepared transactions looked at on this thread since the last call.
+    pub(crate) fn take_prepared_asks() -> u64 {
+        PREPARED_ASKS.with(|v| v.replace(0))
+    }
+
+    /// One trip through [`held_gauge`]: its mutex and the scan of the registered kinds.
+    pub(crate) fn registry_lock() {
+        REGISTRY_LOCKS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The registry visits made on this thread since the last call.
+    pub(crate) fn take_registry_locks() -> u64 {
+        REGISTRY_LOCKS.with(|v| v.replace(0))
     }
 }
 
@@ -505,7 +537,14 @@ static HELD: Mutex<Vec<&'static HeldGauge>> = Mutex::new(Vec::new());
 /// with several engines reading one number. Called at startup by the code that owns the bytes
 /// (`crate::accumulate` for `cascade`) and by a test that wants to prove the kind machinery counts
 /// and renders independently per kind (`tests::a_kind_counts_held_bytes_and_decisions_on_its_own`).
+///
+/// A path that runs per kept row image or per XA transaction must NOT come here: it takes this
+/// registry's mutex and scans the kinds for a number that never changes, which is why
+/// [`crate::accumulate::cascade_held_gauge`] and [`xa_held_gauge`] exist. Every visit is counted
+/// under `cfg(test)` ([`work::registry_lock`]) so the paths that must not pay it can prove it.
 pub fn held_gauge(kind: &'static str) -> &'static HeldGauge {
+    #[cfg(test)]
+    work::registry_lock();
     let mut m = lock(&HELD);
     if let Some(g) = m.iter().copied().find(|g| g.kind == kind) {
         return g;

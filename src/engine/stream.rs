@@ -25,7 +25,7 @@ use crate::supervisor;
 use anyhow::{anyhow, bail, Result};
 use mysql_async::binlog::events::{Event, EventData};
 use mysql_async::binlog::row::BinlogRow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -1674,10 +1674,12 @@ impl Engine {
                     // further than one rows event over it. This is the event's ONE ask of the gate
                     // (the unrouted arm above asks for the events that never reach here). Cost on
                     // the path that fits: one load of the pot, one compare and the `bytes` add, no
-                    // pass and no allocation; the pass over the prepared set runs only while a
-                    // transaction is unresolved and once the budget is full (`xa_keep_rows`), and it
-                    // is this arm's rows that are refused then — they were decoded for the feeds
-                    // above anyway, so refusing them saves the retain alone.
+                    // pass and no allocation; at a full pot the ask adds ONE prepared transaction
+                    // looked at and one compare against `Config::xa_hold_wait`
+                    // (`xa_keep_rows`, `XaPending::aged_victim` — never a pass over the prepared
+                    // set, guard R3 of PR #588 round 8), and it is this arm's rows that are refused
+                    // then — they were decoded for the feeds above anyway, so refusing them saves
+                    // the retain alone.
                     if self.xa_keep_rows(xa_size) {
                         if let Some((_, xa)) = self.xa_current.as_mut() {
                             xa.bytes.add(xa_size as u64);
@@ -1693,24 +1695,15 @@ impl Engine {
             Item::XaStart { xid } => {
                 self.in_txn = true;
                 self.in_xa_txn = true;
+                // Cost (guard R3, S6.4(b), PR #588 round 8 — see [`XaTxn::begin`]): four empty
+                // collections that allocate nothing, one clock read, one cursor clone and one atomic
+                // read of the cached `xa` pot's gauge. No registry lock and no scan of the kinds,
+                // which is what this arm paid until now for the kind the same file already caches,
+                // and nothing here walks a collection: an `XA START` is an event of the read loop,
+                // and a workload of short XA transactions runs it once after another.
                 self.xa_current = Some((
                     xid,
-                    XaTxn {
-                        start: self.boundary.clone(),
-                        rows: Vec::new(),
-                        // Charged to the shared `xa` kind, like every other owner of that pot
-                        // (review R-7.2); see [`XaTxn::bytes`].
-                        bytes: crate::accumulate::KeptBytes::in_kind(crate::metrics::XA_HELD_KIND),
-                        other_tables: HashSet::new(),
-                        shed: HashSet::new(),
-                        prepared_at: Instant::now(),
-                        unpinned: false,
-                        // The GTID of the prepared body belongs to the XA transaction, not to
-                        // the ordinary end-of-transaction merge: it waits here until the
-                        // transaction is resolved (XA COMMIT, XA ROLLBACK, or the ONE PHASE
-                        // commit that ends it right away).
-                        gtid: self.pending_gtid.take(),
-                    },
+                    XaTxn::begin(self.boundary.clone(), self.pending_gtid.take()),
                 ));
             }
             Item::XaPrepare { xid, pos } => {
@@ -2120,8 +2113,10 @@ impl Engine {
     /// callers check that first, because an event outside one has nothing to keep — and an ask is
     /// not free of effects, it counts a refusal and may give an aged transaction's rows up, so an
     /// answer nobody uses must never be asked for (PR #588 round 5: the unrouted arm asked for every
-    /// event, see its comment). Cost: one load of the pot per ask, one pass over the prepared set
-    /// only when it is full, and at most one transaction is given up per call (see
+    /// event, see its comment). Cost: one load of the pot per ask and, at a full pot, ONE prepared
+    /// transaction looked at and one compare against `Config::xa_hold_wait`
+    /// ([`XaPending::aged_victim`]) — never a pass over the prepared set, whose length nothing bounds
+    /// (guard R3, PR #588 round 8) — and at most one transaction is given up per call (see
     /// [`Self::shed_aged_xa_rows`], which the housekeeping tick asks the same way for the
     /// source-gone-quiet case).
     pub(super) fn xa_keep_rows(&mut self, size: usize) -> bool {
@@ -2161,57 +2156,35 @@ impl Engine {
     /// illegal (`never wait for the lagging target`, lv-super ruling 2026-11-29). The bound needs
     /// no stall to be a bound: nothing is kept past the budget at all, and what a stuck prepared
     /// transaction pays after its deadline is the same either way — one whole-view refresh per view
-    /// that reads its tables. Cost: one load of the pot, then one pass over the prepared set per call,
-    /// and it returns immediately whenever there is room or nobody is old enough.
+    /// that reads its tables.
+    ///
+    /// Cost (guard R3, PR #588 round 8, which found the shape this replaced): the two `0` conjuncts
+    /// above are one field read and, on the tick's path only, one load of the pot. The decision
+    /// itself is ONE prepared transaction looked at and one compare against
+    /// `Config::xa_hold_wait`, whatever the prepared set holds ([`XaPending::aged_victim`]) — the
+    /// age order is kept where its entries come and go, not recomputed here. What it costs to give
+    /// somebody up is the pass over that one transaction's rows ([`XaPending::shed_victim`]),
+    /// reached only when somebody is. The case that used to be the expensive one — nobody is old
+    /// enough, which every rows event of the transaction being read met at a full pot — is now the
+    /// cheapest: the set's first entry answers it and the call returns.
     pub(super) fn shed_aged_xa_rows(&mut self, for_new_event: bool) -> u64 {
         if self.xa_pending.is_empty()
             || (!for_new_event
                 && self.xa_held().saturating_mul(2) < self.cfg.mem.xa_hold_bytes as u64)
-            || self
-                .xa_pending
-                .values()
-                .all(|xa| xa.rows.is_empty() || xa.prepared_at.elapsed() < self.cfg.xa_hold_wait)
         {
             return 0;
         }
-        let victim = self
+        let Some((at, xid)) = self
             .xa_pending
-            .iter()
-            .filter(|(_, xa)| {
-                !xa.rows.is_empty() && xa.prepared_at.elapsed() >= self.cfg.xa_hold_wait
-            })
-            .min_by_key(|(_, xa)| xa.prepared_at)
-            .map(|(xid, _)| xid.clone());
-        let Some(xid) = victim else {
+            .aged_victim(Instant::now(), self.cfg.xa_hold_wait)
+        else {
             return 0;
         };
-        let Some(xa) = self.xa_pending.get_mut(&xid) else {
-            return 0;
-        };
+        // The victim's name is copied on the path that gives something up (one `String`, once per
+        // shed) and not on the one that gives up nothing, which returned above.
+        let xid = xid.to_string();
         Metrics::add(&self.metrics.xa_txn_shed, 1);
-        Self::shed_rows(&self.metrics, xa)
-    }
-
-    /// Gives up everything one XA transaction keeps, for good: its rows go, its bytes go (back to
-    /// the shared `xa` pot, as the exact delta they came in — [`crate::accumulate::KeptBytes::set`]
-    /// with `0`, never a stored total), and every table they came from is recorded in
-    /// [`XaTxn::shed`] so [`Engine::xa_committed`] can answer it with one whole-view refresh.
-    /// Returns the row images given up, which is what `xa_rows_dropped` counts. Cost: one pass over
-    /// the transaction's rows and one `HashSet` insert per table, on the path that drops them and
-    /// nowhere else.
-    fn shed_rows(metrics: &Metrics, xa: &mut XaTxn) -> u64 {
-        let rows = xa.rows.len() as u64;
-        let tables: Vec<TableRef> = xa.rows.iter().map(|(t, ..)| t.clone()).collect();
-        for t in tables {
-            xa.shed.insert(t);
-        }
-        xa.rows.clear();
-        xa.bytes.set(0);
-        Metrics::add(&metrics.xa_rows_dropped, rows);
-        // One decision of the budget, however many rows images it gave up: `decisions` answers "the
-        // bound acted", `xa_rows_dropped` answers "by how much".
-        crate::metrics::xa_held_gauge().decide_n(1);
-        rows
+        self.xa_pending.shed_victim(&self.metrics, at, &xid)
     }
 
     /// The rows of `key` were refused for the transaction being read: the XA hold had no room for
@@ -2319,10 +2292,12 @@ impl Engine {
         // hand is one grep for this line.
         // A prepared transaction past `Config::xa_hold_wait` with the pot full gives its rows up here
         // — one of the two places that takes the pot back down (the other is the keep gate of a rows
-        // event). One pass over the prepared set per tick, never per binlog event (review R-01, the XA
-        // bound). The tick is also what ends the hold when the source goes quiet: with no rows events
-        // arriving there is no keep gate to ask, and a stuck `XA PREPARE` would otherwise sit on its
-        // rows for the rest of the run. What the pot holds is NOT published from here: the `xa` kind's
+        // event). The same ONE question the rows event asks, once per tick and never per binlog
+        // event (review R-01, the XA bound; guard R3 of PR #588 round 8 made it one question rather
+        // than a pass over the prepared set). The tick is also what ends the hold when the source
+        // goes quiet: with no rows events arriving there is no keep gate to ask, and a stuck
+        // `XA PREPARE` would otherwise sit on its rows for the rest of the run. What the pot holds is
+        // NOT published from here: the `xa` kind's
         // `held` is its own atomic, loaded by the endpoint as it renders (review R-7.2 / #599), so this
         // tick has no gauge to keep up to date and no chance to publish a stale one.
         self.shed_aged_xa_rows(false);
@@ -3332,5 +3307,286 @@ pub(super) mod tests {
             named, MAX_CATALOG_WARN_KINDS,
             "at most the cap are named for one table, however many distinct kinds arrive"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // The XA hold's prepared set (guard R3, PR #588 round 8). These drive [`XaPending`] — the state
+    // and the age order — and the two calls `Engine::shed_aged_xa_rows` makes of it, which is the
+    // keep gate of a rows event at a full pot (`Engine::xa_keep_rows` → `shed_aged_xa_rows` →
+    // `XaPending::aged_victim`, then `XaPending::shed_victim` for the one it gives up). The clock is
+    // the test's, not the host's: the ask takes `now`, so nothing sleeps and no run depends on how
+    // long this box took to get here.
+
+    /// A prepared transaction of these tests: `rows` row images of one table, prepared at `at` and
+    /// unresolved. Its [`XaTxn::bytes`] record is charged to no kind
+    /// ([`crate::accumulate::KeptBytes::default`]), because these tests read whom the gate names and
+    /// what the counters say, and the process's one `xa` pot belongs to the tests that assert on it.
+    fn prepared_holding(rows: usize, at: Instant) -> XaTxn {
+        let table: TableRef = ("db".into(), "items".to_string());
+        let rows: Vec<XaRow> = (0..rows)
+            .map(|_| (table.clone(), crate::binlog::RowsKind::Insert, None, None))
+            .collect();
+        XaTxn {
+            start: Cursor::none(Flavor::MySql),
+            rows,
+            bytes: crate::accumulate::KeptBytes::default(),
+            other_tables: std::collections::HashSet::new(),
+            shed: std::collections::HashSet::new(),
+            prepared_at: at,
+            unpinned: false,
+            gtid: None,
+        }
+    }
+
+    /// The same question answered the slow way, for the test below to check the record against: the
+    /// oldest prepared transaction that still keeps rows and has been prepared for at least `wait`,
+    /// by passing over every entry of the map — the code this all replaces, and the oracle for what
+    /// "the same answer" means.
+    fn walked(pending: &XaPending, now: Instant, wait: Duration) -> Option<(Instant, String)> {
+        pending
+            .txns
+            .iter()
+            .filter(|(_, xa)| {
+                !xa.rows.is_empty()
+                    && now
+                        .checked_duration_since(xa.prepared_at)
+                        .is_some_and(|behind| behind >= wait)
+            })
+            .map(|(xid, xa)| (xa.prepared_at, xid.clone()))
+            .min()
+    }
+
+    /// Guard R3, PR #588 round 8, on the XA keep path — #607's counted work, not a timer: the ONE
+    /// question the keep gate asks at a full pot, per rows event, costs the same at 10 unresolved
+    /// prepared transactions as at 1000. The state is the one the finding named: the pot is at its
+    /// budget (which is what makes `Engine::xa_keep_rows` reach the shed at all), the transaction
+    /// being read is still reading, and NOBODY is old enough — so nothing is ever given up and every
+    /// event asks again. Red on `7d1ad13`: there the ask was two passes over the whole prepared set
+    /// per event (one to answer "nobody is old enough", one to name a victim that was never there),
+    /// so the count read 20 per event at the first size and 2000 at the second; green after, at ONE
+    /// prepared transaction per event at both, because the age order is kept where its entries come
+    /// and go instead of being recomputed per event.
+    #[test]
+    fn the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds() {
+        const EVENTS: u64 = 50;
+        const WAIT: Duration = Duration::from_secs(60);
+        let mut per_ask = Vec::new();
+        for size in [10usize, 1000] {
+            // `size` unresolved prepared transactions, each keeping row images, none of them past
+            // the deadline. Their `prepared_at`s are distinct (one microsecond apart) so the order
+            // the record keeps is the one the ask reads, and every one of them is young: the ask has
+            // to consult the oldest and answer `nobody`, which is the case that used to walk.
+            let base = Instant::now();
+            let mut pending = XaPending::default();
+            for i in 0..size {
+                pending.insert(
+                    format!("branch-{i}"),
+                    prepared_holding(4, base + Duration::from_micros(i as u64)),
+                );
+            }
+            assert!(!pending.is_empty());
+            crate::metrics::work::take_prepared_asks();
+            for event in 0..EVENTS {
+                assert!(
+                    pending.aged_victim(base, WAIT).is_none(),
+                    "event {event} of the transaction being read found someone old enough in a \
+                     set of {size} transactions prepared this instant: the fixture would be \
+                     measuring a shed instead of the ask that finds none"
+                );
+            }
+            let seen = crate::metrics::work::take_prepared_asks();
+            assert_eq!(
+                seen,
+                EVENTS,
+                "{size} unresolved prepared transactions: {EVENTS} asks of the keep gate looked at \
+                 {seen} prepared transactions. The ask reads the age order's ONE oldest entry and \
+                 compares its age, so it costs one look per rows event whatever the set holds; a \
+                 pass over the set moves this number with the set's size, and that is the per-event \
+                 work the owner's rule forbids (the #311 shape: work bounded by pending work). \
+                 See `the_age_order_agrees_with_the_walk_it_replaced` for what the same ask must \
+                 ANSWER."
+            );
+            per_ask.push(seen / EVENTS);
+        }
+        assert_eq!(
+            per_ask[0], per_ask[1],
+            "the per-event ask grew with the number of unresolved prepared transactions \
+             ({per_ask:?}): what one rows event pays cannot depend on how much other work is \
+             unresolved"
+        );
+    }
+
+    /// The record the keep gate's one compare stands on answers what a pass over the map answers,
+    /// through the whole life of its entries. This is the correctness half of replacing the walk: the
+    /// two conjuncts a `BTreeSet` of `(prepared_at, xid)` cannot get from the clock alone — only
+    /// transactions that STILL keep rows are candidates, and the OLDEST of those is the one given up
+    /// — plus the three sites that keep it true. A record left behind by a shed, a resolution or a
+    /// re-prepare is the failure mode of a hand-kept minimum: it shadows the next candidate, and the
+    /// pot then stays full while a transaction that could be given up is never named.
+    #[test]
+    fn the_age_order_agrees_with_the_walk_it_replaced() {
+        const WAIT: Duration = Duration::from_secs(60);
+        let base = Instant::now();
+        // The clock the ask is given: one hour on from the fixture's prepare times, so the entries
+        // prepared near `base` are past the deadline and the one prepared just before `now` is not.
+        let now = base + Duration::from_secs(3600);
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        let m = Metrics::default();
+        let mut pending = XaPending::default();
+        // Five unresolved transactions: `kept-a` and `kept-c` keep rows and are past the deadline
+        // (`kept-a` the oldest of them), `young` keeps rows but was prepared 5 s ago, `empty-old` is
+        // the oldest entry of the map and keeps nothing (the entry the record must not carry), and
+        // `no-rows` keeps nothing either.
+        for (xid, secs, rows) in [
+            ("empty-old", 0u64, 0usize),
+            ("kept-a", 1, 3),
+            ("no-rows", 2, 0),
+            ("kept-c", 3, 5),
+            ("young", 3595, 2),
+        ] {
+            pending.insert(xid.to_string(), prepared_holding(rows, at(secs)));
+        }
+        // The answer is `kept-a`: the OLDEST of the transactions that still keep rows and are past
+        // the deadline — never the oldest entry of the map, which is `empty-old`, and never `young`,
+        // which keeps rows but is not old enough.
+        let ask = |p: &XaPending| p.aged_victim(now, WAIT).map(|(a, x)| (a, x.to_string()));
+        assert_eq!(
+            ask(&pending),
+            walked(&pending, now, WAIT),
+            "the one-compare ask and the pass over the map disagree on who gives up rows"
+        );
+        assert_eq!(
+            ask(&pending).map(|(_, x)| x),
+            Some("kept-a".to_string()),
+            "the fixture is not the shape the gate is about: the oldest transaction that still \
+             keeps rows, past the deadline"
+        );
+
+        // Give it up, exactly as the keep gate does, and the record follows: its rows, its bytes,
+        // its tables, the two counters, and the next name the ask reads.
+        let (victim_at, victim) = ask(&pending).unwrap();
+        let rows = pending.shed_victim(&m, victim_at, &victim);
+        assert_eq!(rows, 3, "one transaction's row images, and only its own");
+        assert_eq!(Metrics::get(&m.xa_rows_dropped), 3);
+        assert_eq!(
+            Metrics::get(&m.xa_txn_shed),
+            0,
+            "the record of what the bound GAVE UP is the shed's to move and the count of \
+             transactions given up is the gate's (`Engine::shed_aged_xa_rows`), not this call's"
+        );
+        let xa = pending
+            .txns
+            .get("kept-a")
+            .expect("a shed transaction stays resolved-later");
+        assert!(xa.rows.is_empty(), "its rows are gone");
+        assert_eq!(xa.bytes.get(), 0, "and so are its bytes");
+        assert!(
+            xa.shed.contains(&("db".into(), "items".to_string())),
+            "every table they came from is recorded for the one refresh at the commit"
+        );
+        assert_eq!(
+            ask(&pending),
+            walked(&pending, now, WAIT),
+            "after a shed the record and the walk still agree"
+        );
+        assert_eq!(
+            ask(&pending).map(|(_, x)| x),
+            Some("kept-c".to_string()),
+            "the next oldest that still keeps rows is named, not the shed one and not the young one"
+        );
+
+        // The resolution of the named one takes it out of the record too; nothing is left to shadow
+        // the next candidate.
+        let (at_c, name_c) = ask(&pending).unwrap();
+        assert_eq!(name_c, "kept-c");
+        let resolved = pending.remove("kept-c").expect("it is prepared");
+        assert_eq!(resolved.prepared_at, at_c);
+        assert_eq!(
+            ask(&pending),
+            walked(&pending, now, WAIT),
+            "a resolved transaction leaves no entry behind"
+        );
+        assert!(
+            ask(&pending).is_none(),
+            "nothing is left that both keeps rows and is old enough: `young` is not, `empty-old` \
+             and `no-rows` keep nothing"
+        );
+
+        // `XA PREPARE` again for an xid this run already holds (the stream read that body twice):
+        // the record follows the entry, so the old clock is not left in front of the new one.
+        pending.insert("young".to_string(), prepared_holding(6, at(0)));
+        assert_eq!(
+            ask(&pending),
+            walked(&pending, now, WAIT),
+            "a re-prepare leaves the clock it replaced out of the order"
+        );
+        assert_eq!(
+            ask(&pending).map(|(_, x)| x),
+            Some("young".to_string()),
+            "re-prepared at the oldest clock and keeping rows, it is the one to give up"
+        );
+        // And the same xid prepared with nothing to keep is no candidate at all.
+        pending.insert("young".to_string(), prepared_holding(0, at(0)));
+        assert_eq!(ask(&pending), walked(&pending, now, WAIT));
+        assert!(ask(&pending).is_none(), "it keeps no rows now");
+        // An empty set asks nothing (and, per the counted test, costs nothing).
+        let empty = XaPending::default();
+        assert!(empty.aged_victim(now, WAIT).is_none());
+        assert!(empty.is_empty());
+    }
+
+    /// Guard R3, PR #588 round 8 (the second finding): the `Item::XaStart` arm's [`XaTxn`] comes from
+    /// [`XaTxn::begin`], which charges the shared `xa` pot through the gauge the metrics module
+    /// already caches ([`crate::metrics::xa_held_gauge`]) — so a workload of many short XA
+    /// transactions reads one atomic per `XA START` on the binlog reader's path instead of taking
+    /// the registry's mutex and scanning the registered kinds for a number that never changes
+    /// (review R-7.2's own reason for caching it, which the charge path of every kept row image
+    /// already follows and this arm did not). Counted at the registry itself
+    /// ([`crate::metrics::work::registry_lock`]), so this pins the code rather than a timer, and
+    /// pinned in both directions: `KeptBytes::in_kind`, the shape the arm used, does move the count.
+    #[test]
+    fn xa_start_charges_the_cached_pot_and_locks_nothing() {
+        // The kind's registration is the process's ONE trip through the registry for `xa` (the
+        // engine's startup resolves it, `sweep::install_xa_bound`), and after that
+        // `xa_held_gauge` is a `OnceLock` read: warm it the way the process has it warm before the
+        // counted run, so what is counted is the arm, not the registration.
+        let pot = crate::metrics::xa_held_gauge();
+        assert_eq!(pot.kind(), crate::metrics::XA_HELD_KIND);
+        crate::metrics::work::take_registry_locks();
+        let txns: Vec<XaTxn> = (0..200)
+            .map(|_| XaTxn::begin(Cursor::none(Flavor::MySql), Some("gtid-1".into())))
+            .collect();
+        let visited = crate::metrics::work::take_registry_locks();
+        assert_eq!(
+            visited,
+            0,
+            "200 `XA START`s visited the metrics registry {visited} times: the arm reads the cached `xa` \
+             gauge, it does not resolve the kind by name (the registry's mutex and its linear scan \
+             belong once per process, not once per XA transaction on the read loop)"
+        );
+        for (i, xa) in txns.iter().enumerate() {
+            assert!(
+                std::ptr::eq(xa.bytes.gauge(), pot),
+                "the record of transaction {i} charges another counter than the process's `xa` pot: \
+                 the bound and what it measures would be two different numbers"
+            );
+            assert_eq!(
+                xa.bytes.get(),
+                0,
+                "nothing is kept before the first rows event"
+            );
+            assert!(xa.rows.is_empty() && xa.shed.is_empty() && xa.other_tables.is_empty());
+            assert_eq!(xa.gtid.as_deref(), Some("gtid-1"));
+        }
+        // The counter is live: the shape this replaced does move it, so the zero above is a check.
+        let by_name = crate::accumulate::KeptBytes::in_kind("r8-xa-start-registry-is-counted");
+        assert_eq!(
+            crate::metrics::work::take_registry_locks(),
+            1,
+            "`KeptBytes::in_kind` did not visit the registry: the count above counted nothing, so \
+             it proved nothing (the kind is resolved by name there, which is what the arm no \
+             longer does)"
+        );
+        drop(by_name);
     }
 }

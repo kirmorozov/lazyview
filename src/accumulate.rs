@@ -1838,15 +1838,33 @@ pub struct KeptBytes {
 }
 
 impl KeptBytes {
-    /// A record that charges the kind `kind` instead of the engine's `cascade` kind. Two users: the
-    /// engine's XA hold ([`crate::metrics::xa_held_gauge`], the rows an unresolved transaction
-    /// keeps), and the tests of the mechanics below, whose assertions are exact and therefore must
-    /// not race with every other test of this binary that keeps rows. The gauge is resolved here,
-    /// once, and stored: see [`Self::gauge`].
+    /// A record that charges the kind `kind` instead of the engine's `cascade` kind, resolving the
+    /// name through the registry ([`crate::metrics::held_gauge`]). Its users are the tests of the
+    /// mechanics below, whose assertions are exact and therefore must not race with every other
+    /// test of this binary that keeps rows, and any other once-per-process site: the registry costs
+    /// a mutex and a scan, so a record created per kept row image or per XA transaction takes
+    /// [`Self::in_gauge`] with the cached gauge instead (the `xa` hold's `XA START` arm does). The
+    /// gauge is resolved here, once, and stored: see [`Self::gauge`].
     pub fn in_kind(kind: &'static str) -> Self {
         Self {
             value: 0,
             gauge: Some(crate::metrics::held_gauge(kind)),
+        }
+    }
+
+    /// A record charged to a counter the caller already resolved — the same stored `&'static` as
+    /// [`Self::in_kind`], without the trip through the registry that resolves a name to one. Where
+    /// the record is created once per process, `in_kind` is right: the registry's mutex and its
+    /// scan of the kinds are the price of naming the kind, and nothing else. Where it is created on
+    /// a path that runs again and again, it is not, and the caller passes the cached gauge instead:
+    /// this is how the engine's `XA START` arm charges the `xa` pot
+    /// ([`crate::metrics::xa_held_gauge`], [`crate::engine::stream`] — guard R3, PR #588 round 8),
+    /// exactly as the charge path of every kept row image already does.
+    #[inline]
+    pub fn in_gauge(gauge: &'static crate::metrics::HeldGauge) -> Self {
+        Self {
+            value: 0,
+            gauge: Some(gauge),
         }
     }
 

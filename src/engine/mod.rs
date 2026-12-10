@@ -652,6 +652,176 @@ struct XaTxn {
     gtid: Option<String>,
 }
 
+impl XaTxn {
+    /// The transaction the reader has just been told about (`Item::XaStart`: `XA START`, or the
+    /// first event of a `ONE PHASE` transaction): nothing read, nothing kept, its GTID held here
+    /// until the resolution proves the whole transaction. `XA PREPARE` stamps
+    /// [`XaTxn::prepared_at`] with the clock of the moment it became a prepared one.
+    ///
+    /// Cost (guard R3, S6.4(b): a changed per-event block states its cost — PR #588 round 8): four
+    /// empty collections that allocate nothing, one `Instant` read, one cursor clone, and the `xa`
+    /// pot's `&'static` gauge read through [`crate::metrics::xa_held_gauge`]'s `OnceLock` — one
+    /// atomic load, since the kind is registered by the engine's startup. It is deliberately NOT
+    /// [`crate::accumulate::KeptBytes::in_kind`], which resolves the name through the registry: this
+    /// runs once per XA transaction ON the binlog reader's event path, and the registry costs a
+    /// mutex and a scan of the kinds for a number that never changes (review R-7.2's own reason for
+    /// caching the gauge on the charge path). Pinned by
+    /// `xa_start_charges_the_cached_pot_and_locks_nothing`.
+    fn begin(start: Cursor, gtid: Option<String>) -> XaTxn {
+        XaTxn {
+            start,
+            rows: Vec::new(),
+            // Charged to the shared `xa` kind, like every other owner of that pot (review R-7.2);
+            // see [`XaTxn::bytes`] for why it is a record of a share and never a copy of the pot.
+            bytes: crate::accumulate::KeptBytes::in_gauge(crate::metrics::xa_held_gauge()),
+            other_tables: HashSet::new(),
+            shed: HashSet::new(),
+            prepared_at: Instant::now(),
+            unpinned: false,
+            // The GTID of the prepared body belongs to the XA transaction, not to the ordinary
+            // end-of-transaction merge: it waits here until the transaction is resolved (XA COMMIT,
+            // XA ROLLBACK, or the ONE PHASE commit that ends it right away).
+            gtid,
+        }
+    }
+}
+
+/// The prepared XA transactions awaiting their `XA COMMIT` / `XA ROLLBACK`, and the record of which
+/// of them still keep rows in the order they were prepared.
+///
+/// The `HashMap` is the state. The ordered set beside it exists for ONE question, which the keep
+/// gate of a rows event asks whenever the shared `xa` pot is at its budget
+/// ([`Engine::xa_keep_rows`], [`Engine::shed_aged_xa_rows`]): *has the oldest prepared transaction
+/// that still keeps rows been waiting past `Config::xa_hold_wait`?* Asked of the map alone that is a
+/// pass over every entry, and the number of entries is bounded by NOTHING — the insert at
+/// `XA PREPARE` is unconditional — so every rows event of the transaction being read would pay work
+/// that grows with how much other work is unresolved: the #311 shape, per-item work bounded by
+/// pending work rather than by a plan-time or config bound (guard R3, PR #588 round 8). Kept here,
+/// the ask is the set's first entry and one compare.
+///
+/// The set holds exactly the transactions whose `rows` are non-empty, keyed by `(prepared_at, xid)`.
+/// `Instant` is the monotonic clock, so the set's order IS the order they were prepared in, and the
+/// `xid` breaks a tie between two prepares read in one clock tick; if the first entry has not
+/// reached the deadline, nobody has, which is what makes one compare the whole answer. Three sites
+/// keep it true, all of them once per XA transaction and none of them per rows event: the
+/// `XA PREPARE` that brings a transaction in ([`Self::insert`]), the shed that takes its rows
+/// ([`Self::shed_victim`]), and the resolution that takes the transaction itself
+/// ([`Self::remove`]). Nothing else can change a prepared transaction's `rows`: rows are appended
+/// only to the transaction being read (`Engine::xa_current`), so a prepared one goes from non-empty
+/// to empty exactly once, at its shed, and never back.
+#[derive(Default)]
+struct XaPending {
+    txns: HashMap<String, XaTxn>,
+    /// `(prepared_at, xid)` of every prepared transaction that still keeps rows, oldest first: see
+    /// [`XaPending`]. A `BTreeSet` because the ask reads its first entry — O(1), the tree keeps its
+    /// leftmost edge — while the two other calls, the insert and the remove of ONE transaction, run
+    /// once per XA transaction and cost O(log n).
+    keeps_rows: BTreeSet<(Instant, String)>,
+}
+
+impl XaPending {
+    /// Whether there is a prepared transaction at all (the first conjunct of the shed gate). Cost:
+    /// one field read.
+    fn is_empty(&self) -> bool {
+        self.txns.is_empty()
+    }
+
+    /// The prepared transactions, for the two cold readers of the whole set: the position save's
+    /// holds (`Engine::persist_position`) and the whole-view refresh's log line
+    /// (`Engine::log_whole_view_refresh`). Cost: one `HashMap` iterator, as the map this replaced.
+    fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, String, XaTxn> {
+        self.txns.iter_mut()
+    }
+
+    /// See [`Self::iter_mut`].
+    fn values(&self) -> std::collections::hash_map::Values<'_, String, XaTxn> {
+        self.txns.values()
+    }
+
+    /// The `XA PREPARE` of `xid` (the only way a transaction gets in). Cost: one `HashMap` insert
+    /// and one `BTreeSet` insert, once per XA transaction, never per rows event.
+    fn insert(&mut self, xid: String, xa: XaTxn) {
+        // A prepare of an xid this run already holds is the stream having read that body twice (a
+        // re-read by position, the shape `Item::XaEnd` names): the record of the one it replaces
+        // leaves the order with it, rather than staying a name the shed would chase forever.
+        if let Some(old) = self.txns.insert(xid.clone(), xa) {
+            self.keeps_rows.remove(&(old.prepared_at, xid.clone()));
+        }
+        let xa = &self.txns[&xid];
+        if !xa.rows.is_empty() {
+            self.keeps_rows.insert((xa.prepared_at, xid));
+        }
+    }
+
+    /// The transaction was resolved — `XA COMMIT` or `XA ROLLBACK` (the only way out). Cost: one
+    /// `HashMap` remove and one `BTreeSet` remove, once per XA transaction.
+    fn remove(&mut self, xid: &str) -> Option<XaTxn> {
+        let xa = self.txns.remove(xid)?;
+        self.keeps_rows.remove(&(xa.prepared_at, xid.to_string()));
+        Some(xa)
+    }
+
+    /// The keep gate's ONE question (guard R3, PR #588 round 8): the oldest prepared transaction that
+    /// still keeps rows, when it has been prepared for at least `wait`. The set's first entry and one
+    /// compare — counted per entry looked at ([`crate::metrics::work::prepared_ask`]), which is the
+    /// number `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds` pins at
+    /// two sizes of the set. `now` is the caller's one clock read, so a test can hold the clock
+    /// still; `checked_duration_since` treats an entry stamped after `now` as young (which the
+    /// monotonic clock makes unreachable, and a paused test clock must not turn into a panic).
+    fn aged_victim(&self, now: Instant, wait: Duration) -> Option<(Instant, &str)> {
+        let (at, xid) = self.keeps_rows.first()?;
+        #[cfg(test)]
+        crate::metrics::work::prepared_ask();
+        now.checked_duration_since(*at)
+            .is_some_and(|behind| behind >= wait)
+            .then_some((*at, xid.as_str()))
+    }
+
+    /// Gives up everything the named transaction keeps, for good — the row images, their bytes (back
+    /// to the shared `xa` pot as the exact delta they came in, [`crate::accumulate::KeptBytes::set`]
+    /// with `0`, never a stored total), and every table they came from recorded in [`XaTxn::shed`] so
+    /// [`Engine::xa_committed`] can answer it with one whole-view refresh. Returns the row images
+    /// given up, which is what `xa_rows_dropped` counts.
+    ///
+    /// Cost: one pass over the transaction's rows and one `HashSet` insert per table, on the path
+    /// that drops them and nowhere else, plus one `BTreeSet` remove — and that remove is why the shed
+    /// lives here rather than beside the gate: the record of who still keeps rows cannot be left
+    /// behind by the code that ends the keeping.
+    fn shed_victim(&mut self, metrics: &Metrics, at: Instant, xid: &str) -> u64 {
+        self.keeps_rows.remove(&(at, xid.to_string()));
+        let Some(xa) = self.txns.get_mut(xid) else {
+            // The set and the map agree by construction (the three sites of [`XaPending`]); if they
+            // ever disagreed, the record goes with the name it carries rather than shadowing the
+            // next candidate, and nobody is given up this call.
+            return 0;
+        };
+        let rows = xa.rows.len() as u64;
+        {
+            let XaTxn {
+                rows: kept,
+                shed,
+                bytes,
+                ..
+            } = xa;
+            for (table, ..) in kept.iter() {
+                // The table is named once and allocated once, however many of its rows went: the
+                // set already holds it in the common case (a transaction's rows of one table are
+                // kept together), and `HashSet::insert` would clone the key to find that out.
+                if !shed.contains(table) {
+                    shed.insert(table.clone());
+                }
+            }
+            kept.clear();
+            bytes.set(0);
+        }
+        Metrics::add(&metrics.xa_rows_dropped, rows);
+        // One decision of the budget, however many row images it gave up: `decisions` answers "the
+        // bound acted", `xa_rows_dropped` answers "by how much".
+        crate::metrics::xa_held_gauge().decide_n(1);
+        rows
+    }
+}
+
 /// One table's refused-row-image decision (C-01 #7, guard R1): the engine's side of the
 /// reader's `TableMaps` memo (src/binlog/stream.rs), which it mirrors on purpose.
 struct ImageRefusal {
@@ -1039,8 +1209,9 @@ struct Engine {
     catalog_failures: CatalogFailures,
     /// XA transaction being read: (xid, position before it, rows of routed tables).
     xa_current: Option<(String, XaTxn)>,
-    /// Prepared XA transactions awaiting XA COMMIT / ROLLBACK.
-    xa_pending: HashMap<String, XaTxn>,
+    /// Prepared XA transactions awaiting XA COMMIT / ROLLBACK, with the age order the XA keep gate
+    /// asks per rows event (see [`XaPending`], guard R3 of PR #588 round 8).
+    xa_pending: XaPending,
     defs_dirty: bool,
     /// A `_lazyview_state` row was deleted: write back those of current views.
     state_check: bool,

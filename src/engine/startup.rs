@@ -758,7 +758,7 @@ impl Engine {
             image_refusals: ImageRefusals::default(),
             catalog_failures: CatalogFailures::default(),
             xa_current: None,
-            xa_pending: HashMap::new(),
+            xa_pending: XaPending::default(),
             defs_dirty: false,
             state_check: false,
             shown: HashMap::new(),
