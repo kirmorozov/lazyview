@@ -34,6 +34,19 @@ them. When they are slow, lazyview falls back to today's sequential behaviour in
 | freshness at 8 writers × 50 rows | p50 0.46–1.1 s, p95 0.9–3.0 s | target p50 ≈ window + one read→write chain |
 | shared DB host | mysqld 30–50 % CPU, host 50–80 % busy | concurrency must be capped and adaptive (§4) |
 
+**Read that table as "what to build", not as "what it costs."** Its driver and its output are
+`tmp/` paths — local, git-ignored, not in the repository (the note at the top of this file) — and
+every figure in it measured the engine as it was when this design was written, on a shared host,
+before the work it describes landed. What measures the shipped engine is in the repository:
+[`tests/bench_throughput.rs`](../tests/bench_throughput.rs) (since `6ec6f83`, 2026-11-22) runs the
+real binary as its own process against seeded writers, takes every rate from the engine's own
+`/metrics` counters and checks each view against its oracle by the server after every window, and
+[`examples/throughput.rs`](../examples/throughput.rs) (since `c6df52b`, 2026-10-17) covers the two
+scenarios this section names, `spj_single` and `lookup_fanout`, with six others
+(`--list`). Neither publishes a number by itself: the rates anyone may quote are the ones the
+nightly publishes, with their run id, in
+[performance](performance.md#throughput-the-nightly-report).
+
 Priorities follow: (1) parallel refresh, (2) pipelining, (3) adaptive limiter, (4) CPU offload.
 
 ## 2. Concurrency structure

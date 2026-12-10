@@ -54,22 +54,33 @@
   across `orders`, `order_items` and `payments` become one refresh of unit 42.
 * **Non-blocking reads, diff writes.** Sources are read only with plain, non-locking `SELECT`s
   (READ COMMITTED), never with `INSERT … SELECT`. Fresh rows are compared with the materialized
-  rows of each unit, and only the units that changed are written, one transaction per chunk of
-  units and target.
+  rows of each unit, and only the units that changed are written, per chunk of units and target:
+  the chunk's statements each commit on their own (a transaction held every row lock of the chunk
+  to its `COMMIT`, so two chunks locking the same rows in different orders deadlocked, #331), and
+  they run in one sorted key order every writer uses, so concurrent chunks queue instead of
+  deadlocking. The resume position is saved only after a whole chunk succeeded, so a chunk cut in
+  half by a crash is safe: the replay re-reads the table and writes exactly what is still missing.
 * **Upserts by row key.** Most view tables have a unique row key: the unit (the PRIMARY KEY, or
   the unique index `_lv_row` when the unit can be NULL or is hidden) for grouped and single-table
   views, the unit plus the lineage columns (`_lv_row`) for select/join views whose other tables
   all carry their primary key as lineage. In a changed unit only the rows that differ are
-  written: rows that vanished are deleted by key (batched `IN` lists and `BETWEEN` ranges), then
-  changed and new rows go in as multi-row `INSERT … ON DUPLICATE KEY UPDATE` (with a row alias on
-  MySQL and Percona, `VALUES()` on MariaDB). Deleting first keeps keys the server deems equal
-  but that differ in bytes (case, trailing spaces) correct. A key with a NULL never conflicts in
+  written: changed and new rows go in as multi-row `INSERT … ON DUPLICATE KEY UPDATE` (with a row
+  alias on MySQL and Percona, `VALUES()` on MariaDB), and only then are the rows that vanished
+  deleted by key (batched `IN` lists and `BETWEEN` ranges), so a unit never stands empty mid-write
+  and a replay from the saved position still finds it. A key the server deems equal but that
+  differs in bytes (case, trailing spaces) is handled by that upsert, which fires on the row the
+  table holds and rewrites its stored key to the new spelling. A key with a NULL never conflicts in
   a unique index, so such rows are deleted and inserted again. Views without a row key (a table
   joined straight on the unit, such as `orders JOIN order_items ON i.order_id = o.id`, one
-  without a primary key, unit columns that can only be indexed by a prefix) delete their
-  changed units and insert their rows again. Statements are bounded by
-  `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A table
-  built by a version without upserts lacks `_lv_row` and is rebuilt once on resume.
+  without a primary key, unit columns that can only be indexed by a prefix) are written as a
+  multiset: the new copies of each row value go in first, then the surplus old copies are deleted
+  one per copy by their exact values — again, a unit is never absent in between. Statements are
+  bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
+  table built by a version without upserts lacks `_lv_row` and is rebuilt once on resume. On a
+  table with a declared UNIQUE the writes of a chunk are ordered so that no statement takes a
+  unique value another row of the chunk still holds: frees before takes, and a changed row that
+  keeps a unique value moved in place by one `UPDATE`, keyed and keyless chunks alike
+  (`src/mv/order.rs`, #650; [views](views.md#declared-indexes) has what that costs a swap).
 * **Values as stored.** lazyview's sessions drop `STRICT_*`, `NO_ZERO_DATE` and `NO_ZERO_IN_DATE`
   from the server's `sql_mode`, and the parser flags `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
   `HIGH_NOT_PRECEDENCE`, `NO_BACKSLASH_ESCAPES` and `IGNORE_SPACE` (definitions are read and SQL

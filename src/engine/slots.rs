@@ -324,7 +324,7 @@ pub(super) mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: 3072,
-            declared_unique: false,
+            declared_unique: Vec::new(),
             decl_pk: None,
         }
     }
@@ -345,6 +345,8 @@ pub(super) mod tests {
             recent: Lookback::default(),
             catalog_head: None,
             table_heads: HashMap::new(),
+            // No position: every statement is after it (the order of a file-less position).
+            table_from: pos("", 0),
         }
     }
 
@@ -414,6 +416,7 @@ pub(super) mod tests {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            whole_refusals: 0,
             replan_after: false,
             rebuild_asked: None,
             rebuild_served: 0,

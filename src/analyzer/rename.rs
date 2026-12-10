@@ -10,6 +10,21 @@
 //! are never names. lazyview's reserved names (`_lv_*`, `__lv_*`, `_lazyview*`, the `__lv_new` /
 //! `__lv_old` suffixes) and the system schemas are never renamed.
 //!
+//! Three positions hold no name, whatever other statement of the suite spells the same word, and
+//! [`name_idents`] is the one place that says which positions do — so that a test which asks a
+//! renaming whether it left a name unrenamed asks exactly the renamer's own positions:
+//!
+//! * a **function's name** (`VERSION()`, `USER()`): renaming it runs another function, and a suite
+//!   that reads a column called `version` out of the server's own `pg_stat_ssl` must not make the
+//!   `SELECT VERSION()` of a different suite read as an unrenamed `version`;
+//! * a **type name in a cast** (`x::text`, `CAST(x AS date)`): it names a type, not a column;
+//! * a name **under a system-schema qualifier** (`pg_catalog.pg_get_viewdef`,
+//!   `information_schema.tables.table_name`) and the qualifier itself — and a relation read
+//!   *without* one whose name is the PostgreSQL catalog's (`pg_stat_ssl`, `pg_settings`), which is
+//!   what an unqualified name of that shape resolves to there. The exception is a `pg_`-prefixed
+//!   relation the renaming defines itself: the MySQL family reserves no `pg_` prefix, so
+//!   `CREATE TABLE pg_a` names a table of the suite and is renamed like any other.
+//!
 //! Besides opaque random names the renaming hands out names that look meaningful or need care: a
 //! non-key column named `id`, a key column named `zz9`, a plain column named `x_id` (or `*_id`), a
 //! table without foreign keys named `*_link`, reserved words and names with spaces, dots, dashes
@@ -95,7 +110,37 @@ const METADATA_COLUMNS: &[&str] = &[
     "updated_at",
 ];
 
-const SYSTEM_SCHEMAS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+/// The schemas that belong to a server of the matrix rather than to a user: `pg_catalog` is
+/// PostgreSQL's own (its types, `pg_get_viewdef`, the `pg_*` catalogs), the other four the MySQL
+/// family's. A name qualified by one of them names the server's object, not the suite's.
+const SYSTEM_SCHEMAS: &[&str] = &[
+    "pg_catalog",
+    "information_schema",
+    "mysql",
+    "performance_schema",
+    "sys",
+];
+
+/// Whether `name` spells one of the server's own schemas ([`SYSTEM_SCHEMAS`]).
+fn is_system_schema(name: &str) -> bool {
+    SYSTEM_SCHEMAS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// The prefix every relation of the PostgreSQL catalog carries (`pg_class`, `pg_settings`,
+/// `pg_stat_ssl`). PostgreSQL searches `pg_catalog` before the user's schemas for a name written
+/// without a qualifier, so an unqualified `pg_*` relation is the catalog's and its columns are the
+/// server's: renaming one asks the server for a column it does not have. `information_schema` has
+/// no such bare form (neither family resolves an unqualified `tables` or `user` to a system view),
+/// so its system relations are the qualified ones only.
+const PG_CATALOG_PREFIX: &str = "pg_";
+
+/// Whether an unqualified relation name is one of the PostgreSQL catalog's ([`PG_CATALOG_PREFIX`])
+/// — before [`Scan`] asks whether the renaming knows it as a relation of the suites themselves,
+/// which is the exception that keeps a MySQL-family `CREATE TABLE pg_a` a user table.
+fn spells_pg_catalog(name: &str) -> bool {
+    let prefix = PG_CATALOG_PREFIX.as_bytes();
+    name.len() > prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
 
 /// Suffixes lazyview appends to view names for its own tables.
 const RESERVED_SUFFIXES: &[&str] = &["__lv_new", "__lv_old"];
@@ -107,7 +152,7 @@ pub fn is_reserved(name: &str) -> bool {
         || l.starts_with("__lv_")
         || l.starts_with("_lazyview")
         || RESERVED_SUFFIXES.iter().any(|s| l.ends_with(s))
-        || SYSTEM_SCHEMAS.contains(&l.as_str())
+        || is_system_schema(&l)
 }
 
 fn is_keyword(s: &str) -> bool {
@@ -284,6 +329,18 @@ impl Names {
     /// Every (original, new, role), in assignment order.
     pub fn pairs(&self) -> &[(String, String, Role)] {
         &self.order
+    }
+
+    /// The original names this renaming knows as relations — a table, a view or an alias — in
+    /// lower case. [`Scan`] uses it to tell a relation of the suites' own from one of the server's
+    /// catalog's: the MySQL family reserves no `pg_` prefix, so a suite may name its own table
+    /// `pg_a`, and that one is renamed like any other table.
+    fn relation_names(&self) -> HashSet<String> {
+        self.order
+            .iter()
+            .filter(|(_, _, role)| matches!(role, Role::Table { .. } | Role::View | Role::Alias))
+            .map(|(orig, _, _)| orig.to_ascii_lowercase())
+            .collect()
     }
 
     /// Whether `name` (case-insensitive) is an original name.
@@ -570,7 +627,10 @@ impl Names {
                 };
             }
         };
-        let mut scan = Scan::default();
+        let mut scan = Scan {
+            relations: self.relation_names(),
+            ..Default::default()
+        };
         for s in &stmts {
             let _ = s.visit(&mut scan);
         }
@@ -592,10 +652,7 @@ impl Names {
         let mut seen = HashSet::new();
         for i in idents {
             let k = key(&i.span);
-            if (scan.excluded.contains(&k) && !scan.forced.contains(&k)) || !seen.insert(k) {
-                continue;
-            }
-            if scan.metadata && !scan.relation.contains(&k) {
+            if !scan.is_name_position(&k) || !seen.insert(k) {
                 continue;
             }
             let Some(new) = self.get(&i.value) else {
@@ -1031,6 +1088,10 @@ struct Scan {
     defining: Vec<(String, Role)>,
     /// Names the statement uses as tables or columns (registered when first seen, here).
     referenced: Vec<(String, Role)>,
+    /// Relations the renaming already knows — the suites' own tables, views and aliases, lower
+    /// case, seeded by [`Names::relation_names`] and extended as this statement defines them. A
+    /// `pg_`-prefixed relation named here is one of theirs, not the PostgreSQL catalog's.
+    relations: HashSet<String>,
     /// A statement on tables (queries, DML, DDL): the identifiers it uses are names.
     on_tables: bool,
     /// Reads lazyview's metadata or a system schema: only table names and the string literals
@@ -1047,9 +1108,31 @@ impl Scan {
         self.excluded.extend(spans_in(node));
     }
 
+    /// Whether the identifier at `k` holds a *name*, the position a renaming rewrites: not one of
+    /// the positions that hold no name (a function's name, a cast's type, a character set, a
+    /// collation, an option, a name under a system-schema qualifier) — unless the renamer forces
+    /// it, as it does an index column written with a prefix length (`c(10)` parses as a call) —
+    /// and, on a statement that reads lazyview's metadata or a server catalog, only a part of a
+    /// table reference. [`name_idents`] is the check's view of the same predicate: a test that asks
+    /// whether a renaming left a name unrenamed has to ask exactly these positions, or it reports
+    /// a correct renaming as a bug.
+    fn is_name_position(&self, k: &SpanKey) -> bool {
+        (self.forced.contains(k) || !self.excluded.contains(k))
+            && (!self.metadata || self.relation.contains(k))
+    }
+
+    /// Whether an unqualified relation is the PostgreSQL catalog's: its name carries the catalog's
+    /// prefix and the renaming does not know it as one of the suites' own relations.
+    fn is_catalog_relation(&self, i: &Ident) -> bool {
+        spells_pg_catalog(&i.value) && !self.relations.contains(&i.value.to_ascii_lowercase())
+    }
+
     fn define(&mut self, i: Option<&Ident>, role: Role) {
         if let Some(i) = i {
             self.defining.push((i.value.clone(), role));
+            if matches!(role, Role::Table { .. } | Role::View | Role::Alias) {
+                self.relations.insert(i.value.to_ascii_lowercase());
+            }
         }
     }
 
@@ -1405,8 +1488,13 @@ impl Visitor for Scan {
 
     fn pre_visit_relation(&mut self, n: &ObjectName) -> ControlFlow<()> {
         let parts: Vec<&Ident> = n.0.iter().filter_map(ObjectNamePart::as_ident).collect();
-        let system = parts.len() >= 2
-            && SYSTEM_SCHEMAS.contains(&parts[0].value.to_ascii_lowercase().as_str());
+        // A relation of the server rather than of the suite: qualified by one of its schemas
+        // (`pg_catalog.pg_settings`, `information_schema.tables`), or a single name that is the
+        // PostgreSQL catalog's (`pg_stat_ssl`, `pg_index`), which is what an unqualified name of
+        // that shape resolves to there. Its columns are the server's own, so this is a metadata
+        // statement: nothing here registers a name.
+        let system = (parts.len() >= 2 && is_system_schema(&parts[0].value))
+            || (parts.len() == 1 && self.is_catalog_relation(parts[0]));
         if system || parts.iter().any(|p| is_reserved(&p.value)) {
             self.metadata = true;
         }
@@ -1454,6 +1542,14 @@ impl Visitor for Scan {
                     for p in parts {
                         self.excluded.insert(key(&p.span));
                     }
+                } else if parts.len() > 1 && is_system_schema(&parts[0].value) {
+                    // `information_schema.tables.table_name`, `pg_catalog.pg_settings.setting`:
+                    // the qualifier is the server's schema, so the whole chain names the server's
+                    // object. Nothing here is a name — and a name the suites define that happens
+                    // to spell one of these (`version`) stays renamed where it is a column.
+                    for p in parts {
+                        self.excluded.insert(key(&p.span));
+                    }
                 } else if let Some((l, qualifiers)) = parts.split_last() {
                     self.columnish.insert(key(&l.span));
                     self.referenced
@@ -1479,4 +1575,36 @@ impl Visitor for Scan {
         self.idents.push(i.clone());
         ControlFlow::Continue(())
     }
+}
+
+/// The identifiers of `sql` that hold a *name*: exactly the positions [`Names::rename_sql`]
+/// rewrites when it knows the name written there.
+///
+/// A test that asks a renaming whether it left a name unrenamed has to ask these positions and
+/// only these. The others hold no name, and the renamer keeps them as written because renaming
+/// them would change what the statement does: a function's name (`SELECT VERSION()` — a suite
+/// that reads a column called `version` from the server's own `pg_stat_ssl` must not make another
+/// suite's `VERSION()` read as an unrenamed `version`), a cast's type (`x::date`,
+/// `CAST(x AS mytype)`), a character set or collation, a table option, and anything under a
+/// system-schema qualifier (`pg_catalog`, `information_schema`, `performance_schema`, `mysql`,
+/// `sys`). The one call spelling that *is* a name is the index-column prefix `total(4)`, which
+/// [`Scan::forced`] keeps in scope.
+pub fn name_idents(sql: &str) -> Vec<Ident> {
+    let stmts = match Parser::new(&MySqlDialect {})
+        .try_with_sql(sql)
+        .and_then(|mut p| p.parse_statements())
+    {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let mut scan = Scan::default();
+    for s in &stmts {
+        let _ = s.visit(&mut scan);
+    }
+    let mut seen = HashSet::new();
+    scan.idents
+        .iter()
+        .filter(|i| scan.is_name_position(&key(&i.span)) && seen.insert(key(&i.span)))
+        .cloned()
+        .collect()
 }
