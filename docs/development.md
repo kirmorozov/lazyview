@@ -234,6 +234,24 @@ line naming what was ignored (`src/config.rs`).
   `cargo test --lib` always plans every statement of the block planner's and the analyzer's test
   corpus under 8 fixed renamings (`src/analyzer/tests_rename.rs`); the known differences (RI-1 to
   RI-4) run in the ignored `rename_findings`.
+   The same `tests/rename_invariance.rs` (an integration binary, so `cargo test` runs it, not
+   `cargo test --lib`) holds the strictest offline check,
+   `ri_renamer_round_trips_the_suites_statements`: every `.rs` under `tests/` and `tests/common/`
+   is a **statement corpus** it reads off disk at run time, and every string literal that starts
+   like SQL and parses is a statement the renamer must round-trip. A literal that *uses* a name
+   registers it (`Scan::referenced` hands every table and column reference to `Names::assign` in
+   `src/analyzer/rename.rs`), across four seeds, every file, in file-name order. Two consequences,
+   to know before a red lands on someone else: a literal that must not enter the corpus is written
+   as a `format!` template — the check refuses any literal containing `{` (`tests/pgsrc_transport.rs`
+   uses this for its `pg_stat_ssl` query) — and a column named with a word a server also spells as
+   a built-in function (`version`, `user`, …) collides with a statement that *calls* that function
+   elsewhere in the corpus: the renamer never renames a function's name — correctly, it is not a
+   name (`name_idents`, `src/analyzer/rename.rs`) — so the check that demands every identifier
+   report a correct renaming reports the problem in whichever file the call happens to be written
+   (the shard-D red of PR #673 was exactly this). The statements that made #667, #668 and #673 red
+   are pinned in `SERVER_OWN_STATEMENTS` in `tests/rename_invariance.rs`, and the check asserts
+   each one really reached the corpus: a pinned statement dropped from a file is a test defect,
+   not a pass.
 
 * `LAZYVIEW_TEST_FAIL_IDENTITY=<n>`, `LAZYVIEW_TEST_FAIL_SNAPSHOT=<n>` and
   `LAZYVIEW_TEST_FAIL_STATE_READ=<n>` (engine settings, for tests only): the first `n` source
@@ -312,7 +330,15 @@ to read from: `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin that route)
 `soak_widen` (the soak's `SourceDdl` event in isolation), `source_units` and `target_units` (the
 unit cursors of a whole-view refresh), `supervisor`, `targets` (many targets per view: every
 MySQL-family target is a schema on the one server, the "target down" target is a closed port; the
-PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `types`, `upsert`,
+PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `tls_harness` (the six cases proving the harness's
+own clients speak TLS the way the engine does: four against `pg16-tls`, read on `pg_stat_ssl` (TLS
+for a DSN that asks, plaintext for one without `sslmode`, the host-name and `verify-ca` refusals),
+two against `mysql84-tls`, read on `Ssl_cipher` (TLS for `require_ssl=true`, and the refusal of the
+same DSN with every TLS parameter stripped — the control that makes a cipher evidence about the
+parameter, not about a driver default); gated on `LAZYVIEW_TEST_PG_TLS_DSN`/`LAZYVIEW_TEST_PG_TLS_CA`
+and `LAZYVIEW_TEST_MYSQL_TLS_DSN`, and CI runs all six in `integration-pg`'s "harness TLS leg" step
+and no cell ever runs the binary — `scripts/ci-cells.sh` routes its legs to that one step), `types`,
+`upsert`,
 `values`, `view_stats`, `visibility`, `xa`.
 
 The catch-up cases of `tests/regressions/catchup.rs` (the `regressions` binary) hold the rules of the
@@ -988,7 +1014,15 @@ Workflows in `.github/workflows/`:
   `docker-compose.test.yml` because the TARGET jobs read every major), with the
   logical-replication smoke, the `pgsrc_transport` walsender test and the `pgsrc_slot` slot
   lifecycle in steps of their own, each run per major with the test's own name grepped out of its
-  log so a skip cannot be green).
+  log so a skip cannot be green. On the comprehensive tier `integration-pg` also boots
+  `mysql84-tls` (a `mysql:8.4.13` with `--require-secure-transport=ON`, the flag the managed
+  parameter family sets) next to `pg16-tls` and runs the six `tls_harness` cases in the step
+  "harness TLS leg (pg16-tls + mysql84-tls, six cases, blocking)": it sets
+  `LAZYVIEW_TEST_PG_TLS_DSN`/`LAZYVIEW_TEST_PG_TLS_CA` (from `scripts/pg-tls-cert.sh`) and
+  `LAZYVIEW_TEST_MYSQL_TLS_DSN` with the require switches — `LAZYVIEW_TEST_REQUIRE_PG_TLS=1`
+  turns a missing TLS pair into a panic, `LAZYVIEW_TEST_STRICT=harness_` turns the suite's skip
+  paths into failures — and names every case and greps its own log for each one, so a green step
+  there has run all six.
 * The high-availability lanes prove the resume-by-GTID path on real topologies — the compose
   services behind the `cluster` profile, which `scripts/test-servers.sh` and a plain
   `docker compose up` never start: `failover-async` (an async pair per flavor — `mysql84` and
@@ -1050,7 +1084,9 @@ Workflows in `.github/workflows/`:
   surface this matrix exists to measure the absence of. `gcp/` is Terraform (`.terraform-version`
   pinned): Cloud SQL for the MySQL lines and for every supported PostgreSQL major, each of them
   both a target and a WAL-decoded source, with the settings lazyview requires carried as Cloud SQL
-  database flags, and a promotable standby in a second zone for the failover lane.
+  database flags, and a promotable standby in a second zone for the failover lane. The AWS
+  PostgreSQL rows and their leg source, the contract the runner image's entrypoint owes, and what
+  a run costs: [the weekly managed-database matrix](#the-weekly-managed-database-matrix).
 * Every image is built and tested before it is pushed: `--version`, exit code `2` without
   configuration, user `65532`, no shell and the healthcheck, on both architectures (arm64 under
   QEMU). An end-to-end run of `docker-compose.example.yml` against MySQL 8.4 (amd64) follows.
@@ -1078,3 +1114,90 @@ prints its `report.md` ([running the soak](#running-the-soak-the-release-gate)).
 The package `ghcr.io/kirmorozov/lazyview` is public (anonymous `docker pull` works) and linked to
 the repository. In a fork, the first push may create the package as private: package page,
 Package settings, Change visibility, Public.
+
+### The weekly managed-database matrix
+
+Owner-side infrastructure: the composition lives in `deploy/cloud-test/aws` (the CDK app of the
+`cloud-test` bullet above), no workflow of a pull request or a push runs or deploys it, and
+nothing in the repository bills by itself. `cdk synth` looks nothing up in an account, so a run
+is composed and reviewed offline:
+
+```bash
+cdk synth -c targets=rds-pg-17 -c expiry=2026-12-16T09:00:00Z -c run-id=1234 \
+          -c runner-image=<account>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>
+```
+
+**A PostgreSQL row is a target, and a target needs something to read from.** lazyview reads a
+MySQL-family binlog and writes PostgreSQL, so the unit of a run is a *leg*: one MySQL-family
+database the suites read and one PostgreSQL database they write. A run that names only PostgreSQL
+rows therefore also deploys `POSTGRES_LEG_SOURCE` (`rds-mysql-84`, `bin/app.ts`) — the same pinned
+build CI drives the PostgreSQL-target suites from (MySQL 8.4.13), the same class, the same
+parameter-group family as the standalone row of that name, so a leg and a row cannot drift apart.
+A run that already names a MySQL-family row adds nothing and pays nothing extra. The three rules
+that follow are asserted by `npm test` in `deploy/cloud-test/aws`: a composition of PostgreSQL
+rows with nothing to read from is refused (`assertRunShape` — such a row would bill for hours
+while every leg skipped); the two halves are one run (one VPC, one subnet group, one database
+security group, one artifact bucket, one task, and the task opens 3306 and 5432 — 3306 because
+the source is a database too); and a row that is not deployed has no rule about it: `MATRIX_ROWS`
+names exactly the databases this run created, in row order, so an entrypoint cannot test a host
+from a previous run.
+
+**What the template hands the task** is one variable set per deployed database plus one Secrets
+Manager reference per database — never a password in the task definition (`lib/runner.ts`):
+
+| variable | meaning |
+|---|---|
+| `MATRIX_ROWS` | every database this run created, in row order |
+| `MATRIX_ROW_<ID>_ROLE` | `target` (a row the matrix measures) or `source` (a row that exists to be read from) |
+| `MATRIX_ROW_<ID>_ENGINE` | `mysql`, `mariadb`, `postgres` — the protocol a client reaches it with (an Aurora row answers as its family) |
+| `MATRIX_ROW_<ID>_FLAVOR` | the label the suites know the row by (`pg17`, `mysql84`, …) |
+| `MATRIX_ROW_<ID>_HOST` / `_PORT` / `_DATABASE` | the endpoint's host, private to the VPC; the family's port, the same rule the task's firewall opens; the database the suites start from (`lvtest`) |
+| `MATRIX_CREDENTIAL_<ID>` | the row's master credential: a Secrets Manager reference to `{"username","password"}` |
+
+`<ID>` is the row id upper-cased with non-alphanumerics folded to `_` (`rds-pg-17` →
+`MATRIX_ROW_RDS_PG_17_…`), and two rows may not name the same variable.
+
+**What the runner image's entrypoint owes.** The task exists only when the run names a pinned
+image (`-c runner-image=…` or `MATRIX_RUNNER_IMAGE`); an unpinned URI or `:latest` is refused at
+synth, because a run has to be reproducible from its own log. The template cannot check the
+image, so the contract is written down here: compose `LAZYVIEW_TEST_DSNS` (the MySQL-family
+servers the suites read) and `LAZYVIEW_TEST_PG_DSNS` (the PostgreSQL targets they write) as
+comma-separated `flavor=dsn` lists from the `MATRIX_ROW_*` facts, filling each password from
+`MATRIX_CREDENTIAL_<ID>` (the template deliberately stops short of that — a DSN with a password
+in it would be a credential in plain environment); create the unprivileged suite account on every
+database of the run, as the master, over TLS, with a password generated inside the task and never
+written to environment — on MySQL-family rows the accounts and grants of
+`docker/initdb/01-lazyview.sql` (`lv` for the harness, `lvdoc` for the engine — replication
+rights on the server, data rights on `lvt_%` only), on PostgreSQL rows `CREATE ROLE lvdoc LOGIN
+CREATEDB …`, since a
+managed PostgreSQL has no SUPER and the harness creates and drops each test's `lvt_*` database
+itself (`DROP DATABASE … WITH (FORCE)`) — and export `LAZYVIEW_TEST_ENGINE_USER=lvdoc:<password>`;
+call `CALL mysql.rds_set_configuration('binlog retention hours', 24)` once on each MySQL-family
+source (it is a server-administration procedure, not engine state, so no parameter group can
+carry it: `lib/params.ts`); state TLS on every DSN — `?require_ssl=true` on the MySQL-family
+ones, `?sslmode=verify-full` on the PostgreSQL ones — because the run's parameter groups make TLS
+mandatory (`require_secure_transport=1`, `rds.force_ssl=1`) and both sides then verify:
+`require_ssl=true` builds mysql_async's default `SslOpts` (chain and host-name verification
+against the webpki root bundle), and the PostgreSQL side verifies against the product's own root
+store, with `&sslrootcert=<path>` available for a pinned bundle. Amazon's root CAs are in the
+webpki bundle, so neither family needs a mounted CA. What the entrypoint must **never** compose
+are the opt-outs — `verify_ca=false`, `verify_identity=false`, `sslmode=verify-ca` — each of
+which makes a client read a database it cannot identify; lazyview has no path that opens an
+unverified PostgreSQL target connection at all (`sslmode=verify-ca` is refused, not upgraded,
+`src/target/postgres/connect.rs`), and the harness proving all of this is `tests/tls_harness.rs`
+([Tests](#tests)). Export what turns a missing server from a SKIP into a failure
+(`LAZYVIEW_TEST_REQUIRE_PG=1` when the run has a PostgreSQL target, `LAZYVIEW_TEST_REQUIRE_MULTI=1`,
+`LAZYVIEW_TEST_STRICT=targets_pg_,idx_`), keep the `PG-LEG` proof the CI leg keeps
+(`tests/indexes.rs` prints one `PG-LEG <test> <flavor>: ran on <host>` line per executed
+PostgreSQL leg, and zero of them is a failure, not a green run), and upload what the suites
+produced under `s3://<MATRIX_ARTIFACT_BUCKET>/artifacts/<MATRIX_RUN_ID>/`.
+
+**What the PostgreSQL rows of a run cost** (at `db.t4g.medium`, on-demand, per hour — the figures
+`bin/app.ts` and `lib/runner.ts` carry): each named target ~$0.11; the leg source ~$0.11, free
+when the run already names a MySQL-family row; a Multi-AZ variant (`rds-pg-17-maz`) ~$0.22 — the
+standby the failover scenario promotes; one Fargate Spot task (1 vCPU, 3 GiB); and the ten
+interface endpoints ~$0.01 per AZ-hour, the honest price of databases with no road to the
+internet — they cost more than the task does. Storage (20 GiB gp3 each), one day of backup
+retention and the capped logs come on top. Everything is `RemovalPolicy.DESTROY`, tagged
+`managed-by=cloud-db-matrix` with the run id and the expiry the run passed with `-c expiry=`, and
+torn down after the run.
