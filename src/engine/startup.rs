@@ -1,12 +1,9 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::accumulate::{KeySet, ViewDirty};
+use crate::analyze::{self, ViewPlan};
+use crate::binlog::{self, Position};
+use crate::catalog::Catalog;
+use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::build::seed_cache;
 use crate::engine::connect::{
@@ -15,29 +12,26 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat};
 use crate::engine::plan::mode_name;
-use crate::engine::stream::stream_pause;
 use crate::engine::*;
 use crate::engine::{
     BuildKind, CatalogFailures, Engine, ImageRefusals, LeaderState, LeaderWriteGate,
-    LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, StreamEnd, StreamingGauge,
-    Target, Version, Writes,
+    LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, Target, Version, Writes,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
+use crate::mv;
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::{self, mysql, Cursor};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
+use anyhow::{bail, Context, Result};
+use mysql_async::{Conn, Opts};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn, Level};
+use std::time::Instant;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, error, info, warn};
 
 /// Run the service until `shutdown` turns true (or, for `once`, until done). With
 /// `cfg.sync == false` this is the setup and migration run (`lazyview setup`): create and
@@ -1855,31 +1849,6 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod managed_service_tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
     use crate::engine::stream::*;
     use crate::engine::*;
 

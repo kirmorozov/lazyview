@@ -11,16 +11,14 @@
 mod common;
 
 use std::collections::HashSet;
-use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
-use common::rename::{Names, Role};
+use common::rename::{name_idents, Names, Role};
 use common::rust_literals;
 use common::workload::Gen;
 use common::*;
 use lazyview::Snapshot;
-use sqlparser::ast::{Ident, Visit, Visitor};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 
@@ -421,28 +419,37 @@ fn parses(sql: &str) -> bool {
     Parser::parse_sql(&MySqlDialect {}, sql).is_ok()
 }
 
-/// Identifiers of a statement.
-fn idents(sql: &str) -> Vec<Ident> {
-    struct All(Vec<Ident>);
-    impl Visitor for All {
-        type Break = ();
-        fn pre_visit_ident(&mut self, i: &Ident) -> ControlFlow<()> {
-            self.0.push(i.clone());
-            ControlFlow::Continue(())
-        }
-    }
-    let mut v = All(Vec::new());
-    for s in Parser::parse_sql(&MySqlDialect {}, sql).unwrap_or_default() {
-        let _ = s.visit(&mut v);
-    }
-    v.0
-}
+/// Statements that read the server's own — a system schema, a catalog relation, a built-in
+/// function, a type written in a cast — kept here so this test renames them for good. The corpus
+/// is every `.rs` under `tests/`, this file included, so a statement written here is checked for
+/// as long as the file exists; [`ri_renamer_round_trips_the_suites_statements`] asserts each one
+/// really reached the corpus. They are the statements that made PRs #667, #668 and #673 red:
+///
+/// * `pg_stat_ssl` read without a qualifier, as `tests/tls_harness.rs` reads it: PostgreSQL answers
+///   an unqualified `pg_*` name out of its own catalog, so `version` there is the server's column
+///   — and a check that demanded the word back from another statement's `SELECT VERSION()` blamed
+///   the renamer for a renaming that was right (PR #673);
+/// * the same collision with no catalog in sight: MySQL spells a function the way the suite's
+///   `entity` spells a column;
+/// * `pg_catalog` qualified probes, as `tests/pgsrc_preflight.rs` (PR #668) and
+///   `tests/pgsrc_meta_ddl.rs` (PR #667) write them, where the catalog, its functions and the
+///   types of its casts are all the server's.
+const SERVER_OWN_STATEMENTS: &[&str] = &[
+    "select ssl, coalesce(version, '') from pg_stat_ssl where pid = pg_backend_pid()",
+    "select user, score from entity where score > USER()",
+    "SELECT VERSION()",
+    "SELECT pg_catalog.version()",
+    "SELECT COALESCE(pg_catalog.pg_get_viewdef(c.oid, true), '-') FROM pg_catalog.pg_class c",
+    "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'wal_level'",
+    "SELECT rolsuper::pg_catalog.text FROM pg_catalog.pg_roles WHERE rolname::pg_catalog.text = $1",
+];
 
 /// The renamer, offline, on every complete SQL statement written in the integration suites:
 /// it renames (statements the parser cannot read name nothing that was renamed), the renamed
-/// statement parses, and outside lazyview's metadata no defined name is left unrenamed and
-/// mapping the names back gives the statement as written (up to the letter case and quoting of
-/// names).
+/// statement parses, and outside lazyview's metadata no defined name is left unrenamed where a
+/// name stands ([`name_idents`]: a function's name, a cast's type and anything under a
+/// system-schema qualifier hold no name) and mapping the names back gives the statement as written
+/// (up to the letter case and quoting of names).
 #[test]
 fn ri_renamer_round_trips_the_suites_statements() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -488,6 +495,15 @@ fn ri_renamer_round_trips_the_suites_statements() {
             )
         })
         .collect();
+    // The server's own statements are in the corpus they guard: `rust_literals` reads this file
+    // like any other, so a statement dropped from the list (or from the file) stops being checked,
+    // and that is a test defect rather than a passing test.
+    for s in SERVER_OWN_STATEMENTS {
+        assert!(
+            all.iter().any(|(_, stmts)| stmts.iter().any(|c| c == s)),
+            "{s:?} never reached the corpus"
+        );
+    }
     for seed in [1, 2, 3, 4] {
         let mut names = Names::new(seed);
         // Definitions first: a statement may use names another file defines.
@@ -520,7 +536,7 @@ fn ri_renamer_round_trips_the_suites_statements() {
                         .iter()
                         .map(|(_, n, _)| n.to_ascii_lowercase())
                         .collect();
-                    let left: Vec<String> = idents(&r.sql)
+                    let left: Vec<String> = name_idents(&r.sql)
                         .into_iter()
                         .map(|i| i.value)
                         .filter(|v| names.is_original(v) && !new.contains(&v.to_ascii_lowercase()))
@@ -559,6 +575,26 @@ fn ri_renamer_round_trips_the_suites_statements() {
                 )),
                 Err(e) => problems.push(format!("definition of {}: {e}", t.name)),
             }
+        }
+        // The round trip cannot show a renaming that renames what belongs to the server: it maps
+        // back to itself, so it is green and wrong. What shows it is that the corpus never makes
+        // one of the server's own words a name of the suite — the words that appear in it only as
+        // the catalog's, never as a table or column a suite defines.
+        for own in [
+            "pg_catalog",
+            "pg_settings",
+            "pg_roles",
+            "pg_class",
+            "pg_stat_ssl",
+            "pg_get_viewdef",
+            "pg_backend_pid",
+            "rolsuper",
+            "rolreplication",
+        ] {
+            assert!(
+                !names.is_original(own),
+                "{own} was registered as a name by the corpus (seed {seed})"
+            );
         }
     }
     assert!(checked > 300, "only {checked} statements checked");

@@ -1,17 +1,13 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::analyze::{Mode, ViewPlan};
+use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     hand_kept_keys, hand_rebuild_to_build, holds_at_read, kept_after_no_target_round, lower_since,
     owe_excluded_target, since_after_round, stale_from,
 };
-use crate::engine::startup::run;
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::SweepRound;
 use crate::engine::*;
@@ -19,18 +15,17 @@ use crate::engine::{
     BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, Refreshed, RoundDebt,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta;
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
+use crate::mv::{self, Layout};
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::Cursor;
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn, Level};
+use tracing::{debug, info, warn};
 
 /// Consecutive failed refreshes of a live view after which its state rows show the error (it is
 /// retried with backoff all the same, never re-planned or rebuilt).

@@ -70,6 +70,13 @@ pub use crate::source::{
 // loop (MariaDB's preflight probes run through it) and the XA xid formatter (MariaDB's GTID
 // event carries XA ids in the MySQL format, so it lives with the MySQL-family code).
 pub(crate) use self::connect::probe_var_retry;
+/// The GTID state a resume reads. The network edge stays here, the grammar and the rule in
+/// `crate::source` (the flavor modules interpret the state and ask the subset question there).
+/// `pub` on lv-super's ruling of 2026-12-08 (the lazy-wire-fire crate switch, lv-super's report
+/// of the same day): its engine asks the same GTID-resume and consumed-set questions lazyview's
+/// engine asks, on its own connection, and `GtidState` — the answer's type — was already `pub`;
+/// only this edge was `pub(crate)`. Pinned for a dependent by `tests/public_surface.rs`.
+pub use self::probe::gtid_state;
 /// The image layout itself, as the applier applies it. The library shape's reader hands out
 /// `ImageRead`; a host that holds a rows event's own column ordinals builds the map directly with
 /// [`ImageMap::of`] and reads it back with [`ImageMap::slot_of`] / [`ImageMap::column_of`]. The map
@@ -80,9 +87,6 @@ pub(crate) use self::connect::probe_var_retry;
 /// the reader which way to read one.
 pub use self::stream::ImageMap;
 pub(crate) use self::stream::ImageRead;
-// The GTID state a resume reads, exposed to the flavor modules (which interpret it and ask the
-// subset question in `crate::source`); the network edge stays here, the grammar and rule there.
-pub(crate) use self::probe::gtid_state;
 pub(crate) use crate::source::mysql::xid_string;
 
 #[cfg(test)]

@@ -33,12 +33,12 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
   statement counts, so changing the name in the statement renames the view online. A bare SELECT
   takes its name from `name`, which is why a bare SELECT needs one. `name` is yours: the service derives the view's name from the definition on every read and never
   writes the column (the only statement it runs against the table is the read, `load_definitions`,
-  `src/meta.rs:648`), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
+  `src/meta.rs:771`), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
   and the other goes into error (the owner of a name is its smallest `id` — `index_definitions`,
   `src/engine/indexes.rs:161`):
   ``name `x` already used by row #7: rename this view, or remove the other definition with DELETE
   FROM `shop_views`.`_lazyview` WHERE id = 7`` (`src/engine/indexes.rs:145-150`; the qualified table name is
-  `defs_table`, `src/meta.rs:165`, so it names the definitions schema).
+  `defs_table`, `src/meta.rs:211-213`, so it names the definitions schema).
 * `name` ignores letter case. A view whose name differs from another row's only in case
   (`lz_case` next to `Lz_Case`) goes into error, keeping its own name:
   ``name `lz_case` is already used by row #N as `Lz_Case`: … remove this row with DELETE FROM
@@ -102,8 +102,8 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   (`src/engine/startup.rs:1195-1200`), so the new table is filled from the source and the changes that arrive
   while it fills are applied before the swap. The swap rebuilds the chained views that read it.
 * It is a counter, so a request is served exactly once: lazyview records the value it built from
-  in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:619-642`), and a request
-  is pending while `rebuild <> rebuild_served` (`src/engine/startup.rs:1195`, `src/engine/slots.rs:146`, `:165`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine/startup.rs:288-303`) — a difference, not
+  in its own `_lazyview_state.rebuild_served` (`serve_rebuild`, `src/meta.rs:744-769`), and a request
+  is pending while `rebuild <> rebuild_served` (`src/engine/startup.rs:1291-1293`, `src/engine/slots.rs:144-146`, `:163-165`; the compared value is the minimum `rebuild_served` over the view's current name and targets, `served_sofar`, `src/engine/startup.rs:282-297`) — a difference, not
   a greater-than, so the counter never has to come back down. Lazyview never writes `rebuild`
   itself, so a request cannot be answered away or reset under you. A request made while lazyview is
   stopped is served by the next start.
@@ -111,16 +111,16 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   for nothing, so a `SET rebuild = 1` on a view whose request was already served is a silent
   no-op. (The release before this one held a flag in place of the counter, `rebuild` as
   `TINYINT(1)`, and cleared it when the new table was live: see the widening migration
-  (`MIGRATIONS`, `src/meta.rs:117-123`, and `ensure`, `src/meta.rs:448-470`).)
+  (`MIGRATIONS`, `src/meta.rs:125-132`, and `ensure`, `src/meta.rs:562-582`).)
 * A rebuild that fails never takes the live table away: it keeps serving while the view goes into
   `error` with the reason in `last_error`, retried with exponential backoff of up to 5 minutes.
   Nothing resets the request, so the retry keeps working at the same counter value.
 * `rebuild_served` is a column of lazyview's own `_lazyview_state`, and `rebuild` is a
   `BIGINT UNSIGNED` counter. Both arrive with `lazyview setup`, the run that holds the DDL rights
-  ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries (`src/meta.rs:101`,
-  `:117-123`, `:155-157`) and the widening in `ensure` (`src/meta.rs:448-470`). The operations run
+  ([the two runs](operations.md#the-two-runs)): the `MIGRATIONS` entries (`src/meta.rs:109`,
+  `:125-132`, `:162-166`) and the widening in `ensure` (`src/meta.rs:562-582`). The operations run
   issues no DDL there: it checks the two through `information_schema` (`verify`,
-  `src/meta.rs:355-370`) and refuses to start with exit `2` (`src/main.rs:159-162`) until the setup
+  `src/meta.rs:450-466`) and refuses to start with exit `2` (`src/main.rs:169-174`) until the setup
   run has run.
 * **Upgrading from the release before this one:** the old single-shot request is served once. A `rebuild = 1` the previous
   version left unserved becomes pending, because a new `rebuild_served` row starts at `0`. After
@@ -443,7 +443,7 @@ reads.
   nothing new; the latch heals when the route is seeded again (a build of the view). What it costs
   this view is counted per view (`cascade_budget_decisions` in
   [/stats](operations.md#per-view-update-statistics)) and [metrics](operations.md#metrics) says how
-  to read the pot itself. The remedy is more memory to the process, or fewer views whose cascade the
+  to read the pot itself. The remedy is more memory to the process ([performance](performance.md#memory-what-is-bounded-and-by-what)), or fewer views whose cascade the
   plan cannot trace through the parent's row.
 * Where the cache cannot keep the child — no primary or NOT NULL unique key, or a foreign key
   compared by collation or type conversion — a delete or key update on the parent triggers an
@@ -667,7 +667,8 @@ business (`src/target/decls.rs:4-17`):
 2. **Declared indexes** — the follow-up lines of the definition, in either spelling above. They
    are a *desired state*, never a command: lazyview creates them, changes them and drops them so
    the table matches the definition. What it built from a declaration is its own record, per view
-   and target: `_lazyview_state.built_indexes`, a JSON list of names (`src/meta.rs:1019`), also
+   and target: `_lazyview_state.built_indexes`, a JSON list of names (`render_built_indexes`,
+   `src/meta.rs:1084-1097`), also
    shown as `built_indexes` and `built_index_count` by `GET /stats` (`src/stats.rs:685`).
 3. **Hand-made indexes** — anything else on the table: put there by a person or a tool, not
    declared by the view. **Normal.** lazyview leaves them exactly as they are: it never drops one,
@@ -688,7 +689,7 @@ longer declares is kind 2 (the declaration is gone, so the index it built goes w
 else that is not one of the engine's keys is kind 3 — leave it alone (`src/target/decls.rs:20-25`).
 A `built_indexes` value that is not its shape — a hand edit — records nothing: with no record the
 pass treats every non-engine index as the operator's, so it drops none of them
-(`src/meta.rs:1030-1033`).
+(`parse_built_indexes`, `src/meta.rs:1099-1107`).
 
 **A view that declares no indexes at all is not a case.** An empty declared set is a state like
 any other: the pass comes, finds the table where the definition says it should be, and says
@@ -730,7 +731,8 @@ It runs by itself, on four triggers; none of them is a command (`src/engine/reco
    (`rebuild cannot carry the index …`; `src/engine/build.rs:2174`): the swap goes on, the view
    goes live, and every other index is carried. On a PostgreSQL target the create is deferred to
    the pass just after the swap (the names are schema-wide there), so the set to carry waits in
-   `_lazyview_state.carry_indexes` until that pass has created them (`src/meta.rs:1072`): an
+   `_lazyview_state.carry_indexes` until that pass has created them (`set_carry_indexes`,
+   `src/meta.rs:1200-1215`): an
    engine that stops between the swap and the pass says one line at the next start about what the
    last run owed (`the last run left … index(es) … to create after a rebuild …`;
    `src/engine/indexes.rs:768-788`) and the pass puts them on. The record is cleared behind them,

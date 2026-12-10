@@ -4,8 +4,13 @@ use super::*;
 // Metadata tables
 // ---------------------------------------------------------------------------------------------
 
-/// Creates `_lazyview` as the engine does (src/meta.rs, plus `name`, `targets`), if missing. Used to
-/// pre-load definitions before the first engine start; the engine itself creates it otherwise.
+/// Creates `_lazyview` the way the release before the `rebuild` counter left it, so that the
+/// migrations in `src/meta.rs` (`MIGRATIONS`, `ensure`) have real work to do: every test that
+/// pre-loads definitions gets this table, and the harness's setup step (`setup_run`, run by
+/// `EngineProc::start`) adds the counter to it, exactly as an upgrade of an installed deployment
+/// does. That is deliberate, and it is why this is **not** a copy of `CREATE_DEFS` (src/meta.rs),
+/// which has `rebuild`: matching the two here would leave the `ADD COLUMN` migration, and the way
+/// two setup passes converge on it (#602), with nothing covering them.
 pub async fn ensure_lazyview_table(conn: &mut Conn) -> Result<()> {
     exec(
         conn,

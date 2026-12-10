@@ -1,5 +1,9 @@
 # Operations
 
+What lazyview costs — per-operation complexity, the measured scaling, and which memory is
+bounded by which setting — is in [performance](performance.md), the single home for those facts;
+this page is how to run and watch the service.
+
 ## The two runs
 
 lazyview has exactly two kinds of runs, and each account only needs what its run does (the
@@ -7,8 +11,8 @@ accounts and their `GRANT`s: [server setup](server-setup.md#advanced-setup-recom
 
 | run | command | what it does | account |
 |---|---|---|---|
-| setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and it builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
-| operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It never issues DDL on lazyview's own tables: it checks them through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account | consumption (no DDL on lazyview's own tables) |
+| setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and safe to run twice at once or again after a run that was killed: an `ADD` another setup run already made converges, and a run that converged re-checks the whole schema with the operations run's own pre-flight before it says ready. It builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
+| operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It issues no DDL on lazyview's own tables except one `CREATE TABLE IF NOT EXISTS` of the commit fence, which it sends itself when the server orders commits and that table is absent (`src/fence.rs:78-95`); everything else it checks through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account. Because that CREATE runs only while the table is absent, an account without `CREATE` works once the table exists (`src/fence.rs:75-77`) | consumption (no DDL on lazyview's own tables beyond that one fence `CREATE`) |
 
 View tables are **not** lazyview's own tables: their DDL (build, swap, drop) stays in the
 operations run, as always. `lazyview setup` is also a CI check: an invalid definition is exit `1`.
@@ -183,36 +187,42 @@ curl -s -H "Authorization: Bearer $(cat /run/secrets/lazyview_health_token)" \
 
 How long a catch-up may take. `applied` moves only when a flush finishes, so two of the engine's
 own retry bounds say how long a healthy instance can stand still. Both numbers are the harness's
-own public bounds, `statement_op` and `connect_cycle` (`tests/common/engine.rs:458` and `:446`),
+own public bounds, `statement_op` and `connect_cycle` (`tests/common/engine.rs:472` and `:461`),
 which is also how the suites size their waits. One statement of a refresh, on a target that
 answers nothing until the timeout, costs `LAZYVIEW_TARGET_TIMEOUT_MS` (60 s) for every try the
-statement policy allows: `Policy::STATEMENTS` is 3 retries on top of the first try
-(`src/supervisor.rs:58-66`), and `retrying` runs the operation once per `attempt` up to
-`policy.attempts` (`src/supervisor.rs:1087-1107`), so `STATEMENT_ATTEMPTS + 1` tries — what the
-constant's own comment prices as `(STATEMENT_ATTEMPTS + 1) × target_timeout`
-(`src/supervisor.rs:135-140`) — plus the waits between them, `base · 2^(n−1)` capped and jittered
-±50 % (`backoff`, `src/supervisor.rs:341-354`): about 240.5 s. One failed reconnect round of the
+statement policy allows: the live `Policy::STATEMENTS` (`src/supervisor.rs:65-73`,
+`pub const STATEMENTS`) is 3 retries on top of the first try, and `retrying` runs the operation
+until `next_try` says no more (`src/supervisor.rs:1327-1349`), so
+`Policy::STATEMENTS.attempts + 1` tries — priced the same way by the policy's own comment as
+`(Policy::STATEMENTS.attempts + 1) × target_timeout` (`src/supervisor.rs:43-52`) — plus the
+`backoff` waits between the tries, `base · 2^(n−1)` capped and jittered ±50 %
+(`src/supervisor.rs:312-325`; `supervisor::backoff_max` gives the widest case, `:327-336`):
+about 240.5 s. Both loops, `retrying` and `retrying_mut`, decide through that one shared step
+`supervisor::next_try` (`src/supervisor.rs:1299-1325`) — the overload predicate, the two
+counters, the folding WARN and the liveness beat — so the statement retry never repeats a failed
+write connect or a zombie fence that could not confirm. One failed reconnect round of the
 binlog stream costs `Policy::CONNECT`'s tries of `BINLOG_CONNECT_TIMEOUT` (20 s,
-`src/engine/connect.rs:229`), the waits between them (1 s doubling, capped at 30 s;
-`src/supervisor.rs:75-82`) and the one cap wait that follows a run which failed entirely
-(`src/engine/stream.rs:706-710`): about 152.5 s. That bound counts the policy's attempts as tries; the
-stream loop runs the same policy through `retrying` (`src/engine/stream.rs:672-692`), so a run that
+`src/engine/connect.rs:226`), the waits between them (1 s doubling, capped at 30 s;
+`src/supervisor.rs:82-89`) and the one cap wait that follows a run which failed entirely
+(`src/engine/stream.rs:678-682`): about 152.5 s. That bound counts the policy's attempts as tries; the
+stream loop runs the same policy through `retrying` (`src/engine/stream.rs:643-664`), so a run that
 goes to its widest is one timeout and one wait longer. The two can follow one another — a flush
 whose statement times out, then the stream's own reconnect — so an engine can go a little over
 393 s by these bounds without advancing `applied` and be perfectly healthy: the retry loop beats
 the liveness heartbeat every round, so `/livez` stays up while it retries. A source that goes
 silent under one of the engine's own statements is bounded the same way: the statement is given
 up after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound
-(`supervisor::CONNECT_TIMEOUT`, 10 s, `src/supervisor.rs:110`) — the engine ends it only when a
+(`supervisor::CONNECT_TIMEOUT`, 10 s, `src/supervisor.rs:117`) — the engine ends it only when a
 connect of its own to the source gets no answer — and the reconnect that follows costs one more
-connect bound every 30 s while the silence lasts (`SRC_PING`, `src/engine/connect.rs:288`). A
+connect bound every 30 s while the silence lasts (`SRC_PING`, `src/engine/connect.rs:285`). A
 silent metadata endpoint is bounded the same way: a position save or a state-row write on it ends
 after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound, and the reconnect that
 follows costs one more connect bound at every save the loop attempts while that endpoint stays
 silent — the metadata role has no ping, so it is the next failed position save or definitions read
-that opens the new connection. The constants are public (`supervisor::STATEMENT_*`,
-`supervisor::CONNECT_*`, `engine::BINLOG_CONNECT_TIMEOUT`, `config::DEFAULT_TARGET_TIMEOUT_MS`), so
-a dashboard can compute the same bound instead of hard-coding a number.
+that opens the new connection. The policy is public (`supervisor::Policy`, with
+`supervisor::backoff_max` for the widest wait, `engine::BINLOG_CONNECT_TIMEOUT` and
+`config::DEFAULT_TARGET_TIMEOUT_MS`), so a dashboard can compute the same bound instead of
+hard-coding a number.
 
 ## Metrics
 
@@ -244,10 +254,12 @@ for [concurrent refreshes](configuration.md#concurrent-refreshes)
 `supervisor_overload_errors` (ops that failed with an overload error), `supervisor_retries`,
 `supervisor_zombie_kills` (writes killed after a timeout inside their transaction) and
 `supervisor_cpu_offloads` (diffs run off the async threads). The binlog keeps being read while a
-flush runs, up to 100,000 events or 32 MiB queued: `flushes_overlapped` counts the flushes during
-which it was read, `binlog_backpressure` those during which the queue was full (the stream then
-waits). `binlog_backpressure` also counts the pauses while the changes buffered for building views
-exceed their byte budget (derived from `LAZYVIEW_MEMORY_BUDGET_BYTES`; logged as
+flush runs, within the read-ahead queue's event and byte bounds
+([performance](performance.md#memory-what-is-bounded-and-by-what)): `flushes_overlapped` counts
+the flushes during which it was read, `binlog_backpressure` those during which the queue was full
+(the stream then waits). `binlog_backpressure` also counts the pauses while the changes buffered
+for building views exceed the build hold (the [budget](performance.md#memory-what-is-bounded-and-by-what)
+it is derived from; logged as
 `binlog reading paused until a build is applied`): every view lags meanwhile. `cascade_rows` sums
 over the views the child rows a mapped cascade changed, replayed from the in-memory cascade cache.
 `short_row_images` counts the rows events lazyview refused because an image left out a column a
@@ -330,8 +342,8 @@ Gauges:
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
 | `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied |
 | `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
-| `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kind today is `cascade`: the child rows the in-memory cascade caches keep, summed over every live version of every view — and that sum IS the budget, because the pot is one for the process: it sits at `lazyview_bytes_budget_bytes{kind="cascade"}` (plus one row's overshoot, since nothing is evicted) however many views keep rows |
-| `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes)). For `cascade` it is the one half-hold pot (`U / 8`) every view and live version draws from, not a per-view or per-version ceiling |
+| `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kind today is `cascade`: the child rows the in-memory cascade caches keep, summed over every live version of every view — and that sum IS the budget, because the pot is one for the process (its size and rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
+| `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); the split rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
 | `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |
 | `lazyview_build_info{version}` | always 1 |
 
@@ -716,8 +728,10 @@ position for the views of its own instance.
    ([the two runs](#the-two-runs)). The new image may need a table or a column the old schema
    lacks, and the operations run no longer migrates: it checks its own tables and refuses to
    start (exit `2`) until the setup run has created or migrated them. The setup run only adds
-   columns and is safe to run repeatedly. On Kubernetes the `setup` initContainer does this by
-   itself on every pod start, so `kubectl apply -k` stays a single copy-paste step
+   columns and is safe to run repeatedly — and, since #666, two of them at once: the `ADD` another
+   setup run made first converges, so pods whose `setup` initContainers overlap all come up. On
+   Kubernetes the `setup` initContainer does this by itself on every pod start, so
+   `kubectl apply -k` stays a single copy-paste step
    ([Kubernetes](kubernetes.md#deploy)).
 3. With `LAZYVIEW_START_MODE=resume` (the default) it continues from the saved position. Views
    whose definition and table layout are unchanged are reused; the rest are rebuilt online.
