@@ -1349,6 +1349,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # the "guard (mechanical)" step below grades the pull request's own commits, so it needs the
+          # merge base with the base branch, which a depth-1 checkout cannot see; the repository is
+          # ~11 MiB of pack, so the full history costs seconds here and nothing else in this job reads
+          # more than HEAD
+          fetch-depth: 0
       - name: rust ${{ env.RUST_TOOLCHAIN }}
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
@@ -1381,6 +1386,33 @@ jobs:
         # this to the one step beside the other lint-level cargo runs, and the unit-tests job
         # compiles nothing (it runs the build-tests artifact).
         run: 'cargo test --locked --lib --features copyset-serde-compat otel::'
+      - name: guard (mechanical)
+        # The MECHANICAL half of the generic guard (.claude/agents/generic-guard.md), as one step of the
+        # job scripts/ci-cells.sh --required already names for every code diff: no model call, no
+        # secret, no new job, no new required check, nothing to mute (lv-super and the owner,
+        # 2026-12-09, after two LLM reviews of one code disagreed twice: a check with one fixed answer
+        # does not belong in a brief that can read it two ways). What runs here is the part that is a
+        # grep: the application names of S2, the copy-set layering of S3, the opaque names of S3b, the
+        # three SQL shapes of S5 whose server rules are known, the record of removed assertions (the
+        # #663 class), the test paths CI pins by name (#664: a unit test moved module, ci.yml kept the
+        # old path, and the step that greps its own log for `^test <path> ... ok$` failed hours later)
+        # and the panicking PostgreSQL row reads (#667: an int vs int8 mismatch and an unexpected NULL,
+        # both a `row.get`). Everything that needs READING the code stays in the guard brief, unchanged:
+        # R1 rebuild paths, R3 hot-path cost verification, R4 structure, R5 executor hooks, the
+        # magic-literal half of H1, the "may be JSON" half of R2. It grades HEAD against the merge base
+        # with the base branch, which is why the job's checkout above carries `fetch-depth: 0`: in a
+        # pull_request run HEAD is the merge commit GitHub builds for the PR, so its first parent is
+        # the base branch's tip and only a merge base says which commits are the pull request's own.
+        # With no base commit to read, the step FAILS here rather than passing vacuously on an empty
+        # diff it cannot see.
+        run: scripts/guard-mechanical.sh
+      - name: guard (mechanical) self-test
+        # The same script's own fixtures: every check RED on a planted violation in a throwaway git
+        # repo, GREEN on a clean diff and on the definition's allowed exceptions (a check that is only
+        # ever red is as useless as one that is only ever green, and the pair is what pins its VOCAB).
+        # No cargo, no servers, no network: like the CI-script self-tests beside it, the gate checking
+        # its own eyes.
+        run: scripts/guard-mechanical.sh --self-test
       - name: chaos-gate self-test
         # scripts/chaos-gate.sh gates the chaos and integration steps of this workflow: a failing
         # chaos test that tests/chaos-known-red.txt (or tests/integration-known-red.txt) does not
