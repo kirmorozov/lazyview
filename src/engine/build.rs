@@ -429,24 +429,59 @@ impl Engine {
 
     /// A view's own table on the source was emptied (`TRUNCATE`) or removed (`DROP TABLE`) by
     /// hand (lazyview does neither to a live table): rebuild the view online, as for a source
-    /// schema change. A dropped table is created again by the swap.
+    /// schema change. A dropped table is created again by the swap. `since` is where the
+    /// statement starts.
     pub(super) fn on_view_table_lost(&mut self, tables: &[TableRef], since: &Position, how: &str) {
-        let hit: Vec<(u64, String)> = self
-            .slots
+        for (id, name, history) in Self::view_table_hits(&self.slots, &self.schema, tables, since) {
+            match history {
+                None => {
+                    warn!(view = %name, "the view's table was {how} outside lazyview; rebuilding it online");
+                    self.schedule_replan_at(id, false, false, since);
+                }
+                // Said once per such statement, on a restart's re-read only: the operator who sees a
+                // DROP in the binlog and no build after it reads here why the view kept its table.
+                Some(from) => info!(
+                    view = %name,
+                    position = %since,
+                    table_from = %from,
+                    "a statement that {how} the view's name was re-read from before the table the \
+                     view runs on came into being: it acted on an earlier table, the view keeps its own"
+                ),
+            }
+        }
+    }
+
+    /// [`Engine::on_view_table_lost`]'s decision, pure over the slots: the live views maintained
+    /// on the source whose own table is one of `tables`, emptied or removed by a statement that
+    /// starts at `at` — each with `None` when that is a loss of the table the version runs on, or
+    /// with the version's [`Version::table_from`] when the statement is older than that table.
+    ///
+    /// Only a statement logged after the table a version runs on came into being
+    /// ([`Version::table_from`]) can have touched that table. One logged before it is history the
+    /// run re-reads, and the run before this one wrote some of it: a definition removed while it
+    /// ran had its table dropped by that run (`DROP TABLE IF EXISTS`, the same statement an
+    /// operator writes), and a resume anchored on the saved GTID set starts after that *set*, which
+    /// a save held below the boundary leaves behind the saved position (`persist_position`). Taking
+    /// that drop for one done to the table the view was since built on rebuilt the whole view for
+    /// a table nothing had touched (#677, MariaDB after the GTID seed of #556 anchored its resumes
+    /// on the set). The statement path only (a DDL), never per row event.
+    pub(super) fn view_table_hits(
+        slots: &[Slot],
+        schema: &str,
+        tables: &[TableRef],
+        at: &Position,
+    ) -> Vec<(u64, String, Option<Position>)> {
+        slots
             .iter()
             .filter_map(|s| {
                 let l = s.live.as_ref()?;
                 let on_source = l.targets.iter().any(|t| t == SOURCE_TARGET);
-                tables
-                    .iter()
-                    .any(|t| on_source && t.0 == self.schema && t.1 == l.name)
-                    .then(|| (s.def_id, l.name.clone()))
+                (on_source && tables.iter().any(|t| t.0 == schema && t.1 == l.name)).then(|| {
+                    let history = (*at < l.table_from).then(|| l.table_from.clone());
+                    (s.def_id, l.name.clone(), history)
+                })
             })
-            .collect();
-        for (id, name) in hit {
-            warn!(view = %name, "the view's table was {how} outside lazyview; rebuilding it online");
-            self.schedule_replan_at(id, false, false, since);
-        }
+            .collect()
     }
 
     /// Applies a build's (or a background swap's) report to the version waiting for it.
@@ -1596,6 +1631,7 @@ impl Engine {
                     .unwrap_or_default();
                 lag.retain(|t, _| !swapped.iter().any(|s| s == t));
                 behind.retain(|t, _| !swapped.iter().any(|s| s == t));
+                let table_from = table_from_build(&n.started, n.catalog_head.as_ref());
                 self.slots[i].live = Some(Version {
                     plan: n.plan,
                     layout,
@@ -1609,6 +1645,7 @@ impl Engine {
                     recent,
                     catalog_head: n.catalog_head,
                     table_heads: HashMap::new(),
+                    table_from,
                 });
             }
         }
@@ -2284,10 +2321,11 @@ pub(super) async fn build_task(
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
         layout.key_budget = target::min_key_budget(targets.iter().map(|s| s.kind));
-        // #278, #463: the rows with a new key of a table that carries a declared UNIQUE are
-        // written without the upsert (`mv::Layout::declared_unique`). The specs hold what each
-        // target still wants.
-        layout.declared_unique = targets.iter().any(|s| s.decls.iter().any(|d| d.unique));
+        // #278, #463, #650: the rows with a new key of a table that carries a declared UNIQUE are
+        // written without the upsert, and a chunk's writes keep its values free before a row takes
+        // one (`mv::Layout::declared_unique`). The specs hold what each target still wants.
+        layout.declared_unique =
+            target::decls::unique_cols(targets.iter().flat_map(|s| s.decls.iter()), &layout);
         // The key the definition declares, resolved against this layout (owner ruling of
         // 2026-12-03): from here to the swap, every table this build creates is keyed the declared
         // way — the inline `PRIMARY KEY (...)` of both families' `create_sql`, the row key the
@@ -2633,6 +2671,79 @@ pub(super) mod tests {
     use crate::engine::lag::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
+
+    /// #677: a `DROP TABLE` or `TRUNCATE` of a view's own name is a loss of its table only when it
+    /// is logged after the table the live version runs on dates from ([`Version::table_from`]).
+    /// CI's shape: the run before a SIGKILL dropped a removed definition's table, the definition came
+    /// back and the replacement built it again, and the replacement's resume — anchored on a saved
+    /// GTID set that a held save had left behind the saved position — re-read that drop after the
+    /// new build was live: three views rebuilt for a statement older than their tables.
+    #[test]
+    pub(crate) fn a_drop_of_the_views_name_before_its_table_is_history_not_a_loss() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let name = p.name.clone();
+        let (f2, f3) = ("binlog.000002", "binlog.000003");
+        let on = |table_from: Position, targets: &[&str]| {
+            let mut l = live(&p, false, None);
+            l.targets = targets.iter().map(|t| t.to_string()).collect();
+            l.table_from = table_from;
+            vec![slot(Some(l), None)]
+        };
+        let own = vec![("db".to_string(), name.clone())];
+        let hits = |slots: &[Slot], at: Position| Engine::view_table_hits(slots, "db", &own, &at);
+        let lost = vec![(7, name.clone(), None)];
+        let history = |from: Position| vec![(7, name.clone(), Some(from))];
+
+        // Built this run: the build started at the resume position (2:100) and its plan's catalog
+        // read saw the binlog end at 2:900, so its table was swapped in after 2:900.
+        let built = on(
+            table_from_build(&pos(f2, 100), Some(&pos(f2, 900))),
+            &[SOURCE_TARGET],
+        );
+        assert_eq!(
+            hits(&built, pos(f2, 400)),
+            history(pos(f2, 900)),
+            "the previous run's own drop, re-read after the build: history, not a loss"
+        );
+        assert_eq!(
+            hits(&built, pos(f2, 100)),
+            history(pos(f2, 900)),
+            "a drop the build's start already passed acted on an earlier table"
+        );
+        assert_eq!(
+            hits(&built, pos(f2, 900)),
+            lost,
+            "a drop at or after the catalog read may have hit the table the build created"
+        );
+        assert_eq!(
+            hits(&built, pos(f3, 4)),
+            lost,
+            "a later file is later, whatever its offset"
+        );
+
+        // The bound is the later of the two; with no catalog position the build's start alone.
+        assert_eq!(table_from_build(&pos(f2, 100), None), pos(f2, 100));
+        assert_eq!(
+            table_from_build(&pos(f3, 100), Some(&pos(f2, 900))),
+            pos(f3, 100)
+        );
+
+        // Resumed this run at 2:500: the run before applied every change before it.
+        let resumed = on(pos(f2, 500), &[SOURCE_TARGET]);
+        assert_eq!(hits(&resumed, pos(f2, 499)), history(pos(f2, 500)));
+        assert_eq!(
+            hits(&resumed, pos(f2, 500)),
+            lost,
+            "a drop the resume position has not passed is this run's to answer"
+        );
+
+        // Unchanged: only a table on the source, only the view's own name, only this schema.
+        assert!(hits(&on(pos("", 0), &["t1"]), pos(f2, 400)).is_empty());
+        assert_eq!(hits(&on(pos("", 0), &[SOURCE_TARGET]), pos(f2, 400)), lost);
+        assert!(Engine::view_table_hits(&built, "other", &own, &pos(f3, 4)).is_empty());
+        let other = vec![("db".to_string(), format!("{name}__lv_old"))];
+        assert!(Engine::view_table_hits(&built, "db", &other, &pos(f3, 4)).is_empty());
+    }
 
     /// A build whose task is over without its report is abandoned — but only once the report has
     /// had its chance: the round that first sees it arms, a second look inside the grace only

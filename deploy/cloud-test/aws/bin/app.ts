@@ -28,6 +28,12 @@
  * rows; nothing here bills without a deploy. Nothing is ahead of this file any more: the parameter
  * groups with the binlog/GTID settings (PR A2), the Aurora and Multi-AZ failover variants (PR A3)
  * and the in-VPC task that runs the suites (PR A4) are all in it.
+ *
+ * One rule costs money and is worth stating next to those numbers: a PostgreSQL row is a target, and
+ * a target needs something to read from. A run that names only PostgreSQL rows also deploys
+ * `POSTGRES_LEG_SOURCE` — one more `db.t4g.medium`, ~$0.11/hour — because lazyview replicates *from*
+ * a MySQL-family binlog, and a PostgreSQL target with no source is a row that bills for a run in
+ * which every leg skipped. A run that already names a MySQL-family row pays nothing for the leg.
  */
 import { App, Stack, type StackProps } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
@@ -37,7 +43,7 @@ import { instanceEngineFor, MatrixDbInstance, MatrixEngine } from '../lib/db-ins
 import { MatrixMultiAzInstance } from '../lib/multiaz';
 import { MatrixNetwork } from '../lib/network';
 import { clusterClientEngineFor, MatrixClusterEngine, MatrixParameterGroup } from '../lib/params';
-import { MatrixDatabaseCredential, MatrixRunner } from '../lib/runner';
+import { MatrixDatabaseCredential, MatrixRole, MatrixRunner } from '../lib/runner';
 import { MatrixAdminSecret } from '../lib/secret';
 import { applyMatrixTags, expiryFromNow } from '../lib/tags';
 
@@ -47,6 +53,14 @@ export interface MatrixTargetBase {
   /** The build CI pins for this line, as RDS spells it. */
   readonly engineVersion: string;
   readonly instanceType: string;
+  /**
+   * The label the suites know this row by: `LAZYVIEW_TEST_DSNS`'s `mysql84`,
+   * `LAZYVIEW_TEST_PG_DSNS`'s `pg17`. The harness keys the schemas it creates by it, so one run
+   * cannot give two servers one label (`assertRunShape` in `lib/runner.ts` refuses it), and a
+   * MariaDB row has to keep `maria` in it — that is how the suites tell a MariaDB server from a
+   * MySQL one without a probe (`is_mariadb` in `tests/common/mod.rs`).
+   */
+  readonly flavor: string;
 }
 
 /** A row composed as an RDS instance: one instance, optionally with the failover standby. */
@@ -83,15 +97,15 @@ export function isAuroraTarget(target: MatrixTarget): target is MatrixClusterTar
  * as a preview and the second not at all, so they stay in the local and CI matrix.
  */
 export const RDS_TARGETS: readonly MatrixInstanceTarget[] = [
-  { id: 'rds-mysql-80', engine: MatrixEngine.MySQL, engineVersion: '8.0.46', instanceType: 'db.t4g.medium' },
-  { id: 'rds-mysql-84', engine: MatrixEngine.MySQL, engineVersion: '8.4.13', instanceType: 'db.t4g.medium' },
-  { id: 'rds-mariadb-106', engine: MatrixEngine.MariaDB, engineVersion: '10.6.28', instanceType: 'db.t4g.medium' },
-  { id: 'rds-mariadb-1011', engine: MatrixEngine.MariaDB, engineVersion: '10.11.19', instanceType: 'db.t4g.medium' },
-  { id: 'rds-mariadb-114', engine: MatrixEngine.MariaDB, engineVersion: '11.4.13', instanceType: 'db.t4g.medium' },
-  { id: 'rds-pg-15', engine: MatrixEngine.PostgreSQL, engineVersion: '15.20', instanceType: 'db.t4g.medium' },
-  { id: 'rds-pg-16', engine: MatrixEngine.PostgreSQL, engineVersion: '16.16', instanceType: 'db.t4g.medium' },
-  { id: 'rds-pg-17', engine: MatrixEngine.PostgreSQL, engineVersion: '17.12', instanceType: 'db.t4g.medium' },
-  { id: 'rds-pg-18', engine: MatrixEngine.PostgreSQL, engineVersion: '18.7', instanceType: 'db.t4g.medium' },
+  { id: 'rds-mysql-80', engine: MatrixEngine.MySQL, engineVersion: '8.0.46', instanceType: 'db.t4g.medium', flavor: 'mysql80' },
+  { id: 'rds-mysql-84', engine: MatrixEngine.MySQL, engineVersion: '8.4.13', instanceType: 'db.t4g.medium', flavor: 'mysql84' },
+  { id: 'rds-mariadb-106', engine: MatrixEngine.MariaDB, engineVersion: '10.6.28', instanceType: 'db.t4g.medium', flavor: 'mariadb106' },
+  { id: 'rds-mariadb-1011', engine: MatrixEngine.MariaDB, engineVersion: '10.11.19', instanceType: 'db.t4g.medium', flavor: 'mariadb1011' },
+  { id: 'rds-mariadb-114', engine: MatrixEngine.MariaDB, engineVersion: '11.4.13', instanceType: 'db.t4g.medium', flavor: 'mariadb114' },
+  { id: 'rds-pg-15', engine: MatrixEngine.PostgreSQL, engineVersion: '15.20', instanceType: 'db.t4g.medium', flavor: 'pg15' },
+  { id: 'rds-pg-16', engine: MatrixEngine.PostgreSQL, engineVersion: '16.16', instanceType: 'db.t4g.medium', flavor: 'pg16' },
+  { id: 'rds-pg-17', engine: MatrixEngine.PostgreSQL, engineVersion: '17.12', instanceType: 'db.t4g.medium', flavor: 'pg17' },
+  { id: 'rds-pg-18', engine: MatrixEngine.PostgreSQL, engineVersion: '18.7', instanceType: 'db.t4g.medium', flavor: 'pg18' },
 ];
 
 /**
@@ -101,9 +115,9 @@ export const RDS_TARGETS: readonly MatrixInstanceTarget[] = [
  * extra proof. These rows are what `reboot-db-instance --force-failover` runs against.
  */
 export const MULTI_AZ_TARGETS: readonly MatrixInstanceTarget[] = [
-  { id: 'rds-mysql-84-maz', engine: MatrixEngine.MySQL, engineVersion: '8.4.13', instanceType: 'db.t4g.medium', multiAz: true },
-  { id: 'rds-mariadb-114-maz', engine: MatrixEngine.MariaDB, engineVersion: '11.4.13', instanceType: 'db.t4g.medium', multiAz: true },
-  { id: 'rds-pg-17-maz', engine: MatrixEngine.PostgreSQL, engineVersion: '17.12', instanceType: 'db.t4g.medium', multiAz: true },
+  { id: 'rds-mysql-84-maz', engine: MatrixEngine.MySQL, engineVersion: '8.4.13', instanceType: 'db.t4g.medium', multiAz: true, flavor: 'mysql84maz' },
+  { id: 'rds-mariadb-114-maz', engine: MatrixEngine.MariaDB, engineVersion: '11.4.13', instanceType: 'db.t4g.medium', multiAz: true, flavor: 'mariadb114maz' },
+  { id: 'rds-pg-17-maz', engine: MatrixEngine.PostgreSQL, engineVersion: '17.12', instanceType: 'db.t4g.medium', multiAz: true, flavor: 'pg17maz' },
 ];
 
 /**
@@ -112,16 +126,62 @@ export const MULTI_AZ_TARGETS: readonly MatrixInstanceTarget[] = [
  * reader: enough for `failover-db-cluster` to promote, and no more than the scenario needs.
  */
 export const AURORA_TARGETS: readonly MatrixClusterTarget[] = [
-  { id: 'aurora-mysql-3', engine: MatrixClusterEngine.AuroraMySQL, engineVersion: '8.0.mysql_aurora.3.12.0', instanceType: 'db.t4g.medium' },
-  { id: 'aurora-mysql-84', engine: MatrixClusterEngine.AuroraMySQL, engineVersion: '8.4.mysql_aurora.8.4.7', instanceType: 'db.t4g.medium' },
-  { id: 'aurora-pg-15', engine: MatrixClusterEngine.AuroraPostgreSQL, engineVersion: '15.17', instanceType: 'db.t4g.medium' },
-  { id: 'aurora-pg-16', engine: MatrixClusterEngine.AuroraPostgreSQL, engineVersion: '16.13', instanceType: 'db.t4g.medium' },
-  { id: 'aurora-pg-17', engine: MatrixClusterEngine.AuroraPostgreSQL, engineVersion: '17.9', instanceType: 'db.t4g.medium' },
-  { id: 'aurora-pg-18', engine: MatrixClusterEngine.AuroraPostgreSQL, engineVersion: '18.6', instanceType: 'db.t4g.medium' },
+  { id: 'aurora-mysql-3', engine: MatrixClusterEngine.AuroraMySQL, engineVersion: '8.0.mysql_aurora.3.12.0', instanceType: 'db.t4g.medium', flavor: 'aurora-mysql3' },
+  { id: 'aurora-mysql-84', engine: MatrixClusterEngine.AuroraMySQL, engineVersion: '8.4.mysql_aurora.8.4.7', instanceType: 'db.t4g.medium', flavor: 'aurora-mysql84' },
+  { id: 'aurora-pg-15', engine: MatrixClusterEngine.AuroraPostgreSQL, engineVersion: '15.17', instanceType: 'db.t4g.medium', flavor: 'aurora-pg15' },
+  { id: 'aurora-pg-16', engine: MatrixClusterEngine.AuroraPostgreSQL, engineVersion: '16.13', instanceType: 'db.t4g.medium', flavor: 'aurora-pg16' },
+  { id: 'aurora-pg-17', engine: MatrixClusterEngine.AuroraPostgreSQL, engineVersion: '17.9', instanceType: 'db.t4g.medium', flavor: 'aurora-pg17' },
+  { id: 'aurora-pg-18', engine: MatrixClusterEngine.AuroraPostgreSQL, engineVersion: '18.6', instanceType: 'db.t4g.medium', flavor: 'aurora-pg18' },
 ];
 
 /** Every AWS row the matrix knows. A run picks names out of this; nothing here deploys by itself. */
 export const MATRIX_TARGETS: readonly MatrixTarget[] = [...RDS_TARGETS, ...MULTI_AZ_TARGETS, ...AURORA_TARGETS];
+
+/**
+ * The row a run reads from when it deploys a PostgreSQL target without a MySQL-family row of its
+ * own: the same build CI drives the PostgreSQL-target suites from (`ci.yml`'s
+ * `postgres target tests` step, `LAZYVIEW_TEST_DSNS=mysql84=…`), on the same class as every other
+ * row.
+ *
+ * A PostgreSQL row cannot feed itself: lazyview reads a MySQL-family binlog and writes PostgreSQL,
+ * so a run of `-c targets=rds-pg-17` alone would deploy a database with nothing to read from, the
+ * suites would skip every leg, and the row would bill for hours while proving nothing. One extra
+ * instance (~$0.11/hour at this class, DESTROYed with the run) is what turns that into a measured
+ * run; a run that already deploys a MySQL-family row pays nothing extra — that row is the source.
+ */
+export const POSTGRES_LEG_SOURCE = 'rds-mysql-84';
+
+/** One database a run deploys: the row it is, and whether the suites read it, write it, or both. */
+export interface MatrixRunRow {
+  readonly target: MatrixTarget;
+  readonly role: MatrixRole;
+}
+
+/** Whether a row speaks the PostgreSQL wire protocol, as a target or as a cluster. */
+export function isPostgresTarget(target: MatrixTarget): boolean {
+  return target.engine === MatrixEngine.PostgreSQL || target.engine === MatrixClusterEngine.AuroraPostgreSQL;
+}
+
+/**
+ * Every database one run deploys: the rows it measures, plus the MySQL-family instance those rows
+ * have to read from when the run named no MySQL-family row itself.
+ *
+ * A row the run named is a `target`; a row that only exists to be read from is a `source`, and the
+ * task is told the difference (it decides which of the suites' two server lists each row joins).
+ * Nothing here duplicates a row: the source is looked up in the table, so it carries the same
+ * pinned build, class, label and parameter family as the row the same name would deploy alone.
+ */
+export function runRows(targets: readonly MatrixTarget[]): MatrixRunRow[] {
+  const rows: MatrixRunRow[] = targets.map((target) => ({ target, role: 'target' as MatrixRole }));
+  if (!targets.some(isPostgresTarget) || targets.some((target) => !isPostgresTarget(target))) {
+    return rows;
+  }
+  const source = MATRIX_TARGETS.find((candidate) => candidate.id === POSTGRES_LEG_SOURCE);
+  if (source === undefined) {
+    throw new Error(`the PostgreSQL leg names "${POSTGRES_LEG_SOURCE}" as its source and the matrix has no such row`);
+  }
+  return [{ target: { ...source }, role: 'source' as MatrixRole }, ...rows];
+}
 
 /** Name the run's stack carries, and the cleanup job matches. */
 export const MATRIX_STACK_NAME = 'cloud-db-matrix';
@@ -137,7 +197,9 @@ export interface MatrixStackProps extends StackProps {
 
 export class MatrixStack extends Stack {
   readonly targets: readonly MatrixTarget[];
-  /** The databases of the run with their credentials, in target order; the runner reads these. */
+  /** The rows of the run: the targets it measures, and the source a PostgreSQL leg reads from. */
+  readonly rows: readonly MatrixRunRow[];
+  /** The databases of the run with their credentials and endpoints, in row order; the runner reads these. */
   readonly credentials: readonly MatrixDatabaseCredential[];
   /** The task the suites run on, or absent when the run asked for databases only. */
   readonly runner?: MatrixRunner;
@@ -148,6 +210,7 @@ export class MatrixStack extends Stack {
       throw new Error('a run with no targets bills nothing and tests nothing');
     }
     this.targets = props.targets;
+    this.rows = runRows(props.targets);
 
     const network = new MatrixNetwork(this, 'Network');
     // One parameter group per engine family, shared by every row of that family: the settings are the
@@ -155,16 +218,18 @@ export class MatrixStack extends Stack {
     const parameterGroups = new Map<string, MatrixParameterGroup>();
     const clusterParameterGroups = new Map<string, MatrixClusterParameterGroup>();
     const credentials: MatrixDatabaseCredential[] = [];
-    for (const target of props.targets) {
+    for (const { target, role } of this.rows) {
       const secret = new MatrixAdminSecret(this, `Admin-${target.id}`);
-      // Every row the run deploys is a row the suites have to reach, a cluster included, so the
-      // credential is taken before the shapes split: a cluster the task cannot reach is a row that
-      // bills without being tested.
-      credentials.push({
+      // Every row the run deploys is a row the suites have to reach, a cluster included, and a row
+      // that only feeds a leg still has to be connected to, so the credential is taken before the
+      // shapes split: a database the task cannot reach is a row that bills without being tested.
+      const credential = {
         id: target.id,
         engine: isAuroraTarget(target) ? clusterClientEngineFor(target.engine) : target.engine,
         secret,
-      });
+        flavor: target.flavor,
+        role,
+      };
       if (isAuroraTarget(target)) {
         const family = parameterFamilyOf(target);
         let group = clusterParameterGroups.get(family);
@@ -175,7 +240,7 @@ export class MatrixStack extends Stack {
           });
           clusterParameterGroups.set(family, group);
         }
-        new MatrixAuroraCluster(this, `Cluster-${target.id}`, {
+        const cluster = new MatrixAuroraCluster(this, `Cluster-${target.id}`, {
           vpc: network.vpc,
           subnetGroup: network.databaseSubnetGroup,
           securityGroup: network.databaseSecurityGroup,
@@ -185,6 +250,14 @@ export class MatrixStack extends Stack {
           secret,
           clusterParameterGroup: group,
           ...(target.readers === undefined ? {} : { readers: target.readers }),
+        });
+        // The writer's endpoint, never the reader's: a target is written to, and a read endpoint
+        // would let a leg pass against a node the run never promised to test. The port is the
+        // family's (`defaultDatabasePort`), which is the same rule the task's firewall opens: a port
+        // taken from the endpoint token would be a second source of truth for one number.
+        credentials.push({
+          ...credential,
+          host: cluster.cluster.clusterEndpoint.hostname,
         });
         continue;
       }
@@ -210,11 +283,13 @@ export class MatrixStack extends Stack {
       };
       // The failover rows and the plain rows differ by one thing — the standby — and by who pays for
       // it, so the choice is made here rather than two constructs guessing at it.
-      if (target.multiAz) {
-        new MatrixMultiAzInstance(this, `Db-${target.id}`, instanceProps);
-      } else {
-        new MatrixDbInstance(this, `Db-${target.id}`, instanceProps);
-      }
+      const instance = target.multiAz
+        ? new MatrixMultiAzInstance(this, `Db-${target.id}`, instanceProps).db.instance
+        : new MatrixDbInstance(this, `Db-${target.id}`, instanceProps).instance;
+      credentials.push({
+        ...credential,
+        host: instance.dbInstanceEndpointAddress,
+      });
     }
     this.credentials = credentials;
 

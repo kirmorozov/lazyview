@@ -804,7 +804,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
-            declared_unique: false,
+            declared_unique: Vec::new(),
             decl_pk: None,
         }
     }

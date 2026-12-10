@@ -204,11 +204,13 @@ test('the databases take the suite port from the task, and the task gets nothing
       assert.equal(rule[range], undefined, `a database reached by range is reached by whoever holds it: ${range}`);
     }
   }
-  // A postgres-only run must not leave 3306 open, and a mysql-only run must not leave 5432 open.
+  // A port is open for a family the run deploys and for nothing else. A PostgreSQL-only run opens
+  // 3306 as well, and has to: its leg reads from a MySQL database, so that database must be as
+  // reachable as the target. A MySQL-only run still opens no PostgreSQL port.
   const pgOnly = synth(['rds-pg-17']);
-  assert.deepEqual(ports(ofGroup(ingressRules(pgOnly), groupIds(pgOnly, /NetworkDatabaseSecurityGroup/)[0])), [defaultDatabasePort(POSTGRES)]);
+  assert.deepEqual(ports(ofGroup(ingressRules(pgOnly), groupIds(pgOnly, /NetworkDatabaseSecurityGroup/)[0])), [3306, 5432], 'a PostgreSQL run reaches its target and the source it reads from');
   const mysqlOnly = synth(['rds-mariadb-114']);
-  assert.deepEqual(ports(ofGroup(ingressRules(mysqlOnly), groupIds(mysqlOnly, /NetworkDatabaseSecurityGroup/)[0])), [defaultDatabasePort(MARIADB)]);
+  assert.deepEqual(ports(ofGroup(ingressRules(mysqlOnly), groupIds(mysqlOnly, /NetworkDatabaseSecurityGroup/)[0])), [defaultDatabasePort(MARIADB)], 'a MySQL-only run opens no PostgreSQL port');
 
   // Nothing reaches the task at all; it starts three conversations and receives none.
   assert.deepEqual(ofGroup(ingress, taskGroup), []);
@@ -359,7 +361,13 @@ test('a runner refuses a configuration that would make a run unrepeatable or unr
   const network = new MatrixNetwork(stack, 'OtherNetwork');
   const bucket = new MatrixArtifactBucket(stack, 'OtherBucket');
   const secret = new MatrixAdminSecret(stack, 'OtherSecret');
-  const base = { network, bucket, runId: RUN_ID, imageUri: IMAGE, databases: [{ id: 'rds-mysql-84', engine: MYSQL, secret }] };
+  const base = {
+    network,
+    bucket,
+    runId: RUN_ID,
+    imageUri: IMAGE,
+    databases: [{ id: 'rds-mysql-84', engine: MYSQL, secret, flavor: 'mysql84', role: 'source' as const, host: 'source.example' }],
+  };
 
   assert.throws(() => new MatrixRunner(stack, 'Latest', { ...base, imageUri: IMAGE.replace(/:[\w.-]+$/, ':latest') }), /must be a build, not :latest/);
   assert.throws(() => new MatrixRunner(stack, 'NoTag', { ...base, imageUri: IMAGE.replace(/:[\w.-]+$/, '') }), /pinned ECR build/);
@@ -369,7 +377,7 @@ test('a runner refuses a configuration that would make a run unrepeatable or unr
   assert.throws(() => new MatrixRunner(stack, 'Idle', { ...base, databases: [] }), /no databases to test/);
   assert.throws(() => new MatrixRunner(stack, 'OddRun', { ...base, runId: 'not a run id' }), /cannot be used in a log stream name/);
   assert.throws(
-    () => new MatrixRunner(stack, 'Collide', { ...base, databases: [...base.databases, { id: 'rds_mysql_84', engine: MYSQL, secret }] }),
+    () => new MatrixRunner(stack, 'Collide', { ...base, databases: [...base.databases, { id: 'rds_mysql_84', engine: MYSQL, secret, flavor: 'mysql80', role: 'source' as const, host: 'other.example' }] }),
     /name the same credential variable/,
   );
   assert.throws(() => new MatrixArtifactBucket(stack, 'Stays', { objectLifetime: Duration.days(4) }), /object lifetime must be between/);

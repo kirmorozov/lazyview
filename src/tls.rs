@@ -100,7 +100,12 @@ fn take_param(p: &str) -> Param {
 
 /// The rustls `ClientConfig` with the `ring` provider named explicitly (one provider, D11):
 /// the webpki roots by default, the DSN's `sslrootcert` file when given.
-pub(crate) fn client_config(rootcert: Option<&str>) -> Result<rustls::ClientConfig> {
+///
+/// `pub` (and re-exported from `target::postgres`, the module that is public in the service shape)
+/// so the integration harness opens a PostgreSQL connection with the SAME trust rules the engine
+/// does: a managed PostgreSQL runs `rds.force_ssl=1`, so a second, looser definition of "trusted"
+/// somewhere else would decide a managed row by which caller happened to connect first.
+pub fn client_config(rootcert: Option<&str>) -> Result<rustls::ClientConfig> {
     use rustls::pki_types::CertificateDer;
     let mut roots = rustls::RootCertStore::empty();
     match rootcert {

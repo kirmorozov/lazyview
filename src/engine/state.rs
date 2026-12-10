@@ -697,7 +697,10 @@ impl Engine {
         // change the run before may have left on one target and not another is applied to all of
         // them, or held for a target behind as keys resolved on every target. From here the
         // targets a refresh writes hold the same rows again, and one of them answers for all.
-        if self.replay_until.as_ref().is_some_and(|u| pos >= *u) {
+        // The mark is this server's binlog end. An adopted cursor's position is another server's
+        // (`foreign_start`), so it cannot pass the mark, and comparing the two would close the
+        // window at random (#576).
+        if !self.foreign_start && self.replay_until.as_ref().is_some_and(|u| pos >= *u) {
             self.replay_until = None;
             self.replay_unread.clear();
             debug!(position = %pos, "replay window closed: the targets of every view hold the same rows again");
@@ -944,6 +947,23 @@ impl Engine {
             // the boundary (ruling 6).
             self.persisted = saved;
             self.persisted_at = pos.clone();
+            // #576: the row now holds a position in this server's own coordinates, so this
+            // server's identity can join it (`identity_owed`). It goes second, never first:
+            // between the two statements the row still names the server that wrote the adopted
+            // cursor, and a start reads such a row as an adoption again, which the set answers.
+            if !self.foreign_start {
+                if let Some(identity) = self.identity_owed.take() {
+                    let instance = &self.cfg.instance_id;
+                    let stored = self
+                        .meta
+                        .run(async |c| meta::save_identity(c, instance, &identity).await)
+                        .await;
+                    if let Err(err) = stored {
+                        self.identity_owed = Some(identity);
+                        return Err(err);
+                    }
+                }
+            }
         }
         // A refused rewrite publishes **nothing**. The first version of this branch sent the
         // fixed-size `binlog_file`/`binlog_pos` half at the position the run had merely *read*, so the
