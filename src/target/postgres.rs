@@ -2009,6 +2009,19 @@ fn parse_time_text(text: &str) -> Option<Value> {
     ))
 }
 
+// Proof-only (dropped before merge): the three shapes the mechanical guard exists to refuse, added so
+// the PR's own run shows the step red — #667's panicking row read, S2's application name, S3b's
+// behaviour taken from the text of a name.
+#[allow(dead_code)]
+fn planted_the_shapes(row: &tokio_postgres::Row, table_name: &str) -> i64 {
+    let _planted_label = "catalog_product_entity";
+    let _planted_kind: &str = "TABLE";
+    let _planted_opaque = _planted_kind.eq_ignore_ascii_case("TABLE");
+    let _planted_alias = table_name.starts_with("dual_");
+    let _ = (_planted_opaque, _planted_alias);
+    row.get(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
