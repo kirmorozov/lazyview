@@ -36,7 +36,11 @@ name: ci
 #                             soak, and no pull request does either, ci:full included
 #                             (scripts/ci-cells.sh rule 6): the smoke and the two advisory cluster legs
 #                             are soak.yml's jobs since #327, and a branch proves them with
-#                             `gh workflow run soak.yml --ref <branch> -f long_soak=true`.
+#                             `gh workflow run nightly.yml --ref <branch> -f long_soak=true`, the wrapper
+#                             forwarding that box to soak.yml (`gh workflow run soak.yml --ref <branch>`
+#                             is the same run direct, but GitHub lets a workflow file be dispatched by
+#                             name only once it is on the default branch, so the wrapper is the way for a
+#                             branch that predates soak.yml's first merge).
 #   push (main, v*)        -> the comprehensive set (the nightly adds the soak, from soak.yml):
 #                             every supported flavor in the group cells with the slow tier included, the
 #                             chaos binary on EVERY flavor (one cell each), multi-server, every PostgreSQL
@@ -148,7 +152,9 @@ name: ci
 # passing for real); `soak-smoke` (30 minutes, mysql84 + mariadb1011), the two advisory cluster legs
 # and `report` live in soak.yml, the graph nightly.yml calls on the schedule — no pull request runs
 # them, not ci:full and not a diff of tests/soak.rs or tests/common/soak* (scripts/ci-cells.sh rule
-# 6), and a branch with no pull request proves them with `gh workflow run soak.yml --ref <branch>`.
+# 6), and a branch with no pull request proves them through the wrapper:
+# `gh workflow run nightly.yml --ref <branch> -f long_soak=true`, whose box the `soak` job forwards to
+# soak.yml's input of the same name (dispatching soak.yml by name needs it on the default branch first).
 # A run of this file never includes them, and the schedule never calls this file at all (#327): a push
 # to main has already run the full set on this very commit (#236), and the nightly adds only what that
 # push does not run, which is the soak graph and nothing else. The
@@ -196,8 +202,8 @@ on:
   workflow_dispatch:
     inputs:
       # There is no `long_soak` box here any more (#327): the 30-minute soak and the two advisory
-      # cluster legs moved to soak.yml, the graph nightly.yml calls, where the same box lives
-      # (`gh workflow run soak.yml --ref <branch> -f long_soak=true`).
+      # cluster legs moved to soak.yml, the graph nightly.yml calls, where the same box lives — reached
+      # as `gh workflow run nightly.yml --ref <branch> -f long_soak=true`, which forwards it to soak.yml.
       # `selected=true` runs the PATH-SELECTED set of the pull request named by `pr_number` on the
       # branch head -- the set a ready pull request runs -- instead of the comprehensive set, and never
       # the 30-minute soak (scripts/ci-cells.sh rule 6). It is `ci:selected`'s dispatch: ci-selected-label.yml
@@ -373,7 +379,7 @@ jobs:
             # `units` may name soak30 (the map routes the soak's own files there) while no check of this
             # run is the 30-minute smoke: say so, so nobody waits for a job a pull request never gets.
             if grep -q '^soak30=false$' <<<"$want" && grep -E '^units=' <<<"$want" | grep -q soak30; then
-              echo "\`soak30=false\`: the 30-minute soak is no check of this file at all — it is soak.yml's \`soak-smoke\`, which the nightly runs and a branch proves with \`gh workflow run soak.yml --ref <branch>\` (#327, scripts/ci-cells.sh rule 6). The bounded 5-minute soak is the pull request's."
+              echo "\`soak30=false\`: the 30-minute soak is no check of this file at all — it is soak.yml's \`soak-smoke\`, which the nightly runs and a branch proves with \`gh workflow run nightly.yml --ref <branch> -f long_soak=true\` (#327, scripts/ci-cells.sh rule 6). The bounded 5-minute soak is the pull request's."
             fi
             if [ -n "$files" ]; then
               echo '<details><summary>how each changed path routes (scripts/ci-cells.sh)</summary>'; echo; echo '```'

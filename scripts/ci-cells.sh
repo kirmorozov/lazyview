@@ -62,7 +62,8 @@
 # (.github/workflows/ci.yml) runs the 30-minute soak any more: #327 moved `soak-smoke` and the two
 # advisory cluster legs to .github/workflows/soak.yml, the graph nightly.yml calls on the schedule, so
 # `soak30` is false for every event of ci.yml and a branch proves the smoke with
-# `gh workflow run soak.yml --ref <branch>`. No pull request runs soak30, not ci:full and not a diff of
+# `gh workflow run nightly.yml --ref <branch> -f long_soak=true` (the wrapper forwards that box to
+# soak.yml, whose own dispatch needs the file on the default branch). No pull request runs soak30, not ci:full and not a diff of
 # the soak's own files (that is what main's `soak-smoke` if said before this map, and rule 6 of the
 # self-test keeps it). #449's first ready run 46774329279 broke this: a CI-only diff
 # selects `full`, `full` read as "soak30 too", and the 30-minute soak's own 3600s cap turned the PR red.
@@ -629,7 +630,7 @@ scope() {
     pull_request)
       # soak30 stays false for EVERY pull request: ci:full, ci:selected, an unknown path and a diff of
       # the soak's own files included. The 30-minute smoke is soak.yml's nightly job; a branch proves it
-      # with `gh workflow run soak.yml --ref <branch>`. ci.yml's old `soak-smoke` if never named
+      # through nightly.yml's `long_soak` box. ci.yml's old `soak-smoke` if never named
       # pull_request, so a PR that ran it was this map
       # inventing a check main does not have -- and that check's own 3600s cap turned #449's first
       # ready run 46774329279 red on a diff of CI files only. self_test rule 6 keeps it false.
@@ -655,7 +656,7 @@ scope() {
       # how the lander proves a head as a draft (ci-selected-label.yml dispatches it), so marking the PR
       # ready is covered and costs ~1-2 min. A plain manual dispatch (no `selected`) is the full set of
       # THIS file: a branch with no pull request proves the 30-minute smoke and the two advisory cluster
-      # legs with `gh workflow run soak.yml --ref <branch>` (#327), not from here.
+      # legs through nightly.yml's `long_soak` box (#327), not from here.
       if [ "${SELECTED:-false}" = true ]; then
         selected=true; files=$(cat)
         if [ -z "$files" ]; then
@@ -710,7 +711,7 @@ explain() {
   echo "- pull_request, ready: base + the units its paths select (the map below); an unknown path selects full."
   echo "- pull_request labelled ci:full: the full set, WITHOUT the 30-minute soak (no pull request runs it: rule 6 of the self-test)."
   echo "- pull_request labelled ci:selected: the PATH-SELECTED required set (a ready pull request's set) on the DRAFT, WITHOUT the 30-minute soak — the lander's way to prove the head before readying so ready reuses it."
-  echo "- workflow_dispatch: the full set of ci.yml, WITHOUT the 30-minute soak (#327): a branch proves the smoke and the two advisory cluster legs with \`gh workflow run soak.yml --ref <branch>\` (that file's own \`long_soak\` box runs the legs). With the \`selected\` input (ci-selected-label.yml): the PR's path-selected set on the branch head, no soak — the draft proof."
+  echo "- workflow_dispatch: the full set of ci.yml, WITHOUT the 30-minute soak (#327): a branch proves the smoke and the two advisory cluster legs with \`gh workflow run nightly.yml --ref <branch> -f long_soak=true\` (the wrapper forwards that box to soak.yml, whose own \`long_soak\` box runs the legs once the file is on the default branch). With the \`selected\` input (ci-selected-label.yml): the PR's path-selected set on the branch head, no soak — the draft proof."
   echo "- push to main or v*: the full set, without the soak."
   echo "- schedule (nightly.yml on main): NOT this file at all. nightly.yml calls .github/workflows/soak.yml — its \`soak-smoke\` (the 30-minute smoke on $SOAK_FLAVORS) plus the two advisory cluster legs (#327: the nightly used to call ci.yml, which forced its token ceiling to grant the publish scopes ci.yml's image/release jobs ask for)."
   echo
@@ -1254,15 +1255,28 @@ src/totally_new_module.rs                 | full                                
   bu=$(select_units tests/bench_throughput.rs)
   case " $bu " in *" full "*|*" groups "*|*" lts "*) ;; *) err "tests/bench_throughput.rs selects [$bu], which runs no integration cell: the nightly report is advisory, and the pull request's correctness gate for this suite is the cell that runs it for real";; esac
   # one rustc per measurement: nightly.yml's own pins are ci.yml's (the scale job drifted to 1.100.0
-  # beside ci.yml's 1.100.1 once, and a report measured by another compiler is not comparable).
+  # beside ci.yml's 1.100.1 once, and a report measured by another compiler is not comparable). soak.yml
+  # is read too since #327: its `soak-smoke` builds the engine the 30-minute smoke runs against, so a
+  # drift there would mean the nightly's soak was proven by a compiler CI does not ship.
   local ci_tc nl_tc
   ci_tc=$(grep -m1 -E '^  RUST_TOOLCHAIN:' "$CI_YML" | sed -E 's/.*"([^"]+)".*/\1/')
   [ -n "$ci_tc" ] || err "ci.yml pins no env RUST_TOOLCHAIN: rule 11 cannot say what the nightly should build with"
   while read -r nl_tc; do
     [ -z "$nl_tc" ] && continue
     [ "$nl_tc" = "$ci_tc" ] \
-      || err "$nl builds the nightly reports with rust $nl_tc while ci.yml pins $ci_tc: the same measurement made by two compilers"
-  done < <(grep -oE 'RUST_TOOLCHAIN: "[^"]+"' "$nl" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/')
+      || err "$nl and $SOAK_YML build the nightly with rust $nl_tc while ci.yml pins $ci_tc: the same measurement made by two compilers"
+  done < <(grep -hoE 'RUST_TOOLCHAIN: "[^"]+"' "$nl" "$SOAK_YML" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' | sort -u)
+  # The wrapper is the entry point that proves the nightly's jobs from a branch: GitHub lets
+  # `gh workflow run` reach a workflow file by name only once that file exists on the DEFAULT branch, so
+  # before soak.yml's first merge the call below is the only way to its two advisory legs. A dropped
+  # `with:` (or a dropped input) makes nightly.yml's `long_soak` box ask for the legs and silently get
+  # the smoke only, which is the one coverage the split could lose without anything else noticing.
+  local soak_call
+  soak_call=$(awk '/^  soak:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl")
+  grep -qF -- 'long_soak: ${{ inputs.long_soak }}' <<<"$soak_call" \
+    || err "$nl's soak job does not forward 'long_soak: \${{ inputs.long_soak }}' to $SOAK_YML: the manual box would ask for the two advisory cluster legs and get none, and a branch would have no way to prove them (#327)"
+  grep -qE '^      long_soak:$' <<<"$on_block" \
+    || err "$nl declares no long_soak workflow_dispatch input: $SOAK_YML's box would have nothing to forward, and the legs would be unreachable from a branch"
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }

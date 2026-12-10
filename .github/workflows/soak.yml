@@ -20,8 +20,10 @@ name: soak
 # The bounded 5-minute soak (`soak-pr`) stays in ci.yml: it is a pull request's check, gated by
 # `scope`, and it is the only soak a pull request ever runs (scripts/ci-cells.sh rule 6).
 #
-# A branch proves the 30-minute smoke and the two advisory legs with a manual run of THIS workflow
-# (`gh workflow run soak.yml --ref <branch>`, the box for the legs): a pull request never runs them,
+# A branch proves the 30-minute smoke and the two advisory legs with a manual run: `gh workflow run
+# nightly.yml --ref <branch> -f long_soak=true`, whose box the wrapper forwards to this file's input of
+# the same name — or the same dispatch of THIS file once it is on the default branch, because GitHub
+# resolves a workflow file for `workflow_dispatch` by name only there. A pull request never runs them,
 # not `ci:full` and not a diff of the soak's own files, so a branch with no pull request proves them
 # here before merge — this used to be a plain `gh workflow run ci.yml`, which no longer carries them.
 # The long soak (tests/soak.rs `soak_long`) is not a CI job here either: GitHub Actions have time

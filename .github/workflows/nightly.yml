@@ -9,8 +9,9 @@ name: nightly
 #   gr84-mp       the advisory GR multi-primary leg (annotates, never blocks)
 #   galera114-rsu the advisory Galera RSU/IST churn leg (annotates, never blocks)
 #   report        a failed nightly opens or updates the one open issue labelled `nightly`
-# Those jobs live in soak.yml (they run on the schedule and on a manual run of soak.yml, which is
-# how a branch proves them before merge: no pull request runs the 30-minute soak, not ci:full and
+# Those jobs live in soak.yml (they run on the schedule and on a manual run — of THIS wrapper, which is
+# how a branch proves them before merge: its `long_soak` box below forwards to soak.yml's input of the
+# same name; no pull request runs the 30-minute soak, not ci:full and
 # not a diff of the soak's own files (scripts/ci-cells.sh rule 6)); this wrapper owns the schedule and
 # the two advisory reports below and calls soak.yml for everything else. #327 moved the call off ci.yml: a called reusable workflow's graph is
 # checked against the caller's permission ceiling at startup (an `if`-skipped job counts), and the
@@ -51,6 +52,10 @@ on:
         default: false
       throughput_only:
         description: "Run only the nightly throughput table (release build, per shape, one LTS MySQL + one MariaDB LTS + the PostgreSQL target leg, advisory): how a branch proves that check without running the soak graph"
+        type: boolean
+        default: false
+      long_soak:
+        description: "In the called soak graph, also run the two advisory cluster legs (gr84 multi-primary, Galera RSU churn): the box that used to sit on ci.yml, forwarded to soak.yml's input of the same name"
         type: boolean
         default: false
 
@@ -308,6 +313,14 @@ jobs:
     # schedule they are absent (null != true).
     if: ${{ inputs.scale_only != true && inputs.throughput_only != true }}
     uses: ./.github/workflows/soak.yml
+    with:
+      # Forwarded, not defaulted. The schedule needs no box: inside a called reusable workflow
+      # `github.event_name` is the CALLER's trigger, so on the schedule the two advisory legs match their
+      # `schedule` arm and run. This input is for the manual run that wants to reproduce the schedule
+      # exactly — and for a branch, whose only way to the legs runs through this wrapper: GitHub only lets
+      # `gh workflow run soak.yml` reach a workflow file it has seen on the DEFAULT branch, so before this
+      # file's first merge the wrapper is the entry point that proves the legs (#327).
+      long_soak: ${{ inputs.long_soak }}
     permissions:
       contents: read     # every job here checks the repo out (persist-credentials: false)
       # soak.yml's `report` opens or updates the one open issue labelled `nightly` after a failed

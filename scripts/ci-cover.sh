@@ -63,7 +63,8 @@
 #     cluster legs are jobs of .github/workflows/soak.yml, the graph nightly.yml calls, so a manual run's
 #     proof set is exactly the comprehensive set of this file and a completed successful pull request run
 #     of the head can cover a manual run (the same all-or-nothing rule as every other tier). A branch
-#     proves the smoke and the legs with `gh workflow run soak.yml --ref <branch>`, and no pull request
+#     proves the smoke and the legs with `gh workflow run nightly.yml --ref <branch> -f long_soak=true`
+#     (the wrapper forwards that box to soak.yml), and no pull request
 #     can ever run them (scripts/ci-cells.sh rule 6).
 #   * a push to main or v* and the nightly (schedule / workflow_call) never short-circuit: they are the
 #     proof of main, and they run their set every time. No workflow calls ci.yml since #327 (the nightly
