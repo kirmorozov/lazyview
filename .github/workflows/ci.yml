@@ -1269,6 +1269,27 @@ jobs:
         # and the check names --required prints are ci.yml's. No cargo, no servers; the test-level
         # half (every listed test has a job) runs in build-tests, which has the binaries.
         run: scripts/ci-cells.sh --self-test
+      - name: named-flakes check (#374)
+        # CI trusts names it never proves: the entries of tests/*-known-red.txt, the
+        # `grep -q "^test <name> ... ok$"` gates and the LAZYVIEW_TEST_STRICT values of this
+        # workflow, and the script paths its comments and docs tell a reader to run. A name that
+        # matches nothing is not a red, it is an excuse nobody reads. A stale known-red line excuses
+        # whatever the renamed test now is, and scripts/chaos-gate.sh only notices it once the step
+        # that reads the file has RUN: a name that never existed is invisible when the suite fails
+        # before the gate or the job is filtered out. A strict prefix that covers no test is the
+        # switch lost silently -- the step believes it refuses a SKIP it can never refuse. And #368
+        # is the third shape: three tracked comments sent every reader to `tmp/lvs-suite.sh`, a host
+        # scratch script no clone has. This step proves all of it at lint time, from the checkout
+        # alone: every known-red entry is a #[test] of the suite its file names, every name this
+        # workflow asserts on exists in the binary the same step runs (the binary is read from that
+        # step's own ci-run-binaries.sh / cargo test line, so a name cannot hide behind another
+        # cell's suite), every strict prefix covers a test or the label a scenario prints on skip,
+        # and every scripts/ and tests/*.txt path CI names is a file. The gate checks its own eyes
+        # the same way it checks CI: --self-test runs the fixtures, so a fabricated name must fail
+        # and a real one must pass. No cargo, no servers.
+        run: |
+          scripts/named-flakes-check.sh --self-test
+          scripts/named-flakes-check.sh
       - name: one proof per commit self-test
         # scripts/ci-cover.sh decides whether a run runs AT ALL: a completed successful run of this
         # workflow on the same head sha that already proved this run's checks short-circuits it (the
@@ -2223,6 +2244,49 @@ jobs:
         # this step's filters now sits where the m3/m1 prose already lives -- outside the script.)
         # (The prose lives here, not in the script: a run: block that contains ${{ }} is parsed as
         # one GitHub expression, capped at 21000 characters.)
+        # (The C3 + D1 paragraph below moved out of the run: script, the way #482 moved the filter
+        #  prose: a run: block that contains ${{ }} is parsed as ONE GitHub expression and has a
+        #  length cap, and this file's shard-d script had reached it -- the two pgsrc_items legs of
+        #  tests/pgsrc_items.rs needed the room their table entries take. Comments only moved.)
+        # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
+        # Both are tests of this shard whose own source skips a leg the server cannot serve, so
+        # they print SKIP and the guard below would refuse the cell:
+        #   ddl_generated_and_invisible_columns_mid_table (C3, lv-super ack msg_5131fdd5110c)
+        #     the STORED part needs generated columns in the row image; MariaDB >= 11.4 leaves them
+        #     out of WRITE_ROWS -> issue #7. Its gate: tests/ddl.rs:157-163 images_carry_stored()
+        #     = !is_mariadb() || server_version < (11,4), used at :186-192.
+        #   lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid (D1)
+        #     the scenario grows a GTID set and asks the server to resume by it; a server that
+        #     assigns no GTIDs answers the injector's SET @@SESSION.GTID_NEXT with ERROR 1781, so
+        #     the leg cannot run (tests/lifecycle.rs:1982-1991, `if !maria { gtid_mode != ON ->
+        #     skip }`; CI pins mysql80 and percona84 without --gtid-mode=ON).
+        # How each is filtered follows the owner rule lv-super quoted in its defect-4 ruling (max
+        # coverage: no filter may take a test away from a flavor that can pass it):
+        #   ddl: the binary is taken OUT of the group-wide invocation and run ONCE PER FLAVOR below
+        #     (lv_shard_d_ddl), so the --skip can name the exact flavors that cannot serve the test
+        #     and nothing else. Every flavor of the group that decodes generated columns in its row
+        #     image runs the whole ddl suite for real in this cell; a MariaDB >= 11.4 is the only
+        #     flavor that loses that one test, and its line says so and lists the flavors that run
+        #     it. That is also the proof: the loop asserts the unfiltered flavor's log holds
+        #     `... ok` for the test and the filtered flavor's log holds `N filtered out` >= 1, so
+        #     the filter cannot outlive the test and cannot widen by accident.
+        #   lifecycle: no per-flavor loop, because the filtered set is already exact -- the only
+        #     group where a flavor can be gtid_mode=OFF is the mysql group, and there the OFF
+        #     flavors (mysql80, percona84) are exactly the ones that cannot pass the leg, while the
+        #     group's other four and every MariaDB flavor take the test (its own source exempts
+        #     MariaDB, tests/lifecycle.rs:1982 `if !maria`). A group-wide --skip therefore removes
+        #     it only where it cannot pass; the proof loop after the gate (lv_shard_d_proof) still
+        #     re-runs it --exact against each flavor that can pass, so the read is in this cell.
+        # Both lists are decided from the server itself -- VERSION() and @@GLOBAL.gtid_mode, the two
+        # predicates the tests themselves use -- so a flavor that starts or stops behaving that way
+        # moves between the lists by itself, and filter and proof live in one place, so neither goes
+        # missing alone.
+        # STILL TRUE after the ruling, and said plainly: while the ddl filter is applied to a
+        # MariaDB >= 11.4 flavor, that flavor runs NONE of the test -- a libtest --skip is
+        # all-or-nothing, while the test's own skip prints SKIP and CONTINUES (tests/common/mod.rs
+        # :959-965), so its INVISIBLE and reorder legs would have run there. The ruling chose the
+        # narrowed filter over changing that line, so on >= 11.4 those two legs are a coverage gap;
+        # issue #7 owns the server behaviour. tests/ is untouched by this PR.
         run: |
           export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
           # ddl and indexes are not in shard d's catch-all (scripts/ci-cells.sh SHARDS `own`): ddl runs
@@ -2242,45 +2306,10 @@ jobs:
             || { echo "::error::scripts/ci-cells.sh named no suite for shard ${{ matrix.run }} or no --skip list"; exit 1; }
           set +o pipefail
           mkdir -p "$LV_TEST_LOGS"
-          # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
-          # Both are tests of this shard whose own source skips a leg the server cannot serve, so
-          # they print SKIP and the guard below would refuse the cell:
-          #   ddl_generated_and_invisible_columns_mid_table (C3, lv-super ack msg_5131fdd5110c)
-          #     the STORED part needs generated columns in the row image; MariaDB >= 11.4 leaves them
-          #     out of WRITE_ROWS -> issue #7. Its gate: tests/ddl.rs:157-163 images_carry_stored()
-          #     = !is_mariadb() || server_version < (11,4), used at :186-192.
-          #   lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid (D1)
-          #     the scenario grows a GTID set and asks the server to resume by it; a server that
-          #     assigns no GTIDs answers the injector's SET @@SESSION.GTID_NEXT with ERROR 1781, so
-          #     the leg cannot run (tests/lifecycle.rs:1982-1991, `if !maria { gtid_mode != ON ->
-          #     skip }`; CI pins mysql80 and percona84 without --gtid-mode=ON).
-          # How each is filtered follows the owner rule lv-super quoted in its defect-4 ruling (max
-          # coverage: no filter may take a test away from a flavor that can pass it):
-          #   ddl: the binary is taken OUT of the group-wide invocation and run ONCE PER FLAVOR below
-          #     (lv_shard_d_ddl), so the --skip can name the exact flavors that cannot serve the test
-          #     and nothing else. Every flavor of the group that decodes generated columns in its row
-          #     image runs the whole ddl suite for real in this cell; a MariaDB >= 11.4 is the only
-          #     flavor that loses that one test, and its line says so and lists the flavors that run
-          #     it. That is also the proof: the loop asserts the unfiltered flavor's log holds
-          #     `... ok` for the test and the filtered flavor's log holds `N filtered out` >= 1, so
-          #     the filter cannot outlive the test and cannot widen by accident.
-          #   lifecycle: no per-flavor loop, because the filtered set is already exact -- the only
-          #     group where a flavor can be gtid_mode=OFF is the mysql group, and there the OFF
-          #     flavors (mysql80, percona84) are exactly the ones that cannot pass the leg, while the
-          #     group's other four and every MariaDB flavor take the test (its own source exempts
-          #     MariaDB, tests/lifecycle.rs:1982 `if !maria`). A group-wide --skip therefore removes
-          #     it only where it cannot pass; the proof loop after the gate (lv_shard_d_proof) still
-          #     re-runs it --exact against each flavor that can pass, so the read is in this cell.
-          # Both lists are decided from the server itself -- VERSION() and @@GLOBAL.gtid_mode, the two
-          # predicates the tests themselves use -- so a flavor that starts or stops behaving that way
-          # moves between the lists by itself, and filter and proof live in one place, so neither goes
-          # missing alone.
-          # STILL TRUE after the ruling, and said plainly: while the ddl filter is applied to a
-          # MariaDB >= 11.4 flavor, that flavor runs NONE of the test -- a libtest --skip is
-          # all-or-nothing, while the test's own skip prints SKIP and CONTINUES (tests/common/mod.rs
-          # :959-965), so its INVISIBLE and reorder legs would have run there. The ruling chose the
-          # narrowed filter over changing that line, so on >= 11.4 those two legs are a coverage gap;
-          # issue #7 owns the server behaviour. tests/ is untouched by this PR.
+          # (C3 + D1: why each of shard D's two server-decided SKIPs is filtered this way, and
+          #  where each is proved, is the paragraph above this step's run: -- #482's rule that
+          #  prose stays out of the block, because an interpolation in it makes the whole block
+          #  one GitHub expression with a length cap.)
           LV_DDL_SKIP_FILTER=""; lv_ddl_run=""; lv_ddl_skip=""
           LV_LIFECYCLE_FILTER=""; lv_lc_run=""; lv_lc_skip=""
           if [ "${{ matrix.run }}" = d ]; then
@@ -2401,6 +2430,12 @@ jobs:
           #                                            the same gate; a cell has no PostgreSQL
           #                                            SOURCE to create a slot on, so each would only
           #                                            print a SKIP (S2c, #57)
+          #   pgsrc_items_streams_whole_transactions..-> runs for real: integration-pgsrc, the step
+          #   _with_descriptions_and_acks                  "items + descriptions + ack (pg17 + pg18
+          #                                            + pg19, blocking)": that binary, --exact on
+          #                                            this test, the same gate; a cell has no
+          #                                            PostgreSQL SOURCE to describe a relation from
+          #                                            or to ack a slot on (S2g, #57)
           #   pgsrc_preflight_probes_pass_and_refuse -> runs for real: integration-pgsrc, the step
           #                                            "connect preflight (pg17 + pg18 + pg19,
           #                                            blocking)": that binary, --exact on this test,
@@ -3938,21 +3973,24 @@ jobs:
           for s in $SERVICES; do
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
-      # (1) The PG-as-source code landed so far (phase 1 + S2c + S2e): the parse profile (S4b), the
+      # (1) The PG-as-source code landed so far (phase 1 + S2c + S2e + S2g): the parse profile (S4b), the
       # pg_catalog row mapping (#210), the source floor (16 refused with the owner's text, 17
       # accepted), the slot lifecycle's rules that are pure code (S2c: the name from
       # LAZYVIEW_INSTANCE_ID, the LSN text a Cursor holds, the flush point a keepalive may carry,
-      # and the statement lazyview sends to make a slot failover-ready), and the connect preflight's
+      # and the statement lazyview sends to make a slot failover-ready), the connect preflight's
       # refusals as words (S2e: the identity gate with the ALTER it prints, the two server gates with
       # the restart they cost, the publication gate with the CREATE/ALTER a DBA pastes, the two flags
       # the probes are the only home of, and the shape of the five statements themselves — each a
       # read, each naming every catalog object as pg_catalog's, and the covered-table probe resolving
-      # WHICH relation a published row describes by namespace and name together, not by name alone).
+      # WHICH relation a published row describes by namespace and name together, not by name alone),
+      # and S2g's item mapping (pgsrc::stream::tests::): the events that become items, what each
+      # carries, the row's bytes handed over unmoved, and what is refused instead of passed on -- the
+      # contract the live "items + descriptions + ack" step below exercises on a real slot.
       # wal_level is the one refusal proven here and not live: no CI source server can run anything
       # but wal_level=logical without a restart the harness must never take (the step (7) comment and
       # the PR body say which, and the live leg asserts what its own server answers).
       # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
-      - name: postgres source code (parse profile + pg_catalog + source floor + slot + preflight)
+      - name: postgres source code (parse profile + pg_catalog + source floor + slot + preflight + items)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -3981,6 +4019,18 @@ jobs:
             pgsrc::preflight::tests::caps_truncate_follows_the_publication \
             pgsrc::preflight::tests::caps_are_set_once_at_connect \
             pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
+            pgsrc::preflight::tests::no_probe_row_read_can_panic \
+            pgsrc::preflight::tests::a_null_answer_is_a_finding_and_never_a_panic \
+            pgsrc::tests::the_loader_reads_every_row_without_panicking \
+            pgsrc::tests::the_loader_refuses_the_shape_its_relkind_read_found \
+            pgsrc::tests::a_key_part_without_its_position_is_refused_and_a_nameless_one_is_keyed_out \
+            pgsrc::tests::a_pgsrc_row_is_never_read_with_get \
+            pgsrc::stream::tests::a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_order \
+            pgsrc::stream::tests::a_commit_that_arrived_without_its_begin_is_refused_rather_than_rendering_a_cursor \
+            pgsrc::stream::tests::a_row_hands_over_the_records_own_bytes_without_copying_or_parsing_them \
+            pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
+            pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
+            pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
             2>&1 | tee "$LV_TEST_LOGS/pg-source-tests.log"
           for t in dialect::postgres::tests::parse_profile_is_the_postgresql_one \
                    dialect::postgres::tests::pg_only_constructs_are_refused \
@@ -4001,7 +4051,19 @@ jobs:
                    pgsrc::preflight::tests::preflight_needs_logical_wal \
                    pgsrc::preflight::tests::caps_truncate_follows_the_publication \
                    pgsrc::preflight::tests::caps_are_set_once_at_connect \
-                   pgsrc::preflight::tests::probes_name_the_catalog_and_read_only; do
+                   pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
+                   pgsrc::preflight::tests::no_probe_row_read_can_panic \
+                   pgsrc::preflight::tests::a_null_answer_is_a_finding_and_never_a_panic \
+                   pgsrc::tests::the_loader_reads_every_row_without_panicking \
+                   pgsrc::tests::the_loader_refuses_the_shape_its_relkind_read_found \
+                   pgsrc::tests::a_key_part_without_its_position_is_refused_and_a_nameless_one_is_keyed_out \
+                   pgsrc::tests::a_pgsrc_row_is_never_read_with_get \
+                   pgsrc::stream::tests::a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_order \
+                   pgsrc::stream::tests::a_commit_that_arrived_without_its_begin_is_refused_rather_than_rendering_a_cursor \
+                   pgsrc::stream::tests::a_row_hands_over_the_records_own_bytes_without_copying_or_parsing_them \
+                   pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
+                   pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
+                   pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item; do
             grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pg-source-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
       # (2) The phase-3 logical-replication smoke on the live pin, per source major: the three
@@ -4195,6 +4257,28 @@ jobs:
           slot pg17 35433
           slot pg18 35434
           slot pg19 35437
+      # (6b) The S2g item stream (tests/pgsrc_items.rs), same three pins, same gate. This is the
+      # layer above the transport: a row's relation OID resolving against pg_catalog through the
+      # ordinary session beside the walsender (a walsender answers no catalog query, so this is the
+      # proof the two-session design works), the catalog's own column list coming back for the
+      # relation a row named, the commit's cursor text being the number the slot then reports as
+      # confirmed_flush_lsn after the ack, a TRUNCATE arriving as an item of its own in a transaction
+      # of its own, and an idle session heard as Heartbeats on a wal_sender_timeout=1s session.
+      # REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip cannot be green.
+      - name: items + descriptions + ack (pg17 + pg18 + pg19, blocking)
+        run: |
+          items() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/items-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_items -- --color never --exact \
+                pgsrc_items_streams_whole_transactions_with_descriptions_and_acks 2>&1 | tee "$log"
+            grep -q "^test pgsrc_items_streams_whole_transactions_with_descriptions_and_acks \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_items_streams_whole_transactions_with_descriptions_and_acks did not run and pass"; exit 1; }
+          }
+          items pg17 35433
+          items pg18 35434
+          items pg19 35437
       # (7) The S2e connect preflight (tests/pgsrc_preflight.rs), same three pins, same
       # require-by-name gate. The module's five probes are catalog SQL, and until this step only the
       # lib tests proved their WORDS; this runs the probes themselves against the live server, so the
@@ -4234,8 +4318,7 @@ jobs:
           }
           preflight pg17 35433
           preflight pg18 35434
-          preflight pg19 35437
-      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
+          preflight pg19 35437      # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
       - name: skip guard (no SKIP, no ignored tests)

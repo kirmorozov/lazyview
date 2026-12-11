@@ -12,8 +12,8 @@
 //! the five probes.
 
 use super::catalog::{
-    attribute_row, catalog_types, columns_from_pg_rows, fk_row, foreign_keys_from_rows, key_parts,
-    plain_table_or_refusal, view_refusal, AttributeRow, FkRow, KeyPartRow,
+    attribute_row, catalog_types, columns_from_pg_rows, fk_row, foreign_keys_from_rows,
+    key_part_rows, plain_table_or_refusal, view_refusal, AttributeRow, FkRow, KeyPartRow,
 };
 use super::row::reads_through;
 use crate::catalog::{ColKind, FkAction};
@@ -372,38 +372,74 @@ fn views_are_refused_naming_replica_identity() {
 }
 
 /// The rule lv-super set for this family on 2026-12-09 (after two `tokio_postgres` panics in #667:
-/// no read of a source row may panic), for the loader half of it. Mechanical, because the property
-/// is about every read `catalog.rs` has now and will have later: it names neither `Row::get` nor
-/// `Row::try_get` and takes every column through `pgsrc::row`, the crate's one `try_get`. The counts
-/// are the loader's nullability map — the columns its `LEFT JOIN`s can leave `NULL` are read as
-/// `Option` and the rest are not — so a read that changes which helper it uses, the change that puts
-/// a panic back on the path a `Relation` message takes, fails here. The five probes' counterpart is
-/// `no_probe_row_read_can_panic`, in `preflight.rs`.
+/// no read of a source row may panic), for the loader half of it — the half
+/// [`a_pgsrc_row_is_never_read_with_get`] states as "no `.get(`", which this test sharpens into the
+/// map of WHICH read is nullable. Mechanical, because the property is about every read `catalog.rs`
+/// has now and will have later: it names no row read outside [`super::catalog::col`], the loader's
+/// one reader. The counts are the loader's nullability map — the columns its `LEFT JOIN`s can leave
+/// `NULL` are read as `Option` and the rest are not — so a read that drops its `Option`, the change
+/// that puts a panic back on the path a `Relation` message takes, fails here. The five probes'
+/// counterpart is `no_probe_row_read_can_panic`, in `preflight.rs`.
 #[test]
 fn the_loader_reads_every_row_without_panicking() {
     let source = include_str!("catalog.rs");
-    for forbidden in [".get(", "try_get"] {
+    // The panic-free half, line by line, as `a_pgsrc_row_is_never_read_with_get` states it, plus the
+    // one read that is allowed: `col`'s `try_get`, and exactly one of them.
+    let mut try_gets = Vec::new();
+    for (n, line) in source.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or(line);
         assert!(
-            !source.contains(forbidden),
-            "the loader reads a row through `{forbidden}` instead of through `pgsrc::row`"
+            !code.contains(".get("),
+            "catalog.rs:{} reads a row with `.get(`, which panics on a type or NULL this loader did \
+             not declare: {line}",
+            n + 1,
         );
+        if code.contains("try_get") {
+            try_gets.push(n + 1);
+        }
     }
-    let used = |reader: &str, helper: &str| reads_through(source, reader, helper);
+    assert_eq!(
+        try_gets.len(),
+        1,
+        "`col` is the loader's one reader, so exactly one line may name `try_get`: {try_gets:?}"
+    );
+
+    let used = |reader: &str, needle: &str| reads_through(source, reader, needle);
+    // Every column goes through `col`, and the nullability is spelled in the call: `col::<Option<…>>`
+    // is a column a `LEFT JOIN` (or a missing row) can answer `NULL` for, plain `col` a column that
+    // cannot. Those spellings are the map, so the change that puts a panic back on the path a
+    // `Relation` message takes — one of the four below read without its `Option` — fails here.
+    //
+    // The existence read: `pg_class.relkind`, the loader's first `Option` — its `None` is the missing
+    // table — and the statement has no non-null column to read beside it.
+    assert_eq!(
+        used("load_table_pg", "col"),
+        0,
+        "the existence read is all `Option`"
+    );
+    assert_eq!(
+        used("load_table_pg", "col::<Option<"),
+        1,
+        "and it is spelled as the `Option` it is"
+    );
     // The columns: `attname`, the `format_type` text and the two `"char"` flags cast to text, the
     // `attnotnull` bool, and the generated column's expression — the one `pg_attrdef` `LEFT JOIN`
     // leaves `NULL`.
-    assert_eq!(used("read_attributes", "text_at"), 4, "COLUMNS_SQL");
-    assert_eq!(used("read_attributes", "flag_at"), 1, "COLUMNS_SQL");
-    assert_eq!(used("read_attributes", "opt_text_at"), 1, "COLUMNS_SQL");
+    assert_eq!(used("read_attributes", "col"), 5, "COLUMNS_SQL");
+    assert_eq!(used("read_attributes", "col::<Option<"), 1, "COLUMNS_SQL");
     // The key parts: the ordinal is `WITH ORDINALITY` under a `LEFT JOIN LATERAL` and the column name
-    // is `pg_attribute`'s `LEFT JOIN`, so both are read as `Option` and the reader drops (or names)
-    // what it cannot key with.
-    assert_eq!(used("load_keys", "text_at"), 2, "KEYS_SQL");
-    assert_eq!(used("load_keys", "opt_text_at"), 1, "KEYS_SQL");
-    assert_eq!(used("load_keys", "opt_int8_at"), 1, "KEYS_SQL");
+    // is `pg_attribute`'s `LEFT JOIN`, so both are read as `Option` and [`super::catalog::key_part_rows`]
+    // is what each one costs.
+    assert_eq!(used("load_keys", "col"), 2, "KEYS_SQL");
+    assert_eq!(used("load_keys", "col::<Option<"), 2, "KEYS_SQL");
     // The foreign keys: seven columns, every one of them reached through a `JOIN` that drops the row
-    // rather than null-fills it.
-    assert_eq!(used("load_foreign_keys", "text_at"), 7, "FK_SQL");
+    // rather than null-fills it — so no `Option` among them, and a `NULL` there is an error.
+    assert_eq!(used("load_foreign_keys", "col"), 7, "FK_SQL");
+    assert_eq!(
+        used("load_foreign_keys", "col::<Option<"),
+        0,
+        "FK_SQL: every join drops the row"
+    );
 
     // And the one-byte `"char"` columns this loader reads as text — each carries its cast, because
     // `"char"` is `i8` to `tokio_postgres` and `String` would be the wrong Rust type for it.
@@ -461,19 +497,20 @@ fn the_loader_refuses_the_shape_its_relkind_read_found() {
 }
 
 /// The two nullable reads of the key parts, off captured rows: a part the `LEFT JOIN LATERAL … WITH
-/// ORDINALITY` gave no position to is dropped rather than read as one (the `NULL` as an `i64` is the
-/// panic lv-super's rule of 2026-12-09 keeps off the `Relation` path), and a part the `pg_attribute`
-/// join left nameless keeps its `None` and is `keys_from`'s decision — its unique index goes, its
-/// primary key is refused.
+/// ORDINALITY` gave no position to is the all-NULL row of an empty `indkey` (#689's reading: an index
+/// with no key columns is a shape this loader does not serve), so it is refused by the index's name —
+/// an `Err`, where reading the `NULL` as an `i64` would panic the session that reads a `Relation`
+/// message. A part the `pg_attribute` join left nameless keeps its `None` and is `keys_from`'s
+/// decision: its unique index goes, its primary key is refused.
 #[test]
-fn a_key_part_without_its_position_is_dropped_and_a_nameless_one_is_named() {
+fn a_key_part_without_its_position_is_refused_and_a_nameless_one_is_keyed_out() {
     let columns = columns_from_pg_rows(vec![
         attr("id", "integer", true),
         attr("name", "text", false),
     ]);
 
-    // The positioned parts survive in the order the statement ordered them; the one without a
-    // position is not a part of any key.
+    // The positioned parts survive in the order the statement ordered them, and the ordinal becomes
+    // the part's position.
     let rows: Vec<KeyPartRow> = vec![
         ("PRIMARY".into(), Some(1), Some("id".into()), "NO".into()),
         (
@@ -482,19 +519,8 @@ fn a_key_part_without_its_position_is_dropped_and_a_nameless_one_is_named() {
             Some("name".into()),
             "YES".into(),
         ),
-        (
-            "items_name_key".into(),
-            None,
-            Some("name".into()),
-            "YES".into(),
-        ),
     ];
-    let parts = key_parts(&rows);
-    assert_eq!(
-        parts.len(),
-        2,
-        "the part with no position is no part of a key: {parts:?}"
-    );
+    let parts = key_part_rows(&rows).unwrap();
     assert_eq!(
         parts
             .iter()
@@ -504,7 +530,7 @@ fn a_key_part_without_its_position_is_dropped_and_a_nameless_one_is_named() {
             ("PRIMARY", 1, Some("id")),
             ("items_name_key", 1, Some("name"))
         ],
-        "the ordinal becomes the part's position"
+        "{parts:?}"
     );
     // The nullable `name` is not a key of its own, so `keys_from` answers the primary key alone.
     let (pk, unique) = keys_from("items", &parts, &columns).unwrap();
@@ -514,17 +540,29 @@ fn a_key_part_without_its_position_is_dropped_and_a_nameless_one_is_named() {
         "a nullable column is no unique key: {unique:?}"
     );
 
+    // The `NULL` ordinal: refused, and named, and not a panic.
+    let error = key_part_rows(&[(
+        "items_name_key".into(),
+        None,
+        Some("name".into()),
+        "NO".into(),
+    )])
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("items_name_key"), "{error}");
+    assert!(error.contains("no ordinal"), "{error}");
+
     // The other `LEFT JOIN`: a part with no column name reaches `keys_from` as `None`, which is where
     // it is answered — refused on a primary key, by the name the catalog did not give.
-    let functional: Vec<KeyPartRow> = vec![("PRIMARY".into(), Some(1), None, "NO".into())];
-    let error = keys_from("items", &key_parts(&functional), &columns)
+    let functional = key_part_rows(&[("PRIMARY".into(), Some(1), None, "NO".into())]).unwrap();
+    let error = keys_from("items", &functional, &columns)
         .unwrap_err()
         .to_string();
     assert!(error.contains("unusable PRIMARY"), "{error}");
     assert!(error.contains("(functional)"), "{error}");
     let dropped = keys_from(
         "items",
-        &key_parts(&[("items_name_key".into(), Some(1), None, "NO".into())]),
+        &key_part_rows(&[("items_name_key".into(), Some(1), None, "NO".into())]).unwrap(),
         &columns,
     )
     .unwrap();
@@ -532,4 +570,36 @@ fn a_key_part_without_its_position_is_dropped_and_a_nameless_one_is_named() {
         dropped.0.is_empty() && dropped.1.is_empty(),
         "an index whose part has no name is no key: {dropped:?}"
     );
+}
+/// lv-super's rule for the PostgreSQL source, as a check rather than as a review comment: a
+/// server row is read with `try_get` on the column's real type and nullability, never with
+/// `Row::get` — `get` **panics** on a value whose type it does not match and on a NULL the caller
+/// did not declare. That is not a style preference here: these reads run where a panic has no
+/// listener. `Slot::current` is on the way to streaming, and the catalog loader runs on the
+/// `Relation` message, mid-session, so a panic is a dead replication session with an operator
+/// facing a log line instead of an error.
+///
+/// So the two files that read catalog rows carry no `.get(` at all: the reads are
+/// [`super::catalog::col`], which names the column and what is expected of it, and the four named
+/// reads in [`super::slot::Slot::current`] and `Slot::create`. A future lookup that is not a row
+/// read (a `HashMap::get` of a cache, say) is the one thing that would trip this legitimately, and
+/// it belongs somewhere the rule does not speak about rows — this file's audit is of row reads, and
+/// the message says so.
+#[test]
+fn a_pgsrc_row_is_never_read_with_get() {
+    for (name, src) in [
+        ("src/pgsrc/catalog.rs", include_str!("catalog.rs")),
+        ("src/pgsrc/slot.rs", include_str!("slot.rs")),
+    ] {
+        for (n, line) in src.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or(line);
+            assert!(
+                !code.contains(".get("),
+                "{name}:{} reads a row with `.get(`, which panics on a type or NULL this loader \
+                 did not declare — read it with `try_get` on the column's real type and \
+                 nullability: {line}",
+                n + 1,
+            );
+        }
+    }
 }

@@ -1,10 +1,17 @@
-//! The one way this family takes a value out of a `tokio_postgres` row (issue #57).
+//! The way the connect-time probes take a value out of a `tokio_postgres` row (issue #57).
 //!
 //! Every read is `Row::try_get`, so the three things `Row::get` panics on are an `Err` the caller
 //! returns instead: a column whose type the requested Rust type does not accept, a SQL `NULL` read
 //! into a non-`Option` type, and an index the statement does not return. A panic in the code that
 //! reads a customer's source is a crash where a refusal belongs — lv-super's rule for the PostgreSQL
 //! source (2026-12-09), after two `tokio_postgres` panics in #667.
+//!
+//! The rule has three readers and this is one of them: [`crate::pgsrc::preflight`]'s five probes take
+//! every column through the helpers below, the catalog loader's is [`crate::pgsrc::catalog::col`],
+//! and [`crate::pgsrc::slot`]'s four reads name their column at the call. What keeps the rule from
+//! rotting one read at a time is the tests, not this doc: `no_probe_row_read_can_panic`,
+//! `the_loader_reads_every_row_without_panicking` and `a_pgsrc_row_is_never_read_with_get` each scan
+//! their module's source for a read that is not one of these.
 //!
 //! WHICH Rust type is exact for which column is what the helpers below encode, and each call names
 //! the column the statement spelled, because the error has to say which probe met which server
