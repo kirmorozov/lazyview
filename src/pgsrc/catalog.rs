@@ -32,7 +32,13 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
     schema: &str,
     name: &str,
 ) -> Result<TableInfo> {
-    // `pg_class`/`pg_namespace`: the table must exist, and what it is decides the refusal.
+    // `pg_class`/`pg_namespace`: the table must exist, and what it is decides the refusal. The cast
+    // to `text` is what makes `String` the exact Rust type for `relkind` (the column itself is the
+    // one-byte `"char"`, which `tokio_postgres` maps to `i8`), and it is read as an `Option` because
+    // two answers mean the same nothing here: no `pg_class` row at all, and a row whose kind the
+    // server did not print. Anything else is an `Err`, never a panic — and what each answer means is
+    // [`plain_table_or_refusal`]'s, the same shape rule `preflight::table_refusals` holds for the
+    // probes, so the loader's refusals have a test that needs no server.
     let relkind = client
         .query_opt(
             "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -40,26 +46,21 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
             &[&schema, &name],
         )
         .await?;
-    // The `Option` here is the *row*: no row is the table not being there, which is what the bail
-    // below says. The column itself is `relkind::text`, NOT NULL, so a NULL in it is the read
-    // failing, not an answer.
-    let relkind: Option<String> = match relkind {
-        Some(r) => Some(col(&r, 0, "pg_class.relkind::text: \"char\", NOT NULL")?),
+    let relkind = match relkind {
+        Some(r) => col::<Option<String>>(
+            &r,
+            0,
+            "pg_class.relkind::text: \"char\" cast to text, NOT NULL",
+        )?,
         None => None,
     };
-    let Some(kind) = relkind else {
-        bail!("table `{schema}.{name}` does not exist on the PostgreSQL source");
-    };
+    let kind = plain_table_or_refusal(schema, name, relkind.as_deref())?;
     // A view is refused as a source table, with the message naming `REPLICA IDENTITY` (the
-    // statement the base tables actually need, D2 #6: never degrade silently).
+    // statement the base tables actually need, D2 #6: never degrade silently). `is_view` is the
+    // `pg_views` read, the second opinion for the one kind `plain_table_or_refusal` lets through
+    // precisely so it can be asked; every other shape streams no rows of its own and is refused.
     if kind == "v" || is_view(client, schema, name).await? {
         return Err(view_refusal(schema, name));
-    }
-    if kind != "r" {
-        bail!(
-            "`{schema}.{name}` (relkind `{kind}`) is not a plain table: a logical replication \
-             slot streams rows of plain tables only"
-        );
     }
     let columns = columns_from_pg_rows(read_attributes(client, schema, name).await?);
     let (pk, unique_keys) = load_keys(client, schema, name, &columns).await?;
@@ -84,6 +85,29 @@ pub(crate) fn view_refusal(schema: &str, name: &str) -> anyhow::Error {
          WAL of its own). Stream its base tables instead, each one carrying ALTER TABLE … \
          REPLICA IDENTITY FULL"
     )
+}
+
+/// What the loader's `relkind` read answers, as the three decisions it carries (lv-super's rule of
+/// 2026-12-09: a `NULL` from a source row is an answer, never a panic — and an answer is testable
+/// where a read is not). `None` is the missing table, `r` is what a source is, and `v` survives this
+/// so the `pg_views` read can have the last word and the view's own [`view_refusal`] can be given;
+/// every other kind — partitioned root, foreign table, materialized view — is refused by name.
+/// `preflight::table_refusals` holds the same shape rule for the five probes.
+pub(crate) fn plain_table_or_refusal<'a>(
+    schema: &str,
+    name: &str,
+    relkind: Option<&'a str>,
+) -> Result<&'a str> {
+    let Some(kind) = relkind else {
+        bail!("table `{schema}.{name}` does not exist on the PostgreSQL source");
+    };
+    if kind != "r" && kind != "v" {
+        bail!(
+            "`{schema}.{name}` (relkind `{kind}`) is not a plain table: a logical replication \
+             slot streams rows of plain tables only"
+        );
+    }
+    Ok(kind)
 }
 
 async fn is_view<C: GenericClient>(client: &C, schema: &str, name: &str) -> Result<bool> {
@@ -177,7 +201,7 @@ async fn read_attributes<C: GenericClient>(
             )?,
             // The one Option of this statement, and the SQL makes it so: the CASE is NULL for
             // every ordinary column, so absence *is* the answer here.
-            col(
+            col::<Option<&str>>(
                 r,
                 5,
                 "pg_get_expr(adbin, adrelid) for a generated column only: text, NULL for the rest",
@@ -213,38 +237,16 @@ pub(crate) fn columns_from_pg_rows(rows: Vec<AttributeRow>) -> Vec<Column> {
         .collect()
 }
 
-/// The `SourceCaps` the public `Column` constructor takes until S2e picks the real PostgreSQL
-/// answers at connect. None of them reads a source capability today except the JSON param
-/// spelling, and the PostgreSQL rendering of every param belongs to the dialect (A5). The six
-/// flags of #57 are stated here as placeholders too — they reach a `Column` and nothing reads
-/// them from one — with the answers issue #57 and the lead decisions record for this family, so
-/// the PR that connects a real PostgreSQL source confirms or corrects them at connect.
+/// The `SourceCaps` the public `Column` constructor takes: this family's answers, from the one home
+/// they have — the connect preflight of PR S2e, which is what reads the two of them the server
+/// answers and what set `generated_in_image` to its real `false` (lv-super 2026-12-03: pgoutput
+/// published no generated column before 18, and after 18 only `STORED` ones on request, so an image
+/// carries none). None of them reads a source capability today except the JSON param spelling, and
+/// the PostgreSQL rendering of every param belongs to the dialect (A5). The six flags of #57 reach a
+/// `Column` and nothing reads them from one; the reader holds the probed copy
+/// [`preflight::preflight`] returns.
 fn pg_caps() -> SourceCaps {
-    SourceCaps {
-        fresh_snapshot: false,
-        json_cast: false,
-        sql_generation_expressions: false,
-        // A PostgreSQL slot loses WAL past its retain window, so a lost resume point is an
-        // expected event here; `Config::on_missing_binlog` decides what it costs (unlike the
-        // placeholders above, this one reads from the source on the fail path).
-        cursor_purgeable: true,
-        // PostgreSQL has no MySQL-family GTIDs; nothing here resumes by a GTID set.
-        gtid: false,
-        // The table is refused at connect unless its `REPLICA IDENTITY` logs the whole old row.
-        old_image: true,
-        // A cascade runs on the server and its child rows are logged as rows of their own, so
-        // no parent preload is needed (issue #57).
-        cascades_logged: true,
-        // A `TRUNCATE` arrives as a message of the stream, never as a statement.
-        truncate_logged: true,
-        // Logical decoding sends no DDL: the per-flush catalog re-check is what notices.
-        ddl_in_stream: false,
-        // No two-phase in v1 (lead decision D2.9): the slot is created without `two_phase`.
-        two_phase: false,
-        // A STORED generated column is an ordinary column of the tuple; PostgreSQL has no
-        // virtual ones, so an image carries every generated column the catalog names.
-        generated_in_image: true,
-    }
+    crate::pgsrc::preflight::pg_caps()
 }
 
 /// The inverse of [`crate::target::postgres::pg_type`]: for each PostgreSQL type text
@@ -311,6 +313,48 @@ const KEYS_SQL: &str = "SELECT CASE WHEN i.indisprimary THEN 'PRIMARY' ELSE ic.r
    WHERE n.nspname::text = $1 AND tc.relname::text = $2 \
    ORDER BY 1, k.ord";
 
+/// One captured row of [`KEYS_SQL`]: (index name or `PRIMARY`, the `ORDINALITY` over
+/// `pg_index.indkey`, `pg_attribute.attname`, the `NO`/`YES` for `attnotnull`). The two `Option`s
+/// are the statement's two `LEFT JOIN`s, so the reader hands them over as they arrived and
+/// [`key_part_rows`] decides what each one costs — which is the half of this reader a test can reach
+/// without a server.
+pub(crate) type KeyPartRow = (String, Option<i64>, Option<String>, String);
+
+/// Turns captured [`KeyPartRow`]s into the shape `keys_from` reads, answering the two `NULL`s the
+/// statement can produce (lv-super's rule of 2026-12-09: a `NULL` off a source row is a decision,
+/// never a panic — the `NULL` read as an `i64` is exactly what takes a replication session down):
+///
+/// * **no position** — `LEFT JOIN LATERAL unnest(i.indkey) WITH ORDINALITY ON true` answers ONE
+///   all-NULL row for an empty vector, so a part with no ordinal is the catalog shape #689 named: an
+///   index with no key columns, which no PostgreSQL index has. It is refused, loudly and by the
+///   index's name, rather than streamed with a key the table does not have; the refusal is `Err`,
+///   not a panic.
+/// * **no column name** — `LEFT JOIN pg_attribute` finds no row for attnum 0 (an expression index's
+///   part) or for a column dropped since the index was built. That part keeps its `None` and is
+///   `keys_from`'s to answer: its unique index goes, its primary key is refused by the name the
+///   catalog did not give.
+pub(crate) fn key_part_rows(
+    rows: &[KeyPartRow],
+) -> Result<Vec<(String, u64, Option<String>, Option<u64>, String)>> {
+    rows.iter()
+        .map(|(index, ord, column, not_null)| {
+            let Some(ord) = ord else {
+                bail!(
+                    "the keys query returned a key part of `{index}` with no ordinal: an index \
+                     with no key columns, which no PostgreSQL index has"
+                );
+            };
+            Ok((
+                index.clone(),
+                *ord as u64,
+                column.clone(),
+                None,
+                not_null.clone(),
+            ))
+        })
+        .collect()
+}
+
 async fn load_keys<C: GenericClient>(
     client: &C,
     schema: &str,
@@ -318,35 +362,22 @@ async fn load_keys<C: GenericClient>(
     columns: &[Column],
 ) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
     let rows = client.query(KEYS_SQL, &[&schema, &name]).await?;
-    let mut key_rows: Vec<(String, u64, Option<String>, Option<u64>, String)> =
-        Vec::with_capacity(rows.len());
+    // Four reads, each naming the column the statement spelled; both `Option`s are spelled as
+    // `Option` in the call, because the type the column answers with is the whole audit.
+    let mut read: Vec<KeyPartRow> = Vec::with_capacity(rows.len());
     for r in &rows {
-        // `ord` is the Option this statement can produce: `LEFT JOIN LATERAL unnest(...) WITH
-        // ORDINALITY ON true` yields one all-NULL row when the array is empty. No PostgreSQL index
-        // has zero key parts, so that row is a shape this loader does not serve — reading it as an
-        // Option ends it in the error below instead of in a panic, and `keys_from` stays the place
-        // that decides what an unusable key part costs.
-        let Some(ord) = col::<Option<i64>>(
-            r,
-            1,
-            "unnest(i.indkey) WITH ORDINALITY: bigint, NULL only for an index with no key parts",
-        )?
-        else {
-            bail!(
-                "the keys query returned a key part with no ordinal for `{schema}.{name}`: an                  index with no key columns, which no PostgreSQL index has"
-            );
-        };
-        key_rows.push((
+        read.push((
             col(r, 0, "'PRIMARY' or pg_class.relname::text: text, NOT NULL")?,
-            ord as u64,
-            // The statement's other Option: `LEFT JOIN pg_attribute` finds no row for attnum 0,
-            // which is how an expression index part arrives.
-            col(
+            col::<Option<i64>>(
+                r,
+                1,
+                "unnest(i.indkey) WITH ORDINALITY: bigint, NULL only for an index with no key parts",
+            )?,
+            col::<Option<String>>(
                 r,
                 2,
                 "pg_attribute.attname over a LEFT JOIN: name, NULL for an expression part",
             )?,
-            None,
             col(
                 r,
                 3,
@@ -354,6 +385,7 @@ async fn load_keys<C: GenericClient>(
             )?,
         ));
     }
+    let key_rows = key_part_rows(&read).map_err(|why| anyhow!("`{schema}.{name}`: {why}"))?;
     keys_from(name, &key_rows, columns)
 }
 
@@ -484,4 +516,480 @@ fn fk_action(code: &str) -> FkAction {
         "d" => "SET DEFAULT",
         _ => "RESTRICT",
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The SQL audit (task_e8ea84d243ab, 2026-12-10/11): live legs for the `pg_catalog` reads of this
+// module. The unit tests above feed fixtures; these run every statement of the module against a
+// real server, so a statement that is syntactically broken for one supported major cannot hide
+// until a handler is wired. That is exactly what this audit found: KEYS_SQL joined
+// `pg_constraint` on con.indrelid / con.indexrelid, columns pg_constraint does not have, so
+// EVERY call died with a 42703 on every major. S2g part 2 (#689, landed 2026-12-10) fixed the
+// join to con.conrelid / con.conindid, and the legs below now run the fixed statement — including
+// `load_table_pg` end to end on a plain table, the path that was unexecutable while KEYS_SQL was
+// broken and the reason the first shape of this audit could only prove the arms that bail before
+// `load_keys`.
+//
+// They reach the private functions directly (a child module of this file) because the statements
+// they prove are private, exactly like the TLS legs of `src/target/postgres/connect.rs`; the
+// columns probe, the relkind refusals, the keys probe and the FK probe each get their own leg,
+// so a red names the statement, not the loader.
+//
+// Gated on the servers the CI `integration-pgsrc` job starts (pg17/pg18/pg19), exactly like the
+// TLS legs of `src/target/postgres/connect.rs`: `LAZYVIEW_TEST_PG_DSNS` names them, an unset
+// list skips quietly (the plain `cargo test --lib` cell has no server) unless
+// `LAZYVIEW_TEST_REQUIRE_PG=1` makes the missing server a panic (`crate::livetest`).
+// ---------------------------------------------------------------------------------------------
+#[cfg(all(test, feature = "service"))]
+mod live {
+    use super::*;
+    use crate::catalog::FkAction;
+    use crate::livetest::{servers, Db};
+
+    /// The DDL of every leg of this module, in schema `{s}`: one table with every
+    /// `pg_attribute` shape the probe reads (NOT NULL, a typed varchar, a generated STORED
+    /// column, an IDENTITY column and a dropped column that must stay invisible), a view, a
+    /// materialized view and a sequence for the relkind arms, a parent/child pair for the FK
+    /// probe — one cascading single-column FK, one cascading composite FK, one NO ACTION FK
+    /// (the loader drops it) — and the keys fixtures: `key_src` with a PRIMARY, one usable
+    /// composite UNIQUE (both columns NOT NULL), a nullable UNIQUE the loader must drop and a
+    /// constraint-less UNIQUE INDEX the `pg_constraint` join must never admit, and `key_any`
+    /// with no key at all.
+    fn ddl(schema: &str) -> Vec<String> {
+        let s = quote(schema);
+        vec![
+            format!("CREATE TABLE {s}.attr_src ( \
+                       id integer PRIMARY KEY, \
+                       label character varying(12) NOT NULL, \
+                       note text, \
+                       gone integer, \
+                       gen integer GENERATED ALWAYS AS (id * 2) STORED, \
+                       ser integer GENERATED BY DEFAULT AS IDENTITY)"),
+            format!("ALTER TABLE {s}.attr_src DROP COLUMN gone"),
+            format!("CREATE VIEW {s}.attr_view AS SELECT id, label FROM {s}.attr_src"),
+            format!("CREATE MATERIALIZED VIEW {s}.attr_mv AS SELECT id FROM {s}.attr_src"),
+            format!("CREATE SEQUENCE {s}.attr_seq"),
+            format!("CREATE TABLE {s}.fk_parent (id integer PRIMARY KEY, a integer, b integer, UNIQUE (a, b))"),
+            format!("CREATE TABLE {s}.fk_child ( \
+                       id integer PRIMARY KEY, \
+                       pid integer REFERENCES {s}.fk_parent (id) ON DELETE CASCADE ON UPDATE SET NULL, \
+                       pa integer, \
+                       pb integer, \
+                       plain integer REFERENCES {s}.fk_parent (id), \
+                       CONSTRAINT fk_comp FOREIGN KEY (pa, pb) REFERENCES {s}.fk_parent (a, b) ON DELETE CASCADE)"),
+            // The keys fixtures. `key_src_nu` reaches `keys_from` as a row too (KEYS_SQL joins
+            // pg_constraint on contype IN ('p','u')) and must be DROPPED there, not errored: a
+            // nullable unique column admits several NULL rows. `key_src_expr` is its counter-
+            // piece: a UNIQUE INDEX carries no pg_constraint row at all, so the join must keep
+            // it OUT of the answer (the shape the KEYS_SQL comment documents: unique, but no
+            // key). The column-list ALTERs are separate statements because the expression index
+            // needs CREATE UNIQUE INDEX, which CREATE/ALTER TABLE constraint syntax does not
+            // accept (a live server answers it with a syntax error).
+            format!("CREATE TABLE {s}.key_src ( \
+                       id integer PRIMARY KEY, \
+                       u1 integer NOT NULL, \
+                       u2 integer NOT NULL, \
+                       nullable_u integer)"),
+            format!("ALTER TABLE {s}.key_src ADD CONSTRAINT key_src_u12 UNIQUE (u1, u2)"),
+            format!("ALTER TABLE {s}.key_src ADD CONSTRAINT key_src_nu UNIQUE (nullable_u)"),
+            format!("CREATE UNIQUE INDEX key_src_expr ON {s}.key_src ((u1 + u2))"),
+            format!("CREATE TABLE {s}.key_any (x integer)"),
+        ]
+    }
+
+    fn quote(id: &str) -> String {
+        format!("\"{id}\"")
+    }
+
+    #[tokio::test]
+    async fn columns_probe_reads_a_live_table() {
+        let Some(servers) = servers("pgsrc::catalog::live::columns_probe_reads_a_live_table")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "cat_col").await.unwrap();
+            db.exec(&ddl(&db.schema)).await.unwrap();
+            let s = db.schema.clone();
+            let client = &db.client;
+            let rows = read_attributes(client, &s, "attr_src").await.unwrap();
+            // Teardown first (the pgsrc convention: a red leaves nothing behind), then assert.
+            db.cleanup().await;
+            let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+            assert_eq!(
+                names,
+                ["id", "label", "note", "gen", "ser"],
+                "{}: the probe must return the visible columns in attnum order, the dropped \
+                 `gone` one left out",
+                server.flavor
+            );
+            let types: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+            assert_eq!(
+                types,
+                [
+                    "integer",
+                    "character varying(12)",
+                    "text",
+                    "integer",
+                    "integer"
+                ],
+                "{}: format_type of every column",
+                server.flavor
+            );
+            // (not_null, identity, generated, expression) per column, exactly as `pg_attribute`
+            // reports them: the flags `columns_from_pg_rows` maps to `Column`.
+            let flags: Vec<(bool, &str, &str)> = rows
+                .iter()
+                .map(|r| (r.2, r.3.as_str(), r.4.as_str()))
+                .collect();
+            assert_eq!(
+                flags,
+                [
+                    (true, "", ""),
+                    (true, "", ""),
+                    (false, "", ""),
+                    (false, "", "s"),
+                    // The identity column reads NOT NULL: PostgreSQL implies it for `GENERATED
+                    // … AS IDENTITY`, which the DDL never said — the live read, not the fixture.
+                    (true, "d", "")
+                ],
+                "{}: attnotnull, attidentity and attgenerated",
+                server.flavor
+            );
+            let expr = rows[3].5.as_deref().unwrap_or_default();
+            assert!(
+                expr.contains("id") && expr.contains('*') && expr.contains('2'),
+                "{}: the generated column's pg_get_expr must name its expression, got `{expr}`",
+                server.flavor
+            );
+            assert!(
+                rows[..3].iter().all(|r| r.5.is_none()),
+                "no expression for a stored column"
+            );
+            // The mapping runs on the live rows too: the fixture test above cannot notice a
+            // server spelling `format_type` differently than the fixtures do.
+            let columns = columns_from_pg_rows(rows);
+            assert_eq!(columns.len(), 5);
+            assert_eq!(columns[1].data_type, "varchar");
+            assert!(
+                columns[3].generated.is_some(),
+                "the STORED column maps as generated"
+            );
+            assert!(columns[4].generated.is_none(), "IDENTITY is not generated");
+        }
+    }
+
+    #[tokio::test]
+    async fn load_table_pg_refuses_view_matview_sequence_and_nothing() {
+        let Some(servers) = servers(
+            "pgsrc::catalog::live::load_table_pg_refuses_view_matview_sequence_and_nothing",
+        ) else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "cat_ref").await.unwrap();
+            db.exec(&ddl(&db.schema)).await.unwrap();
+            let s = db.schema.clone();
+            let client = &db.client;
+            // Every refusal runs end to end: each returns before `load_keys`, so this leg owns
+            // the arms that bail early and the keys leg owns the KEYS_SQL path below them.
+            let missing = load_table_pg(client, &s, "no_such_table")
+                .await
+                .unwrap_err();
+            let view = load_table_pg(client, &s, "attr_view").await.unwrap_err();
+            let matview = load_table_pg(client, &s, "attr_mv").await.unwrap_err();
+            let seq = load_table_pg(client, &s, "attr_seq").await.unwrap_err();
+            // `pg_views` really answers (the arm `load_table_pg` consults besides relkind):
+            let is_view_table = is_view(client, &s, "attr_src").await.unwrap();
+            let is_view_view = is_view(client, &s, "attr_view").await.unwrap();
+            db.cleanup().await;
+            let f = &server.flavor;
+            assert!(
+                missing.to_string().contains("does not exist"),
+                "{f}: {missing}"
+            );
+            let view = view.to_string();
+            assert!(
+                view.contains("is a view") && view.contains("REPLICA IDENTITY"),
+                "{f}: {view}"
+            );
+            let matview = matview.to_string();
+            // A materialized view is not streamable either, but it is not in `pg_views` (a
+            // plain view is): the relkind arm answers, with the kind named.
+            assert!(
+                matview.contains("not a plain table") && matview.contains('m'),
+                "{f}: {matview}"
+            );
+            let seq = seq.to_string();
+            assert!(
+                seq.contains("not a plain table") && seq.contains('S'),
+                "{f}: {seq}"
+            );
+            assert!(!is_view_table, "{f}: a table is not in pg_views");
+            assert!(is_view_view, "{f}: a plain view is in pg_views");
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_keys_probe_reads_a_live_pair() {
+        let Some(servers) = servers("pgsrc::catalog::live::foreign_keys_probe_reads_a_live_pair")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "cat_fk").await.unwrap();
+            db.exec(&ddl(&db.schema)).await.unwrap();
+            let s = db.schema.clone();
+            let client = &db.client;
+            let attrs = read_attributes(client, &s, "fk_child").await.unwrap();
+            let columns = columns_from_pg_rows(attrs);
+            let cascades = load_foreign_keys(client, &s, "fk_child", &columns)
+                .await
+                .unwrap();
+            // CA1: a child column the loader's `columns` do not have is a loud error naming it —
+            // proven on the live rows by handing the function only its first column, which no
+            // cascading FK names (the live answer showed the cascades sit on the later ones).
+            let broken = load_foreign_keys(client, &s, "fk_child", &columns[..1])
+                .await
+                .unwrap_err();
+            db.cleanup().await;
+            let f = &server.flavor;
+            // Two cascades: the NO ACTION `fk_child_plain_fkey` is dropped (both actions are
+            // the restrict the loader skips), the other two stay, grouped by constraint.
+            assert_eq!(
+                cascades.len(),
+                2,
+                "{f}: only cascading actions cascade, got {cascades:?}"
+            );
+            let single = &cascades[0];
+            assert_eq!(
+                single.parent,
+                (s.clone(), "fk_parent".to_string()),
+                "{f}: parent"
+            );
+            assert_eq!(single.child_cols, vec![1], "{f}: `pid` is child column 1");
+            assert_eq!(single.parent_cols, ["id"], "{f}: referenced columns");
+            assert_eq!(
+                single.on_delete,
+                FkAction::Cascade,
+                "{f}: ON DELETE CASCADE"
+            );
+            assert_eq!(
+                single.on_update,
+                FkAction::SetNull,
+                "{f}: ON UPDATE SET NULL"
+            );
+            let composite = &cascades[1];
+            assert_eq!(
+                composite.child_cols,
+                vec![2, 3],
+                "{f}: `pa`, `pb` in constraint order"
+            );
+            assert_eq!(
+                composite.parent_cols,
+                ["a", "b"],
+                "{f}: composite reference"
+            );
+            assert_eq!(
+                composite.on_delete,
+                FkAction::Cascade,
+                "{f}: composite ON DELETE CASCADE"
+            );
+            assert_eq!(
+                composite.on_update,
+                FkAction::Restrict,
+                "{f}: composite ON UPDATE default"
+            );
+            let broken = broken.to_string();
+            assert!(
+                broken.contains("fk_child_pid_fkey") && broken.contains("pid"),
+                "{f}: the CA1 error names the constraint and the column, got {broken}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_probe_reads_a_live_table() {
+        let Some(servers) = servers("pgsrc::catalog::live::keys_probe_reads_a_live_table") else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "cat_key").await.unwrap();
+            db.exec(&ddl(&db.schema)).await.unwrap();
+            let s = db.schema.clone();
+            let client = &db.client;
+            // KEYS_SQL, statement by statement: one table with the PRIMARY only, one with the
+            // PRIMARY plus one usable UNIQUE, one nullable UNIQUE (the loader must drop it) and
+            // one UNIQUE INDEX without a constraint (the join must never let it in), and one
+            // with no key at all — the empty answer, which must be no rows, not an error.
+            let attrs = read_attributes(client, &s, "attr_src").await.unwrap();
+            let attr_keys = load_keys(client, &s, "attr_src", &columns_from_pg_rows(attrs))
+                .await
+                .unwrap();
+            let attrs = read_attributes(client, &s, "fk_parent").await.unwrap();
+            let parent_keys = load_keys(client, &s, "fk_parent", &columns_from_pg_rows(attrs))
+                .await
+                .unwrap();
+            let attrs = read_attributes(client, &s, "key_src").await.unwrap();
+            let src_cols = columns_from_pg_rows(attrs);
+            let src_keys = load_keys(client, &s, "key_src", &src_cols).await.unwrap();
+            let attrs = read_attributes(client, &s, "key_any").await.unwrap();
+            let any_keys = load_keys(client, &s, "key_any", &columns_from_pg_rows(attrs))
+                .await
+                .unwrap();
+            // The fixture checks that keep the drop-assertions below honest: both UNIQUE
+            // constraints and the constraint-less UNIQUE index must really exist on the server,
+            // or a missing one would make the `unique_keys == [[u1, u2]]` answer pass vacuously
+            // (the `rows` helper reads with try_get, the same rule as every read in this module).
+            let ucons = db
+                .rows(&format!(
+                    "SELECT con.conname::text FROM pg_constraint con \
+                       JOIN pg_class c ON c.oid = con.conrelid \
+                       JOIN pg_namespace n ON n.oid = c.relnamespace \
+                      WHERE n.nspname::text = '{s}' AND c.relname::text = 'key_src' \
+                        AND con.contype = 'u' \
+                      ORDER BY 1"
+                ))
+                .await
+                .unwrap();
+            let uidx = db
+                .rows(&format!(
+                    "SELECT c.relname::text FROM pg_index i \
+                       JOIN pg_class c ON c.oid = i.indexrelid \
+                       JOIN pg_class t ON t.oid = i.indrelid \
+                       JOIN pg_namespace n ON n.oid = t.relnamespace \
+                      WHERE n.nspname::text = '{s}' AND t.relname::text = 'key_src' \
+                        AND i.indisunique AND NOT i.indisprimary \
+                        AND c.relname = 'key_src_expr' \
+                      ORDER BY 1"
+                ))
+                .await
+                .unwrap();
+            db.cleanup().await;
+            let f = &server.flavor;
+            // `attr_src`: the PRIMARY over `id` (column 0), nothing else.
+            assert_eq!(
+                attr_keys.0,
+                vec![0],
+                "{f}: attr_src PRIMARY is the id column"
+            );
+            assert!(
+                attr_keys.1.is_empty(),
+                "{f}: attr_src has no UNIQUE key, got {:?}",
+                attr_keys.1
+            );
+            // `fk_parent`: its UNIQUE(a, b) is over NULLABLE columns — `keys_from` drops it (a
+            // nullable unique column admits several NULL rows), so only the PRIMARY survives.
+            assert_eq!(
+                parent_keys.0,
+                vec![0],
+                "{f}: fk_parent PRIMARY is the id column"
+            );
+            assert!(
+                parent_keys.1.is_empty(),
+                "{f}: a nullable UNIQUE is not a key, got {:?}",
+                parent_keys.1
+            );
+            // `key_src`: the fixture really has both UNIQUE constraints and the UNIQUE index
+            // (the checks above), and exactly the one usable key arrives: (u1, u2), ordinals 1
+            // and 2 in attnum order. The nullable single-column UNIQUE is dropped, not errored
+            // (only an unusable PRIMARY is the loud bail — that arm cannot happen live, a
+            // PRIMARY column is implicitly NOT NULL); the UNIQUE index never even reaches the
+            // loader, because the `pg_constraint` join of KEYS_SQL keeps out indexes that are
+            // not the index of a PRIMARY or UNIQUE constraint.
+            let ucons: Vec<&str> = ucons
+                .iter()
+                .map(|r| r[0].as_deref().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                ucons,
+                ["key_src_nu", "key_src_u12"],
+                "{f}: the fixture must really have both UNIQUE constraints"
+            );
+            let uidx: Vec<&str> = uidx
+                .iter()
+                .map(|r| r[0].as_deref().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                uidx,
+                ["key_src_expr"],
+                "{f}: the fixture must really have the constraint-less UNIQUE index"
+            );
+            assert_eq!(src_keys.0, vec![0], "{f}: key_src PRIMARY is the id column");
+            assert_eq!(
+                src_keys.1,
+                vec![vec![1, 2]],
+                "{f}: only the NOT NULL composite UNIQUE is a key, got {:?}",
+                src_keys.1
+            );
+            // `key_any`: no key at all is an empty answer, not a failure.
+            assert!(
+                any_keys.0.is_empty() && any_keys.1.is_empty(),
+                "{f}: an unkeyed table has no keys, got pk {:?} unique {:?}",
+                any_keys.0,
+                any_keys.1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn load_table_pg_reads_a_plain_table() {
+        let Some(servers) = servers("pgsrc::catalog::live::load_table_pg_reads_a_plain_table")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "cat_full").await.unwrap();
+            db.exec(&ddl(&db.schema)).await.unwrap();
+            let s = db.schema.clone();
+            let client = &db.client;
+            // The whole loader on a plain table — relkind probe, COLUMNS_SQL, KEYS_SQL, FK_SQL
+            // in one call. This path was UNEXECUTABLE when the audit began: KEYS_SQL died with
+            // a 42703 on every call until S2g part 2 (#689) fixed its pg_constraint join, so
+            // this leg is that fix's live proof on the shape the loader itself takes.
+            let child = load_table_pg(client, &s, "fk_child").await.unwrap();
+            let src = load_table_pg(client, &s, "key_src").await.unwrap();
+            db.cleanup().await;
+            let f = &server.flavor;
+            assert_eq!(child.schema, s, "{f}: schema echoed");
+            assert_eq!(child.name, "fk_child", "{f}: name echoed");
+            assert!(!child.is_view, "{f}: a plain table is not a view");
+            let names: Vec<&str> = child.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["id", "pid", "pa", "pb", "plain"],
+                "{f}: fk_child columns in attnum order"
+            );
+            assert_eq!(child.pk, vec![0], "{f}: fk_child PRIMARY is the id column");
+            assert!(
+                child.unique_keys.is_empty(),
+                "{f}: fk_child has no usable UNIQUE key, got {:?}",
+                child.unique_keys
+            );
+            // The shape (two cascades, the NO ACTION FK dropped) is the FK leg's deep
+            // assertion; here the point is that the full loader REACHES and returns them.
+            assert_eq!(
+                child.cascades.len(),
+                2,
+                "{f}: both cascading FKs arrive, got {:?}",
+                child.cascades
+            );
+            assert_eq!(
+                child.cascades[0].parent,
+                (s.clone(), "fk_parent".to_string()),
+                "{f}: both FKs point at fk_parent"
+            );
+            assert_eq!(
+                src.pk,
+                vec![0],
+                "{f}: key_src PRIMARY through the full loader"
+            );
+            assert_eq!(
+                src.unique_keys,
+                vec![vec![1, 2]],
+                "{f}: key_src UNIQUE (u1, u2) through the full loader, got {:?}",
+                src.unique_keys
+            );
+        }
+    }
 }

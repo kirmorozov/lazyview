@@ -1,7 +1,7 @@
 //! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader, the walsender transport
 //! of PR S2a, the slot lifecycle of PR S2c, the `Relation`-message cache of PR S2f, the stream
-//! that reads them all, of PR S2g, and the xid visibility fence of PR S3a; the preflight joins
-//! them in the later PRs of the S-series.
+//! that reads them all, of PR S2g, the xid visibility fence of PR S3a, and the connect-time
+//! preflight of PR S2e.
 //!
 //! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
 //! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
@@ -15,9 +15,23 @@ pub(crate) mod catalog;
 /// `pub(crate)`: the gated integration test (`tests/pgsrc_fence.rs`) drives it as a caller would,
 /// the same reason [`transport`] and [`slot`] are public.
 pub mod fence;
+/// What a source table must look like, checked at connect (PR S2e): the five probes, the refusals
+/// that print the DBA's own statement, and the one home of this family's `SourceCaps` answers.
+/// Public, not `pub(crate)`, for the same reason as [`slot`] and [`transport`]: the gated
+/// integration test (`tests/pgsrc_preflight.rs`) drives the probes as a caller would, against the
+/// live servers of the CI source grid. Only the seams a caller needs are public — `preflight`, the
+/// `identity_probe` beside it (a caller that prepares one view at a time asks for the identities of
+/// its own tables, and the live test reads the `None` of their two columns off a table the server
+/// does not have), and what they take and return.
+pub mod preflight;
 /// The `Relation` message → catalog cache and the old-image rule (PR S2f). `pub(crate)`: like the
 /// loader, it is reached only from the crate's own reader, which S2g's stream becomes.
 pub(crate) mod relation;
+/// The way the connect-time probes read a column out of a `tokio_postgres` row: `try_get`, so a type
+/// mismatch or an unexpected `NULL` is an `Err` and never a panic. `pub(crate)`, and no probe reads a
+/// row beside it — see the module doc for the two Rust-type mappings a panic in this family comes
+/// from, and for the sibling readers `catalog::col` and `slot`'s four named reads.
+pub(crate) mod row;
 /// The slot of the source: its name from `LAZYVIEW_INSTANCE_ID`, its lifecycle over an ordinary
 /// session, its position as the text a `Cursor` holds, and the flush point a keepalive may carry
 /// (PR S2c). The metadata tables that persist that text on a PostgreSQL meta connection are
