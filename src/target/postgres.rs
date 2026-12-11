@@ -30,6 +30,14 @@ use crate::target::{
 
 mod connect;
 
+// The two pieces of a target DSN's TLS handling that a caller outside this module needs: the
+// `sslmode` rules and the rustls config they select. The integration harness connects to a
+// PostgreSQL *target* too (tests/common/pg.rs), and a managed one (Amazon RDS, Aurora) refuses a
+// plaintext startup because the matrix's parameter group sets `rds.force_ssl=1` — so the harness
+// has to speak TLS, and it has to mean exactly what the engine means by it. One definition, here.
+pub use crate::tls::client_config;
+pub use connect::{parse_target_dsn, TlsPolicy};
+
 /// One PostgreSQL target connection: the driver's `Client`, the backend `pid` (read once at
 /// connect with `SELECT pg_backend_pid()`, so the zombie fence of PR T5 kills exactly this
 /// backend) and the DSN it came from.

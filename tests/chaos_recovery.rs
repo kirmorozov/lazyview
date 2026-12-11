@@ -12,8 +12,10 @@
 //! | **M3** | the shared toxiproxy `reset_peer` on the engine↔source link while a flush is in flight | the engine survives and reconnects, or the replacement takes over, and the views stay exact | A-02, A-04 |
 //!
 //! **PR 2 records the times, it asserts no budget** (the owner's rule: no unmeasured durations).
-//! Every time is printed per kill and as p50/p95/max per mode by `common::recovery::Table`; PR 5
-//! sets the budgets from the nightly distribution. What *is* asserted, after every kill: the views
+//! Every time is printed per kill and as p50/p95/max per mode by `common::recovery::Table`; PR 5 of
+//! the plan sets the budgets from the distribution those prints build up across this suite's own
+//! runs — the integration cells at the defaults below (no workflow sets either dial), and a hand run
+//! before a release at a bigger N. What *is* asserted, after every kill: the views
 //! are exact against their own definition over the base tables (no lost and no duplicated row), and
 //! no incremental view fell back to a rebuild — a refresh of a whole view is allowed, a rebuild of
 //! an incrementally-maintained one is not. `/livez` is sampled through every catch-up wait and
@@ -28,8 +30,9 @@
 //! own DML (there is no control store to write them to instead).
 //!
 //! Runs through `tmp/lvs-suite.sh` as `chaos_recovery` — the `chaos-*` name is what gets the shared
-//! toxiproxy wired and the "not a skipped run" proof. `LAZYVIEW_TEST_RECOVERY_KILLS` (3 on the gate,
-//! 20 nightly) and `LAZYVIEW_TEST_RECOVERY_LOOP` (5) size the loops; the kill points and the workload
+//! toxiproxy wired and the "not a skipped run" proof. `LAZYVIEW_TEST_RECOVERY_KILLS` (3) and
+//! `LAZYVIEW_TEST_RECOVERY_LOOP` (5) size the loops — the N every CI run measures, because no
+//! workflow sets either one, so a bigger N is a hand run's dial. The kill points and the workload
 //! come from the run seed, which every test prints. What the engine is (its binary, its env) is
 //! `common::engineproc`'s; where a kill lands and what a recovery prints is `common::recovery`'s.
 

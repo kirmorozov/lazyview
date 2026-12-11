@@ -27,7 +27,7 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
 import { MatrixArtifactBucket } from './bucket';
-import { MatrixEngine } from './db-instance';
+import { DEFAULT_DATABASE_NAME, MatrixEngine } from './db-instance';
 import type { MatrixNetwork } from './network';
 import type { MatrixAdminSecret } from './secret';
 
@@ -86,14 +86,44 @@ export function defaultDatabasePort(engine: MatrixEngine): number {
 }
 
 /**
+ * What the task does with one database of the run.
+ *
+ * * `target` — a row the matrix measures: the suites write it and assert on what arrived.
+ * * `source` — a row that exists to be read from: a PostgreSQL target has nothing to replicate
+ *   unless some MySQL-family database is feeding it, so a run of PostgreSQL rows deploys one even
+ *   when nobody asked for it by name (see `POSTGRES_LEG_SOURCE` in `bin/app.ts`). It is still a
+ *   real server the suites connect to, and it is still billed, destroyed and tagged like one.
+ */
+export type MatrixRole = 'source' | 'target';
+
+/**
  * One database of the run, as the task is told about it: which row it is, what protocol it speaks,
- * and where its master credential lives. The id becomes the environment variable name the task's
- * entrypoint reads, so a target's credential can never be handed to the wrong host.
+ * where to find it, and where its master credential lives. The id becomes the environment variable
+ * name the task's entrypoint reads, so a target's credential can never be handed to the wrong host.
  */
 export interface MatrixDatabaseCredential {
   readonly id: string;
+  /** The family a *client* reaches this database with (an Aurora row answers as its engine family). */
   readonly engine: MatrixEngine;
   readonly secret: MatrixAdminSecret;
+  /**
+   * The label the suites know this row by — `LAZYVIEW_TEST_DSNS`'s `mysql84`,
+   * `LAZYVIEW_TEST_PG_DSNS`'s `pg17`. The harness keys the schemas it creates by it, so one run
+   * cannot give two servers one label (see `assertRunShape`).
+   */
+  readonly flavor: string;
+  readonly role: MatrixRole;
+  /** The endpoint's host name, private to the VPC. Not a secret: it is reachable from this task only. */
+  readonly host: string;
+  /**
+   * The port to state for this row. Omit it to get the family's port
+   * (`defaultDatabasePort(engine)`) — the same rule the task's firewall opens, so the port the
+   * suites are told and the port that is reachable cannot disagree. Only a row that runs somewhere
+   * other than its family's port states one.
+   */
+  readonly port?: number | string;
+  /** The database the suites start from; each test creates its own `lvt_*` schemas beside it. @default DEFAULT_DATABASE_NAME */
+  readonly database?: string;
 }
 
 /** `rds-pg-17` and `rds_pg_17` name the same row, so they must not produce two variables. */
@@ -105,6 +135,71 @@ export function credentialEnvironmentName(id: string): string {
     throw new Error(`target id "${id}" cannot name an environment variable`);
   }
   return name;
+}
+
+/** The variable prefix one row's connection facts are exported under: `MATRIX_ROW_RDS_PG_17`. */
+export function rowEnvironmentPrefix(id: string): string {
+  const name = `MATRIX_ROW_${id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
+  if (!/^MATRIX_ROW_[A-Z0-9]+(_[A-Z0-9]+)*$/.test(name)) {
+    throw new Error(`target id "${id}" cannot name an environment variable`);
+  }
+  return name;
+}
+
+/**
+ * What the task is told about one row, in plain environment: everything needed to build a DSN
+ * except the credential, which arrives only as a Secrets Manager reference. The names carry no
+ * password-shaped word on purpose — the same rule every other environment of this task obeys.
+ *
+ * The image's entrypoint composes the two lists the suites read (`LAZYVIEW_TEST_DSNS` for the
+ * MySQL-family servers it reads from, `LAZYVIEW_TEST_PG_DSNS` for the PostgreSQL targets it writes)
+ * from `ROLE` and `ENGINE`, and fills each DSN's password from `MATRIX_CREDENTIAL_<ID>`. Credentials
+ * are therefore never a string in the task definition, and the host, port, database and label that
+ * decide *which* server a credential belongs to are readable in the run's own log.
+ */
+export function rowEnvironment(database: MatrixDatabaseCredential): Readonly<Record<string, string>> {
+  const prefix = rowEnvironmentPrefix(database.id);
+  return {
+    [`${prefix}_ROLE`]: database.role,
+    [`${prefix}_ENGINE`]: database.engine,
+    [`${prefix}_FLAVOR`]: database.flavor,
+    [`${prefix}_HOST`]: database.host,
+    [`${prefix}_PORT`]: String(database.port ?? defaultDatabasePort(database.engine)),
+    [`${prefix}_DATABASE`]: database.database ?? DEFAULT_DATABASE_NAME,
+  };
+}
+
+/**
+ * The two rules a run's set of databases has to satisfy before a task is worth launching, and the
+ * reasons they are refused rather than warned about:
+ *
+ * * One label per row. The harness creates each test's schemas under the server's label, so two
+ *   servers answering to one label make two rows share `lvt_*` schemas — and one row's assertions
+ *   end up reading the other's tables.
+ * * A PostgreSQL target with nothing to read from. The suites write PostgreSQL from a MySQL-family
+ *   binlog: a run of PostgreSQL rows alone has no source, every leg skips, and the row bills for
+ *   hours while reporting nothing. `bin/app.ts` prevents it by adding a source; this refuses the
+ *   composition that forgot to.
+ */
+export function assertRunShape(databases: readonly MatrixDatabaseCredential[]): readonly MatrixDatabaseCredential[] {
+  const flavors = databases.map((database) => database.flavor);
+  if (flavors.some((flavor) => flavor.trim() === '')) {
+    throw new Error('every row of a run needs the label the suites know it by');
+  }
+  const duplicated = flavors.filter((flavor, index) => flavors.indexOf(flavor) !== index);
+  if (duplicated.length > 0) {
+    throw new Error(
+      `two rows of this run carry the label ${[...new Set(duplicated)].join(', ')}: the harness would give them the same test schemas, so neither row measures itself`,
+    );
+  }
+  if (databases.some((database) => database.engine === MatrixEngine.PostgreSQL)) {
+    if (!databases.some((database) => database.engine !== MatrixEngine.PostgreSQL)) {
+      throw new Error(
+        'a run with a PostgreSQL target needs a MySQL-family database to read from: with no source every PostgreSQL leg skips, and the target bills for a run that measured nothing',
+      );
+    }
+  }
+  return databases;
 }
 
 /** How the task is launched. `DISABLED` is the only value the composition will state. */
@@ -155,6 +250,8 @@ export class MatrixRunner extends Construct {
     if (new Set(ids).size !== ids.length) {
       throw new Error(`two target ids name the same credential variable (${ids.join(', ')}): one credential would be handed to the wrong host`);
     }
+    // One label per row, and a PostgreSQL target never without something to read from.
+    assertRunShape(props.databases);
     const cpu = props.cpu ?? RUNNER_TASK_CPU;
     const memoryLimitMiB = props.memoryLimitMiB ?? RUNNER_TASK_MEMORY_MIB;
     if (cpu < 256 || cpu > RUNNER_TASK_CPU || memoryLimitMiB < 512 || memoryLimitMiB > RUNNER_TASK_MEMORY_MIB) {
@@ -243,6 +340,10 @@ export class MatrixRunner extends Construct {
         MATRIX_RUN_ID: props.runId,
         MATRIX_ARTIFACT_BUCKET: props.bucket.bucket.bucketName,
         MATRIX_WORK_PATH: WORK_CONTAINER_PATH,
+        // The rows of the run, in table order, and under the prefix below, everything the entrypoint
+        // needs to build one DSN per row: the credential is the only part it cannot see here.
+        MATRIX_ROWS: props.databases.map((database) => database.id).join(','),
+        ...Object.assign({}, ...props.databases.map((database) => rowEnvironment(database))),
       },
       // The master credentials arrive as Secrets Manager references, one per target, so no password
       // is ever a string in the task definition, in a log, or in the runner's environment.

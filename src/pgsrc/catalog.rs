@@ -16,7 +16,7 @@
 // it lands; the tests here prove it now, and the `dead_code` lint cannot see that far ahead.
 #![allow(dead_code)]
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use tokio_postgres::GenericClient;
 
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo};
@@ -33,14 +33,20 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
     name: &str,
 ) -> Result<TableInfo> {
     // `pg_class`/`pg_namespace`: the table must exist, and what it is decides the refusal.
-    let relkind: Option<String> = client
+    let relkind = client
         .query_opt(
             "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname::text = $1 AND c.relname::text = $2",
             &[&schema, &name],
         )
-        .await?
-        .map(|r| r.get(0));
+        .await?;
+    // The `Option` here is the *row*: no row is the table not being there, which is what the bail
+    // below says. The column itself is `relkind::text`, NOT NULL, so a NULL in it is the read
+    // failing, not an answer.
+    let relkind: Option<String> = match relkind {
+        Some(r) => Some(col(&r, 0, "pg_class.relkind::text: \"char\", NOT NULL")?),
+        None => None,
+    };
     let Some(kind) = relkind else {
         bail!("table `{schema}.{name}` does not exist on the PostgreSQL source");
     };
@@ -114,6 +120,23 @@ pub(crate) fn attribute_row(
     )
 }
 
+/// Reads one column of a `pg_catalog` row.
+///
+/// Every row this module reads goes through here, on the rule lv-super set for the PostgreSQL
+/// source: a read is `try_get` on the column's real type and nullability, never `get` —
+/// `Row::get` **panics** on a value whose type it does not match and on a NULL the caller did not
+/// declare, and this loader runs on the `Relation` message, mid-stream: a panic here takes the
+/// replication session down with it. An error says which column and what was expected, which is
+/// also what makes a read auditable — the type is the parameter, the nullability is in `what`, and
+/// both sit next to the SQL that produces them.
+fn col<'a, T>(row: &'a tokio_postgres::Row, at: usize, what: &str) -> Result<T>
+where
+    T: tokio_postgres::types::FromSql<'a>,
+{
+    row.try_get(at)
+        .with_context(|| format!("pg_catalog column {at} ({what}) is not what this loader reads"))
+}
+
 /// Columns: `pg_attribute` over the live table (dropped columns stay out), `format_type` for
 /// the type text, the identity and generation flags, and the expression of a generated column.
 const COLUMNS_SQL: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, \
@@ -132,10 +155,36 @@ async fn read_attributes<C: GenericClient>(
     name: &str,
 ) -> Result<Vec<AttributeRow>> {
     let rows = client.query(COLUMNS_SQL, &[&schema, &name]).await?;
-    Ok(rows
-        .iter()
-        .map(|r| attribute_row(r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
-        .collect())
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(attribute_row(
+            col(r, 0, "pg_attribute.attname: name, NOT NULL")?,
+            col(
+                r,
+                1,
+                "format_type(atttypid, atttypmod): text, NOT NULL (atttypid is NOT NULL)",
+            )?,
+            col(r, 2, "pg_attribute.attnotnull: bool, NOT NULL")?,
+            col(
+                r,
+                3,
+                "pg_attribute.attidentity::text: \"char\", NOT NULL ('' = not an identity)",
+            )?,
+            col(
+                r,
+                4,
+                "pg_attribute.attgenerated::text: \"char\", NOT NULL ('' = not generated)",
+            )?,
+            // The one Option of this statement, and the SQL makes it so: the CASE is NULL for
+            // every ordinary column, so absence *is* the answer here.
+            col(
+                r,
+                5,
+                "pg_get_expr(adbin, adrelid) for a generated column only: text, NULL for the rest",
+            )?,
+        ));
+    }
+    Ok(out)
 }
 
 /// Assemble the columns from the `pg_attribute` rows. `attidentity` is read with them because
@@ -229,7 +278,7 @@ pub(crate) fn catalog_types(pg: &str) -> (String, String) {
 const KEYS_SQL: &str = "SELECT CASE WHEN i.indisprimary THEN 'PRIMARY' ELSE ic.relname::text END, \
      k.ord, a.attname, CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END \
    FROM pg_index i \
-   JOIN pg_constraint con ON con.indrelid = i.indrelid AND con.indexrelid = i.indexrelid \
+   JOIN pg_constraint con ON con.conrelid = i.indrelid AND con.conindid = i.indexrelid \
      AND con.contype IN ('p', 'u') \
    JOIN pg_class ic ON ic.oid = i.indexrelid \
    JOIN pg_class tc ON tc.oid = i.indrelid \
@@ -247,18 +296,42 @@ async fn load_keys<C: GenericClient>(
     columns: &[Column],
 ) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
     let rows = client.query(KEYS_SQL, &[&schema, &name]).await?;
-    let key_rows: Vec<(String, u64, Option<String>, Option<u64>, String)> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.get(0),
-                r.get::<_, i64>(1) as u64,
-                r.get(2),
-                None,
-                r.get(3),
-            )
-        })
-        .collect();
+    let mut key_rows: Vec<(String, u64, Option<String>, Option<u64>, String)> =
+        Vec::with_capacity(rows.len());
+    for r in &rows {
+        // `ord` is the Option this statement can produce: `LEFT JOIN LATERAL unnest(...) WITH
+        // ORDINALITY ON true` yields one all-NULL row when the array is empty. No PostgreSQL index
+        // has zero key parts, so that row is a shape this loader does not serve — reading it as an
+        // Option ends it in the error below instead of in a panic, and `keys_from` stays the place
+        // that decides what an unusable key part costs.
+        let Some(ord) = col::<Option<i64>>(
+            r,
+            1,
+            "unnest(i.indkey) WITH ORDINALITY: bigint, NULL only for an index with no key parts",
+        )?
+        else {
+            bail!(
+                "the keys query returned a key part with no ordinal for `{schema}.{name}`: an                  index with no key columns, which no PostgreSQL index has"
+            );
+        };
+        key_rows.push((
+            col(r, 0, "'PRIMARY' or pg_class.relname::text: text, NOT NULL")?,
+            ord as u64,
+            // The statement's other Option: `LEFT JOIN pg_attribute` finds no row for attnum 0,
+            // which is how an expression index part arrives.
+            col(
+                r,
+                2,
+                "pg_attribute.attname over a LEFT JOIN: name, NULL for an expression part",
+            )?,
+            None,
+            col(
+                r,
+                3,
+                "CASE on pg_attribute.attnotnull: 'NO' or 'YES', NOT NULL",
+            )?,
+        ));
+    }
     keys_from(name, &key_rows, columns)
 }
 
@@ -309,20 +382,37 @@ async fn load_foreign_keys<C: GenericClient>(
     columns: &[Column],
 ) -> Result<Vec<ForeignKey>> {
     let rows = client.query(FK_SQL, &[&schema, &name]).await?;
-    let fk_rows: Vec<FkRow> = rows
-        .iter()
-        .map(|r| {
-            fk_row(
-                r.get(0),
-                r.get(1),
-                r.get(2),
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-            )
-        })
-        .collect();
+    // Every column of this statement arrives through an inner join onto a NOT NULL catalog
+    // column, so none of them is an Option: a NULL would be a row this loader cannot use, and
+    // skipping one silently would drop a real cascading constraint from the plan.
+    let mut fk_rows: Vec<FkRow> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        fk_rows.push(fk_row(
+            col(r, 0, "pg_constraint.conname::text: name, NOT NULL")?,
+            col(
+                r,
+                1,
+                "pg_attribute.attname, child column: name, NOT NULL (inner join)",
+            )?,
+            col(
+                r,
+                2,
+                "pg_namespace.nspname::text, parent schema: name, NOT NULL (inner join)",
+            )?,
+            col(
+                r,
+                3,
+                "pg_class.relname::text, parent table: name, NOT NULL (inner join)",
+            )?,
+            col(
+                r,
+                4,
+                "pg_attribute.attname, parent column: name, NOT NULL (inner join)",
+            )?,
+            col(r, 5, "pg_constraint.confdeltype::text: \"char\", NOT NULL")?,
+            col(r, 6, "pg_constraint.confupdtype::text: \"char\", NOT NULL")?,
+        ));
+    }
     foreign_keys_from_rows(name, &fk_rows, columns)
 }
 

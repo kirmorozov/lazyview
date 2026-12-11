@@ -367,7 +367,13 @@ impl<C: GenericClient> Slot<C> {
                     self.name
                 )
             })?;
-        let at: String = row.get(0);
+        // `try_get`, never `get`: `Row::get` panics on a value whose type it does not match and on
+        // a NULL it was not told to expect, and a panic here — mid-setup, on the session that is
+        // about to stream — is a dead run with no message. The name and the position are both NOT
+        // NULL in this function's answer, so a NULL is the read failing, not an answer.
+        let at: String = row.try_get(0).context(
+            "pg_create_logical_replication_slot's first column (slot name: text, NOT NULL)",
+        )?;
         parse_cursor(&at)
             .with_context(|| format!("the new slot's position `{at}` as the server printed it"))
     }
@@ -387,16 +393,39 @@ impl<C: GenericClient> Slot<C> {
             .await
             .with_context(|| format!("reading pg_replication_slots for `{}`", self.name))?;
         let Some(row) = row else { return Ok(None) };
-        let read = |i: usize| -> Result<Option<u64>> {
-            let cell: Option<String> = row.get(i);
+        // Every read below is `try_get` on the column's real type and nullability (lv-super's rule
+        // for the PostgreSQL source, and the reason is concrete here rather than theoretical):
+        // `Row::get` panics on either mismatch, and this is a read a run does on the way to
+        // streaming — a panic loses the run with no error for the operator.
+        let read = |i: usize, what: &str| -> Result<Option<u64>> {
+            let cell: Option<String> = row
+                .try_get(i)
+                .with_context(|| format!("pg_replication_slots column {i} ({what})"))?;
             cell.as_deref().map(parse_cursor).transpose()
         };
+        let active: bool = row
+            .try_get(0)
+            .context("pg_replication_slots.active (bool, NOT NULL for a slot that exists)")?;
+        let restart_lsn = read(1, "restart_lsn::text: pg_lsn cast, NULL for a fresh slot")?;
+        let confirmed_flush_lsn = read(
+            2,
+            "confirmed_flush_lsn::text: pg_lsn cast, NULL for a fresh slot",
+        )?;
+        // `failover` is the one column of this view that answers NULL for a row that is otherwise
+        // real: it belongs to logical slots, so a physical slot of the same name — or a slot that
+        // predates the 17 upgrade — has none. `None` means the server did not say, which is exactly
+        // the state [`SlotState::ensure_failover`] exists to fix: reading it as `false` makes the
+        // operator see the (idempotent, never run by us) `ALTER REPLICATION SLOT … ENABLE FAILOVER`
+        // rather than a run that panicked on a column this floor made nullable.
+        let failover: Option<bool> = row
+            .try_get(3)
+            .context("pg_replication_slots.failover (bool, NULL where the server has no answer)")?;
         Ok(Some(SlotState {
             name: self.name.clone(),
-            active: row.get(0),
-            restart_lsn: read(1)?,
-            confirmed_flush_lsn: read(2)?,
-            failover: row.get(3),
+            active,
+            restart_lsn,
+            confirmed_flush_lsn,
+            failover: failover.unwrap_or(false),
         }))
     }
 
