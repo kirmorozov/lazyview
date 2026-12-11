@@ -20,6 +20,7 @@ use crate::engine::{
 };
 use crate::meta;
 use crate::metrics::Metrics;
+use crate::pgsrc::stream::PgItem;
 use crate::source::{self, mysql, Cursor, Reader, SourceItem};
 use crate::supervisor;
 use anyhow::{anyhow, bail, Result};
@@ -456,6 +457,13 @@ impl Drained {
         let b = match &r {
             Ok(Some(SourceItem::Mysql(Item::Rows { event, .. }))) => 64 + event.data().len(),
             Ok(Some(SourceItem::Mysql(Item::Heartbeat))) => return 0,
+            // S2g, the same two rules on the PostgreSQL arm: a row is charged the bytes of the
+            // pgoutput record it carries (the transport already bounded them against the #482
+            // budget; this is the queue's own accounting of the same bytes), and a beat is dropped
+            // for the same reason the binlog beat is — it carries nothing, and taking one from the
+            // queue would move the position to the reader's, past the events behind it.
+            Ok(Some(SourceItem::Postgres(PgItem::Row { data, .. }))) => 64 + data.len(),
+            Ok(Some(SourceItem::Postgres(PgItem::Heartbeat))) => return 0,
             _ => 64,
         };
         if self.queue.is_empty() {
@@ -516,6 +524,12 @@ impl Engine {
                     .is_some_and(|(_, route, src, _)| route.is_some() || src.is_some());
                 read && Metrics::get(&self.metrics.events_undecodable) < u64::from(n)
             }
+            // S2g: the hook counts rows the reader *decodes*, and the PostgreSQL arm has no
+            // decoder to fail until PR S2h's `from_pg_text` — the items it refuses never reach a
+            // decode. Naming the arm keeps this match the list of every item the classification
+            // knows about, which is what makes "the hook cannot reach the PostgreSQL family" a
+            // statement the compiler checked rather than one in a comment.
+            SourceItem::Postgres(_) => false,
             _ => false,
         }
     }
@@ -1180,6 +1194,50 @@ impl Engine {
         }
     }
 
+    /// The engine's answer to a PostgreSQL item while the family's values are unreadable (PR S2g;
+    /// lv-super's ruling of 2026-12-10, option (b)).
+    ///
+    /// The arm is real — the reader, the items and their live proof on pg17/18/19 exist — but the
+    /// values inside a pgoutput row are `TupleData`, and reading them is PR S2h's (`from_pg_text`
+    /// and `RowImage`'s PostgreSQL arm). Until that lands there is nothing honest to do with a
+    /// change: applying nothing while the saved cursor moves produces a view that reports itself
+    /// fresh and is wrong, and skipping the row produces one that stays wrong. So every item that
+    /// would change a view answers one message, naming what is missing and the reason nobody can
+    /// reach it in production. A `Begin`/`Commit` pair goes with the rows rather than driving
+    /// `in_txn` and the cursor: saving a position over rows this build was never given is exactly
+    /// the wrong view above, and it is the same rule [`crate::pgsrc::stream::PgItem::from_event`]
+    /// states from the reader's side when a commit arrives with no begin.
+    ///
+    /// A `Heartbeat` and an `Other` are accepted, because they carry no change and the answer to a
+    /// liveness signal cannot be an error: a stream that died on its first idle beat could never be
+    /// observed at all. Neither moves a boundary or a position, so accepting them saves nothing.
+    ///
+    /// Unreachable in production until PR S5d-2 lifts the config's `postgres://` source refusal
+    /// (`Config::from_lookup` → [`crate::target::Kind::from_source_dsn`]), pinned by
+    /// [`Engine::the_postgresql_stream_is_refused_before_it_reaches_the_engine`] — so this is
+    /// provably a dead path outside its own tests, not a silent one.
+    fn on_postgres_item(item: PgItem) -> Result<()> {
+        const MISSING: &str = "PostgreSQL row values need PR S2h's from_pg_text (pgoutput's \
+                               TupleData decode and RowImage's PostgreSQL arm), so no PostgreSQL \
+                               change can be applied to a view; unreachable in production until PR \
+                               S5d-2 lifts the config's postgres:// source refusal";
+        let what = match item {
+            PgItem::Heartbeat | PgItem::Other => return Ok(()),
+            PgItem::Row { rel_id, op, .. } => format!("the {op:?} of relation {rel_id}"),
+            PgItem::Begin { xid, final_lsn } => {
+                format!("the Begin of transaction {xid} (its changes end at lsn {final_lsn})")
+            }
+            PgItem::Commit { end, cursor } => format!(
+                "the commit at {cursor} (lsn {end}), whose cursor would be saved over rows that \
+                 were never read"
+            ),
+            PgItem::Truncate => "a TRUNCATE, which rebuilds: a change of a different shape, and \
+                 still a change"
+                .to_string(),
+        };
+        bail!("{what}: {MISSING}")
+    }
+
     /// Handles one item the reader produced. The item is the [`SourceItem`] of the [`Reader`] this
     /// run chose at connect: the one match per item is the first line below, and everything after
     /// it is that arm's own handling.
@@ -1193,7 +1251,14 @@ impl Engine {
         // The one match per item: the reader was chosen at connect from the source's family, so
         // this only opens the arm the run is on — no trait object, no per-item dispatch beyond a
         // tag read, and an item of another family cannot be handed to this reader at all.
-        let SourceItem::Mysql(item) = item;
+        //
+        // S2g adds the second arm, and it returns rather than falls through: see
+        // [`Engine::on_postgres_item`] for what the PostgreSQL family's answer is while its values
+        // are unreadable, and for the two rulings that put it there.
+        let item = match item {
+            SourceItem::Mysql(item) => item,
+            SourceItem::Postgres(item) => return Self::on_postgres_item(item),
+        };
         // Freshness (review O-01): the head moves only on rows of a table a view reads (stamped
         // in the `Rows` arm below, where the routing lookup already happened): the views chase
         // changes to the tables they read, so everything else — the engine's own pen (its meta
@@ -3616,5 +3681,178 @@ pub(super) mod tests {
              longer does)"
         );
         drop(by_name);
+    }
+
+    /// What the PostgreSQL arm does with every item that would change a view (S2g, ruled): one
+    /// message, naming the missing piece, the PR that supplies it, and the door that keeps this
+    /// unreachable today. A wrong-view alternative (apply nothing, move the cursor) is what the
+    /// message exists to make impossible to implement by accident.
+    #[test]
+    fn the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal() {
+        use crate::pgsrc::stream::PgOp;
+        for (what, item) in [
+            (
+                "a row",
+                PgItem::Row {
+                    rel_id: 16385,
+                    op: PgOp::Insert,
+                    data: bytes::Bytes::from_static(b"I\x00\x00>\xa1N\x01\x00"),
+                },
+            ),
+            (
+                "the Begin that opens its transaction",
+                PgItem::Begin {
+                    xid: 722,
+                    final_lsn: 0x2_132f_e0f8,
+                },
+            ),
+            (
+                "the Commit that would save the cursor",
+                PgItem::Commit {
+                    end: 0x2_132f_e128,
+                    cursor: "2/132FE128".to_string(),
+                },
+            ),
+            ("a TRUNCATE", PgItem::Truncate),
+        ] {
+            let e = Engine::on_postgres_item(item).expect_err(&format!("{what} is refused"));
+            let m = e.to_string();
+            for want in ["S2h", "from_pg_text", "RowImage", "S5d-2", "postgres://"] {
+                assert!(
+                    m.contains(want),
+                    "{what}: the refusal does not name {want}: {m}"
+                );
+            }
+            assert!(
+                m.starts_with("the ") || m.starts_with("a TRUNCATE"),
+                "{what}: the refusal does not say which item it is refusing: {m}"
+            );
+        }
+    }
+
+    /// The two items that carry no change are not refused: a stream whose first idle beat killed it
+    /// could never be observed, and a record with no handling here is not an error either (the
+    /// reader already decided what was malformed, and refused that).
+    #[test]
+    fn the_postgresql_arm_accepts_the_items_that_change_nothing() {
+        assert!(Engine::on_postgres_item(PgItem::Heartbeat).is_ok());
+        assert!(Engine::on_postgres_item(PgItem::Other).is_ok());
+    }
+
+    /// The drain queue's two rules hold on the PostgreSQL arm too, which is the only place its
+    /// bytes are bounded: a row is charged the record it carries (so `Config::mem`'s bound means
+    /// the same amount of WAL on either family), and a beat is dropped rather than queued (one
+    /// taken from the queue would move the position past the events behind it).
+    #[test]
+    fn the_drained_queue_charges_a_postgresql_row_and_drops_its_beat() {
+        use crate::pgsrc::stream::PgOp;
+        let max = crate::mem::MemoryBudget::fallback().drain_max_bytes;
+        let mut d = Drained::new(max);
+        d.push(Ok(Some(SourceItem::Postgres(PgItem::Heartbeat))), "2/0");
+        assert!(
+            d.file.is_none() && d.bytes == 0 && d.pop().is_none(),
+            "a PostgreSQL beat is not queued, as a binlog beat is not"
+        );
+
+        let mut d = Drained::new(max);
+        let record = bytes::Bytes::from(vec![b'I'; 100]);
+        d.push(
+            Ok(Some(SourceItem::Postgres(PgItem::Row {
+                rel_id: 16385,
+                op: PgOp::Update,
+                data: record.clone(),
+            }))),
+            "2/0",
+        );
+        assert_eq!(
+            d.bytes,
+            64 + 100,
+            "a row is charged the bytes of the pgoutput record it hands over unmoved"
+        );
+        assert_eq!(
+            d.file.as_deref(),
+            Some("2/0"),
+            "the position it was read at"
+        );
+        match d.pop() {
+            Some(Ok(Some(SourceItem::Postgres(PgItem::Row {
+                rel_id,
+                op: PgOp::Update,
+                data,
+            })))) => {
+                assert_eq!(rel_id, 16385);
+                assert_eq!(data, record, "the same record, unmoved through the queue");
+            }
+            other => panic!("the row came back as {other:?}"),
+        }
+        assert_eq!(d.bytes, 0, "and the queue's total goes back with it");
+
+        let mut d = Drained::new(max);
+        d.push(
+            Ok(Some(SourceItem::Postgres(PgItem::Begin {
+                xid: 1,
+                final_lsn: 100,
+            }))),
+            "2/0",
+        );
+        d.push(
+            Ok(Some(SourceItem::Postgres(PgItem::Commit {
+                end: 200,
+                cursor: "0/C8".to_string(),
+            }))),
+            "2/0",
+        );
+        assert_eq!(
+            d.bytes, 128,
+            "a boundary is a slot, not a payload: the same flat charge an Other event gets"
+        );
+    }
+
+    /// The ruling's other half: the arm above is provably unreachable in production, so refusing
+    /// is not a silent failure a user can hit. Both doors are checked — the config's (a
+    /// `postgres://` source DSN never becomes a run) and the reader's (the family selects the
+    /// PostgreSQL arm, and the binlog connect is not a way to it, so no run can stream PostgreSQL
+    /// items through a MySQL position).
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_postgresql_stream_is_refused_before_it_reaches_the_engine() {
+        let mut m = std::collections::HashMap::new();
+        m.insert(
+            "LAZYVIEW_DSN".to_string(),
+            "postgres://lv:lv@127.0.0.1:5432/app".to_string(),
+        );
+        let e = crate::config::Config::from_lookup(|k| m.get(k).cloned())
+            .expect_err("a postgres:// LAZYVIEW_DSN is refused by the config");
+        assert!(
+            e.to_string()
+                .contains("PostgreSQL sources are not supported yet"),
+            "the config's refusal is not the named one: {e}"
+        );
+
+        let opts = mysql_async::Opts::from_url("mysql://lv:lv@127.0.0.1:3306/app")
+            .expect("a MySQL-family Opts to hand the wrong family's connect");
+        let e = match Reader::connect(
+            crate::dialect::Family::Postgres,
+            opts,
+            7,
+            Flavor::MySql,
+            &Position {
+                file: "mysql-bin.000001".to_string(),
+                pos: 4,
+            },
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        {
+            Ok(_) => panic!(
+                "the binlog connect must refuse the PostgreSQL family, not read a \
+                            postgres:// DSN as mysql_async's Opts"
+            ),
+            Err(e) => e,
+        };
+        assert!(
+            e.to_string().contains("connect_postgres"),
+            "the refusal does not name the call that opens this family: {e}"
+        );
     }
 }
