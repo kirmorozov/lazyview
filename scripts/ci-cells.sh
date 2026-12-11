@@ -358,10 +358,10 @@ src/lib.rs                               base lts
 # second test of tests/pgsrc_items.rs opens the same stream as Reader::connect_postgres and reads it
 # as Reader::next answers, which is what the engine's on_item sits on, and it needs a source for the
 # same two reasons plus a slot to compare the persisted position against. The step is "generic arm +
-# position (pg17 + pg18 + pg19, blocking)"; the four engine::stream::tests names that pin the arm's
-# answers (a change refused with a message naming S2h, the no-change items accepted, the drain
-# queue's charges, and the config refusal that keeps the arm unreachable) are named one by one in
-# "postgres source code", beside the six that pin the mapping below it.
+# position (pg17 + pg18 + pg19, blocking)"; the four names under `engine::stream::tests::` that pin
+# the arm's answers (a change refused with a message naming S2h, the no-change items accepted, the
+# drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
+# in "postgres source code", beside the six that pin the mapping below it.
 #
 # failover_source (PR #558), the four filters after binlog_stream: the purge scenario is its own
 # step of the integration job (ci.yml, one flavor at a time: a live dump pins the binlogs of a

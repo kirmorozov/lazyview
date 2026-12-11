@@ -4239,8 +4239,8 @@ jobs:
       # LSN the commit's cursor carries — the two forms of the resume point cannot tell two stories,
       # which is the property PR S3c's resume builds on. The arm's other half — that a change whose
       # values do not exist yet (PR S2h) is refused with a message naming what is missing, and that
-      # the config keeps a postgres:// source out of the engine entirely — is the four
-      # engine::stream::tests names the "postgres source code" step below runs and greps by name.
+      # the config keeps a postgres:// source out of the engine entirely — is the four names under
+      # engine::stream::tests:: that the "postgres source code" step below runs and greps by name.
       - name: generic arm + position (pg17 + pg18 + pg19, blocking)
         run: |
           generic() {
