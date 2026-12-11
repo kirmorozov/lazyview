@@ -2287,15 +2287,19 @@ jobs:
         # :959-965), so its INVISIBLE and reorder legs would have run there. The ruling chose the
         # narrowed filter over changing that line, so on >= 11.4 those two legs are a coverage gap;
         # issue #7 owns the server behaviour. tests/ is untouched by this PR.
+        # (Also prose, so also outside the script, for the same length reason: why ddl is not in
+        #  shard d's catch-all, and where indexes' by-design reds are declared.)
+        # ddl and indexes are not in shard d's catch-all (scripts/ci-cells.sh SHARDS `own`): ddl runs
+        # once PER FLAVOR in its own loop below, because lv-super's defect-4 ruling (msg_5606ac298ef6)
+        # requires its filter to apply to the exact flavors that cannot serve the test, and ONE
+        # group-wide invocation cannot express that (a libtest --skip speaks for the whole run, not
+        # for one DSN). indexes (#278) runs in its own gated step below, so its by-design reds are
+        # declared through tests/indexes-known-red.txt and never folded into
+        # integration-known-red.txt, whose entries are real, temporary, owner-approved failures.
         run: |
           export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
-          # ddl and indexes are not in shard d's catch-all (scripts/ci-cells.sh SHARDS `own`): ddl runs
-          # once PER FLAVOR in its own loop below, because lv-super's defect-4 ruling (msg_5606ac298ef6)
-          # requires its filter to apply to the exact flavors that cannot serve the test, and ONE
-          # group-wide invocation cannot express that (a libtest --skip speaks for the whole run, not
-          # for one DSN). indexes (#278) runs in its own gated step below, so its by-design reds are
-          # declared through tests/indexes-known-red.txt and never folded into
-          # integration-known-red.txt, whose entries are real, temporary, owner-approved failures.
+          # (why ddl runs per flavor, and where indexes' reds are declared: the paragraph above
+          #  this run: block.)
           # Plain assignments, so a failing script stops the step (bash -e) instead of leaving an empty,
           # green shard.
           shard_suites=$(scripts/ci-cells.sh --binaries "${{ matrix.run }}")
@@ -2436,6 +2440,13 @@ jobs:
           #                                            this test, the same gate; a cell has no
           #                                            PostgreSQL SOURCE to describe a relation from
           #                                            or to ack a slot on (S2g, #57)
+          #   pgsrc_reader_streams_postgres_items_th..-> runs for real: integration-pgsrc, the step
+          #   _rough_the_generic_arm                         "generic arm + position (pg17 + pg18 +
+          #                                            pg19, blocking)": that binary, --exact on this
+          #                                            test, the same gate; same reason — a cell has
+          #                                            no source to open a second walsender on and
+          #                                            nothing to compare a persisted position
+          #                                            against (S2g, #57)
           #   pgsrc_cursor_lsn_text_is_the_...       -> runs for real: integration-pgsrc, the step
           #   pgsrc_cursor_orders_as_the_...             "cursor grammar live (pg17 + pg18 +
           #   pgsrc_cursor_carried_identity_...          pg19, blocking)": that binary, --exact on
@@ -3973,12 +3984,18 @@ jobs:
       # and the statement lazyview sends to make a slot failover-ready), and S2g's item mapping
       # (pgsrc::stream::tests::): the events that become items, what each carries, the row's bytes
       # handed over unmoved, and what is refused instead of passed on -- the contract the live
-      # "items + descriptions + ack" step below exercises on a real slot, and the H1 cursor grammar
-      # that needs no server (the numeric LSN order behind the Cursor, the text round trip, the
-      # carried cluster identity, the refusal of the generic resume path — plus the drift pin that
-      # keeps the copy-set grammar and the slot module's one grammar).
+      # "items + descriptions + ack" step below exercises on a real slot. And the engine's
+      # PostgreSQL arms (engine::stream::tests::), which S2g's part 3 adds: a change whose values
+      # do not exist yet is refused with one message naming PR S2h, the items that carry no change
+      # are accepted, the drain queue charges a row like a binlog row and drops a beat, and the
+      # config's postgres:// refusal is pinned next to the arm it keeps unreachable (lv-super's
+      # ruling of 2026-12-10: the arm exists, compiles, is tested through the enum, and provably
+      # cannot be reached in production until S5d-2 lifts the refusal). The same step names the H1
+      # cursor grammar that needs no server (the numeric LSN order behind the Cursor, the text round
+      # trip, the carried cluster identity, the refusal of the generic resume path — plus the drift
+      # pin that keeps the copy-set grammar and the slot module's one grammar).
       # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
-      - name: postgres source code (parse profile + pg_catalog + source floor + slot + items)
+      - name: postgres source code (parse profile + pg_catalog + source floor + slot + items + arms)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -4014,6 +4031,10 @@ jobs:
             source::postgres::cursor::tests::cursor_text_round_trip \
             source::postgres::cursor::tests::flavor_mismatch_never_orders_equal \
             source::postgres::cursor::tests::can_resume_postgres_bails \
+            engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal \
+            engine::stream::tests::the_postgresql_arm_accepts_the_items_that_change_nothing \
+            engine::stream::tests::the_drained_queue_charges_a_postgresql_row_and_drops_its_beat \
+            engine::stream::tests::the_postgresql_stream_is_refused_before_it_reaches_the_engine \
             2>&1 | tee "$LV_TEST_LOGS/pg-source-tests.log"
           for t in dialect::postgres::tests::parse_profile_is_the_postgresql_one \
                    dialect::postgres::tests::pg_only_constructs_are_refused \
@@ -4041,7 +4062,11 @@ jobs:
                    source::postgres::cursor::tests::identity_survives_a_timeline_change \
                    source::postgres::cursor::tests::cursor_text_round_trip \
                    source::postgres::cursor::tests::flavor_mismatch_never_orders_equal \
-                   source::postgres::cursor::tests::can_resume_postgres_bails; do
+                   source::postgres::cursor::tests::can_resume_postgres_bails \
+                   engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal \
+                   engine::stream::tests::the_postgresql_arm_accepts_the_items_that_change_nothing \
+                   engine::stream::tests::the_drained_queue_charges_a_postgresql_row_and_drops_its_beat \
+                   engine::stream::tests::the_postgresql_stream_is_refused_before_it_reaches_the_engine; do
             grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pg-source-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
       # (2) The phase-3 logical-replication smoke on the live pin, per source major: the three
@@ -4257,6 +4282,29 @@ jobs:
           items pg17 35433
           items pg18 35434
           items pg19 35437
+      # (6c) The S2g generic arm (tests/pgsrc_items.rs, the same binary), same three pins, same
+      # gate. This is the layer above the item layer: what the engine matches on. The arm chosen at
+      # connect is the PostgreSQL one, the item survives the SourceItem::Postgres wrap (boundaries,
+      # the row's own record, the commit's cursor), and the position a flush persists is the same
+      # LSN the commit's cursor carries — the two forms of the resume point cannot tell two stories,
+      # which is the property PR S3c's resume builds on. The arm's other half — that a change whose
+      # values do not exist yet (PR S2h) is refused with a message naming what is missing, and that
+      # the config keeps a postgres:// source out of the engine entirely — is the four names under
+      # engine::stream::tests:: that the "postgres source code" step below runs and greps by name.
+      - name: generic arm + position (pg17 + pg18 + pg19, blocking)
+        run: |
+          generic() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/generic-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_items -- --color never --exact \
+                pgsrc_reader_streams_postgres_items_through_the_generic_arm 2>&1 | tee "$log"
+            grep -q "^test pgsrc_reader_streams_postgres_items_through_the_generic_arm \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_reader_streams_postgres_items_through_the_generic_arm did not run and pass"; exit 1; }
+          }
+          generic pg17 35433
+          generic pg18 35434
+          generic pg19 35437
       # (7) The H1 cursor grammar (tests/pgsrc_cursor.rs, the failover plan #57), live on the same
       # three pins and the same require-by-name gate. Everything on this line is a READ: the
       # server's own words and operators answer for what the copy set (src/source/postgres/

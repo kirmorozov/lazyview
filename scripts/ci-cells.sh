@@ -375,6 +375,15 @@ src/lib.rs                               base lts
 # events to items, needs no server and is the six lib tests under pgsrc::stream::tests::, which the
 # step "postgres source code" names one by one.
 #
+# S2g's part 3 adds the generic surface on top of that layer, and it is routed the same way: the
+# second test of tests/pgsrc_items.rs opens the same stream as Reader::connect_postgres and reads it
+# as Reader::next answers, which is what the engine's on_item sits on, and it needs a source for the
+# same two reasons plus a slot to compare the persisted position against. The step is "generic arm +
+# position (pg17 + pg18 + pg19, blocking)"; the four names under `engine::stream::tests::` that pin
+# the arm's answers (a change refused with a message naming S2h, the no-change items accepted, the
+# drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
+# in "postgres source code", beside the six that pin the mapping below it.
+#
 # H1 (#57, the failover plan) is the same shape a fourth time: the three tests of
 # tests/pgsrc_cursor.rs ask the server for the LSN text and order (pg_lsn output and operators)
 # and for the cluster identity (pg_control_system, current_database) that the copy-set Cursor
@@ -483,6 +492,7 @@ pgsrc_cursor        pgsrc_cursor_carried_identity_round_trips_the_servers_own_wo
 lib                 source::postgres::cursor::tests::                     base pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
+pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster
