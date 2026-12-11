@@ -498,6 +498,7 @@ pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
+lib                 pgsrc::fn_vocab::                                 pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
 lib                 pgsrc::preflight::tests::                         base pgsrc
