@@ -40,6 +40,11 @@
 #      Names carrying a $ are the loop list's job, not the grep's. An invocation is read only
 #      where the run block RUNS one: `cargo test` inside a quoted message is prose, and a
 #      continued line that begins with a shell command is a new command, not more arguments.
+#      A step whose body lives OUTSIDE the workflow is read with its step: a run: block that contains
+#      an interpolation is parsed by GitHub as ONE expression with a length cap, so the big bodies are
+#      scripts called by a short run: line — every scripts/*.sh whose header carries the
+#      `# ci-run-block: <job id>` marker (scripts/ci-shard-d.sh today) goes through this same
+#      extractor, so moving a body out of ci.yml costs no name. The self-test proves both sides.
 #
 #   3. EVERY LAZYVIEW_TEST_STRICT VALUE COVERS SOMETHING. Each comma part of the value is a
 #      prefix (tests/common/mod.rs strict_applies); it must prefix at least one test of the
@@ -73,6 +78,23 @@ set -uo pipefail
 GATE="${BASH_SOURCE[0]:-$0}"
 nf_root=.
 selftest=0
+
+# The CI step scripts that live OUTSIDE the workflow files. A run: block containing an interpolation
+# is parsed by GitHub as ONE expression with a length cap (quoted 21000, comments counted), so a big
+# step body is a script the step calls with a short run: line — scripts/ci-shard-d.sh, the cells'
+# shard-D body, is one. Such a file IS part of that step for this gate, and it says so in its header
+# with `# ci-run-block: <job id>`; run_check reads those files with the workflow extractor below, so
+# the names their gates assert on are still checked. Scripts/ci-cells.sh discovers them the same way
+# (its self-test case 3), and the self-test here proves a marked fixture script is read and an
+# unmarked one is not. Run from the root of the checked tree, as the file lists below are.
+nf_step_scripts() {
+  local f
+  for f in scripts/*.sh; do
+    [ -f "$f" ] || continue
+    head -n 8 "$f" | grep -qE '^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+' && printf '%s\n' "$f"
+  done
+  return 0
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -485,6 +507,11 @@ run_check() {
       find tests -maxdepth 1 -type f -name '*.txt' 2>/dev/null | sort >"$work/txt_have"
       find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | sort >"$work/wf_files"
     fi
+    # The step bodies that moved OUT of the workflow files are read as part of their step (see
+    # nf_step_scripts): for them the workflow's run: line is only a call, so every name this gate
+    # checks — by-name gates, --exact/--skip filters, the lv_shard_d_proof pair, strict values — sits
+    # in the script now. Appended after the file lists, so the order is workflows then step scripts.
+    nf_step_scripts >>"$work/wf_files"
 
     # ---- the name and label sets ---------------------------------------------------------------
     grep -E '\.rs$' "$work/fn_files" >"$work/rust_files" || true
@@ -671,6 +698,11 @@ if [ "$selftest" -eq 1 ]; then
   SCRATCH_DOC="tmp/bench-report${SFX}"         # prose naming host tooling: allowed, and proven so
   FIX_SCRIPT="nf-fixture${SFX}"                # a scripts/ name only this fixture ships
   FIX_HELPER="nf-helper${SFX}"                 # a scratch a fixture WRITES and runs in one file
+  FIX_STEP="nf-step-script${SFX}"              # a CI step body that lives outside the workflow
+  CI_BLOCK_MARKER="# ci-run-block:"             # the header marker nf_step_scripts discovers by
+                                               # (assembled here for the same reason as the names
+                                               # above: a marker at column 0 of this file would make
+                                               # this gate a step script of its own)
   NO_TOOL="no_such_tool${SFX}"                 # the three names below are the fixtures' SUBJECTS:
   NO_LIST="no-such-list.txt"                   # files that must NOT exist, so they are never spelled
                                                # whole in this file. This script is itself scanned by
@@ -792,6 +824,18 @@ jobs:
         run: |
           cargo test --locked --release --lib -- --exact --nocapture widget_theta_lib_case 2>&1 | tee s.log
 EOF
+    # A CI step body that lives OUTSIDE the workflow files: the shape GitHub's expression-length cap
+    # forces (a run: block that interpolates is one expression, capped, so the big bodies are scripts
+    # the step calls — ci.yml's shard-D step is one). Everything the gate reads out of a run block is
+    # here instead of in ci.yml: the binary it runs, a by-name gate, an lv_shard_d_proof pair. Every
+    # name is real, so the green fixture stays green with this file present — and the marker line is
+    # assembled from ${CI_BLOCK_MARKER} so this gate's own source is not discovered as a step script.
+    { printf '%s\n' '#!/usr/bin/env bash' \
+        "${CI_BLOCK_MARKER} cells \"fixture step\"" \
+        'scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos -- --test-threads=1 --color never 2>&1 | tee c.log' \
+        'grep -q "^test chaos_alpha_runs_end_to_end \.\.\. ok$" c.log || exit 1' \
+        'lv_shard_d_proof chaos chaos_beta_flaky_case "$LV_FILTER" "$run"' \
+      >"$repo/scripts/${FIX_STEP}"; }
   }
 
   n_pass=0
@@ -922,6 +966,27 @@ EOF
   sed -i 's/widget_theta_lib_case widget_iota_async_case/widget_phantom_exact_case widget_iota_async_case/' \
     "$repo/.github/workflows/ci.yml"
   expect "a phantom --exact name blocks" 1 "widget_phantom_exact_case"
+
+  # A CI step script (the shape GitHub's expression-length cap forces, see nf_step_scripts): its
+  # by-name gate and its lv_shard_d_proof pair are its step's assertions, so a real name passes...
+  fresh_repo
+  expect "a step script's gates are read as its step's" 0 "0 findings" "!::error"
+
+  # ...a name no suite has, asserted only in that script, blocks (this is the ci.yml shard-D body's
+  # shape: move it out of the workflow and the gate must still see the names it judges).
+  fresh_repo
+  sed -i 's/chaos_alpha_runs_end_to_end/phantom_script_case/' "$repo/scripts/${FIX_STEP}"
+  expect "a phantom by-name gate inside a step script blocks" 1 \
+    "phantom_script_case" "scripts/${FIX_STEP}"
+
+  # And the marker is what wires it: the same phantom name in an UNMARKED script is ordinary shell,
+  # which the workflow extractor does not read. Rename that header line and the blindness this case
+  # expects is the bug — which is why the real scripts/ci-shard-d.sh says its readers depend on it.
+  fresh_repo
+  sed -i 's/chaos_alpha_runs_end_to_end/phantom_script_case/' "$repo/scripts/${FIX_STEP}"
+  sed -i '2s/.*/# the marker is gone: this file is ordinary shell to the gate now/' \
+    "$repo/scripts/${FIX_STEP}"
+  expect "an unmarked script is not read as a CI step" 0 "0 findings" "!phantom_script_case"
 
   # A named script that is not in the repo, and a named list file that is not there: the two names
   # come from the pieces above so the gate does not flag its own source for the shapes it tests.
