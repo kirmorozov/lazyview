@@ -565,7 +565,49 @@ jobs:
           # Strict on the named tests: a SKIP here fails the step instead of hiding a lost lane
           # (the read endpoint must not be able to go unproven quietly).
           LAZYVIEW_TEST_STRICT: "read_endpoint_without_settings_reads_the_source,read_endpoint_lagging_reader_is_waited_for,read_endpoint_lagging_reader_fails_at_the_bound,read_endpoint_delayed_applier_completes_with_correct_rows,read_endpoint_blocked_lookup_is_cancelled_at_the_deadline,read_endpoint_refuses_reader_that_is_the_writer,read_endpoint_refuses_unreachable_reader_without_falling_back,read_endpoint_refuses_reader_the_flavor_cannot_fence"
+        shell: bash
         run: |
+          # Re-pair the mysql84 family first (round 6, run 48660030850). The promote step above
+          # ends with the reader's GTID state gone: the promote scenario's "older restore" leg runs
+          # RESET BINARY LOGS AND GTIDS on mysql84b (tests/failover_source.rs:1195) — data kept,
+          # @@GLOBAL.gtid_executed emptied, the a->b channel left configured but stopped — and the
+          # scenario has no reason to re-pair, it tests the promoted node, not the family. A plain
+          # START REPLICA after that is a landmine: the applier re-requests the writer's WHOLE
+          # history and the coordinator dies on the writer's first non-idempotent write, the wiring
+          # step's INSERT INTO lvcl.entities VALUES (1,1),(2,2),(777,777) — 1062 "duplicate entry"
+          # at binlog.000003 end_log_pos 915 (run 48660030850: every pair case then SKIPped and
+          # LAZYVIEW_TEST_STRICT refused, `3 passed; 5 failed`). It could only spring now: while
+          # the promote step was gated off (`if: false`, #576) no pair consumer ran after it.
+          # A step that tests on the pair owns the pair it tests on: declare the reader's data the
+          # writer's executed state (the canonical gtid_purged re-pair), rewire, start — and PROVE
+          # the channel with a canary before the first case runs, the way the wiring step proves
+          # its own pair (the wiring's id=777 row predates this and cannot re-prove it).
+          q() { docker compose exec -T -e Q="$2" "$1" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -uroot -proot -NB -e "$Q"'; }
+          vert() { docker compose exec -T -e Q="$2" "$1" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -uroot -proot -E -e "$Q"'; }
+          addr() { local c; c=$(docker compose ps -aq "$1" | head -1); [ -n "$c" ] || { echo "::error::no container for $1" >&2; return 1; }; docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$c" | awk '{print; exit}'; }
+          A=$(addr mysql84a)
+          if [ -z "$A" ]; then echo "::error::no address for mysql84a" >&2; exit 1; fi
+          q mysql84b "STOP REPLICA; RESET REPLICA ALL;"
+          SET=$(q mysql84a "SELECT @@GLOBAL.gtid_executed" | tr -d '\n ')
+          q mysql84b "RESET BINARY LOGS AND GTIDS"
+          q mysql84b "SET GLOBAL gtid_purged='$SET'"
+          q mysql84b "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$A', SOURCE_PORT=3306, SOURCE_USER='lvdoc', SOURCE_PASSWORD='doc', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1; START REPLICA;"
+          # the promote leg left the reader writable; a reader is a reader (the posture the wiring
+          # step asserts at the job's start).
+          q mysql84b "SET GLOBAL read_only=1"
+          canary=lvcl_reread_$$
+          q mysql84a "CREATE DATABASE $canary"
+          ok=0
+          for _ in $(seq 1 300); do
+            if [ "$(q mysql84b "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='$canary'")" = 1 ]; then ok=1; break; fi
+            sleep 0.2
+          done
+          if [ "$ok" != 1 ]; then
+            vert mysql84b "SHOW REPLICA STATUS" | grep -E "Replica_IO_Running|Replica_SQL_Running|Last_IO_Error|Last_SQL_Error" || true
+            echo "::error::mysql84b did not replicate the re-pair canary within 60 s"
+            exit 1
+          fi
+          q mysql84a "DROP DATABASE $canary"
           # Only the cases this family can run, named: a case that needs a shape the family
           # is not (an async replica pair here, a wsrep member, a GR secondary) would print a
           # SKIP, and this job's skip guard has no allowlist — a skipped case is not a passed
