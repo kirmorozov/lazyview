@@ -1287,9 +1287,10 @@ impl Engine {
             match reader.relation(id) {
                 Ok(t) => truncated.relations.push((t.schema.clone(), t.name.clone())),
                 Err(e) => {
-                    // Loud on purpose: this is the one case that makes the answer over-wide, and
-                    // the reason is the publication's, not the engine's (S3e's PR body names the
-                    // pre-flight follow-up that turns it into a finding).
+                    // Loud on purpose: this is the one case that makes the answer over-wide. It is
+                    // not a publication left without `truncate` — the connect pre-flight refuses
+                    // such a publication before a run starts (`pgsrc::preflight::check_publication`)
+                    // — it is a relation this session has simply never seen a row of.
                     warn!(
                         relation = id,
                         "a TRUNCATE named a relation this stream never saw a row of: {e:#}"
