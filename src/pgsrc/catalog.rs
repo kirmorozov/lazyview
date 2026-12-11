@@ -487,18 +487,21 @@ fn fk_action(code: &str) -> FkAction {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The SQL audit (task_e8ea84d243ab, 2026-12-10): live legs for the `pg_catalog` reads of this
+// The SQL audit (task_e8ea84d243ab, 2026-12-10/11): live legs for the `pg_catalog` reads of this
 // module. The unit tests above feed fixtures; these run every statement of the module against a
-// real server, so a statement that is syntactically broken for one supported major — the shape
-// of the KEYS_SQL bug that S2g part 2 owns — cannot hide until a handler is wired.
+// real server, so a statement that is syntactically broken for one supported major cannot hide
+// until a handler is wired. That is exactly what this audit found: KEYS_SQL joined
+// `pg_constraint` on con.indrelid / con.indexrelid, columns pg_constraint does not have, so
+// EVERY call died with a 42703 on every major. S2g part 2 (#689, landed 2026-12-10) fixed the
+// join to con.conrelid / con.conindid, and the legs below now run the fixed statement — including
+// `load_table_pg` end to end on a plain table, the path that was unexecutable while KEYS_SQL was
+// broken and the reason the first shape of this audit could only prove the arms that bail before
+// `load_keys`.
 //
-// They reach the private functions directly (a child module of this file) for one reason:
-// `load_table_pg` cannot be run against a plain table yet — it calls `load_keys`, whose KEYS_SQL
-// references `pg_constraint` columns that do not exist (the bug the S2g part 2 PR fixes; until
-// it lands, EVERY call on a plain table dies with a 42703). What IS run end to end here is the
-// part of `load_table_pg` that precedes `load_keys`: the relkind probe and the view refusal, for
-// every relkind arm. The `pgsrc::relation` handler that calls `load_table_pg` gets its live leg
-// with S2g part 2.
+// They reach the private functions directly (a child module of this file) because the statements
+// they prove are private, exactly like the TLS legs of `src/target/postgres/connect.rs`; the
+// columns probe, the relkind refusals, the keys probe and the FK probe each get their own leg,
+// so a red names the statement, not the loader.
 //
 // Gated on the servers the CI `integration-pgsrc` job starts (pg17/pg18/pg19), exactly like the
 // TLS legs of `src/target/postgres/connect.rs`: `LAZYVIEW_TEST_PG_DSNS` names them, an unset
@@ -511,11 +514,14 @@ mod live {
     use crate::catalog::FkAction;
     use crate::livetest::{servers, Db};
 
-    /// The DDL of both legs, in schema `{s}`: one table with every `pg_attribute` shape the
-    /// probe reads (NOT NULL, a typed varchar, a generated STORED column, an IDENTITY column
-    /// and a dropped column that must stay invisible), a view, a materialized view and a
-    /// sequence for the relkind arms, and a parent/child pair for the FK probe — one cascading
-    /// single-column FK, one cascading composite FK, one NO ACTION FK (the loader drops it).
+    /// The DDL of every leg of this module, in schema `{s}`: one table with every
+    /// `pg_attribute` shape the probe reads (NOT NULL, a typed varchar, a generated STORED
+    /// column, an IDENTITY column and a dropped column that must stay invisible), a view, a
+    /// materialized view and a sequence for the relkind arms, a parent/child pair for the FK
+    /// probe — one cascading single-column FK, one cascading composite FK, one NO ACTION FK
+    /// (the loader drops it) — and the keys fixtures: `key_src` with a PRIMARY, one usable
+    /// composite UNIQUE (both columns NOT NULL) and two the loader must drop (a UNIQUE on a
+    /// nullable column, a UNIQUE on an expression), and `key_any` with no key at all.
     fn ddl(schema: &str) -> Vec<String> {
         let s = quote(schema);
         vec![
@@ -538,6 +544,20 @@ mod live {
                        pb integer, \
                        plain integer REFERENCES {s}.fk_parent (id), \
                        CONSTRAINT fk_comp FOREIGN KEY (pa, pb) REFERENCES {s}.fk_parent (a, b) ON DELETE CASCADE)"),
+            // The keys fixtures. `key_src_nu` and `key_src_expr` reach `keys_from` as rows too
+            // (KEYS_SQL joins pg_constraint on contype IN ('p','u')) and must be DROPPED there,
+            // not errored: a nullable unique column admits several NULL rows, an expression part
+            // has no column name. The ALTERs are separate statements: CREATE TABLE takes a
+            // column list, an expression UNIQUE needs the index grammar of ALTER TABLE.
+            format!("CREATE TABLE {s}.key_src ( \
+                       id integer PRIMARY KEY, \
+                       u1 integer NOT NULL, \
+                       u2 integer NOT NULL, \
+                       nullable_u integer)"),
+            format!("ALTER TABLE {s}.key_src ADD CONSTRAINT key_src_u12 UNIQUE (u1, u2)"),
+            format!("ALTER TABLE {s}.key_src ADD CONSTRAINT key_src_nu UNIQUE (nullable_u)"),
+            format!("ALTER TABLE {s}.key_src ADD CONSTRAINT key_src_expr UNIQUE ((u1 + u2))"),
+            format!("CREATE TABLE {s}.key_any (x integer)"),
         ]
     }
 
@@ -635,8 +655,8 @@ mod live {
             db.exec(&ddl(&db.schema)).await.unwrap();
             let s = db.schema.clone();
             let client = &db.client;
-            // Every refusal runs end to end — each one returns before `load_keys`, so none of
-            // them can trip the KEYS_SQL bug S2g part 2 owns. A plain table must NOT be tried.
+            // Every refusal runs end to end: each returns before `load_keys`, so this leg owns
+            // the arms that bail early and the keys leg owns the KEYS_SQL path below them.
             let missing = load_table_pg(client, &s, "no_such_table")
                 .await
                 .unwrap_err();
@@ -748,6 +768,149 @@ mod live {
             assert!(
                 broken.contains("fk_child_pid_fkey") && broken.contains("pid"),
                 "{f}: the CA1 error names the constraint and the column, got {broken}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_probe_reads_a_live_table() {
+        let Some(servers) = servers("pgsrc::catalog::live::keys_probe_reads_a_live_table") else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "cat_key").await.unwrap();
+            db.exec(&ddl(&db.schema)).await.unwrap();
+            let s = db.schema.clone();
+            let client = &db.client;
+            // KEYS_SQL, statement by statement: one table with the PRIMARY only, one with the
+            // PRIMARY plus three UNIQUE constraints (one usable, two the loader must drop), and
+            // one with no key at all — the empty answer, which must be no rows, not an error.
+            let attrs = read_attributes(client, &s, "attr_src").await.unwrap();
+            let attr_keys =
+                load_keys(client, &s, "attr_src", &columns_from_pg_rows(attrs))
+                    .await
+                    .unwrap();
+            let attrs = read_attributes(client, &s, "fk_parent").await.unwrap();
+            let parent_keys =
+                load_keys(client, &s, "fk_parent", &columns_from_pg_rows(attrs))
+                    .await
+                    .unwrap();
+            let attrs = read_attributes(client, &s, "key_src").await.unwrap();
+            let src_cols = columns_from_pg_rows(attrs);
+            let src_keys = load_keys(client, &s, "key_src", &src_cols).await.unwrap();
+            let attrs = read_attributes(client, &s, "key_any").await.unwrap();
+            let any_keys =
+                load_keys(client, &s, "key_any", &columns_from_pg_rows(attrs))
+                    .await
+                    .unwrap();
+            // The fixture check that keeps the drop-assertions below honest: all three UNIQUE
+            // constraints must really exist on the server, or a missing one would make the
+            // `unique_keys == [[u1, u2]]` answer pass vacuously (the `rows` helper reads with
+            // try_get, the same rule as every read in this module).
+            let ucons = db
+                .rows(&format!(
+                    "SELECT con.conname::text FROM pg_constraint con \
+                       JOIN pg_class c ON c.oid = con.conrelid \
+                       JOIN pg_namespace n ON n.oid = c.relnamespace \
+                      WHERE n.nspname::text = '{s}' AND c.relname::text = 'key_src' \
+                        AND con.contype = 'u' \
+                      ORDER BY 1"
+                ))
+                .await
+                .unwrap();
+            db.cleanup().await;
+            let f = &server.flavor;
+            // `attr_src`: the PRIMARY over `id` (column 0), nothing else.
+            assert_eq!(attr_keys.0, vec![0], "{f}: attr_src PRIMARY is the id column");
+            assert!(
+                attr_keys.1.is_empty(),
+                "{f}: attr_src has no UNIQUE key, got {:?}",
+                attr_keys.1
+            );
+            // `fk_parent`: its UNIQUE(a, b) is over NULLABLE columns — `keys_from` drops it (a
+            // nullable unique column admits several NULL rows), so only the PRIMARY survives.
+            assert_eq!(parent_keys.0, vec![0], "{f}: fk_parent PRIMARY is the id column");
+            assert!(
+                parent_keys.1.is_empty(),
+                "{f}: a nullable UNIQUE is not a key, got {:?}",
+                parent_keys.1
+            );
+            // `key_src`: the three constraints really exist (the fixture check), and exactly
+            // the one usable key arrives: (u1, u2), ordinals 1 and 2 in attnum order. The
+            // nullable single-column UNIQUE and the expression UNIQUE are dropped, not errored
+            // (only an unusable PRIMARY is the loud bail — that arm cannot happen live, a
+            // PRIMARY column is implicitly NOT NULL).
+            let ucons: Vec<&str> = ucons.iter().map(|r| r[0].as_deref().unwrap_or_default()).collect();
+            assert_eq!(
+                ucons,
+                ["key_src_expr", "key_src_nu", "key_src_u12"],
+                "{f}: the fixture must really have all three UNIQUE constraints"
+            );
+            assert_eq!(src_keys.0, vec![0], "{f}: key_src PRIMARY is the id column");
+            assert_eq!(
+                src_keys.1,
+                vec![vec![1, 2]],
+                "{f}: only the NOT NULL composite UNIQUE is a key, got {:?}",
+                src_keys.1
+            );
+            // `key_any`: no key at all is an empty answer, not a failure.
+            assert!(
+                any_keys.0.is_empty() && any_keys.1.is_empty(),
+                "{f}: an unkeyed table has no keys, got pk {:?} unique {:?}",
+                any_keys.0,
+                any_keys.1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn load_table_pg_reads_a_plain_table() {
+        let Some(servers) = servers("pgsrc::catalog::live::load_table_pg_reads_a_plain_table")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "cat_full").await.unwrap();
+            db.exec(&ddl(&db.schema)).await.unwrap();
+            let s = db.schema.clone();
+            let client = &db.client;
+            // The whole loader on a plain table — relkind probe, COLUMNS_SQL, KEYS_SQL, FK_SQL
+            // in one call. This path was UNEXECUTABLE when the audit began: KEYS_SQL died with
+            // a 42703 on every call until S2g part 2 (#689) fixed its pg_constraint join, so
+            // this leg is that fix's live proof on the shape the loader itself takes.
+            let child = load_table_pg(client, &s, "fk_child").await.unwrap();
+            let src = load_table_pg(client, &s, "key_src").await.unwrap();
+            db.cleanup().await;
+            let f = &server.flavor;
+            assert_eq!(child.schema, s, "{f}: schema echoed");
+            assert_eq!(child.name, "fk_child", "{f}: name echoed");
+            assert!(!child.is_view, "{f}: a plain table is not a view");
+            let names: Vec<&str> = child.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["id", "pid", "pa", "pb", "plain"],
+                "{f}: fk_child columns in attnum order"
+            );
+            assert_eq!(child.pk, vec![0], "{f}: fk_child PRIMARY is the id column");
+            assert!(
+                child.unique_keys.is_empty(),
+                "{f}: fk_child has no usable UNIQUE key, got {:?}",
+                child.unique_keys
+            );
+            // The shape (two cascades, the NO ACTION FK dropped) is the FK leg's deep
+            // assertion; here the point is that the full loader REACHES and returns them.
+            assert_eq!(child.cascades.len(), 2, "{f}: both cascading FKs arrive, got {:?}", child.cascades);
+            assert_eq!(
+                child.cascades[0].parent,
+                (s.clone(), "fk_parent".to_string()),
+                "{f}: both FKs point at fk_parent"
+            );
+            assert_eq!(src.pk, vec![0], "{f}: key_src PRIMARY through the full loader");
+            assert_eq!(
+                src.unique_keys,
+                vec![vec![1, 2]],
+                "{f}: key_src UNIQUE (u1, u2) through the full loader, got {:?}",
+                src.unique_keys
             );
         }
     }

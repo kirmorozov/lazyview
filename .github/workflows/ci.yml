@@ -4068,11 +4068,12 @@ jobs:
         # The SQL audit (task_e8ea84d243ab): the live legs of `src/pgsrc/catalog.rs`' pg_catalog
         # reads, in-crate (`mod live`, the private functions reached directly like the #521 TLS
         # legs), run by name per major with REQUIRE_PG=1 (the slot step's shape below). They prove
-        # COLUMNS_SQL, the relkind probe with its view/materialized-view/sequence refusals, and
-        # FK_SQL against a real cascading FK pair — every catalog statement of the module except
-        # KEYS_SQL, which no leg may execute until S2g part 2 fixes its `pg_constraint` join (the
-        # one bug of its kind this audit found, and the reason `load_table_pg` cannot run on a
-        # plain table yet). REQUIRE_PG=1 fails a missing server; the by-name grep is the belt.
+        # COLUMNS_SQL, the relkind probe with its view/materialized-view/sequence refusals,
+        # KEYS_SQL and FK_SQL against a real server — every catalog statement of the module,
+        # plus `load_table_pg` end to end on a plain table. KEYS_SQL was the one bug of its kind
+        # this audit found (its `pg_constraint` join named columns that do not exist, a 42703 on
+        # every call); S2g part 2 (#689) fixed the join, and these names are that fix's proof.
+        # REQUIRE_PG=1 fails a missing server; the by-name grep is the belt.
         if: always() && !cancelled() && steps.servers-up.outcome == 'success'
         timeout-minutes: 10
         run: |
@@ -4084,10 +4085,14 @@ jobs:
               --color never --test-threads=1 --exact --nocapture \
               pgsrc::catalog::live::columns_probe_reads_a_live_table \
               pgsrc::catalog::live::load_table_pg_refuses_view_matview_sequence_and_nothing \
-              pgsrc::catalog::live::foreign_keys_probe_reads_a_live_pair 2>&1 | tee "$log"
+              pgsrc::catalog::live::foreign_keys_probe_reads_a_live_pair \
+              pgsrc::catalog::live::keys_probe_reads_a_live_table \
+              pgsrc::catalog::live::load_table_pg_reads_a_plain_table 2>&1 | tee "$log"
             for t in columns_probe_reads_a_live_table \
                      load_table_pg_refuses_view_matview_sequence_and_nothing \
-                     foreign_keys_probe_reads_a_live_pair; do
+                     foreign_keys_probe_reads_a_live_pair \
+                     keys_probe_reads_a_live_table \
+                     load_table_pg_reads_a_plain_table; do
               grep -qF "SKIP pgsrc::catalog::live::$t:" "$log" \
                 && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
               grep -q "^test pgsrc::catalog::live::$t \.\.\. ok$" "$log" \
