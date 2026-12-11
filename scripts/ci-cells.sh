@@ -231,6 +231,14 @@ src/dialect/postgres.rs                  base lts pgall pgsrc
 # their TLS session here, so a change to it runs the pg target legs AND the source legs (the TLS one
 # included: integration-pgsrc runs it in the step "transport over TLS").
 src/tls.rs                               base groups pg multi pgsrc
+# the live-server harness of the SQL audit (task_e8ea84d243ab, cfg(test)-only: never compiled
+# into the library or the binary): it serves the two in-crate live-leg modules only, so its
+# route is exactly the two jobs that run those legs. target::postgres::live runs by name in
+# integration-pg (the step "target-side live SQL leg", unit pg), pgsrc::catalog::live in
+# integration-pgsrc (the step "catalog live SQL leg", unit pgsrc); base covers the compile of
+# the lib tests (the cells run them with no server, where they skip). A change here that broke
+# the harness would otherwise ship while both live steps stayed green on the old binary shape.
+src/livetest.rs                          base pg pgsrc
 src/pgsrc/*                              base pgsrc
 src/pgoutput*                            base pgsrc
 # replication: binlog, positions, GTIDs, fences (version-sensitive: every flavor)
@@ -441,6 +449,21 @@ src/lib.rs                               base lts
 # pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
 # this suite. LAZYVIEW_TEST_STRICT=xa_ plus REQUIRE_PG=1 make a skip of this test a failure there, so the
 # number the finding rests on (that read count does not grow with the view) is proven in CI, not assumed.
+# The SQL audit (task_e8ea84d243ab, 2026-12-10) adds two lib legs rows below:
+# `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
+# setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
+# reconcile and its INVALID sweep, the write statements, the fence), run by name per major by the
+# ci.yml step "target-side live SQL leg" of integration-pg with LAZYVIEW_TEST_REQUIRE_PG=1 (every
+# major on the full tier, the newest GA on fast). `pg` and not `pgall`: integration-pg-multi runs
+# no such step, and naming it would claim a cell that does not read these tests.
+# `pgsrc::catalog::live::` (unit pgsrc) — the live legs of the pg_catalog reads of
+# src/pgsrc/catalog.rs (COLUMNS_SQL, the relkind probe with its view/matview/sequence refusals,
+# KEYS_SQL — broken when the audit found it, fixed by S2g part 2 (#689) and run live ever since,
+# through load_keys and through the full load_table_pg on a plain table — and FK_SQL), run by
+# name per major by the ci.yml step
+# "catalog live SQL leg" of integration-pgsrc with LAZYVIEW_TEST_REQUIRE_PG=1, the slot legs'
+# shape above. Both filters are the whole module, so rule 5 requires every new leg by name in its
+# step — a leg that stops running turns that step red instead of vanishing quietly.
 LEGS='
 lib                 *                                               base
 lib                 dialect::postgres::tests::                      base pgsrc
@@ -449,6 +472,7 @@ lib                 pgsrc::walsender::tests::                                   
 lib                 pgsrc::transport::tests::the_source_floor_refuses_16_and_accepts_17  base pgsrc
 lib                 pgsrc::transport::tests::the_version_answer_must_be_one_number       base pgsrc
 lib                 target::postgres::connect::tests::verify_full_  pgall
+lib                 target::postgres::live::                        pg
 lib                 scale_check::                               none the nightly report of the dedup core: the scale job of .github/workflows/nightly.yml measures it in release, advisory and never on a pull request, and the debug lib steps of ci.yml filter it out
 lazyview            *                                               base
 regressions         reg_multi_target_with_one_down                  cells multi
@@ -473,6 +497,7 @@ pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
+lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
 lib                 pgsrc::preflight::tests::                         base pgsrc

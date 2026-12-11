@@ -3301,6 +3301,49 @@ jobs:
             grep -q "^test target::postgres::connect::tests::$t \.\.\. ok$" "$log" \
               || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
           done
+      - name: target-side live SQL leg (session, probes, hand_made, reconcile, writes, fence)
+        # The SQL audit (task_e8ea84d243ab): the in-crate live legs of `src/target/postgres.rs`
+        # (`mod live`), run by name on every supported major the cell starts (the newest GA on
+        # the fast tier), the way the `targets_pg_` step above pins its legs per major. REQUIRE_PG=1
+        # turns a missing server into a failure, and the by-name grep is the belt: a leg that
+        # printed SKIP instead of running is red here, never green as a skip (the #521 TLS leg's
+        # shape). These legs prove the statements no engine suite reaches (the CONCURRENTLY
+        # reconcile's refusal sweep, `hand_made`, the ownership marker, both materialized filters,
+        # the keyless surplus delete, the fence) and pin the engine-driven ones directly.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        timeout-minutes: 15
+        run: |
+          tgtlive() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pg-target-live-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+              --color never --test-threads=1 --exact --nocapture \
+              target::postgres::live::pool_backends_carry_the_session_and_their_pid \
+              target::postgres::live::catalog_probes_read_a_built_table \
+              target::postgres::live::hand_made_indexes_are_classified \
+              target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
+              target::postgres::live::write_statements_update_and_read_a_live_table \
+              target::postgres::live::fence_terminates_the_fenced_backend 2>&1 | tee "$log"
+            for t in pool_backends_carry_the_session_and_their_pid catalog_probes_read_a_built_table \
+                     hand_made_indexes_are_classified declared_indexes_converge_and_invalid_ones_are_swept \
+                     write_statements_update_and_read_a_live_table fence_terminates_the_fenced_backend; do
+              grep -qF "SKIP target::postgres::live::$t:" "$log" \
+                && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
+              grep -q "^test target::postgres::live::$t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+          }
+          if [ "$FULL" = true ]; then
+            tgtlive pg16 35432
+            tgtlive pg15 35431
+            tgtlive pg17 35433
+            tgtlive pg18 35434
+            tgtlive pg14 35436
+            tgtlive pg19 35437
+          else
+            tgtlive pg19 35437  # fast tier: the newest GA major, as the targets step above
+          fi
       # The harness's own clients speak TLS (PR #673): the proof that the weekly managed matrix can
       # reach the databases it is pointed at, on BOTH halves of a leg. Until this PR every PostgreSQL
       # session the test harness opened used `tokio-postgres::NoTls`, so a managed row (its parameter
@@ -4097,6 +4140,44 @@ jobs:
       # LAZYVIEW_TEST_REQUIRE_PG=1 (a missing server fails) and LAZYVIEW_TEST_STRICT=pgsrc_ (a SKIP
       # fails), so a missing or skipped run fails the grep gate. The binaries came from the
       # build-tests artifact above; each version only runs (fast).
+      - name: catalog live SQL leg (pg17 + pg18 + pg19, blocking)
+        # The SQL audit (task_e8ea84d243ab): the live legs of `src/pgsrc/catalog.rs`' pg_catalog
+        # reads, in-crate (`mod live`, the private functions reached directly like the #521 TLS
+        # legs), run by name per major with REQUIRE_PG=1 (the slot step's shape below). They prove
+        # COLUMNS_SQL, the relkind probe with its view/materialized-view/sequence refusals,
+        # KEYS_SQL and FK_SQL against a real server — every catalog statement of the module,
+        # plus `load_table_pg` end to end on a plain table. KEYS_SQL was the one bug of its kind
+        # this audit found (its `pg_constraint` join named columns that do not exist, a 42703 on
+        # every call); S2g part 2 (#689) fixed the join, and these names are that fix's proof.
+        # REQUIRE_PG=1 fails a missing server; the by-name grep is the belt.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        timeout-minutes: 10
+        run: |
+          catlive() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pgsrc-catalog-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+              --color never --test-threads=1 --exact --nocapture \
+              pgsrc::catalog::live::columns_probe_reads_a_live_table \
+              pgsrc::catalog::live::load_table_pg_refuses_view_matview_sequence_and_nothing \
+              pgsrc::catalog::live::foreign_keys_probe_reads_a_live_pair \
+              pgsrc::catalog::live::keys_probe_reads_a_live_table \
+              pgsrc::catalog::live::load_table_pg_reads_a_plain_table 2>&1 | tee "$log"
+            for t in columns_probe_reads_a_live_table \
+                     load_table_pg_refuses_view_matview_sequence_and_nothing \
+                     foreign_keys_probe_reads_a_live_pair \
+                     keys_probe_reads_a_live_table \
+                     load_table_pg_reads_a_plain_table; do
+              grep -qF "SKIP pgsrc::catalog::live::$t:" "$log" \
+                && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
+              grep -q "^test pgsrc::catalog::live::$t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+          }
+          catlive pg17 35433
+          catlive pg18 35434
+          catlive pg19 35437
       - name: logical replication smoke (pg17 + pg18 + pg19, blocking)
         run: |
           smoke() {
