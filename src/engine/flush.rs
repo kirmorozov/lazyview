@@ -12,6 +12,7 @@ use crate::lookback::Lookback;
 use crate::meta;
 use crate::metrics::Metrics;
 use crate::otel;
+use crate::pgsrc::stream::PgItem;
 use crate::source::{mysql, Reader, SourceItem};
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
@@ -145,7 +146,15 @@ impl Engine {
                         // `read_any` (the overlap count) counts only a real item: a heartbeat
                         // carries no change and is dropped from the queue. Cost: one
                         // discriminant test on the item the push below matches on anyway.
-                        let real = !matches!(read, Ok(Some(SourceItem::Mysql(Item::Heartbeat))));
+                        // S2g: the PostgreSQL beat is not a change either, for the same reason
+                        // the binlog one is not — it says the session is alive and nothing else.
+                        let real = !matches!(
+                            read,
+                            Ok(Some(
+                                SourceItem::Mysql(Item::Heartbeat)
+                                    | SourceItem::Postgres(PgItem::Heartbeat)
+                            ))
+                        );
                         let b = drained.push(read, &file);
                         if owed {
                             owed_bytes += b;
@@ -219,6 +228,15 @@ impl Engine {
             }
             SourceItem::Mysql(Item::Rows { table_id, .. }) => !own_ids.contains(table_id),
             SourceItem::Mysql(Item::Statement { .. }) => true,
+            // S2g: the PostgreSQL arm's answer. A row or a truncate is a change the targets owe —
+            // there is no `own_ids` filter to apply, because the engine's own bookkeeping tables
+            // are MySQL-family tables this stream cannot carry (its rows come from a publication
+            // of the source's tables, and the engine writes nothing to a PostgreSQL source). The
+            // rest of the items carry no change: the boundaries, the beat, and a record with no
+            // handling here. (None of this is reachable while the row arm refuses: see
+            // `Engine::on_postgres_item`; the classification is written now so that S2h's feed
+            // finds the question already answered rather than inventing one.)
+            SourceItem::Postgres(PgItem::Row { .. } | PgItem::Truncate) => true,
             _ => false,
         }
     }

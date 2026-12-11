@@ -490,9 +490,11 @@ pub struct SourceCaps {
     /// before-image carries every column the event names (`binlog_row_image=FULL`, which
     /// [`mysql::preflight`] demands). Where this is `false` no route of a table reads an
     /// `Alias` feed's unit keys from an image: the engine leaves the table's per-route unit
-    /// columns empty and answers such a change with the whole-view refresh instead. The
-    /// PostgreSQL answer arrives with the PR that checks the source table at connect, which
-    /// refuses anything below a `REPLICA IDENTITY FULL` table rather than degrade.
+    /// columns empty and answers such a change with the whole-view refresh instead. A PostgreSQL
+    /// source reads this off `pg_class.relreplident` at connect (`crate::pgsrc::preflight`): a
+    /// streamed table that is not `REPLICA IDENTITY FULL` is refused there, never degraded, so
+    /// the answer of a source that connected is `true` — the refusal is what keeps the
+    /// whole-view-refresh path out of a PostgreSQL source.
     pub old_image: bool,
     /// A foreign-key cascade reaches a child table as rows of its own in the stream, so nothing
     /// has to know the parent's layout to follow the change. The MySQL family answers `false`:
@@ -502,7 +504,10 @@ pub struct SourceCaps {
     /// `TRUNCATE TABLE` reaches this source's stream as a statement the reader hands over, so
     /// the emptying of a view's table is found where the statement is read. `false` means a
     /// statement never says it — a source that reports an emptied table as a message of its own
-    /// is never asked, and routing that message is the only way the engine learns of it.
+    /// is never asked, and routing that message is the only way the engine learns of it. A
+    /// PostgreSQL source answers `false` either way (a `TRUNCATE` is a message, never a
+    /// statement), and whether that message arrives at all follows the publication's `publish`
+    /// list (`pg_publication.pubtruncate`, read by `crate::pgsrc::preflight` at connect).
     pub truncate_logged: bool,
     /// DDL reaches this source's stream as statements, so a layout reconciled against the old
     /// catalog is dropped at the statement that changed it (the engine's statement arm: its
@@ -522,7 +527,9 @@ pub struct SourceCaps {
     /// one a rows event of this source can arrive in: the reader's image map, the per-table
     /// omittable mask and the refused-layout guard have nothing to reconcile. `false` is the
     /// MySQL family, whose images leave generated columns out on the releases
-    /// [`MEASURED_BASE_ONLY`] measures.
+    /// [`MEASURED_BASE_ONLY`] measures, and a PostgreSQL source too: pgoutput published no
+    /// generated column before 18, and after 18 (which made `VIRTUAL` the default) only `STORED`
+    /// ones on request, so its images carry none (`crate::pgsrc::preflight`).
     pub generated_in_image: bool,
 }
 
@@ -915,6 +922,14 @@ pub enum RowsKind {
 pub enum ReaderArm {
     /// A MySQL-family stream, read by [`crate::binlog::BinlogReader`].
     Mysql,
+    /// A PostgreSQL stream, read by `crate::pgsrc::stream::PgReader` (PR S2g).
+    ///
+    /// A plain tag: it names no host type, which is why it is the one part of the arm that is not
+    /// gated. The reader it stands for is host code behind `service`, so
+    /// `Reader::Postgres` and every arm that matches it are `#[cfg(feature = "service")]`, and this
+    /// build (the copy set's, without `service`) answers "that family has an arm; the reader that
+    /// fills it is not in this build" — `Reader::connect` says so by name.
+    Postgres,
 }
 
 /// The reader of one stream: one arm per source family, opened once by [`Reader::connect`] and
@@ -929,9 +944,29 @@ pub enum ReaderArm {
 /// Copy set: it forwards to [`crate::binlog::BinlogReader`] (another copy-set file) and names no
 /// host type. The binlog reader's telemetry parents are that reader's own spans, so the caller
 /// that stamps them takes the arm through [`Reader::mysql`] rather than this enum naming them.
+/// The PostgreSQL arm is `#[cfg(feature = "service")]` for exactly that rule: its reader lives in
+/// `pgsrc`, which is host code (decision D5), so under `--no-default-features` — the build the
+/// copy set is judged by — the variant, its `use` and every arm that names it are not compiled.
+/// The `nodefault` CI leg is what proves this enum stays copyable.
+///
+/// The size lint is answered here rather than by a pointer, for a reason worth keeping: both arms
+/// are **session handles held once per run** (a binlog dump connection with its prefetch buffers; a
+/// walsender with its catalog session and relation cache), not values that move per item — the
+/// per-item value is [`SourceItem`], whose arms are words and a `Bytes`. Boxing either arm would buy
+/// nothing and cost something: boxing the MySQL one puts a pointer hop in front of every call the
+/// stream loop and the flush make on the reader, for the life of the process, and boxing the
+/// PostgreSQL one shrinks a size nobody ever pays for. Before this arm the enum had a single
+/// variant, so the lint had nothing to compare against; the two arms are the same kind of thing,
+/// held the same way.
+#[allow(clippy::large_enum_variant)] // one Reader per run, never copied: see the note above
 pub enum Reader {
     /// A MySQL-family stream (MySQL, MariaDB, Percona).
     Mysql(crate::binlog::BinlogReader),
+    /// A PostgreSQL stream (PR S2g): the walsender session, the ordinary session beside it that
+    /// answers the catalog, and the relation cache — all owned by
+    /// [`crate::pgsrc::stream::PgReader`], which is where that design is documented.
+    #[cfg(feature = "service")]
+    Postgres(crate::pgsrc::stream::PgReader),
 }
 
 /// One item of a stream, from the reader chosen at connect: the same rule as [`Reader`], one arm
@@ -940,6 +975,12 @@ pub enum Reader {
 pub enum SourceItem {
     /// An [`Item`] the MySQL-family reader yielded.
     Mysql(Item),
+    /// A [`crate::pgsrc::stream::PgItem`] the PostgreSQL reader yielded (PR S2g): the transaction
+    /// boundaries with the transaction's rows between them, a truncate, a beat, and a record this
+    /// build has no handling for. Same rule as [`Reader`]'s arm: gated on `service`, because the
+    /// item type belongs to the host module the reader belongs to.
+    #[cfg(feature = "service")]
+    Postgres(crate::pgsrc::stream::PgItem),
 }
 
 /// The stream loop's `Send` requirement: an embedder spawns the loop that holds a `Reader`, so
@@ -955,6 +996,8 @@ impl Reader {
     pub fn arm(&self) -> ReaderArm {
         match self {
             Self::Mysql(_) => ReaderArm::Mysql,
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => ReaderArm::Postgres,
         }
     }
 
@@ -965,7 +1008,18 @@ impl Reader {
         match family {
             crate::dialect::Family::Mysql => Ok(ReaderArm::Mysql),
             crate::dialect::Family::Postgres => {
-                Err(anyhow::anyhow!("PostgreSQL sources are not supported yet"))
+                // The reader exists (PR S2g), so the family selects its arm — but only where the
+                // host module that holds it is compiled. Without `service` there is no PostgreSQL
+                // reader to choose, and the family is refused by name as it was before: the choice
+                // is made here alone either way, so the two builds cannot drift apart.
+                #[cfg(feature = "service")]
+                {
+                    Ok(ReaderArm::Postgres)
+                }
+                #[cfg(not(feature = "service"))]
+                {
+                    Err(anyhow::anyhow!("PostgreSQL sources are not supported yet"))
+                }
             }
         }
     }
@@ -990,7 +1044,37 @@ impl Reader {
                 )
                 .await?,
             )),
+            // Refused rather than opened, and named: this call takes a binlog position and
+            // `mysql_async`'s Opts, which a PostgreSQL session answers nothing about. The family's
+            // own call is [`Self::connect_postgres`], which exists only where `pgsrc` is compiled
+            // (`service`); in the build without it, [`Self::arm_of`] has already refused the family
+            // by name, so this arm is reached only where the other call is available.
+            ReaderArm::Postgres => Err(anyhow::anyhow!(
+                "a PostgreSQL stream is opened by Reader::connect_postgres, which takes the DSN, \
+                 the instance id and the publication; this call takes a binlog position and \
+                 mysql_async's Opts, which a PostgreSQL session answers nothing about"
+            )),
         }
+    }
+
+    /// Opens the PostgreSQL stream (PR S2g): the slot's session, the walsender session and
+    /// `START_REPLICATION`, through [`crate::pgsrc::stream::PgReader::connect`].
+    ///
+    /// The sibling of [`Self::connect`], not a branch of it: what a stream is opened on is a
+    /// different question per family (a binlog position and `mysql_async`'s Opts versus a DSN, an
+    /// instance id and a publication), and forcing both through one signature would make this call
+    /// lie about half of its arguments. The *choice* stays in one place: [`Self::arm_of`] is still
+    /// the only answer to "which reader does this family get", and the test
+    /// `the_postgresql_family_selects_the_postgresql_arm` pins that this function's arm is it.
+    ///
+    /// Nothing in the service calls this yet: the config refuses a `postgres://` source DSN
+    /// (`Config::from_lookup`, pinned by its own test) until PR S5d-2 lifts it, and the engine's
+    /// item arm says so by name.
+    #[cfg(feature = "service")]
+    pub async fn connect_postgres(cfg: crate::pgsrc::stream::Config<'_>) -> anyhow::Result<Reader> {
+        let reader = Reader::Postgres(crate::pgsrc::stream::PgReader::connect(&cfg).await?);
+        debug_assert_eq!(reader.arm(), ReaderArm::Postgres);
+        Ok(reader)
     }
 
     /// The stream's single poll point: the next item, as the neutral [`SourceItem`] of the reader
@@ -999,6 +1083,8 @@ impl Reader {
     pub async fn next(&mut self) -> anyhow::Result<Option<SourceItem>> {
         match self {
             Self::Mysql(r) => r.next().await.map(|i| i.map(SourceItem::Mysql)),
+            #[cfg(feature = "service")]
+            Self::Postgres(r) => r.next_item().await.map(|i| i.map(SourceItem::Postgres)),
         }
     }
 
@@ -1013,6 +1099,12 @@ impl Reader {
     ) -> anyhow::Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> {
         match self {
             Self::Mysql(r) => r.rows(table_id, event),
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => Err(anyhow::anyhow!(
+                "this is the binlog row decoder: it takes mysql_async's Event. A PostgreSQL row \
+                 is the pgoutput record a `SourceItem::Postgres` row item carries, and reading its \
+                 cells is PR S2h's (the `from_pg_text` / `RowImage` arm), not this call"
+            )),
         }
     }
 
@@ -1028,6 +1120,12 @@ impl Reader {
     ) -> anyhow::Result<crate::binlog::DecodedRows> {
         match self {
             Self::Mysql(r) => r.decoded_rows(table_id, event),
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => Err(anyhow::anyhow!(
+                "this is the engine's binlog row path: it decodes mysql_async's Event into table \
+                 ordinals. A PostgreSQL row's values need PR S2h's from_pg_text, and asking the \
+                 binlog decoder for them would answer with the wrong table's columns"
+            )),
         }
     }
 
@@ -1035,6 +1133,8 @@ impl Reader {
     pub fn position(&self) -> &Position {
         match self {
             Self::Mysql(r) => r.position(),
+            #[cfg(feature = "service")]
+            Self::Postgres(r) => r.position(),
         }
     }
 
@@ -1043,6 +1143,11 @@ impl Reader {
     pub fn end_read_batch(&mut self) {
         match self {
             Self::Mysql(r) => r.end_read_batch(),
+            // Nothing to release: this reader buffers no event of its own (it holds one at a time,
+            // see its module doc), and the batch's real end is the ack the flush owes the slot —
+            // `PgReader::acknowledge`, which PR S3c wires to the applied cursor.
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => {}
         }
     }
 
@@ -1050,6 +1155,8 @@ impl Reader {
     pub async fn close(self) -> anyhow::Result<()> {
         match self {
             Self::Mysql(r) => r.close().await,
+            #[cfg(feature = "service")]
+            Self::Postgres(r) => r.close().await,
         }
     }
 
@@ -1065,6 +1172,12 @@ impl Reader {
     ) -> crate::binlog::ImageRead {
         match self {
             Self::Mysql(r) => r.image_map(table, width),
+            // The memo answers "how do I read an image of this table's width"; the PostgreSQL
+            // answer is the one this enum already has for a table it could not reconcile: refuse,
+            // never guess. (Nothing asks it yet: the engine's PostgreSQL row arm refuses the change
+            // before reading an image, and PR S2h replaces both with the real feed.)
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => crate::binlog::ImageRead::Refused,
         }
     }
 
@@ -1078,6 +1191,16 @@ impl Reader {
     ) -> Result<(), String> {
         match self {
             Self::Mysql(r) => r.set_image_maps(table, info, table_map_columns, cands),
+            // No memo to set: a PostgreSQL relation's layout comes from the `Relation` message
+            // against the catalog (`crate::pgsrc::relation`), not from a binlog TABLE_MAP. Loud
+            // rather than silent, because a caller here would mean the engine grew a PostgreSQL
+            // TABLE_MAP path without growing the feed that reads it.
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => Err(format!(
+                "the PostgreSQL arm has no image memo: a relation is described by its Relation \
+                 message, not by a TABLE_MAP of `{}`.`{}` (PR S2h's feed is what will read it)",
+                table.0, table.1
+            )),
         }
     }
 
@@ -1085,6 +1208,9 @@ impl Reader {
     pub(crate) fn poison_image_maps(&mut self, table: crate::catalog::TableRef) {
         match self {
             Self::Mysql(r) => r.poison_image_maps(table),
+            // nothing to poison: no memo holds a layout of it.
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => {}
         }
     }
 
@@ -1092,6 +1218,9 @@ impl Reader {
     pub(crate) fn forget_image_maps(&mut self, table: &crate::catalog::TableRef) {
         match self {
             Self::Mysql(r) => r.forget_image_maps(table),
+            // nothing to forget: no memo holds a layout of it.
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => {}
         }
     }
 
@@ -1099,6 +1228,10 @@ impl Reader {
     pub(crate) fn forget_all_image_maps(&mut self) {
         match self {
             Self::Mysql(r) => r.forget_all_image_maps(),
+            // nothing to forget: the memo is the MySQL family's. A PostgreSQL relation's layout
+            // lives in `crate::pgsrc::relation`, and S2h owns the reads of it.
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => {}
         }
     }
 
@@ -1110,6 +1243,12 @@ impl Reader {
     ) -> bool {
         match self {
             Self::Mysql(r) => r.image_maps_reconciled(table, columns),
+            // Never reconciled: nothing was reconciled, because a PostgreSQL relation is
+            // described by its `Relation` message into `crate::pgsrc::relation`, not into this
+            // memo. `false` is the conservative answer — a caller's fallback for a table it has
+            // not reconciled is to reconcile it or refuse its rows, never to guess a layout.
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => false,
         }
     }
 
@@ -1117,6 +1256,11 @@ impl Reader {
     pub(crate) fn image_map_shape(&self, table: &crate::catalog::TableRef) -> (u64, u64) {
         match self {
             Self::Mysql(r) => r.image_map_shape(table),
+            // No memo, so no shape: the width pair of a layout that was never recorded, which
+            // matches no table's column count — the same conservative answer as
+            // [`Self::image_maps_reconciled`]'s `false`.
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => (0, 0),
         }
     }
 
@@ -1127,6 +1271,17 @@ impl Reader {
     pub fn mysql(&self) -> &crate::binlog::BinlogReader {
         match self {
             Self::Mysql(r) => r,
+            // Not a question a PostgreSQL stream asks: the two callers stamp the binlog reader's
+            // own batch and transaction spans, and this arm has no equivalent of them (a pgoutput
+            // transaction's span arrives with PR S3c's fence over the open transaction). Loud
+            // rather than a fake reader, because there is no answer to return: a PostgreSQL run is
+            // refused before it can reach here, by the config's own refusal (pinned by
+            // `engine::stream::tests::the_postgresql_stream_is_refused_before_it_reaches_the_engine`).
+            #[cfg(feature = "service")]
+            Self::Postgres(_) => panic!(
+                "the binlog reader's telemetry parents belong to the MySQL arm: a PostgreSQL \
+                 stream has no binlog batch or transaction span to stamp (PR S2g)"
+            ),
         }
     }
 }
@@ -1332,9 +1487,16 @@ mod tests {
 
     /// The reader a stream runs on is decided at connect, from the family alone: the same family
     /// twice is the same arm twice (the `Copy` tag answers without a connection), and the family
-    /// with no reader is refused by name instead of being served by the MySQL arm. That single
-    /// choice is what lets the engine hold a `Reader` and a [`SourceItem`] rather than a driver's
-    /// pair, and it is the shape the PostgreSQL reader arrives into.
+    /// with no reader in this build is refused by name instead of being served by the MySQL arm.
+    /// That single choice is what lets the engine hold a `Reader` and a [`SourceItem`] rather than a
+    /// driver's pair.
+    ///
+    /// The PostgreSQL family's answer is the one that depends on the build, and this test is in the
+    /// build-independent half of the truth: with `pgsrc` compiled (`service`) the family selects its
+    /// own arm; without it there is no reader to choose, so the family is refused by name — never
+    /// served by the MySQL arm. Which arm the PostgreSQL reader is built with, and that the two
+    /// families never get the same one, is pinned beside the reader itself, in
+    /// `the_postgresql_family_selects_the_postgresql_arm`.
     #[test]
     fn reader_choice_is_made_once() {
         use crate::dialect::Family;
@@ -1343,12 +1505,19 @@ mod tests {
         let again = Reader::arm_of(Family::Mysql).expect("the choice is stable, once per stream");
         assert_eq!(first, again);
         assert_eq!(first, ReaderArm::Mysql);
-        let refused = Reader::arm_of(Family::Postgres)
-            .expect_err("no PostgreSQL reader until the pgoutput reader lands");
-        assert!(
-            format!("{refused:#}").contains("PostgreSQL"),
-            "the refusal names the family: {refused:#}"
-        );
+
+        #[cfg(feature = "service")]
+        Reader::arm_of(Family::Postgres)
+            .expect("the host build has the pgoutput reader, so the family selects its arm");
+        #[cfg(not(feature = "service"))]
+        {
+            let refused = Reader::arm_of(Family::Postgres)
+                .expect_err("without `service` there is no PostgreSQL reader to choose");
+            assert!(
+                format!("{refused:#}").contains("PostgreSQL"),
+                "the refusal names the family: {refused:#}"
+            );
+        }
     }
 
     /// [`SourceCaps`] is the only behaviour switch of the source seam: none of these files chooses

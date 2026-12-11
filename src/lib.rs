@@ -105,9 +105,10 @@ pub mod metrics;
 #[cfg(feature = "service")]
 pub mod mv;
 #[cfg(feature = "service")]
-// Public (not `pub(crate)`) for one item: `pgsrc::transport`, whose gated integration test drives it
-// as a caller would (PR S2a). `pgsrc`'s own items decide what leaves the crate; `pgsrc::catalog`
-// stays `pub(crate)`.
+// Public (not `pub(crate)`) for two items: `pgsrc::transport`, whose gated integration test drives it
+// as a caller would (PR S2a), and `pgsrc::preflight`, whose gated test drives the five probes as a
+// caller would (PR S2e) — each names the seam it exposes and nothing more. `pgsrc`'s own items decide
+// what leaves the crate; `pgsrc::catalog` stays `pub(crate)`.
 pub mod pgsrc;
 #[cfg(feature = "service")]
 pub mod plan_swap;
@@ -137,3 +138,8 @@ mod alloc_measure;
 // `cfg(test)` only, and run by name by .github/workflows/nightly.yml's `scale` job.
 #[cfg(test)]
 mod scale_check;
+// The live-server harness of the SQL audit's in-crate legs (`target::postgres::live`,
+// `pgsrc::catalog::live`): `cfg(test)` only, and following the `service` gate like the modules
+// whose private statements those legs prove. See src/livetest.rs.
+#[cfg(all(test, feature = "service"))]
+mod livetest;
