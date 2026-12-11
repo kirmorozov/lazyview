@@ -479,13 +479,18 @@ mode_legs() {
         LAZYVIEW_TEST_PG_DSNS="$major=postgres://lv:lv@127.0.0.1:$port/lvtest" \
         LAZYVIEW_TEST_REQUIRE_PG=1 LAZYVIEW_TEST_STRICT=pgsrc_ \
           ci_run "pgsrc-slot-$major.log" pgsrc_slot -- --test-threads=1 --color never
+        LAZYVIEW_TEST_PG_DSNS="$major=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+        LAZYVIEW_TEST_REQUIRE_PG=1 LAZYVIEW_TEST_STRICT=pgsrc_ \
+          ci_run "pgsrc-cursor-$major.log" pgsrc_cursor -- --test-threads=1 --color never
       done
-      # The source's own lib legs (the parse profile, pg_catalog, the floor, the slot rules, the walsender loop)
+      # The source's own lib legs (the parse profile, pg_catalog, the floor, the slot rules, the
+      # H1 cursor grammar, the walsender loop)
       # are version-independent: run once, on pg17, the floor's own major.
       LAZYVIEW_TEST_PG_DSNS="pg17=postgres://lv:lv@127.0.0.1:$(port_of pg17)/lvtest" \
       LAZYVIEW_TEST_REQUIRE_PG=1 \
         ci_run pgsrc-lib.log lib -- --color never \
           dialect::postgres::tests:: pgsrc::tests:: pgsrc::walsender::tests:: pgsrc::slot::tests:: \
+          source::postgres::cursor::tests:: \
           pgsrc::transport::tests::
       # S2a-tls: the walsender over a verified TLS session on pg17-tls, the grid's only ssl=on source.
       LAZYVIEW_TEST_PG_TLS_DSN="postgres://lv:lv@localhost:$(port_of pg17-tls)/lvtest" \

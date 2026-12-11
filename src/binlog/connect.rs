@@ -210,6 +210,10 @@ pub async fn server_info(conn: &mut Conn) -> Result<ServerInfo> {
             Flavor::Percona => crate::source::percona::preflight(opts.as_deref()),
             // Reached only through the guard above: MariaDB has no partial-JSON row images.
             Flavor::MariaDb => None,
+            // Reached only through the guard above: PostgreSQL has no binlog at all, so no
+            // `binlog_row_value_options` to probe — and no partial images to refuse. The
+            // PostgreSQL preflight is `crate::pgsrc`'s (S2e), on its own connection.
+            Flavor::Postgres => None,
         };
         problems.extend(partial_json);
     }
