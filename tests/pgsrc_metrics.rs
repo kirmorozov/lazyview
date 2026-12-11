@@ -150,8 +150,9 @@ async fn current_wal_flush(admin: &Client) -> Result<u64> {
         .context("reading pg_current_wal_flush_lsn")?;
     let text: Option<String> = row
         .try_get(0)
-        .context("pg_current_wal_flush_lsn()::text (nullable: NULL on a standby)")?
-        .context("pg_current_wal_flush_lsn() answered NULL: this server is not a writer")?;
+        .context("pg_current_wal_flush_lsn()::text (nullable: NULL on a standby)")?;
+    let text =
+        text.context("pg_current_wal_flush_lsn() answered NULL: this server is not a writer")?;
     pg_lsn(&text)
 }
 
@@ -184,7 +185,9 @@ async fn server_keep_size(admin: &Client) -> Result<Option<u64>> {
     if text.is_empty() || text == "-1" {
         return Ok(None);
     }
-    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
     let value: u64 = text[..digits]
         .parse()
         .with_context(|| format!("max_slot_wal_keep_size `{setting}` is not a number"))?;
@@ -223,10 +226,7 @@ async fn drop_slot(admin: &Client, slot: &str) -> Result<()> {
             let slot = slot.to_string();
             async move {
                 Ok(admin
-                    .query(
-                        "SELECT pg_catalog.pg_drop_replication_slot($1)",
-                        &[&slot],
-                    )
+                    .query("SELECT pg_catalog.pg_drop_replication_slot($1)", &[&slot])
                     .await
                     .is_ok())
             }
@@ -309,11 +309,13 @@ async fn drain_to_commit(reader: &mut PgReader, marker: &str) -> Drain {
         let item = match tokio::time::timeout(RECV_WAIT, reader.next_item()).await {
             Ok(Ok(Some(item))) => item,
             // Silence (nothing more is coming), an ended session, or an error.
-            _ => return Drain {
-                items,
-                saw_row,
-                commit: None,
-            },
+            _ => {
+                return Drain {
+                    items,
+                    saw_row,
+                    commit: None,
+                }
+            }
         };
         items += 1;
         match item {
@@ -568,7 +570,8 @@ async fn pgsrc_metrics_publishes_the_slots_positions_for_the_gauges() {
     );
     let after = reader.observe_slot();
     assert_eq!(
-        after.flush_lsn, ack,
+        after.flush_lsn,
+        ack,
         "reading WAL does not acknowledge it: the drain took {} items up to {:x} and the gauge \
          still says {ack:x}",
         d.items,

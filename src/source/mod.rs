@@ -1117,10 +1117,10 @@ impl Reader {
     }
 
     /// What this stream's replication slot looks like from inside the session that reads it
-    /// (PR S2i): the position last reported to the server as durable and how far the server's own
-    /// WAL position stands behind it. Both come from the walsender session's own atomics, so this
-    /// costs two relaxed loads and no round trip, and it is also where the gap is compared with the
-    /// server's `max_slot_wal_keep_size` (one log line per crossing of it, never one per call).
+    /// (PR S2i): the position last reported to the server as durable, and how far that position
+    /// trails the server's own WAL position. Both come from the walsender session's own atomics, so
+    /// this costs two relaxed loads and no round trip, and it is also where the gap is compared with
+    /// the server's `max_slot_wal_keep_size` (one log line per crossing of it, never one per call).
     ///
     /// `None` for a stream that has no slot: the MySQL arm publishes nothing here, and its reader
     /// answers nothing about `confirmed_flush_lsn`. The caller is the flush pass
