@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use common::pg;
 use lazyview::pgsrc::slot::{cursor_text, Slot};
 use lazyview::pgsrc::stream::{Config, PgItem, PgOp, PgReader};
+use lazyview::source::{Reader, ReaderArm, SourceItem};
 
 /// How long one `next_item` may take before the leg calls the session dead. Generous: a beat is
 /// expected about every half second on this DSN.
@@ -370,4 +371,181 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
     closed.expect("both sessions closed cleanly");
     dropped.expect("the slot is dropped");
     cleaned.expect("the publication and both tables are dropped");
+}
+
+/// The same stream through the **generic** surface (PR S2g, part 3): what the engine matches on.
+///
+/// The leg above reads `PgReader` directly. This one opens the stream as `Reader::connect_postgres`
+/// opens it and reads it as `Reader::next` answers, because that is the code path the engine's
+/// `on_item` sits on: the arm chosen at connect, the item wrapped in `SourceItem::Postgres`, and
+/// the position a flush persists. The MySQL family's `Reader` has been proven this way since it
+/// began; this is the PostgreSQL arm's turn, and the three things only a server can pin are:
+///
+/// - the arm chosen for `Family::Postgres` is the PostgreSQL one, and the binlog connect refuses the
+///   family by name (a lib test pins the refusal; this one proves the reader behind it is real),
+/// - `SourceItem::Postgres` carries the item unchanged through the wrap — the boundaries, the row's
+///   own record and the commit's cursor all survive the trip to the neutral enum,
+/// - [`Reader::position`] reports, at a flush boundary, the same LSN the commit's cursor carries —
+///   the position and the cursor cannot tell two stories, which is the property PR S3c's resume
+///   will be built on.
+#[tokio::test]
+async fn pgsrc_reader_streams_postgres_items_through_the_generic_arm() {
+    const TEST: &str = "pgsrc_reader_streams_postgres_items_through_the_generic_arm";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = format!(
+        "{}?options=-c%20wal_sender_timeout%3D1s",
+        servers[0].base_dsn
+    );
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let sfx: u32 = rand::random();
+    let instance = format!("genreader{sfx}");
+    let tbl = format!("lvsrc_genreader_{sfx}");
+    let publication = format!("lvsrc_genreader_pub_{sfx}");
+    let slot = lazyview::pgsrc::slot::slot_name(&instance);
+
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {tbl}(id int primary key, v text); \
+             CREATE PUBLICATION {publication} FOR TABLE {tbl} \
+               WITH (publish = 'insert,update,delete,truncate');"
+        ))
+        .await
+        .expect("one published table and the publication that publishes every change of it");
+
+    let mut reader = Reader::connect_postgres(Config {
+        dsn: &dsn,
+        instance_id: &instance,
+        publication: &publication,
+        connect_timeout: Duration::from_secs(10),
+        status_interval: Duration::from_millis(200),
+    })
+    .await
+    .expect("the generic reader's PostgreSQL arm: slot, walsender session, START_REPLICATION");
+    assert_eq!(
+        reader.arm(),
+        ReaderArm::Postgres,
+        "the family the DSN names chooses the PostgreSQL arm, and only that one"
+    );
+
+    // --- one INSERT, read as the engine reads it ---------------------------------------------
+    admin
+        .execute(&format!("INSERT INTO {tbl}(id, v) VALUES (1, 'a')"), &[])
+        .await
+        .expect("the committed INSERT");
+    let first = read_generic_transaction(&mut reader, PgOp::Insert).await;
+    assert!(
+        first.xid > 0,
+        "the Begin carried its id through the wrap: {first:?}"
+    );
+    assert_eq!(
+        first.ops,
+        vec![PgOp::Insert],
+        "the row carried its operation"
+    );
+    assert!(
+        first.final_lsn < first.end,
+        "the pair survived the wrap in the right order: {first:?}"
+    );
+
+    // The position at a flush boundary IS the commit the consumer finished: the same number the
+    // cursor text renders, in both of the fields a `Position` has.
+    assert_eq!(
+        reader.position().pos,
+        first.end,
+        "the flush's resume point is the commit's own end"
+    );
+    assert_eq!(
+        reader.position().file,
+        first.cursor,
+        "and the same number as the metadata table would store it"
+    );
+    assert_eq!(
+        reader.position().file,
+        cursor_text(first.end),
+        "one definition of that text, whichever way it was reached"
+    );
+
+    // --- the batch boundary the flush calls, and a second transaction -----------------------
+    reader.end_read_batch();
+    admin
+        .execute(&format!("UPDATE {tbl} SET v = 'b' WHERE id = 1"), &[])
+        .await
+        .expect("the committed UPDATE");
+    let second = read_generic_transaction(&mut reader, PgOp::Update).await;
+    assert_eq!(second.ops, vec![PgOp::Update]);
+    assert!(
+        second.end > first.end,
+        "the stream moved forward across the batch boundary: {} then {}",
+        first.end,
+        second.end
+    );
+    assert_eq!(reader.position().pos, second.end);
+    assert_eq!(
+        reader.position().file,
+        cursor_text(second.end),
+        "and the position kept pace with the cursor, in both forms"
+    );
+
+    // --- teardown first, then the asserts that need the answers above -------------------------
+    let closed = reader.close().await;
+    let slot_admin = pg::connect(&dsn)
+        .await
+        .expect("a second admin connection, for the slot's own handle");
+    let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
+    let dropped = handle.r#drop().await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
+        ))
+        .await;
+    closed.expect("both sessions closed cleanly");
+    dropped.expect("the slot is dropped");
+    cleaned.expect("the publication and the table are dropped");
+}
+
+/// One transaction read through [`Reader::next`], unwrapping the family's arm: a test of the wrap
+/// has to spell the wrap out, so the arm is named here rather than hidden in a helper.
+async fn read_generic_transaction(reader: &mut Reader, want: PgOp) -> Transaction {
+    let mut txn = Transaction::default();
+    let deadline = Instant::now() + STREAM_DEADLINE;
+    while Instant::now() < deadline {
+        let item = tokio::time::timeout(RECV_WAIT, reader.next())
+            .await
+            .expect("an item within the recv bound (the keepalives keep the session alive)")
+            .expect("the stream stays readable")
+            .expect("the server does not end the stream mid-transaction");
+        let item = match item {
+            SourceItem::Postgres(item) => item,
+            other => panic!(
+                "the PostgreSQL reader answered with another family's arm: {other:?} — the wrap \
+                 is the one place a run could mix two families"
+            ),
+        };
+        match item {
+            PgItem::Begin { xid, final_lsn } => {
+                txn.xid = xid;
+                txn.final_lsn = final_lsn;
+            }
+            PgItem::Row { rel_id, op, .. } => {
+                txn.ops.push(op);
+                txn.rel_ids.push(rel_id);
+            }
+            PgItem::Commit { end, cursor } => {
+                if !txn.ops.is_empty() {
+                    txn.end = end;
+                    txn.cursor = cursor;
+                    return txn;
+                }
+            }
+            PgItem::Truncate => txn.truncated = true,
+            PgItem::Heartbeat => txn.beats += 1,
+            PgItem::Other => txn.others += 1,
+        }
+    }
+    panic!("no transaction carrying {want:?} arrived through the generic arm in {STREAM_DEADLINE:?} (so far: {txn:?})")
 }
