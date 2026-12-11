@@ -238,12 +238,15 @@ fn a_record_shorter_than_its_tag_and_relation_oid_is_refused() {
 #[test]
 fn a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row() {
     // None of these is an error and none of them is a change: the engine counts the beat as evidence
-    // the session is alive, rebuilds for the truncate, and ignores what it has no handling for.
+    // the session is alive, routes the truncate by the relations it names, and ignores what it has
+    // no handling for.
     assert_eq!(
         item_of(Event::Heartbeat, &mut None),
         Some(PgItem::Heartbeat),
         "the idle session's beat is an item, so a stalled source cannot hide behind a full queue"
     );
+    // The record as a publisher writes it: `'T'`, the count, the options byte, then one OID
+    // (`crate::pgoutput`'s layout, `truncate_real_bytes`'s bytes).
     let truncate = item_of(
         Event::Data {
             payload: Bytes::from_static(b"T\x01\x00\x00\x00\x01\x00\x00\x02\xd2"),
@@ -252,7 +255,44 @@ fn a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row() {
         },
         &mut None,
     );
-    assert_eq!(truncate, Some(PgItem::Truncate));
+    assert_eq!(
+        truncate,
+        Some(PgItem::Truncate {
+            rel_ids: vec![0x2d2],
+        }),
+        "a truncate carries the relations it emptied: that is all the record says, and the engine \
+         routes on it (S3e)"
+    );
+    // Two relations in one statement: both, in the statement's own order.
+    let truncate = item_of(
+        Event::Data {
+            payload: Bytes::from_static(b"T\x02\x00\x00\x00\x00\x00\x00\x02\xd2\x00\x00\x04\x00"),
+            start: 0,
+            end: 0,
+        },
+        &mut None,
+    );
+    assert_eq!(
+        truncate,
+        Some(PgItem::Truncate {
+            rel_ids: vec![0x2d2, 0x400],
+        }),
+        "`TRUNCATE a, b` is one record naming both, in order"
+    );
+    // A record that stops short of the count it declared is refused, not answered with half a list.
+    let e = PgItem::from_event(
+        Event::Data {
+            payload: Bytes::from_static(b"T\x02\x00\x00\x00\x00\x00\x00\x02\xd2"),
+            start: 0,
+            end: 0,
+        },
+        &mut None,
+    )
+    .expect_err("a truncate shorter than its own count is not a record");
+    assert!(
+        e.to_string().contains("input ends in the middle"),
+        "a truncate shorter than its own count is refused: {e}"
+    );
     for tag in *b"YOMX" {
         assert_eq!(
             item_of(

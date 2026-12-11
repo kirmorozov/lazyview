@@ -19,7 +19,7 @@ fn compile(sql: &str) -> (C, AccessPlan) {
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
     let mut c = Consumer::default();
     let mut hops = Hops::new(1000);
-    c.add(0, 0, &p, &ap, &spaces, &mut hops).unwrap();
+    c.add(0, 0, &p, &ap, &spaces, &mut hops, false).unwrap();
     (C { c, hops }, ap)
 }
 
@@ -33,7 +33,7 @@ fn compile_all(plans: &[(usize, &str)]) -> (C, Vec<AccessPlan>) {
             let p = plan(sql);
             let ap = AccessPlan::of(&p);
             let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
-            c.add(*t, 0, &p, &ap, &spaces, &mut hops).unwrap();
+            c.add(*t, 0, &p, &ap, &spaces, &mut hops, false).unwrap();
             ap
         })
         .collect();
@@ -66,7 +66,7 @@ fn compile_hop(
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
     let mut c = Consumer::default();
     let mut hops = Hops::new(1000);
-    c.add(0, 0, &p, &ap, &spaces, &mut hops).unwrap();
+    c.add(0, 0, &p, &ap, &spaces, &mut hops, false).unwrap();
     (C { c, hops }, ap)
 }
 
@@ -305,7 +305,7 @@ fn partial_ids_go_to_their_space() {
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
     let mut c = Consumer::default();
     let mut hops = Hops::new(1000);
-    c.add(0, 0, &p, &ap, &spaces, &mut hops).unwrap();
+    c.add(0, 0, &p, &ap, &spaces, &mut hops, false).unwrap();
     let s = c
         .source(&table_ref("item_values"), Some(5))
         .expect("watched");
@@ -735,7 +735,7 @@ fn a_refusal_watches_no_table_of_the_plan() {
     assert!(matches!(ap.route, Route::Recompute), "{ap}");
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
     assert!(
-        c.add(0, 0, &p, &ap, &spaces, &mut hops)
+        c.add(0, 0, &p, &ap, &spaces, &mut hops, false)
             .unwrap_err()
             .starts_with("route recompute"),
         "the route is the reason"
@@ -753,7 +753,7 @@ fn a_refusal_watches_no_table_of_the_plan() {
     assert_eq!(ap.occurrences.len(), 2, "items and item_values");
     ap.occurrences[1].path = Path::Whole;
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
-    let err = c.add(1, 0, &p, &ap, &spaces, &mut hops).unwrap_err();
+    let err = c.add(1, 0, &p, &ap, &spaces, &mut hops, false).unwrap_err();
     assert_eq!(err, "`v`: Whole");
     for t in plan_tables(&ap) {
         assert!(!c.watched(&t), "the path refusal watched {t:?}");
@@ -775,7 +775,7 @@ fn a_refusal_watches_no_table_of_the_plan() {
         reason: "no unit".into(),
     };
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
-    let err = c.add(2, 0, &p, &ap, &spaces, &mut hops).unwrap_err();
+    let err = c.add(2, 0, &p, &ap, &spaces, &mut hops, false).unwrap_err();
     assert!(err.contains("untraced"), "{err}");
     for t in plan_tables(&ap) {
         assert!(!c.watched(&t), "the cascade refusal watched {t:?}");
@@ -821,6 +821,7 @@ fn two_partial_sets_keep_their_ids_apart() {
         &ap,
         &Spaces::of(p.unit_exprs.len(), &p.partial.sets),
         &mut hops,
+        false,
     )
     .unwrap();
     let s = c
@@ -867,6 +868,7 @@ fn two_partial_sets_keep_their_ids_apart() {
             &ap,
             &Spaces::of(p.unit_exprs.len(), &[]),
             &mut hops,
+            false,
         )
         .unwrap_err();
     assert!(err.contains("no space for"), "{err}");
@@ -1250,7 +1252,7 @@ fn compile_fk(on_delete: FkAction) -> (C, AccessPlan) {
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
     let mut c = Consumer::default();
     let mut hops = Hops::new(1000);
-    c.add(0, 0, &p, &ap, &spaces, &mut hops).unwrap();
+    c.add(0, 0, &p, &ap, &spaces, &mut hops, false).unwrap();
     (C { c, hops }, ap)
 }
 
@@ -1414,7 +1416,7 @@ fn derived_cascades() {
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
     let mut c = Consumer::default();
     let mut hops = Hops::new(1000);
-    c.add(0, 0, &p, &ap, &spaces, &mut hops).unwrap();
+    c.add(0, 0, &p, &ap, &spaces, &mut hops, false).unwrap();
     let parent = |name: &str| c.source(&table_ref(name), Some(1)).expect("watched");
     let (kind_src, obj_src) = (parent("kind"), parent("obj"));
 
@@ -1593,14 +1595,27 @@ fn fkv(v: i64) -> Tuple {
     vec![Datum::Int(v)].into()
 }
 
-/// Compiles `sql` over `cat` as target 0, plan 0.
+/// Compiles `sql` over `cat` as target 0, plan 0, on a source that writes no foreign key's
+/// cascades to its own stream — every MySQL flavor, and what every test here runs on.
 fn compile_cat(sql: &str, cat: &HashMap<TableRef, Arc<TableInfo>>) -> (C, AccessPlan) {
+    compile_cat_logged(sql, cat, false)
+}
+
+/// The same compile with the source's own answer about cascades chosen
+/// (`cascades_logged`, PR S3e): `true` is a PostgreSQL stream, which says by itself which
+/// children a parent change took.
+fn compile_cat_logged(
+    sql: &str,
+    cat: &HashMap<TableRef, Arc<TableInfo>>,
+    cascades_logged: bool,
+) -> (C, AccessPlan) {
     let p = plan_in(sql, cat);
     let ap = AccessPlan::of(&p);
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
     let mut c = Consumer::default();
     let mut hops = Hops::new(1000);
-    c.add(0, 0, &p, &ap, &spaces, &mut hops).unwrap();
+    c.add(0, 0, &p, &ap, &spaces, &mut hops, cascades_logged)
+        .unwrap();
     (C { c, hops }, ap)
 }
 
@@ -1612,12 +1627,16 @@ fn cas_to(ap: &AccessPlan, child: &str) -> usize {
         .unwrap_or_else(|| panic!("no cascade onto {child}"))
 }
 
-/// Ported from `accumulate::mapped_cascades_keep_and_replay_child_rows`: the map keeps what
-/// the alias's filters keep, a parent row replays the kept children through the consumer's
-/// own occurrences of the child table, and the notes stand where the old view's rebuild did.
-#[test]
-fn mapped_cascades_keep_and_replay_child_rows() {
-    let cat = catalog_with(&[
+/// The catalog both halves of the mapped cascade are tested on: `link` and `attrs` cascade from
+/// `obj`, both through a map (no covering index, so the route needs the cache to answer "which
+/// children does this parent change take?").
+const MAPPED_CASCADE_SQL: &str = "SELECT g.gid, COUNT(*) AS n, MAX(a.val) AS x FROM grp g JOIN \
+                                  link c ON c.gid = g.gid JOIN attrs a ON a.oid = c.oid AND \
+                                  a.aid = 7 GROUP BY g.gid";
+
+/// The same catalog as `mapped_cascades_keep_and_replay_child_rows`'s.
+fn mapped_cascade_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    catalog_with(&[
         ("grp", &[("gid", "int")], &[0], vec![]),
         ("obj", &[("oid", "int")], &[0], vec![]),
         (
@@ -1637,9 +1656,117 @@ fn mapped_cascades_keep_and_replay_child_rows() {
             &[0],
             vec![fk("obj", &[1], &["oid"], FkAction::Cascade)],
         ),
-    ]);
-    let sql = "SELECT g.gid, COUNT(*) AS n, MAX(a.val) AS x FROM grp g JOIN link c ON \
-               c.gid = g.gid JOIN attrs a ON a.oid = c.oid AND a.aid = 7 GROUP BY g.gid";
+    ])
+}
+
+/// S3e: what `SourceCaps::cascades_logged` costs and what it buys, on one plan and one row
+/// sequence, both ways. A source whose own stream carries the child rows a foreign key's cascade
+/// takes (PostgreSQL, `true`) compiles no mapped cascade: the child's rows are never kept — the
+/// cache the mapped cascade exists to fill is never even asked for — and the parent change replays
+/// nothing, because the stream itself will deliver the children that moved as its own events.
+///
+/// What it does NOT do is stop watching the child's tables: their logged rows still reach the
+/// target through the plan's own occurrences, so a source that logs its cascades loses the
+/// bookkeeping and not the changes. `false` is every MySQL flavor and compiles the map exactly as
+/// this file's other tests describe it, unchanged.
+#[test]
+fn a_source_that_logs_its_cascades_compiles_no_mapped_cascade() {
+    let cat = mapped_cascade_catalog();
+    let (logged, ap) = compile_cat_logged(MAPPED_CASCADE_SQL, &cat, true);
+    let (plain, ap2) = compile_cat(MAPPED_CASCADE_SQL, &cat);
+    assert!(matches!(ap.route, Route::Dedup), "{ap}");
+    assert_eq!(ap.cascades, ap2.cascades, "the plan is the same plan");
+    // The flag is the consumer's compile-time decision, not the analyzer's: the plan still says
+    // both cascades route through a map, and both consumers watch the same tables.
+    assert!(
+        matches!(ap.cascades[cas_to(&ap, "attrs")].via, Via::Map { .. })
+            && matches!(ap.cascades[cas_to(&ap, "link")].via, Via::Map { .. }),
+        "{:?}",
+        ap.cascades
+    );
+    for t in plan_tables(&ap) {
+        assert_eq!(
+            logged.c.watched(&t),
+            plain.c.watched(&t),
+            "the flag unwatched {t:?}: a logged row of that table would reach no target at all"
+        );
+    }
+
+    /// The same three changes of the plan's own tables: a child row the map would keep, another
+    /// child row under the same parent, then the parent's delete — which is what the map answers.
+    fn feed(x: &mut C, rec: &mut Rec) {
+        let s = x.c.source(&table_ref("attrs"), Some(4)).expect("watched");
+        let ls = x.c.source(&table_ref("link"), Some(2)).expect("watched");
+        let os = x.c.source(&table_ref("obj"), Some(1)).expect("watched");
+        x.c.row(
+            &s,
+            None,
+            Some(RowImage::Binlog(&row(&[
+                Some(1),
+                Some(10),
+                Some(7),
+                Some(5),
+            ]))),
+            &mut x.hops,
+            rec,
+        );
+        x.c.row(
+            &ls,
+            None,
+            Some(RowImage::Binlog(&row(&[Some(4), Some(10)]))),
+            &mut x.hops,
+            rec,
+        );
+        x.c.row(
+            &os,
+            Some(RowImage::Binlog(&row(&[Some(10)]))),
+            None,
+            &mut x.hops,
+            rec,
+        );
+    }
+
+    let mut rec_plain = Rec::default();
+    let mut plain = plain;
+    feed(&mut plain, &mut rec_plain);
+    let mut rec_logged = Rec::default();
+    let mut logged = logged;
+    feed(&mut logged, &mut rec_logged);
+
+    // The map's side: the child rows were kept, and the parent's delete answered from them — ids,
+    // the child's hop, and the notes that stand where the old view's rebuild did.
+    assert!(
+        !rec_plain.caches.is_empty(),
+        "the map filled its cache: {rec_plain:?}"
+    );
+    assert!(
+        !rec_plain.ids.is_empty(),
+        "and the parent change replayed the kept children: {rec_plain:?}"
+    );
+
+    // The logged side: no cache was asked for at all, nothing was replayed and nothing was noted.
+    assert!(
+        rec_logged.caches.is_empty(),
+        "a source that logs its cascades compiles no cache: {:?}",
+        rec_logged.caches
+    );
+    assert!(
+        rec_logged.ids.is_empty() && rec_logged.items.is_empty() && rec_logged.hops.is_empty(),
+        "and replays no children of its own: {rec_logged:?}"
+    );
+    assert!(
+        rec_logged.notes.is_empty(),
+        "and notes nothing that did not happen: {rec_logged:?}"
+    );
+}
+
+/// Ported from `accumulate::mapped_cascades_keep_and_replay_child_rows`: the map keeps what
+/// the alias's filters keep, a parent row replays the kept children through the consumer's
+/// own occurrences of the child table, and the notes stand where the old view's rebuild did.
+#[test]
+fn mapped_cascades_keep_and_replay_child_rows() {
+    let cat = mapped_cascade_catalog();
+    let sql = MAPPED_CASCADE_SQL;
     let (mut x, ap) = compile_cat(sql, &cat);
     assert!(matches!(ap.route, Route::Dedup), "{ap}");
     let (to_attrs, to_link) = (cas_to(&ap, "attrs"), cas_to(&ap, "link"));

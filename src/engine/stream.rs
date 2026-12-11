@@ -498,6 +498,17 @@ impl Drained {
     }
 }
 
+/// The relations one pgoutput `Truncate` emptied, resolved to the names the plans are keyed by
+/// ([`Engine::on_postgres_truncate`], PR S3e).
+struct Truncated {
+    /// `(schema, table)` of each relation the stream could name.
+    relations: Vec<TableRef>,
+    /// How many of the record's OIDs no `Relation` message ever described, so no name could be
+    /// had for them: pgoutput describes a relation with its first row change and never inside a
+    /// `Truncate` record, and [`Reader::relation`] refuses such an OID.
+    unnamed: usize,
+}
+
 impl Engine {
     // ---------------------------------------------------------------- streaming
 
@@ -1216,6 +1227,11 @@ impl Engine {
     /// (`Config::from_lookup` → [`crate::target::Kind::from_source_dsn`]), pinned by
     /// [`Engine::the_postgresql_stream_is_refused_before_it_reaches_the_engine`] — so this is
     /// provably a dead path outside its own tests, not a silent one.
+    ///
+    /// A `Truncate` is the one change item this build answers, and `on_item` routes it to
+    /// [`Engine::on_postgres_truncate`] before this classifier sees it (PR S3e). The arm below stays
+    /// as the refusal it would otherwise be: an item that reaches the classifier has not been
+    /// answered by anything, and the honest answer to that is the message, never a quiet drop.
     fn on_postgres_item(item: PgItem) -> Result<()> {
         const MISSING: &str = "PostgreSQL row values need PR S2h's from_pg_text (pgoutput's \
                                TupleData decode and RowImage's PostgreSQL arm), so no PostgreSQL \
@@ -1231,11 +1247,102 @@ impl Engine {
                 "the commit at {cursor} (lsn {end}), whose cursor would be saved over rows that \
                  were never read"
             ),
-            PgItem::Truncate => "a TRUNCATE, which rebuilds: a change of a different shape, and \
-                 still a change"
-                .to_string(),
+            PgItem::Truncate { rel_ids } => format!(
+                "a TRUNCATE of {rel_ids:?}, which is answered by Engine::on_postgres_truncate and \
+                 must not be dropped here"
+            ),
         };
         bail!("{what}: {MISSING}")
+    }
+
+    /// The engine's answer to a pgoutput `Truncate` (PR S3e): every view that reads one of the
+    /// relations it names takes the whole-view ask of a **refresh**.
+    ///
+    /// This is deliberately NOT the MySQL `Statement` arm's answer to a `TRUNCATE` statement
+    /// ([`Engine::on_view_table_lost`] → a replan from the catalog and a `Replace` build): that arm
+    /// reads a `QUERY` event whose statement may be an `ALTER` or a `DROP`, so the layout the plan
+    /// was built against may be gone and re-planning from the catalog is what the change costs.
+    /// pgoutput's record names relations and nothing else — the rows are gone with no delete per row
+    /// to follow, and every column is where it was. Re-planning would be a catalog read and a build
+    /// for nothing, and the owner rule bars an incremental view from falling back to a rebuild at
+    /// all: what this fact asks for is [`ViewDirty::mark_all`], which the flush answers with the
+    /// bounded sweep (the `dirty.all` arm of [`Engine::live_begin`]'s refresh) and which never sets
+    /// `ViewDirty::rebuild`. `full_rebuilds` does not move on this path — pinned by the lib test
+    /// `a_truncate_marks_the_views_that_read_the_relation_and_no_other`.
+    ///
+    /// One list answers "does this view read it" for both halves of a view: `ViewPlan::tables` is
+    /// every table the statement reads, a cascade's child among them (`analyze`'s `cascade_routes`
+    /// derives every route from the plan's own table list).
+    ///
+    /// The cost, stated: one `Reader::relation` lookup and one name comparison per live view, per
+    /// `TRUNCATE` **statement** — never per row, and never per transaction.
+    fn on_postgres_truncate(&mut self, rel_ids: &[u32], reader: &Reader) {
+        // The names, once per statement: the plans are keyed by `(schema, table)`, and the OIDs are
+        // only what the record carries.
+        let mut truncated = Truncated {
+            relations: Vec::with_capacity(rel_ids.len()),
+            unnamed: 0,
+        };
+        for &id in rel_ids {
+            match reader.relation(id) {
+                Ok(t) => truncated.relations.push((t.schema.clone(), t.name.clone())),
+                Err(e) => {
+                    // Loud on purpose: this is the one case that makes the answer over-wide, and
+                    // the reason is the publication's, not the engine's (S3e's PR body names the
+                    // pre-flight follow-up that turns it into a finding).
+                    warn!(
+                        relation = id,
+                        "a TRUNCATE named a relation this stream never saw a row of: {e:#}"
+                    );
+                    truncated.unnamed += 1;
+                }
+            }
+        }
+        let marked = Self::postgres_truncate_mark(&mut self.slots, &truncated);
+        if marked.is_empty() {
+            debug!(
+                relations = ?truncated.relations,
+                unnamed = truncated.unnamed,
+                "TRUNCATE: no live view reads the emptied relations"
+            );
+        } else {
+            debug!(
+                relations = ?truncated.relations,
+                unnamed = truncated.unnamed,
+                views = ?marked,
+                "TRUNCATE: the views that read the emptied relations owe a whole-view refresh"
+            );
+        }
+    }
+
+    /// [`Engine::on_postgres_truncate`]'s decision over the slots, plain over them so the routing is
+    /// testable without a server or a stream, the way [`Engine::view_table_hits`] and
+    /// [`Engine::apply_build_report`] are. Marks the whole view of every live, maintained version
+    /// that reads one of the emptied relations — or of every one of them when a relation could not
+    /// be named, which is the safe side of "something was emptied and I cannot say what": an extra
+    /// refresh costs one read, a view that still believes the emptied rows are there is wrong until
+    /// something else notices. Answers the marked views' names for the log line.
+    fn postgres_truncate_mark(slots: &mut [Slot], truncated: &Truncated) -> Vec<String> {
+        let mut marked = Vec::new();
+        for s in slots.iter_mut() {
+            // A frozen version is not maintained (its schema changed under it, and the replan that
+            // freeze scheduled replaces it); the ask would sit on a buffer no flush ever reads.
+            let Some(l) = s.live.as_mut().filter(|l| !l.frozen) else {
+                continue;
+            };
+            if truncated.unnamed == 0
+                && !l
+                    .plan
+                    .tables
+                    .iter()
+                    .any(|t| truncated.relations.iter().any(|r| r == t))
+            {
+                continue;
+            }
+            l.dirty.mark_all(&l.plan);
+            marked.push(l.name.clone());
+        }
+        marked
     }
 
     /// Handles one item the reader produced. The item is the [`SourceItem`] of the [`Reader`] this
@@ -1254,9 +1361,15 @@ impl Engine {
         //
         // S2g adds the second arm, and it returns rather than falls through: see
         // [`Engine::on_postgres_item`] for what the PostgreSQL family's answer is while its values
-        // are unreadable, and for the two rulings that put it there.
+        // are unreadable, and for the two rulings that put it there. S3e takes the one item of this
+        // family that has an answer today out of that classifier and routes it here: a `Truncate`
+        // names relations, not a shape, so it dirties the views that read them and nothing else.
         let item = match item {
             SourceItem::Mysql(item) => item,
+            SourceItem::Postgres(PgItem::Truncate { rel_ids }) => {
+                self.on_postgres_truncate(&rel_ids, reader);
+                return Ok(());
+            }
             SourceItem::Postgres(item) => return Self::on_postgres_item(item),
         };
         // Freshness (review O-01): the head moves only on rows of a table a view reads (stamped
@@ -3713,7 +3826,15 @@ pub(super) mod tests {
                     cursor: "2/132FE128".to_string(),
                 },
             ),
-            ("a TRUNCATE", PgItem::Truncate),
+            // A TRUNCATE is the one change item with an answer today, and `on_item` routes it to
+            // `on_postgres_truncate` before this classifier sees it (S3e): what this pins is that
+            // the classifier still refuses one that reaches it, rather than dropping it quietly.
+            (
+                "a TRUNCATE",
+                PgItem::Truncate {
+                    rel_ids: vec![16384, 16385],
+                },
+            ),
         ] {
             let e = Engine::on_postgres_item(item).expect_err(&format!("{what} is refused"));
             let m = e.to_string();
@@ -3737,6 +3858,140 @@ pub(super) mod tests {
     fn the_postgresql_arm_accepts_the_items_that_change_nothing() {
         assert!(Engine::on_postgres_item(PgItem::Heartbeat).is_ok());
         assert!(Engine::on_postgres_item(PgItem::Other).is_ok());
+    }
+
+    /// S3e: the routing a pgoutput `Truncate` gets. lv-super's ruling (2026-12-11) is that it is a
+    /// **refresh**, never a rebuild: the record names relations and never a change of shape, so the
+    /// plan its views were built against is still the plan. What each live view owes is therefore
+    /// `ViewDirty::all` (the flush's bounded whole-view sweep) and NOT `ViewDirty::rebuild` (the
+    /// catalog re-plan and `Replace` build a MySQL `TRUNCATE` statement costs, and the counter
+    /// `full_rebuilds` counts). An engine runs against no PostgreSQL source until S5d-2/S2h, so
+    /// this is where that flatness is pinned; S5d-2's live leg asserts the counter itself.
+    ///
+    /// The three cases are the ones the ruling leaves open: the views the record names, a view of
+    /// the same shape that reads nothing it names, and a version that is not maintained (frozen, or
+    /// still being built), which must not collect an ask no flush will ever read.
+    #[test]
+    fn a_truncate_marks_the_views_that_read_the_relation_and_no_other() {
+        let items = Arc::new(plan("CREATE VIEW v_items AS SELECT i.id FROM items i"));
+        let kinds = Arc::new(plan("CREATE VIEW v_kinds AS SELECT k.id FROM kinds k"));
+        let both = Arc::new(plan(
+            "CREATE VIEW v_both AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = \
+             i.kind_id GROUP BY i.id, k.name",
+        ));
+        let mut slots = vec![
+            slot(Some(live(&items, false, None)), None),
+            // Frozen: the schema changed under it and the replan the freeze scheduled replaces
+            // it. An ask here would sit on a buffer no flush reads.
+            slot(Some(live(&kinds, true, None)), None),
+            slot(Some(live(&both, false, None)), None),
+            // Being built: no live version at all.
+            slot(None, Some(next(&items, pos("binlog.000001", 4), None))),
+        ];
+
+        let marked = Engine::postgres_truncate_mark(
+            &mut slots,
+            &Truncated {
+                relations: vec![("db".to_string(), "items".to_string())],
+                unnamed: 0,
+            },
+        );
+        assert_eq!(
+            marked,
+            vec![items.name.clone(), both.name.clone()],
+            "the two views that read `items`, in slot order: the third reads only `kinds`, the \
+             frozen one is not maintained, the fourth has no live version"
+        );
+        for (i, want) in [(0usize, true), (1, false), (2, true), (3, false)] {
+            let l = slots[i].live.as_ref().expect("the test's live version");
+            assert_eq!(l.dirty.all, want, "slot {i}'s whole-view ask");
+            assert!(
+                !l.dirty.rebuild,
+                "slot {i} was handed a rebuild: a TRUNCATE is a refresh (S3e's ruling)"
+            );
+        }
+    }
+
+    /// A relation the stream cannot name — pgoutput describes a relation with its first row change
+    /// and never inside a `Truncate` record, so a statement can empty a table this session has seen
+    /// no row of — costs the safe answer: every maintained view owes a whole read, and the reason
+    /// is logged where the routing is taken. One extra refresh per view against a view that still
+    /// believes emptied rows are there is the only asymmetry worth paying for.
+    #[test]
+    fn a_relation_the_stream_cannot_name_marks_every_live_view() {
+        let items = Arc::new(plan("CREATE VIEW v_items AS SELECT i.id FROM items i"));
+        let kinds = Arc::new(plan("CREATE VIEW v_kinds AS SELECT k.id FROM kinds k"));
+        let mut slots = vec![
+            slot(Some(live(&items, false, None)), None),
+            slot(Some(live(&kinds, false, None)), None),
+            slot(Some(live(&kinds, true, None)), None),
+        ];
+        let marked = Engine::postgres_truncate_mark(
+            &mut slots,
+            &Truncated {
+                relations: Vec::new(),
+                unnamed: 1,
+            },
+        );
+        assert_eq!(
+            marked,
+            vec![items.name.clone(), kinds.name.clone()],
+            "everything maintained, and not the frozen view"
+        );
+        for s in &slots {
+            if let Some(l) = s.live.as_ref().filter(|l| !l.frozen) {
+                assert!(l.dirty.all, "{} owes the whole read", l.name);
+                assert!(!l.dirty.rebuild, "{} was handed a rebuild", l.name);
+            }
+        }
+
+        // Named plus unnamed: the unnamed half decides, because the named half cannot say the
+        // unnamed one did not touch these views.
+        let mut slots = vec![
+            slot(Some(live(&items, false, None)), None),
+            slot(Some(live(&kinds, false, None)), None),
+        ];
+        let marked = Engine::postgres_truncate_mark(
+            &mut slots,
+            &Truncated {
+                relations: vec![("db".to_string(), "items".to_string())],
+                unnamed: 1,
+            },
+        );
+        assert_eq!(
+            marked.len(),
+            2,
+            "the unnamed OID marks what the named one did not"
+        );
+    }
+
+    /// The other side of the routing: a statement this run's views do not read costs them nothing.
+    /// `TRUNCATE` of a table outside every plan is a log line, not a whole read per view — which is
+    /// what makes the answer cheaper than the MySQL arm's replan on the stream that says which
+    /// relations it emptied.
+    #[test]
+    fn a_truncate_of_a_table_no_view_reads_marks_nothing() {
+        let items = Arc::new(plan("CREATE VIEW v_items AS SELECT i.id FROM items i"));
+        let mut slots = vec![
+            slot(Some(live(&items, false, None)), None),
+            slot(Some(live(&items, false, None)), None),
+        ];
+        let marked = Engine::postgres_truncate_mark(
+            &mut slots,
+            &Truncated {
+                relations: vec![("db".to_string(), "kinds".to_string())],
+                unnamed: 0,
+            },
+        );
+        assert!(marked.is_empty(), "no view reads `kinds`: {marked:?}");
+        for s in &slots {
+            let l = s.live.as_ref().unwrap();
+            assert!(
+                !l.dirty.all && !l.dirty.rebuild,
+                "an unrelated TRUNCATE dirtied the view: {:?}",
+                l.dirty.all
+            );
+        }
     }
 
     /// The drain queue's two rules hold on the PostgreSQL arm too, which is the only place its
