@@ -109,6 +109,12 @@ pub(crate) struct ServerSettings {
     pub(crate) wal_level: Option<String>,
     /// `max_slot_wal_keep_size` as the server prints it (`-1` = unbounded): how much WAL a slot
     /// may hold before PostgreSQL invalidates it — the number the docs and metrics note names.
+    ///
+    /// Kept as the server's own text, and read separately from the same setting's byte form in
+    /// [`super::slot::read_keep_size`]: a preflight report is for a human reading a refusal (the
+    /// text is what the operator compares with what `postgresql.conf` says), while that reader is
+    /// what the slot's lag gauge is compared against on every flush. Neither is derivable from the
+    /// other — one prints `1GB`, the other needs `1073741824` — and neither runs on the other's path.
     pub(crate) max_slot_wal_keep_size: Option<String>,
     /// `max_replication_slots`: this run costs one of these.
     pub(crate) max_replication_slots: Option<i64>,

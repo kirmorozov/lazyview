@@ -191,6 +191,21 @@ impl Engine {
                 Err(_) => s.fail("flush"),
             }
         }
+        // The PostgreSQL slot's two gauges (PR S2i), measured here and nowhere else: this is the pass
+        // that decides what is durable, so this is the pass that knows how far that leaves the slot.
+        // Both numbers are two relaxed loads of positions the walsender session already holds — no
+        // query, and reading `/metrics` never asks the server anything. This call is also where the
+        // gap is compared with `max_slot_wal_keep_size`, which is what keeps that warning at one line
+        // per crossing of the bound instead of one per flush. A MySQL stream answers `None`; the
+        // reset at the round's end (`crate::engine::stream`) is what keeps a stream that is gone from
+        // publishing a lag it no longer has.
+        if let Some(lag) = reader.slot_lag() {
+            Metrics::set(&self.metrics.gauges.pg_flush_lsn, lag.flush_lsn);
+            Metrics::set(
+                &self.metrics.gauges.pg_slot_lag_bytes,
+                lag.slot_lag_bytes.unwrap_or(0),
+            );
+        }
         // The batch's spans are above, so its links have gone with them; the next event the reader
         // hands back opens the next read batch (and with telemetry off both lines touch nothing).
         self.otel_batch = None;

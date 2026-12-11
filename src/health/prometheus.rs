@@ -100,6 +100,38 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
         "# HELP lazyview_lag_bytes_held Estimated bytes of the keys kept for targets that are behind; compare it with the derived lag budget; the bound that acts is per target (lazyview_lag_keys_dropped counts the behind targets whose kept key sets were shed, so the streamed catch-up build fills the view instead; lazyview_lag_targets_released counts the behind targets released when even that build never landed and the reported position stopped waiting for them. Neither holds the binlog reader: only a building version over its byte budget does, and that wait is the build budget's, not a lagging target's).\n# TYPE lazyview_lag_bytes_held gauge\nlazyview_lag_bytes_held {}",
         Metrics::get(&m.gauges.lag_bytes_held)
     );
+    // The PostgreSQL source's slot, as its own walsender session sees it (PR S2i). Both are written
+    // by the flush pass from the two positions that session already holds — the server's last
+    // reported `wal_end` and the position last sent as durable — so neither is a copy an earlier
+    // pass computed about itself (#599's rule) and reading `/metrics` asks the server nothing. A
+    // MySQL instance has no slot, so both of its numbers are the `0` they start at.
+    let _ = writeln!(
+        out,
+        "# HELP lazyview_pg_flush_lsn The WAL position this instance last told its PostgreSQL source \
+         was durable — the flush of the walsender status update, which the server records as its \
+         replication slot's confirmed_flush_lsn, so it is where this instance resumes from after a \
+         restart. It moves only when a flush lands. 0 before the first acknowledged commit of a \
+         stream, and on a MySQL source, which has no slot.\n\
+         # TYPE lazyview_pg_flush_lsn gauge\n\
+         lazyview_pg_flush_lsn {}",
+        Metrics::get(&m.gauges.pg_flush_lsn)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP lazyview_pg_slot_lag_bytes How far this instance's slot trails its server: the \
+         server's own WAL position, as the last message on the stream carried it, minus \
+         lazyview_pg_flush_lsn — the WAL this instance has not drained, which is the half a slow \
+         consumer, a stalled target or a paused process owns. A number that only grows means this \
+         stream is the slow part; the server bounds a slot's reserved WAL with max_slot_wal_keep_size \
+         and invalidates the slot, and the resume point with it, when that bound is exceeded (the \
+         engine warns once on the way past it and once on the way back under, naming the size — \
+         compare this number with it). What keeps it down is this instance draining its stream: \
+         lazyview_supervisor_* and lazyview_inflight_rows say whether the writes are the slow part. \
+         0 while the server has not reported a position on the stream yet, and on a MySQL source.\n\
+         # TYPE lazyview_pg_slot_lag_bytes gauge\n\
+         lazyview_pg_slot_lag_bytes {}",
+        Metrics::get(&m.gauges.pg_slot_lag_bytes)
+    );
     // What the unresolved XA transactions keep, and what a whole-view read charged against the same
     // pot, are the shared `xa` kind of `lazyview_bytes_held` below (`crate::metrics::xa_held_gauge`,
     // review R-7.2 / #599): no hand-written gauge for this bound, and no value of it that is a copy
@@ -221,6 +253,12 @@ mod tests {
         let m = Metrics::default();
         Metrics::set(&m.gauges.views, 2);
         Metrics::set(&m.gauges.views_ready, 2);
+        // The PostgreSQL slot's two numbers (PR S2i), set here because the interesting property is
+        // that the render shows what the atomics hold: the flush pass writes these two, nothing else
+        // does, and an instance with no PostgreSQL source (any MySQL one) leaves both at 0 — the
+        // standby render below asserts that half.
+        Metrics::set(&m.gauges.pg_flush_lsn, 65536);
+        Metrics::set(&m.gauges.pg_slot_lag_bytes, 512);
         m.set_applied(Position {
             file: "bin\"log.000001".into(),
             pos: 42,
@@ -257,6 +295,9 @@ mod tests {
             "lazyview_liveness_limit_seconds 120",
             "lazyview_binlog_disconnected_seconds 0",
             "lazyview_applied_position_age_seconds 2",
+            "lazyview_pg_flush_lsn 65536",
+            "lazyview_pg_slot_lag_bytes 512",
+            "# TYPE lazyview_pg_slot_lag_bytes gauge",
             "lazyview_applied_binlog_pos{file=\"bin\\\"log.000001\"} 42",
             "# TYPE lazyview_ready gauge",
         ] {
@@ -279,6 +320,10 @@ mod tests {
             "lazyview_ready 0",
             "lazyview_standby 1",
             "lazyview_binlog_disconnected_seconds 0",
+            // No PostgreSQL source, no slot: both stay at the 0 they start at, and are rendered as
+            // such rather than being left out of the text (a scrape must be able to ask either way).
+            "lazyview_pg_flush_lsn 0",
+            "lazyview_pg_slot_lag_bytes 0",
         ] {
             assert!(
                 text.lines().any(|l| l == want),

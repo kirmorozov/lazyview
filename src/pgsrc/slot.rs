@@ -206,6 +206,175 @@ pub fn failover_fix(slot: &str) -> String {
     )
 }
 
+/// What this instance's stream knows about `max_slot_wal_keep_size`: the bound the server puts on
+/// how much WAL one slot may hold before PostgreSQL invalidates the slot, and whether the last
+/// measurement was already past it (PR S2i).
+///
+/// # Why a latch, and what it is counted against
+///
+/// [`crate::engine`]'s flush pass measures the gap once per flush — many times a second on a busy
+/// source. A line per measurement would bury the operator in the one warning they need to see, so
+/// this type turns the series of measurements into the events in it: a line when the gap goes past
+/// the bound and one when it comes back under, and nothing in between.
+///
+/// The gap is what the transport can see without asking the server a second question: the server's
+/// own WAL position minus what this stream acked ([`KeepSize::note`]'s argument). Which number it
+/// measures matters, because the two it gets compared with are not the same one: PostgreSQL's own
+/// trigger is the WAL the slot *reserves*, measured from `restart_lsn`, and `restart_lsn` sits at or
+/// below `confirmed_flush_lsn` — a slot with an open transaction or a catalog horizon has to keep
+/// WAL from further back than the position its consumer reached. So the server's number is at least
+/// this one, and the server may invalidate the slot at or before this warning rather than after it.
+/// What this warning is good for is the half an operator can act on: the WAL **this instance** has
+/// not drained, which is what a slow consumer, a stalled target or a paused process owns. A warning
+/// only, always: lazyview never changes a server setting, and `max_slot_wal_keep_size` is the
+/// operator's to raise — or this instance's speed to fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeepSize {
+    /// The bound in bytes. `None` = the server bounds nothing (`-1`, the default, "keep WAL as
+    /// long as the slot needs it") or answered nothing.
+    bytes: Option<u64>,
+    /// Whether the last measurement was past the bound: the edge this type fires on. `false` to
+    /// start, so the first flush under the bound prints nothing.
+    over: bool,
+}
+
+/// The one change of state [`KeepSize::note`] can report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Crossing {
+    /// This measurement is the first past the bound: the operator's warning.
+    Above,
+    /// The gap is back inside the bound after a warning: the line that closes it.
+    Below,
+}
+
+impl KeepSize {
+    /// The bound as `max_slot_wal_keep_size` read it. An unbounded server — `-1`, the default,
+    /// where a slot's WAL is kept as long as the slot lives — is `KeepSize::new(None)`.
+    pub(crate) fn new(bytes: Option<u64>) -> Self {
+        Self { bytes, over: false }
+    }
+
+    /// The bound, for the log line that names it (and for the live leg that asserts the reader read
+    /// what its own server prints).
+    pub(crate) fn bytes(&self) -> Option<u64> {
+        self.bytes
+    }
+
+    /// Records one measurement of the gap and reports the crossing it is, if it is one.
+    ///
+    /// Strictly `>`: a gap exactly at the bound is what the server still keeps, so it is not worth
+    /// a line. Equal measurements repeat nothing, and a bound of `None` never crosses.
+    pub(crate) fn note(&mut self, gap_bytes: u64) -> Option<Crossing> {
+        let Some(limit) = self.bytes else {
+            return None;
+        };
+        let over = gap_bytes > limit;
+        (over != self.over).then(|| {
+            self.over = over;
+            if over {
+                Crossing::Above
+            } else {
+                Crossing::Below
+            }
+        })
+    }
+}
+
+/// The one statement [`read_keep_size`] runs. `pg_catalog.` qualified, the way every catalog read
+/// of this family names itself (S2e's live leg: a schema placed ahead of `pg_catalog` on the
+/// `search_path` must not be able to answer a probe): `pg_settings` is a view of that schema and
+/// an unqualified name would be a question put to whoever defined one first.
+const KEEP_SIZE_SQL: &str = "SELECT setting, unit FROM pg_catalog.pg_settings \
+                             WHERE name = 'max_slot_wal_keep_size'";
+
+/// Reads `max_slot_wal_keep_size` on an ordinary session (PR S2i): the number the slot's lag is
+/// compared against, in bytes.
+///
+/// One read per stream, at connect, next to the slot's own read — never on the event path or the
+/// flush path, and no second session: it rides the same connection the catalog reads and the slot
+/// lifecycle use. Both columns are read as the nullable `text` they are, with `try_get` (a
+/// `Row::get` panic here would lose the stream at connect with no message for the operator — the
+/// rule `crate::pgsrc::tests::a_pgsrc_row_is_never_read_with_get` keeps). `unit` is what makes the
+/// number mean something: `pg_settings` prints
+/// such a setting as a bare number and names its scale in that second column, while
+/// `SHOW max_slot_wal_keep_size` folds the two into one text like `128MB` — the reader here
+/// accepts either spelling ([`keep_size_bytes`]).
+pub(crate) async fn read_keep_size<C: GenericClient>(client: &C) -> Result<Option<u64>> {
+    let row = client
+        .query_opt(KEEP_SIZE_SQL, &[])
+        .await
+        .context("reading max_slot_wal_keep_size from pg_catalog.pg_settings")?;
+    let Some(row) = row else {
+        // No such setting to ask about: nothing is bounded by it.
+        return Ok(None);
+    };
+    let setting: Option<String> = row.try_get(0).context(
+        "pg_settings.setting for max_slot_wal_keep_size (text; NULL for a setting with no value)",
+    )?;
+    let unit: Option<String> = row.try_get(1).context(
+        "pg_settings.unit for max_slot_wal_keep_size (text; NULL when the value \
+                 carries its own unit)",
+    )?;
+    let Some(setting) = setting else {
+        return Ok(None);
+    };
+    keep_size_bytes(&setting, unit.as_deref())
+}
+
+/// `max_slot_wal_keep_size` as the server printed it, in bytes — or `None` when it bounds nothing,
+/// which is what `-1` means (the default: a slot's WAL is kept for as long as the slot lives) and
+/// what an empty answer means too.
+///
+/// `setting` is `pg_settings.setting` and `unit` its `unit` column, either of which may carry the
+/// scale; the suffix in the text wins when both do. Refusing an unknown scale is deliberate: a
+/// number whose scale is guessed is a warning that fires at the wrong size, and the fix the
+/// operator is told (raise `max_slot_wal_keep_size`) would be the wrong fix.
+pub(crate) fn keep_size_bytes(setting: &str, unit: Option<&str>) -> Result<Option<u64>> {
+    let text = setting.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text == "-1" {
+        return Ok(None);
+    }
+    // Split the number from the unit letters that may follow it (`128MB`, `64 kB`, `1048576`).
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, suffix) = text.split_at(digits);
+    let value: u64 = number
+        .parse()
+        .with_context(|| format!("max_slot_wal_keep_size `{setting}` is not a byte count"))?;
+    let suffix = suffix.trim();
+    let scale = if suffix.is_empty() {
+        unit.unwrap_or("").trim()
+    } else {
+        suffix
+    };
+    let multiplier: u64 = match scale.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" => 1 << 10,
+        "mb" => 1 << 20,
+        "gb" => 1 << 30,
+        "tb" => 1 << 40,
+        // `pg_settings` names a block-scaled setting's unit `8kB`; accepting it costs one arm and
+        // keeps the reader honest about a server that prints this GUC that way.
+        "8kb" => 8 << 10,
+        other => bail!(
+            "max_slot_wal_keep_size `{setting}`{unit_note} names a scale this reader does not \
+             know: `{other}` (known: B, kB, MB, GB, TB, 8kB)",
+            unit_note = match unit {
+                Some(u) if !u.trim().is_empty() => format!(", unit column `{u}`", u = u.trim()),
+                _ => String::new(),
+            }
+        ),
+    };
+    value
+        .checked_mul(multiplier)
+        .map(Some)
+        .with_context(|| format!("max_slot_wal_keep_size `{setting}` overflows a byte count"))
+}
+
 /// The one position of this stream that may be sent to the server as durable: **the last fenced
 /// LSN, never further**.
 ///
@@ -721,5 +890,106 @@ mod tests {
             DROP_SQL.contains("pg_drop_replication_slot($1)"),
             "{DROP_SQL}"
         );
+        // The setting the slot's lag is compared against is read from `pg_catalog` too, like every
+        // other catalog read of this family: S2e's live leg proved a schema with a `pg_settings`
+        // view of its own can sit ahead of `pg_catalog` on a `search_path` lazyview never sets, and
+        // a shadowed `max_slot_wal_keep_size` would be a warning tuned to a number the server never
+        // set.
+        assert!(
+            KEEP_SIZE_SQL.starts_with("SELECT setting, unit FROM pg_catalog.pg_settings")
+                && KEEP_SIZE_SQL.contains("WHERE name = 'max_slot_wal_keep_size'")
+                && !KEEP_SIZE_SQL.contains(" FROM pg_settings"),
+            "{KEEP_SIZE_SQL}: an unqualified pg_settings is answerable by a shadow schema"
+        );
+    }
+
+    /// `max_slot_wal_keep_size` reaches this reader in either of the two shapes a server answers a
+    /// sized setting with, and the byte count it returns is what the slot's lag is compared against:
+    /// a scale guessed wrong here is a warning that fires at the wrong size, telling the operator to
+    /// grow a parameter that was never the problem.
+    #[test]
+    fn max_slot_wal_keep_size_is_read_in_whichever_shape_the_server_prints_it() {
+        // `pg_settings`' own spelling: a bare number, the scale named in the column beside it.
+        assert_eq!(keep_size_bytes("4096", Some("B")).unwrap(), Some(4096));
+        assert_eq!(keep_size_bytes("64", Some("kB")).unwrap(), Some(64 << 10));
+        assert_eq!(keep_size_bytes("128", Some("MB")).unwrap(), Some(128 << 20));
+        assert_eq!(keep_size_bytes("1", Some("GB")).unwrap(), Some(1 << 30));
+        assert_eq!(keep_size_bytes("1", Some("TB")).unwrap(), Some(1u64 << 40));
+        // A block-scaled setting, which `pg_settings` spells `8kB`: one arm, and the reader stays
+        // honest about a server that prints this GUC that way.
+        assert_eq!(
+            keep_size_bytes("1024", Some("8kB")).unwrap(),
+            Some(1024 * 8192)
+        );
+        assert_eq!(keep_size_bytes("4096", None).unwrap(), Some(4096));
+        // `SHOW`'s spelling — both in one text — and the suffix wins when the text and the column
+        // both carry one (`128MB` with unit `MB` is 128 MB, not that squared).
+        assert_eq!(
+            keep_size_bytes("128MB", Some("MB")).unwrap(),
+            Some(128 << 20)
+        );
+        assert_eq!(
+            keep_size_bytes("64 kB", Some("kB")).unwrap(),
+            Some(64 << 10)
+        );
+        assert_eq!(keep_size_bytes("1GB", None).unwrap(), Some(1 << 30));
+        assert_eq!(keep_size_bytes(" 1 GB ", None).unwrap(), Some(1 << 30));
+        // The answers that bound nothing, one of them the default: no bound, so no crossing, so no
+        // line an operator cannot act on.
+        assert_eq!(keep_size_bytes("-1", Some("kB")).unwrap(), None);
+        assert_eq!(keep_size_bytes("", Some("kB")).unwrap(), None);
+        assert_eq!(keep_size_bytes("   ", None).unwrap(), None);
+        // A scale this reader does not know is refused, never guessed, and the refusal names the
+        // text it could not read; so is a number that is not a number.
+        for (setting, unit) in [("128", Some("XB")), ("128PB", None), ("x128", None)] {
+            let e = keep_size_bytes(setting, unit).unwrap_err();
+            assert!(
+                e.to_string().contains(setting),
+                "a refusal that does not name `{setting}` is no use to an operator: {e:#}"
+            );
+        }
+        // A bound too large to be a byte count is an error too: a wrapped one is a bound of a few
+        // bytes, and the warning would then fire on every flush of a healthy stream.
+        keep_size_bytes(&u64::MAX.to_string(), Some("TB")).unwrap_err();
+    }
+
+    /// The other half of the lag warning: the flush pass measures the gap many times a second, and
+    /// what an operator needs is the **events** in that series — one line when the slot goes past the
+    /// bound, one when it comes back under, silence in between.
+    /// [`crate::pgsrc::stream::PgReader::observe_slot`] prints exactly one line per `Some` this
+    /// returns, so this is the count of log lines, tested as the pure function it is.
+    #[test]
+    fn the_keep_size_warning_fires_once_per_crossing_of_the_bound() {
+        let mut k = KeepSize::new(Some(100));
+        // Inside it, from the first measurement, nothing is said: `over` starts false, so a stream
+        // that has always been inside the bound never opens its life with a warning.
+        assert_eq!(k.note(0), None);
+        assert_eq!(k.note(99), None);
+        assert_eq!(
+            k.note(100),
+            None,
+            "at the bound is still what the server keeps"
+        );
+        // Past it: one line.
+        assert_eq!(k.note(101), Some(Crossing::Above));
+        // And nothing more however many flushes stay past it, the same gap or a far worse one — this
+        // is the difference between one warning and one per 10 ms.
+        assert_eq!(k.note(101), None);
+        assert_eq!(k.note(1 << 40), None);
+        // Back inside: the line that closes the first, once.
+        assert_eq!(k.note(50), Some(Crossing::Below));
+        assert_eq!(k.note(50), None);
+        // And it can go round again: a consumer on the edge earns a pair per oscillation, which is
+        // the picture an operator wants of a stream that is barely keeping up.
+        assert_eq!(k.note(500), Some(Crossing::Above));
+        assert_eq!(k.note(1), Some(Crossing::Below));
+        // A server that bounds nothing (`-1`, the default) crosses nothing at any gap.
+        let mut unbounded = KeepSize::new(None);
+        assert_eq!(unbounded.note(0), None);
+        assert_eq!(unbounded.note(u64::MAX), None);
+        assert_eq!(unbounded.note(0), None);
+        // The bound the line names is the one that was read.
+        assert_eq!(KeepSize::new(Some(1024)).bytes(), Some(1024));
+        assert_eq!(KeepSize::new(None).bytes(), None);
     }
 }

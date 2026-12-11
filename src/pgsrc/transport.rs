@@ -176,6 +176,26 @@ pub enum Event {
     Heartbeat,
 }
 
+/// What the transport still holds for its consumer, as the consumer asks (PR S2i). The shape of
+/// the upstream client's `pending()`, in bytes instead of messages: #482's guard note bounds this
+/// queue by bytes (a count would let 8192 one-gigabyte records through), so a count could not
+/// answer "may I keep reading" — the two numbers below can.
+///
+/// Nothing in lazyview waits on this: the engine's own drain queue is what brakes the reader
+/// (`crate::engine::stream::Drained`), and the transport's brake is TCP flow control
+/// ([`crate::pgsrc::walsender`], `backpressure_keeps_answering_keepalives`). What this is for is
+/// saying *why* the two numbers of the slot gauges sit where they do: a full queue names a slow
+/// consumer, an empty one names the network or the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pending {
+    /// Bytes queued behind the event [`ReplicationStream::next`] would return next: the payloads of
+    /// the records, plus what a boundary event costs ([`crate::pgsrc::walsender`], `event_bytes`).
+    pub bytes: u64,
+    /// The bound `bytes` is held to ([`crate::pgsrc::walsender::QueueBudget::max_queued_bytes`]):
+    /// this layer's own number, never the DSN's.
+    pub bound: u64,
+}
+
 /// A live walsender session that streams one logical slot.
 ///
 /// The session is the resource: while it is open the slot is `active` in `pg_replication_slots`
@@ -347,6 +367,30 @@ impl ReplicationStream {
     ///   session's first, unasked-for update carries.
     pub fn acknowledge(&self, durable: u64) {
         self.ws.acknowledge(durable);
+    }
+
+    /// Where the server says its WAL ends on this session: the highest `wal_end` a message carried
+    /// (`XLogData` and `KeepAlive` both do), `0` until one has arrived. The slot's lag is this
+    /// minus [`ReplicationStream::flushed`] — PR S2i's `lazyview_pg_slot_lag_bytes`, which is what
+    /// an operator alerts on when a slot threatens to hold WAL the server will not keep
+    /// (`max_slot_wal_keep_size`, read once per stream by [`crate::pgsrc::stream::PgReader`]).
+    pub fn server_wal_end(&self) -> u64 {
+        self.ws.server_wal_end()
+    }
+
+    /// The position this stream last promised the server as durable — the `flush` of the standby
+    /// status update, which the server records as the slot's `confirmed_flush_lsn` (proved live by
+    /// `pgsrc_transport_streams_a_commit_and_acks_it_to_the_server`). PR S2i publishes it as
+    /// `lazyview_pg_flush_lsn`; it moves only when a caller calls [`ReplicationStream::acknowledge`],
+    /// which is the point of it: it is the resume point, not a read position.
+    pub fn flush_lsn(&self) -> u64 {
+        self.ws.flushed()
+    }
+
+    /// What the session still holds for the consumer: the bytes behind the next [`Self::next`] and
+    /// the bound they are held to. Two relaxed loads, and nothing here decides for the caller.
+    pub fn pending(&self) -> Pending {
+        self.ws.pending()
     }
 
     /// Ends the session: `CopyDone`, then the session's task finishes and the socket closes.

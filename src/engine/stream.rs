@@ -954,6 +954,14 @@ impl Engine {
             // undecodable event) and for the ends that need no line at all (a shutdown).
             // Idempotent, and off the event path: once per round, never per event.
             Metrics::set(&self.metrics.gauges.streaming, 0);
+            // The slot's two gauges go to 0 with it, for the same reason and by the same rule (#437):
+            // a record of a stream that is over must not be published as if it were still streaming.
+            // A lag left standing here would be read as a slot that is still falling behind, when the
+            // session that measured it is closed and the next round measures its own numbers from
+            // zero — its first flush publishes both again (`crate::engine::flush`). Zero is also the
+            // honest value for a MySQL instance, which has no slot to be behind.
+            Metrics::set(&self.metrics.gauges.pg_flush_lsn, 0);
+            Metrics::set(&self.metrics.gauges.pg_slot_lag_bytes, 0);
             // Why the round ended (A-02): one counter per reason, so `/metrics` separates a
             // source that keeps cutting the stream from a reader stuck on one event; the stuck
             // position named once rather than once per retry; and the backoff for a reader that
