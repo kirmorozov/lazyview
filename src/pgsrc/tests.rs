@@ -418,7 +418,7 @@ fn the_loader_reads_every_row_without_panicking() {
         "the existence read is all `Option`"
     );
     assert_eq!(
-        used("load_table_pg", "col::<Option<"),
+        used("load_table_pg", "col::<Option<String>>"),
         1,
         "and it is spelled as the `Option` it is"
     );
@@ -426,20 +426,39 @@ fn the_loader_reads_every_row_without_panicking() {
     // `attnotnull` bool, and the generated column's expression — the one `pg_attrdef` `LEFT JOIN`
     // leaves `NULL`.
     assert_eq!(used("read_attributes", "col"), 5, "COLUMNS_SQL");
-    assert_eq!(used("read_attributes", "col::<Option<"), 1, "COLUMNS_SQL");
+    assert_eq!(
+        used("read_attributes", "col::<Option<&str>>"),
+        1,
+        "COLUMNS_SQL: the generated column's expression"
+    );
     // The key parts: the ordinal is `WITH ORDINALITY` under a `LEFT JOIN LATERAL` and the column name
-    // is `pg_attribute`'s `LEFT JOIN`, so both are read as `Option` and [`super::catalog::key_part_rows`]
-    // is what each one costs.
+    // is `pg_attribute`'s `LEFT JOIN`, so both are read as `Option` and
+    // [`super::catalog::key_part_rows`] is what each one costs.
     assert_eq!(used("load_keys", "col"), 2, "KEYS_SQL");
-    assert_eq!(used("load_keys", "col::<Option<"), 2, "KEYS_SQL");
+    assert_eq!(
+        used("load_keys", "col::<Option<i64>>"),
+        1,
+        "KEYS_SQL: the part's position"
+    );
+    assert_eq!(
+        used("load_keys", "col::<Option<String>>"),
+        1,
+        "KEYS_SQL: the part's column name"
+    );
     // The foreign keys: seven columns, every one of them reached through a `JOIN` that drops the row
     // rather than null-fills it — so no `Option` among them, and a `NULL` there is an error.
     assert_eq!(used("load_foreign_keys", "col"), 7, "FK_SQL");
-    assert_eq!(
-        used("load_foreign_keys", "col::<Option<"),
-        0,
-        "FK_SQL: every join drops the row"
-    );
+    for spelling in [
+        "col::<Option<String>>",
+        "col::<Option<&str>>",
+        "col::<Option<i64>>",
+    ] {
+        assert_eq!(
+            used("load_foreign_keys", spelling),
+            0,
+            "FK_SQL: every join drops the row, so {spelling} has no column here"
+        );
+    }
 
     // And the one-byte `"char"` columns this loader reads as text — each carries its cast, because
     // `"char"` is `i8` to `tokio_postgres` and `String` would be the wrong Rust type for it.

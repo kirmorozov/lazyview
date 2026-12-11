@@ -58,12 +58,6 @@ pub(crate) fn flag_at(row: &Row, index: usize, what: &str) -> Result<bool> {
     at(row, index, what)
 }
 
-/// One `int8` column a `LEFT JOIN` can leave `NULL` (an `ORDINALITY` over an empty vector is the
-/// case this exists for). The caller decides what a row without a position means.
-pub(crate) fn opt_int8_at(row: &Row, index: usize, what: &str) -> Result<Option<i64>> {
-    at(row, index, what)
-}
-
 /// How many columns of one reader come through one helper: the count the two guard tests
 /// (`preflight::tests::no_probe_row_read_can_panic`, `pgsrc::tests::the_loader_reads_every_row_…`)
 /// assert as the module's nullability map, so a read that changes which helper it uses — a `LEFT
