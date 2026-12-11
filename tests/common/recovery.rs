@@ -25,8 +25,11 @@ use anyhow::{ensure, Context};
 
 /// What one killed process took to come back, in seconds **from its spawn** (the owner's ruling:
 /// "process start" is the health port answering, and spawn→answer is the other half of that
-/// number). `PR2 records these; it asserts no budget — PR5 sets budgets from the nightly
-/// distribution.
+/// number). PR2 records these; it asserts no budget — PR5 of the plan sets budgets from the
+/// distribution these times build up across the suite's runs: the integration cells run it at the
+/// harness defaults (no workflow sets `LAZYVIEW_TEST_RECOVERY_KILLS` or
+/// `LAZYVIEW_TEST_RECOVERY_LOOP`, so 3 kills and a loop of 5 is what CI measures), and a hand run
+/// before a release can size the loops by env instead.
 #[derive(Debug, Clone, Copy)]
 pub struct Times {
     /// Spawn → `/startupz` answered: spawn, config parse, first listen.
@@ -232,11 +235,17 @@ pub async fn wait_flush_underway(e: &EngineProc, backlog: &Position, t: Duration
 pub async fn recover(e: &mut EngineProc, src: &Db, t: Duration) -> Result<Times> {
     let boot_s = e.wait_startup(t).await?.as_secs_f64();
     let stream_s = e.wait_streaming(t).await?.as_secs_f64();
-    let target = {
+    // The saved rows count only where they name this server: `target` is a place in this server's
+    // binlog, and a row still holding the position another server wrote (an adopted cursor before
+    // the engine saved one of this server's) compares with it by the accident of file numbering.
+    // That comparison passed at once on the promoted replica of #576, and the views were checked
+    // before the engine had applied the writes it was waiting for.
+    let (target, identity) = {
         let mut c = src.conn().await?;
         let p = server_position(&mut c).await?;
+        let id = server_identity(&mut c).await?;
         c.disconnect().await.ok();
-        p
+        (p, id)
     };
     // The two consecutive-poll stability and the `/livez` sampling are measured state, so they
     // live in thread-safe handles the poll closure owns on every call (the scenario futures are
@@ -248,12 +257,13 @@ pub async fn recover(e: &mut EngineProc, src: &Db, t: Duration) -> Result<Times>
     let last = std::sync::Mutex::new(String::from("no scrape yet"));
     let saved = std::sync::Mutex::new(None::<Position>);
     let (rounds, red, last, saved) = (&rounds, &red, &last, &saved);
+    let identity = identity.as_str();
     wait_until("the engine to catch up to the source", t, || {
         let (eng, src, target, rounds, red, last, saved) =
             (eng, src, target.clone(), rounds, red, last, saved);
         async move {
             let s = eng.scrape().await?;
-            let sv = saved_position(src).await?;
+            let sv = saved_position_of_server(src, identity).await?;
             let read = sv.as_ref().is_some_and(|p| *p >= target);
             let applied = s.applied_position().as_ref().is_some_and(|p| *p >= target);
             *last.lock().unwrap_or_else(|e| e.into_inner()) = s.state_line();
@@ -302,9 +312,46 @@ pub async fn saved_position(db: &Db) -> Result<Option<Position>> {
 }
 
 pub async fn saved_position_on(conn: &mut Conn) -> Result<Option<Position>> {
+    best_saved_position(conn, "").await
+}
+
+/// [`saved_position`] over the rows that name `identity` (see [`server_identity`]) as the server
+/// their position belongs to. A binlog position is a place in one server's binlog. A row whose
+/// position another server wrote (a cursor adopted after a failover, before the engine saved one
+/// of this server's) is above or below this server's positions only by the accident of file
+/// numbering (#576), so a comparison with this server's position must not count it.
+pub async fn saved_position_of_server(db: &Db, identity: &str) -> Result<Option<Position>> {
+    let mut c = db.conn().await?;
+    let filter = format!(
+        " WHERE CAST(`server_identity` AS CHAR) = '{}'",
+        identity.replace('\\', "\\\\").replace('\'', "''")
+    );
+    let best = best_saved_position(&mut c, &filter).await;
+    c.disconnect().await.ok();
+    best
+}
+
+/// The identity the engine saves for the server `conn` talks to, by the engine's own rule
+/// (`server_identity` in `src/engine/connect.rs`): `@@server_uuid` on the MySQL family,
+/// `server_id:gtid_domain_id` on MariaDB, which has no `server_uuid`.
+pub async fn server_identity(conn: &mut Conn) -> Result<String> {
+    let version = scalar(conn, "SELECT VERSION()").await?.unwrap_or_default();
+    let sql = if version.to_ascii_lowercase().contains("mariadb") {
+        "SELECT CAST(CONCAT(@@server_id, ':', @@gtid_domain_id) AS CHAR)"
+    } else {
+        "SELECT CAST(@@server_uuid AS CHAR)"
+    };
+    Ok(scalar(conn, sql).await?.unwrap_or_default())
+}
+
+/// The highest `binlog_file`/`binlog_pos` of the `_lazyview_status` rows `filter` (a `WHERE`
+/// clause, or empty) keeps.
+async fn best_saved_position(conn: &mut Conn, filter: &str) -> Result<Option<Position>> {
     let rows = rows(
         conn,
-        "SELECT CAST(`binlog_file` AS CHAR), CAST(`binlog_pos` AS CHAR) FROM `_lazyview_status`",
+        &format!(
+            "SELECT CAST(`binlog_file` AS CHAR), CAST(`binlog_pos` AS CHAR) FROM `_lazyview_status`{filter}"
+        ),
     )
     .await?;
     let mut best: Option<Position> = None;
@@ -685,9 +732,11 @@ fn failed(stmt: &str, e: &anyhow::Error) {
     );
 }
 
-/// `LAZYVIEW_TEST_RECOVERY_KILLS` (default 3, the gate's N; the nightly job runs 20): how many
-/// kills a mode measures. Kept out of the scenario bodies so the gate and the nightly differ only
-/// by env.
+/// `LAZYVIEW_TEST_RECOVERY_KILLS` (default 3, and 3 is the N every CI run measures: no workflow of
+/// this repo sets it, so the gate runs the default and a bigger N is a hand run's dial —
+/// `LAZYVIEW_TEST_RECOVERY_KILLS=20` beside `tmp/lvs-suite.sh` is how a run before a release sizes
+/// the loops): how many kills a mode measures. Kept out of the scenario bodies so the gate and a
+/// hand run differ only by env.
 pub fn kills_n() -> usize {
     std::env::var("LAZYVIEW_TEST_RECOVERY_KILLS")
         .ok()

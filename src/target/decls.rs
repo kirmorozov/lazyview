@@ -264,6 +264,41 @@ fn visible<'a>(layout: &'a Layout, col: &str) -> Option<&'a crate::mv::MvCol> {
         .find(|c| c.name.eq_ignore_ascii_case(col))
 }
 
+/// The view's declared UNIQUE indexes resolved against `layout` (#650, see
+/// [`Layout::declared_unique`]): every UNIQUE declaration whose columns the view projects, once per
+/// name (E2: the same statement written twice is one index). A declaration over a column the view
+/// does not project is refused where it would be built ([`desired`]) and never reaches a table, so
+/// there is nothing for the write order to keep free for it.
+pub(crate) fn unique_cols<'a>(
+    decls: impl IntoIterator<Item = &'a IndexDecl>,
+    layout: &Layout,
+) -> Vec<crate::mv::UniqueCols> {
+    let mut out: Vec<crate::mv::UniqueCols> = Vec::new();
+    for d in decls {
+        if !d.unique || d.fulltext || out.iter().any(|u| u.name.eq_ignore_ascii_case(&d.name)) {
+            continue;
+        }
+        let pos: Option<Vec<usize>> = d
+            .cols
+            .iter()
+            .map(|c| {
+                layout
+                    .cols
+                    .iter()
+                    .take(layout.n_visible)
+                    .position(|m| m.name.eq_ignore_ascii_case(c))
+            })
+            .collect();
+        if let Some(pos) = pos.filter(|p| !p.is_empty()) {
+            out.push(crate::mv::UniqueCols {
+                name: d.name.clone(),
+                pos,
+            });
+        }
+    }
+    out
+}
+
 /// Whether a MySQL-family column can carry a FULLTEXT index: InnoDB indexes only the character
 /// and text types (E9: a FULLTEXT over `DECIMAL` is a named refusal, not a server error).
 fn fulltext_capable(col: &crate::mv::MvCol) -> bool {
@@ -2055,7 +2090,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: MY_KEY_BYTES,
-            declared_unique: false,
+            declared_unique: Vec::new(),
             decl_pk: None,
         }
     }
@@ -2310,6 +2345,51 @@ mod tests {
                 cols.join(", ")
             ),
         }
+    }
+
+    /// #652 r4 (guard R4): the write order of #650 keeps free the values of EVERY declared UNIQUE,
+    /// so [`unique_cols`] must hand it every one. Two `UNIQUE` statements of one view resolve to two
+    /// column sets, in the order the statements come and case-insensitively like the server matches
+    /// them; a plain and a `FULLTEXT` index stay out, a name written twice resolves once, and a
+    /// declaration over a column the view does not project resolves to nothing (that one is refused
+    /// where it would be built, so the write order never has to keep it free).
+    #[test]
+    fn unique_cols_resolves_every_declared_unique() {
+        let l = layout(&[
+            col("id", "bigint"),
+            col("code", "varchar(16)"),
+            col("part", "int"),
+            col("note", "varchar(32)"),
+        ]);
+        let u = |name: &str, cols: &[&str]| IndexDecl {
+            unique: true,
+            ..decl(name, cols)
+        };
+        let got = unique_cols(
+            &[
+                u("u_code", &["code"]),
+                u("u_code_part", &["PART", "note"]),
+                decl("i_note", &["note"]),
+                ft_decl("ft_note", &["note"]),
+                u("U_CODE", &["code", "note"]),
+                u("u_hidden", &["id", "_lv_u0"]),
+            ],
+            &l,
+        );
+        assert_eq!(
+            got,
+            vec![
+                crate::mv::UniqueCols {
+                    name: "u_code".into(),
+                    pos: vec![1],
+                },
+                crate::mv::UniqueCols {
+                    name: "u_code_part".into(),
+                    pos: vec![2, 3],
+                },
+            ],
+            "both UNIQUEs, each resolved once, in the order the statements came"
+        );
     }
 
     /// One declared index in the shape the renderers take (`parts` as `fit_key` renders it).

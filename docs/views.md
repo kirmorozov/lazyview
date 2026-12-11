@@ -459,22 +459,42 @@ reads.
 
 Changes that arrive while a view is being built are kept, however many, and applied to the new
 table before it is swapped in; they never cause a rebuild. If the changes buffered for all views
-being built exceed about 256 MiB, lazyview stops reading the binlog until a build is applied (a
-warning; `binlog_backpressure`): every view lags meanwhile.
+being built exceed their byte budget (the build hold, derived from
+[`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); 256 MiB where nothing
+derives it), lazyview stops reading the binlog until a build is applied (a warning;
+`binlog_backpressure`): every view lags meanwhile. The changes buffered for one **behind target's**
+whole-view catch-up are a separate, smaller budget and never pause the reader: past it the largest
+attempts are dropped, the target keeps its whole-view debt and asks again at its own connect backoff
+(`lag_over_budget`, a warning naming the view and the target —
+[metrics](operations.md#metrics)).
 
 ## XA transactions
 
 Rows of an XA transaction are held back until `XA COMMIT`, including a commit from another session
 after the preparing session disconnected, and `XA COMMIT … ONE PHASE`. `XA ROLLBACK` discards
-them. Prepared but unresolved XA data never appears in a view. Its rows are kept for every table
-of the source, so a view *defined* while the transaction is prepared is fed from them at the
-commit rather than rebuilt (the rows of a table some view already reads are always kept). Only if
-one prepared transaction holds more than its XA-hold budget (256 MiB where nothing derives it from
-`LAZYVIEW_MEMORY_BUDGET_BYTES`) of rows of tables no view read are those rows dropped: a view
-reading such a table is then rebuilt online, and a warning names it and the transaction's xid.
-lazyview never saves a position
-inside an open `XA PREPARE`. If it still sees an `XA COMMIT` for a transaction prepared before the
-current run, it logs a warning and rebuilds all views.
+them. Prepared but unresolved XA data never appears in a view. Its rows are kept so that the commit
+can apply them again: the rows of the tables the views read (the transaction's own changes) and, for
+the case of a view *defined* while the transaction is prepared, the rows of tables no view reads yet.
+Everything the unresolved transactions keep — the open one plus every prepared one — shares one byte
+budget, the XA hold (derived from
+[`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); 256 MiB where nothing
+derives it, [performance](performance.md#memory-what-is-bounded-and-by-what)). Past it nothing more
+is kept at all, and the prepared transaction that has waited longest gives up what it holds once it
+is past [`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), so the kept rows cannot
+pass the memory the process was given however long a session keeps a transaction prepared. What the
+given-up rows cost depends on who needed them: a view that already read the table takes **one
+whole-view refresh** at the commit — a refresh, never a rebuild of the view's table — and only a
+version that was still being built when the rows went up pays a rebuild, which is the shape of a view
+*defined* while the transaction was prepared: its build read the source without them. A warning names
+the table and the transaction's xid where the rows were refused, and
+`lazyview_xa_rows_dropped_total` with `lazyview_xa_txn_shed_total` count what the bound gave up
+([metrics](operations.md#metrics)). Reading the binlog is **never** paused for a prepared transaction:
+with no room left the rows simply are not kept, so `binlog_backpressure` says nothing about this
+bound. The saved position does keep waiting for an unresolved prepared transaction (lazyview never
+saves a position inside an open `XA PREPARE`), so a restart before the refresh lands re-reads the
+transaction and its rows are applied as the transaction's own; one prepared for over an hour stops
+holding the position back and logs that. If it still sees an `XA COMMIT` for a transaction prepared
+before the current run, it logs a warning and rebuilds all views.
 
 ## Chained views
 
@@ -602,7 +622,7 @@ maintained) until an atomic `RENAME TABLE` swap.
 | `targets` changed | built on the new targets; removed targets are dropped after the swap |
 | `enabled = 0` or row deleted | the table is dropped (with `LAZYVIEW_DROP_REMOVED=true`, the default) |
 | `UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = …` | the view is rebuilt online like a changed definition; the request is noticed on the binlog, no restart. It is served exactly once: lazyview records the counter value it built from in its own `_lazyview_state.rebuild_served`, so pending is `rebuild <> rebuild_served` and lazyview never writes the counter back. Set while lazyview is stopped, the view is rebuilt at the next start instead of resumed. See [rebuilding a view](#rebuilding-a-view) |
-| `TRUNCATE` or `DROP TABLE` of a view's table on the source | the view is rebuilt online (lazyview never truncates its tables); after a `DROP` the table is missing until the rebuilt one is renamed into place |
+| `TRUNCATE` or `DROP TABLE` of a view's table on the source | the view is rebuilt online (lazyview never truncates its tables); after a `DROP` the table is missing until the rebuilt one is renamed into place. A statement logged before the table the view runs on was built (for a view a restart resumed, before the position it resumed from) acted on an earlier table and is not a loss: the view keeps its table. That happens when a restart re-reads history, such as lazyview's own drop of a removed definition's table, and one line at INFO says why (`… was re-read from before the table the view runs on came into being …`), naming the statement's position and the table's |
 | `ALTER TABLE` of a source table (an added index or column, a moved column, a type change that leaves what the view reads alone), or `CREATE INDEX` / `DROP INDEX` on it | the view is re-planned and keeps its table: the new plan only decodes rows with the new column positions, no rebuild. What the view reads is compared by column name, type, collation, nullability, generation, the keys and foreign keys it uses, and the SQL lazyview runs. Views with `mode = 'full'` still rebuild, and so does a view whose plan may already include later changes of the table (after a restart or while catching up across several DDLs) |
 | `RENAME TABLE` of a source table (an online schema change tool's table swap: `RENAME TABLE t TO t_old, t_new TO t`), `ALTER TABLE ... RENAME`, `TRUNCATE`, `REPAIR` or re-creation, or any other `ALTER TABLE` (a column the view reads retyped, recollated or dropped, a key it uses changed) | the view is re-planned and rebuilt online: a swapped-in table may hold other rows. The old table stays readable but is not maintained until the swap |
 | `DROP TABLE` of a source table | the view goes into error (`table … does not exist`); the old table stays readable. It is rebuilt once the table exists again |
@@ -876,20 +896,40 @@ statement lazyview *can* read but will not build (a `SPATIAL` index, an expressi
 index) is the other outcome: skipped with one `WARN`, and no record at all.
 
 A failed index never stalls the view: the rows the broken UNIQUE refused are applied once the
-index is dropped. A view table that carries a declared UNIQUE is therefore written with care:
-of the rows a refresh writes, those whose key the table does not hold yet go as plain `INSERT`s,
-after the upserts and before the deletes — MySQL's `ON DUPLICATE KEY UPDATE` fires on *any*
-unique index and would overwrite the other row, keys included. A unique value that moves between
-rows in one batch of changes (two rows trading it, a deleted row handing it to a new one, or a
-row whose key changes while the value stays) fails the declared index the same way: it is dropped
-and recorded, and the view stays correct — the broken index is the user's problem, not the view's.
-Declare a UNIQUE only on columns whose values do not move between rows. Views without a declared
-UNIQUE are written exactly as before, and PostgreSQL targets are unchanged: their upsert names the
-row key only, so a collision through a declared index is the server's refusal naming it, never an
-overwrite. A key that changes only to a spelling its collation deems equal (a `_ci` key `abc`
-renamed `ABC`) is not a new row: the server refuses its plain `INSERT` on the row's own key, and
-the row is upserted in place instead, its stored key taking the new spelling while the declared
-index stays. On a PostgreSQL target keys compare by their bytes, so there such a rename is a real
+index is dropped. A view table that carries a declared UNIQUE is therefore written with care,
+without a transaction: every statement commits on its own, so the order of a refresh's statements
+is what decides whether the index sees a duplicate (`src/mv/order.rs`, #650):
+
+* Of the rows a refresh writes, those whose key the table does not hold yet go as plain `INSERT`s,
+  after the upserts — MySQL's `ON DUPLICATE KEY UPDATE` fires on *any* unique index and would
+  overwrite the other row, keys included.
+* **No row takes a unique value another row still holds.** A changed row that keeps its unique
+  value is moved in place by one `UPDATE`, so the value never has two holders and its unit never
+  stands empty mid-write: in a view whose rows have no key (a table joined straight on the unit,
+  like `orders JOIN order_items ON i.order_id = o.id`) that is any row whose other columns change;
+  in a keyed view, a row whose key changes while its values stay — the same source row under a new
+  view row key, as when a LEFT JOIN finds, loses or replaces its match. A value that changes rows
+  within one batch of changes is freed before it is taken: a deleted row handing its value to a new
+  one is deleted first; rows passing values along a chain are written in the order that frees each
+  value first. Only a table with a declared UNIQUE pays for this (one statement per moved row, and
+  a fresh round of the chunk's statements for each link of a chain that cannot share the round
+  before it); every other table is written exactly as before.
+* **What no order can apply is a swap**: two rows that exchange their values (or more rows that
+  pass them round) within one batch. Without a transaction one of them always takes a value the
+  other still holds, so the index is dropped and recorded, and its one `ERROR` line names the
+  swap — both rows and both values — instead of the view's rows. It cannot be split across two
+  batches either: every refresh reads the source's current state, where the exchange is already
+  complete, so there is no state in between to write. The same holds for a row that takes a value
+  from a vanishing row of its own unit while that unit keeps its other rows.
+
+Declare a UNIQUE on columns whose values the source does not swap between rows in one transaction.
+Views without a declared UNIQUE are written exactly as before, and on PostgreSQL targets the upsert
+names the row key only, so a collision through a declared index is the server's refusal naming it,
+never an overwrite; the order above is the same on both families. A key that changes only to a
+spelling its collation deems equal (a `_ci` key `abc` renamed `ABC`) is not a new row: the server
+refuses its plain `INSERT` on the row's own key, and the row is upserted in place instead, its
+stored key taking the new spelling while the declared index stays (`insert_new_rows` in
+`src/mv.rs`). On a PostgreSQL target keys compare by their bytes, so there such a rename is a real
 change of key.
 
 A `FULLTEXT` the family will not add to a live table (MySQL refuses it under `LOCK=NONE`) is not

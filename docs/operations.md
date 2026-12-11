@@ -340,9 +340,9 @@ Gauges:
 | `lazyview_liveness_limit_seconds` | heartbeat age at which `/livez` fails (`LAZYVIEW_LIVENESS_STALL_SECS`, or the boot limit while booting) |
 | `lazyview_binlog_disconnected_seconds` | seconds an instance that streamed before has been without a connected binlog stream (0 while streaming, on standby and before the first connect) |
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
-| `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied |
+| `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied, always in the binlog of the server lazyview reads (after a resume on another server, that server's own file and position) |
 | `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
-| `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kind today is `cascade`: the child rows the in-memory cascade caches keep, summed over every live version of every view — and that sum IS the budget, because the pot is one for the process (its size and rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
+| `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kinds are `cascade` — the child rows the in-memory cascade caches keep, summed over every live version of every view, and that sum IS the budget, because the pot is one for the process — and `xa`: the rows the unresolved XA transactions keep, together with the share each whole-view read holds while it reads, one pot for both. The `whole_*` kinds hold no bytes: their rows are the register of why a whole refresh is not a chunked sweep (below). Sizes and rules: [performance](performance.md#memory-what-is-bounded-and-by-what) |
 | `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); the split rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
 | `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |
 | `lazyview_build_info{version}` | always 1 |
@@ -360,6 +360,33 @@ is first-come, with no fairness beyond that: the view that fills it first takes 
 is more memory to the process (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold and so this budget
 follow) or fewer views whose cascade the plan cannot trace through the parent's row; a held far below
 the budget with decisions flat only says the caches are not full.
+
+The rows the unresolved XA transactions keep have the same shape of story: they and the share each
+whole-view read holds while it reads are `lazyview_bytes_held{kind="xa"}` against
+`lazyview_bytes_budget_bytes{kind="xa"}`, and past it nothing more is kept
+(`lazyview_xa_rows_dropped`, row images the bound refused) and a prepared transaction still
+unresolved past [`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes) gives up what it
+holds (`lazyview_xa_txn_shed`, one per transaction given up) — the two units differ, so read them
+beside the decisions counter and not against it.
+`lazyview_budget_decisions_total{kind="xa"}` counts both kinds of refusal: a rows event whose images
+were not kept, and a whole-view read that was refused rather than started. Either way a view that had
+read one of those tables takes ONE whole-view refresh at the commit — the WARN names the table and the
+xid — and no view is rebuilt by it unless its version was still being built at that moment
+([XA transactions](views.md#xa-transactions)). A refused read is not lost: the view keeps its
+whole-view debt and asks again after the backoff the WARN names. Like the lag bound, this one never
+holds the binlog reader: the only pauses `binlog_backpressure` counts are a full read-ahead queue and
+a building version over its byte budget. The remedy is again more memory to the process.
+
+Why a view reads its source whole instead of in chunks is the same counter with a `whole_*` kind, one
+per whole-view ask, whether the read then ran or was refused:
+`lazyview_budget_decisions_total{kind="whole_window"}` for a window function, and its neighbours
+`whole_order_limit` (a top-N), `whole_no_units` (the plan has no unit list for a cursor to walk),
+`whole_not_incremental`, `whole_unit_pos_mismatch` (the materialized layout and the plan's unit
+expressions disagree, normally transient), `whole_non_mysql` (a target of another family, whose unit
+cursor the sweep's PostgreSQL leg still owes) and `whole_pool_permits` (the read pools cannot spare a
+permit for each cursor — `LAZYVIEW_MAX_SOURCE_CONCURRENCY` and `LAZYVIEW_MAX_TARGET_CONCURRENCY` are
+the knobs that make it a sweep again). `whole_window` rising together with `kind="xa"` decisions says
+views are waiting on the XA pot for a read no cursor could walk.
 
 Per view, labelled `{view="<schema>.<view>"}`: the counters of
 [`/stats`](#per-view-update-statistics) as `lazyview_view_<name>_total` (`source_rows`,
@@ -607,6 +634,22 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
 * The set is also what lets a reader resume on another server of the same topology: at startup it
   asks the candidate source whether the saved GTID state is covered there and can be waited for
   before it streams (the CI failover lane proves exactly this question on async pairs).
+* Once the set is adopted, the run stands on the new server's binlog. Before it reads or saves
+  anything, it opens one dump anchored on the set: the server starts that dump in the first of its
+  files holding a transaction outside the set, and the dump's opening rotate names the position
+  the run takes as its own (when the set cannot anchor a dump here — a MariaDB `domain-server` pair
+  the set never saw, or no dump could be opened — the cursor stays as saved and the stream answers
+  the refusal as before). One `INFO` line carries the move, with fields `adopted=` and `position=`:
+  `the adopted cursor's file and position belong to the server that wrote it; on this server its
+  set starts the stream at this position, which every position this run saves and reports follows
+  from`. From then on `lazyview_applied_binlog_pos{file}` and the status row's
+  `binlog_file`/`binlog_pos` name the new server's binlog, so a lag or progress alert comparing
+  them with the new server's `SHOW BINARY LOG STATUS` stays correct across a promotion. The row's
+  `server_identity` changes to the new server only together with a position of the new server's
+  own — the identity is written second, never first, so a start between the two reads an adoption
+  again, which the set answers. A restart after the adopted start finds the saved position in the
+  new server's coordinates and resumes by the set again; the run never streams from the old
+  server's file and position.
 * After a fatal error, lazyview exits non-zero. Lost connections are not fatal: the binlog stream
   reconnects with backoff, and the source connection is re-established. That includes a server
   shutting down or restarting (`Server shutdown in progress`) and sessions killed by an admin or a
@@ -717,6 +760,9 @@ position for the views of its own instance.
 | a view is `full` but should be incremental | `detail` names the construct; see [views](views.md#what-makes-a-view-full). `SELECT name, detail FROM _lazyview_overview WHERE mode = 'full' AND state <> 'error'` lists them (a view in `error` keeps the mode of its plan) |
 | a view is on the `viewplan` route (it is refreshed through the view plan, not by per-table keys) | `access` in `_lazyview_overview` names the occurrence (or cascade) and why, e.g. `` `g` (`groups`): lineage only: …`` or `cascade … via … untraced`; the plan log prints the same text at build time (`RUST_LOG=info`, the default) |
 | a full-mode view lags | it is rebuilt at most once per `LAZYVIEW_FULL_REFRESH_MS`; lower it, or make the view incremental |
+| `the rows the unresolved XA transactions keep are at their budget; …` (one line per transaction and table) | no action: that is the XA byte bound working. The rows are simply not kept, every view that reads such a table takes one whole-view refresh at the commit (never a rebuild), and the binlog reader keeps running. `lazyview_xa_rows_dropped_total` and `lazyview_xa_txn_shed_total` say how much it gave up; more memory (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold follows) is the lever ([XA transactions](views.md#xa-transactions), [metrics](#metrics)) |
+| `the whole-view read this view owes does not fit the bytes the XA hold is bounded by, so it did not start` | no action either: the view keeps its whole-view debt and asks again after the backoff the line names. If the line's `reason` is `whole_pool_permits`, the read pools are why the read is whole at all — raise `LAZYVIEW_MAX_SOURCE_CONCURRENCY` / `LAZYVIEW_MAX_TARGET_CONCURRENCY` so its units can be swept in chunks ([metrics](#metrics)) |
+| `XA transaction prepared over 3600s ago is still unresolved; the saved position no longer waits for it` | a two-phase coordinator that died between `XA PREPARE` and `XA COMMIT`. Nothing at the engine needs a hand — the memory is bounded and the views are repaired — but find the session that left it prepared: while the position waited, a restart re-reads the transaction, and once it stops waiting, a commit that lands after a restart rebuilds every view ([XA transactions](views.md#xa-transactions)) |
 | the container is `unhealthy` with `LAZYVIEW_HEALTH_ADDR=off` | run it with `--no-healthcheck` |
 | `/readyz` stays 503 on an otherwise fine instance | `curl 'localhost:8080/readyz?verbose'` names the failing check |
 
