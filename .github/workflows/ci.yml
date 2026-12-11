@@ -2440,6 +2440,12 @@ jobs:
           #                                            this test, the same gate; a cell has no
           #                                            PostgreSQL SOURCE to describe a relation from
           #                                            or to ack a slot on (S2g, #57)
+          #   pgsrc_preflight_probes_pass_and_refuse -> runs for real: integration-pgsrc, the step
+          #                                            "connect preflight (pg17 + pg18 + pg19,
+          #                                            blocking)": that binary, --exact on this test,
+          #                                            the same gate; a cell has no PostgreSQL
+          #                                            SOURCE to read a catalog from, so it would only
+          #                                            print a SKIP (S2e, #57)
           #   pgsrc_reader_streams_postgres_items_th..-> runs for real: integration-pgsrc, the step
           #   _rough_the_generic_arm                         "generic arm + position (pg17 + pg18 +
           #                                            pg19, blocking)": that binary, --exact on this
@@ -3853,6 +3859,21 @@ jobs:
     # ordinary session the engine uses for a slot: the name LAZYVIEW_INSTANCE_ID sanitizes to is the
     # name the server stores, a slot lazyview creates is failover = true in pg_replication_slots
     # (17+, the floor), and drop() really removes it and is idempotent.
+    # Part (7), the S2e connect preflight (tests/pgsrc_preflight.rs), runs on that same grid and gate:
+    # the five probes of src/pgsrc/preflight.rs against the live catalog, so a server — not a captured
+    # row — answers whether those five statements are the right SQL. A correctly configured source
+    # passes all five as a role that is no superuser and does hold REPLICATION; a role that may not
+    # read a slot, a publication that is not there, one that omits a row kind, one that does not cover
+    # a planned table, one that publishes a partition tree by its root, one that publishes a table
+    # with a row filter and one with a column list, and a planned table whose relreplident cannot carry
+    # the key (DEFAULT with no primary key, NOTHING) are each refused with the one line and the
+    # statement the DBA runs. Two proofs the catalog alone can give: ONE publication publishing the
+    # same table name in two schemas (a row filter on one entry, then a column list) answers each
+    # planned table from its own pg_publication_rel entry, and a schema of empty copies of the catalog
+    # tables placed ahead of pg_catalog in search_path changes no probe's answer, because every probe
+    # names pg_catalog. wal_level is n.a. live with its reason: every pin boots wal_level=logical (the
+    # leg asserts what its own server answers) and a running server changes it only with a restart, so
+    # the refusal is the unit test on the probe's answer — plain and RDS wordings.
     name: integration (postgres source, pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
@@ -3963,22 +3984,30 @@ jobs:
           for s in $SERVICES; do
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
-      # (1) The PG-as-source code landed so far (phase 1 + S2c): the parse profile (S4b), the
+      # (1) The PG-as-source code landed so far (phase 1 + S2c + S2e + S2g): the parse profile (S4b), the
       # pg_catalog row mapping (#210), the source floor (16 refused with the owner's text, 17
-      # accepted) and the slot lifecycle's rules that are pure code (S2c: the name from
+      # accepted), the slot lifecycle's rules that are pure code (S2c: the name from
       # LAZYVIEW_INSTANCE_ID, the LSN text a Cursor holds, the flush point a keepalive may carry,
-      # and the statement lazyview sends to make a slot failover-ready), and S2g's item mapping
-      # (pgsrc::stream::tests::): the events that become items, what each carries, the row's bytes
-      # handed over unmoved, and what is refused instead of passed on -- the contract the live
-      # "items + descriptions + ack" step below exercises on a real slot. And the engine's
-      # PostgreSQL arms (engine::stream::tests::), which S2g's part 3 adds: a change whose values
-      # do not exist yet is refused with one message naming PR S2h, the items that carry no change
-      # are accepted, the drain queue charges a row like a binlog row and drops a beat, and the
-      # config's postgres:// refusal is pinned next to the arm it keeps unreachable (lv-super's
+      # and the statement lazyview sends to make a slot failover-ready), the connect preflight's
+      # refusals as words (S2e: the identity gate with the ALTER it prints, the two server gates with
+      # the restart they cost, the publication gate with the CREATE/ALTER a DBA pastes, the two flags
+      # the probes are the only home of, and the shape of the five statements themselves — each a
+      # read, each naming every catalog object as pg_catalog's, and the covered-table probe resolving
+      # WHICH relation a published row describes by namespace and name together, not by name alone),
+      # and S2g's item mapping (pgsrc::stream::tests::): the events that become items, what each
+      # carries, the row's bytes handed over unmoved, and what is refused instead of passed on -- the
+      # contract the live "items + descriptions + ack" step below exercises on a real slot. And the
+      # engine's PostgreSQL arms (engine::stream::tests::), which S2g's part 3 adds: a change whose
+      # values do not exist yet are refused with one message naming PR S2h, the items that carry no
+      # change are accepted, the drain queue charges a row like a binlog row and drops a beat, and
+      # the config's postgres:// refusal is pinned next to the arm it keeps unreachable (lv-super's
       # ruling of 2026-12-10: the arm exists, compiles, is tested through the enum, and provably
       # cannot be reached in production until S5d-2 lifts the refusal).
+      # wal_level is the one refusal proven here and not live: no CI source server can run anything
+      # but wal_level=logical without a restart the harness must never take (the step (7) comment and
+      # the PR body say which, and the live leg asserts what its own server answers).
       # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
-      - name: postgres source code (parse profile + pg_catalog + source floor + slot + items + arms)
+      - name: postgres source code (parse profile + pg_catalog + source floor + slot + preflight + items + arms)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -4002,6 +4031,17 @@ jobs:
             pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
             pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
             pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+            pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
+            pgsrc::preflight::tests::preflight_needs_logical_wal \
+            pgsrc::preflight::tests::caps_truncate_follows_the_publication \
+            pgsrc::preflight::tests::caps_are_set_once_at_connect \
+            pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
+            pgsrc::preflight::tests::no_probe_row_read_can_panic \
+            pgsrc::preflight::tests::a_null_answer_is_a_finding_and_never_a_panic \
+            pgsrc::tests::the_loader_reads_every_row_without_panicking \
+            pgsrc::tests::the_loader_refuses_the_shape_its_relkind_read_found \
+            pgsrc::tests::a_key_part_without_its_position_is_refused_and_a_nameless_one_is_keyed_out \
+            pgsrc::tests::a_pgsrc_row_is_never_read_with_get \
             pgsrc::stream::tests::a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_order \
             pgsrc::stream::tests::a_commit_that_arrived_without_its_begin_is_refused_rather_than_rendering_a_cursor \
             pgsrc::stream::tests::a_row_hands_over_the_records_own_bytes_without_copying_or_parsing_them \
@@ -4028,6 +4068,17 @@ jobs:
                    pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
                    pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
                    pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+                   pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
+                   pgsrc::preflight::tests::preflight_needs_logical_wal \
+                   pgsrc::preflight::tests::caps_truncate_follows_the_publication \
+                   pgsrc::preflight::tests::caps_are_set_once_at_connect \
+                   pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
+                   pgsrc::preflight::tests::no_probe_row_read_can_panic \
+                   pgsrc::preflight::tests::a_null_answer_is_a_finding_and_never_a_panic \
+                   pgsrc::tests::the_loader_reads_every_row_without_panicking \
+                   pgsrc::tests::the_loader_refuses_the_shape_its_relkind_read_found \
+                   pgsrc::tests::a_key_part_without_its_position_is_refused_and_a_nameless_one_is_keyed_out \
+                   pgsrc::tests::a_pgsrc_row_is_never_read_with_get \
                    pgsrc::stream::tests::a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_order \
                    pgsrc::stream::tests::a_commit_that_arrived_without_its_begin_is_refused_rather_than_rendering_a_cursor \
                    pgsrc::stream::tests::a_row_hands_over_the_records_own_bytes_without_copying_or_parsing_them \
@@ -4276,6 +4327,46 @@ jobs:
           generic pg17 35433
           generic pg18 35434
           generic pg19 35437
+      # (7) The S2e connect preflight (tests/pgsrc_preflight.rs), same three pins, same
+      # require-by-name gate. The module's five probes are catalog SQL, and until this step only the
+      # lib tests proved their WORDS; this runs the probes themselves against the live server, so the
+      # server is what proves the SQL. The positive half: a correctly configured source passes all
+      # five, and it runs as a role that is no superuser and does hold REPLICATION (the harness's own
+      # lv is a superuser, which would answer every role probe), with the headroom numbers the report
+      # carries read back against pg_settings. The refusal half, each with the ONE line and the
+      # statement the DBA pastes: a role that may not read a slot, a publication that is not there,
+      # one that omits delete, one that does not cover a planned table, one that publishes a
+      # partition tree by its root, one that publishes a table with a row filter and one with a
+      # column list, and a planned table whose relreplident cannot carry the key (DEFAULT with no
+      # primary key, and NOTHING). Two halves only a live catalog can answer. The twin pair: ONE
+      # publication publishing the SAME table name in two schemas, one entry with a row filter and the
+      # other whole (and the same pair for a column list) — each planned table is answered from its own
+      # pg_publication_rel entry, so a name-twin's filter neither leaks onto it nor is missed on it.
+      # And the search_path: a schema of empty copies of pg_settings, pg_roles, pg_auth_members,
+      # pg_publication*, pg_class and pg_namespace placed AHEAD of pg_catalog changes no probe's
+      # answer, because every probe names pg_catalog — a probe that read the path instead would find
+      # no rows and refuse a source that is configured correctly. wal_level is n.a. live, with its
+      # reason: every PostgreSQL service of docker-compose.test.yml boots -c wal_level=logical (the leg
+      # asserts what its own server answers, so the premise cannot rot quietly), and wal_level is a
+      # postmaster setting — a real refusal would cost a restart the harness must never take. The
+      # refusal is therefore the unit test on the probe's answer, preflight_needs_logical_wal, which
+      # pins both platform wordings (postgresql.conf, and the RDS parameter group and reboot); faking
+      # the setting through search_path is not part of the proof, since it pinned the words against a
+      # value no server ever had. Objects are named per run and dropped before the asserts.
+      - name: connect preflight (pg17 + pg18 + pg19, blocking)
+        run: |
+          preflight() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/preflight-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_preflight -- --color never --exact \
+                pgsrc_preflight_probes_pass_and_refuse_on_a_real_server 2>&1 | tee "$log"
+            grep -q "^test pgsrc_preflight_probes_pass_and_refuse_on_a_real_server \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_preflight_probes_pass_and_refuse_on_a_real_server did not run and pass"; exit 1; }
+          }
+          preflight pg17 35433
+          preflight pg18 35434
+          preflight pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

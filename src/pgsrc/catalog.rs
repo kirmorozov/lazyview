@@ -32,7 +32,13 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
     schema: &str,
     name: &str,
 ) -> Result<TableInfo> {
-    // `pg_class`/`pg_namespace`: the table must exist, and what it is decides the refusal.
+    // `pg_class`/`pg_namespace`: the table must exist, and what it is decides the refusal. The cast
+    // to `text` is what makes `String` the exact Rust type for `relkind` (the column itself is the
+    // one-byte `"char"`, which `tokio_postgres` maps to `i8`), and it is read as an `Option` because
+    // two answers mean the same nothing here: no `pg_class` row at all, and a row whose kind the
+    // server did not print. Anything else is an `Err`, never a panic — and what each answer means is
+    // [`plain_table_or_refusal`]'s, the same shape rule `preflight::table_refusals` holds for the
+    // probes, so the loader's refusals have a test that needs no server.
     let relkind = client
         .query_opt(
             "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -40,26 +46,21 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
             &[&schema, &name],
         )
         .await?;
-    // The `Option` here is the *row*: no row is the table not being there, which is what the bail
-    // below says. The column itself is `relkind::text`, NOT NULL, so a NULL in it is the read
-    // failing, not an answer.
-    let relkind: Option<String> = match relkind {
-        Some(r) => Some(col(&r, 0, "pg_class.relkind::text: \"char\", NOT NULL")?),
+    let relkind = match relkind {
+        Some(r) => col::<Option<String>>(
+            &r,
+            0,
+            "pg_class.relkind::text: \"char\" cast to text, NOT NULL",
+        )?,
         None => None,
     };
-    let Some(kind) = relkind else {
-        bail!("table `{schema}.{name}` does not exist on the PostgreSQL source");
-    };
+    let kind = plain_table_or_refusal(schema, name, relkind.as_deref())?;
     // A view is refused as a source table, with the message naming `REPLICA IDENTITY` (the
-    // statement the base tables actually need, D2 #6: never degrade silently).
+    // statement the base tables actually need, D2 #6: never degrade silently). `is_view` is the
+    // `pg_views` read, the second opinion for the one kind `plain_table_or_refusal` lets through
+    // precisely so it can be asked; every other shape streams no rows of its own and is refused.
     if kind == "v" || is_view(client, schema, name).await? {
         return Err(view_refusal(schema, name));
-    }
-    if kind != "r" {
-        bail!(
-            "`{schema}.{name}` (relkind `{kind}`) is not a plain table: a logical replication \
-             slot streams rows of plain tables only"
-        );
     }
     let columns = columns_from_pg_rows(read_attributes(client, schema, name).await?);
     let (pk, unique_keys) = load_keys(client, schema, name, &columns).await?;
@@ -84,6 +85,29 @@ pub(crate) fn view_refusal(schema: &str, name: &str) -> anyhow::Error {
          WAL of its own). Stream its base tables instead, each one carrying ALTER TABLE … \
          REPLICA IDENTITY FULL"
     )
+}
+
+/// What the loader's `relkind` read answers, as the three decisions it carries (lv-super's rule of
+/// 2026-12-09: a `NULL` from a source row is an answer, never a panic — and an answer is testable
+/// where a read is not). `None` is the missing table, `r` is what a source is, and `v` survives this
+/// so the `pg_views` read can have the last word and the view's own [`view_refusal`] can be given;
+/// every other kind — partitioned root, foreign table, materialized view — is refused by name.
+/// `preflight::table_refusals` holds the same shape rule for the five probes.
+pub(crate) fn plain_table_or_refusal<'a>(
+    schema: &str,
+    name: &str,
+    relkind: Option<&'a str>,
+) -> Result<&'a str> {
+    let Some(kind) = relkind else {
+        bail!("table `{schema}.{name}` does not exist on the PostgreSQL source");
+    };
+    if kind != "r" && kind != "v" {
+        bail!(
+            "`{schema}.{name}` (relkind `{kind}`) is not a plain table: a logical replication \
+             slot streams rows of plain tables only"
+        );
+    }
+    Ok(kind)
 }
 
 async fn is_view<C: GenericClient>(client: &C, schema: &str, name: &str) -> Result<bool> {
@@ -177,7 +201,7 @@ async fn read_attributes<C: GenericClient>(
             )?,
             // The one Option of this statement, and the SQL makes it so: the CASE is NULL for
             // every ordinary column, so absence *is* the answer here.
-            col(
+            col::<Option<&str>>(
                 r,
                 5,
                 "pg_get_expr(adbin, adrelid) for a generated column only: text, NULL for the rest",
@@ -213,38 +237,16 @@ pub(crate) fn columns_from_pg_rows(rows: Vec<AttributeRow>) -> Vec<Column> {
         .collect()
 }
 
-/// The `SourceCaps` the public `Column` constructor takes until S2e picks the real PostgreSQL
-/// answers at connect. None of them reads a source capability today except the JSON param
-/// spelling, and the PostgreSQL rendering of every param belongs to the dialect (A5). The six
-/// flags of #57 are stated here as placeholders too — they reach a `Column` and nothing reads
-/// them from one — with the answers issue #57 and the lead decisions record for this family, so
-/// the PR that connects a real PostgreSQL source confirms or corrects them at connect.
+/// The `SourceCaps` the public `Column` constructor takes: this family's answers, from the one home
+/// they have — the connect preflight of PR S2e, which is what reads the two of them the server
+/// answers and what set `generated_in_image` to its real `false` (lv-super 2026-12-03: pgoutput
+/// published no generated column before 18, and after 18 only `STORED` ones on request, so an image
+/// carries none). None of them reads a source capability today except the JSON param spelling, and
+/// the PostgreSQL rendering of every param belongs to the dialect (A5). The six flags of #57 reach a
+/// `Column` and nothing reads them from one; the reader holds the probed copy
+/// [`preflight::preflight`] returns.
 fn pg_caps() -> SourceCaps {
-    SourceCaps {
-        fresh_snapshot: false,
-        json_cast: false,
-        sql_generation_expressions: false,
-        // A PostgreSQL slot loses WAL past its retain window, so a lost resume point is an
-        // expected event here; `Config::on_missing_binlog` decides what it costs (unlike the
-        // placeholders above, this one reads from the source on the fail path).
-        cursor_purgeable: true,
-        // PostgreSQL has no MySQL-family GTIDs; nothing here resumes by a GTID set.
-        gtid: false,
-        // The table is refused at connect unless its `REPLICA IDENTITY` logs the whole old row.
-        old_image: true,
-        // A cascade runs on the server and its child rows are logged as rows of their own, so
-        // no parent preload is needed (issue #57).
-        cascades_logged: true,
-        // A `TRUNCATE` arrives as a message of the stream, never as a statement.
-        truncate_logged: true,
-        // Logical decoding sends no DDL: the per-flush catalog re-check is what notices.
-        ddl_in_stream: false,
-        // No two-phase in v1 (lead decision D2.9): the slot is created without `two_phase`.
-        two_phase: false,
-        // A STORED generated column is an ordinary column of the tuple; PostgreSQL has no
-        // virtual ones, so an image carries every generated column the catalog names.
-        generated_in_image: true,
-    }
+    crate::pgsrc::preflight::pg_caps()
 }
 
 /// The inverse of [`crate::target::postgres::pg_type`]: for each PostgreSQL type text
@@ -311,6 +313,48 @@ const KEYS_SQL: &str = "SELECT CASE WHEN i.indisprimary THEN 'PRIMARY' ELSE ic.r
    WHERE n.nspname::text = $1 AND tc.relname::text = $2 \
    ORDER BY 1, k.ord";
 
+/// One captured row of [`KEYS_SQL`]: (index name or `PRIMARY`, the `ORDINALITY` over
+/// `pg_index.indkey`, `pg_attribute.attname`, the `NO`/`YES` for `attnotnull`). The two `Option`s
+/// are the statement's two `LEFT JOIN`s, so the reader hands them over as they arrived and
+/// [`key_part_rows`] decides what each one costs — which is the half of this reader a test can reach
+/// without a server.
+pub(crate) type KeyPartRow = (String, Option<i64>, Option<String>, String);
+
+/// Turns captured [`KeyPartRow`]s into the shape `keys_from` reads, answering the two `NULL`s the
+/// statement can produce (lv-super's rule of 2026-12-09: a `NULL` off a source row is a decision,
+/// never a panic — the `NULL` read as an `i64` is exactly what takes a replication session down):
+///
+/// * **no position** — `LEFT JOIN LATERAL unnest(i.indkey) WITH ORDINALITY ON true` answers ONE
+///   all-NULL row for an empty vector, so a part with no ordinal is the catalog shape #689 named: an
+///   index with no key columns, which no PostgreSQL index has. It is refused, loudly and by the
+///   index's name, rather than streamed with a key the table does not have; the refusal is `Err`,
+///   not a panic.
+/// * **no column name** — `LEFT JOIN pg_attribute` finds no row for attnum 0 (an expression index's
+///   part) or for a column dropped since the index was built. That part keeps its `None` and is
+///   `keys_from`'s to answer: its unique index goes, its primary key is refused by the name the
+///   catalog did not give.
+pub(crate) fn key_part_rows(
+    rows: &[KeyPartRow],
+) -> Result<Vec<(String, u64, Option<String>, Option<u64>, String)>> {
+    rows.iter()
+        .map(|(index, ord, column, not_null)| {
+            let Some(ord) = ord else {
+                bail!(
+                    "the keys query returned a key part of `{index}` with no ordinal: an index \
+                     with no key columns, which no PostgreSQL index has"
+                );
+            };
+            Ok((
+                index.clone(),
+                *ord as u64,
+                column.clone(),
+                None,
+                not_null.clone(),
+            ))
+        })
+        .collect()
+}
+
 async fn load_keys<C: GenericClient>(
     client: &C,
     schema: &str,
@@ -318,35 +362,22 @@ async fn load_keys<C: GenericClient>(
     columns: &[Column],
 ) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
     let rows = client.query(KEYS_SQL, &[&schema, &name]).await?;
-    let mut key_rows: Vec<(String, u64, Option<String>, Option<u64>, String)> =
-        Vec::with_capacity(rows.len());
+    // Four reads, each naming the column the statement spelled; both `Option`s are spelled as
+    // `Option` in the call, because the type the column answers with is the whole audit.
+    let mut read: Vec<KeyPartRow> = Vec::with_capacity(rows.len());
     for r in &rows {
-        // `ord` is the Option this statement can produce: `LEFT JOIN LATERAL unnest(...) WITH
-        // ORDINALITY ON true` yields one all-NULL row when the array is empty. No PostgreSQL index
-        // has zero key parts, so that row is a shape this loader does not serve — reading it as an
-        // Option ends it in the error below instead of in a panic, and `keys_from` stays the place
-        // that decides what an unusable key part costs.
-        let Some(ord) = col::<Option<i64>>(
-            r,
-            1,
-            "unnest(i.indkey) WITH ORDINALITY: bigint, NULL only for an index with no key parts",
-        )?
-        else {
-            bail!(
-                "the keys query returned a key part with no ordinal for `{schema}.{name}`: an                  index with no key columns, which no PostgreSQL index has"
-            );
-        };
-        key_rows.push((
+        read.push((
             col(r, 0, "'PRIMARY' or pg_class.relname::text: text, NOT NULL")?,
-            ord as u64,
-            // The statement's other Option: `LEFT JOIN pg_attribute` finds no row for attnum 0,
-            // which is how an expression index part arrives.
-            col(
+            col::<Option<i64>>(
+                r,
+                1,
+                "unnest(i.indkey) WITH ORDINALITY: bigint, NULL only for an index with no key parts",
+            )?,
+            col::<Option<String>>(
                 r,
                 2,
                 "pg_attribute.attname over a LEFT JOIN: name, NULL for an expression part",
             )?,
-            None,
             col(
                 r,
                 3,
@@ -354,6 +385,7 @@ async fn load_keys<C: GenericClient>(
             )?,
         ));
     }
+    let key_rows = key_part_rows(&read).map_err(|why| anyhow!("`{schema}.{name}`: {why}"))?;
     keys_from(name, &key_rows, columns)
 }
 

@@ -179,6 +179,16 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 # sides from the map. (No apostrophe anywhere in these blocks: they sit inside a single-quoted
 # assignment, so one would end the string and break the script.)
 tests/pgsrc_slot.rs                      base lts pgsrc
+# the S2e connect preflight (#57): its one test drives the five probes of src/pgsrc/preflight.rs
+# against a live PostgreSQL SOURCE -- the positive (a correctly configured source passes all five,
+# as a role that holds REPLICATION and is no superuser) and every refusal the harness can create on
+# a real server, each printing the statement the DBA runs. It is a `pgsrc` leg of the step "connect
+# preflight (pg17 + pg18 + pg19, blocking)" of integration-pgsrc, with the same require-by-name gate
+# as the smoke, the transport and the slot legs. A group cell has no PostgreSQL source to read a
+# catalog from, so there the test would only print a SKIP for the guard of #285 to turn red: as a leg
+# of `pgsrc` it lands in the --skip list of the cells instead. Rule 2 fails when the leg runs where
+# this rule does not route, and rule 7 pins both sides from the map.
+tests/pgsrc_preflight.rs                 base lts pgsrc
 # the metadata DDL of src/meta/postgres.rs (PR #667 r2): its one test applies the full DDL, every
 # migration and the saved position against a real PostgreSQL server, so it is a `pg` leg of the
 # step "postgres metadata DDL tests" of integration-pg -- one leg per major the job boots (pg16 to
@@ -464,6 +474,8 @@ pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
+pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
+lib                 pgsrc::preflight::tests::                         base pgsrc
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster
@@ -1055,6 +1067,12 @@ self_test() {
   #    HA rule of 2026-12-03 depends on -- and src/pgsrc/slot.rs is the code that suite proves, so
   #    both must keep selecting the job that has a PostgreSQL source: narrowed to `base` alone, a
   #    broken slot lifecycle would ship while integration-pgsrc stayed green.
+  #    The next two pins are the S2e connect preflight (#57): tests/pgsrc_preflight.rs is the only
+  #    place the five probes of src/pgsrc/preflight.rs meet a live catalog -- the publication columns,
+  #    pg_publication_tables with its row filter and column list, pg_class.relreplident, the role
+  #    attributes -- and src/pgsrc/preflight.rs is the module that suite proves, so neither may ever
+  #    stop selecting the job that has a PostgreSQL source: narrowed to `base` alone, a probe reading
+  #    the wrong catalog row would ship while integration-pgsrc stayed green.
   #    The next two pins are #491's compose gates (Fixes #489): scripts/ci-compose-pull.sh and
   #    scripts/ci-compose-require-up.sh stand in front of the first test step of the jobs that boot
   #    servers -- in this workflow 14 jobs pull their images through the first and 11 gate their
@@ -1086,6 +1104,8 @@ tests/pgsrc_transport.rs pgsrc/full
 src/pgsrc/transport.rs   pgsrc/full
 tests/pgsrc_slot.rs      pgsrc/full
 src/pgsrc/slot.rs        pgsrc/full
+tests/pgsrc_preflight.rs pgsrc/full
+src/pgsrc/preflight.rs   pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
 scripts/guard-mechanical.sh      base/full

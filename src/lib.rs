@@ -105,9 +105,10 @@ pub mod metrics;
 #[cfg(feature = "service")]
 pub mod mv;
 #[cfg(feature = "service")]
-// Public (not `pub(crate)`) for one item: `pgsrc::transport`, whose gated integration test drives it
-// as a caller would (PR S2a). `pgsrc`'s own items decide what leaves the crate; `pgsrc::catalog`
-// stays `pub(crate)`.
+// Public (not `pub(crate)`) for two items: `pgsrc::transport`, whose gated integration test drives it
+// as a caller would (PR S2a), and `pgsrc::preflight`, whose gated test drives the five probes as a
+// caller would (PR S2e) — each names the seam it exposes and nothing more. `pgsrc`'s own items decide
+// what leaves the crate; `pgsrc::catalog` stays `pub(crate)`.
 pub mod pgsrc;
 #[cfg(feature = "service")]
 pub mod plan_swap;
