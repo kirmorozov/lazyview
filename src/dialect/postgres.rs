@@ -107,6 +107,13 @@ pub(crate) fn fold_name(name: String, quoted: bool) -> String {
 // is a wrong plan. Every entry below is a real `pg_catalog` built-in the live legs of
 // `crate::pgsrc::fn_vocab` check against the server (volatility, strictness, return type), so a name
 // that is not what this table claims reads red there, not silently in a plan.
+//
+// No plan can ask this family's question yet: the analyzer's entry points are reachable for the
+// MySQL family only until PR S5d-2 lifts the config's `postgres://` refusal and the plan carries its
+// own [`super::Family`] instead of `crate::analyze::vocab::PLAN_FAMILY`. So each table below carries
+// an item-level `allow(dead_code)` naming the row that wires it and the production reader that will
+// ask it — the rule `src/pgsrc/preflight.rs` states: item-level, naming the row, never a module-wide
+// one that would hide a table nobody wired.
 
 /// Builtins whose value can differ between two evaluations of the same row, so a view ordered or
 /// keyed on one is not reproducible: the times, `random`, a sequence's `nextval`, the `uuid_generate_v*`
@@ -118,6 +125,11 @@ pub(crate) fn fold_name(name: String, quoted: bool) -> String {
 /// and that at least one is volatile. (`current_timestamp` and its SQL-standard kin are listed for the
 /// parser's sake; where they are not `pg_proc` rows the leg skips them, and the plan reads them
 /// through `now`.)
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s nondeterminism refusal (a
+                    // view keyed or ordered on such a call is not reproducible); today its only
+                    // readers are the PostgreSQL arm of `crate::dialect::nondeterministic`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const NONDETERMINISTIC: &[&str] = &[
     "NOW",
     "CLOCK_TIMESTAMP",
@@ -156,6 +168,11 @@ pub(crate) const NONDETERMINISTIC: &[&str] = &[
 /// and `QUOTE_NULLABLE` (and the all-defaulted `MAKE_*` builders) because they are built to accept a
 /// NULL argument rather than NULL out. "Every overload" is the rule the live leg checks (`bool_and`):
 /// the analyzer decides by NAME, so one non-strict overload would make the name's assumption wrong.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s NULL-strictness question,
+                    // the one that keeps a LEFT JOIN's NULL-extended rows; today its only readers
+                    // are the PostgreSQL arm of `crate::dialect::null_strict`, this module's tests
+                    // and the live leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const NULL_STRICT: &[&str] = &[
     // arithmetic
     "ABS",
@@ -218,6 +235,10 @@ pub(crate) const NULL_STRICT: &[&str] = &[
 /// The builtins whose value is text whatever their arguments are, including this family's ordered
 /// string aggregate (`string_agg`, MySQL's is `GROUP_CONCAT`) and `to_char`. The `->>` operator is
 /// text too, but it is a binary operator, not a call, so its kind is the operator path's answer.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of `crate::dialect::str_functions`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const STR_FUNCTIONS: &[&str] = &[
     "STRING_AGG",
     "TO_CHAR",
@@ -248,17 +269,30 @@ pub(crate) const STR_FUNCTIONS: &[&str] = &[
 ];
 
 /// The builtins whose value is numeric: the kind of the first argument, kept numeric.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of `crate::dialect::numeric_functions`,
+                    // this module's tests and the live leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const NUMERIC_FUNCTIONS: &[&str] =
     &["ABS", "ROUND", "TRUNC", "FLOOR", "CEIL", "CEILING"];
 
 /// The builtins whose value has the kind common to all their arguments. (`NULLIF` is here for the
 /// kind of its first argument; its JSON rule is the first-arg answer below.)
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of
+                    // `crate::dialect::common_kind_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const COMMON_KIND_FUNCTIONS: &[&str] = &["COALESCE", "GREATEST", "LEAST", "NULLIF"];
 
 /// Functions returning a `jsonb` value (the `jsonb_*` family the plan reasons over, the counterpart
 /// of MySQL's `JSON_PRODUCING`). The `->` operator is `jsonb` too — its JSON rule is in
 /// `crate::analyze::expr::json_computed`, which reads it as this family's server does: `->` is
 /// `jsonb`, `->>` is text.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr::json_computed`; today its only
+                    // readers are the PostgreSQL arm of `crate::dialect::json_producing`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const JSON_PRODUCING: &[&str] = &[
     "JSONB_BUILD_OBJECT",
     "JSONB_BUILD_ARRAY",
@@ -279,10 +313,20 @@ pub(crate) const JSON_PRODUCING: &[&str] = &[
 
 /// The functions whose value is `jsonb` when all their arguments are (`COALESCE` of two `jsonb`s is
 /// `jsonb`). `IFNULL` is MySQL's; this family has `COALESCE` and the choice is the `CASE` arm.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s all-argument JSON question;
+                    // today its only readers are the PostgreSQL arm of
+                    // `crate::dialect::json_all_arg_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const JSON_ALL_ARG_FUNCTIONS: &[&str] = &["COALESCE"];
 
 /// The functions whose value is `jsonb` when their first argument is (`NULLIF`: its value is the
 /// first argument, so it is `jsonb` exactly when that one is).
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s first-argument JSON
+                    // question; today its only readers are the PostgreSQL arm of
+                    // `crate::dialect::json_first_arg_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
 pub(crate) const JSON_FIRST_ARG_FUNCTIONS: &[&str] = &["NULLIF"];
 
 #[cfg(test)]
