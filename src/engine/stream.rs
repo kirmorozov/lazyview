@@ -1197,9 +1197,11 @@ impl Engine {
     /// The engine's answer to a PostgreSQL item while the family's values are unreadable (PR S2g;
     /// lv-super's ruling of 2026-12-10, option (b)).
     ///
-    /// The arm is real — the reader, the items and their live proof on pg17/18/19 exist — but the
-    /// values inside a pgoutput row are `TupleData`, and reading them is PR S2h's (`from_pg_text`
-    /// and `RowImage`'s PostgreSQL arm). Until that lands there is nothing honest to do with a
+    /// The arm is real — the reader, the items and their live proof on pg17/18/19 exist — and PR
+    /// S2h landed the reading of a record's cells (`Datum::from_pg_text`, `RowImage`'s PostgreSQL
+    /// arm, [`crate::pgsrc::stream::PgReader::decoded_row`]). What is still missing is the feed that
+    /// carries such an image into the de-duplication core: `feed_rows` is the MySQL family's shape,
+    /// and the PostgreSQL one is PR S2j's. Until that lands there is nothing honest to do with a
     /// change: applying nothing while the saved cursor moves produces a view that reports itself
     /// fresh and is wrong, and skipping the row produces one that stays wrong. So every item that
     /// would change a view answers one message, naming what is missing and the reason nobody can
@@ -1217,10 +1219,11 @@ impl Engine {
     /// [`Engine::the_postgresql_stream_is_refused_before_it_reaches_the_engine`] — so this is
     /// provably a dead path outside its own tests, not a silent one.
     fn on_postgres_item(item: PgItem) -> Result<()> {
-        const MISSING: &str = "PostgreSQL row values need PR S2h's from_pg_text (pgoutput's \
-                               TupleData decode and RowImage's PostgreSQL arm), so no PostgreSQL \
-                               change can be applied to a view; unreachable in production until PR \
-                               S5d-2 lifts the config's postgres:// source refusal";
+        const MISSING: &str = "a PostgreSQL row's cells are decoded by PR S2h's from_pg_text and \
+                               RowImage's PostgreSQL arm, and nothing hands such an image to the \
+                               feeds until PR S2j's feed, so no PostgreSQL change can be applied to \
+                               a view; unreachable in production until PR S5d-2 lifts the config's \
+                               postgres:// source refusal";
         let what = match item {
             PgItem::Heartbeat | PgItem::Other => return Ok(()),
             PgItem::Row { rel_id, op, .. } => format!("the {op:?} of relation {rel_id}"),
@@ -3688,7 +3691,7 @@ pub(super) mod tests {
     /// unreachable today. A wrong-view alternative (apply nothing, move the cursor) is what the
     /// message exists to make impossible to implement by accident.
     #[test]
-    fn the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal() {
+    fn the_postgresql_arm_refuses_a_change_naming_s2j_and_the_config_refusal() {
         use crate::pgsrc::stream::PgOp;
         for (what, item) in [
             (
@@ -3717,7 +3720,14 @@ pub(super) mod tests {
         ] {
             let e = Engine::on_postgres_item(item).expect_err(&format!("{what} is refused"));
             let m = e.to_string();
-            for want in ["S2h", "from_pg_text", "RowImage", "S5d-2", "postgres://"] {
+            for want in [
+                "S2h",
+                "S2j",
+                "from_pg_text",
+                "RowImage",
+                "S5d-2",
+                "postgres://",
+            ] {
                 assert!(
                     m.contains(want),
                     "{what}: the refusal does not name {want}: {m}"

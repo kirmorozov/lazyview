@@ -23,10 +23,14 @@
 //!
 //! # The cost, stated (owner's rule: no hidden cost on the per-event path)
 //!
-//! - **Per row**: nothing. The payload's [`Bytes`] is handed over unmoved (one refcount bump), the
+//! - **Per item**: nothing. The payload's [`Bytes`] is handed over unmoved (one refcount bump), the
 //!   operation and the relation OID are a tag byte and four bytes read off its front, and the
 //!   relation's catalog entry is one `HashMap` probe made by the caller. No allocation, no copy, no
 //!   tuple parse.
+//! - **Per decoded row** ([`PgReader::decoded_row`], S2h): that one probe, the walk of the tuple's
+//!   cell headers up to the highest slot the caller reads, and the values it asks for — no value
+//!   vector, no names, no refcount bump for the image layout. Stated per row, with the code it rests
+//!   on, in the PR body of `pgsrc-pgdatum`; pinned by `alloc_measure`.
 //! - **Per transaction**: one [`Open`] — the `u32` transaction id and the `u64` position its changes
 //!   end at — stored on the reader, plus the one small `String` the commit's cursor renders to
 //!   ([`crate::pgsrc::slot::cursor_text`], the single definition of that text). That is the whole of
@@ -40,11 +44,11 @@
 //!
 //! # What is NOT here yet
 //!
-//! - **Reading a value out of a row**: [`PgItem::Row`]'s `data` is the pgoutput record, and the
-//!   tuple → value conversion of pgoutput's text format (what
-//!   [`crate::binlog::BinlogReader::decoded_rows`] answers for the binlog) is PR S2h's, together with the
-//!   [`crate::datum::RowImage`] arm that carries a PostgreSQL image to the feeds. This layer
-//!   resolves a relation and refuses an unknown one; it never looks at cells.
+//! - **Feeding a decoded row to the engine**: [`PgReader::decoded_row`] answers what a record means
+//!   (its two images, its columns, its layout, or the reason to fence it), but the engine's
+//!   PostgreSQL arm still refuses [`PgItem::Row`] rather than feeding it: `feed_rows` is the MySQL
+//!   family's shape, and the feed that carries a `RowImage::Pg` to it is PR S2j. This layer resolves
+//!   a relation, reads cells, and never applies anything.
 //! - **Resuming from a saved position**: the reader starts where the slot says, which is right while
 //!   the engine's saved position for this family can only be the slot's own. PR S3c adds the fence
 //!   ([`Open`]'s two values are what it compares) and the re-anchor.
@@ -53,11 +57,12 @@
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 
-use super::relation::RelationMaps;
+use super::relation::{RelationMaps, RowAnswer};
 use super::slot::Slot;
 use super::transport::{Event, Options, ReplicationStream};
 use crate::binlog::ImageRead;
 use crate::catalog::TableInfo;
+use crate::datum::{PgRowImage, RowImage};
 use crate::pgoutput;
 
 /// How long the catalog session lets a read block: it only ever reads `pg_catalog`, and the stream
@@ -105,9 +110,10 @@ pub enum PgItem {
     /// of the [`PgItem::Commit`] that closes it by the size of the commit record.
     Begin { xid: u32, final_lsn: u64 },
     /// One row changed in `rel_id` — the publisher-side `pg_class` OID, which is the key the
-    /// `Relation` message described it under ([`PgReader::table`], [`PgReader::image`]).
+    /// `Relation` message described it under ([`PgReader::table`], [`PgReader::decoded_row`]).
     ///
-    /// `data` is the whole pgoutput record, tag byte and all: reading cells out of it is PR S2h's.
+    /// `data` is the whole pgoutput record, tag byte and all: [`PgReader::decoded_row`] reads the
+    /// cells out of it, borrowed from these bytes.
     Row {
         /// The relation the row is of, as the `Relation` message named it.
         rel_id: u32,
@@ -229,6 +235,93 @@ fn rel_id_of(payload: &[u8], tag: u8) -> Result<u32> {
     let bytes = payload.get(1..5).ok_or_else(short)?;
     let bytes: [u8; 4] = bytes.try_into().map_err(|_| short())?;
     Ok(u32::from_be_bytes(bytes))
+}
+
+/// One [`PgItem::Row`] decoded into the images the core reads, as
+/// [`PgReader::decoded_row`] answers it: this family's counterpart of
+/// [`crate::binlog::DecodedRows`], one record at a time (a pgoutput record is one row, where a
+/// binlog rows event is a batch of them).
+#[derive(Debug)]
+pub enum DecodedRow<'a> {
+    /// The record's row, with both sides answered against the relation's cached description.
+    Images(RowImages<'a>),
+    /// Nothing of this record may be applied: its old tuple is not the whole old row (a replica
+    /// identity changed mid-stream), or no image layout of its relation fits its width. `why` is
+    /// the reason to raise the fence-shaped [`crate::dedup::CoreEvent::Unknown`] with — the same
+    /// answer the MySQL side gives for an image it cannot read, and the reason this is a variant
+    /// rather than a `None`: a caller must not be able to apply the half it happens to look at.
+    Fenced {
+        /// Which statement the record claimed to be, for the log line and the fence.
+        op: PgOp,
+        /// What the operator has to fix, in the words of the rule in [`crate::pgsrc::relation`].
+        why: &'static str,
+    },
+}
+
+/// The two images of one row record, with the columns and the layout they are read by — borrowed
+/// from the reader's cache and from the record's bytes, which is why the [`PgItem`] they were
+/// decoded from has to outlive them.
+#[derive(Debug)]
+pub struct RowImages<'a> {
+    /// Which statement changed the row.
+    pub op: PgOp,
+    /// The relation's catalog columns, in catalog order: the [`crate::catalog::Column`] to read a
+    /// slot with, shared with the entry the layout was resolved against (the MySQL side shares its
+    /// [`crate::catalog::TableInfo`] the same way).
+    pub columns: &'a [crate::catalog::Column],
+    /// How this relation's images are read: the `Relation` message's own column list against the
+    /// catalog. Borrowed — an `ImageRead` of a mapped layout is two `Arc<[u16]>`s, and a per-row
+    /// clone of one is the cost this file's hot-path rule forbids.
+    read: &'a ImageRead,
+    /// The old image: the whole old row, for an update or a delete. `None` for an insert, which
+    /// has none (`Fenced` is the answer when a row that should carry one does not carry a usable
+    /// one).
+    before: Option<PgRowImage<'a>>,
+    /// The new image, `None` for a delete.
+    after: Option<PgRowImage<'a>>,
+}
+
+impl<'a> RowImages<'a> {
+    /// The whole old row as the core reads it, or `None` for an insert.
+    pub fn before(&self) -> Option<RowImage<'_>> {
+        self.before.as_ref().map(RowImage::Pg)
+    }
+
+    /// The new row as the core reads it, or `None` for a delete.
+    pub fn after(&self) -> Option<RowImage<'_>> {
+        self.after.as_ref().map(RowImage::Pg)
+    }
+
+    /// The image slot that holds catalog column `column`, or `None` when this relation's layout
+    /// leaves the column out — the same question [`crate::binlog::ImageMap::slot_of`] answers for
+    /// a binlog image, asked here of the `Relation` message's own published column list
+    /// ([`crate::pgsrc::relation`]'s rule: an image is mapped by that list, never by the catalog's
+    /// order). A caller reads a column of an image as `image.datum(slot, &columns[c])`.
+    pub fn slot_of(&self, column: usize) -> Option<usize> {
+        match self.read {
+            // Every catalog column, in catalog order: an image of this relation is read by
+            // positions, as long as it is as wide as the catalog — which `RelationMaps::row`
+            // checked against the `Relation` message's declared count before handing this out.
+            ImageRead::Positional => Some(column),
+            ImageRead::Mapped(m) => m.slot_of(column),
+            // Unreachable: `RelationMaps::row` fences a record whose width no layout has, so no
+            // `RowImages` carries a refused layout. Answering `None` keeps that a short image (a
+            // rebuild) rather than a panic, should the cache and a record ever disagree.
+            ImageRead::Refused => None,
+        }
+    }
+}
+
+/// What `PgReader::decoded_row` was handed, for the message that says it was not a row.
+fn item_kind(item: &PgItem) -> &'static str {
+    match item {
+        PgItem::Begin { .. } => "a Begin",
+        PgItem::Row { .. } => "a row",
+        PgItem::Commit { .. } => "a Commit",
+        PgItem::Truncate => "a Truncate",
+        PgItem::Heartbeat => "a heartbeat",
+        PgItem::Other => "a record with no handling",
+    }
 }
 
 /// The PostgreSQL source's reader: the two sessions, the relation cache, and the items between them.
@@ -393,11 +486,66 @@ impl PgReader {
         self.maps.table(rel_id).map(AsRef::as_ref)
     }
 
-    /// How to read a row image of `rel_id` that is `width` cells wide: the `Relation` message's own
-    /// column list against the catalog, which is the rule [`crate::pgsrc::relation`] exists for.
-    #[allow(dead_code)] // the value feed that asks it is PR S2h (`RowImage`'s PostgreSQL arm)
-    pub(crate) fn image(&self, rel_id: u32, width: usize) -> Result<ImageRead> {
-        self.maps.image(rel_id, width)
+    /// One [`PgItem::Row`] decoded into the images the de-duplication core reads: this family's
+    /// counterpart of [`crate::binlog::BinlogReader::decoded_rows`], and the answer the module doc
+    /// named as PR S2h's ("the tuple → value conversion of pgoutput's text format").
+    ///
+    /// The record is parsed once, the relation is probed once (both images are answered from the
+    /// same cache entry, see [`RelationMaps::row`]), and the values stay where they are: the cells
+    /// are read from the record's bytes as the core asks for a slot, so per row this costs
+    ///
+    /// - one `HashMap` probe,
+    /// - one walk of the tuple's cell headers up to the highest slot read (a tuple is variable
+    ///   length and carries no index — see [`crate::datum::PgRowImage::cell`]), and
+    /// - the [`crate::datum::Datum`]s the caller actually reads, which is the same cost the MySQL
+    ///   path pays for the values it builds.
+    ///
+    /// and **no allocation** of its own: no value vector (the MySQL decoder's one per row), no
+    /// column names, no reference-count bump for the image layout. `alloc_measure` pins it.
+    ///
+    /// A record the cache cannot read is not an error and not a skip: it comes back as
+    /// [`DecodedRow::Fenced`] with the reason, which is what a `CoreEvent::Unknown` names —
+    /// applying part of such a record is the wrong view the fence exists to prevent.
+    pub fn decoded_row<'a>(&'a self, item: &'a PgItem) -> Result<DecodedRow<'a>> {
+        let PgItem::Row { rel_id, op, data } = item else {
+            return Err(anyhow!(
+                "`decoded_row` was given {}, which is not a row record (issue #57)",
+                item_kind(item)
+            ));
+        };
+        let (op, rel_id, data) = (*op, *rel_id, data.as_ref());
+        let msg = pgoutput::parse(data).map_err(|e| {
+            anyhow!(
+                "the row record of relation {rel_id} is one pgoutput's parser refused: {e} \
+                 ({} bytes)",
+                data.len()
+            )
+        })?;
+        // The item layer keyed `op` off the tag byte and this reads the message behind the same
+        // byte, so the two disagreeing is a decoder bug; loud, and nothing is applied.
+        let (new, old) = match (op, msg) {
+            (PgOp::Insert, pgoutput::Message::Insert { new, .. }) => (Some(new), None),
+            (PgOp::Update, pgoutput::Message::Update { old, new, .. }) => (Some(new), old),
+            (PgOp::Delete, pgoutput::Message::Delete { old, .. }) => (None, Some(old)),
+            (op, _) => {
+                return Err(anyhow!(
+                    "a row record the item layer calls {op:?} does not decode to that pgoutput \
+                     message (relation {rel_id}, {} bytes, tag {:?})",
+                    data.len(),
+                    data.first()
+                ))
+            }
+        };
+        match self.maps.row(rel_id, op != PgOp::Insert, new, old)? {
+            RowAnswer::Fenced(why) => Ok(DecodedRow::Fenced { op, why }),
+            RowAnswer::Readable(r) => Ok(DecodedRow::Images(RowImages {
+                op,
+                columns: r.columns,
+                read: r.read,
+                before: old.map(|(_, t)| PgRowImage::new(t)),
+                after: new.map(PgRowImage::new),
+            })),
+        }
     }
 
     /// The open transaction's id and where its changes end: what PR S3c's fence compares against the

@@ -30,6 +30,11 @@ use mysql_async::binlog::row::BinlogRow;
 pub(crate) mod maria;
 pub(crate) mod percona;
 
+/// The PostgreSQL text codec: the parsers that turn a value PostgreSQL *printed* (a diff read of
+/// the target's own rows, or one cell of a pgoutput tuple) into a `Value`. The source's row decode
+/// and the target's diff read call the same ones — one codec, one home (issue #57 §0.2).
+pub(crate) mod pgtext;
+
 /// The MariaDB anchor rule, public because it is the product's own: a run whose saved set does not
 /// name every pair the node's state carries anchors on file and position, not on the set (see
 /// [`maria::dump_state_covers`]). A test that has to say which anchor it expects asks here instead
@@ -1068,7 +1073,8 @@ impl Reader {
             Self::Postgres(_) => Err(anyhow::anyhow!(
                 "this is the binlog row decoder: it takes mysql_async's Event. A PostgreSQL row \
                  is the pgoutput record a `SourceItem::Postgres` row item carries, and reading its \
-                 cells is PR S2h's (the `from_pg_text` / `RowImage` arm), not this call"
+                 cells is `PgReader::decoded_row`'s (PR S2h's `from_pg_text` / `RowImage::Pg` \
+                 pair), not this call"
             )),
         }
     }
@@ -1088,7 +1094,8 @@ impl Reader {
             #[cfg(feature = "service")]
             Self::Postgres(_) => Err(anyhow::anyhow!(
                 "this is the engine's binlog row path: it decodes mysql_async's Event into table \
-                 ordinals. A PostgreSQL row's values need PR S2h's from_pg_text, and asking the \
+                 ordinals. A PostgreSQL row's values are decoded by `PgReader::decoded_row` (PR \
+                 S2h's from_pg_text), and asking the \
                  binlog decoder for them would answer with the wrong table's columns"
             )),
         }
@@ -1140,7 +1147,8 @@ impl Reader {
             // The memo answers "how do I read an image of this table's width"; the PostgreSQL
             // answer is the one this enum already has for a table it could not reconcile: refuse,
             // never guess. (Nothing asks it yet: the engine's PostgreSQL row arm refuses the change
-            // before reading an image, and PR S2h replaces both with the real feed.)
+            // before reading an image, and PR S2j's feed is what will ask it: a PostgreSQL
+            // relation's layout comes from `crate::pgsrc::relation`, never from this memo.)
             #[cfg(feature = "service")]
             Self::Postgres(_) => crate::binlog::ImageRead::Refused,
         }
@@ -1163,7 +1171,7 @@ impl Reader {
             #[cfg(feature = "service")]
             Self::Postgres(_) => Err(format!(
                 "the PostgreSQL arm has no image memo: a relation is described by its Relation \
-                 message, not by a TABLE_MAP of `{}`.`{}` (PR S2h's feed is what will read it)",
+                 message, not by a TABLE_MAP of `{}`.`{}` (PR S2j's feed is what will read it)",
                 table.0, table.1
             )),
         }
@@ -1194,7 +1202,7 @@ impl Reader {
         match self {
             Self::Mysql(r) => r.forget_all_image_maps(),
             // nothing to forget: the memo is the MySQL family's. A PostgreSQL relation's layout
-            // lives in `crate::pgsrc::relation`, and S2h owns the reads of it.
+            // lives in `crate::pgsrc::relation`, and `PgReader::decoded_row` reads it per row.
             #[cfg(feature = "service")]
             Self::Postgres(_) => {}
         }

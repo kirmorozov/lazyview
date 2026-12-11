@@ -2246,7 +2246,7 @@ jobs:
         # one GitHub expression, capped at 21000 characters.)
         # (The C3 + D1 paragraph below moved out of the run: script, the way #482 moved the filter
         #  prose: a run: block that contains ${{ }} is parsed as ONE GitHub expression and has a
-        #  length cap, and this file's shard-d script had reached it -- the two pgsrc_items legs of
+        #  length cap, and this file's shard-d script had reached it -- the pgsrc_items legs of
         #  tests/pgsrc_items.rs needed the room their table entries take. Comments only moved.)
         # ---- shard D's two by-design SKIPs that the SERVER decides (C3 + D1) ----
         # Both are tests of this shard whose own source skips a leg the server cannot serve, so
@@ -2453,6 +2453,13 @@ jobs:
           #                                            no source to open a second walsender on and
           #                                            nothing to compare a persisted position
           #                                            against (S2g, #57)
+          #   pgsrc_decoded_row_reads_every_type_fam..-> runs for real: integration-pgsrc, the step
+          #   ily_the_server_prints                        "row decode, one column per type family
+          #                                            (pg17 + pg18 + pg19, blocking)": that binary, --exact on
+          #                                            this test, the same gate; a cell has no PostgreSQL source
+          #                                            to print the text this leg decodes — pgoutput sends
+          #                                            every value through the type's output function, so the
+          #                                            ground truth is the server's own rendering (S2h, #57)
           #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
           #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
           # (the list above is now scripts/ci-cells.sh --skips, printed here for the log: both
@@ -4091,7 +4098,7 @@ jobs:
             pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
             pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
             pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
-            engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal \
+            engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2j_and_the_config_refusal \
             engine::stream::tests::the_postgresql_arm_accepts_the_items_that_change_nothing \
             engine::stream::tests::the_drained_queue_charges_a_postgresql_row_and_drops_its_beat \
             engine::stream::tests::the_postgresql_stream_is_refused_before_it_reaches_the_engine \
@@ -4128,7 +4135,7 @@ jobs:
                    pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
                    pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
                    pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
-                   engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal \
+                   engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2j_and_the_config_refusal \
                    engine::stream::tests::the_postgresql_arm_accepts_the_items_that_change_nothing \
                    engine::stream::tests::the_drained_queue_charges_a_postgresql_row_and_drops_its_beat \
                    engine::stream::tests::the_postgresql_stream_is_refused_before_it_reaches_the_engine; do
@@ -4390,9 +4397,10 @@ jobs:
       # connect is the PostgreSQL one, the item survives the SourceItem::Postgres wrap (boundaries,
       # the row's own record, the commit's cursor), and the position a flush persists is the same
       # LSN the commit's cursor carries — the two forms of the resume point cannot tell two stories,
-      # which is the property PR S3c's resume builds on. The arm's other half — that a change whose
-      # values do not exist yet (PR S2h) is refused with a message naming what is missing, and that
-      # the config keeps a postgres:// source out of the engine entirely — is the four names under
+      # which is the property PR S3c's resume builds on. The arm's other half — that a change is
+      # still refused, because nothing hands a decoded image to the core's feeds until PR S2j's feed
+      # (the refusal names S2h's decode, S2j's feed and the S5d-2 config gate), and that the config
+      # keeps a postgres:// source out of the engine entirely — is the four names under
       # engine::stream::tests:: that the "postgres source code" step below runs and greps by name.
       - name: generic arm + position (pg17 + pg18 + pg19, blocking)
         run: |
@@ -4408,6 +4416,30 @@ jobs:
           generic pg17 35433
           generic pg18 35434
           generic pg19 35437
+      # (6d) The S2h row decode (tests/pgsrc_items.rs, the same binary), same three pins, same gate.
+      # This is the layer the two above stop at: the record's **cells**. One column of every type
+      # family a PostgreSQL column has comes out of a live slot as a Datum the core keys and binds by,
+      # so the ground truth is the server's own rendering of each type (a numeric(10,2)'s trailing
+      # zero, jsonb's normalised spacing, bytea's \x, a time with its fraction trimmed) read through
+      # the catalog pair catalog_types answered from pg_attribute — none of which a lib test holding
+      # hand-built bytes can pin. Both images of an UPDATE and of a DELETE are read (REPLICA IDENTITY
+      # FULL), every nullable column of every family has a live NULL, and a table whose identity is
+      # not FULL comes back fenced with a reason instead of a half-applied record. REQUIRE_PG=1 +
+      # STRICT=pgsrc_ + grep by name, so a skip cannot be green.
+      - name: row decode, one column per type family (pg17 + pg18 + pg19, blocking)
+        run: |
+          decoded() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/decoded-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_items -- --color never --exact \
+                pgsrc_decoded_row_reads_every_type_family_the_server_prints 2>&1 | tee "$log"
+            grep -q "^test pgsrc_decoded_row_reads_every_type_family_the_server_prints \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_decoded_row_reads_every_type_family_the_server_prints did not run and pass"; exit 1; }
+          }
+          decoded pg17 35433
+          decoded pg18 35434
+          decoded pg19 35437
       # (7) The S2e connect preflight (tests/pgsrc_preflight.rs), same three pins, same
       # require-by-name gate. The module's five probes are catalog SQL, and until this step only the
       # lib tests proved their WORDS; this runs the probes themselves against the live server, so the
