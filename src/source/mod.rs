@@ -490,8 +490,10 @@ impl Flavor {
             Flavor::Percona => percona::caps(),
             // The family's own answers, stated in the flavor's copy-set module (the same shape as
             // the three above: the module answers for the family, which keeps server names out of
-            // behaviour branches); S2e's preflight is what confirms or corrects them against the
-            // server at connect.
+            // behaviour branches). S2e's preflight (#668) landed the OTHER copy — the one the
+            // probes fill and `pgsrc::catalog` builds a `Column` from — and the copy set may not
+            // read the host (D5), so the two are kept equal by
+            // `pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps`.
             Flavor::Postgres => postgres::caps(),
         };
         // Never assumed from the flavor: a source has GTIDs only once the connect probe
@@ -545,9 +547,11 @@ pub struct SourceCaps {
     /// before-image carries every column the event names (`binlog_row_image=FULL`, which
     /// [`mysql::preflight`] demands). Where this is `false` no route of a table reads an
     /// `Alias` feed's unit keys from an image: the engine leaves the table's per-route unit
-    /// columns empty and answers such a change with the whole-view refresh instead. The
-    /// PostgreSQL answer arrives with the PR that checks the source table at connect, which
-    /// refuses anything below a `REPLICA IDENTITY FULL` table rather than degrade.
+    /// columns empty and answers such a change with the whole-view refresh instead. A PostgreSQL
+    /// source reads this off `pg_class.relreplident` at connect (`crate::pgsrc::preflight`): a
+    /// streamed table that is not `REPLICA IDENTITY FULL` is refused there, never degraded, so
+    /// the answer of a source that connected is `true` — the refusal is what keeps the
+    /// whole-view-refresh path out of a PostgreSQL source.
     pub old_image: bool,
     /// A foreign-key cascade reaches a child table as rows of its own in the stream, so nothing
     /// has to know the parent's layout to follow the change. The MySQL family answers `false`:
@@ -557,7 +561,10 @@ pub struct SourceCaps {
     /// `TRUNCATE TABLE` reaches this source's stream as a statement the reader hands over, so
     /// the emptying of a view's table is found where the statement is read. `false` means a
     /// statement never says it — a source that reports an emptied table as a message of its own
-    /// is never asked, and routing that message is the only way the engine learns of it.
+    /// is never asked, and routing that message is the only way the engine learns of it. A
+    /// PostgreSQL source answers `false` either way (a `TRUNCATE` is a message, never a
+    /// statement), and whether that message arrives at all follows the publication's `publish`
+    /// list (`pg_publication.pubtruncate`, read by `crate::pgsrc::preflight` at connect).
     pub truncate_logged: bool,
     /// DDL reaches this source's stream as statements, so a layout reconciled against the old
     /// catalog is dropped at the statement that changed it (the engine's statement arm: its
@@ -577,7 +584,9 @@ pub struct SourceCaps {
     /// one a rows event of this source can arrive in: the reader's image map, the per-table
     /// omittable mask and the refused-layout guard have nothing to reconcile. `false` is the
     /// MySQL family, whose images leave generated columns out on the releases
-    /// [`MEASURED_BASE_ONLY`] measures.
+    /// [`MEASURED_BASE_ONLY`] measures, and a PostgreSQL source too: pgoutput published no
+    /// generated column before 18, and after 18 (which made `VIRTUAL` the default) only `STORED`
+    /// ones on request, so its images carry none (`crate::pgsrc::preflight`).
     pub generated_in_image: bool,
 }
 

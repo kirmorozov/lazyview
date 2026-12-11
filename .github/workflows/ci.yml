@@ -2440,6 +2440,12 @@ jobs:
           #                                            this test, the same gate; a cell has no
           #                                            PostgreSQL SOURCE to describe a relation from
           #                                            or to ack a slot on (S2g, #57)
+          #   pgsrc_preflight_probes_pass_and_refuse -> runs for real: integration-pgsrc, the step
+          #                                            "connect preflight (pg17 + pg18 + pg19,
+          #                                            blocking)": that binary, --exact on this test,
+          #                                            the same gate; a cell has no PostgreSQL
+          #                                            SOURCE to read a catalog from, so it would only
+          #                                            print a SKIP (S2e, #57)
           #   pgsrc_reader_streams_postgres_items_th..-> runs for real: integration-pgsrc, the step
           #   _rough_the_generic_arm                         "generic arm + position (pg17 + pg18 +
           #                                            pg19, blocking)": that binary, --exact on this
@@ -3302,6 +3308,49 @@ jobs:
             grep -q "^test target::postgres::connect::tests::$t \.\.\. ok$" "$log" \
               || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
           done
+      - name: target-side live SQL leg (session, probes, hand_made, reconcile, writes, fence)
+        # The SQL audit (task_e8ea84d243ab): the in-crate live legs of `src/target/postgres.rs`
+        # (`mod live`), run by name on every supported major the cell starts (the newest GA on
+        # the fast tier), the way the `targets_pg_` step above pins its legs per major. REQUIRE_PG=1
+        # turns a missing server into a failure, and the by-name grep is the belt: a leg that
+        # printed SKIP instead of running is red here, never green as a skip (the #521 TLS leg's
+        # shape). These legs prove the statements no engine suite reaches (the CONCURRENTLY
+        # reconcile's refusal sweep, `hand_made`, the ownership marker, both materialized filters,
+        # the keyless surplus delete, the fence) and pin the engine-driven ones directly.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        timeout-minutes: 15
+        run: |
+          tgtlive() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pg-target-live-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+              --color never --test-threads=1 --exact --nocapture \
+              target::postgres::live::pool_backends_carry_the_session_and_their_pid \
+              target::postgres::live::catalog_probes_read_a_built_table \
+              target::postgres::live::hand_made_indexes_are_classified \
+              target::postgres::live::declared_indexes_converge_and_invalid_ones_are_swept \
+              target::postgres::live::write_statements_update_and_read_a_live_table \
+              target::postgres::live::fence_terminates_the_fenced_backend 2>&1 | tee "$log"
+            for t in pool_backends_carry_the_session_and_their_pid catalog_probes_read_a_built_table \
+                     hand_made_indexes_are_classified declared_indexes_converge_and_invalid_ones_are_swept \
+                     write_statements_update_and_read_a_live_table fence_terminates_the_fenced_backend; do
+              grep -qF "SKIP target::postgres::live::$t:" "$log" \
+                && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
+              grep -q "^test target::postgres::live::$t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+          }
+          if [ "$FULL" = true ]; then
+            tgtlive pg16 35432
+            tgtlive pg15 35431
+            tgtlive pg17 35433
+            tgtlive pg18 35434
+            tgtlive pg14 35436
+            tgtlive pg19 35437
+          else
+            tgtlive pg19 35437  # fast tier: the newest GA major, as the targets step above
+          fi
       # The harness's own clients speak TLS (PR #673): the proof that the weekly managed matrix can
       # reach the databases it is pointed at, on BOTH halves of a leg. Until this PR every PostgreSQL
       # session the test harness opened used `tokio-postgres::NoTls`, so a managed row (its parameter
@@ -3860,7 +3909,22 @@ jobs:
     # ordinary session the engine uses for a slot: the name LAZYVIEW_INSTANCE_ID sanitizes to is the
     # name the server stores, a slot lazyview creates is failover = true in pg_replication_slots
     # (17+, the floor), and drop() really removes it and is idempotent.
-    # Part (7), the H1 cursor grammar (tests/pgsrc_cursor.rs, the failover plan), runs on that same
+    # Part (7), the S2e connect preflight (tests/pgsrc_preflight.rs), runs on that same grid and gate:
+    # the five probes of src/pgsrc/preflight.rs against the live catalog, so a server — not a captured
+    # row — answers whether those five statements are the right SQL. A correctly configured source
+    # passes all five as a role that is no superuser and does hold REPLICATION; a role that may not
+    # read a slot, a publication that is not there, one that omits a row kind, one that does not cover
+    # a planned table, one that publishes a partition tree by its root, one that publishes a table
+    # with a row filter and one with a column list, and a planned table whose relreplident cannot carry
+    # the key (DEFAULT with no primary key, NOTHING) are each refused with the one line and the
+    # statement the DBA runs. Two proofs the catalog alone can give: ONE publication publishing the
+    # same table name in two schemas (a row filter on one entry, then a column list) answers each
+    # planned table from its own pg_publication_rel entry, and a schema of empty copies of the catalog
+    # tables placed ahead of pg_catalog in search_path changes no probe's answer, because every probe
+    # names pg_catalog. wal_level is n.a. live with its reason: every pin boots wal_level=logical (the
+    # leg asserts what its own server answers) and a running server changes it only with a restart, so
+    # the refusal is the unit test on the probe's answer — plain and RDS wordings.
+    # Part (8), the H1 cursor grammar (tests/pgsrc_cursor.rs, the failover plan), runs on that same
     # grid and gate and asks the SERVER what a position is: pg_lsn prints a Cursor's canonical text
     # unchanged and subtracts it to the very number its pos holds, pg_lsn's own operators order two
     # LSNs the way Cursor::cmp does (including where text order flips, 0/9 against 0/10), and
@@ -3977,25 +4041,37 @@ jobs:
           for s in $SERVICES; do
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
-      # (1) The PG-as-source code landed so far (phase 1 + S2c + H1): the parse profile (S4b), the
+      # (1) The PG-as-source code landed so far (phase 1 + S2c + S2e + S2g + H1): the parse profile (S4b), the
       # pg_catalog row mapping (#210), the source floor (16 refused with the owner's text, 17
       # accepted), the slot lifecycle's rules that are pure code (S2c: the name from
       # LAZYVIEW_INSTANCE_ID, the LSN text a Cursor holds, the flush point a keepalive may carry,
-      # and the statement lazyview sends to make a slot failover-ready), and S2g's item mapping
-      # (pgsrc::stream::tests::): the events that become items, what each carries, the row's bytes
-      # handed over unmoved, and what is refused instead of passed on -- the contract the live
-      # "items + descriptions + ack" step below exercises on a real slot. And the engine's
-      # PostgreSQL arms (engine::stream::tests::), which S2g's part 3 adds: a change whose values
-      # do not exist yet is refused with one message naming PR S2h, the items that carry no change
-      # are accepted, the drain queue charges a row like a binlog row and drops a beat, and the
-      # config's postgres:// refusal is pinned next to the arm it keeps unreachable (lv-super's
+      # and the statement lazyview sends to make a slot failover-ready), the connect preflight's
+      # refusals as words (S2e: the identity gate with the ALTER it prints, the two server gates with
+      # the restart they cost, the publication gate with the CREATE/ALTER a DBA pastes, the two flags
+      # the probes are the only home of, and the shape of the five statements themselves — each a
+      # read, each naming every catalog object as pg_catalog's, and the covered-table probe resolving
+      # WHICH relation a published row describes by namespace and name together, not by name alone),
+      # and S2g's item mapping (pgsrc::stream::tests::): the events that become items, what each
+      # carries, the row's bytes handed over unmoved, and what is refused instead of passed on -- the
+      # contract the live "items + descriptions + ack" step below exercises on a real slot. And the
+      # engine's PostgreSQL arms (engine::stream::tests::), which S2g's part 3 adds: a change whose
+      # values do not exist yet are refused with one message naming PR S2h, the items that carry no
+      # change are accepted, the drain queue charges a row like a binlog row and drops a beat, and
+      # the config's postgres:// refusal is pinned next to the arm it keeps unreachable (lv-super's
       # ruling of 2026-12-10: the arm exists, compiles, is tested through the enum, and provably
-      # cannot be reached in production until S5d-2 lifts the refusal). The same step names the H1
-      # cursor grammar that needs no server (the numeric LSN order behind the Cursor, the text round
-      # trip, the carried cluster identity, the refusal of the generic resume path — plus the drift
-      # pin that keeps the copy-set grammar and the slot module's one grammar).
+      # cannot be reached in production until S5d-2 lifts the refusal).
+      # wal_level is the one refusal proven here and not live: no CI source server can run anything
+      # but wal_level=logical without a restart the harness must never take (the step (7) comment and
+      # the PR body say which, and the live leg asserts what its own server answers).
+      # The same step names the H1 cursor grammar that needs no server (the numeric LSN order behind
+      # the Cursor, the text round trip, the carried cluster identity, the refusal of the generic
+      # resume path) and the copy set's two drift pins: the one that keeps its LSN grammar and the
+      # slot module's parser one grammar, and the one that keeps the flavor's eleven capability
+      # answers and the preflight's probed copy (`preflight::pg_caps`, which is what `catalog.rs`
+      # builds a `Column` from) one answer — S2e (#668) landed that probed copy in the host, and
+      # the copy set may not read the host (D5), so only a test holds the two together.
       # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
-      - name: postgres source code (parse profile + pg_catalog + source floor + slot + items + arms)
+      - name: postgres source code (parse profile + pg_catalog + source floor + slot + preflight + items + arms)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -4020,6 +4096,18 @@ jobs:
             pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
             pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
             pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
+            pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
+            pgsrc::preflight::tests::preflight_needs_logical_wal \
+            pgsrc::preflight::tests::caps_truncate_follows_the_publication \
+            pgsrc::preflight::tests::caps_are_set_once_at_connect \
+            pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps \
+            pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
+            pgsrc::preflight::tests::no_probe_row_read_can_panic \
+            pgsrc::preflight::tests::a_null_answer_is_a_finding_and_never_a_panic \
+            pgsrc::tests::the_loader_reads_every_row_without_panicking \
+            pgsrc::tests::the_loader_refuses_the_shape_its_relkind_read_found \
+            pgsrc::tests::a_key_part_without_its_position_is_refused_and_a_nameless_one_is_keyed_out \
+            pgsrc::tests::a_pgsrc_row_is_never_read_with_get \
             pgsrc::stream::tests::a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_order \
             pgsrc::stream::tests::a_commit_that_arrived_without_its_begin_is_refused_rather_than_rendering_a_cursor \
             pgsrc::stream::tests::a_row_hands_over_the_records_own_bytes_without_copying_or_parsing_them \
@@ -4052,6 +4140,18 @@ jobs:
                    pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
                    pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
                    pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
+                   pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
+                   pgsrc::preflight::tests::preflight_needs_logical_wal \
+                   pgsrc::preflight::tests::caps_truncate_follows_the_publication \
+                   pgsrc::preflight::tests::caps_are_set_once_at_connect \
+                   pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps \
+                   pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
+                   pgsrc::preflight::tests::no_probe_row_read_can_panic \
+                   pgsrc::preflight::tests::a_null_answer_is_a_finding_and_never_a_panic \
+                   pgsrc::tests::the_loader_reads_every_row_without_panicking \
+                   pgsrc::tests::the_loader_refuses_the_shape_its_relkind_read_found \
+                   pgsrc::tests::a_key_part_without_its_position_is_refused_and_a_nameless_one_is_keyed_out \
+                   pgsrc::tests::a_pgsrc_row_is_never_read_with_get \
                    pgsrc::stream::tests::a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_order \
                    pgsrc::stream::tests::a_commit_that_arrived_without_its_begin_is_refused_rather_than_rendering_a_cursor \
                    pgsrc::stream::tests::a_row_hands_over_the_records_own_bytes_without_copying_or_parsing_them \
@@ -4075,6 +4175,44 @@ jobs:
       # LAZYVIEW_TEST_REQUIRE_PG=1 (a missing server fails) and LAZYVIEW_TEST_STRICT=pgsrc_ (a SKIP
       # fails), so a missing or skipped run fails the grep gate. The binaries came from the
       # build-tests artifact above; each version only runs (fast).
+      - name: catalog live SQL leg (pg17 + pg18 + pg19, blocking)
+        # The SQL audit (task_e8ea84d243ab): the live legs of `src/pgsrc/catalog.rs`' pg_catalog
+        # reads, in-crate (`mod live`, the private functions reached directly like the #521 TLS
+        # legs), run by name per major with REQUIRE_PG=1 (the slot step's shape below). They prove
+        # COLUMNS_SQL, the relkind probe with its view/materialized-view/sequence refusals,
+        # KEYS_SQL and FK_SQL against a real server — every catalog statement of the module,
+        # plus `load_table_pg` end to end on a plain table. KEYS_SQL was the one bug of its kind
+        # this audit found (its `pg_constraint` join named columns that do not exist, a 42703 on
+        # every call); S2g part 2 (#689) fixed the join, and these names are that fix's proof.
+        # REQUIRE_PG=1 fails a missing server; the by-name grep is the belt.
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        timeout-minutes: 10
+        run: |
+          catlive() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pgsrc-catalog-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+              --color never --test-threads=1 --exact --nocapture \
+              pgsrc::catalog::live::columns_probe_reads_a_live_table \
+              pgsrc::catalog::live::load_table_pg_refuses_view_matview_sequence_and_nothing \
+              pgsrc::catalog::live::foreign_keys_probe_reads_a_live_pair \
+              pgsrc::catalog::live::keys_probe_reads_a_live_table \
+              pgsrc::catalog::live::load_table_pg_reads_a_plain_table 2>&1 | tee "$log"
+            for t in columns_probe_reads_a_live_table \
+                     load_table_pg_refuses_view_matview_sequence_and_nothing \
+                     foreign_keys_probe_reads_a_live_pair \
+                     keys_probe_reads_a_live_table \
+                     load_table_pg_reads_a_plain_table; do
+              grep -qF "SKIP pgsrc::catalog::live::$t:" "$log" \
+                && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
+              grep -q "^test pgsrc::catalog::live::$t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+          }
+          catlive pg17 35433
+          catlive pg18 35434
+          catlive pg19 35437
       - name: logical replication smoke (pg17 + pg18 + pg19, blocking)
         run: |
           smoke() {
@@ -4305,7 +4443,47 @@ jobs:
           generic pg17 35433
           generic pg18 35434
           generic pg19 35437
-      # (7) The H1 cursor grammar (tests/pgsrc_cursor.rs, the failover plan #57), live on the same
+      # (7) The S2e connect preflight (tests/pgsrc_preflight.rs), same three pins, same
+      # require-by-name gate. The module's five probes are catalog SQL, and until this step only the
+      # lib tests proved their WORDS; this runs the probes themselves against the live server, so the
+      # server is what proves the SQL. The positive half: a correctly configured source passes all
+      # five, and it runs as a role that is no superuser and does hold REPLICATION (the harness's own
+      # lv is a superuser, which would answer every role probe), with the headroom numbers the report
+      # carries read back against pg_settings. The refusal half, each with the ONE line and the
+      # statement the DBA pastes: a role that may not read a slot, a publication that is not there,
+      # one that omits delete, one that does not cover a planned table, one that publishes a
+      # partition tree by its root, one that publishes a table with a row filter and one with a
+      # column list, and a planned table whose relreplident cannot carry the key (DEFAULT with no
+      # primary key, and NOTHING). Two halves only a live catalog can answer. The twin pair: ONE
+      # publication publishing the SAME table name in two schemas, one entry with a row filter and the
+      # other whole (and the same pair for a column list) — each planned table is answered from its own
+      # pg_publication_rel entry, so a name-twin's filter neither leaks onto it nor is missed on it.
+      # And the search_path: a schema of empty copies of pg_settings, pg_roles, pg_auth_members,
+      # pg_publication*, pg_class and pg_namespace placed AHEAD of pg_catalog changes no probe's
+      # answer, because every probe names pg_catalog — a probe that read the path instead would find
+      # no rows and refuse a source that is configured correctly. wal_level is n.a. live, with its
+      # reason: every PostgreSQL service of docker-compose.test.yml boots -c wal_level=logical (the leg
+      # asserts what its own server answers, so the premise cannot rot quietly), and wal_level is a
+      # postmaster setting — a real refusal would cost a restart the harness must never take. The
+      # refusal is therefore the unit test on the probe's answer, preflight_needs_logical_wal, which
+      # pins both platform wordings (postgresql.conf, and the RDS parameter group and reboot); faking
+      # the setting through search_path is not part of the proof, since it pinned the words against a
+      # value no server ever had. Objects are named per run and dropped before the asserts.
+      - name: connect preflight (pg17 + pg18 + pg19, blocking)
+        run: |
+          preflight() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/preflight-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_preflight -- --color never --exact \
+                pgsrc_preflight_probes_pass_and_refuse_on_a_real_server 2>&1 | tee "$log"
+            grep -q "^test pgsrc_preflight_probes_pass_and_refuse_on_a_real_server \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_preflight_probes_pass_and_refuse_on_a_real_server did not run and pass"; exit 1; }
+          }
+          preflight pg17 35433
+          preflight pg18 35434
+          preflight pg19 35437
+      # (8) The H1 cursor grammar (tests/pgsrc_cursor.rs, the failover plan #57), live on the same
       # three pins and the same require-by-name gate. Everything on this line is a READ: the
       # server's own words and operators answer for what the copy set (src/source/postgres/
       # cursor.rs) claims — pg_lsn's output must print a Cursor's canonical text unchanged (the

@@ -17,17 +17,22 @@ pub(crate) mod cursor;
 
 use crate::source::SourceCaps;
 
-/// What the PostgreSQL source family can do, answered once by [`crate::source::Flavor::detect`].
+/// What the PostgreSQL source family can do, answered once by [`crate::source::Flavor::detect`]
+/// and read by nobody but that `detect` today.
 ///
-/// These are the answers issue #57 and the lead decisions record for this family, stated here
-/// (and, until this PR, as the placeholder the catalog carried) so the flavor answers for itself
-/// in one place, the way each MySQL-family module answers for its own product. No engine code
-/// reads them yet: the configuration still refuses a `postgres://` source and [`crate::source::Reader`]
-/// has no PostgreSQL arm, so nothing can hand this flavor to `detect` in production. The PRs that
-/// connect a real source (S2e's preflight at connect, S1c/S2g's reader) confirm or correct each
-/// flag against the server's own answers — `generated_in_image` is the one lv-super (2026-12-03)
-/// already named for S2e to set from the `Relation` message instead of the catalog — and this
-/// function is the floor they correct, never a claim they replace.
+/// These are the answers issue #57 and the lead decisions record for this family, stated here so
+/// the flavor answers for itself in one place, the way each MySQL-family module answers for its own
+/// product, and so an embedder who copies [`crate::source`] verbatim gets a complete flavor with
+/// its own caps. The PROBED copy of these eleven flags is the host's: the connect preflight of S2e
+/// (#668) fills the two the server answers and is what
+/// [`crate::pgsrc::catalog`]'s `Column` construction builds from, through
+/// [`crate::pgsrc::preflight::pg_caps`]. The copy set may not read the host (D5: `std` + `anyhow`,
+/// no `crate::` beyond itself), so the same answer is stated in both places and
+/// `pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps` is what keeps them
+/// one answer — a flag that moves in one home and not the other is red there, not a drift.
+/// No engine code reads them yet either way: the configuration still refuses a `postgres://`
+/// source and [`crate::source::Reader`] has no PostgreSQL arm, so nothing can hand this flavor to
+/// `detect` in production.
 pub(crate) fn caps() -> SourceCaps {
     SourceCaps {
         // PostgreSQL has no prepared-statement cache that survives a DDL the way MariaDB's does;
@@ -56,7 +61,12 @@ pub(crate) fn caps() -> SourceCaps {
         // stream, so no parent preload is needed (issue #57).
         cascades_logged: true,
         // A `TRUNCATE` arrives as a message of the stream (`pgoutput` sends one; no statement
-        // ever says it), so the emptying of a view's table is found where the message is read.
+        // ever says it), so the emptying of a view's table is found where the message is read —
+        // and whether it arrives at all follows the publication's `publish` list, which is what
+        // the preflight probes. Its value is the probed copy's, here and there alike (lv-super,
+        // 2026-12-11 on #702): one field carries two readings today — "a statement says it" and
+        // "the publication publishes it" — and the fix that decides which is #668's follow-up,
+        // which moves both homes of these flags together. This line keeps the current answer.
         truncate_logged: true,
         // Logical decoding sends no DDL: the per-flush catalog re-check is what notices a shape
         // changed.
@@ -64,11 +74,10 @@ pub(crate) fn caps() -> SourceCaps {
         // No two-phase in v1 (lead decision D2.9): the slot is created without `two_phase`, so no
         // transaction is ever logged as prepared and the saved position waits on nothing.
         two_phase: false,
-        // A STORED generated column is an ordinary column of the tuple and an image carries every
-        // generated column the catalog names. PLACEHOLDER against S2e (see the function doc):
-        // lv-super 2026-12-03 says PG18 made VIRTUAL the default and pgoutput publishes generated
-        // columns only from 18, STORED ones on request — S2e sets the answer from what the
-        // `Relation` message actually carries, per table.
-        generated_in_image: true,
+        // An image carries no generated column: pgoutput published none before 18, and after 18
+        // (which made `VIRTUAL` the default) only `STORED` ones on request. That is lv-super's
+        // answer of 2026-12-03, which S2e's preflight (#668) recorded as the family's — this line
+        // and `preflight::caps`'s are one answer, pinned by the test named in the function doc.
+        generated_in_image: false,
     }
 }

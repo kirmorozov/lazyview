@@ -61,17 +61,13 @@
 #  RM  LIST  every removed assertion / refusal line (assert*!, debug_assert*!, prop_assert*!, ensure!,
 #            bail!) with its file:line, in the job summary. Never a failure: the honesty record of the
 #            PR accounts for it — but a reviewer must not be able to miss it, which is why it is here.
-#  PIN FAIL  every `<mod>::...::<test>` path that .github/ or scripts/ NAMES — an `--exact` / `--skip`
-#            argument, a `for t in` list, the test column of ci-cells.sh's LEGS table — must still
-#            answer at HEAD, in whichever of the three shapes CI uses it: a NAME (`a::b::tests::the_fn`,
-#            from `--exact` and from a log grep) resolves to a test fn with a test attribute; a NAME
-#            PREFIX (`a::b::tests::verify_full_`, a `--skip` or a LEGS filter) matches at least one such
-#            fn; a MODULE (`a::b::tests::`) holds at least one test. This is #664: a unit test moved
-#            module, ci.yml kept the old path, and the step that greps its own log for
-#            `^test <path> ... ok$` failed the run hours later — and its silent twin, a filter whose
-#            name no longer matches anything, which runs NO test and reports ok. A path that appears
-#            only in prose (a comment, a ::error:: message) is LISTED, not failed: it misleads a
-#            reviewer, it does not break a job.
+#  NAMES     not here, and deliberately: every test path the CI files assert on — an `--exact`
+#            argument, a `^test <path> ... ok$` grep, a by-name list, the module part of the path
+#            that #664 lost — is gated by class 2 of scripts/named-flakes-check.sh, which reads the
+#            same step to learn WHICH BINARY the name belongs to and resolves the whole `::` path
+#            against it. Two gates checked these names (this one was #681, that one #690); the
+#            owner's bloat rule keeps the one that knows the scope. ci-cells' own LEGS filters are
+#            kept honest by scripts/ci-cells.sh --self-test rule 5, against each binary's --list.
 #  PGR FAIL  a PostgreSQL row read that can panic: the two #667 panics were `row.get(i)` on an int vs
 #            int8 mismatch and on an unexpected NULL. Over added lines in the PostgreSQL paths
 #            (src/pgsrc, src/meta, src/target/postgres*, src/pgoutput.rs, src/pgwalsender.rs), a
@@ -85,16 +81,15 @@
 # cannot see); any other event, where there is nothing to compare against, says so and passes.
 #
 # CALIBRATION (main at 16934e3, the 60 most recent merged commits, every one graded over its own
-# merge-base..HEAD): H1, H2, R2, PIN and PGR reported nothing except the line below, and RM listed the
+# merge-base..HEAD): H1, H2, R2 and PGR reported nothing except the line below, and RM listed the
 # removed assertions of 12 of them — which is exactly the point of RM. The one finding was PGR at
 # src/target/postgres.rs:1056-1060 in 29dbf50 ("engine: one index model"): five `r.get(i)` reads of a
 # `client.query(...)` row, the same shape as #667's two panics, so a true positive rather than a false
 # one. It matters for how PGR is read: it grades ADDED lines only, like every other check here, so those
 # eleven reads on main are not reported today — a PR that touches them has to convert what it touches.
-# The other two numbers a maintainer needs: the whole-tree PIN run (every path .github/ and scripts/
-# names, 48 of them) takes ~8 s and lists 14 prose-only paths, and the two greps S2 and S3 have on main
-# are one doc comment (src/catalog.rs:253, H2) and the reserved names of H3's VOCAB — which is why the
-# checks read ADDED lines: a step that fails a PR for a line it did not add is a step people will mute.
+# The other number a maintainer needs: the two greps S2 and S3 have on main are one doc comment
+# (src/catalog.rs:253, H2) and the reserved names of H3's VOCAB — which is why the checks read ADDED
+# lines: a step that fails a PR for a line it did not add is a step people will mute.
 #
 # Output: one `::error file=<path>,line=<n>,title=guard <CHECK>::<file>:<line>: <what and the fix>`
 # annotation per finding (GitHub shows it inline on the diff), the same lines plain on stdout, and a
@@ -421,173 +416,6 @@ records_add() {                              # records_add [path-regex]
   printf '%s\n' "$RECORDS" | awk -F"$US" -v k="${1:-}" '$1 == "+" && (k == "" || $2 ~ k)'
 }
 
-# ---- the pinned-path check (PIN) ------------------------------------------------------------------
-# The test paths .github/ and scripts/ name, with their file and line: only the positions that NAME a
-# test (an --exact / --skip argument, a for-t-in list, the test column of ci-cells.sh's LEGS table, or a
-# path of the unambiguous `<mod>::tests::<fn>` shape) are gated; anything else is prose and is listed.
-# GitHub's own command lines (::error title=x::text) are stripped first, or their titles read as paths.
-pin_tokens() {
-  local f
-  for f in $(git -C "$REPO" ls-tree -r --name-only "$HEAD_REF" -- .github scripts 2>/dev/null \
-               | grep -E '\.(yml|yaml|sh|tsv|txt|md|py|json|toml)$'); do
-    # The gate's own file is the one CI text that quotes test paths it does not run: its --self-test
-    # fixtures name `pgsrc::transport::tests::the_fixture_test_runs`, a `pgsrc::transport::tests::gone_`
-    # prefix and a dead module, all of them living in the throwaway repo the fixtures build (self_test
-    # proves each one RED there and GREEN on a clean diff). Read as CI text they would be five findings
-    # against a tree that runs none of them, and a gate that reports its own fixtures cannot be trusted
-    # to report anybody else's. No other path is exempt, and the fixtures stay inside the file, where a
-    # reviewer reads them beside the checks they pin.
-    [ "$f" = "scripts/guard-mechanical.sh" ] && continue
-    git -C "$REPO" show "$HEAD_REF:$f" | awk -v F="$f" -v US="$US" '
-      function stripcmds(s,   out, p, q) {
-        out = ""
-        while (1) {
-          if (match(s, /::(error|warning|notice|debug|group|endgroup|stop-commands)[^\n]*::/)) {
-            out = out substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH); continue
-          }
-          return out s
-        }
-      }
-      {
-        line = stripcmds($0)
-        ctx = cont
-        if (line ~ /--(exact|skip)([= \t]|$)/) ctx = 1
-        if (line ~ /(^|[;&| \t])for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/) ctx = 1
-        if (F ~ /ci-cells\.sh$/ && line ~ /^[a-z][a-z0-9_]*[ \t]+[a-z][a-z0-9_]*(::[a-z][a-z0-9_]+)+[ \t]/) ctx = 1
-        s = line
-        while (match(s, /[a-z][a-z0-9_]*(::[a-z][a-z0-9_]+)+/)) {
-          t = substr(s, RSTART, RLENGTH)
-          pre = (RSTART > 1) ? substr(s, RSTART - 1, 1) : " "
-          s = substr(s, RSTART + RLENGTH)
-          post = substr(s, 1, 1)
-          if (pre ~ /[A-Za-z0-9_.\/:-]/) continue
-          # a `::` right after the match is a filter (a whole module), not part of a name; any other
-          # character that could make the token part of a longer word (`::error`, `a.b`, `x/y`) rejects it
-          if (post != "" && post !~ /[:A-Za-z0-9_.\/-]/) post = " "
-          fmode = "exact"
-          if (post == ":") fmode = "module"
-          else if (post != " ") continue
-          # the LEGS column of ci-cells.sh and a --skip argument take a FILTER: `a::b::tests::x_` selects
-          # every test whose name starts with that, `a::b::tests::` every test of the module. A trailing
-          # underscore or a `::` after the match says so, and then the path is a prefix, not a name.
-          if (fmode == "exact" && t ~ /_$/) fmode = "prefix"
-          if (ctx || t ~ /(^|::)(tests|tests_[a-z0-9_]+|[a-z0-9_]+_tests)(::|$)/) print "N" US F US NR US t US fmode
-          else print "P" US F US NR US t US fmode
-        }
-        cont = (line ~ /\\[ \t]*$/ || (line ~ /(^|[;&| \t])for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/ && line !~ /;/)) ? 1 : 0
-      }'
-  done
-}
-
-# The directory module files of <file> live in: src/pgsrc/transport.rs owns src/pgsrc/transport/, and a
-# crate root (lib.rs / main.rs / mod.rs) owns its own directory.
-mod_dir() {
-  local d b
-  d=${1%/*}
-  b=${1##*/}
-  b=${b%.rs}
-  case $b in
-    lib | main | mod) printf '%s' "$d" ;;
-    *) printf '%s/%s' "$d" "$b" ;;
-  esac
-}
-
-# Does <token> name a test at that module path at HEAD, from a crate root? <mode> is what CI uses the
-# path as: an exact --exact / log-grep name, a name PREFIX (`a::b::tests::verify_full_` in a --skip or
-# a LEGS filter), or a whole MODULE (`a::b::tests::`), which must hold at least one test.
-pin_resolves() {
-  local token=$1 mode=${2:-exact} first root
-  first=${token%%::*}
-  [ "$first" != "$token" ] || return 1                      # a single segment names nothing here
-  for root in $(git -C "$REPO" ls-tree -r --name-only "$HEAD_REF" -- src tests 2>/dev/null \
-                  | grep -E '^(src/(lib|main)\.rs|src/bin/[^/]+\.rs|tests/[^/]+\.rs)$'); do
-    declares_mod "$root" "$first" && resolve_chain "$root" "$token" "$mode" && return 0
-  done
-  return 1
-}
-
-declares_mod() {
-  local body
-  body=$(git -C "$REPO" show "$HEAD_REF:$1" 2>/dev/null) || return 1
-  grep -qE "(^|[^A-Za-z0-9_])mod[[:space:]]+$2[[:space:]]*[;{]" <<<"$body"
-}
-
-# Walks `mod` declarations (file or inline, honouring #[path]) from a crate root, then looks for the
-# test below the last module. Everything is read from HEAD, never from the working tree.
-resolve_chain() {
-  local file=$1 token=$2 mode=${3:-exact} segs=() want seg body from i found
-  IFS='|' read -r -a segs <<<"$(printf '%s' "$token" | sed 's/::/|/g')"
-  local nsegs=${#segs[@]} nmods
-  case $mode in
-    module) nmods=$nsegs ;;                                    # every segment is a module
-    *)      nmods=$(( nsegs - 1 )); want=${segs[$nmods]} ;;    # the last one is the test fn
-  esac
-  from=1
-  local s
-  for (( s = 0; s < nmods; s++ )); do
-    seg=${segs[$s]}
-    body=$(git -C "$REPO" show "$HEAD_REF:$file" 2>/dev/null | sed -n "$from,\$p") || return 1
-    found=$(printf '%s\n' "$body" | grep -nE "(^|[^A-Za-z0-9_])mod[[:space:]]+$seg[[:space:]]*[;{]" | head -1)
-    [ -n "$found" ] || return 1
-    local lineno=${found%%:*} decl=${found#*:}
-    from=$(( from + lineno ))
-    if [[ $decl == *"{"* ]]; then continue; fi              # inline module: same file, below it
-    local d pathattr=""
-    d=$(mod_dir "$file")
-    pathattr=$(printf '%s\n' "$body" | sed -n "$((lineno - 1))p" | grep -oE '#\[path[[:space:]]*=[[:space:]]*"[^"]*"' | grep -oE '"[^"]*"' | tr -d '"')
-    if [ -n "$pathattr" ]; then
-      file="${file%/*}/$pathattr"
-      [ -n "$(git -C "$REPO" ls-tree -r --name-only "$HEAD_REF" -- "$file" 2>/dev/null)" ] || return 1
-    else
-      local c1="$d/$seg.rs" c2="$d/$seg/mod.rs"
-      if [ -n "$(git -C "$REPO" ls-tree -r --name-only "$HEAD_REF" -- "$c1" 2>/dev/null)" ]; then file=$c1
-      elif [ -n "$(git -C "$REPO" ls-tree -r --name-only "$HEAD_REF" -- "$c2" 2>/dev/null)" ]; then file=$c2
-      else return 1; fi
-    fi
-    from=1
-  done
-  body=$(git -C "$REPO" show "$HEAD_REF:$file" 2>/dev/null | sed -n "$from,\$p") || return 1
-  # a module filter only asks that the module still holds a test; a name (or a name prefix) asks that
-  # the fn is still there and still carries a test attribute
-  if [ "$mode" = module ]; then
-    grep -qE '#\[[[:space:]]*(tokio::)?test(_case)?([^a-z_]|$)' <<<"$body" || return 1
-    grep -qE "(^|[^A-Za-z0-9_])fn[[:space:]]+[a-z_][A-Za-z0-9_]*[[:space:]]*\(" <<<"$body"
-    return
-  fi
-  local re
-  case $mode in
-    prefix) re="(^|[^A-Za-z0-9_])fn[[:space:]]+$want[A-Za-z0-9_]*[[:space:]]*[\(<]" ;;
-    *)      re="(^|[^A-Za-z0-9_])fn[[:space:]]+$want[[:space:]]*[\(<]" ;;
-  esac
-  local hits h start back
-  hits=$(printf '%s\n' "$body" | grep -nE "$re" | cut -d: -f1)
-  for h in $hits; do
-    start=$(( h - 15 < 1 ? 1 : h - 15 ))
-    back=$(printf '%s\n' "$body" | sed -n "${start},${h}p")
-    if grep -qE '#\[[[:space:]]*(tokio::)?test(_case)?([^a-z_]|$)' <<<"$back"; then return 0; fi
-  done
-  return 1
-}
-
-check_pin() {
-  local kind file line token mode
-  while IFS="$US" read -r kind file line token mode; do
-    [ -n "${token:-}" ] || continue
-    if [ "$kind" = P ]; then
-      NOTES_N[PIN]=$(( ${NOTES_N[PIN]:-0} + 1 ))
-      NOTES+=("**PIN** \`$file:$line\` names \`$token\` in prose only (listed, not gated)")
-      continue
-    fi
-    pin_resolves "$token" "${mode:-exact}" && continue
-    case $mode in
-      module) what="no test of any kind lives at that module path at $(git -C "$REPO" rev-parse --short "$HEAD_REF"): the filter matches nothing, so the leg runs no test and still reports ok" ;;
-      prefix) what="no test whose name starts with that prefix lives at that module path at $(git -C "$REPO" rev-parse --short "$HEAD_REF") (renamed, moved or deleted): the filter matches nothing" ;;
-      *)      what="no test fn answers to that path at $(git -C "$REPO" rev-parse --short "$HEAD_REF") (renamed, moved or deleted): the step that greps its own log for \`^test $token ... ok\$\` cannot pass" ;;
-    esac
-    finding PIN "$file" "$line" "the test path \`$token\` that CI names: $what"
-  done < <(pin_tokens)
-}
-
 # ---- the range and the run ------------------------------------------------------------------------
 BASE_DISPLAY="" HEAD_DISPLAY=""
 
@@ -624,7 +452,7 @@ emit_summary() {
   {
     printf '## Guard (mechanical) `%s..%s`\n\n' "$BASE_DISPLAY" "$HEAD_DISPLAY"
     printf '| check | result | findings | listed |\n|---|---|---:|---:|\n'
-    for c in H1 H2 H3 R2 RM PIN PGR; do
+    for c in H1 H2 H3 R2 RM PGR; do
       printf '| %s | %s | %d | %d |\n' "$c" \
         "$( [ "${FAILS[$c]:-0}" != 0 ] && echo '**FAIL**' || echo ok )" \
         "${FAILS[$c]:-0}" "${NOTES_N[$c]:-0}"
@@ -654,10 +482,6 @@ run_checks() {
   fi
   BASE_DISPLAY=$(git -C "$REPO" rev-parse --short "$BASE")
   HEAD_DISPLAY=$(git -C "$REPO" rev-parse --short "$HEAD_REF")
-  # PIN is a property of HEAD alone (the CI files against the sources at HEAD), so it runs whatever
-  # the diff is: a PR that renames a test in src/ and forgets ci.yml can have an empty src/tests diff
-  # on the second commit and still be broken.
-  check_pin
   RECORDS=$(diff_records "$BASE" "$HEAD_REF" src tests)
   if [ -z "$RECORDS" ]; then
     echo "::notice title=guard mechanical::\`$BASE_DISPLAY..$HEAD_DISPLAY\` adds and removes no src/ or tests/ line"
@@ -701,12 +525,13 @@ if [ "${1:-}" = --self-test ]; then
 
   # ---- the clean tree every case branches from ----------------------------------------------------
   FIX=$work/repo
-  mkdir -p "$FIX/.github/workflows" "$FIX/scripts" "$FIX/src/pgsrc" "$FIX/src/target" "$FIX/src/dialect" "$FIX/tests"
+  mkdir -p "$FIX/src/pgsrc" "$FIX/src/target" "$FIX/src/dialect" "$FIX/tests"
   (
     cd "$FIX" || exit 1
     git init -q && git checkout -q -b base
-    # the copy set, the PostgreSQL paths, the renderer and a non-renderer, and CI files whose every
-    # pinned test path resolves at this head
+    # the copy set, the PostgreSQL paths, the renderer and a non-renderer. Nothing under .github/ or
+    # scripts/: the names CI asserts on are this gate's successor's subject, class 2 of
+    # scripts/named-flakes-check.sh, which self-tests them with its own fixture.
     cat >src/lib.rs <<'EOF'
 pub mod accumulate;
 pub mod binlog;
@@ -785,35 +610,6 @@ EOF
     cat >tests/plain.rs <<'EOF'
 #[test]
 fn a_suite_test() { assert!(true); }
-EOF
-    cat >.github/workflows/ci.yml <<'EOF'
-# the fixture's CI file: a step that names its tests by path and greps its own log for them
-      - name: pgsrc tests
-        run: |
-          cargo test --lib -- --color never --exact \
-            pgsrc::transport::tests::the_fixture_test_runs \
-            2>&1 | tee log.txt
-          for t in pgsrc::transport::tests::the_fixture_test_runs; do
-            grep -q "^test $t ... ok$" log.txt || { echo "::error::$t did not run"; exit 1; }
-          done
-          echo "::error title=guard mechanical::cargo reported nothing at all"
-EOF
-    cat >scripts/ci-thing.sh <<'EOF'
-#!/usr/bin/env bash
-# a script CI runs, with a ci-cells-style table that names the fixture test by its module path
-LEGS='
-lib    pgsrc::transport::tests::the_fixture_test_runs    base
-'
-echo "$LEGS"
-EOF
-    cat >scripts/ci-noise.sh <<'EOF'
-#!/usr/bin/env bash
-# Prose that must NOT read as a test path: binlog::gtid_state and dedup::testkit are module paths a
-# comment mentions, and the GitHub annotations below carry titles a naive grep would take for paths.
-echo "::error title=test runner::no manifest at x: the run job did not get the artifact"
-echo "::error title=coverage source mismatch::category unit: these binaries were built earlier"
-echo "::warning title=one proof per commit::the run list for this head sha could not be read"
-echo "::group::exclusive mysql84"
 EOF
     git add -A && git -c commit.gpgsign=false commit -qm base
   ) || die "the fixture repo could not be built"
@@ -924,33 +720,6 @@ EOF
   s_r2_in_renderer() {
     printf '%s\n' 'pub fn rows_in() -> String { "((g), (doc)) IN ((?,CAST(? AS JSON)),(?,CAST(? AS JSON))) OR ((g) <=> ?)".into() }' >>src/accumulate.rs
   }
-  s_pin_missing() {
-    sed -i 's/the_fixture_test_runs/no_such_test_moved_away/g' .github/workflows/ci.yml scripts/ci-thing.sh
-  }
-  s_pin_moved_out_of_module() {            # the #664 shape: the fn exists, its module path no longer does
-    cat >src/pgsrc/transport.rs <<'EOF'
-pub fn parse(b: &[u8]) -> usize { b.len() }
-
-#[test]
-fn the_fixture_test_runs() { assert_eq!(parse(&[0, 1]), 2); }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn another_fixture_test() { assert_eq!(parse(&[]), 0); }
-}
-EOF
-  }
-  s_pin_prose() {
-    printf '%s\n' '# and this comment mentions binlog::a_module_that_never_existed, which prose may do' >>.github/workflows/ci.yml
-  }
-  s_pin_filters_ok() {                     # ci-cells' LEGS takes FILTERS: a module and a name prefix
-    printf '%s\n' 'lib    pgsrc::transport::tests::    base' 'lib    pgsrc::transport::tests::the_fixture_  base' >>scripts/ci-thing.sh
-  }
-  s_pin_filter_gone() {                    # a filter that matches nothing runs no test and stays green
-    printf '%s\n' 'lib    pgsrc::transport::tests::gone_prefix_    base' >>scripts/ci-thing.sh
-  }
   s_pgr_panics() {
     printf '%s\n' 'pub fn risky(r: &Row) -> i64 { r.get(0) }' >>src/pgsrc/catalog.rs
   }
@@ -1017,7 +786,7 @@ EOF
 
   # ---- GREEN: the clean diff, carrying the definitions exceptions
   expect "a clean diff (comment citation, product exception, VOCAB comparisons, fixtures)" 0 \
-    'guard-mechanical: ok' '!guard H1' '!guard H2' '!guard H3' '!guard R2' '!guard PGR' '!guard PIN' \
+    'guard-mechanical: ok' '!guard H1' '!guard H2' '!guard H3' '!guard R2' '!guard PGR' \
     -- s_clean
   expect "the two safe spellings of a PostgreSQL row read" 0 'guard-mechanical: ok' '!guard PGR' -- s_row_safe_two_forms
   expect "a removed assertion is listed, never a failure" 0 \
@@ -1046,12 +815,6 @@ EOF
   expect "R2 red: a ONE-row derived table of parameters" 1 'guard R2:' 'derived table' -- s_r2_one_row
   expect "R2 red: a multi-tuple row IN over a JSON key part" 1 'guard R2:' 'row IN' -- s_r2_row_in_json
   expect "R2 note: the same shapes in the module that owns them" 0 'guard-mechanical: ok' '!guard R2' -- s_r2_in_renderer
-  # ---- RED / GREEN: PIN
-  expect "PIN red: a pinned test path that no longer exists" 1 'guard PIN:' 'no_such_test_moved_away' -- s_pin_missing
-  expect "PIN red: the test moved out of its module (the #664 shape)" 1 'guard PIN:' 'the_fixture_test_runs' -- s_pin_moved_out_of_module
-  expect "PIN note: a path only prose names is listed" 0 'guard-mechanical: ok' '!guard PIN' -- s_pin_prose
-  expect "PIN note: a module and a name-prefix filter that still match" 0 'guard-mechanical: ok' '!guard PIN' -- s_pin_filters_ok
-  expect "PIN red: a filter that matches no test runs nothing and stays green" 1 'guard PIN:' 'gone_prefix_' -- s_pin_filter_gone
   # ---- RED / GREEN: PGR
   expect "PGR red: a row read that can panic" 1 'guard PGR:' 'src/pgsrc/catalog.rs:' -- s_pgr_panics
   expect "PGR red: the same read with an explicit type argument" 1 'guard PGR:' 'get::<_, i64>' -- s_pgr_typed_panics
