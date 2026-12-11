@@ -361,3 +361,36 @@ fn views_are_refused_naming_replica_identity() {
     assert!(err.contains("REPLICA IDENTITY"), "{err}");
     assert!(err.contains("is a view"), "{err}");
 }
+
+/// lv-super's rule for the PostgreSQL source, as a check rather than as a review comment: a
+/// server row is read with `try_get` on the column's real type and nullability, never with
+/// `Row::get` — `get` **panics** on a value whose type it does not match and on a NULL the caller
+/// did not declare. That is not a style preference here: these reads run where a panic has no
+/// listener. `Slot::current` is on the way to streaming, and the catalog loader runs on the
+/// `Relation` message, mid-session, so a panic is a dead replication session with an operator
+/// facing a log line instead of an error.
+///
+/// So the two files that read catalog rows carry no `.get(` at all: the reads are
+/// [`super::catalog::col`], which names the column and what is expected of it, and the four named
+/// reads in [`super::slot::Slot::current`] and `Slot::create`. A future lookup that is not a row
+/// read (a `HashMap::get` of a cache, say) is the one thing that would trip this legitimately, and
+/// it belongs somewhere the rule does not speak about rows — this file's audit is of row reads, and
+/// the message says so.
+#[test]
+fn a_pgsrc_row_is_never_read_with_get() {
+    for (name, src) in [
+        ("src/pgsrc/catalog.rs", include_str!("catalog.rs")),
+        ("src/pgsrc/slot.rs", include_str!("slot.rs")),
+    ] {
+        for (n, line) in src.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or(line);
+            assert!(
+                !code.contains(".get("),
+                "{name}:{} reads a row with `.get(`, which panics on a type or NULL this loader \
+                 did not declare — read it with `try_get` on the column's real type and \
+                 nullability: {line}",
+                n + 1,
+            );
+        }
+    }
+}
