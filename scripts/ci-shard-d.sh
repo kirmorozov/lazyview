@@ -211,6 +211,12 @@ fi
 #                                            this test, the same gate; a cell has no
 #                                            PostgreSQL SOURCE to describe a relation from
 #                                            or to ack a slot on (S2g, #57)
+#   pgsrc_preflight_probes_pass_and_refuse -> runs for real: integration-pgsrc, the step
+#                                            "connect preflight (pg17 + pg18 + pg19,
+#                                            blocking)": that binary, --exact on this test,
+#                                            the same gate; a cell has no PostgreSQL
+#                                            SOURCE to read a catalog from, so it would only
+#                                            print a SKIP (S2e, #57)
 #   pgsrc_reader_streams_postgres_items_th..-> runs for real: integration-pgsrc, the step
 #   _rough_the_generic_arm                         "generic arm + position (pg17 + pg18 +
 #                                            pg19, blocking)": that binary, --exact on this
