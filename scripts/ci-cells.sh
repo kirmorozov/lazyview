@@ -91,6 +91,11 @@ MAP='
 .github/workflows/ci.yml                 full
 scripts/ci-*.sh                          full
 scripts/chaos-gate.sh                    full
+# the #374 gate: it reads the NAMES CI leans on (the by-name gates and strict switches of this
+# workflow, the known-red entries, the scripts and lists those files name) and lint runs it plus its
+# --self-test, so `base` is the whole answer -- nothing it guards runs in a cheaper job, and the
+# data it guards (ci.yml, tests/*-known-red.txt) already selects full above
+scripts/named-flakes-check.sh            base
 # the mechanical half of the generic guard, one step of `lint` (and lint is what --required names for
 # every code diff, so a finding there is a red `ci ok`): the route is the unit that CONTAINS that job,
 # because a change to the gate has to run the job that runs it -- rule 7 pins it, and lint runs its
