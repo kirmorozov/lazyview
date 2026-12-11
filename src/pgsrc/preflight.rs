@@ -718,10 +718,10 @@ async fn read_covered<C: GenericClient>(
             // `false` rather than the `NULL` a bare comparison would answer — which is the whole
             // meaning of that row (the table is published whole).
             Ok(CoveredTable {
-                schema: text_at(&r, 0, "the covered-table probe's schemaname")?,
-                table: text_at(&r, 1, "the covered-table probe's tablename")?,
-                row_filter: flag_at(&r, 2, "the covered-table probe's `prqual` test")?,
-                column_list: flag_at(&r, 3, "the covered-table probe's `prattrs` test")?,
+                schema: text_at(r, 0, "the covered-table probe's schemaname")?,
+                table: text_at(r, 1, "the covered-table probe's tablename")?,
+                row_filter: flag_at(r, 2, "the covered-table probe's `prqual` test")?,
+                column_list: flag_at(r, 3, "the covered-table probe's `prattrs` test")?,
             })
         })
         .collect()
@@ -772,8 +772,8 @@ pub async fn identity_probe<C: GenericClient>(
             // crate's own bug, and an error is what it gets). The identity of the table is the
             // `LEFT JOIN`'s: `pg_class` answering nothing for it is the missing table the caller has
             // to hear about, so both columns are read as `Option<String>` and `None` is the finding.
-            let schema = text_at(&r, 0, "the identity probe's `p.schemaname`")?;
-            let table = text_at(&r, 1, "the identity probe's `p.tablename`")?;
+            let schema = text_at(r, 0, "the identity probe's `p.schemaname`")?;
+            let table = text_at(r, 1, "the identity probe's `p.tablename`")?;
             let found = planned
                 .iter()
                 .find(|p| p.schema == schema && p.table == table);
@@ -781,8 +781,8 @@ pub async fn identity_probe<C: GenericClient>(
                 planned: found
                     .cloned()
                     .unwrap_or_else(|| Planned::new(&schema, &table, None, true)),
-                relkind: opt_text_at(&r, 2, "the identity probe's pg_class.relkind")?,
-                relreplident: opt_text_at(&r, 3, "the identity probe's pg_class.relreplident")?,
+                relkind: opt_text_at(r, 2, "the identity probe's pg_class.relkind")?,
+                relreplident: opt_text_at(r, 3, "the identity probe's pg_class.relreplident")?,
             })
         })
         .collect()
@@ -1278,14 +1278,18 @@ mod tests {
             relkind: None,
             relreplident: None,
         };
-        let error = check_tables(&[gone.clone()]).unwrap_err().to_string();
+        let error = check_tables(std::slice::from_ref(&gone))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("does not exist"), "{error}");
         assert!(!error.contains("REPLICA IDENTITY"), "{error}");
         let half = TableProbe {
             relreplident: Some("f".into()),
             ..gone.clone()
         };
-        let error = check_tables(&[half.clone()]).unwrap_err().to_string();
+        let error = check_tables(std::slice::from_ref(&half))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("does not exist"), "{error}");
         // A table with no `relkind` and the identity of a good one is where `old_image_from`'s own
         // reading of `relreplident` alone would answer `old_image = true` for a table that is not

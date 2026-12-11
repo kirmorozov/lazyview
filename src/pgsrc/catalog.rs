@@ -168,13 +168,13 @@ async fn read_attributes<C: GenericClient>(
             // sixth is the generated column's expression, which the statement answers `NULL` for
             // every column that is not generated, and the `LEFT JOIN pg_attrdef` answers `NULL` for
             // a generated column whose default was dropped: an `Option` is its exact read.
-            let expr = opt_text_at(&r, 5, "pg_get_expr of a STORED generated column")?;
+            let expr = opt_text_at(r, 5, "pg_get_expr of a STORED generated column")?;
             Ok(attribute_row(
-                &text_at(&r, 0, "pg_attribute.attname of a column")?,
-                &text_at(&r, 1, "the format_type text of a column")?,
-                flag_at(&r, 2, "pg_attribute.attnotnull")?,
-                &text_at(&r, 3, "pg_attribute.attidentity, cast to text")?,
-                &text_at(&r, 4, "pg_attribute.attgenerated, cast to text")?,
+                &text_at(r, 0, "pg_attribute.attname of a column")?,
+                &text_at(r, 1, "the format_type text of a column")?,
+                flag_at(r, 2, "pg_attribute.attnotnull")?,
+                &text_at(r, 3, "pg_attribute.attidentity, cast to text")?,
+                &text_at(r, 4, "pg_attribute.attgenerated, cast to text")?,
                 expr.as_deref(),
             ))
         })
@@ -323,10 +323,10 @@ async fn load_keys<C: GenericClient>(
     let mut read: Vec<KeyPartRow> = Vec::with_capacity(rows.len());
     for r in &rows {
         read.push((
-            text_at(&r, 0, "the index name, or `PRIMARY` for the primary key")?,
-            opt_int8_at(&r, 1, "the ORDINALITY over pg_index.indkey of a key part")?,
-            opt_text_at(&r, 2, "pg_attribute.attname of a key part")?,
-            text_at(&r, 3, "the `NO`/`YES` for pg_attribute.attnotnull")?,
+            text_at(r, 0, "the index name, or `PRIMARY` for the primary key")?,
+            opt_int8_at(r, 1, "the ORDINALITY over pg_index.indkey of a key part")?,
+            opt_text_at(r, 2, "pg_attribute.attname of a key part")?,
+            text_at(r, 3, "the `NO`/`YES` for pg_attribute.attnotnull")?,
         ));
     }
     keys_from(name, &key_parts(&read), columns)
@@ -386,13 +386,13 @@ async fn load_foreign_keys<C: GenericClient>(
         .iter()
         .map(|r| {
             Ok(fk_row(
-                &text_at(&r, 0, "pg_constraint.conname of a foreign key")?,
-                &text_at(&r, 1, "the child pg_attribute.attname of a foreign key")?,
-                &text_at(&r, 2, "the parent's pg_namespace.nspname")?,
-                &text_at(&r, 3, "the parent's pg_class.relname")?,
-                &text_at(&r, 4, "the parent's pg_attribute.attname")?,
-                &text_at(&r, 5, "pg_constraint.confdeltype, cast to text")?,
-                &text_at(&r, 6, "pg_constraint.confupdtype, cast to text")?,
+                &text_at(r, 0, "pg_constraint.conname of a foreign key")?,
+                &text_at(r, 1, "the child pg_attribute.attname of a foreign key")?,
+                &text_at(r, 2, "the parent's pg_namespace.nspname")?,
+                &text_at(r, 3, "the parent's pg_class.relname")?,
+                &text_at(r, 4, "the parent's pg_attribute.attname")?,
+                &text_at(r, 5, "pg_constraint.confdeltype, cast to text")?,
+                &text_at(r, 6, "pg_constraint.confupdtype, cast to text")?,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
