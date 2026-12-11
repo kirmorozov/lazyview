@@ -1,0 +1,303 @@
+//! The item layer's contract, without a server: what each transport event becomes, what each item
+//! carries, and what is refused rather than passed on.
+//!
+//! The scripted walsender tests in [`crate::pgsrc::walsender::tests`] prove the events; these prove
+//! the mapping from them to [`PgItem`]s — the half of [`PgReader::next_item`] that needs no session.
+//! The half that does (a `Relation` message resolved against `pg_catalog`, the live boundaries, the
+//! ack that moves `confirmed_flush_lsn`) is [`crate::pgsrc::relation`]'s own tests and the live legs
+//! of `tests/pgsrc_transport.rs` and `tests/pgsrc_items.rs`.
+
+use bytes::Bytes;
+
+use super::{rel_id_of, Open, PgItem, PgOp};
+use crate::pgsrc::transport::Event;
+
+/// A pgoutput row record: the tag, the relation OID, and whatever the test wants after them. The
+/// item layer reads only the first five bytes, so the rest stays as opaque as the socket's payload.
+fn row_record(tag: u8, rel_id: u32, rest: &[u8]) -> Bytes {
+    let mut v = Vec::with_capacity(5 + rest.len());
+    v.push(tag);
+    v.extend_from_slice(&rel_id.to_be_bytes());
+    v.extend_from_slice(rest);
+    Bytes::from(v)
+}
+
+/// The same record as the event the transport would have handed it over in.
+fn row_event(tag: u8, rel_id: u32, at: u64) -> Event {
+    Event::Data {
+        payload: row_record(tag, rel_id, b"N\x02\x00\x01i\x00\x00\x00\x011"),
+        start: at,
+        end: at + 40,
+    }
+}
+
+/// Takes one event and says what item came out, with the reader's open-transaction state beside it
+/// (a test that ignores that state cannot tell a stream that forgot a transaction from one that
+/// closed it).
+fn item_of(event: Event, open: &mut Option<Open>) -> Option<PgItem> {
+    PgItem::from_event(event, open).expect("an event this layer accepts")
+}
+
+#[test]
+fn a_transaction_arrives_as_its_begin_its_rows_and_its_commit_in_the_servers_order() {
+    // The order the server wrote them, which is the whole of what "delivered whole" means above the
+    // socket: nothing here reorders, buffers or holds back.
+    let events = vec![
+        Event::Begin {
+            xid: 4321,
+            final_lsn: 0x2_132f_e0f8,
+        },
+        row_event(b'R', 700, 0x2_132f_e0f8), // a description, applied and never delivered
+        row_event(b'I', 700, 0x2_132f_e0f8),
+        row_event(b'U', 700, 0x2_132f_e100),
+        row_event(b'D', 700, 0x2_132f_e110),
+        Event::Commit { end: 0x2_132f_e128 },
+    ];
+    let mut open = None;
+    let items: Vec<PgItem> = events
+        .into_iter()
+        .filter_map(|e| item_of(e, &mut open))
+        .collect();
+
+    assert_eq!(
+        items.iter().map(std::mem::discriminant).collect::<Vec<_>>(),
+        vec![
+            std::mem::discriminant(&PgItem::Begin {
+                xid: 0,
+                final_lsn: 0
+            }),
+            std::mem::discriminant(&PgItem::Row {
+                rel_id: 0,
+                op: PgOp::Insert,
+                data: Bytes::new()
+            }),
+            std::mem::discriminant(&PgItem::Row {
+                rel_id: 0,
+                op: PgOp::Update,
+                data: Bytes::new()
+            }),
+            std::mem::discriminant(&PgItem::Row {
+                rel_id: 0,
+                op: PgOp::Delete,
+                data: Bytes::new()
+            }),
+            std::mem::discriminant(&PgItem::Commit {
+                end: 0,
+                cursor: String::new()
+            }),
+        ],
+        "Begin, the three rows, Commit — the transaction's shape, with the description folded away"
+    );
+    let (rows, ops): (Vec<u32>, Vec<PgOp>) = items
+        .iter()
+        .filter_map(|i| match i {
+            PgItem::Row { rel_id, op, .. } => Some((*rel_id, *op)),
+            _ => None,
+        })
+        .unzip();
+    assert_eq!(
+        rows,
+        vec![700; 3],
+        "every row is of the relation its record names"
+    );
+    assert_eq!(
+        ops,
+        vec![PgOp::Insert, PgOp::Update, PgOp::Delete],
+        "the record's tag is the operation, in order"
+    );
+    let begin = items
+        .iter()
+        .find_map(|i| match i {
+            PgItem::Begin { xid, final_lsn } => Some((*xid, *final_lsn)),
+            _ => None,
+        })
+        .expect("the Begin");
+    assert_eq!(
+        begin,
+        (4321, 0x2_132f_e0f8),
+        "the xid and where the changes end, as the server's Begin record had them"
+    );
+    let (end, cursor) = items
+        .iter()
+        .find_map(|i| match i {
+            PgItem::Commit { end, cursor } => Some((*end, cursor.clone())),
+            _ => None,
+        })
+        .expect("the Commit");
+    assert_eq!(end, 0x2_132f_e128, "the position to ack");
+    assert_eq!(
+        cursor,
+        crate::pgsrc::slot::cursor_text(end),
+        "the cursor is the one definition's text for that position, not a rendering of this file's"
+    );
+    assert_eq!(
+        cursor, "2/132FE128",
+        "in the form the metadata table stores"
+    );
+    assert_eq!(
+        open, None,
+        "the closed transaction leaves no open state behind: the store is per transaction"
+    );
+}
+
+#[test]
+fn a_commit_that_arrived_without_its_begin_is_refused_rather_than_rendering_a_cursor() {
+    // The boundaries are the whole basis of "whole transactions": a commit for a transaction this
+    // reader never saw open is a stream whose records were cut, and a cursor built from a zero xid
+    // would be a resume point nobody can check.
+    let mut open = None;
+    let e = PgItem::from_event(Event::Commit { end: 100 }, &mut open)
+        .expect_err("a commit with no Begin is not an item");
+    let why = e.to_string();
+    assert!(why.contains("no Begin before it"), "{why}");
+    assert!(why.contains("#57"), "{why}");
+    assert_eq!(open, None, "refusing leaves the reader's state as it was");
+
+    // And the other half: the state IS carried across rows, so a commit can be checked against the
+    // Begin it closes.
+    let mut open = None;
+    item_of(
+        Event::Begin {
+            xid: 7,
+            final_lsn: 90,
+        },
+        &mut open,
+    );
+    assert_eq!(
+        open,
+        Some(Open {
+            xid: 7,
+            final_lsn: 90
+        })
+    );
+    item_of(Event::Commit { end: 138 }, &mut open);
+    assert_eq!(open, None);
+}
+
+#[test]
+fn a_row_hands_over_the_records_own_bytes_without_copying_or_parsing_them() {
+    // The per-row cost statement of the module doc rests on this: the payload is the same allocation,
+    // and this layer never looks past the tag and the OID.
+    let payload = row_record(b'I', 4242, b"N\x01\x00\x01t\x00\x00\x00\x03abc");
+    let item = item_of(
+        Event::Data {
+            payload: payload.clone(),
+            start: 10,
+            end: 100,
+        },
+        &mut None,
+    )
+    .expect("a row is an item");
+    match item {
+        PgItem::Row { rel_id, op, data } => {
+            assert_eq!(rel_id, 4242);
+            assert_eq!(op, PgOp::Insert);
+            // Same length and the same first byte in memory: a `Bytes` clone refcounts, it does
+            // not copy. A rebuild of the payload would be a different allocation.
+            assert_eq!(data.len(), payload.len());
+            assert_eq!(
+                data.as_ptr(),
+                payload.as_ptr(),
+                "the same allocation, handed over unmoved (the per-row cost the module doc states)"
+            );
+        }
+        other => panic!("a row record became {other:?}"),
+    }
+}
+
+#[test]
+fn a_record_shorter_than_its_tag_and_relation_oid_is_refused() {
+    // A truncated record is a stream that lost bytes, not a row of relation 0.
+    for tag in *b"IUD" {
+        let e = PgItem::from_event(
+            Event::Data {
+                payload: Bytes::from(vec![tag]),
+                start: 0,
+                end: 0,
+            },
+            &mut None,
+        )
+        .expect_err("a one-byte row record is not a row");
+        assert!(e.to_string().contains("shorter than its tag"), "{e}");
+    }
+    let e = PgItem::from_event(
+        Event::Data {
+            payload: Bytes::new(),
+            start: 0,
+            end: 0,
+        },
+        &mut None,
+    )
+    .expect_err("a payload with no tag byte at all is not a record");
+    assert!(e.to_string().contains("no tag byte"), "{e}");
+    // Read on its own, the same answer: it is the reader's only way to know a relation.
+    assert!(rel_id_of(b"I\x00\x00", b'I').is_err());
+    assert_eq!(rel_id_of(b"I\x00\x00\x10\x92", b'I').unwrap(), 4242);
+}
+
+#[test]
+fn a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row() {
+    // None of these is an error and none of them is a change: the engine counts the beat as evidence
+    // the session is alive, rebuilds for the truncate, and ignores what it has no handling for.
+    assert_eq!(
+        item_of(Event::Heartbeat, &mut None),
+        Some(PgItem::Heartbeat),
+        "the idle session's beat is an item, so a stalled source cannot hide behind a full queue"
+    );
+    let truncate = item_of(
+        Event::Data {
+            payload: Bytes::from_static(b"T\x01\x00\x00\x00\x01\x00\x00\x02\xd2"),
+            start: 0,
+            end: 0,
+        },
+        &mut None,
+    );
+    assert_eq!(truncate, Some(PgItem::Truncate));
+    for tag in *b"YOMX" {
+        assert_eq!(
+            item_of(
+                Event::Data {
+                    payload: Bytes::from(vec![tag, 0, 0, 0, 1, 0, 0, 0, 2]),
+                    start: 0,
+                    end: 0,
+                },
+                &mut None
+            ),
+            Some(PgItem::Other),
+            "a record of tag {} is the stream saying something",
+            tag as char
+        );
+    }
+}
+
+#[test]
+fn a_relation_message_is_the_readers_business_and_never_an_item() {
+    // The description is applied to the cache (`RelationMaps`, S2f's, and the live legs that resolve
+    // a real one) and folded away: an item for it would make every consumer know pgoutput's tags.
+    // The body is not read here — this layer reads the tag alone, and `next_item` is what hands the
+    // whole record to the cache — so a tag byte and an OID are all the record a mapping test needs.
+    let mut open = Some(Open {
+        xid: 9,
+        final_lsn: 100,
+    });
+    assert_eq!(
+        item_of(
+            Event::Data {
+                payload: row_record(b'R', 700, b"\x00\x06public\x00\x05items\x00p\x00\x01"),
+                start: 0,
+                end: 0,
+            },
+            &mut open
+        ),
+        None,
+        "a description is not a change"
+    );
+    assert_eq!(
+        open,
+        Some(Open {
+            xid: 9,
+            final_lsn: 100
+        }),
+        "and it leaves the open transaction alone: a description arrives inside one"
+    );
+}

@@ -340,7 +340,7 @@ Gauges:
 | `lazyview_liveness_limit_seconds` | heartbeat age at which `/livez` fails (`LAZYVIEW_LIVENESS_STALL_SECS`, or the boot limit while booting) |
 | `lazyview_binlog_disconnected_seconds` | seconds an instance that streamed before has been without a connected binlog stream (0 while streaming, on standby and before the first connect) |
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
-| `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied |
+| `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied, always in the binlog of the server lazyview reads (after a resume on another server, that server's own file and position) |
 | `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
 | `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kinds are `cascade` — the child rows the in-memory cascade caches keep, summed over every live version of every view, and that sum IS the budget, because the pot is one for the process — and `xa`: the rows the unresolved XA transactions keep, together with the share each whole-view read holds while it reads, one pot for both. The `whole_*` kinds hold no bytes: their rows are the register of why a whole refresh is not a chunked sweep (below). Sizes and rules: [performance](performance.md#memory-what-is-bounded-and-by-what) |
 | `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); the split rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
@@ -634,6 +634,22 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
 * The set is also what lets a reader resume on another server of the same topology: at startup it
   asks the candidate source whether the saved GTID state is covered there and can be waited for
   before it streams (the CI failover lane proves exactly this question on async pairs).
+* Once the set is adopted, the run stands on the new server's binlog. Before it reads or saves
+  anything, it opens one dump anchored on the set: the server starts that dump in the first of its
+  files holding a transaction outside the set, and the dump's opening rotate names the position
+  the run takes as its own (when the set cannot anchor a dump here — a MariaDB `domain-server` pair
+  the set never saw, or no dump could be opened — the cursor stays as saved and the stream answers
+  the refusal as before). One `INFO` line carries the move, with fields `adopted=` and `position=`:
+  `the adopted cursor's file and position belong to the server that wrote it; on this server its
+  set starts the stream at this position, which every position this run saves and reports follows
+  from`. From then on `lazyview_applied_binlog_pos{file}` and the status row's
+  `binlog_file`/`binlog_pos` name the new server's binlog, so a lag or progress alert comparing
+  them with the new server's `SHOW BINARY LOG STATUS` stays correct across a promotion. The row's
+  `server_identity` changes to the new server only together with a position of the new server's
+  own — the identity is written second, never first, so a start between the two reads an adoption
+  again, which the set answers. A restart after the adopted start finds the saved position in the
+  new server's coordinates and resumes by the set again; the run never streams from the old
+  server's file and position.
 * After a fatal error, lazyview exits non-zero. Lost connections are not fatal: the binlog stream
   reconnects with backoff, and the source connection is re-established. That includes a server
   shutting down or restarting (`Server shutdown in progress`) and sessions killed by an admin or a

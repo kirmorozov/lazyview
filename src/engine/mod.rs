@@ -123,6 +123,23 @@ struct Version {
     /// Tables whose definition the plan took from a later catalog read, at a source DDL that
     /// put it in place without a rebuild: (position right after that read, the DDL's position).
     table_heads: HashMap<TableRef, (Position, Position)>,
+    /// The binlog position the table this version runs on dates from: a `DROP TABLE` or
+    /// `TRUNCATE` of the view's name logged before it acted on an earlier table, never on this
+    /// one (see [`Engine::on_view_table_lost`]). A version this run built has the table its build
+    /// created and swapped in after the plan's catalog read, so it is the later of that read's
+    /// head and the build's start ([`table_from_build`]); a version this run resumed holds every
+    /// change before the run's resume position, so it is that position.
+    table_from: Position,
+}
+
+/// [`Version::table_from`] of a version this run built: its build started at `started` and read
+/// the catalog its plan was made from when the binlog ended at `catalog_head` (`None` when that
+/// read has no position), and the table it swaps in is created only after both.
+fn table_from_build(started: &Position, catalog_head: Option<&Position>) -> Position {
+    match catalog_head {
+        Some(h) if h > started => h.clone(),
+        _ => started.clone(),
+    }
 }
 
 struct Lag {

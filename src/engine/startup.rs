@@ -1935,6 +1935,9 @@ impl Engine {
             recent: Lookback::default(),
             catalog_head,
             table_heads: HashMap::new(),
+            // The run's resume position (`boundary` is the start until the stream opens, and only
+            // the start resumes): the run before this one applied every change before it here.
+            table_from: self.boundary.to_position(),
         });
         self.slots[idx].sync_declared_keys();
         // The seed read above enforced the cascade cache's byte budget (R-01, budget PR M4):
