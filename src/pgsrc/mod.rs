@@ -1,7 +1,8 @@
 //! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader, the walsender transport
 //! of PR S2a, the slot lifecycle of PR S2c, the `Relation`-message cache of PR S2f, the stream
-//! that reads them all, of PR S2g, and the connect-time preflight of PR S2e; the fence joins them
-//! in the later PRs of the S-series.
+//! that reads them all, of PR S2g, the connect-time preflight of PR S2e, and the catalog re-check
+//! of PR S3d that notices the DDL the stream never carries; the fence joins them in the later PRs
+//! of the S-series.
 //!
 //! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
 //! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
@@ -9,6 +10,12 @@
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
 pub(crate) mod catalog;
+/// The catalog re-check per flush (PR S3d): the one `pg_catalog.pg_attribute` query that notices a
+/// DDL the stream never carried, what its answer means per table, and what the caller has to drop
+/// because of it. Public, not `pub(crate)`: like [`stream`], it is the surface the gated live leg
+/// drives against a real server (`tests/pgsrc_ddl_check.rs`), which is the only place its statement
+/// can be proven against `pg_catalog`.
+pub mod ddl_check;
 /// What a source table must look like, checked at connect (PR S2e): the five probes, the refusals
 /// that print the DBA's own statement, and the one home of this family's `SourceCaps` answers.
 /// Public, not `pub(crate)`, for the same reason as [`slot`] and [`transport`]: the gated

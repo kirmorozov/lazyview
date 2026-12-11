@@ -2,6 +2,7 @@
 use crate::accumulate::{UnitSet, ViewDirty};
 use crate::analyze::Mode;
 use crate::binlog::{self, Flavor, Item, Position};
+use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::state::OTEL_CORE;
@@ -12,6 +13,7 @@ use crate::lookback::Lookback;
 use crate::meta;
 use crate::metrics::Metrics;
 use crate::otel;
+use crate::pgsrc::ddl_check::Verdict;
 use crate::pgsrc::stream::PgItem;
 use crate::source::{mysql, Reader, SourceItem};
 use anyhow::{anyhow, Result};
@@ -29,6 +31,75 @@ pub(super) fn units_bytes(units: &UnitSet, partial: &[UnitSet]) -> usize {
     let ints = units.ints.len() + partial.iter().map(|p| p.ints.len()).sum::<u64>();
     let keys = units.keys.len() + partial.iter().map(|p| p.keys.len()).sum::<usize>();
     ints as usize * INT_KEY_BYTES + keys * KEY_BYTES
+}
+
+/// What one flush's catalog re-check of a PostgreSQL source asks the engine to do, in the engine's
+/// own vocabulary ([`Engine::ddl_recheck`] is what does it).
+///
+/// Two variants, and the absence of a third is the invariant of this whole family: **a lost slot is
+/// the only rebuild** (PR S3c). A definition that moved re-plans the views that read it; a column or
+/// a table that is gone puts them in their error state. Neither rebuilds, and the test
+/// [`tests::no_rebuild_is_scheduled_for_a_moved_definition`] is what breaks the build if a variant
+/// that could ask for one is ever added here.
+///
+/// The table lists are grouped, not one action per relation, because that is how the engine's DDL
+/// path works: [`Engine::on_tables_changed`] is called with the tables *one* statement touched, and
+/// a re-check that found three tables changed at once is one round of re-planning, not three.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Recheck {
+    /// The definition moved and its rows are still there (a column added, a column's type changed):
+    /// drop the cached layout and re-plan/probe the views that read these tables.
+    Changed(Vec<TableRef>),
+    /// These tables lost a column, or ceased to exist: the views that read them go to their error
+    /// state with `why` ([`crate::pgsrc::ddl_check::Moved::why`]) as their `last_error`.
+    Lost {
+        /// The tables, in the order the verdict reported them.
+        tables: Vec<TableRef>,
+        /// What the re-check found, in the one sentence it is allowed to say about a DDL the stream
+        /// never carried.
+        why: &'static str,
+    },
+}
+
+/// The verdict of one flush, in the engine's vocabulary: what to do, grouped by the kind of change
+/// and by the sentence that explains it.
+///
+/// Pure, and total: an unchanged verdict (every healthy flush) answers the empty list, so the whole
+/// cost of a healthy flush stays what [`crate::pgsrc::ddl_check`] promises — one statement, and no
+/// decision at all beyond finding these two lists empty.
+pub(crate) fn catalog_recheck_actions(verdict: &Verdict) -> Vec<Recheck> {
+    let mut out = Vec::new();
+    if !verdict.changed.is_empty() {
+        // One round for all of them: they were found by the same statement, at the same boundary.
+        out.push(Recheck::Changed(
+            verdict.changed.iter().map(|c| c.table.clone()).collect(),
+        ));
+    }
+    // Grouped by what was found, so a view that lost a column and a view whose whole table is gone
+    // are reported — and read by an operator — as the two different things they are.
+    for c in &verdict.lost {
+        match out
+            .iter_mut()
+            .find(|a| matches!(a, Recheck::Lost { why, .. } if *why == c.moved.why()))
+        {
+            Some(Recheck::Lost { tables, .. }) => tables.push(c.table.clone()),
+            _ => out.push(Recheck::Lost {
+                tables: vec![c.table.clone()],
+                why: c.moved.why(),
+            }),
+        }
+    }
+    out
+}
+
+/// The tables of an action as one list of quoted names, for the log line that says what the
+/// re-check found. Built only when a line is being written.
+fn named(tables: &[TableRef]) -> String {
+    tables
+        .iter()
+        .map(|t| format!("`{}`.`{}`", t.0, t.1))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Estimated memory of a change buffer, from the sizes of its sets (no walk over the keys).
@@ -195,6 +266,24 @@ impl Engine {
         // hands back opens the next read batch (and with telemetry off both lines touch nothing).
         self.otel_batch = None;
         self.otel_links.clear();
+        // PR S3d: a source whose stream carries no DDL is asked, once here, whether the relations
+        // this stream decodes rows of still are what its cached descriptions say they are. The flush
+        // boundary is the right moment: it is the last one before the next batch is applied, and it
+        // arrives on its own (a commit, a timer), so the question costs nothing per event. A
+        // MySQL-family source answers it by itself — its `ALTER TABLE` is an event of the stream, and
+        // `on_tables_changed` is what applies it — so for that family this is one flag test and no
+        // statement at all.
+        //
+        // A re-check that could not run is reported and left for the next flush: the flush's own work
+        // is done, and a catalog read that failed is not a reason to fail a batch whose writes
+        // landed. What it is not is silent: the next flush asks again, and a source that keeps
+        // refusing the question keeps saying so in the log while its slot, and the rows it carries,
+        // stay where they were.
+        if r.is_ok() {
+            if let Err(e) = self.ddl_recheck(reader, &applied).await {
+                warn!("the catalog re-check at the flush boundary could not run: {e:#}");
+            }
+        }
         reader.end_read_batch();
         r
     }
@@ -286,6 +375,101 @@ impl Engine {
                      byte budget; the target is accounted as lagging until it catches up");
             }
         }
+    }
+
+    /// PR S3d's engine half of the PostgreSQL source's DDL detection: the one catalog question of
+    /// the flush, and what its answer costs the views.
+    ///
+    /// The call itself is cheap and the arm of the reader that answers it is one match: what is here
+    /// is the *decision*, which is the reason the re-check exists. A source whose stream carries its
+    /// own DDL is not asked at all — its `QUERY` event reaches [`Engine::on_tables_changed`] and that
+    /// is the whole mechanism, so this function returns on one flag and runs no statement (the
+    /// MySQL-family answer to "has the definition moved" is never a second statement per flush).
+    ///
+    /// What a PostgreSQL source's answer costs, per kind:
+    ///
+    /// - **definition moved, rows still there** (a column added, a column's type changed): the same
+    ///   consequence a `QUERY` event of the binlog has, through the same call — the cached layout
+    ///   goes and the views that read the table re-plan or probe, swapping in place where their reads
+    ///   are unchanged.
+    /// - **a column, or the table, is gone**: the views that read it go to their error state, the one
+    ///   `_lazyview_state` shows an operator, with the DDL class in their `last_error`, and their
+    ///   cached layout goes with them so nothing plans against a column that is not there. The reader
+    ///   keeps answering rows of the old description, on purpose: with any replication lag the
+    ///   transactions committed before the `DROP` are still arriving, and those rows were written with
+    ///   the layout this session was told about (`crate::pgsrc::ddl_check`'s module doc carries the
+    ///   argument). What a dropped table costs after this flush is the error state and nothing else —
+    ///   the re-check reports a gone table once, not once per flush.
+    ///
+    /// Neither path rebuilds, and that is the rule of this whole family, not an accident of this
+    /// function: **a lost slot is the only rebuild** (PR S3c, carrying lv-super's ruling of
+    /// 2026-11-18). A view whose table lost a column the view reads cannot be rebuilt *from that
+    /// table* into anything true, so it stops and says so instead of paying a build for a wrong
+    /// answer; [`crate::metrics::Metrics::full_rebuilds`] does not move here, and
+    /// [`Recheck`] has no variant that could ask for one.
+    ///
+    /// [`Engine::on_tables_changed`]: crate::engine::routes::Engine::on_tables_changed
+    pub(super) async fn ddl_recheck(
+        &mut self,
+        reader: &mut Reader,
+        since: &Position,
+    ) -> Result<()> {
+        if self.caps.ddl_in_stream {
+            return Ok(());
+        }
+        for action in catalog_recheck_actions(&reader.ddl_recheck().await?) {
+            match action {
+                Recheck::Changed(tables) => {
+                    info!(
+                        tables = %named(&tables),
+                        "the catalog re-check found this table's definition changed outside the \
+                         stream: its cached layout is dropped and the views that read it re-plan"
+                    );
+                    // Rows were kept: an `ADD COLUMN` or an `ALTER COLUMN … TYPE` leaves every row
+                    // where it was, which is what lets the view whose reads did not change swap in
+                    // place instead of rebuilding.
+                    self.on_tables_changed(&tables, true, since).await;
+                }
+                Recheck::Lost { tables, why } => {
+                    for t in &tables {
+                        self.catalog.invalidate(t);
+                    }
+                    for i in self.views_reading(&tables) {
+                        let err = anyhow!(
+                            "the catalog re-check found that {why} for a table this view reads \
+                             ({}): what the view reads is no longer there, so the view stops rather \
+                             than be maintained from a source it cannot read, and it is not rebuilt \
+                             from one (issue #57): restore the table, then the view is built again",
+                            named(&tables)
+                        );
+                        self.slot_error(i, &err).await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The views — live, building, or wanted — that read any of `tables`: the same rule
+    /// [`Engine::on_tables_changed`] applies when a DDL arrives in a MySQL stream, read here on its
+    /// own because the re-check's loss path stops at the view's error state and re-plans nothing.
+    fn views_reading(&self, tables: &[TableRef]) -> Vec<usize> {
+        let hit = |x: &TableRef| tables.iter().any(|t| t.0 == x.0 && t.1 == x.1);
+        let reads = |p: &crate::analyze::ViewPlan| {
+            tables
+                .iter()
+                .any(|t| crate::engine::routes::plan_reads_table(p, t))
+        };
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.live.as_ref().is_some_and(|l| reads(&l.plan))
+                    || s.next.as_ref().is_some_and(|n| reads(&n.plan))
+                    || s.wanted.iter().any(hit)
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Holds the binlog reader while [`Self::build_budget_action`] says the builds a view will be
@@ -957,5 +1141,169 @@ pub(super) mod tests {
             64 << 20,
             "the catch-up hold is a quarter of the build hold"
         );
+    }
+
+    // ---- the per-flush catalog re-check of the PostgreSQL source (PR S3d) ------------------------
+    //
+    // The reader's half of the mechanism — the statement, the comparison, what the fingerprints are
+    // after the flush — is [`crate::pgsrc::ddl_check`]'s own tests and the live legs. What is proven
+    // here is the engine's half: what a verdict costs a view, which is the half #57's acceptance is
+    // written against (error state, and no rebuild).
+
+    use crate::pgsrc::ddl_check::{Change, Moved};
+
+    /// One relation's answer, as the re-check reports it.
+    fn moved_change(rel_id: u32, name: &str, moved: Moved) -> Change {
+        Change {
+            rel_id,
+            table: ("public".to_string(), name.to_string()),
+            why: moved.why(),
+            moved,
+        }
+    }
+
+    fn table(name: &str) -> TableRef {
+        ("public".to_string(), name.to_string())
+    }
+
+    /// Acceptance: a dropped column or a dropped table puts the views that read it into their error
+    /// state, and asks for nothing else. The state itself is `slot_error`'s (its own tests cover what
+    /// a row of `_lazyview_state` then says); what matters here is that the re-check's loss verdict
+    /// reaches *that* path and not the re-plan path — a view whose table lost a column the view reads
+    /// has no true answer to re-plan into, and #57's risk 3 is a view that keeps saying it has one.
+    ///
+    /// The reader's own half of this is that it keeps answering rows of the description it was given
+    /// ([`crate::pgsrc::relation::RelationMaps`] is untouched by a verdict, and `crate::pgsrc::ddl_check`
+    /// says why), so the rows this side of the `DROP` still arrive and still decode: the loss reaches
+    /// the view, and does not break the slot's stream for every other view that reads through it.
+    #[test]
+    pub(crate) fn a_dropped_table_goes_to_the_error_state_and_replans_nothing() {
+        let v = Verdict {
+            lost: vec![moved_change(7, "t", Moved::TableGone)],
+            ..Default::default()
+        };
+        assert_eq!(
+            catalog_recheck_actions(&v),
+            vec![Recheck::Lost {
+                tables: vec![table("t")],
+                why: Moved::TableGone.why(),
+            }],
+            "a lost table is the view's error state, with the re-check's sentence for it"
+        );
+        // A dropped column is the same shape: the view loses data, not a layout.
+        let v = Verdict {
+            lost: vec![moved_change(7, "t", Moved::ColumnDropped)],
+            ..Default::default()
+        };
+        assert!(matches!(
+            catalog_recheck_actions(&v).as_slice(),
+            [Recheck::Lost { why, .. }] if *why == Moved::ColumnDropped.why()
+        ));
+    }
+
+    /// A definition that moved, with its rows still there, is the engine's existing DDL consequence
+    /// — the cached layout goes and the views that read the table re-plan/probe, which is what
+    /// `on_tables_changed` does for a `QUERY` event of the binlog. A loss is a different thing and is
+    /// reported as one, even when the same flush found both.
+    #[test]
+    pub(crate) fn a_moved_definition_replans_and_a_loss_errors_and_neither_is_the_other() {
+        let v = Verdict {
+            changed: vec![
+                moved_change(7, "added", Moved::ColumnAdded),
+                moved_change(8, "retyped", Moved::LayoutChanged),
+            ],
+            lost: vec![moved_change(9, "gone", Moved::TableGone)],
+        };
+        let a = catalog_recheck_actions(&v);
+        assert_eq!(
+            a.len(),
+            2,
+            "one action for the re-plan round, one for the loss: {a:?}"
+        );
+        // One round, not one per table: the two changes were found by the same statement at the same
+        // boundary, so the views of both tables re-plan together.
+        assert_eq!(
+            a[0],
+            Recheck::Changed(vec![table("added"), table("retyped")])
+        );
+        assert_eq!(
+            a[1],
+            Recheck::Lost {
+                tables: vec![table("gone")],
+                why: Moved::TableGone.why(),
+            }
+        );
+
+        // And the two kinds of loss stay two sentences: an operator reading `_lazyview_state` tells a
+        // table that is gone from a table that lost a column, and fixes the right thing.
+        let v = Verdict {
+            lost: vec![
+                moved_change(1, "a", Moved::TableGone),
+                moved_change(2, "b", Moved::ColumnDropped),
+                moved_change(3, "c", Moved::TableGone),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            catalog_recheck_actions(&v),
+            vec![
+                Recheck::Lost {
+                    tables: vec![table("a"), table("c")],
+                    why: Moved::TableGone.why(),
+                },
+                Recheck::Lost {
+                    tables: vec![table("b")],
+                    why: Moved::ColumnDropped.why(),
+                },
+            ]
+        );
+    }
+
+    /// Acceptance: no rebuild is scheduled — for a flush that found nothing, and for a flush that
+    /// found every kind of change there is.
+    ///
+    /// The match below is the guard, and it is exhaustive on purpose: the engine's two rebuild
+    /// entries are `schedule_replan_at` (`src/engine/plan.rs`) and `on_view_table_lost`
+    /// (`src/engine/build.rs`), and a third variant of [`Recheck`] that named one would stop
+    /// compiling at this match rather than quietly let the DDL-detection path start paying for
+    /// builds. Nothing here needs a `Metrics`: the two actions below reach neither entry, and
+    /// `full_rebuilds` is moved only where a build starts (`src/engine/build.rs`), which is why the
+    /// acceptance can be read off the action type instead of off a counter that has no way to move
+    /// on this path. The rule the guard protects is the family's, not this file's: **a lost slot is
+    /// the only rebuild** (PR S3c).
+    #[test]
+    pub(crate) fn no_rebuild_is_scheduled_for_a_moved_definition() {
+        let healthy = Verdict::default();
+        assert!(
+            catalog_recheck_actions(&healthy).is_empty(),
+            "a healthy flush asks the engine for something: {healthy:?}"
+        );
+
+        for moved in [
+            Moved::TableGone,
+            Moved::ColumnDropped,
+            Moved::ColumnAdded,
+            Moved::LayoutChanged,
+        ] {
+            let v = Verdict {
+                changed: if moved.is_loss() {
+                    Vec::new()
+                } else {
+                    vec![moved_change(7, "t", moved)]
+                },
+                lost: if moved.is_loss() {
+                    vec![moved_change(7, "t", moved)]
+                } else {
+                    Vec::new()
+                },
+            };
+            for action in catalog_recheck_actions(&v) {
+                match action {
+                    // The two things a re-check may ask for. A variant added here for a rebuild
+                    // fails to compile at this line: that is the invariant.
+                    Recheck::Changed(_) | Recheck::Lost { .. } => {}
+                }
+            }
+        }
     }
 }
