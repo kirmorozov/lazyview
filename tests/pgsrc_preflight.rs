@@ -34,6 +34,20 @@
 //!    `pg_publication_rel`, `pg_class` and `pg_namespace`, placed AHEAD of `pg_catalog`, changes no
 //!    probe's answer, because every probe names `pg_catalog`. The mechanism is reachable — this leg
 //!    used to make a server answer `wal_level = replica` through exactly such a schema;
+//!  * the `None` of every nullable read the five probes make, on the server that can produce it.
+//!    `pg_class.relkind` and `relreplident` come from a `LEFT JOIN`, so the leg reads the identity
+//!    probe's own rows for a planned table the server has no row for: both `None`, while the same
+//!    call answers `r` and `f` for the table that is there (reading either as a plain `String` would
+//!    have panicked the leg — the rule lv-super set on 2026-12-09 after two `tokio_postgres` panics
+//!    in #667, and this is its live case). `rds.logical_replication` is `NULL` on every server that
+//!    is not RDS, which the leg states as a premise of the passing case: the five probes read that
+//!    `NULL` on the way to passing. What a CI source server CANNOT be is the other four `NULL`s —
+//!    `wal_level` and the three headroom numbers are rows `pg_settings` always has — so those are
+//!    stated here and proven in the lib tests (`a_null_answer_is_a_finding_and_never_a_panic`), and
+//!    `preflight` itself never reaches the identity probe's missing table at all: a table `pg_class`
+//!    has no row for is never listed by `pg_publication_tables` either, so case (17) is the refusal
+//!    that comes first, and the probe's own `None` (case 16) is the drop-between-statements case that
+//!    [`preflight::identity_probe`] exists to make readable.
 //!  * `wal_level` is **n.a. live, and here is its reason**: every PostgreSQL service of
 //!    `docker-compose.test.yml` boots `-c wal_level=logical` (`x-pg-common`), which the test asserts
 //!    of the server in front of it so the premise cannot rot quietly, and `wal_level` is a postmaster
@@ -55,8 +69,8 @@ mod common;
 use std::time::Duration;
 
 use common::pg;
-use lazyview::pgsrc::preflight::{self, Planned, Report};
-use tokio_postgres::Client;
+use lazyview::pgsrc::preflight::{self, Planned, Report, TableProbe};
+use tokio_postgres::{Client, Row};
 
 /// The bound on every server round trip this leg makes: slack, not work — each probe is five
 /// queries and each statement of the source's setup is one, once the server answers.
@@ -111,6 +125,12 @@ fn plan_in(schema: &str, tables: &[&str]) -> Vec<Planned> {
         .collect()
 }
 
+/// The quoted `"schema"."table"` the probes key their rows by — the same spelling every refusal
+/// prints. Case (16) matches a probe's row back to its own plan with it.
+fn quoted(schema: &str, table: &str) -> String {
+    format!("\"{schema}\".\"{table}\"")
+}
+
 /// One statement, on the admin session, bounded: the source's setup and its teardown are as much
 /// part of the proof as the probes are, so each is its own round trip and its own failure line.
 async fn exec(admin: &Client, statement: &str) -> Result<(), String> {
@@ -148,7 +168,12 @@ async fn attributes(admin: &Client, role: &str) -> Option<(String, String)> {
         )
         .await
         .expect("pg_roles is readable")
-        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .map(|r| {
+            (
+                column(&r, 0, "pg_roles.rolsuper of this run's REPLICATION role"),
+                column(&r, 1, "pg_roles.rolreplication of that same role"),
+            )
+        })
 }
 
 /// One probe call, exactly as the reader will make it: a session as `role`, its `search_path` when
@@ -162,22 +187,7 @@ async fn probe(
     publication: &str,
     planned: &[Planned],
 ) -> Result<Report, String> {
-    let dsn = dsn_as(base_dsn, role, password);
-    let client = match tokio::time::timeout(SERVER_DEADLINE, pg::connect(&dsn)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return Err(format!("connecting to the source as `{role}`: {e:#}")),
-        Err(_) => {
-            return Err(format!(
-                "connecting to the source as `{role}` took the deadline"
-            ))
-        }
-    };
-    if let Some(schema) = search_path {
-        // `pg_catalog` spelled SECOND: that is what lets `schema` answer an unqualified catalog
-        // name, which is the whole of the wal_level leg.
-        let statement = format!("SET search_path TO {schema}, pg_catalog");
-        exec(&client, &statement).await?;
-    }
+    let client = session(base_dsn, role, password, search_path).await?;
     match tokio::time::timeout(
         SERVER_DEADLINE,
         preflight::preflight(&client, publication, planned),
@@ -190,6 +200,65 @@ async fn probe(
     }
 }
 
+/// The identity probe on its own, on a session as `role`: the seam for the two `pg_class` columns the
+/// statement `LEFT JOIN`s, whose `None` [`preflight`] cannot be made to reach on a server that is
+/// otherwise sound (its `check_publication` refuses a table `pg_class` has no row for first — see
+/// [`preflight::identity_probe`]'s doc, and case (16) for the refusal that does come).
+async fn probe_rows(
+    base_dsn: &str,
+    role: &str,
+    password: &str,
+    planned: &[Planned],
+) -> Result<Vec<TableProbe>, String> {
+    let client = session(base_dsn, role, password, None).await?;
+    match tokio::time::timeout(SERVER_DEADLINE, preflight::identity_probe(&client, planned)).await {
+        Ok(Ok(rows)) => Ok(rows),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(_) => Err("the identity probe did not answer within the deadline".to_string()),
+    }
+}
+
+/// The same server as `role`, with the deadline every round trip of this leg carries.
+async fn session(
+    base_dsn: &str,
+    role: &str,
+    password: &str,
+    search_path: Option<&str>,
+) -> Result<Client, String> {
+    let dsn = dsn_as(base_dsn, role, password);
+    let client = match tokio::time::timeout(SERVER_DEADLINE, pg::connect(&dsn)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return Err(format!("connecting to the source as `{role}`: {e:#}")),
+        Err(_) => {
+            return Err(format!(
+                "connecting to the source as `{role}` took the deadline"
+            ));
+        }
+    };
+    if let Some(schema) = search_path {
+        // `pg_catalog` spelled SECOND: that is what lets `schema` answer an unqualified catalog
+        // name, which is the whole of the wal_level leg.
+        let statement = format!("SET search_path TO {schema}, pg_catalog");
+        exec(&client, &statement).await?;
+    }
+    Ok(client)
+}
+
+/// One column of a row this leg reads for its own record, through `try_get`. The crate's rule for a
+/// source row (lv-super 2026-12-09: an `Err`, never a panic) applies to the leg's own reads too, and
+/// here it is what makes a wrong column answer a line that names the column and quotes what the
+/// server said instead of `tokio_postgres`'s bare `error retrieving column`. A test failing IS this
+/// leg's error path — there is no source to refuse and nothing to continue past — so the `Err` ends
+/// the run with that message.
+fn column<'a, T>(row: &'a Row, index: usize, what: &str) -> T
+where
+    T: tokio_postgres::types::FromSql<'a>,
+{
+    row.try_get(index).unwrap_or_else(|e| {
+        panic!("the leg's read of {what} answered something the leg did not expect: {e}")
+    })
+}
+
 /// What the run found: every case counts, so the record the PR body quotes says what was proven,
 /// and every problem is collected rather than panic-ing at the first one — one red run then names
 /// every case the server disagrees with, instead of one at a time.
@@ -198,6 +267,9 @@ struct Ledger {
     problems: Vec<String>,
     passed: usize,
     refused: usize,
+    /// One nullable column of a probe's own row, read off the server and checked against what the
+    /// statement promises (`rows_checked`).
+    rows_checked: usize,
 }
 
 impl Ledger {
@@ -276,6 +348,19 @@ impl Ledger {
         }
     }
 
+    /// One nullable column of a probe's own row, read off the live server and checked against what
+    /// the statement promises. This is the live half of the rule lv-super set on 2026-12-09: a
+    /// `LEFT JOIN`'s missing row is a value the reader has to expect, and reading it as a non-`Option`
+    /// would have panicked the leg where it should report what the server answered.
+    fn read(&mut self, case: &str, column: &str, got: Option<&str>, promised: Option<&str>) {
+        self.rows_checked += 1;
+        if got != promised {
+            self.problems.push(format!(
+                "{case}: {column} answered {got:?}; the statement promises {promised:?}"
+            ));
+        }
+    }
+
     /// A statement of this run's own setup or teardown: a source the harness could not build is no
     // proof, and an object left on a shared server is a leak worth naming.
     fn setup(&mut self, what: &str, statement: &str, got: Result<(), String>) {
@@ -317,6 +402,9 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
     let pub_dflt = name("pub_dflt", sfx);
     let pub_nothing = name("pub_nothing", sfx);
     let pub_absent = name("pub_absent", sfx);
+    // The planned table the server has no row for at all: nothing of this run creates it, and the two
+    // cases that read it (16, 17) are the probe's `None` and the refusal that reaches it first.
+    let absent = name("absent", sfx);
     let shadow = name("shadow", sfx);
     let other = name("s2", sfx);
     let twin = name("twin", sfx);
@@ -441,21 +529,27 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
     }
 
     // What the server itself says, read on the admin session: the premise of the wal_level half (no
-    // CI source server is `replica`), and the numbers the headroom note is made of.
+    // CI source server is `replica`), the numbers the headroom note is made of, and the answer the
+    // settings probe's fifth column gives here (a server that is not RDS has no such setting, so the
+    // probe reads SQL `NULL` out of it on every pass case — the premise that makes that the NULL path
+    // and not a column the probe never looked at).
     let said = admin
         .query_one(
             "SELECT (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'wal_level'), \
                     (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_replication_slots'), \
                     (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_wal_senders'), \
-                    (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_slot_wal_keep_size')",
+                    (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_slot_wal_keep_size'), \
+                    (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'rds.logical_replication')",
             &[],
         )
         .await
         .expect("pg_settings answers the admin session");
-    let real_wal_level: String = said.get(0);
-    let real_slots: String = said.get(1);
-    let real_senders: String = said.get(2);
-    let real_keep_size: String = said.get(3);
+    let real_wal_level: String = column(&said, 0, "pg_settings' `wal_level`");
+    let real_slots: String = column(&said, 1, "pg_settings' `max_replication_slots`");
+    let real_senders: String = column(&said, 2, "pg_settings' `max_wal_senders`");
+    let real_keep_size: String = column(&said, 3, "pg_settings' `max_slot_wal_keep_size`");
+    let real_rds_switch: Option<String> =
+        column(&said, 4, "pg_settings' `rds.logical_replication`");
     ledger.premise(
         "the wal_level leg's premise",
         real_wal_level == "logical",
@@ -466,10 +560,21 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
              refusal is proven through the probe's own pg_settings read instead of a restart"
         ),
     );
+    ledger.premise(
+        "the nullable settings read's premise",
+        real_rds_switch.is_none(),
+        format!(
+            "this server answers `rds.logical_replication = {real_rds_switch:?}`, not `NULL`, so the \
+             passing case is not the NULL half of the probe's fifth column: that column is what \
+             decides which of the two `wal_level` wordings a refusal prints, and the CI source \
+             servers are not RDS (the RDS wording is pinned by the lib test \
+             `preflight_needs_logical_wal`)"
+        ),
+    );
     let version: String = admin
         .query_one("SELECT pg_catalog.version()", &[])
         .await
-        .map(|r| r.get(0))
+        .map(|r| column(&r, 0, "pg_catalog.version()"))
         .unwrap_or_else(|_| "(unknown)".to_string());
     let rep_attributes = attributes(&admin, &role_rep).await;
     let plain_attributes = attributes(&admin, &role_plain).await;
@@ -801,6 +906,77 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         .await,
     );
 
+    // (16) The identity probe's own rows, for the two `pg_class` columns the statement `LEFT JOIN`s.
+    // The table that is there answers `r` and `f`; the one the server has no row for answers `NULL`
+    // in both, and reading either as a plain `String` would have panicked this leg right here — the
+    // defect lv-super's rule of 2026-12-09 (after two `tokio_postgres` panics in #667) exists for.
+    let rows = probe_rows(
+        &base_dsn,
+        &role_rep,
+        &password,
+        &plan(&[good.as_str(), absent.as_str()]),
+    )
+    .await;
+    match &rows {
+        Ok(rows) => {
+            for (table, kind, ident) in [
+                (good.as_str(), Some("r"), Some("f")),
+                (absent.as_str(), None, None),
+            ] {
+                let want = quoted(SCHEMA, table);
+                match rows.iter().find(|p| p.planned.qualified() == want) {
+                    Some(row) => {
+                        ledger.read(
+                            "the identity probe's rows",
+                            &format!("pg_class.relkind of `{table}`"),
+                            row.relkind.as_deref(),
+                            kind,
+                        );
+                        ledger.read(
+                            "the identity probe's rows",
+                            &format!("pg_class.relreplident of `{table}`"),
+                            row.relreplident.as_deref(),
+                            ident,
+                        );
+                    }
+                    None => ledger.problems.push(format!(
+                        "the identity probe's rows: the plan named `{table}` and the probe answered \
+                         no row for it — the outer side of its LEFT JOIN has to survive a table \
+                         pg_class has no row for, or the caller never hears that it is missing"
+                    )),
+                }
+            }
+        }
+        Err(e) => ledger
+            .problems
+            .push(format!("the identity probe's rows: {e}")),
+    }
+
+    // (17) The same absent table through `preflight` itself, which is what a caller sees: the refusal
+    // that reaches a planned table `pg_class` has no row for is the PUBLICATION's, because
+    // `pg_publication_tables` cannot list a table that is not there either. The ordering is both why
+    // case (16) reads the probe directly and what it means for an operator: a table never created is
+    // refused as not published, and one dropped between two of the five statements is refused as
+    // missing (the lib test `preflight_refuses_a_table_without_full_identity` pins that line).
+    let not_published = format!("does not publish {}", quoted(SCHEMA, &absent));
+    let dba_adds_it = format!(
+        "ALTER PUBLICATION \"{pub_good}\" ADD TABLE {};",
+        quoted(SCHEMA, &absent)
+    );
+    ledger.refusal(
+        "a planned table the server has no row for",
+        &probe(
+            &base_dsn,
+            &role_rep,
+            &password,
+            None,
+            &pub_good,
+            &plan(&[absent.as_str()]),
+        )
+        .await,
+        &[not_published.as_str(), dba_adds_it.as_str()],
+    );
+
     // --- teardown, before the asserts: nothing of this run stays on a shared server --------------
     let mut drops = vec![
         format!("DROP SCHEMA IF EXISTS {shadow} CASCADE"),
@@ -870,12 +1046,35 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
          whole twin passed, the partial one was refused for the table the plan named",
         server.flavor
     );
+    let nullable_rows = rows.as_ref().ok().and_then(|rows| {
+        let (good_want, absent_want) = (quoted(SCHEMA, &good), quoted(SCHEMA, &absent));
+        let there = rows.iter().find(|p| p.planned.qualified() == good_want)?;
+        let gone = rows.iter().find(|p| p.planned.qualified() == absent_want)?;
+        Some((
+            there.relkind.clone(),
+            there.relreplident.clone(),
+            gone.relkind.clone(),
+            gone.relreplident.clone(),
+        ))
+    });
+    let (good_kind, good_ident, absent_kind, absent_ident) =
+        nullable_rows.unwrap_or((None, None, None, None));
     eprintln!(
-        "lvpf {}: {} probes — {} passed, {} refused",
+        "lvpf {}: the identity probe's two nullable pg_class columns, read live — `{good}` answered \
+         relkind={good_kind:?} relreplident={good_ident:?}, and the planned table the server has no \
+         row for (`{absent}`) answered relkind={absent_kind:?} relreplident={absent_ident:?} (the \
+         LEFT JOIN's `None`, which `preflight` itself refuses earlier as not published); \
+         `rds.logical_replication` answered {real_rds_switch:?}, so the passing case is the probe's \
+         NULL read of its fifth column",
+        server.flavor,
+    );
+    eprintln!(
+        "lvpf {}: {} probes — {} passed, {} refused, {} nullable reads checked",
         server.flavor,
         ledger.passed + ledger.refused,
         ledger.passed,
-        ledger.refused
+        ledger.refused,
+        ledger.rows_checked
     );
     assert!(
         ledger.problems.is_empty(),

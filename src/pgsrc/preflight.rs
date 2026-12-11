@@ -29,9 +29,10 @@
 // these probes at connect) — never a module-wide one, which hides a probe nobody calls.
 
 use anyhow::{anyhow, bail, Result};
-use tokio_postgres::GenericClient;
+use tokio_postgres::{GenericClient, Row};
 
 use crate::pgsrc::catalog;
+use crate::pgsrc::row::{flag_at, opt_text_at, text_at};
 use crate::source::SourceCaps;
 use crate::target::postgres::quote_ident;
 
@@ -63,21 +64,28 @@ impl Planned {
     }
 
     /// `"schema"."table"`: the spelling the printed statement carries, quoted by the target's one
-    /// quoting function (source plan §0.2: no second one).
-    pub(crate) fn qualified(&self) -> String {
+    /// quoting function (source plan §0.2: no second one). Public with [`TableProbe`], because that
+    /// is how a caller — the gated live test among them — matches a probe's row back to the table it
+    /// planned: the same spelling its own refusals print, so no second name form exists.
+    pub fn qualified(&self) -> String {
         format!("{}.{}", quote_ident(&self.schema), quote_ident(&self.table))
     }
 }
 
-/// One planned table as the identity probe answered it.
+/// One planned table as the identity probe answered it. Public, with its two columns, for the gated
+/// live test, which reads the `None` of both off a table the server has no row for
+/// ([`identity_probe`]); a caller of [`preflight`] never holds one.
 #[derive(Debug, Clone)]
-pub(crate) struct TableProbe {
+pub struct TableProbe {
     /// The table this row is about, as the caller planned it.
-    pub(crate) planned: Planned,
-    /// `pg_class.relkind`; `None` means nothing answered, so the table is not there.
-    pub(crate) relkind: Option<String>,
-    /// `pg_class.relreplident` (`d`, `n`, `i`, `f`); `None` with no `relkind` is a missing table.
-    pub(crate) relreplident: Option<String>,
+    pub planned: Planned,
+    /// `pg_class.relkind` (cast to `text` by the statement, which is what makes `String` the exact
+    /// Rust type: the column itself is the one-byte `"char"`, `i8` to `tokio_postgres`). `None` means
+    /// nothing answered, so the table is not there.
+    pub relkind: Option<String>,
+    /// `pg_class.relreplident` (`d`, `n`, `i`, `f`), `text`-cast like `relkind`; `None` with no
+    /// `relkind` is a missing table.
+    pub relreplident: Option<String>,
 }
 
 /// What the connected role may do, as `pg_roles` and the role's own membership answered.
@@ -505,7 +513,7 @@ pub async fn preflight<C: GenericClient>(
     let info = read_publication(client, publication).await?;
     let covered = read_covered(client, publication).await?;
     check_publication(publication, info.as_ref(), &covered, planned)?;
-    let probes = read_probes(client, planned).await?;
+    let probes = identity_probe(client, planned).await?;
     check_tables(&probes)?;
     let observed = Observed {
         old_image: old_image_from(&probes),
@@ -548,18 +556,55 @@ async fn read_settings<C: GenericClient>(client: &C) -> Result<ServerSettings> {
         return Ok(ServerSettings::default());
     };
     // Read as text and parsed here: a managed service can print a setting in a shape no cast
-    // agrees with, and a refusal about `wal_level` is worth more than a cast error.
-    let number = |i: usize| -> Option<i64> {
-        row.get::<_, Option<String>>(i)
-            .and_then(|text| text.trim().parse().ok())
-    };
+    // agrees with, and a refusal about `wal_level` is worth more than a cast error. All five columns
+    // are `pg_settings.setting`, a nullable `text`, and each is its own scalar subquery — so the
+    // answer to a name the server does not have is SQL `NULL` and every one of them is read as
+    // `Option<String>`. `rds.logical_replication` is the case that is NULL on every server that is
+    // not RDS, and it decides which of the two `wal_level` wordings the refusal prints.
     Ok(ServerSettings {
-        wal_level: row.get(0),
-        max_slot_wal_keep_size: row.get(1),
-        max_replication_slots: number(2),
-        max_wal_senders: number(3),
-        rds_logical_replication: row.get(4),
+        wal_level: opt_text_at(
+            &row,
+            0,
+            "the settings probe's pg_settings.setting (`wal_level`)",
+        )?,
+        max_slot_wal_keep_size: opt_text_at(
+            &row,
+            1,
+            "the settings probe's pg_settings.setting (`max_slot_wal_keep_size`)",
+        )?,
+        max_replication_slots: headroom(
+            &row,
+            2,
+            "the settings probe's pg_settings.setting (`max_replication_slots`)",
+        )?,
+        max_wal_senders: headroom(
+            &row,
+            3,
+            "the settings probe's pg_settings.setting (`max_wal_senders`)",
+        )?,
+        rds_logical_replication: opt_text_at(
+            &row,
+            4,
+            "the settings probe's pg_settings.setting (`rds.logical_replication`)",
+        )?,
     })
+}
+
+/// One headroom number, read as the text `pg_settings` prints and parsed here. No answer, or one
+/// that is not a number, is `None`: the three of them only decorate the note the docs and the
+/// metrics carry, so a server that prints `max_slot_wal_keep_size` in its own spelling must not
+/// cost the connect an error — `wal_level` is the one setting of the five anything refuses on.
+fn headroom(row: &Row, index: usize, what: &str) -> Result<Option<i64>> {
+    Ok(opt_text_at(row, index, what)?
+        .as_deref()
+        .and_then(parse_headroom))
+}
+
+/// The parse [`headroom`] uses, on its own because it is the half a test can reach without a server:
+/// `-1` (unbounded) and a plain number are the answers a server gives; the rest is a value this
+/// reader does not understand, which is the same `None` as no answer at all.
+fn parse_headroom(printed: &str) -> Option<i64> {
+    printed.trim().parse().ok()
 }
 
 /// The role probe. The membership walk is a recursive `pg_auth_members` join rather than
@@ -584,10 +629,22 @@ async fn read_role<C: GenericClient>(client: &C) -> Result<RoleAccess> {
         // No `pg_roles` row for the current user: no attribute to read, so no privilege.
         return Ok(RoleAccess::default());
     };
+    // The three columns are `COALESCE(bool_or(…), false)` and `EXISTS (…)`: aggregate over zero rows
+    // still answers one row, and the `COALESCE` is exactly what keeps the aggregate's `NULL` from
+    // reaching a `bool` read. A `NULL` here would mean the statement is not the one this reads, so
+    // it comes back as an error rather than as a quiet `false` that would refuse a good source.
     Ok(RoleAccess {
-        superuser: row.get(0),
-        replication: row.get(1),
-        rds_replication: row.get(2),
+        superuser: flag_at(
+            &row,
+            0,
+            "the role probe's COALESCE(bool_or(pg_roles.rolsuper), false)",
+        )?,
+        replication: flag_at(
+            &row,
+            1,
+            "the role probe's COALESCE(bool_or(pg_roles.rolreplication), false)",
+        )?,
+        rds_replication: flag_at(&row, 2, "the role probe's `rds_replication` EXISTS")?,
     })
 }
 
@@ -604,13 +661,20 @@ async fn read_publication<C: GenericClient>(
     let Some(row) = client.query_opt(PUBLICATION_SQL, &[&publication]).await? else {
         return Ok(None);
     };
+    // The six columns are `NOT NULL` in `pg_catalog.pg_publication`: a `pubname` (cast to `text`, so
+    // `String` is exact) and five `bool`s. No `Option` belongs on any of them — a `NULL` in a catalog
+    // column that cannot hold one is the statement answering something else, and that is an error.
     Ok(Some(PublicationInfo {
-        name: row.get(0),
-        publishes_insert: row.get(1),
-        publishes_update: row.get(2),
-        publishes_delete: row.get(3),
-        publishes_truncate: row.get(4),
-        publishes_via_root: row.get(5),
+        name: text_at(&row, 0, "the publication probe's pg_publication.pubname")?,
+        publishes_insert: flag_at(&row, 1, "the publication probe's pg_publication.pubinsert")?,
+        publishes_update: flag_at(&row, 2, "the publication probe's pg_publication.pubupdate")?,
+        publishes_delete: flag_at(&row, 3, "the publication probe's pg_publication.pubdelete")?,
+        publishes_truncate: flag_at(
+            &row,
+            4,
+            "the publication probe's pg_publication.pubtruncate",
+        )?,
+        publishes_via_root: flag_at(&row, 5, "the publication probe's pg_publication.pubviaroot")?,
     }))
 }
 
@@ -645,15 +709,22 @@ async fn read_covered<C: GenericClient>(
     publication: &str,
 ) -> Result<Vec<CoveredTable>> {
     let rows = client.query(COVERED_SQL, &[&publication]).await?;
-    Ok(rows
-        .iter()
-        .map(|r| CoveredTable {
-            schema: r.get(0),
-            table: r.get(1),
-            row_filter: r.get(2),
-            column_list: r.get(3),
+    rows.iter()
+        .map(|r| {
+            // The two names are `pg_publication_tables`' own `name` columns, cast to `text`, and a
+            // published row always has both. The two flags are the expressions the statement spells
+            // out, and they are NOT NULL even through the `LEFT JOIN` that finds no
+            // `pg_publication_rel` entry: `prqual IS NOT NULL` is a `false`, and `false AND …` is a
+            // `false` rather than the `NULL` a bare comparison would answer — which is the whole
+            // meaning of that row (the table is published whole).
+            Ok(CoveredTable {
+                schema: text_at(&r, 0, "the covered-table probe's schemaname")?,
+                table: text_at(&r, 1, "the covered-table probe's tablename")?,
+                row_filter: flag_at(&r, 2, "the covered-table probe's `prqual` test")?,
+                column_list: flag_at(&r, 3, "the covered-table probe's `prattrs` test")?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// The identity probe: one statement for every planned table, so the count of the probes does not
@@ -676,27 +747,45 @@ const PROBES_SQL: &str = "SELECT p.schemaname, p.tablename, c.relkind::pg_catalo
           ON c.relname::pg_catalog.text = p.tablename \
          AND n.nspname::pg_catalog.text = p.schemaname";
 
-async fn read_probes<C: GenericClient>(client: &C, planned: &[Planned]) -> Result<Vec<TableProbe>> {
+/// The identity probe on its own: one statement for every planned table, so the count of the probes
+/// does not grow with the size of the plan.
+///
+/// Public for the gated live test, and for a reason a caller has to see: the `None` half of
+/// [`TableProbe`]'s two columns is NOT reachable through [`preflight`] on a server that is otherwise
+/// sound. A table `pg_class` has no row for is never listed by `pg_publication_tables` either, so
+/// `check_publication` refuses it first, with the publication's own line; the probe meets a missing
+/// table only when it goes away between the two statements (READ COMMITTED gives each of the five
+/// probes its own snapshot, and the DBA's `DROP TABLE` lands between them). The live leg therefore
+/// reads this probe's rows directly for the table that is not there, and what `preflight` proves
+/// live is the refusal that reaches a missing table first.
+pub async fn identity_probe<C: GenericClient>(
+    client: &C,
+    planned: &[Planned],
+) -> Result<Vec<TableProbe>> {
     let schemas: Vec<String> = planned.iter().map(|p| p.schema.clone()).collect();
     let tables: Vec<String> = planned.iter().map(|p| p.table.clone()).collect();
     let rows = client.query(PROBES_SQL, &[&schemas, &tables]).await?;
-    Ok(rows
-        .iter()
+    rows.iter()
         .map(|r| {
-            let schema: String = r.get(0);
-            let table: String = r.get(1);
+            // The two names come back from the probe's own `ROWS FROM` over the plan's two `text[]`
+            // parameters, so they always carry a value (a plan whose table has no name is this
+            // crate's own bug, and an error is what it gets). The identity of the table is the
+            // `LEFT JOIN`'s: `pg_class` answering nothing for it is the missing table the caller has
+            // to hear about, so both columns are read as `Option<String>` and `None` is the finding.
+            let schema = text_at(&r, 0, "the identity probe's `p.schemaname`")?;
+            let table = text_at(&r, 1, "the identity probe's `p.tablename`")?;
             let found = planned
                 .iter()
                 .find(|p| p.schema == schema && p.table == table);
-            TableProbe {
+            Ok(TableProbe {
                 planned: found
                     .cloned()
                     .unwrap_or_else(|| Planned::new(&schema, &table, None, true)),
-                relkind: r.get(2),
-                relreplident: r.get(3),
-            }
+                relkind: opt_text_at(&r, 2, "the identity probe's pg_class.relkind")?,
+                relreplident: opt_text_at(&r, 3, "the identity probe's pg_class.relreplident")?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1099,5 +1188,116 @@ mod tests {
                  two-argument unnest would resolve: {PROBES_SQL}"
             );
         }
+
+        // The two catalog columns the guard named (2026-12-09): `relkind` and `relreplident` are the
+        // one-byte `"char"` type, which `tokio_postgres` maps to `i8` and never to a `String`, so the
+        // statement has to cast them for the `String` these readers ask for to be exact. Drop either
+        // cast and the read answers `Err` rather than panicking (`pgsrc::row`) — this says which cast
+        // that `Err` would be complaining about, and keeps the trap from coming back one column at a
+        // time.
+        assert!(
+            PROBES_SQL.contains("c.relkind::pg_catalog.text")
+                && PROBES_SQL.contains("c.relreplident::pg_catalog.text"),
+            "the identity probe asks a `\"char\"` column for a String: {PROBES_SQL}"
+        );
+    }
+
+    /// The rule lv-super set for this family on 2026-12-09, after two `tokio_postgres` panics in
+    /// #667: no read of a source row may panic. Mechanical, because the property is about every read
+    /// the module has now and will have later: this file's code half names neither `Row::get` nor
+    /// `Row::try_get`, it takes every column through one of the four readers of `pgsrc::row`, which
+    /// hold the crate's only `try_get` and name the column they read in the `Err` they return. The
+    /// counts are the nullability map of the five probes, so a read that changes which helper it uses
+    /// — a `LEFT JOIN`'s column read as a plain `String`, the case this rule exists for — fails here.
+    #[test]
+    fn no_probe_row_read_can_panic() {
+        let source = include_str!("preflight.rs");
+        let code = source
+            .split_once("#[cfg(test)]")
+            .map(|(code, _)| code)
+            .expect("the module's own tests come last");
+        for forbidden in [".get(", "try_get"] {
+            assert!(
+                !code.contains(forbidden),
+                "a probe reads a row through `{forbidden}` instead of through `pgsrc::row`, which is \
+                 where the crate's one `try_get` lives"
+            );
+        }
+
+        // One slice per reader, so the counts say WHICH column of WHICH probe is read how.
+        let used =
+            |reader: &str, helper: &str| crate::pgsrc::row::reads_through(source, reader, helper);
+        // The settings probe: five `pg_settings.setting` columns, each a scalar subquery over a
+        // nullable `text`, so all five answer an `Option` — three directly, two through the headroom
+        // parse (which is itself one `opt_text_at`).
+        assert_eq!(used("read_settings", "opt_text_at"), 3, "SETTINGS_SQL");
+        assert_eq!(used("read_settings", "headroom"), 2, "SETTINGS_SQL");
+        // The role probe: three `bool`s the statement's `COALESCE` and `EXISTS` keep non-null.
+        assert_eq!(used("read_role", "flag_at"), 3, "ROLE_SQL");
+        // The publication probe: one `text` name and five catalog `bool`s, none of them nullable.
+        assert_eq!(used("read_publication", "text_at"), 1, "PUBLICATION_SQL");
+        assert_eq!(used("read_publication", "flag_at"), 5, "PUBLICATION_SQL");
+        // The covered-table probe: two names, and two flags the `LEFT JOIN` cannot null — the
+        // reader's note says why.
+        assert_eq!(used("read_covered", "text_at"), 2, "COVERED_SQL");
+        assert_eq!(used("read_covered", "flag_at"), 2, "COVERED_SQL");
+        // The identity probe: the plan's own two names always carry a value, and the two `pg_class`
+        // columns a `LEFT JOIN` can leave `NULL` are the pair the rule is named for.
+        assert_eq!(used("identity_probe", "text_at"), 2, "PROBES_SQL");
+        assert_eq!(used("identity_probe", "opt_text_at"), 2, "PROBES_SQL");
+    }
+
+    /// What each nullable read of the five probes means when the server answers `NULL` — the half
+    /// the CI source servers cannot be made to answer for three of them (the live leg states which,
+    /// and why), and the half that decides whether a misread source is refused or crashes.
+    #[test]
+    fn a_null_answer_is_a_finding_and_never_a_panic() {
+        // `pg_settings` answering no row for `wal_level`: refused as an unset setting, in the words of
+        // the platform that is not RDS (whose `rds.logical_replication` answered `NULL` too).
+        let error = check_wal_level(&ServerSettings::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("(unset)"), "{error}");
+        assert!(error.contains("postgresql.conf"), "{error}");
+        assert!(!error.contains("rds.logical_replication"), "{error}");
+
+        // A headroom number that is missing, or is a size in the server's own spelling, or is too big
+        // for the number this note carries, is `None` and costs nothing: only `wal_level` refuses.
+        for printed in ["", "   ", "unbounded", "1GB", "-1MB", "9223372036854775808"] {
+            assert_eq!(parse_headroom(printed), None, "{printed:?}");
+        }
+        for (printed, want) in [("-1", -1), ("10", 10), ("  64 ", 64)] {
+            assert_eq!(parse_headroom(printed), Some(want), "{printed:?}");
+        }
+
+        // The identity probe's two `None`s: a table `pg_class` has no row for is refused as MISSING —
+        // whether its sibling column answered or not, so a table that is not there is never reported
+        // as one with the wrong identity.
+        let gone = TableProbe {
+            planned: planned("items", true),
+            relkind: None,
+            relreplident: None,
+        };
+        let error = check_tables(&[gone.clone()]).unwrap_err().to_string();
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(!error.contains("REPLICA IDENTITY"), "{error}");
+        let half = TableProbe {
+            relreplident: Some("f".into()),
+            ..gone.clone()
+        };
+        let error = check_tables(&[half.clone()]).unwrap_err().to_string();
+        assert!(error.contains("does not exist"), "{error}");
+        // A table with no `relkind` and the identity of a good one is where `old_image_from`'s own
+        // reading of `relreplident` alone would answer `old_image = true` for a table that is not
+        // there: `preflight` calls `check_tables` BEFORE it, and that order is the guard. Pinned on
+        // both halves so the order cannot be swapped while both tests stay green.
+        assert!(
+            !old_image_from(&[gone]),
+            "a table with no identity is no old image"
+        );
+        assert!(
+            old_image_from(&[half]),
+            "the refusal of the missing table is what keeps this `true` out of a Report"
+        );
     }
 }

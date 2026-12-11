@@ -20,6 +20,7 @@ use anyhow::{anyhow, bail, Result};
 use tokio_postgres::GenericClient;
 
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo};
+use crate::pgsrc::row::{flag_at, opt_int8_at, opt_text_at, text_at};
 use crate::source::mysql::keys_from;
 use crate::source::SourceCaps;
 
@@ -32,28 +33,31 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
     schema: &str,
     name: &str,
 ) -> Result<TableInfo> {
-    // `pg_class`/`pg_namespace`: the table must exist, and what it is decides the refusal.
-    let relkind: Option<String> = client
+    // `pg_class`/`pg_namespace`: the table must exist, and what it is decides the refusal. The cast
+    // to `text` is what makes `String` the exact Rust type for `relkind` (the column itself is the
+    // one-byte `"char"`, which `tokio_postgres` maps to `i8`), and it is read as an `Option` because
+    // two answers mean the same nothing here: no row at all, and a `pg_class` row whose kind the
+    // server did not print. Anything else is an `Err`, never a panic, and what each answer means is
+    // [`plain_table_or_refusal`]'s — the same shape rule `preflight::table_refusals` holds for the
+    // probes, so the loader's refusals have a test that needs no server.
+    let relkind = match client
         .query_opt(
             "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname::text = $1 AND c.relname::text = $2",
             &[&schema, &name],
         )
         .await?
-        .map(|r| r.get(0));
-    let Some(kind) = relkind else {
-        bail!("table `{schema}.{name}` does not exist on the PostgreSQL source");
+    {
+        Some(r) => opt_text_at(&r, 0, "the loader's pg_class.relkind existence read")?,
+        None => None,
     };
+    let kind = plain_table_or_refusal(schema, name, relkind.as_deref())?;
     // A view is refused as a source table, with the message naming `REPLICA IDENTITY` (the
-    // statement the base tables actually need, D2 #6: never degrade silently).
+    // statement the base tables actually need, D2 #6: never degrade silently). Only this refusal
+    // needs the server: `relkind` says `v` for a view the catalog has, and `pg_views` is what catches
+    // the one it does not.
     if kind == "v" || is_view(client, schema, name).await? {
         return Err(view_refusal(schema, name));
-    }
-    if kind != "r" {
-        bail!(
-            "`{schema}.{name}` (relkind `{kind}`) is not a plain table: a logical replication \
-             slot streams rows of plain tables only"
-        );
     }
     let columns = columns_from_pg_rows(read_attributes(client, schema, name).await?);
     let (pk, unique_keys) = load_keys(client, schema, name, &columns).await?;
@@ -68,6 +72,30 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
         is_view: false,
         view_bases: Vec::new(),
     })
+}
+
+/// The loader's shape rule, one pure decision over the `relkind` its existence read returned:
+/// `None` (no `pg_class` row, or the row with no kind) is the missing table, and any kind but a
+/// plain table or a view is refused by name. `v` is allowed through because the caller still asks
+/// `pg_views` — the refusal a view gets is [`view_refusal`]'s, the one that prints the `REPLICA
+/// IDENTITY` the base tables need, and the live read catches a view `relkind` did not name.
+/// `preflight::table_refusals` is the same rule for the probes; this is why a wrong shape is a
+/// refusal the tests can reach without a server, never a panic.
+pub(crate) fn plain_table_or_refusal<'a>(
+    schema: &str,
+    name: &str,
+    relkind: Option<&'a str>,
+) -> Result<&'a str> {
+    let Some(kind) = relkind else {
+        bail!("table `{schema}.{name}` does not exist on the PostgreSQL source");
+    };
+    if kind != "r" && kind != "v" {
+        bail!(
+            "`{schema}.{name}` (relkind `{kind}`) is not a plain table: a logical replication \
+             slot streams rows of plain tables only"
+        );
+    }
+    Ok(kind)
 }
 
 /// The refusal of a view: no WAL of its own, so never a source table (the test pins that the
@@ -132,10 +160,25 @@ async fn read_attributes<C: GenericClient>(
     name: &str,
 ) -> Result<Vec<AttributeRow>> {
     let rows = client.query(COLUMNS_SQL, &[&schema, &name]).await?;
-    Ok(rows
-        .iter()
-        .map(|r| attribute_row(r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
-        .collect())
+    rows.iter()
+        .map(|r| {
+            // Five of the six columns always carry a value: `attname` (`name`), the `format_type`
+            // text, the `attnotnull` bool, and the two one-byte `"char"` columns cast to `text` —
+            // without the cast `String` is the wrong Rust type for them (`"char"` is `i8`). The
+            // sixth is the generated column's expression, which the statement answers `NULL` for
+            // every column that is not generated, and the `LEFT JOIN pg_attrdef` answers `NULL` for
+            // a generated column whose default was dropped: an `Option` is its exact read.
+            let expr = opt_text_at(&r, 5, "pg_get_expr of a STORED generated column")?;
+            Ok(attribute_row(
+                &text_at(&r, 0, "pg_attribute.attname of a column")?,
+                &text_at(&r, 1, "the format_type text of a column")?,
+                flag_at(&r, 2, "pg_attribute.attnotnull")?,
+                &text_at(&r, 3, "pg_attribute.attidentity, cast to text")?,
+                &text_at(&r, 4, "pg_attribute.attgenerated, cast to text")?,
+                expr.as_deref(),
+            ))
+        })
+        .collect()
 }
 
 /// Assemble the columns from the `pg_attribute` rows. `attidentity` is read with them because
@@ -238,6 +281,36 @@ const KEYS_SQL: &str = "SELECT CASE WHEN i.indisprimary THEN 'PRIMARY' ELSE ic.r
    WHERE n.nspname::text = $1 AND tc.relname::text = $2 \
    ORDER BY 1, k.ord";
 
+/// One captured `KEYS_SQL` row, exactly as the reader takes it from `pg_index`: (the index name, or
+/// `PRIMARY` for the primary key; the `WITH ORDINALITY` position of the part; the column name the
+/// `pg_attribute` join found; `NO`/`YES` for NOT NULL). Both `Option`s are a `LEFT JOIN` of the
+/// statement, and [`key_parts`] says what each one means.
+pub(crate) type KeyPartRow = (String, Option<i64>, Option<String>, String);
+
+/// What the four columns of a [`KeyPartRow`] become for `keys_from`, in its own row shape. A part the
+/// `LEFT JOIN LATERAL … WITH ORDINALITY` gave no position to is dropped rather than read as one: an
+/// `indkey` vector with no elements answers no position at all, and a key part with no position is
+/// not part of any key — that `NULL` read as an `i64` is a panic on the path a `Relation` message
+/// takes. A part with no column name keeps its `None` and is `keys_from`'s business, as it was
+/// before: the functional part of an expression index, and the `pg_attribute` join's `NULL` for a
+/// column dropped since the index was built, drop the unique index they belong to and are refused on
+/// a primary key.
+pub(crate) fn key_parts(
+    rows: &[KeyPartRow],
+) -> Vec<(String, u64, Option<String>, Option<u64>, String)> {
+    rows.iter()
+        .filter_map(|(index, ord, column, not_null)| {
+            Some((
+                index.clone(),
+                (*ord)? as u64,
+                column.clone(),
+                None,
+                not_null.clone(),
+            ))
+        })
+        .collect()
+}
+
 async fn load_keys<C: GenericClient>(
     client: &C,
     schema: &str,
@@ -245,19 +318,18 @@ async fn load_keys<C: GenericClient>(
     columns: &[Column],
 ) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
     let rows = client.query(KEYS_SQL, &[&schema, &name]).await?;
-    let key_rows: Vec<(String, u64, Option<String>, Option<u64>, String)> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.get(0),
-                r.get::<_, i64>(1) as u64,
-                r.get(2),
-                None,
-                r.get(3),
-            )
-        })
-        .collect();
-    keys_from(name, &key_rows, columns)
+    // Four reads, each naming the column the statement spelled; both `Option`s are the statement's
+    // two `LEFT JOIN`s and belong to [`key_parts`], which is the half a test can reach.
+    let mut read: Vec<KeyPartRow> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        read.push((
+            text_at(&r, 0, "the index name, or `PRIMARY` for the primary key")?,
+            opt_int8_at(&r, 1, "the ORDINALITY over pg_index.indkey of a key part")?,
+            opt_text_at(&r, 2, "pg_attribute.attname of a key part")?,
+            text_at(&r, 3, "the `NO`/`YES` for pg_attribute.attnotnull")?,
+        ));
+    }
+    keys_from(name, &key_parts(&read), columns)
 }
 
 /// One captured `pg_constraint` row for `contype = 'f'`: (constraint name, child column,
@@ -307,20 +379,23 @@ async fn load_foreign_keys<C: GenericClient>(
     columns: &[Column],
 ) -> Result<Vec<ForeignKey>> {
     let rows = client.query(FK_SQL, &[&schema, &name]).await?;
+    // All seven columns carry a value: the statement reaches the parent table, its schema and both
+    // columns through `JOIN`s that drop the row rather than null-fill it, and the two one-byte
+    // `"char"` action codes are cast to `text` (the cast is what makes `String` the exact Rust type).
     let fk_rows: Vec<FkRow> = rows
         .iter()
         .map(|r| {
-            fk_row(
-                r.get(0),
-                r.get(1),
-                r.get(2),
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-            )
+            Ok(fk_row(
+                &text_at(&r, 0, "pg_constraint.conname of a foreign key")?,
+                &text_at(&r, 1, "the child pg_attribute.attname of a foreign key")?,
+                &text_at(&r, 2, "the parent's pg_namespace.nspname")?,
+                &text_at(&r, 3, "the parent's pg_class.relname")?,
+                &text_at(&r, 4, "the parent's pg_attribute.attname")?,
+                &text_at(&r, 5, "pg_constraint.confdeltype, cast to text")?,
+                &text_at(&r, 6, "pg_constraint.confupdtype, cast to text")?,
+            ))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     foreign_keys_from_rows(name, &fk_rows, columns)
 }
 
