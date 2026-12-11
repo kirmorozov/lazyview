@@ -1315,7 +1315,9 @@ pub(crate) fn normalize(p: &crate::source::Position) -> crate::source::Position 
 /// `("file:pos", None)`. Splitting on `[g=` before touching `:` is what lets the set keep its own
 /// colons (`uuid:1-5`) without confusing the `file:pos` split that follows. The set is handed back
 /// verbatim (it is opaque to the generic side); the flavor's own parser is what reads it later.
-fn split_gtid(text: &str) -> (&str, Option<&str>) {
+/// The container is shared, the payload is the flavor's: PostgreSQL reaches the same split for
+/// the identity its cursor carries (`postgres::cursor::parse`).
+pub(crate) fn split_gtid(text: &str) -> (&str, Option<&str>) {
     if let Some(body) = text.strip_suffix(']') {
         if let Some(i) = body.find("[g=") {
             return (&body[..i], Some(&body[i + 3..]));

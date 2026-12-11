@@ -128,11 +128,23 @@ pub(super) async fn wait_for_read_position(
             Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
         };
     }
-    let r = match flavor {
-        Flavor::MySql => mysql::gtid_wait_timeout(conn, target, ceil_s).await,
-        Flavor::Percona => source::percona::gtid_wait(conn, target, ceil_s).await,
-        Flavor::MariaDb => source::maria::gtid_wait(conn, target, ceil_s).await,
-    };
+    let r =
+        match flavor {
+            Flavor::MySql => mysql::gtid_wait_timeout(conn, target, ceil_s).await,
+            Flavor::Percona => source::percona::gtid_wait(conn, target, ceil_s).await,
+            Flavor::MariaDb => source::maria::gtid_wait(conn, target, ceil_s).await,
+            // A PostgreSQL read endpoint has no GTID set to wait on: its fence is the fail-closed
+            // `pg_last_wal_replay_lsn() >= needed_lsn` on the read connection (read-endpoint plan
+            // PR G, ha plan §4), which no MySQL wait can stand in for. Nothing reaches this arm —
+            // `Reader::arm_of` refuses the family and the read-endpoint wiring is the same PR that
+            // would give it this fence — so the honest answer is the refusal, never an `Ok` that
+            // lets the batch read stale.
+            Flavor::Postgres => return Err(lag_error(endpoint, target, bound_ms).context(
+                "PostgreSQL read endpoints are not supported yet (read-endpoint plan PR G): the \
+                 fence for this flavor is pg_last_wal_replay_lsn() >= needed_lsn, never a MySQL \
+                 GTID wait",
+            )),
+        };
     match r {
         Ok(Some(Some(0))) => Ok(()),
         Ok(Some(Some(n))) => Err(lag_error(endpoint, target, bound_ms).context(format!(
