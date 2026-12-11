@@ -241,8 +241,8 @@ const GUC_SQL: &str = "SELECT name, setting FROM pg_catalog.pg_settings WHERE na
 /// The platform probe. `aurora_version()` exists only on Aurora (AWS docs: it is *the*
 /// Aurora tell, where `version()` and `server_version` render plain `PostgreSQL 16.6`), and it
 /// is probed through `pg_proc` rather than called, so a self-managed server answers `false`
-/// instead of raising — a diagnostic must not poison its own session (and the commit/rollback
-/// counters the live `readiness_writes_nothing` leg reads).
+/// instead of raising — a diagnostic must not poison its own session, whose every statement the
+/// live leg runs under `default_transaction_read_only = on` (tests/pgsrc_ha.rs).
 const AURORA_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE proname = 'aurora_version')";
 /// The §5 identity read. Restricted to superuser / `pg_read_all_stats` / `pg_monitor`, so its
@@ -254,16 +254,16 @@ const PUBLICATION_SQL: &str =
     "SELECT COUNT(*) FROM pg_catalog.pg_publication_tables WHERE pubname::text = $1";
 
 /// The fixed statements [`readiness`] issues, all reads; the slots read is built per major by
-/// [`slots_sql`]. [`read_statement_count`] is their total, which the live leg asserts against
-/// `pg_stat_database`: each one reaches the server as the driver's prepare round trip and its
-/// execution, one implicit transaction apiece, so the committed count the server books is twice this
-/// number and the rolled-back count must not move at all.
+/// [`slots_sql`]. [`read_statement_count`] is their total: what one verdict costs a primary in
+/// statements, which an operator reading their own `log_statement` output can count, and which the
+/// `readiness_writes_nothing` lib test pins so that adding a read is a decision rather than a slip.
 const READONLY_STATEMENTS: &[&str] = &[GUC_SQL, AURORA_SQL, IDENTITY_SQL, PUBLICATION_SQL];
 
 /// How many statements one [`readiness`] call executes: the fixed reads plus the one slots
-/// query. The live leg asserts the server's commit counter moved by exactly this many reads (two
-/// round trips each) with nothing rolled back, which is the runtime twin
-/// of the `readiness_writes_nothing` lib test.
+/// query. The count is the module's own claim about itself — the runtime proof that none of them
+/// writes is the live leg's, which runs every verdict on a session the server keeps read-only and
+/// refuses a write on (tests/pgsrc_ha.rs), while `readiness_writes_nothing` pins the text of each
+/// read and this number.
 pub const fn read_statement_count() -> usize {
     READONLY_STATEMENTS.len() + 1
 }
@@ -1197,8 +1197,10 @@ mod tests {
     /// wire is a read — every fixed statement and every per-major column list starts with
     /// `SELECT` and carries no write keyword, and no printed fix ever names a write through the
     /// `pg_replication_slots` view (it is a view; the fold in slot.rs states it, and the same
-    /// lie is not allowed to be reborn in the verdict text). The runtime twin of this test is
-    /// the live leg's `pg_stat_database` commit/rollback counter.
+    /// lie is not allowed to be reborn in the verdict text). This is the text check; the live leg
+    /// is the runtime one, and it does not count anything either: every verdict runs on a session
+    /// the server keeps read-only and refuses a write on, so a write `readiness` ever grew would
+    /// fail the call itself (tests/pgsrc_ha.rs's `read_only_proof`).
     #[test]
     fn readiness_writes_nothing() {
         let write_keywords = [
@@ -1238,7 +1240,9 @@ mod tests {
         assert_eq!(
             read_statement_count(),
             5,
-            "the live leg asserts this against the server"
+            "one verdict is five reads on the primary; growing that is a decision about what \
+             lazyview asks a source server, not a slip (the live leg's proof that none of them \
+             writes is that every verdict answers on a session the server keeps read-only)"
         );
 
         // And the printed fixes stay honest about the view (every degraded shape's fixes, the

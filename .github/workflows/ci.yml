@@ -4260,12 +4260,17 @@ jobs:
       # read-only session of its own it reads a slot the fixture made WITHOUT the flag as degraded,
       # and the recreate statement printed in that verdict's fixes is cut out of the text and
       # executed verbatim: the printed fix must be a real statement, because the test runs it, and the
-      # same server then reads `failover: ready`. The read-only rule is checked twice — the session
-      # carries default_transaction_read_only = on from its startup packet, so the server itself
-      # refuses any write the module might grow and the verdict still answers, and pg_stat_database
-      # must show exactly ha::read_statement_count() reads (the driver's prepare and execute round
-      # trips apiece) committed on the leg's own database with zero rolled back, waited for as the
-      # exact number rather than observed for a window. The live shapes the fixtures can only imitate:
+      # same server then reads `failover: ready`. The read-only rule is the server's, and the leg
+      # checks that it holds rather than assuming it: every verdict's session carries
+      # default_transaction_read_only = on from its startup packet, reports both read-only GUCs as on,
+      # and is refused an INSERT into the leg's own table — the operator's writable session is accepted
+      # for the same INSERT, so the refusal is the session and not the table — while the verdict
+      # answers anyway. No pg_stat_database counting and no settle windows: a committed-transaction
+      # count depends on session setup, on the major and on the statistics timer, so a leg that
+      # asserts one has to be calibrated against a measurement (2026-12-11 ruling, after a first pass
+      # pinned those counts and a probe found a session's establishment is charged differently by
+      # shape); the leg waits only for conditions whose value it knows, such as the GUC its own fixture
+      # just wrote. The live shapes the fixtures can only imitate:
       # the primary renders synced false even beside a real physical slot (docs 17 §52.19, recorded
       # never gated), the physical row's null columns are read with try_get, with the slot-sync GUC
       # empty the printed fix carries the whole §2 pair, the standby's half included, and the printed

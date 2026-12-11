@@ -128,19 +128,18 @@ pub async fn connect(dsn: &str) -> Result<Client> {
     connect_with(cfg, &parsed, policy, rootcert.as_deref()).await
 }
 
-/// A session on `dsn` that a counting leg can attribute to itself: it carries `app` as its
-/// `application_name`, so the leg can watch it leave through `pg_stat_activity` — the event that
-/// publishes its statistics — and `read_only` decides whether the server keeps every transaction
-/// of it read-only.
+/// A session on `dsn` that says who it is and, with `read_only`, one that the **server** — not the
+/// caller — keeps every transaction of read-only.
 ///
-/// Both settings travel in the **startup packet**, not in `SET` statements, and that is the whole
-/// reason this is not [`connect`] plus a `batch_execute`: a statement at session start is booked in
-/// `pg_stat_database` like any other, and a leg that predicts the commit count of the database it
-/// owns has to know every transaction in it. Set this way, a session that only connects and leaves
-/// costs 0 transactions — the number `tests/pgsrc_ha.rs` asserts rather than assumes. And
-/// `default_transaction_read_only` from the startup packet is in force before the session's first
-/// statement and cannot be reset by anything that runs in between, so the server, not the test
-/// file, is what refuses a write the code under test ever grows.
+/// Both settings travel in the startup packet, not in `SET` statements, for two reasons. A statement
+/// at session start is a transaction like any other, and one that fails there leaves the leg holding
+/// a half-built session it did not ask for; and `default_transaction_read_only` carried this way is
+/// in force before the session's first statement and cannot be reset by anything that runs in
+/// between, so a write the code under test ever grows is refused by the server rather than noticed
+/// by the test file. `application_name` identifies the session in `pg_stat_activity` and in the
+/// server's log, which is how a leg that dies on a server the whole suite shares is traced to its
+/// own objects. `tests/pgsrc_ha.rs` checks both settings from the server side (`read_only_proof`)
+/// before it trusts a verdict on the session.
 pub async fn connect_named(dsn: &str, app: &str, read_only: bool) -> Result<Client> {
     let (parsed, policy, rootcert) = lazyview::target::postgres::parse_target_dsn(dsn)?;
     let mut cfg = parsed
