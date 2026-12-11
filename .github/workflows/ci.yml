@@ -2178,9 +2178,9 @@ jobs:
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           # Empty: the default mode. The harness passes it to every engine a test starts.
           LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
-          # The four matrix values the script body below reads, passed in as env entries so the
-          # run: line holds no interpolation at all: GitHub parses a run: block that contains one as
-          # a single expression with a length cap (the note above the step's name, and the header of
+          # The four matrix values the step's script reads, passed in as env entries so the run: line
+          # holds no interpolation at all: GitHub parses a run: block that contains one as a single
+          # expression with a length cap (the note above the run: line, and the header of
           # scripts/ci-shard-d.sh). Actions exports these to it as an ordinary step env.
           LV_MATRIX_RUN: ${{ matrix.run }}
           LV_MATRIX_GROUP: ${{ matrix.group }}
@@ -2309,11 +2309,12 @@ jobs:
         # every byte of it (comments included), and refuses the FILE at 21 000 -- no job of the run
         # starts, and the only symptom was a 422 "Exceeded max expression length" from
         # ci-selected-label.yml (#689 the way #482 found it; that step's own comment said so). This
-        # block had reached 18 406 of them. The commands, the filters and the per-flavor proofs are
-        # that script's, unchanged; the only rewrite is the four matrix values it used to read inline,
-        # which are the LV_MATRIX_* env entries below it. The script's `# ci-run-block:` marker is how
-        # scripts/ci-cells.sh (which binaries this step runs) and scripts/named-flakes-check.sh (which
-        # test names it asserts on) keep reading this step's scope from that file.
+        # block had reached 18 406 of those characters, with 10 interpolations. The commands, the
+        # filters and the per-flavor proofs are that script's, unchanged; the only rewrite is the four
+        # matrix values it used to read inline, which arrive as this step's LV_MATRIX_* env entries. The
+        # script's `# ci-run-block:` marker is how scripts/ci-cells.sh (which binaries this step runs)
+        # and scripts/named-flakes-check.sh (which test names it asserts on) keep reading this step's
+        # scope from that file.
         run: scripts/ci-shard-d.sh
       # Its own step, one flavor at a time: a live GTID dump connection pins the binlogs of a
       # MariaDB server, so that server must hold no other engine while the scenario purges. The
