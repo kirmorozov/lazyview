@@ -54,12 +54,34 @@ use common::pg;
 use common::wait_until;
 use lazyview::pgsrc::ha::{self, Platform, Verdict};
 use std::time::Duration;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::Client;
 
 /// The bound every wait in this file puts on the server, through the shared 50 ms helper. It is not
 /// expected to be used: `pg_reload_conf()` answers in milliseconds on an idle server. The bound is
 /// there so a server that never answers fails the leg instead of hanging it.
 const BOUND: Duration = Duration::from_secs(30);
+
+/// What the server said, in the words the leg reports. `tokio_postgres::Error`'s own `Display` is a
+/// kind label (`db error`) and keeps the server's message in the error's source, and in a leg whose
+/// asserts ARE the evidence, "db error" is not evidence: the SQLSTATE is the server's contract and
+/// the message is its prose, so both go, plus detail and hint when it bothers to send them.
+fn said(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(d) => {
+            let extra = [d.detail(), d.hint()]
+                .into_iter()
+                .flatten()
+                .map(|s| format!(" — {s}"))
+                .collect::<String>();
+            format!("{} {}: {}{extra}", e, d.code().code(), d.message())
+        }
+        None => match std::error::Error::source(e) {
+            Some(src) => format!("{e}: {src}"),
+            None => e.to_string(),
+        },
+    }
+}
 
 /// Waits, bounded, until the running postmaster reports `name` = `want`. `ALTER SYSTEM` only writes
 /// `postgresql.auto.conf` and `pg_reload_conf()` only posts SIGHUP, so the value the verdict reads
@@ -91,7 +113,7 @@ async fn runs(client: &Client, stmts: &[String]) -> Option<String> {
     let mut first = None;
     for stmt in stmts {
         if let Err(e) = client.batch_execute(stmt).await {
-            first = first.or_else(|| Some(format!("{stmt}: {e}")));
+            first = first.or_else(|| Some(format!("{stmt}: {}", said(&e))));
         }
     }
     first
@@ -118,7 +140,7 @@ async fn read_only_proof(session: &Client, table: &str) {
         let got: String = session
             .query_one(&format!("SHOW {guc}"), &[])
             .await
-            .unwrap_or_else(|e| panic!("the session cannot report {guc}: {e}"))
+            .unwrap_or_else(|e| panic!("the session cannot report {guc}: {}", said(&e)))
             .get(0);
         assert_eq!(
             got, "on",
@@ -128,17 +150,31 @@ async fn read_only_proof(session: &Client, table: &str) {
     let stmt =
         format!("INSERT INTO {table}(id, v) VALUES (1, 'a write the module must never attempt')");
     // The refusal has to be the read-only rule rather than a typo or a permission, or the leg would
-    // pass for the wrong reason: PostgreSQL says `cannot execute INSERT in a read-only transaction`.
+    // pass for the wrong reason. `25006 read_only_sql_transaction` is what PostgreSQL raises for
+    // `cannot execute INSERT in a read-only transaction`; the code is asserted rather than the
+    // sentence, because the code is the server's contract and the sentence is its prose. A syntax
+    // error, a missing table or a missing grant would refuse the write just as loudly, and the leg
+    // would go on believing it had proven something it had not.
     let err = match session.batch_execute(&stmt).await {
         Ok(()) => panic!(
             "the verdict's session accepted a write, so the verdict below proves nothing: {stmt}"
         ),
-        Err(e) => e.to_string(),
+        Err(e) => e,
     };
-    assert!(
-        err.contains("read-only"),
-        "the write was refused, but not by the read-only rule (so the leg's guarantee is \
-         something else, and the verdict's success proves less than it seems): {err}\n{stmt}"
+    let db = err.as_db_error().unwrap_or_else(|| {
+        panic!(
+            "the write was refused by something other than the server, so the leg's guarantee is \
+             unproven: {}: {stmt}",
+            said(&err)
+        )
+    });
+    assert_eq!(
+        db.code(),
+        &SqlState::READ_ONLY_SQL_TRANSACTION,
+        "the write was refused, but not by the read-only rule ({} {}), so the leg's guarantee is \
+         something else and the verdict's success proves less than it seems: {stmt}",
+        db.code().code(),
+        db.message(),
     );
 }
 
@@ -290,7 +326,10 @@ async fn pgsrc_ha_readiness_prints_the_real_statement() {
         panic!("the operator could not drop the slot: {err}");
     }
     op.batch_execute(stmt).await.unwrap_or_else(|e| {
-        panic!("the printed recreate fix is not a real statement: {e}\n{stmt}")
+        panic!(
+            "the printed recreate fix is not a real statement: {}\n{stmt}",
+            said(&e)
+        )
     });
     let v2 = verdict(
         &db.dsn,
@@ -359,7 +398,10 @@ async fn pgsrc_ha_readiness_prints_the_real_statement() {
     );
     let stmt = format!("{head} FOR TABLE {table}");
     op.batch_execute(&stmt).await.unwrap_or_else(|e| {
-        panic!("the printed CREATE PUBLICATION is not a real statement: {e}\n{stmt}")
+        panic!(
+            "the printed CREATE PUBLICATION is not a real statement: {}\n{stmt}",
+            said(&e)
+        )
     });
     let stored: i64 = op
         .query_one(
