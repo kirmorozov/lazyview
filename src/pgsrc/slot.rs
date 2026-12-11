@@ -265,9 +265,7 @@ impl KeepSize {
     /// Strictly `>`: a gap exactly at the bound is what the server still keeps, so it is not worth
     /// a line. Equal measurements repeat nothing, and a bound of `None` never crosses.
     pub(crate) fn note(&mut self, gap_bytes: u64) -> Option<Crossing> {
-        let Some(limit) = self.bytes else {
-            return None;
-        };
+        let limit = self.bytes?;
         let over = gap_bytes > limit;
         (over != self.over).then(|| {
             self.over = over;
