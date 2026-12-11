@@ -3902,7 +3902,7 @@ pub(super) mod tests {
             "the two views that read `items`, in slot order: the third reads only `kinds`, the \
              frozen one is not maintained, the fourth has no live version"
         );
-        for (i, want) in [(0usize, true), (1, false), (2, true), (3, false)] {
+        for (i, want) in [(0usize, true), (1, false), (2, true)] {
             let l = slots[i].live.as_ref().expect("the test's live version");
             assert_eq!(l.dirty.all, want, "slot {i}'s whole-view ask");
             assert!(
@@ -3910,6 +3910,10 @@ pub(super) mod tests {
                 "slot {i} was handed a rebuild: a TRUNCATE is a refresh (S3e's ruling)"
             );
         }
+        assert!(
+            slots[3].live.is_none(),
+            "the version being built has no live state to dirty"
+        );
     }
 
     /// A relation the stream cannot name — pgoutput describes a relation with its first row change

@@ -97,8 +97,11 @@ pub struct CoreConfig {
     /// mapped cascade keeps the child rows in the cache at all; `true` is PostgreSQL, whose logical
     /// stream does. With it the consumer compiles no [`crate::access::Via::Map`] cascade and no map
     /// child ([`Consumer::add`]), so nothing reads [`Sink::cache`] either — the machinery that
-    /// stands in for a source that does not log the cascade is simply not built. Set once at startup
-    /// ([`Core::set_cascades_logged`], before any target is added), never per event.
+    /// stands in for a source that does not log the cascade is simply not built. What it stops
+    /// watching is only a table whose whole role in the plan was being that map's parent: every
+    /// table an occurrence reads stays watched, because on such a source their logged rows are the
+    /// view's own changes. Set once at startup ([`Core::set_cascades_logged`], before any target is
+    /// added), never per event.
     pub cascades_logged: bool,
 }
 

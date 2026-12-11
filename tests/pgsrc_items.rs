@@ -573,7 +573,6 @@ async fn pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it(
     );
 }
 
-///
 /// The same stream through the **generic** surface (PR S2g, part 3): what the engine matches on.
 ///
 /// The leg above reads `PgReader` directly. This one opens the stream as `Reader::connect_postgres`
