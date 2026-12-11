@@ -55,16 +55,30 @@ async fn nondeterministic_names_are_volatile_on_the_server() {
             server.flavor
         );
         let mut found = Vec::new();
+        let mut volatile = false;
         for r in &rows {
             let name = r[0].as_deref().unwrap_or_default().to_string();
             let vol = r[1].as_deref().unwrap_or_default().to_string();
             found.push(name.clone());
-            assert_eq!(
-                vol, "v",
-                "{}: {name} is listed nondeterministic but provolatile={vol:?}",
+            // Never `immutable`: an immutable built-in's value is fixed by its arguments, so a plan
+            // could fold it and a view keyed on it WOULD be reproducible — listing one here is a
+            // wrong refusal. The set is VOLATILE (random, nextval, the times that change even within
+            // a statement) plus STABLE (now, current_timestamp: fixed within a transaction but new
+            // every statement) — both are non-foldable across a refresh, which is the analyzer's
+            // question. `provolatile` is a `"char"`, so it reads back as the one letter here.
+            assert_ne!(
+                vol, "i",
+                "{}: {name} is listed nondeterministic but is immutable (provolatile='i')",
                 server.flavor
             );
+            volatile |= vol == "v";
         }
+        // The proof must not be vacuous on stability: at least one listed member is truly volatile.
+        assert!(
+            volatile,
+            "{}: no nondeterministic built-in was volatile (all stable: the leg checked nothing)",
+            server.flavor
+        );
         for core in ["now", "random", "nextval"] {
             assert!(
                 found.iter().any(|f| f == core),
@@ -75,11 +89,13 @@ async fn nondeterministic_names_are_volatile_on_the_server() {
     }
 }
 
-/// Every `pg_catalog` built-in among `NULL_STRICT` is `proisstrict` (returns `NULL` on a `NULL`
-/// argument), and the built-ins the table deliberately leaves out — `concat`, `greatest`, `least`,
-/// which this server folds a `NULL` argument away from rather than `NULL`ing — are NOT strict. That
-/// negative half is the family difference the table encodes (MySQL's `CONCAT` is strict): proving it
-/// on the server is what makes the smaller PostgreSQL list trustworthy.
+/// Every `pg_catalog` built-in among `NULL_STRICT` is `proisstrict` on EVERY overload (`bool_and`:
+/// the analyzer decides by NAME, so a single non-strict overload would make the name's null-strict
+/// assumption wrong), and the built-ins the table deliberately leaves out — `concat`, `concat_ws`,
+/// which this server folds a `NULL` argument away from rather than `NULL`ing — are NOT strictly so.
+/// That negative half is the family difference the table encodes (MySQL's `CONCAT` is strict): proving
+/// it on the server is what makes the smaller PostgreSQL list trustworthy. `proisstrict` is a
+/// `boolean`, so it reads back as `true`/`false` (unlike `provolatile`'s one-byte `"char"`).
 #[tokio::test]
 async fn null_strict_names_are_strict_on_the_server() {
     let Some(servers) = servers("pgsrc::fn_vocab::null_strict_names_are_strict_on_the_server")
@@ -89,7 +105,7 @@ async fn null_strict_names_are_strict_on_the_server() {
     for server in &servers {
         let db = Db::new(server, "fnv_strict").await.unwrap();
         let sql = format!(
-            "SELECT p.proname::text, bool_or(p.proisstrict)::text \
+            "SELECT p.proname::text, bool_and(p.proisstrict)::text \
              FROM pg_catalog.pg_proc p \
              JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
              WHERE n.nspname = 'pg_catalog' AND p.proname IN ({}) \
@@ -98,11 +114,11 @@ async fn null_strict_names_are_strict_on_the_server() {
         );
         let rows = db.rows(&sql).await.unwrap();
         // The negative half before teardown, on the same connection.
-        let nonstrict_sql = "SELECT p.proname::text, bool_or(p.proisstrict)::text \
+        let nonstrict_sql = "SELECT p.proname::text, bool_and(p.proisstrict)::text \
                              FROM pg_catalog.pg_proc p \
                              JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
                              WHERE n.nspname = 'pg_catalog' \
-                               AND p.proname IN ('concat','greatest','least') \
+                               AND p.proname IN ('concat','concat_ws') \
                              GROUP BY p.proname";
         let nonstrict = db.rows(nonstrict_sql).await.unwrap();
         db.cleanup().await;
@@ -113,8 +129,8 @@ async fn null_strict_names_are_strict_on_the_server() {
             let strict = r[1].as_deref().unwrap_or_default().to_string();
             found.insert(name.clone());
             assert_eq!(
-                strict, "t",
-                "{}: {name} is listed NULL_STRICT but no overload is proisstrict",
+                strict, "true",
+                "{}: {name} is listed NULL_STRICT but not every overload is proisstrict",
                 server.flavor
             );
         }
@@ -128,21 +144,22 @@ async fn null_strict_names_are_strict_on_the_server() {
                 server.flavor
             );
         }
-        // concat / greatest / least exist and are NOT strict — the family difference the table encodes.
+        // concat / concat_ws exist and are NOT strictly null-propagating — the family difference the
+        // table encodes (MySQL's CONCAT is). A function with a non-strict overload fails `bool_and`.
         let mut saw = 0;
         for r in &nonstrict {
             let name = r[0].as_deref().unwrap_or_default().to_string();
             let strict = r[1].as_deref().unwrap_or_default().to_string();
             assert_eq!(
-                strict, "f",
-                "{}: {name} must NOT be strict (the table excludes it on purpose)",
+                strict, "false",
+                "{}: {name} must NOT be listed strict (the table excludes it on purpose)",
                 server.flavor
             );
             saw += 1;
         }
         assert!(
-            saw >= 3,
-            "{}: concat/greatest/least not all found to check non-strictness",
+            saw >= 2,
+            "{}: concat/concat_ws not both found to check non-strictness",
             server.flavor
         );
     }

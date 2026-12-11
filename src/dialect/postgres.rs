@@ -110,9 +110,14 @@ pub(crate) fn fold_name(name: String, quoted: bool) -> String {
 
 /// Builtins whose value can differ between two evaluations of the same row, so a view ordered or
 /// keyed on one is not reproducible: the times, `random`, a sequence's `nextval`, the `uuid_generate_v*`
-/// family. A `volatile` function in `pg_catalog` is nondeterministic; the live leg asserts each
-/// member it can find carries `provolatile = 'v'`. (`current_timestamp` and its SQL-standard kin are
-/// listed for the parser's sake; this server reads them through `now`, which is the volatile one.)
+/// family. The sound invariant is "never `immutable`": a function whose value is fixed by its
+/// arguments is safe to fold into a plan, so listing one here would be a wrong refusal — while both
+/// VOLATILE (`random`, `nextval`, `clock_timestamp`: can change even within a statement) and STABLE
+/// (`now`, `current_timestamp`: fixed within a transaction but new every statement) are non-foldable
+/// across a refresh. The live leg asserts each `pg_catalog` member it can find is `provolatile != 'i'`
+/// and that at least one is volatile. (`current_timestamp` and its SQL-standard kin are listed for the
+/// parser's sake; where they are not `pg_proc` rows the leg skips them, and the plan reads them
+/// through `now`.)
 pub(crate) const NONDETERMINISTIC: &[&str] = &[
     "NOW",
     "CLOCK_TIMESTAMP",
@@ -141,14 +146,16 @@ pub(crate) const NONDETERMINISTIC: &[&str] = &[
     "PG_SLEEP_UNTIL",
 ];
 
-/// Builtins that are NULL whenever one of their arguments is NULL (this server marks them
+/// Builtins that are NULL whenever one of their arguments is NULL (this server marks EVERY overload
 /// `proisstrict`). Any function not listed is taken as able to return a value for NULL arguments, so
 /// an expression over the NULL side of a LEFT JOIN keeps its guard and the join keeps its
 /// NULL-extended rows — the safe direction, and the reason a family that has fewer strict builtins
-/// lists fewer. The list is this family's own, not MySQL's: `CONCAT` is absent because `||` and
-/// `concat()` on this server fold a NULL argument away rather than NULL the whole value (where MySQL's
-/// `CONCAT` NULLs), and `GREATEST`/`LEAST`/`COALESCE`/`NULLIF` are absent because each answers from
-/// its non-NULL arguments. The live leg asserts every member it can find is `proisstrict`.
+/// lists fewer. The list is this family's own, not MySQL's: `CONCAT`/`CONCAT_WS` are absent because
+/// this server folds a NULL argument away rather than NULL the whole value (where MySQL's `CONCAT`
+/// NULLs), `GREATEST`/`LEAST`/`COALESCE`/`NULLIF` because each answers from its non-NULL arguments,
+/// and `QUOTE_NULLABLE` (and the all-defaulted `MAKE_*` builders) because they are built to accept a
+/// NULL argument rather than NULL out. "Every overload" is the rule the live leg checks (`bool_and`):
+/// the analyzer decides by NAME, so one non-strict overload would make the name's assumption wrong.
 pub(crate) const NULL_STRICT: &[&str] = &[
     // arithmetic
     "ABS",
@@ -199,18 +206,13 @@ pub(crate) const NULL_STRICT: &[&str] = &[
     "OVERLAY",
     "QUOTE_IDENT",
     "QUOTE_LITERAL",
-    "QUOTE_NULLABLE",
     "TO_CHAR",
-    // date and time
+    // date and time (every overload strict; the all-defaulted MAKE_* builders are excluded above)
     "DATE_TRUNC",
     "AGE",
     "JUSTIFY_DAYS",
     "JUSTIFY_HOURS",
     "JUSTIFY_INTERVAL",
-    "MAKE_DATE",
-    "MAKE_TIME",
-    "MAKE_TIMESTAMP",
-    "MAKE_INTERVAL",
 ];
 
 /// The builtins whose value is text whatever their arguments are, including this family's ordered
