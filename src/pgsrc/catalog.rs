@@ -520,8 +520,9 @@ mod live {
     /// materialized view and a sequence for the relkind arms, a parent/child pair for the FK
     /// probe — one cascading single-column FK, one cascading composite FK, one NO ACTION FK
     /// (the loader drops it) — and the keys fixtures: `key_src` with a PRIMARY, one usable
-    /// composite UNIQUE (both columns NOT NULL) and two the loader must drop (a UNIQUE on a
-    /// nullable column, a UNIQUE on an expression), and `key_any` with no key at all.
+    /// composite UNIQUE (both columns NOT NULL), a nullable UNIQUE the loader must drop and a
+    /// constraint-less UNIQUE INDEX the `pg_constraint` join must never admit, and `key_any`
+    /// with no key at all.
     fn ddl(schema: &str) -> Vec<String> {
         let s = quote(schema);
         vec![
@@ -544,11 +545,14 @@ mod live {
                        pb integer, \
                        plain integer REFERENCES {s}.fk_parent (id), \
                        CONSTRAINT fk_comp FOREIGN KEY (pa, pb) REFERENCES {s}.fk_parent (a, b) ON DELETE CASCADE)"),
-            // The keys fixtures. `key_src_nu` and `key_src_expr` reach `keys_from` as rows too
-            // (KEYS_SQL joins pg_constraint on contype IN ('p','u')) and must be DROPPED there,
-            // not errored: a nullable unique column admits several NULL rows, an expression part
-            // has no column name. The ALTERs are separate statements: CREATE TABLE takes a
-            // column list, an expression UNIQUE needs the index grammar of ALTER TABLE.
+            // The keys fixtures. `key_src_nu` reaches `keys_from` as a row too (KEYS_SQL joins
+            // pg_constraint on contype IN ('p','u')) and must be DROPPED there, not errored: a
+            // nullable unique column admits several NULL rows. `key_src_expr` is its counter-
+            // piece: a UNIQUE INDEX carries no pg_constraint row at all, so the join must keep
+            // it OUT of the answer (the shape the KEYS_SQL comment documents: unique, but no
+            // key). The column-list ALTERs are separate statements because the expression index
+            // needs CREATE UNIQUE INDEX, which CREATE/ALTER TABLE constraint syntax does not
+            // accept (a live server answers it with a syntax error).
             format!("CREATE TABLE {s}.key_src ( \
                        id integer PRIMARY KEY, \
                        u1 integer NOT NULL, \
@@ -556,7 +560,7 @@ mod live {
                        nullable_u integer)"),
             format!("ALTER TABLE {s}.key_src ADD CONSTRAINT key_src_u12 UNIQUE (u1, u2)"),
             format!("ALTER TABLE {s}.key_src ADD CONSTRAINT key_src_nu UNIQUE (nullable_u)"),
-            format!("ALTER TABLE {s}.key_src ADD CONSTRAINT key_src_expr UNIQUE ((u1 + u2))"),
+            format!("CREATE UNIQUE INDEX key_src_expr ON {s}.key_src ((u1 + u2))"),
             format!("CREATE TABLE {s}.key_any (x integer)"),
         ]
     }
@@ -783,30 +787,28 @@ mod live {
             let s = db.schema.clone();
             let client = &db.client;
             // KEYS_SQL, statement by statement: one table with the PRIMARY only, one with the
-            // PRIMARY plus three UNIQUE constraints (one usable, two the loader must drop), and
-            // one with no key at all — the empty answer, which must be no rows, not an error.
+            // PRIMARY plus one usable UNIQUE, one nullable UNIQUE (the loader must drop it) and
+            // one UNIQUE INDEX without a constraint (the join must never let it in), and one
+            // with no key at all — the empty answer, which must be no rows, not an error.
             let attrs = read_attributes(client, &s, "attr_src").await.unwrap();
-            let attr_keys =
-                load_keys(client, &s, "attr_src", &columns_from_pg_rows(attrs))
-                    .await
-                    .unwrap();
+            let attr_keys = load_keys(client, &s, "attr_src", &columns_from_pg_rows(attrs))
+                .await
+                .unwrap();
             let attrs = read_attributes(client, &s, "fk_parent").await.unwrap();
-            let parent_keys =
-                load_keys(client, &s, "fk_parent", &columns_from_pg_rows(attrs))
-                    .await
-                    .unwrap();
+            let parent_keys = load_keys(client, &s, "fk_parent", &columns_from_pg_rows(attrs))
+                .await
+                .unwrap();
             let attrs = read_attributes(client, &s, "key_src").await.unwrap();
             let src_cols = columns_from_pg_rows(attrs);
             let src_keys = load_keys(client, &s, "key_src", &src_cols).await.unwrap();
             let attrs = read_attributes(client, &s, "key_any").await.unwrap();
-            let any_keys =
-                load_keys(client, &s, "key_any", &columns_from_pg_rows(attrs))
-                    .await
-                    .unwrap();
-            // The fixture check that keeps the drop-assertions below honest: all three UNIQUE
-            // constraints must really exist on the server, or a missing one would make the
-            // `unique_keys == [[u1, u2]]` answer pass vacuously (the `rows` helper reads with
-            // try_get, the same rule as every read in this module).
+            let any_keys = load_keys(client, &s, "key_any", &columns_from_pg_rows(attrs))
+                .await
+                .unwrap();
+            // The fixture checks that keep the drop-assertions below honest: both UNIQUE
+            // constraints and the constraint-less UNIQUE index must really exist on the server,
+            // or a missing one would make the `unique_keys == [[u1, u2]]` answer pass vacuously
+            // (the `rows` helper reads with try_get, the same rule as every read in this module).
             let ucons = db
                 .rows(&format!(
                     "SELECT con.conname::text FROM pg_constraint con \
@@ -818,10 +820,27 @@ mod live {
                 ))
                 .await
                 .unwrap();
+            let uidx = db
+                .rows(&format!(
+                    "SELECT c.relname::text FROM pg_index i \
+                       JOIN pg_class c ON c.oid = i.indexrelid \
+                       JOIN pg_class t ON t.oid = i.indrelid \
+                       JOIN pg_namespace n ON n.oid = t.relnamespace \
+                      WHERE n.nspname::text = '{s}' AND t.relname::text = 'key_src' \
+                        AND i.indisunique AND NOT i.indisprimary \
+                        AND c.relname = 'key_src_expr' \
+                      ORDER BY 1"
+                ))
+                .await
+                .unwrap();
             db.cleanup().await;
             let f = &server.flavor;
             // `attr_src`: the PRIMARY over `id` (column 0), nothing else.
-            assert_eq!(attr_keys.0, vec![0], "{f}: attr_src PRIMARY is the id column");
+            assert_eq!(
+                attr_keys.0,
+                vec![0],
+                "{f}: attr_src PRIMARY is the id column"
+            );
             assert!(
                 attr_keys.1.is_empty(),
                 "{f}: attr_src has no UNIQUE key, got {:?}",
@@ -829,22 +848,40 @@ mod live {
             );
             // `fk_parent`: its UNIQUE(a, b) is over NULLABLE columns — `keys_from` drops it (a
             // nullable unique column admits several NULL rows), so only the PRIMARY survives.
-            assert_eq!(parent_keys.0, vec![0], "{f}: fk_parent PRIMARY is the id column");
+            assert_eq!(
+                parent_keys.0,
+                vec![0],
+                "{f}: fk_parent PRIMARY is the id column"
+            );
             assert!(
                 parent_keys.1.is_empty(),
                 "{f}: a nullable UNIQUE is not a key, got {:?}",
                 parent_keys.1
             );
-            // `key_src`: the three constraints really exist (the fixture check), and exactly
-            // the one usable key arrives: (u1, u2), ordinals 1 and 2 in attnum order. The
-            // nullable single-column UNIQUE and the expression UNIQUE are dropped, not errored
+            // `key_src`: the fixture really has both UNIQUE constraints and the UNIQUE index
+            // (the checks above), and exactly the one usable key arrives: (u1, u2), ordinals 1
+            // and 2 in attnum order. The nullable single-column UNIQUE is dropped, not errored
             // (only an unusable PRIMARY is the loud bail — that arm cannot happen live, a
-            // PRIMARY column is implicitly NOT NULL).
-            let ucons: Vec<&str> = ucons.iter().map(|r| r[0].as_deref().unwrap_or_default()).collect();
+            // PRIMARY column is implicitly NOT NULL); the UNIQUE index never even reaches the
+            // loader, because the `pg_constraint` join of KEYS_SQL keeps out indexes that are
+            // not the index of a PRIMARY or UNIQUE constraint.
+            let ucons: Vec<&str> = ucons
+                .iter()
+                .map(|r| r[0].as_deref().unwrap_or_default())
+                .collect();
             assert_eq!(
                 ucons,
-                ["key_src_expr", "key_src_nu", "key_src_u12"],
-                "{f}: the fixture must really have all three UNIQUE constraints"
+                ["key_src_nu", "key_src_u12"],
+                "{f}: the fixture must really have both UNIQUE constraints"
+            );
+            let uidx: Vec<&str> = uidx
+                .iter()
+                .map(|r| r[0].as_deref().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                uidx,
+                ["key_src_expr"],
+                "{f}: the fixture must really have the constraint-less UNIQUE index"
             );
             assert_eq!(src_keys.0, vec![0], "{f}: key_src PRIMARY is the id column");
             assert_eq!(
@@ -899,13 +936,22 @@ mod live {
             );
             // The shape (two cascades, the NO ACTION FK dropped) is the FK leg's deep
             // assertion; here the point is that the full loader REACHES and returns them.
-            assert_eq!(child.cascades.len(), 2, "{f}: both cascading FKs arrive, got {:?}", child.cascades);
+            assert_eq!(
+                child.cascades.len(),
+                2,
+                "{f}: both cascading FKs arrive, got {:?}",
+                child.cascades
+            );
             assert_eq!(
                 child.cascades[0].parent,
                 (s.clone(), "fk_parent".to_string()),
                 "{f}: both FKs point at fk_parent"
             );
-            assert_eq!(src.pk, vec![0], "{f}: key_src PRIMARY through the full loader");
+            assert_eq!(
+                src.pk,
+                vec![0],
+                "{f}: key_src PRIMARY through the full loader"
+            );
             assert_eq!(
                 src.unique_keys,
                 vec![vec![1, 2]],
