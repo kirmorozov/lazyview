@@ -18,7 +18,10 @@
 //! The owner's no-new-writes rule (2026-11-15) makes this absolute: every fix — the
 //! `ALTER_REPLICATION_SLOT … (FAILOVER true)` of [`super::slot::failover_fix`], the
 //! `ALTER SYSTEM` pair for slot sync, the `CREATE PUBLICATION`, the parameter-group gate — is
-//! returned as text for the operator to run. *Why not the control store:* there is nothing to
+//! returned as text for the operator to run. Run it must be able to: a publication name the
+//! operator chose is free-form PostgreSQL, so it reaches that text as a quoted identifier
+//! ([`quoted`]); the slot names need no such care because [`check_slot_name`] has already refused
+//! every name an unquoted identifier could not be. *Why not the control store:* there is nothing to
 //! store; this is a query, and the rows it reads are the server's own. The test
 //! `readiness_writes_nothing` pins that every statement this module builds is a `SELECT`; the
 //! live case runs the printed recreate fix and flips its own verdict, so "names the real
@@ -660,8 +663,9 @@ pub fn judge(facts: &Facts, slot: &str, publication: &str, major: u32) -> Readin
             "publication `{publication}` does not exist or publishes no table"
         ));
         fixes.push(format!(
-            "CREATE PUBLICATION {publication} FOR TABLE … — lazyview streams only the tables \
-             the publication publishes"
+            "CREATE PUBLICATION {} FOR TABLE … — lazyview streams only the tables the \
+             publication publishes",
+            quoted(publication)
         ));
     }
     if facts.system_identifier_error.is_some() {
@@ -751,6 +755,20 @@ fn wal_status_checks(
                 .to_string(),
         );
     }
+}
+
+/// A name as it has to appear in a statement an operator copy-pastes: a quoted PostgreSQL
+/// identifier, an embedded `"` doubled (the server's own rule for a quoted identifier, docs 4.1.3).
+/// The reads of this module bind every name as a parameter, so they are safe whatever the name
+/// holds; a *printed* fix is a different thing — an operator runs it, and an unquoted
+/// `Lv Items "Pub"` is not the publication the operator configured (a syntax error at best, and at
+/// worse it parses and names something else, or takes the rest of the line with it). The slot name
+/// needs no such helper because [`check_slot_name`] refuses, at the entry of [`readiness`], every
+/// name an unquoted identifier could not be; a publication name is free-form by design (`CREATE
+/// PUBLICATION "Any Name"` is legal PostgreSQL), so the printing quotes rather than refusing. One
+/// call per printed fix, per verdict, next to the `format!` that already allocated.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The named create statement the operator (or the managed console's DBA) runs — the same SQL
@@ -1242,6 +1260,41 @@ mod tests {
             assert!(
                 !fixes.contains("UPDATE pg_replication_slots"),
                 "the view cannot be written: {fixes}"
+            );
+        }
+    }
+
+    /// The `CREATE PUBLICATION` fix is the one printed statement whose name the operator chose, so
+    /// the name has to survive the trip through the text: quoted the way the server reads an
+    /// identifier, an embedded `"` doubled. The names in every other fix of this verdict are the
+    /// slot's, and those [`readiness`] guards with [`check_slot_name`] precisely because they are
+    /// printed unquoted; a publication name is free-form PostgreSQL, so here the printing quotes
+    /// instead of refusing. The head of the fix is asserted as a whole rather than searched in,
+    /// because the bug this pins is a name sitting *outside* the quotes: unquoted, a space is a
+    /// syntax error and a `"` ends the identifier and lets the rest of the line go where it likes.
+    /// The live leg (`tests/pgsrc_ha.rs`) runs what this prints.
+    #[test]
+    fn the_printed_create_publication_quotes_its_name() {
+        for name in [
+            "lv_items_pub",
+            "Lv Items Pub",
+            "lv\"quote",
+            "x\"; DROP TABLE items; --",
+        ] {
+            let mut f = ready_facts();
+            f.publication_tables = 0;
+            let r = judge(&f, SLOT, name, 18);
+            assert_eq!(r.verdict, Verdict::Degraded, "{name} is not there");
+            let fix = r
+                .fixes
+                .iter()
+                .find(|x| x.starts_with("CREATE PUBLICATION "))
+                .expect("the missing publication prints its own create");
+            let want = format!("CREATE PUBLICATION \"{}\"", name.replace('"', "\"\""));
+            assert_eq!(
+                fix.split(" FOR TABLE ").next().unwrap(),
+                want,
+                "`{name}` did not come back as one quoted identifier"
             );
         }
     }
