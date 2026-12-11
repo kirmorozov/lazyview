@@ -1,7 +1,7 @@
 //! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader, the walsender transport
-//! of PR S2a, the slot lifecycle of PR S2c, the `Relation`-message cache of PR S2f and the stream
-//! that reads them all, of PR S2g; the preflight and the fence join them in the later PRs of the
-//! S-series.
+//! of PR S2a, the slot lifecycle of PR S2c, the `Relation`-message cache of PR S2f, the stream
+//! that reads them all, of PR S2g, and the xid visibility fence of PR S3a; the preflight joins
+//! them in the later PRs of the S-series.
 //!
 //! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
 //! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
@@ -9,6 +9,12 @@
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
 pub(crate) mod catalog;
+/// The xid visibility fence (PR S3a): the batch of delivered-but-unacked transactions the reader
+/// keeps, the server's own snapshot that judges them, and the [`crate::source::FenceVerdict`] a
+/// flush waits on before it reads, persists the cursor and acks the slot. Public, not
+/// `pub(crate)`: the gated integration test (`tests/pgsrc_fence.rs`) drives it as a caller would,
+/// the same reason [`transport`] and [`slot`] are public.
+pub mod fence;
 /// The `Relation` message → catalog cache and the old-image rule (PR S2f). `pub(crate)`: like the
 /// loader, it is reached only from the crate's own reader, which S2g's stream becomes.
 pub(crate) mod relation;

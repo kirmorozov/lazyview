@@ -603,6 +603,22 @@ impl Engine {
     /// flavor's answer too: `snapshot_watermark` says whether waiting on the consistent-snapshot
     /// position proves anything (`Flavor::snapshot_position_is_watermark`).
     pub(super) async fn fence(&mut self) -> bool {
+        // Issue #57, PR S3a's one line for the PostgreSQL family: this function is the MySQL
+        // family's fence — the GTID wait, the consistent-snapshot position, the commit-order row,
+        // the `LAZYVIEW_VISIBILITY_DELAY_MS` timing fallback. None of them is an answer a
+        // PostgreSQL server gives or a PostgreSQL source may use: its fence is its own server's
+        // snapshot ([`crate::pgsrc::fence`], run by the flush at the slot's boundary). S2g's
+        // refusal keeps this unreachable until S5d-2 lets an engine hold a PostgreSQL reader; the
+        // assert keeps it unreachable *by accident* after that: if the S5d-2 flush ever routes a
+        // PostgreSQL source through here instead of the xid fence, this trips in every debug run
+        // (the tests are debug) before the timing fallback could masquerade as a fence.
+        debug_assert_ne!(
+            self.cfg.source_family,
+            crate::dialect::Family::Postgres,
+            "a PostgreSQL source reached the MySQL-family fence: the xid fence \
+             (src/pgsrc/fence.rs) is this family's only answer, and a configured visibility \
+             delay is not one (issue #57, PR S3a)"
+        );
         // Read endpoint (PR G §3.1): the one wait of the flush is the executed **set** at the
         // operator's bound, on the read connection (visibility is a server property: one wait
         // covers every read of the flush, the supervised pool included — it shares the
