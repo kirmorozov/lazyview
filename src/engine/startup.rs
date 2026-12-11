@@ -1,12 +1,9 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::catalog::{Catalog, TableInfo, TableRef};
-use crate::config::{Config, LagOverBudget, MissingBinlog, StartMode};
+use crate::accumulate::{KeySet, ViewDirty};
+use crate::analyze::{self, ViewPlan};
+use crate::binlog::{self, Position};
+use crate::catalog::Catalog;
+use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::build::seed_cache;
 use crate::engine::connect::{
@@ -15,29 +12,26 @@ use crate::engine::connect::{
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat};
 use crate::engine::plan::mode_name;
-use crate::engine::stream::stream_pause;
 use crate::engine::*;
 use crate::engine::{
     BuildKind, CatalogFailures, Engine, ImageRefusals, LeaderState, LeaderWriteGate,
-    LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, StreamEnd, StreamingGauge,
-    Target, Version, Writes,
+    LockSessionBeat, LockTask, ReadRole, ShownState, Slot, SourceClock, Target, Version, Writes,
 };
 use crate::lookback::Lookback;
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
+use crate::mv;
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
+use crate::source::{self, mysql, Cursor};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, Value};
+use anyhow::{bail, Context, Result};
+use mysql_async::{Conn, Opts};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, error, info, warn, Level};
+use std::time::Instant;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, error, info, warn};
 
 /// Run the service until `shutdown` turns true (or, for `once`, until done). With
 /// `cfg.sync == false` this is the setup and migration run (`lazyview setup`): create and
@@ -661,6 +655,12 @@ impl Engine {
         // (R-01, budget PR M4): the counter and stop-keep at the put/child/parent call sites of
         // `crate::accumulate` read it as one relaxed load per keep, never resolve anything.
         crate::accumulate::set_cascade_budget(cfg.mem.cascade_hold_bytes as u64);
+        // The XA pot's bound travels with them (review R-01 / R-7.2, PR #588): the shared `xa` kind
+        // publishes the bound it enforces next to the bytes it holds, and the two are written from
+        // this one call, so `/metrics` cannot show an operator a budget the engine does not apply.
+        // It also registers the reasons a whole refresh is not a sweep, so those rows exist before
+        // the first whole read asks.
+        crate::engine::sweep::install_xa_bound(cfg.mem.xa_hold_bytes as u64);
         let mut dedup = crate::exec::Dedup::new(
             zero.clone(),
             cfg.batch_max_keys.max(1),
@@ -758,7 +758,7 @@ impl Engine {
             image_refusals: ImageRefusals::default(),
             catalog_failures: CatalogFailures::default(),
             xa_current: None,
-            xa_pending: HashMap::new(),
+            xa_pending: XaPending::default(),
             defs_dirty: false,
             state_check: false,
             shown: HashMap::new(),
@@ -801,6 +801,8 @@ impl Engine {
             executed_dirty: false,
             gtid_seed_hiw: None,
             gtid_seed_unproven: false,
+            foreign_start: false,
+            identity_owed: None,
             replay_until: None,
             catchup_hooks,
             replay_unread: Vec::new(),
@@ -983,6 +985,10 @@ impl Engine {
                         "resuming on server {identity}: its GTID state covers the saved set of \
                          {start} (written by server {saved}); the stream opens by GTID"
                     );
+                    // #576: from here until the dump names this server's own coordinates, the
+                    // boundary is the cursor's file and position, which belong to server
+                    // `saved`. See `Engine::foreign_start`.
+                    e.foreign_start = true;
                     None
                 }
                 Adopt::Stop(why) => Some((
@@ -1030,6 +1036,27 @@ impl Engine {
                 }
             }
         }
+        // #576: an adopted cursor's file and position belong to the server that wrote it. Before
+        // anything takes a position from the start (the boundary, the builds' `started`, the saves,
+        // the applied position `/metrics` reports), the cursor moves into this server's own
+        // coordinates and keeps its set. Left as it was, every comparison with this server's
+        // positions came out by the accident of file numbering: an applied position frozen above
+        // this server's binlog, which a caught-up check believes, and a status row naming this
+        // server next to another server's file.
+        if e.foreign_start {
+            if let Some(at) = e.adopted_start(&start).await {
+                info!(
+                    adopted = %start.to_position(),
+                    position = %at,
+                    "the adopted cursor's file and position belong to the server that wrote it; \
+                     on this server its set starts the stream at this position, which every \
+                     position this run saves and reports follows from"
+                );
+                start = Cursor::from_position(e.flavor, &at)
+                    .with_gtid(start.gtid().map(str::to_string));
+                e.foreign_start = false;
+            }
+        }
         // #393: what the run before this one applied lies between the saved position and the
         // binlog end read here — it held the lock this run has now taken, and a replaced instance
         // starts no write once its lock is unproven — so until the saved position passes it, the
@@ -1047,7 +1074,12 @@ impl Engine {
                    may hold different rows until the saved position passes this mark");
             e.replay_until = Some(until);
         }
-        if !identity.is_empty() {
+        // An adopted cursor keeps the identity of the server that wrote it until this server's own
+        // position goes into the row (`Engine::identity_owed`): the row's identity and its position
+        // are one pair.
+        if e.foreign_start {
+            e.identity_owed = Some(identity.clone());
+        } else if !identity.is_empty() {
             e.meta
                 .run(async |c| meta::save_identity(c, &e.cfg.instance_id, &identity).await)
                 .await?;
@@ -1153,6 +1185,75 @@ impl Engine {
         e.persist_position(true).await?;
         e.update_gauges();
         Ok(Some((e, Some(start.to_position()))))
+    }
+
+    /// #576: where an adopted cursor (`foreign_start`) starts on this server, in this server's
+    /// own coordinates. The server answers that itself. Asked for a dump by the set, it starts in
+    /// the first of its binlog files that holds a transaction outside the set, and the dump's
+    /// opening rotate names that file. Everything before it is in the set, so the position is a
+    /// boundary the set covers: a resume by the set starts there anyway, and a file/pos resume
+    /// from it re-reads only transactions the views already hold (delete-before-insert absorbs
+    /// them) and never skips one.
+    ///
+    /// `None` keeps the cursor as it was. That happens when the set cannot anchor a dump on this
+    /// server, which the adoption rules leave open only on MariaDB (a `domain-server` pair the set
+    /// never saw, the stream's fourth condition), or when no dump could be opened. The stream then
+    /// meets the same refusal and answers it as before.
+    ///
+    /// Cost: one dump connection, opened and closed once per adopted start, on the start path.
+    pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Option<Position> {
+        let set = start.gtid()?.to_string();
+        if self.flavor == source::Flavor::MariaDb {
+            let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
+                Ok(st) => source::maria::dump_state_unnamed(
+                    st.binlog_state.as_deref().unwrap_or(""),
+                    &set,
+                ),
+                Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
+            };
+            if unnamed.is_some() {
+                return None;
+            }
+        }
+        let from = start.to_position();
+        let opened = supervisor::retrying(
+            &self.metrics,
+            "locating the adopted cursor on this server",
+            supervisor::Policy::CONNECT,
+            || async {
+                tokio::time::timeout(
+                    BINLOG_CONNECT_TIMEOUT,
+                    source::Reader::connect(
+                        self.cfg.source_family,
+                        self.binlog_opts.clone(),
+                        self.cfg.server_id,
+                        self.flavor,
+                        &from,
+                        Some(&set),
+                        self.cfg.heartbeat,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "timed out after {BINLOG_CONNECT_TIMEOUT:?}"
+                    ))
+                })
+            },
+        )
+        .await;
+        match opened {
+            // The reader starts at `from` and only the opening rotate moves it: a reader still at
+            // `from` heard nothing from this server about where it starts.
+            Ok(reader) => Some(reader.position().clone()).filter(|at| *at != from),
+            Err(err) => {
+                warn!(
+                    "cannot locate the adopted cursor on this server: {err:#}; the stream asks \
+                       again from the cursor as it was saved"
+                );
+                None
+            }
+        }
     }
 
     pub(super) fn idx_of(&self, def_id: u64) -> Option<usize> {
@@ -1513,6 +1614,7 @@ impl Engine {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            whole_refusals: 0,
             replan_after: false,
             rebuild_asked: None,
             // The value that decides a rebuild request is set after the plan (load_slots,
@@ -1833,6 +1935,9 @@ impl Engine {
             recent: Lookback::default(),
             catalog_head,
             table_heads: HashMap::new(),
+            // The run's resume position (`boundary` is the start until the stream opens, and only
+            // the start resumes): the run before this one applied every change before it here.
+            table_from: self.boundary.to_position(),
         });
         self.slots[idx].sync_declared_keys();
         // The seed read above enforced the cascade cache's byte budget (R-01, budget PR M4):
@@ -1855,31 +1960,6 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod managed_service_tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
     use crate::engine::stream::*;
     use crate::engine::*;
 

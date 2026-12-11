@@ -13,7 +13,7 @@ use crate::analyze::Presence;
 use crate::datum::Datum;
 use crate::metrics::Metrics;
 use crate::mv::{Layout, MvCol, Upsert, WriteOpts};
-use crate::supervisor::{Policy, Timeout, CONNECT_TIMEOUT};
+use crate::supervisor::{Timeout, CONNECT_TIMEOUT};
 
 pub(crate) mod decls;
 pub mod mysql;
@@ -508,38 +508,6 @@ pub(crate) fn schema_of(opts: &Opts, what: &str) -> Result<String> {
             Ok(schema.to_string())
         }
     }
-}
-
-/// The family modules' one retry entry: a thin delegate to [`crate::supervisor::retrying`],
-/// so no target module hand-rolls a loop. `op` must be idempotent (see each call site's note).
-pub(crate) async fn with_retry<T, Fut>(
-    metrics: &Metrics,
-    what: &str,
-    policy: Policy,
-    op: impl FnMut() -> Fut,
-) -> Result<T>
-where
-    Fut: std::future::Future<Output = Result<T>>,
-{
-    crate::supervisor::retrying(metrics, what, policy, op).await
-}
-
-/// [`with_retry`] for ops that need exclusive use of one value (the target `Conn`): every try
-/// gets `&mut S` from the caller ([`crate::supervisor::retrying_mut`]).
-pub(crate) async fn with_retry_mut<T, S, F>(
-    metrics: &Metrics,
-    what: &str,
-    policy: Policy,
-    state: &mut S,
-    op: F,
-) -> Result<T>
-where
-    F: for<'a> FnMut(
-        &'a mut S,
-    )
-        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>,
-{
-    crate::supervisor::retrying_mut(metrics, what, policy, state, op).await
 }
 
 /// Ownership marker prefix of the comment of every table lazyview creates (see [`marker`]).
@@ -1321,46 +1289,6 @@ pub(crate) fn partial_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String, S
         .collect()
 }
 
-// --- Statements of the source, which is always MySQL-family ([`Kind`]): `crate::mv` names no
-// family for them, so the family is chosen here, once (T3 closes S4's staged wrappers).
-
-/// The statements that give a source pool connection the service's session settings (the dialect
-/// renders them: [`crate::dialect::mysql::session_setup]).
-pub(crate) fn source_session_setup(sql_mode: &str, lock_wait_s: u64) -> [String; 3] {
-    crate::dialect::mysql::session_setup(sql_mode, lock_wait_s)
-}
-
-/// Applies the session settings of a source connection to a fresh direct connection.
-pub(crate) async fn init_source_session(
-    conn: &mut mysql_async::Conn,
-    lock_wait_s: u64,
-) -> Result<()> {
-    mysql::init_session(conn, lock_wait_s, &Metrics::default()).await
-}
-
-/// `mode` without the flags that reject values the source holds and the flags that change how SQL
-/// text is parsed (the dialect renders it: [`crate::dialect::mysql::permissive_sql_mode]).
-pub(crate) fn permissive_sql_mode(mode: &str) -> String {
-    crate::dialect::mysql::permissive_sql_mode(mode)
-}
-
-/// Session time zone in which TIMESTAMPs are written (a MySQL-family session, which is what a
-/// source always is).
-pub(crate) use mysql::UTC_SESSION;
-
-/// [`WriteOpts`] of a server reporting `version` and `max_packet`: the MySQL module is kind-aware
-/// and decides the upsert form of both families (`postgres::PgConn::write_opts` is the PostgreSQL
-/// connection's own path).
-pub(crate) fn for_server(
-    kind: Kind,
-    version: &str,
-    max_packet: u64,
-    batch_rows: usize,
-    batch_bytes: usize,
-) -> WriteOpts {
-    mysql::for_server(kind, version, max_packet, batch_rows, batch_bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1451,7 +1379,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
-            declared_unique: false,
+            declared_unique: Vec::new(),
             decl_pk: None,
         };
         let plan = KeyPlan::for_layout(&layout, Kind::Mysql);
@@ -1506,7 +1434,7 @@ mod tests {
                 identity: Vec::new(),
                 partial: Vec::new(),
                 key_budget: budget,
-                declared_unique: false,
+                declared_unique: Vec::new(),
                 decl_pk: None,
             };
             (KeyPlan::for_layout(&layout, Kind::Mysql), layout)
@@ -1663,7 +1591,7 @@ mod tests {
                 identity: Vec::new(),
                 partial: Vec::new(),
                 key_budget: PG_KEY_BYTES,
-                declared_unique: false,
+                declared_unique: Vec::new(),
                 decl_pk: None,
             };
             let plan = KeyPlan::for_layout(&layout, Kind::Postgres);

@@ -424,7 +424,7 @@ pub(crate) async fn create_shadow_marked(
     // The statements are identical on every try: render once, clone per try.
     let drop_sql = format!("DROP TABLE IF EXISTS {}.{}", q(schema), q(&shadow));
     let create_sql = layout.create_sql_marked(Kind::Mysql, schema, &shadow, Some(marker));
-    let known = super::with_retry_mut(
+    let known = crate::supervisor::retrying_mut(
         metrics,
         "creating the shadow table",
         crate::supervisor::Policy::STATEMENTS,
@@ -495,7 +495,7 @@ pub(crate) async fn swap(
     } else {
         crate::supervisor::Policy::SWAP
     };
-    super::with_retry_mut(metrics, "swapping the shadow table", policy, conn, |conn| {
+    crate::supervisor::retrying_mut(metrics, "swapping the shadow table", policy, conn, |conn| {
         let (set_swap, set_general, drop_old, swap_two, swap_one, schema_t, shadow_t, name_t) = (
             set_swap.clone(),
             set_general.clone(),
@@ -542,7 +542,7 @@ pub(crate) async fn drop_table(
 ) -> Result<()> {
     // DROP TABLE IF EXISTS is a repeat (R4.2).
     let sql = format!("DROP TABLE IF EXISTS {}.{}", q(schema), q(name));
-    super::with_retry_mut(
+    crate::supervisor::retrying_mut(
         metrics,
         "dropping a table",
         crate::supervisor::Policy::STATEMENTS,
@@ -575,7 +575,7 @@ pub(crate) async fn init_session(
 ) -> Result<()> {
     // One idempotent block through the shared policy (R4.2): every read and SET here is a
     // repeat, a transient failure simply re-runs the whole session setup.
-    super::with_retry_mut(
+    crate::supervisor::retrying_mut(
         metrics,
         "session setup",
         crate::supervisor::Policy::STATEMENTS,
@@ -622,7 +622,7 @@ pub(crate) async fn write_opts(
     declared: Option<Product>,
 ) -> Result<(WriteOpts, ServerInfo)> {
     // The read is idempotent (R4.2).
-    let (version, packet): (String, u64) = super::with_retry_mut(
+    let (version, packet): (String, u64) = crate::supervisor::retrying_mut(
         metrics,
         "reading the target's write options",
         crate::supervisor::Policy::STATEMENTS,
@@ -699,7 +699,7 @@ pub(crate) async fn kill_and_wait(
         // The connect and the KILL are repeats (R4.2): KILL is idempotent and "unknown thread
         // id" already proves the thread is gone. The SHOW PROCESSLIST deadline poll below stays
         // a poll.
-        let mut c = super::with_retry(
+        let mut c = crate::supervisor::retrying(
             metrics,
             "fencing a target connection",
             crate::supervisor::Policy::STATEMENTS,
@@ -804,7 +804,7 @@ mod tests {
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
-            declared_unique: false,
+            declared_unique: Vec::new(),
             decl_pk: None,
         }
     }

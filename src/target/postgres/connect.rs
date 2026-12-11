@@ -81,8 +81,13 @@ impl PgConn {
 /// unverified PostgreSQL target connection — there is no code path here that installs an
 /// accepting verifier — so the mode is refused with a clear message instead of silently connecting
 /// unverified or silently doing `verify-full`. An unknown `sslmode` is refused for the same reason.
+///
+/// `pub`, and re-exported from `target::postgres`, because the integration harness reads a target
+/// DSN's policy with this same function (`tests/common/pg.rs`): the PostgreSQL rows of the weekly
+/// AWS matrix are reached over TLS only (`rds.force_ssl=1`), and a second parser next to this one
+/// would drift from these rules the first time one of them changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TlsPolicy {
+pub enum TlsPolicy {
     Disable,
     Prefer,
     Require,
@@ -92,9 +97,10 @@ enum TlsPolicy {
 /// `sslrootcert` and the original `sslmode` removed, and a value it accepts re-appended when the
 /// policy names TLS on), the [`TlsPolicy`] the original `sslmode` asked for, and the percent-decoded
 /// `sslrootcert` path (if any). This is the one place the target's TLS parameters are interpreted.
-fn parse_target_dsn(dsn: &str) -> Result<(String, TlsPolicy, Option<String>)> {
-    let (mut d, rootcert, sslmode) = split_tls_params(dsn);
-    let (policy, keep) = tls_policy(sslmode.as_deref())?;
+pub fn parse_target_dsn(dsn: &str) -> Result<(String, TlsPolicy, Option<String>)> {
+    let (mut d, sslmode, rootcert) = crate::tls::split_tls_params(dsn);
+    // `sslmode` is a keyword: matched lower-cased.
+    let (policy, keep) = tls_policy(sslmode.map(|m| m.to_ascii_lowercase()).as_deref())?;
     if let Some(m) = keep {
         d.push(if d.contains('?') { '&' } else { '?' });
         d.push_str("sslmode=");
@@ -127,42 +133,6 @@ fn tls_policy(sslmode: Option<&str>) -> Result<(TlsPolicy, Option<&'static str>)
         ),
     })
 }
-
-/// Pulls `sslrootcert=<path>` and `sslmode=<mode>` (and only them) out of the DSN's parameter
-/// block; the path is percent-decoded the way `src/config.rs`'s `encode` writes it, and `sslmode`
-/// is a keyword so it is lower-cased for the match. The DSN comes back without those two
-/// parameters; every other parameter keeps its place.
-fn split_tls_params(dsn: &str) -> (String, Option<String>, Option<String>) {
-    let (base, query) = match dsn.split_once('?') {
-        Some((base, query)) => (base, Some(query)),
-        None => (dsn, None),
-    };
-    let mut kept = Vec::new();
-    let mut rootcert = None;
-    let mut sslmode = None;
-    if let Some(query) = query {
-        for p in query.split('&') {
-            if let Some(v) = p.strip_prefix("sslrootcert=") {
-                rootcert = Some(crate::secrets::percent_decode(v));
-            } else if let Some(v) = p.strip_prefix("sslmode=") {
-                sslmode = Some(v.to_ascii_lowercase());
-            } else {
-                kept.push(p);
-            }
-        }
-    }
-    let d = if kept.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?{}", kept.join("&"))
-    };
-    (d, rootcert, sslmode)
-}
-
-// The rustls `ClientConfig` builder itself lives in `src/tls.rs` (S2a-tls): the walsender source
-// builds its session from the same code, so the target's TLS rules have one definition and one
-// provider. The percent-decoder below is `crate::secrets::percent_decode`, the inverse of
-// `src/config.rs`'s `encode`.
 
 #[cfg(test)]
 mod tests {
@@ -224,6 +194,12 @@ mod tests {
             let (_, policy, _) = parsed(&format!("postgres://lv@h/d?sslmode={raw}"));
             assert_eq!(policy, want, "{raw}");
         }
+        // And the key, libpq's rule (the split the source makes too, `crate::tls`).
+        let (d, policy, _) = parsed("postgres://lv@h/d?SSLMode=verify-full");
+        assert_eq!(
+            (d.as_str(), policy),
+            ("postgres://lv@h/d?sslmode=require", TlsPolicy::Require)
+        );
     }
 
     #[test]

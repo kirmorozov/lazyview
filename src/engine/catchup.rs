@@ -52,20 +52,12 @@
 //! version out of the live set until its report is read (`shadow_read` names both, and refuses
 //! the read if that ever stops holding). That is why this path has no window to consult and
 //! answers from the first target that replies, the source first.
-use std::sync::Arc;
-use std::time::Duration;
-
-use mysql_async::{Opts, Row, Value};
-use tokio::sync::mpsc;
-use tracing::{debug, warn};
-
 use crate::accumulate::{UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_source, connect_target, SourceConn};
 use crate::engine::read::{
-    derive_pending, lineage_lookup, lookup, lookups, name_lookups, presence_lookups, MvFut, PosFut,
-    Reads, RowsFut,
+    derive_pending, lookups, name_lookups, presence_lookups, MvFut, PosFut, Reads, RowsFut,
 };
 use crate::engine::refresh::{finish_refresh, run_pending};
 use crate::engine::stream::MAX_FILTER_PARAMS;
@@ -77,7 +69,12 @@ use crate::mv::{self, Layout};
 use crate::source::SourceCaps;
 use crate::supervisor::{self, Supervisor};
 use crate::target::{self, MvFilter};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
+use mysql_async::{Opts, Row, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
 
 /// One pending target of the catch-up: what it takes to dial its own session for the reads
 /// of the lookups (the materialized shadow rows), and what the supervisor's job needs.

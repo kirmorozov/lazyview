@@ -145,6 +145,14 @@ line naming what was ignored (`src/config.rs`).
   ```
 * Every scenario runs against every listed server in parallel, in fresh schemas
   (`lvt_<tag>_<random>`). These are dropped on success and kept on failure for debugging.
+* The harness creates `_lazyview` the way the release before the `rebuild` counter left it
+  (`ensure_lazyview_table`, `tests/common/meta.rs:7-14`), deliberately: every scenario that pre-loads
+  definitions gets a table the harness's own setup step has to migrate, because `EngineProc::start`
+  runs `setup_run` (`tests/common/mod.rs:1078`, called at `tests/common/engineproc.rs:1034-1036`)
+  exactly as an upgrade of an installed deployment does. Syncing the fixture with `CREATE_DEFS`
+  (`src/meta.rs:62-73`) would look like a tidy-up and would silently leave the `ADD COLUMN`
+  migrations of `MIGRATIONS` (`src/meta.rs:109-205`), and the way two setup runs converge on a
+  column the other added first (#602), with nothing covering them.
 * Engine logs go to `tmp/out/test-logs/<schema>/engine-<n>.log` (kept on failure).
 * `LAZYVIEW_TEST_SEED` reproduces a randomized run (the seed is printed on failure).
   `LAZYVIEW_TEST_SCALE` (default 1) scales the size, and `LAZYVIEW_TEST_TIMEOUT_S` sets the per-run
@@ -168,7 +176,12 @@ line naming what was ignored (`src/config.rs`).
   definition whose text contains `marker` first sleeps `ms` milliseconds, after it took its build
   slot.
 * `LAZYVIEW_TEST_BUILD_HOLD_BYTES=<bytes>` (an engine setting, for tests only): the byte budget of
-  changes buffered for building versions, instead of the engine's constant (256 MiB).
+  changes buffered for building versions, instead of the value the engine derives from the process's
+  memory total (256 MiB at the historical fallback).
+* `LAZYVIEW_TEST_XA_HOLD_BYTES=<bytes>` (an engine setting, for tests only): the byte budget of the
+  rows the unresolved XA transactions keep (the XA hold), instead of the derived value, so a test can
+  drive a transaction past the bound and see what that costs the views (`Engine::xa_keep_rows`,
+  `Engine::shed_aged_xa_rows`; `tests/xa.rs`).
 * `LAZYVIEW_TEST_CATCHUP_PARK=<marker>` (an engine setting, for tests only): the catch-up of a view
   whose name contains `marker` stands still inside its lookup phase — after it took the baseline of
   its own statement tally, before it asks a statement of its own — until the test lets it go
@@ -221,6 +234,24 @@ line naming what was ignored (`src/config.rs`).
   `cargo test --lib` always plans every statement of the block planner's and the analyzer's test
   corpus under 8 fixed renamings (`src/analyzer/tests_rename.rs`); the known differences (RI-1 to
   RI-4) run in the ignored `rename_findings`.
+   The same `tests/rename_invariance.rs` (an integration binary, so `cargo test` runs it, not
+   `cargo test --lib`) holds the strictest offline check,
+   `ri_renamer_round_trips_the_suites_statements`: every `.rs` under `tests/` and `tests/common/`
+   is a **statement corpus** it reads off disk at run time, and every string literal that starts
+   like SQL and parses is a statement the renamer must round-trip. A literal that *uses* a name
+   registers it (`Scan::referenced` hands every table and column reference to `Names::assign` in
+   `src/analyzer/rename.rs`), across four seeds, every file, in file-name order. Two consequences,
+   to know before a red lands on someone else: a literal that must not enter the corpus is written
+   as a `format!` template — the check refuses any literal containing `{` (`tests/pgsrc_transport.rs`
+   uses this for its `pg_stat_ssl` query) — and a column named with a word a server also spells as
+   a built-in function (`version`, `user`, …) collides with a statement that *calls* that function
+   elsewhere in the corpus: the renamer never renames a function's name — correctly, it is not a
+   name (`name_idents`, `src/analyzer/rename.rs`) — so the check that demands every identifier
+   report a correct renaming reports the problem in whichever file the call happens to be written
+   (the shard-D red of PR #673 was exactly this). The statements that made #667, #668 and #673 red
+   are pinned in `SERVER_OWN_STATEMENTS` in `tests/rename_invariance.rs`, and the check asserts
+   each one really reached the corpus: a pinned statement dropped from a file is a test defect,
+   not a pass.
 
 * `LAZYVIEW_TEST_FAIL_IDENTITY=<n>`, `LAZYVIEW_TEST_FAIL_SNAPSHOT=<n>` and
   `LAZYVIEW_TEST_FAIL_STATE_READ=<n>` (engine settings, for tests only): the first `n` source
@@ -299,7 +330,15 @@ to read from: `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin that route)
 `soak_widen` (the soak's `SourceDdl` event in isolation), `source_units` and `target_units` (the
 unit cursors of a whole-view refresh), `supervisor`, `targets` (many targets per view: every
 MySQL-family target is a schema on the one server, the "target down" target is a closed port; the
-PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `types`, `upsert`,
+PostgreSQL legs need `LAZYVIEW_TEST_PG_DSNS`), `tls_harness` (the six cases proving the harness's
+own clients speak TLS the way the engine does: four against `pg16-tls`, read on `pg_stat_ssl` (TLS
+for a DSN that asks, plaintext for one without `sslmode`, the host-name and `verify-ca` refusals),
+two against `mysql84-tls`, read on `Ssl_cipher` (TLS for `require_ssl=true`, and the refusal of the
+same DSN with every TLS parameter stripped — the control that makes a cipher evidence about the
+parameter, not about a driver default); gated on `LAZYVIEW_TEST_PG_TLS_DSN`/`LAZYVIEW_TEST_PG_TLS_CA`
+and `LAZYVIEW_TEST_MYSQL_TLS_DSN`, and CI runs all six in `integration-pg`'s "harness TLS leg" step
+and no cell ever runs the binary — `scripts/ci-cells.sh` routes its legs to that one step), `types`,
+`upsert`,
 `values`, `view_stats`, `visibility`, `xa`.
 
 The catch-up cases of `tests/regressions/catchup.rs` (the `regressions` binary) hold the rules of the
@@ -358,6 +397,8 @@ engine's `LAZYVIEW_FULL_REFRESH_MS`, to measure the cadence-bound rate),
 `LAZYVIEW_TEST_BENCH_MIN_WINDOW_S` (5: the shortest window that counts), `LAZYVIEW_TEST_BENCH_PIN`
 (a `taskset` cpu list the run pins), `LAZYVIEW_TEST_BENCH_JSON=<file>` (write the measured windows
 as JSON). The PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a note without it.
+The nightly runs the suite in release and publishes its table —
+[the nightly throughput report](#the-nightly-throughput-report).
 
 ### Chaos tests
 
@@ -496,24 +537,10 @@ never ran), or a shape of `all_cases()` missing (a case renamed or dropped, whic
 leave the nightly green over a report that quietly stopped measuring it). The test's own assert is
 that the window really went through the core: every id of every target left it exactly once.
 
-What the numbers looked like when the check landed, on the runner (allocations per unique id of the
-flush, so a 100-target shape is 100x a 1-target one of the same `n`):
-
-| key | n | views | counted work / id | feed / id | flush / id | feed ns / id | flush ns / id |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| int | 1 000 | 1 | 1.02 | 1.01 | 0.01 | 47 | 3 |
-| int | 10 000 | 1 | 1.00 | 1.00 | 0.00 | 58 | 6 |
-| int | 100 000 | 1 | 1.00 | 1.00 | 0.00 | 96 | 42 |
-| tuple | 1 000 | 1 | 4.02 | 2.01 | 2.01 | 86 | 76 |
-| tuple | 10 000 | 1 | 4.00 | 2.00 | 2.00 | 110 | 125 |
-| tuple | 100 000 | 1 | 5.80 | 2.00 | 3.80 | 150 | 438 |
-| tuple | 10 000 | 10 | 40.02 | 20.01 | 20.00 | 1 077 | 1 780 |
-| tuple | 10 000 | 100 | 400.17 | 200.13 | 200.04 | 18 474 | 36 861 |
-
-So: near O(1) per unique id in the window's size, and linear in the number of targets (feed 2.00 →
-20.01 → 200.13), i.e. constant per `(id, target)`. The column worth watching is tuple `flush`,
-2.01/id at 1k against 3.80/id at 100k: 1.89x, under the bound, and the first thing the nightly will
-name if it keeps growing.
+The measured table and what it says about the engine's scaling live in
+[performance](performance.md#measured-scaling-the-nightly-scale-check) — the single
+home for scale numbers; this section keeps only how the check works and how to run
+it.
 
 Run it by hand (the release binary is what makes the wall column mean anything):
 
@@ -526,6 +553,102 @@ scripts/scale-check.sh --summary tmp/out/scale-report.md tmp/out/scale-core.log 
 `LAZYVIEW_SCALE_CASES` (a comma list of the case names — `int1000` … `tuple100000`, `views10`,
 `views100`, or `*`) narrows the sweep for a local round; the nightly never sets it, and
 `scripts/scale-check.sh` fails a run that reported fewer shapes than `all_cases()` holds.
+
+### The nightly throughput report
+
+`tests/bench_throughput.rs` answers the other half of "what does it cost": **how many changes a
+second does a view of a given shape keep current, on this server family, while its rows stay
+exactly right?** It is the owner's request of 2026-12-09 — a document may publish only a throughput
+number a run produced — and the answer comes out of the nightly's advisory `throughput` job
+(`.github/workflows/nightly.yml:119-289`, PR #676), which runs that suite in **release** on three
+legs. The rates themselves, what each column of its table is and the rule for citing one live in
+[performance](performance.md#throughput-the-nightly-report) — the single home for throughput
+numbers; this section keeps only how the job works and how to run it.
+
+The job has **no pull-request tier at all**: not a fast tier, not `ci:full`, not a path a diff can
+select. Its gate is the workflow's own `on:` — `schedule` (02:17 UTC) and `workflow_dispatch`, no
+`pull_request` (`.github/workflows/nightly.yml:31-43`) — so no pull request can run it, which is
+also why the job lives in `nightly.yml` and not in `ci.yml`: a job of `ci.yml` is a job some run of
+some pull request can reach, and every one of those needs a `scope` output, a check name in
+`scripts/ci-cells.sh --jobs` and a slot in `ci ok`'s allowlist to keep honest about a job that must
+never block anything.
+`scripts/ci-cells.sh --self-test` **rule 11** (`scripts/ci-cells.sh:1179-1255`) is what keeps that
+shape: it fails when the job grows a `pull_request` trigger or a `needs`, loses
+`continue-on-error`, stops running `scripts/throughput-check.sh` with its args, builds in debug,
+changes its three legs, stops naming the engine it spawns, promises rounds it does not measure,
+drops the artifact, lets the `*_only` dispatch inputs stop gating each other, or stops pinning the
+nightly toolchain to `ci.yml`'s. The two report scripts and `nightly.yml` itself route to `base`
+(`scripts/ci-cells.sh:101-104`): the base jobs are the whole cost a change to a report can cause a
+pull request — widened to the comprehensive matrix a typo in a table would cost it, and narrowed to
+nothing the reporter's own `--self-test` would stop running. The suite's **correctness** gate is
+separate and stays a pull request's: the `c` shard of the integration cells runs
+`tests/bench_throughput.rs` for real (`scripts/ci-cells.sh:418-430`), so a nightly that goes quiet
+cannot hide a broken throughput suite and a red nightly blocks nothing.
+
+What one leg does: boot its servers (`mysql97` on :33097, `mariadb123` on :33123, or `mysql97`
+plus `pg19` on :35437 for the target leg), prove they are up before any measurement
+(`.github/workflows/nightly.yml:222-227`), print their exact versions so the rates belong to a
+named build and not to a flavor name (`.github/workflows/nightly.yml:228-236`), then build the
+release binary and the suite from the same commit (`.github/workflows/nightly.yml:237-241`) and run
+one test by name — `bench_throughput_shapes` on the two source legs, `bench_throughput_pg_target`
+on the target leg — under
+`LAZYVIEW_TEST_ENGINE_BIN=target/release/lazyview` (a harness that quietly ran a stale binary
+would publish numbers for a build that does not exist), `LAZYVIEW_TEST_BENCH_REPS=3`,
+`LAZYVIEW_TEST_STRICT=bench_throughput` (a skip is not a measurement in a job that owns its
+subject), `LAZYVIEW_TEST_REQUIRE_PG=1` on the target leg, and `LAZYVIEW_TEST_BENCH_JSON` for the
+machine-readable copy (`.github/workflows/nightly.yml:176-192`, env of the run step at
+`.github/workflows/nightly.yml:244-251`). The three legs share a cargo cache keyed
+`throughput-release` that only `main` writes (`.github/workflows/nightly.yml:201-208`), and every
+run uploads its logs and its JSON as the artifact `throughput-<leg>` — 30 days, `if: always()`,
+because the numbers are the artifact of an advisory job and a red one included holds the rounds
+that did measure (`.github/workflows/nightly.yml:274-286`).
+The servers always come down with `docker compose down -v`
+(`.github/workflows/nightly.yml:287-289`).
+
+`scripts/throughput-check.sh` then writes the job-summary table and is the only thing that decides
+what is publishable. It holds **no rate threshold** — a slower number is never red, because the
+table is a report and the budgets belong to a pull request, not to the nightly — and it exits 1
+only over a run that cannot be trusted: a shape of `tests/common/benchwork.rs` missing from the
+table, no libtest `test result:` line, a suite that failed or was counted ignored, a printed `SKIP`,
+no `bench start` header for the leg, an empty `engine_bin`, fewer rounds than `--rounds` promised,
+a median that is not a positive rate, a `TABLE` line of another flavor or leg than the command
+names, or a JSON artifact without a shape's windows or without its build sha
+(`scripts/throughput-check.sh:28-48`). A noisy night earns `::warning::`s instead of an error:
+rounds disagreeing by over `--spread-warn` (default 25 %) on `events/s` or `rows/s`, or a runner
+whose PSI `some avg10` for cpu or io crosses `--psi-warn` (default 25 %), or a loadavg above the
+runner's cpu count (`scripts/throughput-check.sh:17-18`, warning sites at
+`scripts/throughput-check.sh:361-385`). Every summary opens with what
+the numbers were taken on — runner, arch, image, VM, cpu model, cores, memory, loadavg, PSI and the
+build sha (`scripts/throughput-check.sh:140-157`) — because a rate without its machine is an
+anecdote. Two self-tests keep the reporter honest, and `lint` runs both: `--self-test`, whose
+fixtures are made of the real line shapes and which reads the required shapes and the four test and
+header names back out of `tests/` so a renamed test breaks the self-test rather than publishing an
+empty table (`scripts/throughput-check.sh:51-60`, `.github/workflows/ci.yml:1443-1452`), and rule
+11 above, which keeps the nightly running *this* script with *these* legs and rounds.
+
+Run one leg by hand — the release binary is what makes a rate mean anything, and these are the
+job's own commands:
+
+```sh
+cargo build --release --bins --test bench_throughput
+LAZYVIEW_TEST_ENGINE_BIN=target/release/lazyview \
+LAZYVIEW_TEST_DSNS="mysql97=mysql://lv:lv@127.0.0.1:33097/lvtest" \
+LAZYVIEW_TEST_STRICT=bench_throughput LAZYVIEW_TEST_BENCH_REPS=3 \
+LAZYVIEW_TEST_BENCH_JSON=tmp/out/bench-throughput-mysql97.json \
+  cargo test --release --test bench_throughput -- --exact --nocapture --test-threads=1 \
+    bench_throughput_shapes 2>&1 | tee tmp/out/throughput-mysql97.log
+scripts/throughput-check.sh --summary tmp/out/throughput-mysql97.md --leg source \
+  --flavor mysql97 --rounds 3 --json tmp/out/bench-throughput-mysql97.json \
+  tmp/out/throughput-mysql97.log
+```
+
+`--test-threads=1` is not ceremony: a rate is only a rate when nothing else on the machine was
+competing for the engine's cpus during its window. The suite's own knobs (`LAZYVIEW_TEST_BENCH_ROWS`,
+`_REPS`, `_WRITERS`, `_SHAPES`, `_FULL_MS`, `_MIN_WINDOW_S`, `_PIN`, `_JSON`, with their defaults)
+are listed above with the suite. A `workflow_dispatch` of the nightly takes `throughput_only` (and
+`scale_only`, default off) to run one advisory check without the soak graph
+(`.github/workflows/nightly.yml:36-43`) — how a branch proves a change to a report before merge,
+which is what the workflow's manual trigger is for.
 
 ## Coverage
 
@@ -819,8 +942,9 @@ Workflows in `.github/workflows/`:
       older merge ref — never covers.
   * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak jobs only — `soak-smoke` and
     `report`, below — because every push to `main` already ran the comprehensive set on that very
-    commit; the one job it runs outside that called graph is its own advisory
-    `scale` report ([the nightly scale report](#the-nightly-scale-report)).
+    commit; the two jobs it runs outside that called graph are its own advisory reports,
+    `scale` ([the nightly scale report](#the-nightly-scale-report)) and `throughput`
+    ([the nightly throughput report](#the-nightly-throughput-report)).
   * **the soaks**: the 5-minute `soak-pr` on `mysql84` and `mariadb1011` is the pull request's
     soak; it runs wherever the map's `soak` unit leads (`tests/soak.rs`, `tests/common/soak*`,
     the orchestration and the replication core) and in every comprehensive run. The 30-minute
@@ -828,6 +952,25 @@ Workflows in `.github/workflows/`:
     files: `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails
     the map if it ever stops doing that. It is the nightly's on `main` and a manual run's on a
     branch.
+  * a test whose subject is a **PostgreSQL target** (`pg::servers_or_skip`,
+    `LAZYVIEW_TEST_PG_DSNS`) does not belong in the catch-all shard of the integration cells: no
+    cell has a PostgreSQL server, so there it can only print `SKIP`, and the job-ending skip guard
+    of #285 reads a `SKIP` in a job that holds the test as a failure, with no allowlist. Placement
+    is three coordinated pieces — the shape `tests/indexes.rs` and `tests/xa.rs` use: a **legs**
+    line in `scripts/ci-cells.sh` naming the test and the `pg` unit (that is what adds its `--skip`
+    to `scripts/ci-cells.sh --skips`, which every cell passes to its shard, so a test is filtered
+    out of the cells only because another job runs it); a **path rule** for the suite that selects
+    `pg` too (rule 2 of `--self-test` fails when a leg runs where the suite's own rule does not
+    route, so editing the map cannot silently un-run the leg); and a step in `integration-pg` that
+    runs the test BY NAME with `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=<prefix>`,
+    tees into `$LV_TEST_LOGS` and greps its own log, so neither a missing `... ok` nor a printed
+    `SKIP` can leave the step green. `build-tests` runs `scripts/ci-cells.sh --self-test` on the
+    built manifest, so a leg whose filter matches no test, or a test no job selects, breaks the
+    build instead of shipping uncovered. Concretely:
+    `tests/xa.rs::xa_shed_rows_on_a_postgres_target_are_paid_with_one_whole_view_read` runs in
+    `integration-pg`, step "XA rows shed on a PostgreSQL target (one whole read)", on pg16 (the
+    comprehensive tier) or pg19 (the fast one) next to the `mysql84` source, and the cells never
+    get it.
 * **What a pull request lands on** (lv-super, 2026-12-03): every check
   `scripts/ci-cells.sh --required BASE HEAD` names for its diff is green on its exact head — the
   checks of `--jobs` for the selected units, minus the advisory legs, which are
@@ -871,7 +1014,15 @@ Workflows in `.github/workflows/`:
   `docker-compose.test.yml` because the TARGET jobs read every major), with the
   logical-replication smoke, the `pgsrc_transport` walsender test and the `pgsrc_slot` slot
   lifecycle in steps of their own, each run per major with the test's own name grepped out of its
-  log so a skip cannot be green).
+  log so a skip cannot be green. On the comprehensive tier `integration-pg` also boots
+  `mysql84-tls` (a `mysql:8.4.13` with `--require-secure-transport=ON`, the flag the managed
+  parameter family sets) next to `pg16-tls` and runs the six `tls_harness` cases in the step
+  "harness TLS leg (pg16-tls + mysql84-tls, six cases, blocking)": it sets
+  `LAZYVIEW_TEST_PG_TLS_DSN`/`LAZYVIEW_TEST_PG_TLS_CA` (from `scripts/pg-tls-cert.sh`) and
+  `LAZYVIEW_TEST_MYSQL_TLS_DSN` with the require switches — `LAZYVIEW_TEST_REQUIRE_PG_TLS=1`
+  turns a missing TLS pair into a panic, `LAZYVIEW_TEST_STRICT=harness_` turns the suite's skip
+  paths into failures — and names every case and greps its own log for each one, so a green step
+  there has run all six.
 * The high-availability lanes prove the resume-by-GTID path on real topologies — the compose
   services behind the `cluster` profile, which `scripts/test-servers.sh` and a plain
   `docker compose up` never start: `failover-async` (an async pair per flavor — `mysql84` and
@@ -909,13 +1060,19 @@ Workflows in `.github/workflows/`:
   after a failed nightly. Both soaks are strict: a soak that skipped fails the job. The long soak
   is not a CI job — GitHub Actions have time limits, so it runs locally as the release gate
   ([running the soak](#running-the-soak-the-release-gate)). Besides calling `ci.yml`, the wrapper
-  runs one job of its own: `scale` (check name `dedup core scale (per-unique-id, advisory)`), the
-  in-process report of the dedup core described in
-  [the nightly scale report](#the-nightly-scale-report). It is the exception to "the jobs live in
-  `ci.yml`" because it needs no server, no compose and no artifact of the called graph, so putting
-  it there would only add a job that every pull request's run has to skip. A `workflow_dispatch`
-  of the nightly also gained a `scale_only` input (default off) that runs that job alone: how a
-  branch proves the check without running the soak graph.
+  runs two jobs of its own, both advisory and both outside the called graph: `scale` (check name
+  `dedup core scale (per-unique-id, advisory)`), the in-process report of the dedup core described
+  in [the nightly scale report](#the-nightly-scale-report), and `throughput` (check name
+  `nightly throughput (advisory, <leg>)`, one job per leg — `mysql97`, `mariadb123`,
+  `mysql97-pg19`), the release-build rates of `tests/bench_throughput.rs` described in
+  [the nightly throughput report](#the-nightly-throughput-report). They are the exception to "the
+  jobs live in `ci.yml`": the scale job needs no server, no compose and no artifact of the called
+  graph, and the throughput job boots servers but must never be reachable from a pull request, so
+  for both the gate is `nightly.yml`'s own `on:` (the schedule and a manual run) rather than a
+  `scope` output, a check name in `scripts/ci-cells.sh --jobs` or a slot in `ci ok`'s allowlist —
+  putting either in `ci.yml` would only add a job every pull request's run has to skip. A
+  `workflow_dispatch` of the nightly takes `scale_only` or `throughput_only` (default off) to run
+  one of the two alone: how a branch proves a check without running the soak graph.
 * `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
   offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
   end-to-end run.
@@ -927,7 +1084,9 @@ Workflows in `.github/workflows/`:
   surface this matrix exists to measure the absence of. `gcp/` is Terraform (`.terraform-version`
   pinned): Cloud SQL for the MySQL lines and for every supported PostgreSQL major, each of them
   both a target and a WAL-decoded source, with the settings lazyview requires carried as Cloud SQL
-  database flags, and a promotable standby in a second zone for the failover lane.
+  database flags, and a promotable standby in a second zone for the failover lane. The AWS
+  PostgreSQL rows and their leg source, the contract the runner image's entrypoint owes, and what
+  a run costs: [the weekly managed-database matrix](#the-weekly-managed-database-matrix).
 * Every image is built and tested before it is pushed: `--version`, exit code `2` without
   configuration, user `65532`, no shell and the healthcheck, on both architectures (arm64 under
   QEMU). An end-to-end run of `docker-compose.example.yml` against MySQL 8.4 (amd64) follows.
@@ -955,3 +1114,90 @@ prints its `report.md` ([running the soak](#running-the-soak-the-release-gate)).
 The package `ghcr.io/kirmorozov/lazyview` is public (anonymous `docker pull` works) and linked to
 the repository. In a fork, the first push may create the package as private: package page,
 Package settings, Change visibility, Public.
+
+### The weekly managed-database matrix
+
+Owner-side infrastructure: the composition lives in `deploy/cloud-test/aws` (the CDK app of the
+`cloud-test` bullet above), no workflow of a pull request or a push runs or deploys it, and
+nothing in the repository bills by itself. `cdk synth` looks nothing up in an account, so a run
+is composed and reviewed offline:
+
+```bash
+cdk synth -c targets=rds-pg-17 -c expiry=2026-12-16T09:00:00Z -c run-id=1234 \
+          -c runner-image=<account>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>
+```
+
+**A PostgreSQL row is a target, and a target needs something to read from.** lazyview reads a
+MySQL-family binlog and writes PostgreSQL, so the unit of a run is a *leg*: one MySQL-family
+database the suites read and one PostgreSQL database they write. A run that names only PostgreSQL
+rows therefore also deploys `POSTGRES_LEG_SOURCE` (`rds-mysql-84`, `bin/app.ts`) — the same pinned
+build CI drives the PostgreSQL-target suites from (MySQL 8.4.13), the same class, the same
+parameter-group family as the standalone row of that name, so a leg and a row cannot drift apart.
+A run that already names a MySQL-family row adds nothing and pays nothing extra. The three rules
+that follow are asserted by `npm test` in `deploy/cloud-test/aws`: a composition of PostgreSQL
+rows with nothing to read from is refused (`assertRunShape` — such a row would bill for hours
+while every leg skipped); the two halves are one run (one VPC, one subnet group, one database
+security group, one artifact bucket, one task, and the task opens 3306 and 5432 — 3306 because
+the source is a database too); and a row that is not deployed has no rule about it: `MATRIX_ROWS`
+names exactly the databases this run created, in row order, so an entrypoint cannot test a host
+from a previous run.
+
+**What the template hands the task** is one variable set per deployed database plus one Secrets
+Manager reference per database — never a password in the task definition (`lib/runner.ts`):
+
+| variable | meaning |
+|---|---|
+| `MATRIX_ROWS` | every database this run created, in row order |
+| `MATRIX_ROW_<ID>_ROLE` | `target` (a row the matrix measures) or `source` (a row that exists to be read from) |
+| `MATRIX_ROW_<ID>_ENGINE` | `mysql`, `mariadb`, `postgres` — the protocol a client reaches it with (an Aurora row answers as its family) |
+| `MATRIX_ROW_<ID>_FLAVOR` | the label the suites know the row by (`pg17`, `mysql84`, …) |
+| `MATRIX_ROW_<ID>_HOST` / `_PORT` / `_DATABASE` | the endpoint's host, private to the VPC; the family's port, the same rule the task's firewall opens; the database the suites start from (`lvtest`) |
+| `MATRIX_CREDENTIAL_<ID>` | the row's master credential: a Secrets Manager reference to `{"username","password"}` |
+
+`<ID>` is the row id upper-cased with non-alphanumerics folded to `_` (`rds-pg-17` →
+`MATRIX_ROW_RDS_PG_17_…`), and two rows may not name the same variable.
+
+**What the runner image's entrypoint owes.** The task exists only when the run names a pinned
+image (`-c runner-image=…` or `MATRIX_RUNNER_IMAGE`); an unpinned URI or `:latest` is refused at
+synth, because a run has to be reproducible from its own log. The template cannot check the
+image, so the contract is written down here: compose `LAZYVIEW_TEST_DSNS` (the MySQL-family
+servers the suites read) and `LAZYVIEW_TEST_PG_DSNS` (the PostgreSQL targets they write) as
+comma-separated `flavor=dsn` lists from the `MATRIX_ROW_*` facts, filling each password from
+`MATRIX_CREDENTIAL_<ID>` (the template deliberately stops short of that — a DSN with a password
+in it would be a credential in plain environment); create the unprivileged suite account on every
+database of the run, as the master, over TLS, with a password generated inside the task and never
+written to environment — on MySQL-family rows the accounts and grants of
+`docker/initdb/01-lazyview.sql` (`lv` for the harness, `lvdoc` for the engine — replication
+rights on the server, data rights on `lvt_%` only), on PostgreSQL rows `CREATE ROLE lvdoc LOGIN
+CREATEDB …`, since a
+managed PostgreSQL has no SUPER and the harness creates and drops each test's `lvt_*` database
+itself (`DROP DATABASE … WITH (FORCE)`) — and export `LAZYVIEW_TEST_ENGINE_USER=lvdoc:<password>`;
+call `CALL mysql.rds_set_configuration('binlog retention hours', 24)` once on each MySQL-family
+source (it is a server-administration procedure, not engine state, so no parameter group can
+carry it: `lib/params.ts`); state TLS on every DSN — `?require_ssl=true` on the MySQL-family
+ones, `?sslmode=verify-full` on the PostgreSQL ones — because the run's parameter groups make TLS
+mandatory (`require_secure_transport=1`, `rds.force_ssl=1`) and both sides then verify:
+`require_ssl=true` builds mysql_async's default `SslOpts` (chain and host-name verification
+against the webpki root bundle), and the PostgreSQL side verifies against the product's own root
+store, with `&sslrootcert=<path>` available for a pinned bundle. Amazon's root CAs are in the
+webpki bundle, so neither family needs a mounted CA. What the entrypoint must **never** compose
+are the opt-outs — `verify_ca=false`, `verify_identity=false`, `sslmode=verify-ca` — each of
+which makes a client read a database it cannot identify; lazyview has no path that opens an
+unverified PostgreSQL target connection at all (`sslmode=verify-ca` is refused, not upgraded,
+`src/target/postgres/connect.rs`), and the harness proving all of this is `tests/tls_harness.rs`
+([Tests](#tests)). Export what turns a missing server from a SKIP into a failure
+(`LAZYVIEW_TEST_REQUIRE_PG=1` when the run has a PostgreSQL target, `LAZYVIEW_TEST_REQUIRE_MULTI=1`,
+`LAZYVIEW_TEST_STRICT=targets_pg_,idx_`), keep the `PG-LEG` proof the CI leg keeps
+(`tests/indexes.rs` prints one `PG-LEG <test> <flavor>: ran on <host>` line per executed
+PostgreSQL leg, and zero of them is a failure, not a green run), and upload what the suites
+produced under `s3://<MATRIX_ARTIFACT_BUCKET>/artifacts/<MATRIX_RUN_ID>/`.
+
+**What the PostgreSQL rows of a run cost** (at `db.t4g.medium`, on-demand, per hour — the figures
+`bin/app.ts` and `lib/runner.ts` carry): each named target ~$0.11; the leg source ~$0.11, free
+when the run already names a MySQL-family row; a Multi-AZ variant (`rds-pg-17-maz`) ~$0.22 — the
+standby the failover scenario promotes; one Fargate Spot task (1 vCPU, 3 GiB); and the ten
+interface endpoints ~$0.01 per AZ-hour, the honest price of databases with no road to the
+internet — they cost more than the task does. Storage (20 GiB gp3 each), one day of backup
+retention and the capped logs come on top. Everything is `RemovalPolicy.DESTROY`, tagged
+`managed-by=cloud-db-matrix` with the run id and the expiry the run passed with `-c expiry=`, and
+torn down after the run.

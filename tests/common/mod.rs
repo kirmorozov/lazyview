@@ -395,6 +395,78 @@ pub async fn scalar(conn: &mut Conn, sql: &str) -> Result<Option<String>> {
         .and_then(|r| r.into_iter().next().flatten()))
 }
 
+/// What one `EXPLAIN` plan says the server chose to read with, in whichever of the family's two
+/// JSON shapes this server prints.
+///
+/// The family prints two shapes of `EXPLAIN FORMAT=JSON`. The 8.x and MariaDB shape names the index
+/// of an access node `"key"`; MySQL 9.x answers in the version-2 shape (`explain_json_format_version`
+/// 2, its default) where the same fact is called `"index_name"` and the access node sits under
+/// `query_plan.inputs`. A reader that knows only the 8.x name reports *no index* about a plan that
+/// really did choose one — which is how #648's FULLTEXT case went red on mysql97, percona97 and
+/// mysql2610 while it was green on mysql80, mysql84 and mariadb1011. The claim is the same on both
+/// shapes, and this is the shape-aware way to read it: an **access node** — the object that says
+/// which table it reads (`table_name`) — carries the index it uses. A test asserts on it with
+/// [`ExplainPlan::chose`]; the plan text travels with it for the failure message.
+pub struct ExplainPlan {
+    /// The index each access node of the plan names, in plan order, deduped. Empty when no access
+    /// node names an index: a scan, or a plan shape this reader does not know. Never a pass.
+    pub keys: Vec<String>,
+    /// The whole plan as the server printed it, for the failure message of the test that reads it.
+    pub text: String,
+}
+
+impl ExplainPlan {
+    /// Did an access node of the plan choose `key`? Compared ignoring case, as the single
+    /// `"key":"ft_wide"` substring test this reader replaced was.
+    pub fn chose(&self, key: &str) -> bool {
+        self.keys.iter().any(|k| k.eq_ignore_ascii_case(key))
+    }
+}
+
+/// `EXPLAIN FORMAT=JSON` of `sql` plus the indexes its access nodes chose (see [`ExplainPlan`]).
+/// `sql` is written without the `EXPLAIN` keyword. Going through [`rows`] keeps the renamed runs
+/// honest: the plan's names come back un-renamed, as the test wrote them.
+pub async fn explain_plan(conn: &mut Conn, sql: &str) -> Result<ExplainPlan> {
+    let text = rows(conn, &format!("EXPLAIN FORMAT=JSON {sql}"))
+        .await?
+        .into_iter()
+        .flat_map(|r| r.into_iter().flatten())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let plan: serde_json::Value = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "EXPLAIN FORMAT=JSON answered no JSON: {}",
+            clip(&text, 1500)
+        )
+    })?;
+    let mut keys = Vec::new();
+    plan_chosen_keys(&plan, &mut keys);
+    Ok(ExplainPlan { keys, text })
+}
+
+/// Collects the index of every access node of a plan: `"key"` in the 8.x/MariaDB shape,
+/// `"index_name"` in the 9.x JSON version 2. An object counts only while it also names its
+/// `"table_name"`, so a candidate list (`possible_keys`, an array of names) or a cost block can
+/// never be read as a choice — the reason this walks the tree instead of searching the text.
+fn plan_chosen_keys(node: &serde_json::Value, out: &mut Vec<String>) {
+    match node {
+        serde_json::Value::Object(fields) => {
+            if fields.contains_key("table_name") {
+                for field in ["key", "index_name"] {
+                    if let Some(k) = fields.get(field).and_then(|v| v.as_str()) {
+                        if !k.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(k)) {
+                            out.push(k.to_string());
+                        }
+                    }
+                }
+            }
+            fields.values().for_each(|v| plan_chosen_keys(v, out));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| plan_chosen_keys(v, out)),
+        _ => {}
+    }
+}
+
 /// The ids of all *other* sessions (excluding this connection) matching `filter`, an SQL
 /// condition over the shared columns `USER`, `DB`, `ID` (e.g. `DB = 'items'`).
 ///
@@ -1091,7 +1163,37 @@ where
         return;
     };
     let groups: Vec<Vec<Server>> = servers.into_iter().map(|s| vec![s]).collect();
-    run_groups(test, groups, f);
+    run_groups(test, groups, false, f);
+}
+
+/// [`scenario`], with the flavors run ONE AFTER ANOTHER in this process instead of side by side.
+///
+/// For a test whose subject is state the engine keeps once per PROCESS, not once per engine: the
+/// XA pot (`lazyview::metrics::xa_held_gauge`, one byte budget for every engine of the process, PR
+/// #588) is the case that needed it. Every engine of the process charges that pot, refuses against
+/// it and releases into it, so with the flavors side by side the engines of the other flavors fill
+/// the bytes this flavor's engine is judged on (CI run 48209365068, shard D: `xa_hold_aged_shed`
+/// timed out on mysql80 and percona84 waiting for the pot to come down to half its budget, a pot the
+/// engines of the group's other flavors were charging at the same time). One flavor at a time is the
+/// shape the product runs in — one engine per process — and the price is the flavors' sum of time
+/// instead of their maximum, so keep it to the tests whose assertions are about that process-wide
+/// state. It does not stop the OTHER
+/// tests of the binary from running beside this one (`--test-threads` above 1): a binary with such
+/// tests serializes them itself (`tests/xa.rs`'s `POT` lock).
+pub fn scenario_one_at_a_time<F, Fut>(test: &str, f: F)
+where
+    F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    let Some(servers) = servers() else {
+        skip_scenario(
+            test,
+            "LAZYVIEW_TEST_DSNS is not set (e.g. export LAZYVIEW_TEST_DSNS=$(scripts/test-servers.sh dsns))",
+        );
+        return;
+    };
+    let groups: Vec<Vec<Server>> = servers.into_iter().map(|s| vec![s]).collect();
+    run_groups(test, groups, true, f);
 }
 
 /// Runs `f` once per source flavor with `n_peers` other entries as peers (rotating through the
@@ -1122,7 +1224,7 @@ where
                 .collect()
         })
         .collect();
-    run_groups(test, groups, f);
+    run_groups(test, groups, false, f);
 }
 
 /// Multi-server scenarios skipped so far in this test binary, with what they needed (see
@@ -1187,7 +1289,9 @@ pub fn skip_multi(test: &str, need: usize, have: usize) {
     );
 }
 
-fn run_groups<F, Fut>(test: &str, groups: Vec<Vec<Server>>, f: F)
+/// Runs every group of `groups` as its own scenario context: side by side, or with `one_at_a_time`
+/// each group only after the previous one ended (see [`scenario_one_at_a_time`]).
+fn run_groups<F, Fut>(test: &str, groups: Vec<Vec<Server>>, one_at_a_time: bool, f: F)
 where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
@@ -1202,6 +1306,7 @@ where
     let test_name = test.to_string();
     let failures: Vec<String> = rt.block_on(async move {
         let mut handles = Vec::new();
+        let mut ended = Vec::new();
         for servers in groups {
             let new_ctx = {
                 let test_name = test_name.clone();
@@ -1237,11 +1342,19 @@ where
                 let n = names.lock().unwrap().clone();
                 compare_renamed(&rctx, &n, plain.unwrap(), renamed.unwrap())
             });
-            handles.push((label, h));
+            if one_at_a_time {
+                // The next group starts once this one has ended, its engines included.
+                ended.push((label, h.await));
+            } else {
+                handles.push((label, h));
+            }
+        }
+        for (label, h) in handles {
+            ended.push((label, h.await));
         }
         let mut failures = Vec::new();
-        for (label, h) in handles {
-            match h.await {
+        for (label, r) in ended {
+            match r {
                 Ok(Ok(())) => {}
                 Ok(Err(msg)) => failures.push(msg),
                 Err(e) => failures.push(format!(
@@ -1884,5 +1997,93 @@ mod tests {
             !carries_server_error("the schema lvt_42P07_eeynrh exists", "42P07"),
             "a name containing the state is not the state"
         );
+    }
+
+    /// #660: the same claim — the server chose the FULLTEXT key — read out of the two plan shapes
+    /// `EXPLAIN FORMAT=JSON` answers in. Both are the real answers of the CI-pinned servers for
+    /// #648's MATCH read (the v1 shape from mysql80/mysql84 and MariaDB, the v2 shape quoted out of
+    /// the mysql97 CI log of proof run 48215694941). The reader that knew only `"key"` called the
+    /// v2 plan a plan with no index, which is the red that case showed on the 9.x flavors only.
+    #[test]
+    fn explain_plan_reader_reads_the_chosen_index_from_both_shapes() {
+        // The 8.x / MariaDB shape: the access node is the `table` object, its index is `key`.
+        let v1 = serde_json::json!({
+            "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "0.35" },
+                "table": {
+                    "table_name": "doc_search",
+                    "access_type": "fulltext",
+                    "possible_keys": ["ft_wide"],
+                    "key": "ft_wide",
+                    "key_length": "4",
+                    "used_key_parts": ["t1"],
+                    "rows_examined_per_scan": 1
+                }
+            }
+        });
+        let mut keys = Vec::new();
+        plan_chosen_keys(&v1, &mut keys);
+        assert_eq!(keys, ["ft_wide"], "the v1 shape's `key`: {v1}");
+
+        // The MySQL 9.x shape (`explain_json_format_version` 2): the access node is an `inputs`
+        // element and calls the same fact `index_name`.
+        let v2 = serde_json::json!({
+            "query": "/*select#1*/select `doc_search`.`id` as `id` from `doc_search` \
+                      where(match `doc_search`.`t1` against('ftsneedle'))",
+            "query_plan": {
+                "inputs": [
+                    {
+                        "covering": false,
+                        "operation": "full-text index search on doc_search using ft_wide \
+                                      (t1='ftsneedle')",
+                        "index_name": "ft_wide",
+                        "table_name": "doc_search",
+                        "access_type": "index",
+                        "key_columns": ["t1"],
+                        "used_columns": ["id", "t1"],
+                        "estimated_rows": 1.0,
+                        "lookup_condition": "t1='ftsneedle'",
+                        "index_access_type": "full_text_search",
+                        "estimated_total_cost": 0.35
+                    }
+                ],
+                "operation": "filter: (match doc_search.t1 against('ftsneedle'))",
+                "access_type": "filter"
+            }
+        });
+        let mut keys = Vec::new();
+        plan_chosen_keys(&v2, &mut keys);
+        assert_eq!(keys, ["ft_wide"], "the v2 shape's `index_name`: {v2}");
+    }
+
+    /// The reader fails CLOSED: a plan that names its index nowhere, or names `ft_wide` only as a
+    /// candidate, is never read as a choice. `key: null` is the shape of an unkeyed read, and a
+    /// `possible_keys` list is what the optimizer had, not what it took — the reason an access node
+    /// is the object that must carry the name.
+    #[test]
+    fn explain_plan_reader_refuses_a_plan_that_chose_nothing() {
+        let scan = serde_json::json!({
+            "query_block": {
+                "table": {
+                    "table_name": "doc_search",
+                    "access_type": "ALL",
+                    "possible_keys": ["ft_wide"],
+                    "key": null,
+                    "rows_examined_per_scan": 3
+                }
+            }
+        });
+        let mut keys = Vec::new();
+        plan_chosen_keys(&scan, &mut keys);
+        assert!(keys.is_empty(), "a full scan names no index: {scan}");
+
+        // Not an access node at all (no `table_name`): the name is not this node's choice.
+        let elsewhere = serde_json::json!({
+            "query_block": { "cost_info": { "key": "ft_wide" }, "table": { "table_name": "t" } }
+        });
+        let mut keys = Vec::new();
+        plan_chosen_keys(&elsewhere, &mut keys);
+        assert!(keys.is_empty(), "only an access node chooses: {elsewhere}");
     }
 }

@@ -1,23 +1,19 @@
 //! fencing: the leadership lock, the write gate, and what an instance that lost both must not do.
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
-use crate::catalog::{Catalog, TableInfo, TableRef};
+use crate::binlog::{self, Position};
+use crate::catalog::TableRef;
 use crate::coord;
 use crate::engine::connect::retry_src;
 use crate::engine::read::read_wait_target;
 use crate::engine::*;
 use crate::engine::{Beat, LeaderState, LeaderWriteGate, LockSessionBeat, Writes, XaTxn};
 use crate::metrics::Metrics;
-use crate::mv::{self, BuildTarget, Layout};
-use crate::source::{self, mysql, Cursor, FenceState, Reader, SourceCaps};
-use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::source::{self, mysql, FenceState, Reader};
+use anyhow::{anyhow, Result};
 use mysql_async::binlog::row::BinlogRow;
-use mysql_async::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn, Level};
 
@@ -478,6 +474,69 @@ impl Engine {
                 );
             }
         }
+        // The XA byte bound gave these tables up (`XaTxn::shed`, `Engine::xa_keep_rows`): every view
+        // that reads one of them re-derives it from the source — ONE whole-view refresh, never a
+        // rebuild. This is the row of the review's table that read "XA rows on tables that views
+        // read | no bound", and the reason a bound could be put on them at all: these rows used to be
+        // kept without a limit because losing them cost the view a rebuild, which the owner rule
+        // forbids. A refresh is allowed in its place, and it is exact: the commit is already in the
+        // source (the rows became visible at it).
+        //
+        // What this does NOT deliver, and what PR #588's review R-7 made the comment say out loud:
+        // "the refresh runs from the unit cursors a chunk at a time, so no path holds the view" is
+        // true only of a view a cursor can walk (`crate::engine::sweep`). The marking below is the
+        // fan-out itself — one transaction, up to `2k` versions of `k` views all owing a whole read at
+        // the same moment — and the views whose plan no cursor can walk (no unit list, a window or a
+        // top-N, a non-MySQL target, or pools too small for the cursors) take one `SELECT` over their
+        // whole source and hold it, with its converted rows, until the apply returns. That peak is
+        // bounded here only in AGGREGATE: `live_begin` admits those reads against the XA pot, so the
+        // `2k` of them cannot all be in memory at once, and a read that does not fit the pot does not
+        // start (its view keeps this `all` flag and asks again on the slot's `retry_at`). The peak of
+        // ONE such read stays `O(view size)` until it is chunked (`02-mem-chunk-whole-read`).
+        // The saved position keeps waiting for the transaction (`save_floor_of`), so a crash before
+        // the refresh lands replays it and the rows are fed as the transaction's own.
+        //
+        // Cold path, once per resolved transaction: nothing added per binlog event and no allocation
+        // on the hot path; one pass over the slots' live and building versions, which is what the
+        // unrouted case below already pays.
+        if !xa.shed.is_empty() {
+            for s in self.slots.iter_mut() {
+                let mut marked = 0usize;
+                if let Some(l) = s.live.as_mut() {
+                    if xa
+                        .shed
+                        .iter()
+                        .any(|t| crate::engine::routes::plan_reads_table(&l.plan, t))
+                    {
+                        l.dirty.all = true;
+                        l.since.get_or_insert_with(|| xa.start.to_position());
+                        marked += 1;
+                    }
+                }
+                if let Some(n) = s.next.as_mut() {
+                    if xa
+                        .shed
+                        .iter()
+                        .any(|t| crate::engine::routes::plan_reads_table(&n.plan, t))
+                    {
+                        // A version that is still being built was never maintained: what this
+                        // transaction did not hand it, only its build can, so the debt rides the
+                        // flag the swap hands on (today's rule for the unrouted case below, whose
+                        // views are exactly this shape: defined while the transaction was prepared).
+                        n.dirty.rebuild = true;
+                        n.dirty.all = true;
+                        n.since.get_or_insert_with(|| xa.start.to_position());
+                        marked += 1;
+                    }
+                }
+                if marked > 0 {
+                    warn!(view = %s.name, xid,
+                        "the rows this XA transaction kept for a table the view reads were shed by \
+                         the XA byte budget; the view takes one whole-view refresh at this commit");
+                    self.first_dirty.get_or_insert_with(Instant::now);
+                }
+            }
+        }
         // Only the tables whose rows were dropped (past `Config::mem.xa_hold_bytes`) still cost a view a
         // rebuild: say so, it is the one case this run could not trace the change.
         if xa.other_tables.is_empty() {
@@ -783,32 +842,6 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod lock_task_tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
-    use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
-    use crate::engine::startup::*;
-    use crate::engine::state::tests::*;
-    use crate::engine::state::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
     use crate::supervisor::LeaderGate;
     use std::collections::VecDeque;

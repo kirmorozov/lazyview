@@ -11,7 +11,8 @@
 //! | `failover_purged_past_stops` | one server (mysql84, mariadb1011) | binlogs purged while the engine is down: a clean actionable stop, no silent skip, no automatic rebuild; the explicit knob rebuilds and streams on (101 scenario 2) |
 //! | `failover_upgrade_cursor_no_set` | one server | the upgrade case: a saved cursor whose text predates lazyview's GTID set (no `[g=]`) still resumes on its own server by file/pos, with no rebuild, and regains the set (§2.4 upgrade, §7.4 text shape) |
 //! | `failover_crash_resume_gtid_anchor` | one server | SIGKILL mid-load, restart on the same server: the views are exact (nothing lost, nothing doubled), the saved position advanced past the backlog, and the cursor text round-trips `file:pos[g=…]` through `_lazyview_status` (101 scenario 3, §7.4) |
-//! | `failover_async_promote_and_resume` | `failover-async` pair (§3.1/§3.2), one run per writer flavor | promote-and-resume on a promoted async replica (the RDS Multi-AZ analogue): the new `@@server_uuid` and its own binlog series are adopted by GTID with zero rebuilds; an older restore of that node stops cleanly naming the missing ranges (§7.2); a source whose binlogs moved past the saved resume point stops with the §7.3 pre-check; the rebuild knob is the only rebuild path |
+//! | `failover_adopted_cursor_moves_into_this_servers_coordinates` | one server | #576 without the pair: a cursor another server wrote (its file beyond this server's, its set covered here) is adopted by GTID, and from then on the applied position `/metrics` publishes and the status row are this server's coordinates; a SIGKILL right after the adoption resumes; writes after it converge exact. GTIDs off: the set-less cursor is refused and the row left alone |
+//! | `failover_async_promote_and_resume` | `failover-async` pair (§3.1/§3.2), one run per writer flavor | promote-and-resume on a promoted async replica (the RDS Multi-AZ analogue): the new `@@server_uuid` and its own binlog series are adopted by GTID with zero rebuilds, and the resumed engine publishes and saves the promoted node's own coordinates (#576); an older restore of that node stops cleanly naming the missing ranges (§7.2); a source whose binlogs moved past the saved resume point stops with the §7.3 pre-check; the rebuild knob is the only rebuild path |
 //! | `failover_galera_member_switch` | `galera114` (§3.3) | node 1 streams, node 1 is shut down for good, the engine resumes on node 2 (`wsrep_gtid_mode` continuity): by GTID, no rebuild, views exact, writes flow on node 2 |
 //! | `failover_pxc_member_switch` | `pxc84` (§3.4) | the same member switch on Percona XtraDB Cluster 8.4 with the MySQL GTID text |
 //! | `failover_gr_primary_change` | `gr84` (§3.5) | primary change in Group Replication single-primary: members stamp with the group uuid, so the change is a non-event for the cursor — resume on the new primary, no rebuild |
@@ -24,8 +25,7 @@
 //! node must have applied everything the old one committed before its metadata is read (a
 //! wsrep/GR member keeps draining its certified queue after the old primary leaves); no target
 //! transactions; neutral fixtures only (`entities`, `items`, `links` from `common::recovery`).
-//! Nothing here adds per-event cost to the engine (tests only), allocates on a hot path, or
-//! touches the copy set: `src/` is not modified.
+//! Nothing here adds per-event cost to the engine or allocates on a hot path.
 //!
 //! Environment: the cluster scenarios read the nodes they promote to or switch members on from
 //! `LAZYVIEW_TEST_FAILOVER_DSNS` (comma list `name=dsn`, the shape of `LAZYVIEW_TEST_DSNS`) with
@@ -469,6 +469,7 @@ async fn resume_no_rebuild(
     recovery::recover(&mut e, db, T_CATCH).await?;
     assert_resumed_by_gtid(&e, who)?;
     assert_no_rebuild(who, &e, &owed).await?;
+    assert_in_own_coordinates(&e, db, who).await?;
     Ok(e)
 }
 
@@ -777,11 +778,40 @@ fn failover_crash_resume_gtid_anchor() {
         assert_no_rebuild("crash resume", &e2, &owed).await?;
         // Exactness at convergence is the dedup oracle: every row once, and only once.
         recovery::assert_views_exact(&db, &views).await?;
+        // The saved row is the last thing to reach the tail, so it is waited for, not sampled
+        // (#686). `recover` ends on the engine's `applied` counter, which `after_boundary` publishes
+        // on the event path unthrottled (`src/engine/lag.rs`), while the row is written by
+        // `persist_position` once per `LAZYVIEW_POSITION_PERSIST_MS` — 500 ms in this suite
+        // ([`engine_env`], `src/engine/state.rs`). The row therefore legitimately trails `applied`
+        // by up to one interval: one read of it is a sample of a value still on its way, and on
+        // CI's runner (which finished this whole binary in 3 s against the 35 s this host needs) the
+        // sample landed 1 407 bytes short while the views above it were already exact. The same
+        // predicate, on the shared bounded wait, is what every other comparison in this file uses.
+        let want = backlog.clone();
+        wait_until("the saved row to reach the backlog", T_SAVE, || {
+            let (db, want) = (db.clone(), want.clone());
+            async move {
+                Ok(recovery::saved_position(&db)
+                    .await?
+                    .is_some_and(|p| p >= want))
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "the saved position never reached the backlog {backlog:?} within {T_SAVE:?} \
+                 (it stood at {before:?} before the kill)"
+            )
+        })?;
         let after = recovery::saved_position(&db).await?;
         ensure!(
             after.as_ref().is_some_and(|p: &Position| *p >= backlog),
             "the saved position did not reach the backlog: {after:?} < {backlog:?} (was {before:?})"
         );
+        // The cursor of that same converged row: `meta::save_position` writes the position and the
+        // cursor text in one statement, and a position-only save (`meta::save_position_pair`) never
+        // publishes a position the row's set does not back, so the row the wait just proved carries
+        // the backlog position is also the row whose cursor the §7.4 shape is judged on.
         let (_, cur) = status_row(&db).await?;
         // The cursor text the flavor must carry after a crash resume — the same §7.4 split as
         // `assert_set_text`, applied to the post-crash save: a set on a GTID server (the anchor
@@ -804,6 +834,211 @@ fn failover_crash_resume_gtid_anchor() {
         e2.stop()?;
         Ok(())
     });
+}
+
+/// The binlog files this server lists (`SHOW BINARY LOGS`): the only files a position of its own
+/// can name.
+async fn own_binlogs(db: &Db) -> Result<Vec<String>> {
+    let mut c = db.conn().await?;
+    let files = rows(&mut c, "SHOW BINARY LOGS")
+        .await?
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect();
+    c.disconnect().await.ok();
+    Ok(files)
+}
+
+/// Whether `at` is a place in the binlog of `db`'s server: a file the server lists, at or before
+/// the server's end. A position another server wrote can name a file of the same name, so the
+/// name alone does not answer it.
+async fn in_own_binlog(db: &Db, at: &Position) -> Result<Result<(), String>> {
+    let files = own_binlogs(db).await?;
+    let end = {
+        let mut c = db.conn().await?;
+        let p = server_position(&mut c).await?;
+        c.disconnect().await.ok();
+        p
+    };
+    Ok(if !files.contains(&at.file) {
+        Err(format!(
+            "the server lists no file {} (it lists {files:?})",
+            at.file
+        ))
+    } else if *at > end {
+        Err(format!("the server's binlog ends at {end}"))
+    } else {
+        Ok(())
+    })
+}
+
+/// The status row is one pair: when it names this server (`own`) as the server its position
+/// belongs to, the position must be a place in this server's binlog. A row that named this server
+/// next to another server's file sends the next start down the file/pos path for a file that is
+/// not there ("no longer available"), or that holds other contents.
+async fn assert_row_is_one_pair(db: &Db, own: &str, when: &str) -> Result<()> {
+    let (id, cur) = status_row(db).await?;
+    if id != own {
+        return Ok(());
+    }
+    let at = cur
+        .split('[')
+        .next()
+        .and_then(|head| head.rsplit_once(':'))
+        .and_then(|(file, pos)| {
+            Some(Position {
+                file: file.to_string(),
+                pos: pos.parse().ok()?,
+            })
+        })
+        .with_context(|| format!("{when}: unexpected cursor shape {cur:?}"))?;
+    if let Err(why) = in_own_binlog(db, &at).await? {
+        anyhow::bail!(
+            "{when}: the status row names this server ({own}) next to {at}, which is not a place in \
+             this server's binlog: {why}"
+        );
+    }
+    Ok(())
+}
+
+/// #576: an engine that resumed on `db`'s server stands in that server's own coordinates. The
+/// applied position `/metrics` publishes is a place in the server's binlog, so a caught-up check
+/// against the server's position means what it says, and the status row is one pair
+/// ([`assert_row_is_one_pair`]). Before the fix, a resume on another server kept the cursor's
+/// file and position as its applied position, frozen above the new server's binlog whenever the
+/// writer's numbering ran ahead.
+async fn assert_in_own_coordinates(e: &EngineProc, db: &Db, who: &str) -> Result<()> {
+    wait_until(
+        &format!("{who}: an applied position"),
+        T_CATCH,
+        || async move { Ok(e.scrape().await?.applied_position().is_some()) },
+    )
+    .await?;
+    // Published from the first flush on, and never withdrawn.
+    let applied = e
+        .scrape()
+        .await?
+        .applied_position()
+        .context("the applied position went away")?;
+    if let Err(why) = in_own_binlog(db, &applied).await? {
+        anyhow::bail!(
+            "{who}: the applied position the engine publishes is {applied}, not a place in this \
+             server's binlog: {why}"
+        );
+    }
+    let own = {
+        let mut c = db.conn().await?;
+        let id = recovery::server_identity(&mut c).await?;
+        c.disconnect().await.ok();
+        id
+    };
+    assert_row_is_one_pair(db, &own, who).await
+}
+
+/// #576 on one server: an engine resumes on a cursor another server wrote, a set this server
+/// covers. This is the promoted replica of `failover_async_promote_and_resume` without the pair.
+/// The cursor's file is far beyond this server's own files, as the writer's cursor is to a
+/// promoted replica once the writer has rotated more often (a `FLUSH BINARY LOGS` is not
+/// replicated). The adoption itself already holds (by GTID, no rebuild). What this pins is where
+/// the run stands afterwards:
+///
+/// 1. the applied position `/metrics` publishes is a place in this server's binlog, never the
+///    adopted file. It was frozen there before the fix, because the gauge only grows within one
+///    server's binlog. So a caught-up check against this server's position passed at once, and
+///    the pair's views were compared before the engine had applied the writes on the new node;
+/// 2. the status row never names this server next to the adopted file;
+/// 3. a SIGKILL right after the adopted start, before any write moved anything, resumes. Before
+///    the fix, the restart refused: "saved binlog position … is no longer available";
+/// 4. writes on this server after the switch converge exact.
+///
+/// With GTIDs off (mysql80, percona84) a cursor has no set, so no other server can adopt it. The
+/// scenario then proves that refusal and that the refused start leaves the row as it was.
+#[test]
+fn failover_adopted_cursor_moves_into_this_servers_coordinates() {
+    scenario(
+        "failover_adopted_cursor_moves_into_this_servers_coordinates",
+        |ctx| async move {
+            let kind = probe_kind(&ctx.server().base_dsn).await?;
+            let (db, views) = neutral_db(&ctx, "fail_adopt", ctx.sub_seed("adopt")).await?;
+            let mut e1 = start_recover(&ctx, &db, &[]).await?;
+            insert_rows(&db, 50_000, 40).await?;
+            recovery::recover(&mut e1, &db, T_CATCH).await?;
+            e1.stop()?;
+            let own = {
+                let mut c = db.conn().await?;
+                let id = recovery::server_identity(&mut c).await?;
+                c.disconnect().await.ok();
+                id
+            };
+            let (_, cur) = status_row(&db).await?;
+            let Some((head, g)) = cur.split_once("[g=") else {
+                ensure!(
+                    !kind.gtid_on,
+                    "a GTID server saved a cursor with no set: {cur:?}"
+                );
+                set_saved_identity(&db, "another-node").await?;
+                let mut e = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
+                expect_fatal(
+                    &mut e,
+                    &["the saved cursor carries no GTID set"],
+                    "a set-less cursor of another server",
+                )
+                .await?;
+                let (id, after) = status_row(&db).await?;
+                ensure!(
+                    id == "another-node" && after == cur,
+                    "the refused start rewrote the row: {id:?} / {after:?} (was {cur:?})"
+                );
+                return Ok(());
+            };
+            let (file, pos) = head
+                .rsplit_once(':')
+                .with_context(|| format!("unexpected cursor shape {cur:?}"))?;
+            let base = file
+                .rsplit_once('.')
+                .map(|(b, _)| b)
+                .with_context(|| format!("unexpected binlog file name {file:?}"))?;
+            // Another server's coordinates: its file, numbered past anything this server has.
+            let foreign = format!("{base}.999999");
+            {
+                let mut c = db.conn().await?;
+                exec(
+                    &mut c,
+                    &format!(
+                        "UPDATE _lazyview_status SET server_identity = 'another-node', \
+                         binlog_file = '{foreign}', binlog_cursor = '{foreign}:{pos}[g={g}'"
+                    ),
+                )
+                .await?;
+                c.disconnect().await.ok();
+            }
+            let owed = recovery::owed_first_builds(&db, &recovery::specs(&views)).await?;
+            ensure!(
+                owed.is_empty(),
+                "views not live before the adoption: {owed:?}"
+            );
+
+            let mut e2 = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
+            e2.wait_streaming(T_CATCH).await?;
+            assert_resumed_by_gtid(&e2, "the adopted cursor")?;
+            // 1. and 2.
+            assert_in_own_coordinates(&e2, &db, &format!("after adopting {foreign}:{pos}")).await?;
+            // 3. The crash leaves the row as it is now; the restart reads it.
+            e2.kill_now()?;
+            EngineProc::wait_pid_gone(e2.pid(), Duration::from_secs(30))?;
+            assert_row_is_one_pair(&db, &own, "after a SIGKILL of the adopted run").await?;
+            let mut e3 = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
+            recovery::recover(&mut e3, &db, T_CATCH).await?;
+            assert_no_rebuild("the restart after the adopted start", &e3, &owed).await?;
+            // 4.
+            insert_rows(&db, 51_000, 40).await?;
+            recovery::recover(&mut e3, &db, T_CATCH).await?;
+            recovery::assert_views_exact(&db, &views).await?;
+            assert_row_is_one_pair(&db, &own, "at convergence").await?;
+            e3.stop()?;
+            Ok(())
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

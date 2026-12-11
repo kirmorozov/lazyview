@@ -110,14 +110,55 @@ fn qid(id: &str) -> String {
 }
 
 /// One attempt: connect and spawn the driver task (joined when the client drops).
+///
+/// TLS comes from the DSN, read by the product's own parser (`target::postgres::parse_target_dsn`)
+/// with the product's own rustls config. That is not decoration: a managed PostgreSQL — Amazon RDS,
+/// Aurora — runs `rds.force_ssl=1` (the parameter group the AWS matrix requires, and the local
+/// servers' answer to it), where the server refuses a plaintext startup outright. A harness that
+/// hardcoded `NoTls` could therefore never reach a managed target: the row would bill for a run that
+/// had not connected. A DSN with no `sslmode` — every server CI starts locally — keeps the plaintext
+/// path exactly as it was, so no existing leg changes.
 pub async fn connect(dsn: &str) -> Result<Client> {
+    let (dsn, policy, rootcert) = lazyview::target::postgres::parse_target_dsn(dsn)?;
+    // Two arms, two driver streams (`NoTlsStream` and `RustlsStream`), so each side is its own
+    // function: both spawn their driver task and hand back the same `Client`.
+    match policy {
+        lazyview::target::postgres::TlsPolicy::Prefer
+        | lazyview::target::postgres::TlsPolicy::Disable => connect_plain(&dsn).await,
+        lazyview::target::postgres::TlsPolicy::Require => {
+            connect_tls(&dsn, rootcert.as_deref()).await
+        }
+    }
+}
+
+async fn connect_plain(dsn: &str) -> Result<Client> {
     let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
         .await
         .with_context(|| format!("connecting to PostgreSQL {dsn}"))?;
+    spawn_driver(conn);
+    Ok(client)
+}
+
+async fn connect_tls(dsn: &str, rootcert: Option<&str>) -> Result<Client> {
+    let tls = tokio_postgres_rustls::MakeRustlsConnect::new(
+        lazyview::target::postgres::client_config(rootcert)?,
+    );
+    let (client, conn) = tokio_postgres::connect(dsn, tls)
+        .await
+        .with_context(|| format!("connecting to PostgreSQL {dsn} over TLS"))?;
+    spawn_driver(conn);
+    Ok(client)
+}
+
+/// The driver task, which lives as long as the `Client` does: its send side closes when the client
+/// drops, so no backend outlives the test that opened it.
+fn spawn_driver<C>(conn: C)
+where
+    C: std::future::Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+{
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    Ok(client)
 }
 
 fn registry() -> &'static Mutex<Vec<(String, String)>> {

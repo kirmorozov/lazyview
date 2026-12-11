@@ -1,30 +1,24 @@
 //! `_lazyview_state`: the rows lazyview writes about itself, the saved position, and the published figures.
-use crate::accumulate::{
-    self, extend_partial, feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed,
-    KeySet, UnitChunk, UnitSet, ViewDirty,
-};
-use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, BinlogReader, Flavor, ImageMap, ImageRead, Item, Position};
+use crate::accumulate::{KeySet, UnitSet};
+use crate::analyze::ViewPlan;
+use crate::binlog::Position;
 use crate::engine::fence::XA_PIN_MAX;
 use crate::engine::lag::{
     pair_publishes_the_rows_set, save_floor_of, set_write_affordable, set_write_budget,
-    set_write_due, set_write_hold_bound,
+    set_write_hold_bound,
 };
 use crate::engine::plan::{mode_name, pending_ids};
-use crate::engine::startup::served_sofar;
 use crate::engine::*;
 use crate::engine::{LiveRefresh, ShownState, Slot, WaitingFor};
-use crate::meta::{self, StateUpdate, SOURCE_TARGET};
+use crate::meta::{self, StateUpdate};
 use crate::metrics::Metrics;
 use crate::otel;
-use crate::source::{self, mysql, Cursor, FenceState, SourceCaps};
-use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
-use mysql_async::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use crate::source::Cursor;
+use anyhow::Result;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn, Level};
+use std::time::Instant;
+use tracing::{debug, error, info, warn};
 
 /// The once-a-minute clocks of the `Engine::core_events` warnings (guard R1 c; one per warning).
 pub(super) static LAST_UNKNOWN: AtomicU64 = AtomicU64::new(0);
@@ -703,7 +697,10 @@ impl Engine {
         // change the run before may have left on one target and not another is applied to all of
         // them, or held for a target behind as keys resolved on every target. From here the
         // targets a refresh writes hold the same rows again, and one of them answers for all.
-        if self.replay_until.as_ref().is_some_and(|u| pos >= *u) {
+        // The mark is this server's binlog end. An adopted cursor's position is another server's
+        // (`foreign_start`), so it cannot pass the mark, and comparing the two would close the
+        // window at random (#576).
+        if !self.foreign_start && self.replay_until.as_ref().is_some_and(|u| pos >= *u) {
             self.replay_until = None;
             self.replay_unread.clear();
             debug!(position = %pos, "replay window closed: the targets of every view hold the same rows again");
@@ -950,6 +947,23 @@ impl Engine {
             // the boundary (ruling 6).
             self.persisted = saved;
             self.persisted_at = pos.clone();
+            // #576: the row now holds a position in this server's own coordinates, so this
+            // server's identity can join it (`identity_owed`). It goes second, never first:
+            // between the two statements the row still names the server that wrote the adopted
+            // cursor, and a start reads such a row as an adoption again, which the set answers.
+            if !self.foreign_start {
+                if let Some(identity) = self.identity_owed.take() {
+                    let instance = &self.cfg.instance_id;
+                    let stored = self
+                        .meta
+                        .run(async |c| meta::save_identity(c, instance, &identity).await)
+                        .await;
+                    if let Err(err) = stored {
+                        self.identity_owed = Some(identity);
+                        return Err(err);
+                    }
+                }
+            }
         }
         // A refused rewrite publishes **nothing**. The first version of this branch sent the
         // fixed-size `binlog_file`/`binlog_pos` half at the position the run had merely *read*, so the
@@ -986,32 +1000,8 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::engine::build::tests::*;
-    use crate::engine::build::*;
-    use crate::engine::connect::role_dsn_tests::*;
-    use crate::engine::connect::*;
-    use crate::engine::fence::lock_task_tests::*;
-    use crate::engine::fence::*;
-    use crate::engine::flush::tests::*;
-    use crate::engine::flush::*;
-    use crate::engine::indexes::tests::*;
-    use crate::engine::indexes::*;
-    use crate::engine::lag::tests::*;
     use crate::engine::lag::*;
-    use crate::engine::plan::tests::*;
-    use crate::engine::plan::*;
-    use crate::engine::read::tests::*;
-    use crate::engine::read::*;
-    use crate::engine::refresh::*;
-    use crate::engine::routes::tests::*;
-    use crate::engine::routes::*;
-    use crate::engine::slots::tests::*;
-    use crate::engine::slots::*;
-    use crate::engine::startup::managed_service_tests::*;
     use crate::engine::startup::*;
-    use crate::engine::stream::clock_tests::*;
-    use crate::engine::stream::tests::*;
-    use crate::engine::stream::*;
     use crate::engine::*;
 
     /// The served-rebuild floor a restart keeps covers exactly the rows `meta::serve_rebuild`

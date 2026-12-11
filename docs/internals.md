@@ -54,22 +54,33 @@
   across `orders`, `order_items` and `payments` become one refresh of unit 42.
 * **Non-blocking reads, diff writes.** Sources are read only with plain, non-locking `SELECT`s
   (READ COMMITTED), never with `INSERT … SELECT`. Fresh rows are compared with the materialized
-  rows of each unit, and only the units that changed are written, one transaction per chunk of
-  units and target.
+  rows of each unit, and only the units that changed are written, per chunk of units and target:
+  the chunk's statements each commit on their own (a transaction held every row lock of the chunk
+  to its `COMMIT`, so two chunks locking the same rows in different orders deadlocked, #331), and
+  they run in one sorted key order every writer uses, so concurrent chunks queue instead of
+  deadlocking. The resume position is saved only after a whole chunk succeeded, so a chunk cut in
+  half by a crash is safe: the replay re-reads the table and writes exactly what is still missing.
 * **Upserts by row key.** Most view tables have a unique row key: the unit (the PRIMARY KEY, or
   the unique index `_lv_row` when the unit can be NULL or is hidden) for grouped and single-table
   views, the unit plus the lineage columns (`_lv_row`) for select/join views whose other tables
   all carry their primary key as lineage. In a changed unit only the rows that differ are
-  written: rows that vanished are deleted by key (batched `IN` lists and `BETWEEN` ranges), then
-  changed and new rows go in as multi-row `INSERT … ON DUPLICATE KEY UPDATE` (with a row alias on
-  MySQL and Percona, `VALUES()` on MariaDB). Deleting first keeps keys the server deems equal
-  but that differ in bytes (case, trailing spaces) correct. A key with a NULL never conflicts in
+  written: changed and new rows go in as multi-row `INSERT … ON DUPLICATE KEY UPDATE` (with a row
+  alias on MySQL and Percona, `VALUES()` on MariaDB), and only then are the rows that vanished
+  deleted by key (batched `IN` lists and `BETWEEN` ranges), so a unit never stands empty mid-write
+  and a replay from the saved position still finds it. A key the server deems equal but that
+  differs in bytes (case, trailing spaces) is handled by that upsert, which fires on the row the
+  table holds and rewrites its stored key to the new spelling. A key with a NULL never conflicts in
   a unique index, so such rows are deleted and inserted again. Views without a row key (a table
   joined straight on the unit, such as `orders JOIN order_items ON i.order_id = o.id`, one
-  without a primary key, unit columns that can only be indexed by a prefix) delete their
-  changed units and insert their rows again. Statements are bounded by
-  `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A table
-  built by a version without upserts lacks `_lv_row` and is rebuilt once on resume.
+  without a primary key, unit columns that can only be indexed by a prefix) are written as a
+  multiset: the new copies of each row value go in first, then the surplus old copies are deleted
+  one per copy by their exact values — again, a unit is never absent in between. Statements are
+  bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
+  table built by a version without upserts lacks `_lv_row` and is rebuilt once on resume. On a
+  table with a declared UNIQUE the writes of a chunk are ordered so that no statement takes a
+  unique value another row of the chunk still holds: frees before takes, and a changed row that
+  keeps a unique value moved in place by one `UPDATE`, keyed and keyless chunks alike
+  (`src/mv/order.rs`, #650; [views](views.md#declared-indexes) has what that costs a swap).
 * **Values as stored.** lazyview's sessions drop `STRICT_*`, `NO_ZERO_DATE` and `NO_ZERO_IN_DATE`
   from the server's `sql_mode`, and the parser flags `ANSI_QUOTES`, `PIPES_AS_CONCAT`,
   `HIGH_NOT_PRECEDENCE`, `NO_BACKSLASH_ESCAPES` and `IGNORE_SPACE` (definitions are read and SQL
@@ -97,7 +108,7 @@
   synthesized child events for a parent delete or key update); per flush, nothing; in memory,
   one entry per kept child row, with every view's rows together bounded by ONE process-wide pot
   (`Config::mem.cascade_hold_bytes`, half a hold: `U / 8` of the memory budget; the sizing rule and
-  its arithmetic are in `src/mem.rs`). Each version charges its own counter
+  its arithmetic: [performance](performance.md#memory-what-is-bounded-and-by-what), `src/mem.rs`). Each version charges its own counter
   (`ViewDirty::cache_bytes`) to the shared `cascade` gauge
   (`crate::metrics::HeldGauge`, one registry per process), and the keep site
   (`accumulate::cache_child`) refuses the child row the moment the gauge's aggregate — every
@@ -129,8 +140,16 @@
   needs it: the first materialized read of a lookup that asks that target — the lineage, presence and
   cascade-name reads, the ones that resolve units from the view's own rows (`presence_lookups`,
   `name_lookups` and `lineage_lookup`, `src/engine/read.rs:612-700`) — or the job's own dial, when no
-  read asked it (`dial`, `src/engine/catchup.rs:612`). The engine's own read dials on demand the same
-  way (`Engine::read_materialized`, `src/engine/read.rs:258`). A target that does not answer one of
+  read asked it (`dial`, `src/engine/catchup.rs:612`). Its source session is a `SourceConn`, the
+  type of the engine's own query and metadata connections (`src/engine/connect.rs`), so each of its
+  round trips — the lookups' statements and the position read (`BufferedCtx::sq`,
+  `BufferedCtx::current_position`, `src/engine/catchup.rs`) — runs under the one liveness rule:
+  while the source answers a connect of its own every `LAZYVIEW_TARGET_TIMEOUT_MS`. A silence ends
+  the run with a timeout, and its report takes the existing arm of a failed catch-up
+  (`finish_next`, `src/engine/build.rs`): a timeout is not `is_transient`, so it heals none of the
+  engine's own connections, the buffer is merged back and the version rebuilds on the replan
+  backoff — no second retry policy (#639). The engine's own read dials on demand the same way
+  (`Engine::read_materialized`, `src/engine/read.rs:258`). A target that does not answer one of
   the run's reads is not asked again by that run's lookups — the next target holds the same rows of
   the shadow — but the job dials it too, and a target that does not answer there either is one the
   run failed on: the round that reads the report takes that target down, its state row carries the

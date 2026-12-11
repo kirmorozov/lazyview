@@ -443,6 +443,63 @@ services:
       - pg17-tls:/var/lib/postgresql/data
       - ./tmp/ci-pg-tls:/certs:ro
 
+  # mysql84 with TLS REQUIRED — the MySQL-family half of the harness's own TLS leg
+  # (tests/tls_harness.rs, PR #673). NOT a matrix member: the same pinned image as mysql84 above and
+  # the same docker/initdb mount (so lv/lv and lvtest come from the same SQL as every flavor), with
+  # `require_secure_transport=ON`, the flag the managed rows get from the AWS parameter family
+  # (deploy/cloud-test/aws/lib/params.ts: REQUIRE_SECURE_TRANSPORT_PARAMETER). So this is the
+  # configuration the weekly managed run actually meets, not a special one invented for a test.
+  # Why a server of its own instead of mysql84 with the flag set at runtime: mysql84 answers the
+  # whole job's other steps (the sources, the chaos scenarios) in plaintext, and a step that sets a
+  # server-global and dies before resetting it hands the next step a refused connection. One flag at
+  # boot, on a server nothing else uses, cannot drift and cannot leak.
+  # Why the flag at all, when a driver could negotiate TLS by itself: it is the control of the pair.
+  # `Ssl_cipher` non-empty on a session is only evidence about the DSN's `require_ssl=true` if the
+  # same server, reached with every TLS parameter stripped from that DSN, answers with a refusal.
+  # No certificate script here (unlike the two pg TLS services above): `mysqld` self-signs its pair at
+  # data-directory initialisation, because no --ssl-ca is given. That pair is chained to nothing the
+  # webpki roots know, which is the ONLY reason the leg's DSN carries its two verify switches; on a
+  # managed row Amazon's CA is in that bundle and the run's entrypoint
+  # must pass neither switch (tests/tls_harness.rs' header says why, and why a managed run that sets
+  # them has stopped authenticating the database it reads). performance_schema is off as on every
+  # other MySQL here; the leg asks the server for its session state with SHOW SESSION STATUS.
+  mysql84-tls:
+    <<: *mysql-common
+    image: mysql:8.4.13
+    ports: ["127.0.0.1:33684:3306"]
+    # The matrix's flags it does not need: no binlog (nothing is read from it — the harness only
+    # connects and asks the server about the session) and so no GTIDs and no server-id.
+    command:
+      - --skip-name-resolve
+      - --mysqlx=OFF
+      - --performance-schema=OFF
+      - --require-secure-transport=ON
+      - --temptable-max-ram=1G
+      - --innodb-buffer-pool-size=128M
+      - --max-connections=50
+    volumes:
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+      - mysql84-tls:/var/lib/mysql
+    # NOT the anchor's healthcheck: that one is a PLAINTEXT TCP probe (`mysql --protocol=TCP -ulv
+    # -plv -e "SELECT 1"`), and a server with `require_secure_transport=ON` refuses exactly that — the
+    # service would sit unhealthy forever and `up --wait`, then scripts/ci-compose-require-up.sh, would
+    # fail the job for a reason that reads like a dead server. Same probe, over TLS: `--ssl-mode=REQUIRED`
+    # is what `require_ssl=true` means on the DSN side (encrypt, verify nothing), so the health gate
+    # passing is itself the first proof that the flag took effect at boot.
+    healthcheck:
+      test: ["CMD", "mysql", "--protocol=TCP", "-h127.0.0.1", "--ssl-mode=REQUIRED",
+             "-ulv", "-plv", "-e", "SELECT 1", "lvtest"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+    # The anchor's 3 GiB is for a server under binlog and join load; this one answers two small
+    # queries per case, so it takes a quarter of the memory a matrix flavor gets.
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
   mariadb118:
     <<: *mariadb-common
     image: mariadb:11.8.10
@@ -1223,3 +1280,7 @@ volumes:
   # it serves comes from tmp/ci-pg-tls, mounted read-only, so a re-issue is `scripts/pg-tls-cert.sh`
   # plus a restart and there is no certificate volume to keep in step with anything.
   pg17-tls:
+  # the TLS-requiring MySQL-family server of the harness TLS leg (see the mysql84-tls service): the
+  # one flag at boot is what makes that leg's non-empty `Ssl_cipher` evidence about the DSN's
+  # `require_ssl=true` instead of evidence about a driver default.
+  mysql84-tls:

@@ -64,11 +64,13 @@
 //!   [`crate::supervisor`]'s `Policy::CONNECT` run at the network edge
 //!   by whoever wires the stream loop, the way the target's writes do. A transport with its own
 //!   reconnect loop would be the second retry policy the owner rule forbids.
-//! - **It surfaces two events, not six.** `KeepAlive` is the client's own business (it answers
-//!   `reply_requested` itself), and `Begin`, `Message` and `StoppedAt` are the stream layer's (S2g)
-//!   — a transport that dropped them silently into `Data` would lie about transaction boundaries, so
-//!   they are dropped *as events* and documented here, while the commit boundary the caller needs
-//!   to ack from is [`Event::Commit`].
+//! - **It surfaces four events, not six.** `KeepAlive` is still answered here (the caller never
+//!   sees the request), and a pgoutput `Message` and `StoppedAt` remain the stream layer's or
+//!   nobody's — a transport that dropped them silently into `Data` would lie about transaction
+//!   boundaries. What the caller does get, in the server's order, is the transaction's own shape:
+//!   [`Event::Begin`] (the xid and final position, which exist nowhere else on the wire), the rows
+//!   as [`Event::Data`], [`Event::Commit`] as the position to ack from, and [`Event::Heartbeat`]
+//!   whenever the server kept the session alive without a commit in between (S2g).
 //! - **It reads no server below PostgreSQL 17.** The owner's floor for a SOURCE (2026-12-03),
 //!   stated once at [`MIN_SOURCE_MAJOR`] and enforced by [`check_server_version`] inside
 //!   [`ReplicationStream::open`]: the session is refused before a slot or a publication exists,
@@ -142,6 +144,23 @@ pub enum Event {
         /// server sent no position at all for it, so it is never an ack point.
         end: u64,
     },
+    /// The transaction the following [`Event::Data`] events belong to has begun — read off its
+    /// `Begin` record, which the client decodes rather than drops (S2g).
+    Begin {
+        /// The server's transaction id (`u32`, the value `pg_current_xact_id()` prints). What a
+        /// consumer keys a per-transaction state on; the only thing the stream costs per event.
+        xid: u32,
+        /// Where the transaction's changes end - PostgreSQL's `final_lsn` of the `Begin` record,
+        /// the same number the `Commit` record carries as its own `lsn` field (measured on a live
+        /// slot: Begin `final_lsn` = `2/132FE0F8`, the commit record's `lsn` = the same, its
+        /// `end_lsn` = `2/132FE128`). It is therefore always BELOW the `end` of the
+        /// [`Event::Commit`] that closes this transaction, and the gap between the two is the commit
+        /// record itself (48 bytes measured). The pair is what a consumer asserts: no other
+        /// transaction's records can land between a `Begin` and its `Commit`, so a stream that lost a
+        /// record between the boundaries breaks the pairing and the assertion notices. `Commit.end`,
+        /// not this, is the position to ack.
+        final_lsn: u64,
+    },
     /// The transaction the preceding [`Event::Data`] events belong to is committed.
     Commit {
         /// The position to hand to [`ReplicationStream::acknowledge`] once that transaction is
@@ -149,6 +168,12 @@ pub enum Event {
         /// reserving WAL below it.
         end: u64,
     },
+    /// The server kept the session alive (`KeepAlive`) and nothing committed since the previous
+    /// event. Advisory: a beat the queue cannot take is dropped rather than waited on
+    /// ([`crate::pgsrc::walsender`], `a_beat_the_queue_cannot_take_is_dropped_and_the_reply_is_still_answered`),
+    /// so a consumer sees beats when it is keeping up — which is exactly when the distinction
+    /// "idle" versus "stalled" matters.
+    Heartbeat,
 }
 
 /// A live walsender session that streams one logical slot.
@@ -299,6 +324,10 @@ impl ReplicationStream {
                 end,
             })),
             Some(StreamEvent::Commit { end }) => Ok(Some(Event::Commit { end })),
+            Some(StreamEvent::Begin { xid, final_lsn }) => {
+                Ok(Some(Event::Begin { xid, final_lsn }))
+            }
+            Some(StreamEvent::Heartbeat) => Ok(Some(Event::Heartbeat)),
         }
     }
 
@@ -466,7 +495,7 @@ fn replication_config(
     publication: &str,
     options: &Options,
 ) -> Result<(ReplicationConfig, Option<TlsSetup>)> {
-    let (dsn, sslmode, sslrootcert) = split_tls_params(dsn);
+    let (dsn, sslmode, sslrootcert) = crate::tls::split_tls_params(dsn);
     let target = tokio_postgres::Config::from_str(&dsn).context("parsing the source DSN")?;
     let [host] = target.get_hosts() else {
         bail!("the source DSN must name exactly one host");
@@ -568,83 +597,6 @@ fn replication_config(
         cfg = cfg.with_options(opts);
     }
     Ok((cfg, tls))
-}
-
-/// Pulls `sslmode=` and `sslrootcert=` out of a DSN, in either form libpq accepts: the URL form's
-/// query block (`postgres://…/db?sslmode=require&sslrootcert=%2Fca.pem`) and the keyword/block
-/// form (`host=h port=1 sslmode=require`). Both values come back percent-decoded the way
-/// [`crate::config`] encodes them (its `encode` is what puts `%XX` in a `<NAME>_TLS_CA` path); the
-/// DSN that is returned has the two parameters removed and everything else left exactly as it was,
-/// so `tokio_postgres::Config` parses a string it understands.
-///
-/// The keys are matched case-insensitively because libpq's parameter names are, and a repeated key
-/// keeps the last value — PostgreSQL's own rule for a DSN that names a parameter twice.
-fn split_tls_params(dsn: &str) -> (String, Option<String>, Option<String>) {
-    // The URL form: parameters after the first `?` of a `postgres://` / `postgresql://` string.
-    if let Some(scheme_end) = dsn.find("://") {
-        let scheme = &dsn[..scheme_end];
-        let url =
-            scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql");
-        if url {
-            let Some((base, query)) = dsn.split_once('?') else {
-                return (dsn.to_string(), None, None);
-            };
-            let mut kept = Vec::new();
-            let (mut mode, mut root) = (None, None);
-            for p in query.split('&') {
-                match take_param(p) {
-                    Param::Mode(v) => mode = Some(v),
-                    Param::Root(v) => root = Some(v),
-                    Param::Other => kept.push(p),
-                }
-            }
-            if mode.is_none() && root.is_none() {
-                return (dsn.to_string(), None, None);
-            }
-            let rest = if kept.is_empty() {
-                base.to_string()
-            } else {
-                format!("{base}?{}", kept.join("&"))
-            };
-            return (rest, mode, root);
-        }
-    }
-    // The keyword/value form: space-separated `key=value` blocks.
-    let mut kept = Vec::new();
-    let (mut mode, mut root) = (None, None);
-    for p in dsn.split_whitespace() {
-        match take_param(p) {
-            Param::Mode(v) => mode = Some(v),
-            Param::Root(v) => root = Some(v),
-            Param::Other => kept.push(p),
-        }
-    }
-    if mode.is_none() && root.is_none() {
-        return (dsn.to_string(), None, None);
-    }
-    (kept.join(" "), mode, root)
-}
-
-/// What one DSN parameter turned out to be.
-enum Param {
-    Mode(String),
-    Root(String),
-    Other,
-}
-
-/// One `key=value` piece of a DSN's parameter block, matched case-insensitively (libpq's own rule
-/// for parameter names) and percent-decoded for the two values the source reads itself.
-fn take_param(p: &str) -> Param {
-    let Some((k, v)) = p.split_once('=') else {
-        return Param::Other;
-    };
-    if k.eq_ignore_ascii_case("sslmode") {
-        Param::Mode(crate::secrets::percent_decode(v))
-    } else if k.eq_ignore_ascii_case("sslrootcert") {
-        Param::Root(crate::secrets::percent_decode(v))
-    } else {
-        Param::Other
-    }
 }
 
 /// A slot name reaches the server unquoted — the loop interpolates it into `START_REPLICATION
@@ -1118,46 +1070,6 @@ TU2rA6u3L8jAq6q/Vp+w0gVduLnZG5Y+Q+mEdj1Uo5s3tTPH+4HuC4yez+3obgRv\n\
 y8HxcWdsNAOhl6CwsN/xr311A6AfNBtPUdVCvC+7ZQ7Rjz59/m4dtHDngQSzSWxU\n\
 HaxHvqzPG8alX2txR4HC0w18Zlsro/oqmY1dpGU=\n\
 -----END CERTIFICATE-----\n";
-
-    /// What the DSN splitter must never do: lose a parameter the parse depends on, or leave a
-    /// `verify-full` behind for tokio-postgres to choke on (#521, the target's open issue). Both
-    /// libpq forms are checked, and a DSN with neither parameter comes back byte-identical.
-    #[test]
-    fn split_tls_params_leaves_everything_else_as_it_was() {
-        let untouched = "postgres://lv:lv@db.internal:6432/lvtest?application_name=lvsrc";
-        let (dsn, mode, root) = split_tls_params(untouched);
-        assert_eq!(
-            dsn, untouched,
-            "a DSN with no TLS parameters is not rewritten"
-        );
-        assert!(mode.is_none() && root.is_none());
-
-        let (dsn, mode, root) = split_tls_params(
-            "postgres://lv:lv@h/db?sslmode=verify-full&application_name=lvsrc&sslrootcert=%2Ftmp%2Fca.pem",
-        );
-        assert_eq!(mode.as_deref(), Some("verify-full"));
-        assert_eq!(root.as_deref(), Some("/tmp/ca.pem"));
-        assert_eq!(dsn, "postgres://lv:lv@h/db?application_name=lvsrc");
-        // tokio-postgres parses what is left (this is the whole point of the split).
-        tokio_postgres::Config::from_str(&dsn).expect("the rest of the DSN still parses");
-
-        // Keyword/value form, both parameters, in the middle of the block.
-        let (dsn, mode, root) = split_tls_params(
-            "host=db.internal port=5432 user=lv dbname=db sslmode=require options=-c%20DateStyle%3DISO",
-        );
-        assert_eq!(mode.as_deref(), Some("require"));
-        assert!(root.is_none());
-        assert_eq!(
-            dsn,
-            "host=db.internal port=5432 user=lv dbname=db options=-c%20DateStyle%3DISO"
-        );
-
-        // A query block that holds nothing else loses its `?` (an empty query is not a parameter).
-        let (dsn, mode, _) =
-            split_tls_params("postgres://lv:lv@h/db?sslmode=require&sslmode=verify-full");
-        assert_eq!(mode.as_deref(), Some("verify-full"), "the last one wins");
-        assert_eq!(dsn, "postgres://lv:lv@h/db");
-    }
 
     #[test]
     fn the_dsn_fills_the_crate_config() {
