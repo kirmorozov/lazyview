@@ -40,6 +40,12 @@
 #      Names carrying a $ are the loop list's job, not the grep's. An invocation is read only
 #      where the run block RUNS one: `cargo test` inside a quoted message is prose, and a
 #      continued line that begins with a shell command is a new command, not more arguments.
+#      A name that carries `::` is judged as the WHOLE path, not only as its last segment: cargo
+#      prints a test's full module path, so after a fn moves module `--exact a::b::tests::x` runs
+#      nothing and reports ok and the step's own `^test a::b::tests::x ... ok` grep can never
+#      match, while the fn's name still exists (#664). The `mod` chain is walked from the crate
+#      root the step's scope names (the resolver of scripts/guard-mechanical.sh's PIN check, moved
+#      here when the two name gates became one).
 #      A step whose body lives OUTSIDE the workflow is read with its step: a run: block that contains
 #      an interpolation is parsed by GitHub as ONE expression with a length cap, so the big bodies are
 #      scripts called by a short run: line — every scripts/*.sh whose header carries the
@@ -66,6 +72,20 @@
 #      scripts/guard-mechanical.sh build sandbox scripts with a cat redirect this way) —
 #      only that one file is excused: a reader-command naming the same absent path from
 #      another file still blocks, and the self-test proves both sides.
+#
+#   5. EVERY TEST PATH A CI FILE OUTSIDE THE WORKFLOWS PINS STILL RESOLVES. scripts/** and the
+#      non-workflow files of .github/** — the files the retired PIN check of
+#      scripts/guard-mechanical.sh read: an --exact/--skip argument, a for-t-in list, the test
+#      column of a ci-cells-shaped table, or the unambiguous `a::b::tests::<fn>` shape. A name
+#      resolves through class 2's module chain (any crate root: these files carry no step scope);
+#      a filter resolves as a NAME PREFIX (a test fn under the module starts with it) or as a
+#      MODULE (the module holds a test). This is where ci-cells' LEGS filters are proven at LINT
+#      time — the ci-cells --self-test proves them again against the built binaries' --list, many
+#      minutes later in build-tests. A path only PROSE names blocks nothing (it misleads a reader,
+#      it does not break a job), and the gate's own file is exempt: its --self-test fixtures quote
+#      dead paths of the throwaway repo they build, and a gate that reports its own fixtures
+#      cannot be trusted to report anybody else's.
+#
 #      scripts/chaos-gate.sh keeps the known-red ENTRIES honest at run time;
 #      this gate keeps every other name CI leans on honest at lint time, and the ci-cells
 #      self-test (build-tests, on the binaries --list) keeps the legs and tiers honest.
@@ -363,7 +383,7 @@ nf_wf_awk='
   match(s, /lv_shard_d_proof[ \t]+[A-Za-z0-9_]+[ \t]+[A-Za-z0-9_]+/) {
     tt = substr(s, RSTART, RLENGTH); sub(/lv_shard_d_proof[ \t]+/, "", tt)
     split(tt, ab, /[ \t]+/)
-    if (ab[1] != "shard_d_proof") add_record("N", ln, ab[2], "name", ab[1])
+    add_record("N", ln, ab[2], "name", ab[1])
     next
   }
   # ---- grep -q "^test NAME \.\.\. ok -------------------------------------------------------------
@@ -569,7 +589,7 @@ run_check() {
     has_substring() { awk -F'\t' -v p="$2" 'index($1, p) > 0 { f = 1 } END { exit !f }' "$1"; }
 
     bad=0
-    n_names=0 n_kr=0 n_strict=0 n_refs=0
+    n_names=0 n_kr=0 n_strict=0 n_refs=0 n_pinned=0
     err() { echo "::error title=named-flakes::${1}:${2}: ${3}"; bad=$((bad + 1)); }
     scope_desc() { case ${1:-} in
         "") echo "the tree" ;;
@@ -577,6 +597,179 @@ run_check() {
         "lib") echo "the library unit tests" ;;
         *) echo "the binary [$1]" ;;
       esac; }
+
+    # ---- the module chain of a ::-qualified name ---------------------------------------------------
+    # Ported from the PIN check of scripts/guard-mechanical.sh when the two name gates were merged
+    # (the owner's bloat rule: one mechanism for every name CI asserts on). What it adds to the
+    # last-segment check below is the module part: cargo prints a test's WHOLE module path, so once a
+    # fn moves module, `--exact a::b::tests::x` runs NO test and reports ok and the step's own
+    # `grep -q "^test a::b::tests::x ... ok$"` can never match, while the name itself survives the
+    # move and looks fine. That is #664, found hours into a run. This walks `mod` declarations from the
+    # crate root the step's scope names — file or inline, honouring #[path], and both the sidecar dir
+    # (src/analyze.rs + mod build; -> src/analyze/build.rs) and the plain one (the tests/common/mod.rs
+    # every integration crate declares) — to the module the path names, and asks for the fn there.
+    # The guard read HEAD through git; this gate reads the checkout, the way the rest of it does.
+    mod_dir() {                            # <file> -> the sidecar dir its submodules live in
+      local d b
+      d=${1%/*}; b=${1##*/}; b=${b%.rs}
+      case $b in
+        lib | main | mod) printf '%s' "$d" ;;
+        *)                printf '%s/%s' "$d" "$b" ;;
+      esac
+    }
+    crate_roots() {                        # <scope> -> the crate root files that scope compiles
+      local s
+      if [ -z "${1:-}" ]; then                          # an unknown scope is every crate in the tree
+        grep -E '^(src/(lib|main)\.rs|src/bin/[^/]+\.rs|tests/[^/]+\.rs)$' "$work/rust_files"
+      else
+        for s in $1; do
+          case $s in
+            lib | lazyview) grep -E '^(src/(lib|main)\.rs|src/bin/[^/]+\.rs)$' "$work/rust_files" ;;
+            \*)             grep -E '^tests/[^/]+\.rs$'                        "$work/rust_files" ;;
+            *)              [ -f "$nf_root/tests/$s.rs" ] && printf 'tests/%s.rs\n' "$s" ;;
+          esac
+        done
+      fi | sort -u
+    }
+    declares_mod() {                       # <file> <seg> -> that file declares `mod <seg>;` or `{`
+      grep -qE "(^|[^A-Za-z0-9_])mod[[:space:]]+$2[[:space:]]*[;{]" "$nf_root/$1" 2>/dev/null
+    }
+    # Walks the `mod` chain of <token> from the crate root <file>, then asks what CI needs of the
+    # module it lands on. <mode> is what the path is used as: an exact NAME (the fn is there and
+    # carries a test attribute), a name PREFIX (a test fn under it STARTS with the last segment —
+    # a --skip or a LEGS filter), or a whole MODULE (every segment is a module and the module still
+    # holds a test of some kind). A fn whose name is right but whose module prefix is gone is the
+    # exact mode answering NO; a filter matching nothing is the other two answering NO.
+    resolve_chain() {
+      local file=$1 token=$2 mode=${3:-exact} segs=() want seg body from i found lineno decl d pathattr c hits h start back
+      IFS='|' read -r -a segs <<<"$(printf '%s' "$token" | sed 's/::/|/g')"
+      local nmods
+      case $mode in
+        module) nmods=${#segs[@]} ;;                      # every segment is a module
+        *)      nmods=$(( ${#segs[@]} - 1 )); want=${segs[$nmods]} ;;   # the last one is the test fn
+      esac
+      from=1
+      local s
+      for (( s = 0; s < nmods; s++ )); do
+        seg=${segs[$s]}
+        body=$(sed -n "$from,\$p" "$nf_root/$file" 2>/dev/null) || return 1
+        found=$(printf '%s\n' "$body" | grep -nE "(^|[^A-Za-z0-9_])mod[[:space:]]+$seg[[:space:]]*[;{]" | head -1)
+        [ -n "$found" ] || return 1
+        lineno=${found%%:*} decl=${found#*:}
+        from=$(( from + lineno ))
+        if [[ $decl == *"{"* ]]; then continue; fi        # inline module: same file, below it
+        pathattr=$(printf '%s\n' "$body" | sed -n "$(( lineno > 1 ? lineno - 1 : 1 ))p" \
+                     | grep -oE '#\[path[[:space:]]*=[[:space:]]*"[^"]*"' | grep -oE '"[^"]*"' | tr -d '"')
+        if [ -n "$pathattr" ]; then
+          file="${file%/*}/$pathattr"
+          [ -f "$nf_root/$file" ] || return 1
+        else
+          d=$(mod_dir "$file")
+          if   [ -f "$nf_root/$d/$seg.rs" ];      then file=$d/$seg.rs
+          elif [ -f "$nf_root/$d/$seg/mod.rs" ];  then file=$d/$seg/mod.rs
+          elif [ -f "$nf_root/${file%/*}/$seg.rs" ];     then file=${file%/*}/$seg.rs
+          elif [ -f "$nf_root/${file%/*}/$seg/mod.rs" ]; then file=${file%/*}/$seg/mod.rs
+          else return 1; fi
+        fi
+        from=1
+      done
+      body=$(sed -n "$from,\$p" "$nf_root/$file" 2>/dev/null) || return 1
+      if [ "$mode" = module ]; then                       # a module filter only asks for a test in there
+        grep -qE '#\[[[:space:]]*(tokio::)?test(_case)?([^a-z_]|$)' <<<"$body" || return 1
+        grep -qE "(^|[^A-Za-z0-9_])fn[[:space:]]+[a-z_][A-Za-z0-9_]*[[:space:]]*\(" <<<"$body"
+        return
+      fi
+      # a name prefix (a --skip or a LEGS filter) selects every test whose name STARTS with it
+      local re
+      case $mode in
+        prefix) re="(^|[^A-Za-z0-9_])fn[[:space:]]+$want[A-Za-z0-9_]*[[:space:]]*[\(<]" ;;
+        *)      re="(^|[^A-Za-z0-9_])fn[[:space:]]+$want[[:space:]]*[\(<]" ;;
+      esac
+      hits=$(printf '%s\n' "$body" | grep -nE "$re" | cut -d: -f1)
+      for h in $hits; do
+        start=$(( h - 15 < 1 ? 1 : h - 15 ))
+        back=$(printf '%s\n' "$body" | sed -n "${start},${h}p")
+        if grep -qE '#\[[[:space:]]*(tokio::)?test(_case)?([^a-z_]|$)' <<<"$back"; then return 0; fi
+      done
+      return 1
+    }
+    test_path_resolves() {                   # <token> <scope> — does the fn still live at that path?
+      local token=$1 scope=$2 first root roots
+      first=${token%%::*}
+      [ "$first" != "$token" ] || return 1               # a single segment names no module
+      roots=$(crate_roots "$scope")
+      [ -n "$roots" ] || roots=$(crate_roots "")         # a scope no root answers to: try them all
+      for root in $roots; do
+        declares_mod "$root" "$first" && resolve_chain "$root" "$token" exact && return 0
+      done
+      return 1
+    }
+    # The same question of a path a SCRIPT pins: no step scope to read, so every crate root in the
+    # tree gets the chain walk, and <mode> is name / prefix / module as the using line uses it.
+    path_resolves() {
+      local token=$1 mode=${2:-exact} first root
+      first=${token%%::*}
+      [ "$first" != "$token" ] || return 1
+      for root in $(crate_roots ""); do
+        declares_mod "$root" "$first" && resolve_chain "$root" "$token" "$mode" && return 0
+      done
+      return 1
+    }
+    # The test paths the CI files OUTSIDE the workflow YAML pin — scripts/** and the non-workflow
+    # files of .github/**: an --exact/--skip argument, a for-t-in list, the test column of a
+    # ci-cells-shaped table, or the unambiguous `a::b::tests::<fn>` shape. The extractor is the one
+    # scripts/guard-mechanical.sh's retired PIN check used, kept as the two name gates became one;
+    # GitHub's own command lines are stripped first or their titles read as paths, and a token only
+    # blocks where the line PUTS IT TO WORK — prose that mentions a module path misleads a reader,
+    # it does not break a job. The gate's own file is the one CI text that quotes test paths it does
+    # not run: its --self-test fixtures name paths of the throwaway repo they build, and a gate that
+    # reports its own fixtures cannot be trusted to report anybody else's.
+    pinned_tokens() {
+      local f
+      while IFS= read -r f; do
+        awk -v F="$f" '
+          BEGIN { OFS = "\t" }
+          function stripcmds(s,   out, p, q) {
+            out = ""
+            while (1) {
+              if (match(s, /::(error|warning|notice|debug|group|endgroup|stop-commands)[^\n]*::/)) {
+                out = out substr(s, 1, RSTART - 1); s = substr(s, RSTART + RLENGTH); continue
+              }
+              return out s
+            }
+          }
+          {
+            line = stripcmds($0)
+            ctx = cont
+            if (line ~ /--(exact|skip)([= \t]|$)/) ctx = 1
+            if (line ~ /(^|[;&| \t])for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/) ctx = 1
+            if (F ~ /ci-cells\.sh$/ && line ~ /^[a-z][a-z0-9_]*[ \t]+[a-z][a-z0-9_]*(::[a-z][a-z0-9_]+)+[ \t]/) ctx = 1
+            s = line
+            while (match(s, /[a-z][a-z0-9_]*(::[a-z][a-z0-9_]+)+/)) {
+              t = substr(s, RSTART, RLENGTH)
+              pre = (RSTART > 1) ? substr(s, RSTART - 1, 1) : " "
+              s = substr(s, RSTART + RLENGTH)
+              post = substr(s, 1, 1)
+              if (pre ~ /[A-Za-z0-9_.\/:-]/) continue
+              # a `::` right after the match is a filter (a whole module), not part of a name; any
+              # other character that could make the token part of a longer word (`::error`, `a.b`,
+              # `x/y`) rejects it
+              if (post != "" && post !~ /[:A-Za-z0-9_.\/-]/) post = " "
+              fmode = "exact"
+              if (post == ":") fmode = "module"
+              else if (post != " ") continue
+              # a ci-cells LEGS column and a --skip argument take a FILTER: `a::b::tests::x_` selects
+              # every test whose name starts with that, `a::b::tests::` every test of the module
+              if (fmode == "exact" && t ~ /_$/) fmode = "prefix"
+              if (ctx || t ~ /(^|::)(tests|tests_[a-z0-9_]+|[a-z0-9_]+_tests)(::|$)/) print "N", F, NR, t, fmode
+              else print "P", F, NR, t, fmode
+            }
+            cont = (line ~ /\\[ \t]*$/ || (line ~ /(^|[;&| \t])for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/ && line !~ /;/)) ? 1 : 0
+          }' "$f"
+      done < <(grep -E '\.(yml|yaml|sh|tsv|txt|md|py|json|toml)$' "$work/scan_files" \
+                 | grep -E '^(\.github|scripts)/' | grep -v '^\.github/workflows/' \
+                 | grep -v -x 'scripts/named-flakes-check.sh')   # (class 4 reads a \. here as a broken name)
+    }
 
     # ---- 1. known-red entries --------------------------------------------------------------------
     for spec in "tests/chaos-known-red.txt chaos" "tests/indexes-known-red.txt indexes" "tests/integration-known-red.txt *"; do
@@ -606,9 +799,10 @@ run_check() {
             if [ "$b" = filter ]; then
               has_substring "$set_path" "$a" || \
                 err "$wf" "$line" "test filter ${a} matches no test in $(scope_desc "$sc"): the run filters itself down to nothing (a rename? fix or delete the filter)"
-            else
-              has_exact "$set_path" "$last" || \
-                err "$wf" "$line" "asserted test name ${a} does not exist in $(scope_desc "$sc"): no #[test] fn ${last} there (a rename or a fabricated name: the grep/--exact gate could never match it)"
+            elif ! has_exact "$set_path" "$last"; then
+              err "$wf" "$line" "asserted test name ${a} does not exist in $(scope_desc "$sc"): no #[test] fn ${last} there (a rename or a fabricated name: the grep/--exact gate could never match it)"
+            elif [[ $a == *::* ]] && ! test_path_resolves "$a" "$sc"; then
+              err "$wf" "$line" "asserted test path ${a} is not at that module in $(scope_desc "$sc"): a #[test] fn ${last} is in the scope, but not under ${a%::*} — cargo prints the whole module path, so --exact ${a} runs no test at all and this step's own \"^test ${a} ... ok\" grep can never match: the test moved module, fix the path here"
             fi
             ;;
           S)
@@ -657,15 +851,35 @@ run_check() {
       esac
     done <"$work/refs"
 
+    # ---- 5. the test paths the CI files outside the workflows pin -----------------------------------
+    # scripts they run and the non-workflow .github/ files: every ::-qualified path the extractor
+    # says a line NAMES or FILTERS BY must still resolve at this checkout, through the same chain
+    # check class 2 uses (any crate root: these files carry no step scope). This is where ci-cells'
+    # LEGS filters are proven — at LINT time; the ci-cells --self-test proves them again against
+    # the built binaries' --list, many minutes later in build-tests.
+    while IFS=$'\t' read -r kind file line token mode; do
+      [ -n "${token:-}" ] || continue
+      [ "$kind" = N ] || continue                          # prose mentions a path, it does not gate on it
+      n_pinned=$((n_pinned + 1))
+      path_resolves "$token" "$mode" && continue
+      last=${token##*::}
+      case $mode in
+        module) err "$file" "$line" "the module filter ${token}:: matches no test anywhere in the tree: no #[test] of any kind lives under ${token} (renamed, moved or deleted: the leg that filters by it runs nothing and still reports ok: fix the filter)" ;;
+        prefix) err "$file" "$line" "the name filter ${token} matches no test anywhere in the tree: no #[test] fn under ${token%::*} starts with ${last} (renamed, moved or deleted: the filter runs nothing and the run reports ok: fix the filter)" ;;
+        *)      err "$file" "$line" "the test path ${token} this file pins resolves to nothing: no #[test] fn answers to that full module path (renamed, moved or deleted: --exact runs no test at all and the \"^test ${token} ... ok\" grep can never match)" ;;
+      esac
+    done < <(pinned_tokens)
+
     # ---- the verdict -------------------------------------------------------------------------------
     plural() { if [ "$1" -eq 1 ]; then printf '%s' "$2"; else printf '%s' "$3"; fi; }   # singular/plural
     report=("### Named-flakes check: ${n_names} $(plural "$n_names" asserted\ name asserted\ names), \
+${n_pinned} $(plural "$n_pinned" pinned\ path pinned\ paths), \
 ${n_kr} $(plural "$n_kr" known-red\ entry known-red\ entries), \
 ${n_strict} $(plural "$n_strict" strict\ switch strict\ switches), \
 ${n_refs} $(plural "$n_refs" broken\ reference broken\ references), ${bad} $(plural "$bad" finding findings)")
     if [ "$bad" -eq 0 ]; then
       report+=("")
-      report+=("> Every name CI trusts (known-red entries, by-name gates, strict switches, script paths) exists at this head: this step is green because the names check out, not because nobody looked.")
+      report+=("> Every name CI trusts (known-red entries, by-name gates, pinned paths, strict switches, script paths) exists at this head: this step is green because the names check out, not because nobody looked.")
     fi
     printf '%s\n' "${report[@]}"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -744,9 +958,16 @@ EOF
 #[test]
 fn common_eta_helper() {}
 EOF
+    cat >"$repo/tests/regressions.rs" <<'EOF'
+mod common;
+mod pinned;
+EOF
     cat >"$repo/tests/regressions/pinned.rs" <<'EOF'
 #[test]
 fn reg_theta_pinned_seed() {}
+EOF
+    cat >"$repo/src/lib.rs" <<'EOF'
+pub mod widget;
 EOF
     cat >"$repo/src/widget/mod.rs" <<'EOF'
 #[cfg(test)]
@@ -785,6 +1006,20 @@ EOF
 #!/usr/bin/env bash
 true
 EOF
+    cat >"$repo/scripts/ci-pinned-paths.sh" <<'EOF'
+#!/usr/bin/env bash
+# a script CI runs that pins lib tests by their WHOLE module path and filters a module and a name
+# prefix — the shapes this class gates outside the workflow YAML (the retired PIN check's subject)
+for t in widget::tests::widget_theta_lib_case; do
+  grep -q "^test $t ... ok$" lib.log || exit 1
+done
+LEGS='
+lib    widget::tests::              base
+lib    widget::tests::widget_theta_ base
+'
+# prose may name anything: widget::notes::anything_a_comment_may_mention is not a gate
+echo "$LEGS"
+EOF
     { printf '%s\n' "Run \`scripts/${FIX_SCRIPT}\` and read tests/slow-tier.txt for the tier list."
       printf '%s\n' 'The gate itself is scripts/chaos-gate.sh; the scratch scripts of the shared'
       printf '%s\n' "bench box (${SCRATCH_DOC}) are host environment, not commands to run from a clone."
@@ -816,6 +1051,18 @@ jobs:
             grep -q "^test ${t} \.\.\. ok$" it.log || exit 1
           done
           lv_shard_d_proof chaos chaos_beta_flaky_case "$LV_FILTER" "$run"
+      - name: the module-qualified lib gate
+        run: |
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --exact \
+            widget::tests::widget_theta_lib_case 2>&1 | tee lib2.log
+          grep -q '^test widget::tests::widget_theta_lib_case \.\.\. ok$' lib2.log || exit 1
+      - name: the module-qualified integration gate
+        run: |
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv regressions -- --color never --exact \
+            pinned::reg_theta_pinned_seed common::common_eta_helper 2>&1 | tee reg.log
+          for t in pinned::reg_theta_pinned_seed common::common_eta_helper; do
+            grep -q "^test $t \.\.\. ok$" reg.log || exit 1
+          done
   nightly:
     env:
       LAZYVIEW_TEST_STRICT: "widget_"
@@ -840,27 +1087,30 @@ EOF
 
   n_pass=0
   n_fail=0
-  # expect <name> <expected-rc> <must-contain...>   (a leading ! marks forbidden text).
+  # expect <name> <expected-rc> <must-contain...>   (a leading ! marks forbidden text; a leading
+  # "<n>~" asks for the text on at least n output lines, for a step that is wrong in two places).
   # Runs the checker over $repo as CI does; the mutations are applied by the caller.
   expect() {
     local name=$1 want_rc=$2; shift 2
     local -a wants=("$@")
-    local out rc want neg hay
+    local out rc want neg hay reps got
     out=$(bash "$GATE" --root "$repo" 2>&1); rc=$?
     if [ "$rc" -ne "$want_rc" ]; then
       echo "FAIL  $name: exit $rc, wanted $want_rc"; echo "----"; echo "$out"; echo "----"
       n_fail=$((n_fail + 1)); return
     fi
     for want in "${wants[@]}"; do
-      neg=0; hay="$want"
-      case "$want" in '!'*) neg=1; hay=${want#!} ;; esac
+      neg=0; hay="$want"; reps=1
+      case "$want" in [1-9]*'~'*) reps=${want%%~*}; hay=${want#*~} ;; esac
+      case "$hay" in '!'*) neg=1; hay=${hay#!} ;; esac
       if [ "$neg" -eq 1 ]; then
         if printf '%s\n' "$out" | grep -qF -- "$hay"; then
           echo "FAIL  $name: must NOT contain: $hay"; n_fail=$((n_fail + 1)); return
         fi
       else
-        if ! printf '%s\n' "$out" | grep -qF -- "$hay"; then
-          echo "FAIL  $name: missing: $hay"; echo "----"; echo "$out"; echo "----"
+        got=$(printf '%s\n' "$out" | grep -cF -- "$hay" || true)
+        if [ "${got:-0}" -lt "$reps" ]; then
+          echo "FAIL  $name: missing ($got of $reps lines): $hay"; echo "----"; echo "$out"; echo "----"
           n_fail=$((n_fail + 1)); return
         fi
       fi
@@ -987,6 +1237,54 @@ EOF
   sed -i '2s/.*/# the marker is gone: this file is ordinary shell to the gate now/' \
     "$repo/scripts/${FIX_STEP}"
   expect "an unmarked script is not read as a CI step" 0 "0 findings" "!phantom_script_case"
+
+  # The #664 shape, self-tested here together with the resolver ported from scripts/guard-mechanical.sh's
+  # PIN check. The fn keeps its name AND its binary; only its module moves. A name CI asserts on is a
+  # WHOLE path, because that is what cargo prints: --exact then matches nothing and the step still
+  # reports ok, and the same step's "^test ..." grep can never match — so every line of the step that
+  # names the path has to block, not just the first one.
+  fresh_repo
+  mv "$repo/tests/regressions/pinned.rs" "$repo/tests/regressions/moved.rs"
+  sed -i 's/^mod pinned;$/mod moved;/' "$repo/tests/regressions.rs"
+  expect "a test that moved module blocks every line that names its path" 1 \
+    'asserted test path pinned::reg_theta_pinned_seed' 'not at that module' \
+    '2~pinned::reg_theta_pinned_seed' '!common::common_eta_helper'
+
+  # ... and the same move on the lib side, where the module is a `mod tests` in the middle of the
+  # file: the fn is still a unit test of the lib, so only the module part can be what is wrong.
+  fresh_repo
+  sed -i 's/^mod tests;$/mod unit_tests;/' "$repo/src/widget/mod.rs"
+  mv "$repo/src/widget/tests.rs" "$repo/src/widget/unit_tests.rs"
+  expect "a lib test that moved out of mod tests blocks" 1 \
+    'asserted test path widget::tests::widget_theta_lib_case' 'not at that module'
+
+  # The paths a SCRIPT pins (the half of the retired PIN check the workflow-only class 2 would
+  # have lost): the name, the module filter and the name-prefix filter of scripts/ci-pinned-paths.sh
+  # all resolve through the same chain check now, at LINT time — the ci-cells --self-test sees the
+  # filters only against built binaries in build-tests, and only sees a name at all once the step
+  # that uses the filter has run.
+  fresh_repo
+  sed -i 's/widget::tests::widget_theta_lib_case/widget::tests::no_such_pinned_case/' \
+    "$repo/scripts/ci-pinned-paths.sh"
+  expect "a script pinning a test path that no longer resolves blocks" 1 \
+    'scripts/ci-pinned-paths.sh:' 'no_such_pinned_case' 'resolves to nothing'
+
+  fresh_repo
+  sed -i 's|widget::tests::  |widget::tests_ghost::  |' "$repo/scripts/ci-pinned-paths.sh"
+  expect "a module filter that matches no test blocks at lint time" 1 \
+    'scripts/ci-pinned-paths.sh:' 'module filter widget::tests_ghost' 'runs nothing'
+
+  fresh_repo
+  sed -i 's/widget_theta_ base/widget_gone_ base/' "$repo/scripts/ci-pinned-paths.sh"
+  expect "a name-prefix filter that matches no test blocks at lint time" 1 \
+    'scripts/ci-pinned-paths.sh:' 'name filter widget::tests::widget_gone_'
+
+  # ... and prose that merely mentions a dead module path stays prose: it misleads a reader, it
+  # gates nothing (what the retired PIN check called LIST).
+  fresh_repo
+  sed -i 's/anything_a_comment_may_mention/any_other_dead_name_a_comment_may_carry/' \
+    "$repo/scripts/ci-pinned-paths.sh"
+  expect "prose in a script may name a dead path" 0 '!title=named-flakes::'
 
   # A named script that is not in the repo, and a named list file that is not there: the two names
   # come from the pieces above so the gate does not flag its own source for the shapes it tests.
