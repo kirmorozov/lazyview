@@ -40,8 +40,8 @@
 //! - **It never delays.** `LAZYVIEW_VISIBILITY_DELAY_MS` is a MySQL-family fallback for a server
 //!   that could not answer exactly; a PostgreSQL server answers exactly, so the delay flag stays
 //!   unset for this arm (#57). `Unknown` is a query failure, never a wait, and the engine's entry
-//!   to the MySQL mechanisms asserts that a PostgreSQL source never reaches them (the `fence()`
-//!   guard of `src/engine/fence.rs`, pinned by this module's structural test).
+//!   to the MySQL mechanisms refuses a PostgreSQL source outright (the `fence()` guard of
+//!   `src/engine/fence.rs`, a real `Err` a release build keeps, pinned by this module's structural test).
 //! - **It never retries.** [`Outcome::transient`] classifies the failure behind an `Unknown` the
 //!   way [`super::transport::is_transient`] classifies the walsender's — the one retry policy is
 //!   the supervisor's at the network edge, run by whoever drives the stream loop.
@@ -803,8 +803,8 @@ mod tests {
     /// The owner's no-hidden-cost rule, structural: the delay flag is a MySQL-family fallback and
     /// this arm never reaches it — the module never sleeps and never reads it, and the engine's
     /// entry to the MySQL mechanisms guards that a PostgreSQL source never gets there (S5d-2 will
-    /// wire the flush through [`visibility`]; the guard makes it trip the assert first if it
-    /// wires it through anything else).
+    /// wire the flush through [`visibility`]; the guard refuses it outright first if it wires it
+    /// through anything else, and it is a real `Err` a release build keeps, not a `debug_assert`).
     #[test]
     fn the_delay_flag_never_delays_the_postgresql_arm() {
         // Comments name the flag (the module doc has to explain what it refuses); code may not
@@ -829,9 +829,11 @@ mod tests {
         }
         let engine = include_str!("../engine/fence.rs");
         assert!(
-            engine.contains("Family::Postgres") && engine.contains("debug_assert_ne!"),
-            "Engine::fence() lost its guard: a PostgreSQL source must never reach the \
-             MySQL-family mechanisms (issue #57, PR S3a)"
+            engine.contains("Family::Postgres")
+                && engine.contains("fn refuse_postgres_at_fence")
+                && engine.contains("refuse_postgres_at_fence(self.cfg.source_family)?"),
+            "Engine::fence() lost its release-safe guard: a PostgreSQL source must never reach \
+             the MySQL-family mechanisms, in a release build too (issue #57, PR S3a)"
         );
     }
 }
