@@ -1644,8 +1644,9 @@ mod fence_guard_tests {
     /// version, which returned `bool` and, in a release build, let the fallback answer instead.
     #[test]
     fn a_postgres_source_is_refused_at_the_mysql_fence_by_name() {
-        let e = refuse_postgres_at_fence(crate::dialect::Family::Postgres)
-            .expect_err("a PostgreSQL source reaching the MySQL-family fence is a refusal, not a wait");
+        let e = refuse_postgres_at_fence(crate::dialect::Family::Postgres).expect_err(
+            "a PostgreSQL source reaching the MySQL-family fence is a refusal, not a wait",
+        );
         let msg = e.to_string();
         assert!(
             msg.contains("MySQL-family fence"),
