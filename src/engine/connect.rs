@@ -413,6 +413,13 @@ pub(crate) async fn server_identity(
     let sql = match flavor {
         Flavor::MySql | Flavor::Percona => "SELECT CAST(@@server_uuid AS CHAR)",
         Flavor::MariaDb => "SELECT CAST(CONCAT(@@server_id, ':', @@gtid_domain_id) AS CHAR)",
+        // The identity of this flavor is not a session variable: it is the cluster identity of
+        // the slot row's server (`pg_control_system`'s `system_identifier` with the database
+        // name, ha plan §3.2), carried on the cursor and compared by `pgsrc::resume::verdict`.
+        // Asking a PostgreSQL server for `@@server_uuid` would be the MySQL-shaped lie the
+        // explicit arm exists to refuse; nothing reaches it anyway (the config refuses a
+        // `postgres://` source and `Reader::arm_of` refuses the family until the S-series).
+        Flavor::Postgres => bail!("PostgreSQL sources are not supported yet"),
     };
     let v: Option<Option<String>> = conn.query_first(sql).await?;
     Ok(v.flatten().unwrap_or_default())

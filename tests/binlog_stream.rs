@@ -885,6 +885,10 @@ async fn check_gtids(w: &mut Conn, wl: &Workload, groups: &[Group]) -> Result<()
                 ensure!(ok == Some(1), "GTID {g} not in gtid_executed");
             }
         }
+        // This suite's workloads are MySQL-family servers only (the flavor comes from the
+        // server's own version string), and a PostgreSQL stream yields no MySQL-family GTIDs
+        // to check — the refusal, never a vacuous `Ok` that could pass one day as a proof.
+        Flavor::Postgres => bail!("no MySQL-family GTID stream exists for a PostgreSQL source"),
     }
     Ok(())
 }
