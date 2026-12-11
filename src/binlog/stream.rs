@@ -913,6 +913,10 @@ fn flavor_name(f: Flavor) -> &'static str {
         Flavor::MySql => "mysql",
         Flavor::Percona => "percona",
         Flavor::MariaDb => "mariadb",
+        // The binlog reader has no PostgreSQL events to attribute a span to (the family is
+        // refused before a `BinlogReader` exists); the name is here so the attribute vocabulary
+        // is the flavor enum, complete, and a future stream says its own family's word.
+        Flavor::Postgres => "postgres",
     }
 }
 
