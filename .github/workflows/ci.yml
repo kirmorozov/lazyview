@@ -3917,6 +3917,14 @@ jobs:
     # ordinary session the engine uses for a slot: the name LAZYVIEW_INSTANCE_ID sanitizes to is the
     # name the server stores, a slot lazyview creates is failover = true in pg_replication_slots
     # (17+, the floor), and drop() really removes it and is idempotent.
+    # Part (7), the H2 failover readiness verdict (tests/pgsrc_ha.rs), same pins and same
+    # require-by-name gate: readiness on its own read-only session degrades a slot made WITHOUT the
+    # flag, and the recreate statement it PRINTS as the fix is cut out of the verdict text and
+    # executed verbatim — executing the printed text is how "the fix names the real statement"
+    # passes, and the same server then reads ready. The server itself refuses any write the module
+    # might add (read-only session) and pg_stat_database counts exactly the statements ha.rs claims,
+    # zero rolled back; the primary renders synced false even beside a real physical slot (docs 17
+    # §52.19) and the test pins that this never gates the verdict.
     name: integration (postgres source, pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
@@ -4027,13 +4035,17 @@ jobs:
           for s in $SERVICES; do
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
-      # (1) The PG-as-source code landed so far (phase 1 + S2c): the parse profile (S4b), the
+      # (1) The PG-as-source code landed so far (phase 1 + S2c + H2): the parse profile (S4b), the
       # pg_catalog row mapping (#210), the source floor (16 refused with the owner's text, 17
       # accepted) and the slot lifecycle's rules that are pure code (S2c: the name from
       # LAZYVIEW_INSTANCE_ID, the LSN text a Cursor holds, the flush point a keepalive may carry,
-      # and the statement lazyview sends to make a slot failover-ready).
+      # and the statement lazyview sends to make a slot failover-ready), and the H2 readiness
+      # rules that need no server (the degraded line for a slot without the flag, what ready
+      # demands of the §2 recipe, the major-gated column list that keeps a 14-16 check alive, the
+      # Aurora invalidation as unsupported, the byte-stable verdict line, and the statement set
+      # this module may put on the wire — reads only).
       # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
-      - name: postgres source code (parse profile + pg_catalog + source floor + slot)
+      - name: postgres source code (parse profile + pg_catalog + source floor + slot + readiness)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -4057,6 +4069,12 @@ jobs:
             pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
             pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
             pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+            pgsrc::ha::tests::verdict_degraded_when_not_failover \
+            pgsrc::ha::tests::verdict_ready_needs_synced_and_gucs \
+            pgsrc::ha::tests::pre_17_asks_no_17_columns \
+            pgsrc::ha::tests::aurora_invalidated_is_unsupported \
+            pgsrc::ha::tests::verdict_line_is_stable_text \
+            pgsrc::ha::tests::readiness_writes_nothing \
             2>&1 | tee "$LV_TEST_LOGS/pg-source-tests.log"
           for t in dialect::postgres::tests::parse_profile_is_the_postgresql_one \
                    dialect::postgres::tests::pg_only_constructs_are_refused \
@@ -4072,7 +4090,13 @@ jobs:
                    pgsrc::slot::tests::lsn_text_round_trip \
                    pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
                    pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
-                   pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view; do
+                   pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+                   pgsrc::ha::tests::verdict_degraded_when_not_failover \
+                   pgsrc::ha::tests::verdict_ready_needs_synced_and_gucs \
+                   pgsrc::ha::tests::pre_17_asks_no_17_columns \
+                   pgsrc::ha::tests::aurora_invalidated_is_unsupported \
+                   pgsrc::ha::tests::verdict_line_is_stable_text \
+                   pgsrc::ha::tests::readiness_writes_nothing; do
             grep -q "^test $t \.\.\. ok$" "$LV_TEST_LOGS/pg-source-tests.log" || { echo "::error::$t did not run and pass"; exit 1; }
           done
       # (2) The phase-3 logical-replication smoke on the live pin, per source major: the three
@@ -4266,6 +4290,37 @@ jobs:
           slot pg17 35433
           slot pg18 35434
           slot pg19 35437
+      # (7) The H2 failover readiness verdict (tests/pgsrc_ha.rs), same three pins and same
+      # require-by-name gate. The slot leg above proves a lazyview-made slot carries the flag; this
+      # one proves the VERDICT — what lazyview tells an operator about a slot it does not own. On a
+      # read-only session of its own it reads a slot the fixture made WITHOUT the flag as degraded,
+      # and the recreate statement printed in that verdict's fixes is cut out of the text and
+      # executed verbatim: the printed fix must be a real statement, because the test runs it, and the
+      # same server then reads `failover: ready`. The read-only rule is checked twice — the session
+      # runs with default_transaction_read_only = on, so the server itself refuses any write the
+      # module might grow, and pg_stat_database must show exactly ha::read_statement_count() reads
+      # (the driver's prepare and execute round trips apiece) newly committed with zero rolled back,
+      # counted on a database this leg owns alone against a control session that connected and ran no
+      # verdict. The live shapes the fixtures can only imitate: the primary renders synced false even
+      # beside a real physical slot (docs 17 §52.19, recorded never gated), the physical row's null
+      # columns are read with try_get, and with the slot-sync GUC empty the printed fix carries the
+      # whole §2 pair, the standby's half included. Objects are named per run, the one ALTER SYSTEM
+      # fixture is RESET, and the slots, the publication, the table and the leg's own database are
+      # dropped before the asserts, so a failure leaves nothing on the shared servers.
+      - name: failover readiness verdict (pg17 + pg18 + pg19, blocking)
+        run: |
+          ready() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/ready-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_ha -- --color never --exact \
+                pgsrc_ha_readiness_prints_the_real_statement 2>&1 | tee "$log"
+            grep -q "^test pgsrc_ha_readiness_prints_the_real_statement \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_ha_readiness_prints_the_real_statement did not run and pass"; exit 1; }
+          }
+          ready pg17 35433
+          ready pg18 35434
+          ready pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

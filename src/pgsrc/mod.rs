@@ -8,6 +8,12 @@
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
 pub(crate) mod catalog;
+/// The failover slot recipe and the one readiness verdict (PR H2): the §5 query set behind
+/// `failover: ready | degraded (names what) | unsupported (names the stop path)`, reads only,
+/// with every operator fix — `ALTER_REPLICATION_SLOT`, the `ALTER SYSTEM` pair, the parameter-
+/// group gate — printed and never run. Public like [`slot`]: the gated integration test
+/// (`tests/pgsrc_ha.rs`) drives it as `lazyview check` will, against a live primary.
+pub mod ha;
 /// The `Relation` message → catalog cache and the old-image rule (PR S2f). `pub(crate)`: like the
 /// loader, it is reached only from the crate's own reader, which S2g's stream becomes.
 pub(crate) mod relation;

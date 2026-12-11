@@ -161,6 +161,19 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 # sides from the map. (No apostrophe anywhere in these blocks: they sit inside a single-quoted
 # assignment, so one would end the string and break the script.)
 tests/pgsrc_slot.rs                      base lts pgsrc
+# the H2 failover readiness verdict (#57): its one test drives `pgsrc::ha::readiness` over the
+# ordinary session against a live PostgreSQL SOURCE -- it makes a slot without the failover flag,
+# re-makes it through the very statement lazyview PRINTED as the fix for an operator (that is how
+# "the fix names the real statement" is proven: the text is executed), and counts the reads of
+# the verdict itself with pg_stat_database on a read-only session. So it is a `pgsrc` leg of the step
+# "failover readiness verdict (pg17 + pg18 + pg19, blocking)" of integration-pgsrc over the three
+# pins the floor keeps, with the same require-by-name gate as the smoke, the transport and the
+# slot legs; in a group cell it would only print a SKIP (a cell has no PostgreSQL source), so as
+# a leg of `pgsrc` it lands in the --skip list of the cells. Rule 2 of the self-test fails when
+# the legs run somewhere the path does not route, and rule 7 pins both sides from the map. (No
+# apostrophe anywhere in these blocks: they sit inside a single-quoted assignment, so one would
+# end the string and break the script.)
+tests/pgsrc_ha.rs                        base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -396,7 +409,9 @@ pgsrc_transport     pgsrc_transport_streams_a_transaction_whole_with_beats_betwe
 pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
 pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
+pgsrc_ha            pgsrc_ha_readiness_prints_the_real_statement                    pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
+lib                 pgsrc::ha::tests::                                base pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
