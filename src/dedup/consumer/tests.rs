@@ -1695,7 +1695,10 @@ fn a_source_that_logs_its_cascades_compiles_no_mapped_cascade() {
     // whole role in this plan was being the map's parent.
     let (to_attrs, to_link) = (cas_to(&ap, "attrs"), cas_to(&ap, "link"));
     let obj = ap.cascades[to_attrs].parent.clone();
-    assert_eq!(obj, ap.cascades[to_link].parent, "both maps hang off one parent");
+    assert_eq!(
+        obj, ap.cascades[to_link].parent,
+        "both maps hang off one parent"
+    );
     assert!(
         !ap.occurrences.iter().any(|o| o.table == obj),
         "the test's premise: {obj:?} is in this plan only as the FK's parent"
@@ -1758,7 +1761,10 @@ fn a_source_that_logs_its_cascades_compiles_no_mapped_cascade() {
 
     // The flag is a bookkeeping decision, not a change of behavior: the same logged child rows owe
     // the same work to the view either way.
-    assert_eq!(rec_plain.ids, rec_logged.ids, "the units owed by the child rows");
+    assert_eq!(
+        rec_plain.ids, rec_logged.ids,
+        "the units owed by the child rows"
+    );
     assert_eq!(rec_plain.items, rec_logged.items, "and their items");
     assert_eq!(rec_plain.hops, rec_logged.hops, "and the hops they reach");
     assert_eq!(rec_plain.notes, rec_logged.notes, "and the notes they owe");
@@ -1807,7 +1813,10 @@ fn a_source_that_logs_its_cascades_compiles_no_mapped_cascade() {
         &rec_plain.items[m..]
     );
     assert!(
-        rec_plain.notes.iter().any(|(_, nt)| matches!(nt, Note::CascadeRows(_))),
+        rec_plain
+            .notes
+            .iter()
+            .any(|(_, nt)| matches!(nt, Note::CascadeRows(_))),
         "and noted the rows it replayed where a rebuild would have been: {rec_plain:?}"
     );
     assert!(

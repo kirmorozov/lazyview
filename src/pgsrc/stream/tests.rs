@@ -266,9 +266,7 @@ fn a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row() {
     // Two relations in one statement: both, in the statement's own order.
     let truncate = item_of(
         Event::Data {
-            payload: Bytes::from_static(
-                b"T\x00\x00\x00\x02\x00\x00\x00\x02\xd2\x00\x00\x04\x00",
-            ),
+            payload: Bytes::from_static(b"T\x00\x00\x00\x02\x00\x00\x00\x02\xd2\x00\x00\x04\x00"),
             start: 0,
             end: 0,
         },
