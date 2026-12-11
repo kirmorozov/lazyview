@@ -1038,7 +1038,8 @@ self_test() {
   #    The last pin is scripts/guard-mechanical.sh, the mechanical half of the generic guard: it runs as
   #    a step of `lint`, the job scripts/ci-cells.sh --required names for every code diff, so the route
   #    must keep containing that unit -- narrowed to `none`, a changed gate would ship having never run
-  #    itself (the #664 and #667 regressions it exists for would be invisible again).
+  #    itself (the #667-class regressions it exists for would be invisible again; #664's pinned test
+  #    paths became classes 2 and 5 of scripts/named-flakes-check.sh, whose own route keeps `base`).
   while read -r pin_path pin_need; do
     [ -n "$pin_path" ] || continue
     pin_u=$(select_units "$pin_path")
