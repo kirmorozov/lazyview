@@ -91,6 +91,11 @@ MAP='
 .github/workflows/ci.yml                 full
 scripts/ci-*.sh                          full
 scripts/chaos-gate.sh                    full
+# the #374 gate: it reads the NAMES CI leans on (the by-name gates and strict switches of this
+# workflow, the known-red entries, the scripts and lists those files name) and lint runs it plus its
+# --self-test, so `base` is the whole answer -- nothing it guards runs in a cheaper job, and the
+# data it guards (ci.yml, tests/*-known-red.txt) already selects full above
+scripts/named-flakes-check.sh            base
 # the mechanical half of the generic guard, one step of `lint` (and lint is what --required names for
 # every code diff, so a finding there is a red `ci ok`): the route is the unit that CONTAINS that job,
 # because a change to the gate has to run the job that runs it -- rule 7 pins it, and lint runs its
@@ -195,6 +200,14 @@ tests/pgsrc_slot.rs                      base lts pgsrc
 # inside a single-quoted assignment.)
 tests/pgsrc_source_select.rs             base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
+# the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
+# PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
+# Relation message a row depends on, which a replication session refuses to answer. It is a `pgsrc`
+# leg of the step "items + descriptions + ack (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
+# with the same require-by-name gate. A group cell has no source, so there it would only print a
+# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
+# instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
+tests/pgsrc_items.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -347,6 +360,24 @@ src/lib.rs                               base lts
 # is the step "postgres source code", which names each of them again — rule 5 fails if the step stops
 # naming one, the same gate #482 built for the transport's two tests.
 #
+# S2g (#57) is the same shape a third time, on the layer above the transport. The one test of
+# tests/pgsrc_items.rs reads a real slot through PgReader, so it needs a source twice over: the
+# walsender session for the changes, and a catalog read for the Relation message every row depends on
+# (a replication session answers no such query, which is why the reader opens a second session — the
+# test proves that design by its effect). The cells skip it; the step "items + descriptions + ack
+# (pg17 + pg18 + pg19, blocking)" runs it by name with the same gate. Its other half, the mapping of
+# events to items, needs no server and is the six lib tests under pgsrc::stream::tests::, which the
+# step "postgres source code" names one by one.
+#
+# S2g's part 3 adds the generic surface on top of that layer, and it is routed the same way: the
+# second test of tests/pgsrc_items.rs opens the same stream as Reader::connect_postgres and reads it
+# as Reader::next answers, which is what the engine's on_item sits on, and it needs a source for the
+# same two reasons plus a slot to compare the persisted position against. The step is "generic arm +
+# position (pg17 + pg18 + pg19, blocking)"; the four names under `engine::stream::tests::` that pin
+# the arm's answers (a change refused with a message naming S2h, the no-change items accepted, the
+# drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
+# in "postgres source code", beside the six that pin the mapping below it.
+#
 # failover_source (PR #558), the four filters after binlog_stream: the purge scenario is its own
 # step of the integration job (ci.yml, one flavor at a time: a live dump pins the binlogs of a
 # MariaDB server while it purges), so the cells must not run it. The three topology filters are
@@ -445,6 +476,8 @@ pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
 pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
+pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
+pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 binlog_stream       *                                               cells cluster
@@ -1049,7 +1082,8 @@ self_test() {
   #    The last pin is scripts/guard-mechanical.sh, the mechanical half of the generic guard: it runs as
   #    a step of `lint`, the job scripts/ci-cells.sh --required names for every code diff, so the route
   #    must keep containing that unit -- narrowed to `none`, a changed gate would ship having never run
-  #    itself (the #664 and #667 regressions it exists for would be invisible again).
+  #    itself (the #667-class regressions it exists for would be invisible again; #664's pinned test
+  #    paths became classes 2 and 5 of scripts/named-flakes-check.sh, whose own route keeps `base`).
   while read -r pin_path pin_need; do
     [ -n "$pin_path" ] || continue
     pin_u=$(select_units "$pin_path")
