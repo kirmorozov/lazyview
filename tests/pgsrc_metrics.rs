@@ -26,35 +26,44 @@
 //! `the_keep_size_warning_fires_once_per_crossing_of_the_bound` in [`lazyview::pgsrc::slot`] (the
 //! parse, and one log line per crossing instead of one per measurement).
 //!
-//! # Why the crossing leg bounds a database of its own
+//! # Why the crossing leg bounds the SERVER, and how it knows that worked
 //!
 //! The bound has to be the SERVER's, not a number the leg keeps beside it: the leg asserts what
-//! `PgReader` parsed out of `pg_settings`, so the setting has to be really set where the reader asks.
-//! `max_slot_wal_keep_size` is `PGC_SUSET`, and PostgreSQL refuses such a parameter in the startup
-//! packet (`FATAL: parameter "max_slot_wal_keep_size" cannot be changed now` — the `options` route
-//! `pgsrc_items` uses for `wal_sender_timeout` works only because that one is settable at startup).
-//! What does carry a `PGC_SUSET` value, for a superuser, is the database: this leg creates a database
-//! of its own, `ALTER DATABASE`s the bound onto it and connects both of its sessions there, so the
-//! bound is the server's own answer for exactly those sessions — no `ALTER SYSTEM`, no reload, no
-//! restart, and no other leg of the job is bounded by it, because no other leg is in that database.
-//! The bound sits far above what the leg writes to get a slot with a resume point (its DDL, the
-//! publication, a one-row insert) and far below what its burst writes: a bound that phase already
-//! exceeded would cancel the session before there was anything to warn about.
+//! `PgReader` parsed out of `pg_settings`, and — more than that — the event the warning announces
+//! is one only the server can make true. `max_slot_wal_keep_size` is not a session setting, which
+//! the live servers demonstrated twice while this leg was being written: the startup packet's
+//! `options` (the route `pgsrc_items` uses for `wal_sender_timeout`) is refused with `FATAL:
+//! parameter "max_slot_wal_keep_size" cannot be changed now`, and so is `ALTER DATABASE ... SET`,
+//! as an `ERROR 55P02` out of `set_config_with_handle`. And the value that decides a slot's fate is
+//! the server's anyway: the process that recycles WAL and invalidates a slot whose reserved WAL
+//! passed its bound reads the server's configuration, not a session's. So the leg sets the bound
+//! with `ALTER SYSTEM SET` plus `pg_catalog.pg_reload_conf()` on the server its own run boots, and
+//! takes it off again — at the start, in case an earlier run left one standing, and the moment the
+//! measurement is over, before anything else can fail.
 //!
-//! And a crossing does cancel it, on a server that bounds its slots: the reader compares the
-//! server's position with what this instance acked, the walsender compares the same reserved WAL
-//! with the slot's `restart_lsn`, and `restart_lsn` sits at or below the acked position — so the
-//! server is free to end the stream at or before the line this leg waits for, and that cancellation
-//! IS the event the warning announces. The leg therefore measures from the positions the messages
-//! already carried (which outlive the session), leaves the read loop the moment the stream ends
-//! instead of failing on it, and tolerates in teardown a session the server closed first. What it
-//! pins is the reader's own contract: the bound as `pg_settings` prints it, one line for the
-//! crossing, and no second line however many flushes measured it.
+//! Setting a bound is not the same as proving one, and a leg that only read a catalog view back
+//! could pass while nothing bounded anything. So before the crossing the leg asserts two things the
+//! server has to agree to: a session it never touched answers with the byte count the leg's own
+//! parse makes of it, and `pg_replication_slots.safe_wal_size` — how much more WAL the server says
+//! it can keep for that slot — is non-NULL, which is PostgreSQL's own way of saying a bound is in
+//! force on that slot. The setting's `context` and `source` are printed with it, so each major's log
+//! carries what kind of setting this really is instead of this file's opinion about it.
+//!
+//! And a real crossing does cancel the stream: the reader compares the server's position with what
+//! this instance acked, the walsender compares the same reserved WAL with the slot's `restart_lsn`,
+//! and `restart_lsn` sits at or below the acked position — so the server is free to end the stream
+//! at or before the line this leg waits for, and that cancellation IS the event the warning
+//! announces. The leg therefore measures from the positions the messages already carried (which
+//! outlive the session), leaves the read loop the moment the stream ends instead of failing on it,
+//! and tolerates in teardown a session the server closed first. What it pins is the reader's own
+//! contract: the bound as `pg_settings` prints it, one line for the crossing, and no second line
+//! however many flushes measured it.
 //!
 //! Gated like every other PostgreSQL leg: the server comes from `LAZYVIEW_TEST_PG_DSNS`, and
 //! `LAZYVIEW_TEST_REQUIRE_PG=1` (which CI's pgsrc steps set) turns a missing server into a failure
-//! instead of a SKIP. Objects are named per run, and everything is dropped before the asserts, so a
-//! failure leaves no slot behind retaining WAL.
+//! instead of a SKIP. Objects are named per run, and everything is dropped — and the server's
+//! bound taken off — before the asserts, so a failure leaves neither a slot behind retaining WAL
+//! nor a bounded server.
 
 mod common;
 
@@ -162,63 +171,144 @@ async fn current_wal_flush(admin: &Client) -> Result<u64> {
     pg_lsn(&text)
 }
 
-/// What `max_slot_wal_keep_size` is on this session, in bytes, as the server prints it — the
-/// independent read the leg compares the reader's parsed value with. Deliberately spelled out again
-/// instead of calling the reader's own parser: a change to that parse must not be able to move both
-/// sides of the comparison together.
-async fn server_keep_size(admin: &Client) -> Result<Option<u64>> {
-    let row = admin
+/// What `pg_settings` says about `max_slot_wal_keep_size` on one session: the two text columns the
+/// byte count is made of, plus the two that say where the value came from and what kind of setting
+/// it is. Every column is read as the nullable `text` it is, with `try_get`.
+struct KeepSizeRow {
+    setting: Option<String>,
+    unit: Option<String>,
+    context: Option<String>,
+    source: Option<String>,
+}
+
+impl KeepSizeRow {
+    /// The bound in bytes, by this leg's OWN parse — deliberately spelled out again instead of
+    /// calling the reader's [`lazyview::pgsrc::slot::keep_size_bytes`]: a change to that parse must
+    /// not be able to move both sides of the leg's comparison together.
+    fn bytes(&self) -> Result<Option<u64>> {
+        let Some(setting) = self.setting.as_deref() else {
+            return Ok(None);
+        };
+        let text = setting.trim();
+        if text.is_empty() || text == "-1" {
+            return Ok(None);
+        }
+        let digits = text
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len());
+        let value: u64 = text[..digits]
+            .parse()
+            .with_context(|| format!("max_slot_wal_keep_size `{setting}` is not a number"))?;
+        let suffix = text[digits..].trim();
+        let scale = if suffix.is_empty() {
+            self.unit
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        } else {
+            suffix.to_ascii_lowercase()
+        };
+        let mult: u64 = match scale.as_str() {
+            "" | "b" => 1,
+            "kb" => 1 << 10,
+            "mb" => 1 << 20,
+            "gb" => 1 << 30,
+            "tb" => 1 << 40,
+            "8kb" => 8 << 10,
+            other => anyhow::bail!(
+                "max_slot_wal_keep_size `{setting}` names the scale `{other}`, which this leg's own \
+                 reader does not know either (B, kB, MB, GB, TB, 8kB)"
+            ),
+        };
+        value
+            .checked_mul(mult)
+            .with_context(|| format!("max_slot_wal_keep_size `{setting}` overflows a byte count"))
+            .map(Some)
+    }
+
+    /// The whole row, for the messages and the CI log: `context` and `source` are what say whether a
+    /// bound set by this leg could ever be in force, which is the difference between a leg that
+    /// proves something and a leg that proves nothing.
+    fn describe(&self) -> String {
+        format!(
+            "setting={:?} unit={:?} context={:?} source={:?}",
+            self.setting, self.unit, self.context, self.source
+        )
+    }
+}
+
+/// The one `pg_settings` read of this setting, on `client`.
+async fn keep_size_row(client: &Client) -> Result<KeepSizeRow> {
+    let row = client
         .query_opt(
-            "SELECT setting, unit FROM pg_catalog.pg_settings \
+            "SELECT setting, unit, context, source FROM pg_catalog.pg_settings \
              WHERE name = 'max_slot_wal_keep_size'",
             &[],
         )
         .await
         .context("reading max_slot_wal_keep_size from pg_catalog.pg_settings")?;
     let Some(row) = row else {
-        return Ok(None);
+        return Ok(KeepSizeRow {
+            setting: None,
+            unit: None,
+            context: None,
+            source: None,
+        });
     };
-    let setting: Option<String> = row
-        .try_get(0)
-        .context("pg_settings.setting (nullable text) for max_slot_wal_keep_size")?;
-    let unit: Option<String> = row
-        .try_get(1)
-        .context("pg_settings.unit (nullable text) for max_slot_wal_keep_size")?;
-    let Some(setting) = setting else {
-        return Ok(None);
-    };
-    let text = setting.trim();
-    if text.is_empty() || text == "-1" {
-        return Ok(None);
-    }
-    let digits = text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len());
-    let value: u64 = text[..digits]
-        .parse()
-        .with_context(|| format!("max_slot_wal_keep_size `{setting}` is not a number"))?;
-    let suffix = text[digits..].trim();
-    let scale = if suffix.is_empty() {
-        unit.unwrap_or_default().trim().to_ascii_lowercase()
-    } else {
-        suffix.to_ascii_lowercase()
-    };
-    let mult: u64 = match scale.as_str() {
-        "" | "b" => 1,
-        "kb" => 1 << 10,
-        "mb" => 1 << 20,
-        "gb" => 1 << 30,
-        "tb" => 1 << 40,
-        "8kb" => 8 << 10,
-        other => anyhow::bail!(
-            "max_slot_wal_keep_size `{setting}` names the scale `{other}`, which this leg's own \
-             reader does not know either (B, kB, MB, GB, TB, 8kB)"
-        ),
-    };
-    value
-        .checked_mul(mult)
-        .with_context(|| format!("max_slot_wal_keep_size `{setting}` overflows a byte count"))
-        .map(Some)
+    Ok(KeepSizeRow {
+        setting: row
+            .try_get(0)
+            .context("pg_settings.setting (nullable text) for max_slot_wal_keep_size")?,
+        unit: row
+            .try_get(1)
+            .context("pg_settings.unit (nullable text) for max_slot_wal_keep_size")?,
+        context: row
+            .try_get(2)
+            .context("pg_settings.context (nullable text) for max_slot_wal_keep_size")?,
+        source: row
+            .try_get(3)
+            .context("pg_settings.source (nullable text) for max_slot_wal_keep_size")?,
+    })
+}
+
+/// What `max_slot_wal_keep_size` is on this session, in bytes, as the server prints it.
+async fn server_keep_size(client: &Client) -> Result<Option<u64>> {
+    keep_size_row(client).await?.bytes()
+}
+
+/// The server's own statement of how much more WAL it can keep for this slot under the bound:
+/// `pg_replication_slots.safe_wal_size`, which PostgreSQL answers NULL for exactly when nothing
+/// bounds the slot (`max_slot_wal_keep_size = -1`). This is the leg's proof that a bound it just set
+/// is really in force where the invalidation decision gets made, and not only in a view a session
+/// prints: a leg that measured a warning without this could pass while the server bounded nothing.
+/// Read as text because the column is `pg_lsn`, which the driver needs a feature to type.
+async fn slot_safe_wal_size(admin: &Client, slot: &str) -> Result<Option<String>> {
+    let row = admin
+        .query_opt(
+            "SELECT safe_wal_size::text FROM pg_catalog.pg_replication_slots WHERE slot_name = $1",
+            &[&slot.to_string()],
+        )
+        .await
+        .with_context(|| format!("reading pg_replication_slots.safe_wal_size for `{slot}`"))?;
+    let Some(row) = row else { return Ok(None) };
+    row.try_get(0)
+        .with_context(|| format!("safe_wal_size (nullable pg_lsn) of `{slot}`"))
+}
+
+/// Puts the server back the way the grid keeps it. The crossing leg needs its bound on the SERVER
+/// (see its comment), and a run that left a 2 MiB bound standing would make every later slot on this
+/// box invalidatable — so this runs at the leg's start (a clean slate whatever an earlier run left)
+/// and the moment the measurement is over, before anything else can fail.
+async fn reset_keep_size(admin: &Client) {
+    admin
+        .batch_execute("ALTER SYSTEM RESET max_slot_wal_keep_size")
+        .await
+        .expect("the leg's bound is taken off the server again (ALTER SYSTEM RESET)");
+    admin
+        .batch_execute("SELECT pg_catalog.pg_reload_conf()")
+        .await
+        .expect("the server re-reads its file so the reset reaches the processes that enforce it");
 }
 
 /// Drops the slot, retrying while the server still calls it `active`: a walsender told to stop can
@@ -277,16 +367,30 @@ async fn drop_source(admin: &Client, tbl: &str, publication: &str) {
         .expect("the leg's own objects are dropped");
 }
 
+/// The `id` of the one row each leg inserts to give its slot a position to ack. The burst starts its
+/// ids one past this: the table's primary key is `id`, and the two inserts are in the same table, so
+/// the second one has to know about the first (the live servers caught this: `duplicate key value
+/// violates unique constraint ... Key (id)=(1) already exists`).
+const SEED_ID: i32 = 1;
+
 /// The burst: [`BURST_ROWS`] rows, each carrying `value` (so the leg recognizes its own WAL) plus
-/// `ROW_PAD` bytes of text, so the WAL it writes is a multiple of what the legs assert about.
+/// [`ROW_PAD`] bytes of text, so the WAL it writes is a multiple of what the legs assert about. The
+/// count goes over as `int4` because that is what `generate_series(1, $4)` infers for the parameter
+/// when nothing else pins it, and `id` is an `int` column; the ids start one past [`SEED_ID`] for the
+/// reason named there.
 async fn insert_burst(admin: &Client, tbl: &str, value: &str) {
     admin
         .execute(
             &format!(
-                "INSERT INTO {tbl}(id, v) SELECT g, $1 || '-' || g::text || '-' || repeat('x', $2) \
-                 FROM generate_series(1, $3) g"
+                "INSERT INTO {tbl}(id, v) SELECT $3 + g, $1 || '-' || g::text || '-' || repeat('x', \
+                 $2) FROM generate_series(1, $4) g"
             ),
-            &[&value.to_string(), &(ROW_PAD as i32), &BURST_ROWS],
+            &[
+                &value.to_string(),
+                &(ROW_PAD as i32),
+                &SEED_ID,
+                &(i32::try_from(BURST_ROWS).expect("the burst fits an int4 row count")),
+            ],
         )
         .await
         .expect("the committed burst that moves the server's position ahead of the held ack");
@@ -461,8 +565,8 @@ async fn pgsrc_metrics_publishes_the_slots_positions_for_the_gauges() {
     // --- one commit, acked: the reader's number and the server's are the same number ---
     admin
         .execute(
-            &format!("INSERT INTO {tbl}(id, v) VALUES (1, $1)"),
-            &[&value],
+            &format!("INSERT INTO {tbl}(id, v) VALUES ($1, $2)"),
+            &[&SEED_ID, &value],
         )
         .await
         .expect("the committed INSERT the stream must carry");
@@ -491,28 +595,22 @@ async fn pgsrc_metrics_publishes_the_slots_positions_for_the_gauges() {
         .await
         .expect("a second admin connection, for the slot's own handle");
     let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
-    let recorded = tokio::time::timeout(SERVER_DEADLINE, async {
-        wait_until(
-            "confirmed_flush_lsn to become the acked position",
-            SERVER_DEADLINE,
-            || {
-                let handle = &handle;
-                async move {
-                    Ok(handle
-                        .current()
-                        .await
-                        .context("reading pg_replication_slots")?
-                        .is_some_and(|s| s.confirmed_flush_lsn == Some(ack)))
-                }
-            },
-        )
-        .await
-    })
-    .await;
-    assert!(
-        recorded.is_ok(),
-        "the server never recorded {ack:x} as `{slot}`'s confirmed_flush_lsn"
-    );
+    wait_until(
+        "confirmed_flush_lsn to become the acked position",
+        SERVER_DEADLINE,
+        || {
+            let handle = &handle;
+            async move {
+                Ok(handle
+                    .current()
+                    .await
+                    .context("reading pg_replication_slots")?
+                    .is_some_and(|s| s.confirmed_flush_lsn == Some(ack)))
+            }
+        },
+    )
+    .await
+    .expect("the server to record the acked position as the slot's confirmed_flush_lsn");
     assert_eq!(
         confirmed_flush(&admin, &slot)
             .await
@@ -549,32 +647,30 @@ async fn pgsrc_metrics_publishes_the_slots_positions_for_the_gauges() {
     // The backpressure surface sees the batch arriving before the consumer takes it: the producer
     // charges what it queues, so a session that has been handed work holds bytes for its consumer.
     // Nothing in lazyview waits on this — it is the number that says *why* the gap is what it is.
-    let queued = tokio::time::timeout(SERVER_DEADLINE, async {
-        wait_until(
-            "the burst to be queued behind the next item",
-            SERVER_DEADLINE,
-            || {
-                let reader = &reader;
-                async move {
-                    let p = reader.pending();
-                    anyhow::ensure!(
-                        p.bytes <= p.bound,
-                        "the queue holds {} bytes of a bound of {}",
-                        p.bytes,
-                        p.bound
-                    );
-                    Ok(p.bytes > 0)
-                }
-            },
+    wait_until(
+        "the burst to be queued behind the next item",
+        SERVER_DEADLINE,
+        || {
+            let reader = &reader;
+            async move {
+                let p = reader.pending();
+                anyhow::ensure!(
+                    p.bytes <= p.bound,
+                    "the queue holds {} bytes of a bound of {}",
+                    p.bytes,
+                    p.bound
+                );
+                Ok(p.bytes > 0)
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "the server sent {BURST_ROWS} rows and the session never held a byte of them for the \
+             consumer, or held more than its own bound: {e:#}"
         )
-        .await
-    })
-    .await;
-    assert!(
-        queued.is_ok(),
-        "the server sent {BURST_ROWS} rows and the session never held a byte of them for the \
-         consumer (or held more than its own bound)"
-    );
+    });
 
     // Drained, as the flush pass would: the gap grew by the step, and the acked position is the same
     // number it was — the resume point moves only when the caller says so.
@@ -625,11 +721,6 @@ async fn pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size()
         return;
     };
     let _turn = SERVER.lock().await;
-    // The bound has to be the SERVER's own answer where the reader asks it (module doc): a
-    // `PGC_SUSET` parameter cannot ride the startup packet, so this leg creates a database of its
-    // own, `ALTER DATABASE`s the bound onto it, and runs everything — table, publication, slot, both
-    // of the reader's sessions — inside that database. Nothing else on the server is bounded by it,
-    // and its teardown takes the bound with it.
     let base = servers[0].base_dsn.clone();
     let admin = pg::connect(&base)
         .await
@@ -637,52 +728,112 @@ async fn pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size()
 
     let sfx: u32 = rand::random();
     let instance = format!("mwarn{sfx}");
-    let db = format!("lvsrc_mwarn_db_{sfx}");
     let tbl = format!("lvsrc_mwarn_{sfx}");
     let publication = format!("lvsrc_mwarn_pub_{sfx}");
     let slot = lazyview::pgsrc::slot::slot_name(&instance);
     let value = format!("warn-{sfx}");
-    let qdb = format!("\"{db}\"");
-    admin
-        .batch_execute(&format!("CREATE DATABASE {qdb}"))
-        .await
-        .expect("a database of this leg's own, so the bound touches nothing else on the server");
+
+    // A clean slate first, whatever an earlier run left on this server (see [`reset_keep_size`]).
+    reset_keep_size(&admin).await;
+    create_source(&admin, &tbl, &publication).await;
+
+    // --- the bound, on the SERVER: the only place it can be put, and the only place it counts ---
+    //
+    // `max_slot_wal_keep_size` is no session setting. The live servers said so twice: the startup
+    // packet's `options` gets `FATAL: parameter "max_slot_wal_keep_size" cannot be changed now`, and
+    // `ALTER DATABASE ... SET` gets the same words back as an `ERROR 55P02` out of
+    // `set_config_with_handle`. And the server's own value is the one that matters here, because
+    // what invalidates a slot whose reserved WAL passes the bound is the process that recycles WAL
+    // reading the server's configuration — so a bound only our session could see would have this leg
+    // measure a warning that the server would never have had a reason to make true. `ALTER SYSTEM`
+    // plus `pg_reload_conf` on the server this run owns is the honest route, and the leg is written
+    // so the bound is off the server again before anything else can fail.
     admin
         .batch_execute(&format!(
-            "ALTER DATABASE {qdb} SET max_slot_wal_keep_size = '{}kB'",
+            "ALTER SYSTEM SET max_slot_wal_keep_size = '{}kB'",
             KEEP_SIZE >> 10
         ))
         .await
-        .expect("the bound on this leg's own database (the grid's `lv` is a superuser, which is \
-                 what may set a PGC_SUSET parameter)");
-    let dsn = common::dsn_with_db(&base, &db);
-    let src = pg::connect(&dsn)
+        .expect(
+            "the bound on the server (the grid's `lv` is a superuser, which is what may write \
+                 the configuration file)",
+        );
+    admin
+        .batch_execute("SELECT pg_catalog.pg_reload_conf()")
         .await
-        .expect("a session in the leg's own database, for its table and its writes");
-    create_source(&src, &tbl, &publication).await;
+        .expect("the server re-reads its configuration file");
 
-    let mut reader = open_reader(&dsn, &instance, &publication).await;
+    // What this setting is on this major, printed BEFORE it is touched, so the run's log carries
+    // `context` and `source` even if the reload below never lands: they are the record of what kind
+    // of setting this is, and the evidence that `ALTER SYSTEM` is the route at all.
+    let before_row = keep_size_row(&admin)
+        .await
+        .expect("the setting's row before this leg bounds the server");
+    println!(
+        "max_slot_wal_keep_size before this leg: {}",
+        before_row.describe()
+    );
+
+    // A reload is asynchronous by design, so the leg waits for it on a FRESH session — one that
+    // inherited nothing from before. `wait_until` is itself bounded, and its message carries what it
+    // was waiting for.
+    wait_until(
+        "a session that never saw the old configuration to answer with the bound",
+        SERVER_DEADLINE,
+        || {
+            let base = base.clone();
+            async move {
+                let fresh = pg::connect(&base).await.context("a fresh session")?;
+                Ok(keep_size_row(&fresh).await?.bytes()? == Some(KEEP_SIZE))
+            }
+        },
+    )
+    .await
+    .expect("the server to answer a new session with the bound this leg set");
+    let fresh = pg::connect(&base)
+        .await
+        .expect("a fresh session, for the row this leg reports");
+    let row = keep_size_row(&fresh)
+        .await
+        .expect("what the server itself prints for max_slot_wal_keep_size after the reload");
+    println!(
+        "max_slot_wal_keep_size after ALTER SYSTEM + pg_reload_conf: {}",
+        row.describe()
+    );
+    let server_bound = row
+        .bytes()
+        .expect("the leg's own parse of the server's answer");
+    assert_eq!(
+        server_bound,
+        Some(KEEP_SIZE),
+        "the bound is not in force on the server, so there is nothing to cross and the warning \
+         below would be measured against nothing ({})",
+        row.describe()
+    );
+
+    let mut reader = open_reader(&base, &instance, &publication).await;
     let mut m = Measures::default();
     // The parse, live: `pg_settings` answers this GUC as a bare number with the scale in its own
-    // column (`2048` / `kB`), and the reader turns that into bytes once, at connect.
+    // column, and the reader turns that into bytes once, at connect, on its own session.
     let opened = reader.observe_slot();
     m.note(&opened);
     assert_eq!(
         opened.keep_size_bytes,
         Some(KEEP_SIZE),
-        "the bound this leg's database was given, in the bytes the reader made of what \
-         `pg_settings` answered on its own session"
+        "the reader made the server's reloaded bound into these bytes"
     );
 
     // One commit, acked: the slot has a resume point, and everything after it is the gap. The ack is
-    // this leg's own promise, and the one that decides where the gap starts (`pgsrc_metrics_publishes_
-    // the_slots_positions_for_the_gauges` pins the carried-vs-acked difference itself).
-    src.execute(
-        &format!("INSERT INTO {tbl}(id, v) VALUES (1, $1)"),
-        &[&value],
-    )
-    .await
-    .expect("the committed INSERT that gives the slot a position to ack");
+    // this leg's own promise, and the one that decides where the gap starts
+    // (`pgsrc_metrics_publishes_the_slots_positions_for_the_gauges` pins the carried-vs-acked
+    // difference itself).
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, v) VALUES ($1, $2)"),
+            &[&SEED_ID, &value],
+        )
+        .await
+        .expect("the committed INSERT that gives the slot a position to ack");
     let ack = read_commit_with(&mut reader, &value).await;
     reader.acknowledge(ack);
     let at_ack = reader.observe_slot();
@@ -692,48 +843,94 @@ async fn pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size()
         "the crossing is measured against the acked position, so the ack has to be in place first"
     );
 
+    // Before the crossing: the server's own proof that the bound applies to THIS slot.
+    // `pg_replication_slots.safe_wal_size` is how much more WAL the server says it can keep for the
+    // slot under its bound, and it is NULL exactly when nothing bounds the slot. Without this the
+    // leg could have measured a warning on a server that bounded nothing, which is the vacuous pass
+    // a leg like this most easily writes.
+    wait_until(
+        "the server to report a safe_wal_size for the slot (a bound in force on it)",
+        SERVER_DEADLINE,
+        || {
+            let admin = &admin;
+            let slot = slot.clone();
+            async move { Ok(slot_safe_wal_size(admin, &slot).await?.is_some()) }
+        },
+    )
+    .await
+    .expect(
+        "`pg_replication_slots.safe_wal_size` stayed NULL for this slot after the bound was set: \
+         the server bounds nothing, so no crossing here could ever have been real",
+    );
+    let safe = slot_safe_wal_size(&admin, &slot)
+        .await
+        .expect("the slot's safe_wal_size, once the wait above says it is there");
+    println!("slot `{slot}` safe_wal_size before the crossing: {safe:?}");
+
     // Then a burst past the bound, measured the way the flush pass measures it: one `observe_slot`
     // per pass. The line has to arrive once, across all of them — including the passes after the
     // server itself noticed the bound and ended the session, which is what a bound is for.
     let (cap, guard) = capture_logs();
-    insert_burst(&src, &tbl, &value).await;
+    let taken = |cap: &Arc<Mutex<String>>| {
+        cap.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lines()
+            .count()
+    };
+    insert_burst(&admin, &tbl, &value).await;
     let d = drain_to_commit(&mut reader, &value).await;
-    for _ in 0..FLUSHES_AFTER_DRAIN {
+    // One `observe_slot` per pass, and a note of what THAT pass saw — the gap it measured and how
+    // many log lines existed when it finished. The pairing is the point: the contract is that the
+    // one WARN carries the gap of the pass that crossed, so a line appearing between two passes that
+    // both say the same number, or a number in the line that no pass measured, is a real defect and
+    // this is where it shows up.
+    let mut passes_seen = Vec::new();
+    for i in 0..FLUSHES_AFTER_DRAIN {
         let lag = reader.observe_slot();
         m.note(&lag);
+        passes_seen.push(format!(
+            "  pass {i}: flush_lsn={:x} gap={:?} lines_after={}",
+            lag.flush_lsn,
+            lag.slot_lag_bytes,
+            taken(&cap)
+        ));
     }
+    println!(
+        "burst commit {:?}, acked {ack:x}, bound {KEEP_SIZE} bytes, {} rows:\n{}",
+        d.commit,
+        BURST_ROWS,
+        passes_seen.join("\n")
+    );
     drop(guard);
     let log = cap.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (drained, widest, passes) = (d.items, m.widest, m.passes);
 
-    // --- teardown first: the sessions, then the slot, then the database the bound lives on ---
+    // --- the server back the way it was, FIRST: the bound was on the whole server, and a run that
+    // left it there would make every later slot on this box invalidatable. Then the leg's own
+    // objects; the asserts come last either way. ---
+    reset_keep_size(&admin).await;
     let closed = reader.close().await;
     // A session the server ended first (its own bound was passed — the very event under test) is not
-    // this leg's failure; a slot that cannot be dropped, or a database left behind with its bound on
-    // it, is.
+    // this leg's failure; a slot that cannot be dropped, or a table left behind, is.
     if let Err(e) = closed {
         println!(
             "note: the reader's own close reported {e:#} (the server ends a session whose slot \
              passed its bound)"
         );
     }
-    let dropped = drop_slot(&src, &slot).await;
-    drop(src);
-    let dropped_db = admin
-        .batch_execute(&format!("DROP DATABASE IF EXISTS {qdb} WITH (FORCE)"))
-        .await;
-    dropped.expect(
-        "the slot is droppable once its session is gone: a slot still held would keep this leg's \
-         database, and the bound on it, behind",
-    );
-    dropped_db.expect("this leg's database is dropped, bound and table and publication with it");
+    let dropped = drop_slot(&admin, &slot).await;
+    dropped.expect("the slot is droppable once its session is gone");
+    drop_source(&admin, &tbl, &publication).await;
 
     // --- now assert ---
-    let crossed = m.crossed.expect(
-        "the gap never passed the bound these sessions were opened with, so there was no crossing \
-         to warn about (widest measurement {widest} bytes after a {BURST_ROWS}-row burst, {drained} \
-         items drained, acked {ack:x})",
-    );
+    let crossed = m.crossed.unwrap_or_else(|| {
+        panic!(
+            "the gap never passed the bound the server was given, so there was no crossing to warn \
+             about (widest measurement {widest} bytes after a {BURST_ROWS}-row burst, {drained} \
+             items drained, acked {ack:x}; {})",
+            row.describe()
+        )
+    });
     let lines: Vec<&str> = log
         .lines()
         .filter(|l| l.contains("max_slot_wal_keep_size"))
