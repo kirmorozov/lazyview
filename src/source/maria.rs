@@ -731,9 +731,9 @@ pub(crate) async fn read_preflight(conn: &mut Conn, _ceil_s: u64, setting: &str)
 /// applier hangs the read, it never answers stale).
 ///
 /// Answers whether this is a wsrep node, which is what the engine remembers on the read role to
-/// decide how a batch fences (see [`crate::engine::Engine::read_wait_on`]): a member has no applier
-/// to wait for, so it is fenced by this guard plus a coverage check of its own GTID state, not by
-/// `MASTER_GTID_WAIT`.
+/// decide how a batch fences (the read role's wait, `read_wait_on` of the engine's read path): a
+/// member has no applier to wait for, so it is fenced by this guard plus a coverage check of its
+/// own GTID state, not by `MASTER_GTID_WAIT`.
 pub(crate) async fn init_read_session(conn: &mut Conn, ceil_s: u64) -> Result<bool> {
     let wsrep = mysql::is_wsrep_node(conn).await?;
     if wsrep {
