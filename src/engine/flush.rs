@@ -325,7 +325,7 @@ impl Engine {
             // handling here. (None of this is reachable while the row arm refuses: see
             // `Engine::on_postgres_item`; the classification is written now so that S2h's feed
             // finds the question already answered rather than inventing one.)
-            SourceItem::Postgres(PgItem::Row { .. } | PgItem::Truncate) => true,
+            SourceItem::Postgres(PgItem::Row { .. } | PgItem::Truncate { .. }) => true,
             _ => false,
         }
     }
