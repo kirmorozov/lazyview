@@ -243,6 +243,18 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
 # instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
 tests/pgsrc_items.rs                     base lts pgsrc
+# the S2i slot metrics (#57): its two tests read a real slot through PgReader and compare the two
+# numbers /metrics publishes for it against the server that owns the slot -- the acked position
+# against confirmed_flush_lsn of that slot, the gap against pg_current_wal_flush_lsn, and the bound
+# the warning names against what pg_settings prints for max_slot_wal_keep_size -- so both need a
+# PostgreSQL SOURCE twice over, a walsender session and a catalog session, exactly as the suite above
+# does. They are the two `pgsrc` legs of the step "slot gauges + the keep_size warning (pg17 + pg18 +
+# pg19, blocking)" of integration-pgsrc, with the same require-by-name gate. A group cell has no
+# PostgreSQL source to hold a slot, so there both tests would only print a SKIP for the guard of #285
+# to turn red; as legs of `pgsrc` they land in the --skip list of the cells instead. Rule 2 fails when
+# a leg runs where this rule does not route, and rule 7 pins both sides from the map. (No apostrophe:
+# this block sits inside the single-quoted MAP assignment.)
+tests/pgsrc_metrics.rs                   base lts pgsrc
 # the S3a xid visibility fence (#57): its two tests drive the fence on a real server — the reader
 # batch the stream itself filled fences Exact, a transaction a second session holds open answers
 # NotYet (the live meaning of pg_visible_in_snapshot saying no, the one state a flush must not
@@ -440,6 +452,22 @@ src/lib.rs                               base lts
 # drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
 # in "postgres source code", beside the six that pin the mapping below it.
 #
+# S2i (#57) is the same shape again, on what the engine publishes for a slot. The two tests of
+# tests/pgsrc_metrics.rs read a real slot through PgReader and compare the two gauges' numbers with
+# the server that owns the slot: lazyview_pg_flush_lsn against that slot's confirmed_flush_lsn after
+# the ack (the position a restart really resumes from), lazyview_pg_slot_lag_bytes against the server's
+# own pg_current_wal_flush_lsn and against what the burst it just wrote costs, and the bound of the
+# warning against what pg_settings prints for max_slot_wal_keep_size on a session that was opened with
+# that setting (the parse of both of the setting's shapes is proven live, not only in the unit test).
+# Like the two suites above, they need a source twice over — the walsender session and the catalog
+# session — so the cells skip them and the step "slot gauges + the keep_size warning
+# (pg17 + pg18 + pg19, blocking)" of integration-pgsrc runs each by name with the same gate. Their
+# scripted half needs no server and is named in the two steps that already own those modules:
+# pgsrc::walsender::tests::the_two_positions_the_slot_gauges_are_measured_from (the two positions the
+# walsender shares, in the "walsender loop" step beside the backpressure test whose queue it also
+# reads now) and pgsrc::stream::tests::the_slot_lag_is_the_servers_position_minus_what_this_instance_acked
+# with the two slot rules — the parse and the one-line-per-crossing latch — in "postgres source code"
+# beside the six stream tests and the slot rules of S2c.
 # H1 (#57, the failover plan) is the same shape a fourth time: the three tests of
 # tests/pgsrc_cursor.rs ask the server for the LSN text and order (pg_lsn output and operators)
 # and for the cluster identity (pg_control_system, current_database) that the copy-set Cursor
@@ -575,6 +603,8 @@ pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
+pgsrc_metrics       pgsrc_metrics_publishes_the_slots_positions_for_the_gauges  pgsrc
+pgsrc_metrics       pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size  pgsrc
 pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
 pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
 pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
@@ -1219,6 +1249,14 @@ self_test() {
   #    attributes -- and src/pgsrc/preflight.rs is the module that suite proves, so neither may ever
   #    stop selecting the job that has a PostgreSQL source: narrowed to `base` alone, a probe reading
   #    the wrong catalog row would ship while integration-pgsrc stayed green.
+  #    S2i's two pins are the slot gauges (#57): tests/pgsrc_metrics.rs is the only place the two
+  #    numbers /metrics carries for a slot are compared with the server that owns the slot -- the acked
+  #    position with that slot's confirmed_flush_lsn, the published gap with the server's own WAL end,
+  #    and the bound the warning names with what pg_settings prints for max_slot_wal_keep_size on a
+  #    session that carries it -- and src/pgsrc/stream.rs is the module that publishes them. Neither
+  #    may ever stop selecting the job with a PostgreSQL source: narrowed to `base` alone, a gauge
+  #    measuring the wrong session, or a warning firing per measurement instead of per crossing, would
+  #    ship while integration-pgsrc stayed green.
   #    The next two pins are #491's compose gates (Fixes #489): scripts/ci-compose-pull.sh and
   #    scripts/ci-compose-require-up.sh stand in front of the first test step of the jobs that boot
   #    servers -- in this workflow 14 jobs pull their images through the first and 11 gate their
@@ -1254,6 +1292,8 @@ tests/pgsrc_fence.rs     pgsrc/full
 src/pgsrc/fence.rs       pgsrc/full
 tests/pgsrc_preflight.rs pgsrc/full
 src/pgsrc/preflight.rs   pgsrc/full
+tests/pgsrc_metrics.rs   pgsrc/full
+src/pgsrc/stream.rs      pgsrc/full
 tests/pgsrc_cursor.rs    pgsrc/full
 src/source/postgres/cursor.rs pgsrc/full
 scripts/ci-compose-pull.sh       full

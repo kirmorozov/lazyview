@@ -3875,6 +3875,8 @@ jobs:
             pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
             pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
             pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+            pgsrc::slot::tests::max_slot_wal_keep_size_is_read_in_whichever_shape_the_server_prints_it \
+            pgsrc::slot::tests::the_keep_size_warning_fires_once_per_crossing_of_the_bound \
             pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
             pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
             pgsrc::preflight::tests::preflight_needs_logical_wal \
@@ -3901,6 +3903,7 @@ jobs:
             pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
             pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
             pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
+            pgsrc::stream::tests::the_slot_lag_is_the_servers_position_minus_what_this_instance_acked \
             pgsrc::fence::tests::transaction_ids_precede_by_the_modular_rule \
             pgsrc::fence::tests::the_batch_holds_only_what_was_never_acked \
             pgsrc::fence::tests::the_fast_path_needs_only_the_snapshot_read \
@@ -3936,6 +3939,8 @@ jobs:
                    pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
                    pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
                    pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+                   pgsrc::slot::tests::max_slot_wal_keep_size_is_read_in_whichever_shape_the_server_prints_it \
+                   pgsrc::slot::tests::the_keep_size_warning_fires_once_per_crossing_of_the_bound \
                    pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
                    pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
                    pgsrc::preflight::tests::preflight_needs_logical_wal \
@@ -3962,6 +3967,7 @@ jobs:
                    pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
                    pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
                    pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
+                   pgsrc::stream::tests::the_slot_lag_is_the_servers_position_minus_what_this_instance_acked \
                    pgsrc::fence::tests::transaction_ids_precede_by_the_modular_rule \
                    pgsrc::fence::tests::the_batch_holds_only_what_was_never_acked \
                    pgsrc::fence::tests::the_fast_path_needs_only_the_snapshot_read \
@@ -4166,6 +4172,7 @@ jobs:
             pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
             pgsrc::walsender::tests::the_session_ceiling_is_the_stated_one \
             pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
+            pgsrc::walsender::tests::the_two_positions_the_slot_gauges_are_measured_from \
             pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
             pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
             tls::tests::split_tls_params_leaves_everything_else_as_it_was \
@@ -4185,6 +4192,7 @@ jobs:
                    pgsrc::walsender::tests::an_oversized_message_ends_the_session_without_forwarding_it \
                    pgsrc::walsender::tests::the_session_ceiling_is_the_stated_one \
                    pgsrc::walsender::tests::the_drain_phase_only_takes_whole_messages \
+                   pgsrc::walsender::tests::the_two_positions_the_slot_gauges_are_measured_from \
                    pgsrc::transport::tests::a_dsn_that_asks_for_tls_gets_a_verified_session_or_a_refusal \
                    pgsrc::transport::tests::sslrootcert_becomes_the_trust_anchors_at_dsn_parse \
                    tls::tests::split_tls_params_leaves_everything_else_as_it_was; do
@@ -4504,6 +4512,51 @@ jobs:
           ready pg17 35433
           ready pg18 35434
           ready pg19 35437
+      # (11) The S2i slot gauges (tests/pgsrc_metrics.rs), same three pins, same require-by-name
+      # gate. This is the row between the walsender session and /metrics: the flush pass
+      # (crate::engine::flush) publishes what PgReader::observe_slot returns and health/prometheus
+      # renders exactly that, so what only a live server can answer is whether those two numbers are
+      # the SERVER's numbers. The first test acks a commit and reads the slot back: confirmed_flush_lsn
+      # becomes the reader's flush_lsn, no more and no less (the position a restart really resumes
+      # from), and the gap it publishes sits where the server's own pg_current_wal_flush_lsn puts it —
+      # then a burst the consumer does NOT ack moves the server while the resume point stands, so the
+      # published gap grows by the burst and the session is caught holding the batch for its consumer
+      # (Pending). The second test bounds the SERVER its own run boots with max_slot_wal_keep_size:
+      # `ALTER SYSTEM SET max_slot_wal_keep_size = '<n>kB'` plus `SELECT pg_catalog.pg_reload_conf()`,
+      # with `ALTER SYSTEM RESET` plus a reload both at the leg's start (a clean slate whatever an
+      # earlier run left standing, since a bound left on a shared box makes every later slot on it
+      # invalidatable) and the moment the measurement is over, before anything else can fail. It is a
+      # server setting because it is no session setting, which the live servers showed twice: the
+      # startup packet's `options` (the route `pgsrc_items` uses for `wal_sender_timeout`) answers
+      # `FATAL: parameter "max_slot_wal_keep_size" cannot be changed now`, and `ALTER DATABASE ... SET`
+      # answers the same words as an `ERROR 55P02`. And it is a server setting because that is the only
+      # place it counts: PostgreSQL invalidates a slot whose reserved WAL passes the bound from the
+      # process that recycles WAL, which reads the server's own value (-1 on the grid), so a bound only
+      # this leg's sessions could see would measure a warning the server never had a reason to make
+      # true. The reader turns what pg_settings prints — a bare number with the scale in its own column
+      # — into bytes at connect, and the crossing of that bound is ONE WARN, whatever number of flushes
+      # measured it; the leg proves the warning without racing an invalidation and without a checkpoint.
+      # REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip cannot be green; objects are named per
+      # run and dropped before the asserts.
+      - name: slot gauges + the keep_size warning (pg17 + pg18 + pg19, blocking)
+        timeout-minutes: 15
+        run: |
+          gauges() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/metrics-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_metrics -- --color never --exact \
+                pgsrc_metrics_publishes_the_slots_positions_for_the_gauges \
+                pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size 2>&1 | tee "$log"
+            for t in pgsrc_metrics_publishes_the_slots_positions_for_the_gauges \
+                     pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+          }
+          gauges pg17 35433
+          gauges pg18 35434
+          gauges pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

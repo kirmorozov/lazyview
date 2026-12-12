@@ -253,6 +253,32 @@ pub struct Gauges {
     /// Compare with `Config::mem.lag_hold_bytes`; the bound that acts is per target
     /// (`Config::mem.lag_target_bytes`, `exec::Dedup::lag_overflow`).
     pub lag_bytes_held: AtomicU64,
+    /// The WAL position this instance last told its PostgreSQL source was durable: the `flush` of
+    /// the standby status update its walsender session sends, which the server records as the
+    /// replication slot's `confirmed_flush_lsn`. Written by the flush pass
+    /// (`crate::engine::flush`), from [`crate::pgsrc::stream::PgReader::observe_slot`] — the same
+    /// pass that decides the position, so the gauge can never lead what was written. `0` before the
+    /// first acknowledged commit of a stream and on a MySQL source, which has no slot.
+    ///
+    /// It is a position, not an age: read it as "where this instance's resume point is". What an
+    /// operator alerts on is [`Self::pg_slot_lag_bytes`].
+    pub pg_flush_lsn: AtomicU64,
+    /// How far that position leaves this instance's slot behind the server: the server's own WAL
+    /// position, as the last `XLogData` or `KeepAlive` on this session carried it, minus
+    /// [`Self::pg_flush_lsn`], never below zero. Written at the same moment and from the same
+    /// measurement, so the two gauges always describe one instant of one session.
+    ///
+    /// This is the half of a slot's reserved WAL that this instance is responsible for — the WAL it
+    /// has not drained — which is what an operator's alert should be on: a number that only grows
+    /// means this stream is the slow part. PostgreSQL invalidates a slot on the same kind of gap
+    /// measured from the slot's `restart_lsn` (`max_slot_wal_keep_size`, the size the engine's
+    /// crossing warning names), which is at or below the acked position, so the server may act at or
+    /// before that warning; see [`crate::pgsrc::stream::SlotLag`]'s field of the same name. `0`
+    /// until BOTH positions are known — this instance's first acknowledged commit and the server's
+    /// first reported position — and on a MySQL source, which has no slot. The first half matters:
+    /// with nothing acknowledged there is no resume point to be behind, and publishing the server's
+    /// whole WAL end as "lag" would have every fresh instance alarm at startup on any real server.
+    pub pg_slot_lag_bytes: AtomicU64,
 }
 
 /// The ONE shape of "a buffer the engine bounds by bytes, and what its byte budget decided"

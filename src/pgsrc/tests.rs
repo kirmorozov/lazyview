@@ -599,8 +599,9 @@ fn a_key_part_without_its_position_is_refused_and_a_nameless_one_is_keyed_out() 
 /// facing a log line instead of an error.
 ///
 /// So the two files that read catalog rows carry no `.get(` at all: the reads are
-/// [`super::catalog::col`], which names the column and what is expected of it, and the four named
-/// reads in [`super::slot::Slot::current`] and `Slot::create`. A future lookup that is not a row
+/// [`super::catalog::col`], which names the column and what is expected of it, the four named reads
+/// in [`super::slot::Slot::current`] and `Slot::create`, and the two of
+/// [`super::slot::read_keep_size`]. A future lookup that is not a row
 /// read (a `HashMap::get` of a cache, say) is the one thing that would trip this legitimately, and
 /// it belongs somewhere the rule does not speak about rows — this file's audit is of row reads, and
 /// the message says so.

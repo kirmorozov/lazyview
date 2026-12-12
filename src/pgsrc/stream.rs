@@ -35,6 +35,11 @@
 //!   never per row.
 //! - **Per relation description**: one catalog read, and only when the definition is not the one
 //!   already cached ([`RelationMaps::needs`]).
+//! - **Per flush** (PR S2i's two gauges, [`PgReader::observe_slot`]): two atomic loads and one
+//!   comparison, and one atomic store per network read for the position one of them reads
+//!   ([`crate::pgsrc::walsender::Worker::note_server_wal`]). No query, no allocation, no round trip:
+//!   the server's position is the one its last message carried and the flushed position is the one
+//!   this session last promised, both already in this instance's hands.
 //! - **Per `TRUNCATE`**: one pass over the record with the copy set's decoder ([`crate::pgoutput::parse`],
 //!   the one reader of that layout) and one `Vec` of the relation OIDs it names — the numbers the
 //!   engine needs to say *which* views the statement empties (PR S3e). Per statement, never per row.
@@ -57,10 +62,11 @@
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
+use tracing::{info, warn};
 
 use super::relation::RelationMaps;
-use super::slot::Slot;
-use super::transport::{Event, Options, ReplicationStream};
+use super::slot::{Crossing, KeepSize, Slot};
+use super::transport::{Event, Options, Pending, ReplicationStream};
 use crate::binlog::ImageRead;
 use crate::catalog::TableInfo;
 use crate::pgoutput;
@@ -290,6 +296,44 @@ pub struct PgReader {
     /// `Begin`, which is what one [`PgReader::fence`] call answers for (PR S3a). One bounded push
     /// per transaction — the S2g cost line for knowing the xid, unchanged.
     unacked: super::fence::Batch,
+    /// The server's `max_slot_wal_keep_size` and whether the last measurement was already past it
+    /// (PR S2i). Read once, at connect, on the ordinary session, and consulted once per flush by
+    /// [`PgReader::observe_slot`] — never on the per-event path, which is what keeps the crossing
+    /// at one line per change of state instead of one per measurement.
+    keep_size: KeepSize,
+}
+
+/// What the engine publishes about this stream's slot, in the one pass that flushes (PR S2i).
+///
+/// Both numbers come from the walsender session itself, so reading them costs two atomic loads and
+/// no round trip: the server's position is the `wal_end` its last message carried and the flushed
+/// position is the one this session last told it was durable — the same number the server shows as
+/// the slot's `confirmed_flush_lsn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotLag {
+    /// The position reported to the server as durable: the `flush` of the last standby status
+    /// update, `0` while nothing has been acknowledged. Rendered as `lazyview_pg_flush_lsn`.
+    pub flush_lsn: u64,
+    /// How far behind the server's own WAL position that leaves the slot: the last `wal_end` this
+    /// session heard, minus [`Self::flush_lsn`], never below zero. `None` while either side is
+    /// unknown: before the server has reported a position on this session, or while nothing has been
+    /// acknowledged — which is the state from a connect until the flush pass first acks a commit.
+    /// That is why the gauge is absent rather than zero then: a zero would read as "no lag" to an
+    /// operator watching for a slot that holds WAL, and the raw difference would read as "the whole
+    /// server" (gigabytes on a real one) to the same operator watching for a bound of megabytes.
+    ///
+    /// The gap is measured from what was acked. PostgreSQL's own trigger is the WAL the slot
+    /// *reserves*, measured from `restart_lsn`, which sits at or below the acked position — so this
+    /// number is at most what `max_slot_wal_keep_size` is compared against, and the server's own
+    /// invalidation can arrive at or before the warning here. That is the honest reading, and it is
+    /// still the useful one: this is the half the instance owns (the WAL it has not drained), which
+    /// is what a slow consumer, a stalled target or a paused process is guilty of. See
+    /// [`super::slot::KeepSize`].
+    pub slot_lag_bytes: Option<u64>,
+    /// `max_slot_wal_keep_size` as the server set it, in bytes; `None` when it bounds nothing
+    /// (`-1`, the default) or when the reader could not ask. Carried for the log line that names
+    /// the bound, and for a caller that wants to say how much of it is left.
+    pub keep_size_bytes: Option<u64>,
 }
 
 /// What a stream is opened on: where, as what, and how long to wait for it.
@@ -361,6 +405,21 @@ impl PgReader {
             .start()
             .await
             .with_context(|| format!("START_REPLICATION SLOT {}", slot.name()))?;
+        // PR S2i: the bound the slot's lag is compared against, read once here on the ordinary
+        // session so the flush pass never has to ask the server anything. A server that bounds
+        // nothing (`-1`, the default) leaves the comparison off; a session that cannot answer is
+        // one warning and the same off state, because publishing a gauge is never a reason to stop
+        // a stream.
+        let keep_size = match super::slot::read_keep_size(slot.client()).await {
+            Ok(bytes) => KeepSize::new(bytes),
+            Err(e) => {
+                warn!(
+                    "cannot read `max_slot_wal_keep_size` on the catalog session: {e:#}; the slot's \
+                     lag will be published with no bound to warn against"
+                );
+                KeepSize::new(None)
+            }
+        };
         Ok(Self {
             slot,
             stream,
@@ -368,6 +427,7 @@ impl PgReader {
             open: None,
             start,
             pos: position_at(start),
+            keep_size,
             unacked: super::fence::Batch::default(),
         })
     }
@@ -514,6 +574,56 @@ impl PgReader {
         self.unacked.as_slice()
     }
 
+    /// What this instance's slot looks like from here, measured once per flush (PR S2i): the two
+    /// numbers `/metrics` carries for it, and the `max_slot_wal_keep_size` warning the measurement
+    /// crossed — one line when the lag goes past the bound, one when it comes back under, nothing
+    /// in between however often this is called.
+    ///
+    /// Two atomic loads and no round trip: both positions are what the walsender session already
+    /// heard and promised, kept in [`crate::pgsrc::walsender`]'s shared atomics for exactly this
+    /// question. The engine's flush pass is the only caller
+    /// ([`crate::source::Reader::slot_lag`], from `crate::engine::flush`).
+    pub fn observe_slot(&mut self) -> SlotLag {
+        let flush_lsn = self.stream.flush_lsn();
+        let server = self.stream.server_wal_end();
+        let slot_lag_bytes = gap_bytes(server, flush_lsn);
+        if let Some(gap) = slot_lag_bytes {
+            match self.keep_size.note(gap) {
+                Some(Crossing::Above) => {
+                    // A crossing exists only when there was a bound to cross.
+                    let limit = self.keep_size.bytes().unwrap_or_default();
+                    warn!(
+                        "the slot `{}` is {gap} bytes behind the server's WAL position, past \
+                         `max_slot_wal_keep_size` = {limit} bytes — PostgreSQL will invalidate the \
+                         slot, and the resume point with it, if this lasts. Either this instance is \
+                         not keeping up or the parameter has to grow.",
+                        self.slot.name(),
+                    )
+                }
+                Some(Crossing::Below) => info!(
+                    "the slot `{}` is back inside `max_slot_wal_keep_size`: {gap} bytes behind the \
+                     server's WAL position",
+                    self.slot.name(),
+                ),
+                None => {}
+            }
+        }
+        SlotLag {
+            flush_lsn,
+            slot_lag_bytes,
+            keep_size_bytes: self.keep_size.bytes(),
+        }
+    }
+
+    /// What the walsender session still holds for this reader: the bytes queued behind the next
+    /// event and the bound they are held to (PR S2i, the `Client::pending`-shaped question of the
+    /// upstream client). Two relaxed loads; nothing in lazyview waits on the answer — the engine's
+    /// own drain queue is what brakes the reader, and this session's brake is TCP flow control. It
+    /// is here to say *why* the two numbers of [`Self::observe_slot`] sit where they do.
+    pub fn pending(&self) -> Pending {
+        self.stream.pending()
+    }
+
     /// Ends both sessions: the walsender's (a `'X'` and the server's reply, bounded inside the
     /// transport) and then the catalog session, whose driver task ends when the client is dropped.
     pub async fn close(self) -> Result<()> {
@@ -522,6 +632,34 @@ impl PgReader {
         drop(slot.into_client());
         r
     }
+}
+
+/// The gap [`SlotLag`] publishes, from the two positions the walsender session holds: how far the
+/// server's own WAL end stands ahead of what this instance promised was durable.
+///
+/// Three rules, all of them the difference between a gauge an operator can alert on and one that
+/// lies:
+///
+/// - **`0` is not a position, on either side.** A session that has heard no `XLogData` and no
+///   `KeepAlive` yet holds `0` in its server-position atomic, and `0 − 0` would publish a lag of `0`
+///   — "caught up" — for a stream that has not been told anything. And a stream whose consumer has
+///   not acknowledged a single commit holds `0` in its *acked* atomic, where `server − 0` would
+///   publish the server's whole WAL end as "the WAL this instance has not drained": on a real server
+///   that is gigabytes, so the gauge would scream at every fresh instance until its first flush, and
+///   [`PgReader::observe_slot`]'s `max_slot_wal_keep_size` warning — whose point is a gap that
+///   threatens a bound of megabytes — would fire once at startup on every deployment. The live
+///   pg17 server is what caught this (`pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size`
+///   measured `51802976` before its first ack, against a 2 MiB bound, while its acked measurements
+///   sat at 25 MiB). `None` is the honest answer for either missing side, and the gauge stays at its
+///   starting `0` for it (`src/health/prometheus.rs` says so in its HELP).
+/// - **Never below zero.** The two numbers are read at different instants on two threads — the
+///   worker stores the server's position, the flush pass loads the acked one — so an ack of a
+///   position the last message did not report (a commit whose end the loop learned from the record
+///   it forwarded earlier) can leave the ack ahead of the remembered position. A slot is never
+///   *negatively* behind, and a counter that went backwards on a Prometheus scrape is worse than the
+///   flat line `saturating_sub` gives.
+fn gap_bytes(server_wal_end: u64, flush_lsn: u64) -> Option<u64> {
+    (server_wal_end != 0 && flush_lsn != 0).then(|| server_wal_end.saturating_sub(flush_lsn))
 }
 
 /// The `Position` pair of an LSN: the text [`super::slot::cursor_text`] renders (what the metadata

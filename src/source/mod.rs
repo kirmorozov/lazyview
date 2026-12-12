@@ -1252,6 +1252,40 @@ impl Reader {
         }
     }
 
+    /// What this stream's replication slot looks like from inside the session that reads it
+    /// (PR S2i): the position last reported to the server as durable, and how far that position
+    /// trails the server's own WAL position. Both come from the walsender session's own atomics, so
+    /// this costs two relaxed loads and no round trip, and it is also where the gap is compared with
+    /// the server's `max_slot_wal_keep_size` (one log line per crossing of it, never one per call).
+    ///
+    /// `None` for a stream that has no slot: the MySQL arm publishes nothing here, and its reader
+    /// answers nothing about `confirmed_flush_lsn`. The caller is the flush pass
+    /// (`crate::engine::flush`), once per flush next to [`Self::end_read_batch`] — never per event.
+    #[cfg(feature = "service")]
+    pub fn slot_lag(&mut self) -> Option<crate::pgsrc::stream::SlotLag> {
+        match self {
+            Self::Mysql(_) => None,
+            Self::Postgres(r) => Some(r.observe_slot()),
+        }
+    }
+
+    /// What the stream's own session still holds for this reader: the bytes queued behind the next
+    /// item and the bound they are held to (PR S2i) — the `Client::pending`-shaped question the
+    /// upstream replication client asks itself, in bytes because this session's queue is bounded by
+    /// bytes (#482's guard note). `None` for the MySQL arm, whose read-ahead is `mysql_async`'s.
+    ///
+    /// Nothing in lazyview waits on the answer: what brakes a slow consumer is the engine's drain
+    /// queue (`crate::engine::stream::Drained`) and, behind it, TCP flow control. This is the number
+    /// that says *why* [`Self::slot_lag`] sits where it does — a queue at its bound names a consumer
+    /// that cannot keep up, an empty one names the network or the server.
+    #[cfg(feature = "service")]
+    pub fn pending(&self) -> Option<crate::pgsrc::transport::Pending> {
+        match self {
+            Self::Mysql(_) => None,
+            Self::Postgres(r) => Some(r.pending()),
+        }
+    }
+
     /// Closes the stream. Consumes the reader, as the arm's `close` does.
     pub async fn close(self) -> anyhow::Result<()> {
         match self {
