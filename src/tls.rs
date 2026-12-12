@@ -132,6 +132,13 @@ struct KwParam {
 /// the only sensible thing here is not to touch it. Stopping is also what keeps an `sslmode=` that
 /// sits INSIDE a quoted value safe from removal: inside the quotes it is value text, never a
 /// parameter.
+///
+/// A doubled quote is one of those rejections, not an escape: `''` ends the value at its first
+/// `'` and leaves the second one as a character after the closing quote. That is what libpq does
+/// (doubling is SQL's rule, not libpq's — an apostrophe in a value is `\'`), and it is what
+/// `tokio_postgres::Config::from_str` does with the same string: it rejects it. So this split and
+/// the driver agree; the `agrees_with_the_driver_about_quotes` test pins both halves of that,
+/// together with a quoted empty value, which both accept.
 fn keyword_params(dsn: &str) -> Vec<KwParam> {
     let bytes = dsn.as_bytes();
     let mut params = Vec::new();
@@ -397,6 +404,29 @@ mod tests {
                 Some("require"),
                 None,
             ),
+            // Non-ASCII, escaped and unescaped. The escaped character is consumed by its WHOLE
+            // UTF-8 length (`i += 1 + escaped.len_utf8()`): with a plain `i += 2` the next copy
+            // would start inside `é` and panic on a char boundary instead of cutting wrong bytes.
+            (
+                r"user=lv password='päss  wörd\é  x' sslmode=require dbname=lv",
+                r"user=lv password='päss  wörd\é  x' dbname=lv",
+                Some("require"),
+                None,
+            ),
+            (
+                "host=h sslrootcert='/tmp/äöü  ca.pem' dbname=lv",
+                "host=h dbname=lv",
+                None,
+                Some("/tmp/äöü  ca.pem"),
+            ),
+            // An escaped space continues an UNQUOTED value — the driver reads `pä sword` for it,
+            // so it is one parameter and its range is cut whole.
+            (
+                r"user=lv sslmode=require password=pä\ ssword dbname=lv",
+                r"user=lv password=pä\ ssword dbname=lv",
+                Some("require"),
+                None,
+            ),
         ];
         for (dsn, want, want_mode, want_root) in cases {
             let (got, mode, root) = split_tls_params(dsn);
@@ -461,6 +491,12 @@ mod tests {
                 mode.is_none() && root.is_none(),
                 "nothing is read out of `{dsn}`"
             );
+            // And the driver refuses it too: leaving such a DSN alone is agreement with the one
+            // reader that has to accept it, not a silent gap in this one.
+            assert!(
+                tokio_postgres::Config::from_str(dsn).is_err(),
+                "`{dsn}` is refused by `tokio_postgres::Config::from_str` as well"
+            );
         }
 
         // A keyword DSN without either parameter keeps every separator, however silly: two spaces,
@@ -469,5 +505,40 @@ mod tests {
         let (got, mode, root) = split_tls_params(untouched);
         assert_eq!(got, untouched);
         assert!(mode.is_none() && root.is_none());
+    }
+
+    /// A doubled quote is **not** an escape — that is SQL's rule, not libpq's. The value ends at
+    /// the first `'`, the second one is then a character after the closing quote, and the scanner
+    /// stops there; libpq calls it `extra characters after closing quote` and
+    /// `tokio_postgres::Config::from_str` rejects the same string, so handing it on untouched is
+    /// agreement with the reader, not a limitation to name. The contrast case is a quoted EMPTY
+    /// value, which both accept: it survives the split byte for byte.
+    #[test]
+    fn split_tls_params_keyword_form_agrees_with_the_driver_about_quotes() {
+        let rejected = "user=lv password='a''b' sslmode=require";
+        let (got, mode, root) = split_tls_params(rejected);
+        assert_eq!(
+            got, rejected,
+            "the first quote ends the value, so nothing here is guessed at"
+        );
+        assert!(mode.is_none() && root.is_none());
+        assert!(
+            tokio_postgres::Config::from_str(rejected).is_err(),
+            "the driver refuses the same DSN the split refused to read"
+        );
+
+        let (dsn, mode, root) = split_tls_params("user=lv password='' sslmode=require");
+        assert_eq!(
+            dsn, "user=lv password=''",
+            "an empty quoted value is a value"
+        );
+        assert_eq!(mode.as_deref(), Some("require"));
+        assert!(root.is_none());
+        let config = tokio_postgres::Config::from_str(&dsn).expect("an empty value still parses");
+        assert_eq!(
+            config.get_password(),
+            Some(b"".as_slice()),
+            "and the driver still reads it as empty"
+        );
     }
 }
