@@ -3937,7 +3937,7 @@ jobs:
     # pg_control_system with current_database are the cluster identity the [g=…] field carries for
     # the failover resume — carried, never ordered. Every statement is a read: no slot, no table,
     # nothing left on the shared servers.
-    # Part (9), the H2 failover readiness verdict (tests/pgsrc_ha.rs), same pins and same
+    # Part (10), the H2 failover readiness verdict (tests/pgsrc_ha.rs), same pins and same
     # require-by-name gate: readiness on its own read-only session degrades a slot made WITHOUT the
     # flag, and the recreate statement it PRINTS as the fix is cut out of the verdict text and
     # executed verbatim — executing the printed text is how "the fix names the real statement"

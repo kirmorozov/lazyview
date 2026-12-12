@@ -182,8 +182,11 @@ tests/pgsrc_slot.rs                      base lts pgsrc
 # the H2 failover readiness verdict (#57): its one test drives `pgsrc::ha::readiness` over the
 # ordinary session against a live PostgreSQL SOURCE -- it makes a slot without the failover flag,
 # re-makes it through the very statement lazyview PRINTED as the fix for an operator (that is how
-# "the fix names the real statement" is proven: the text is executed), and counts the reads of
-# the verdict itself with pg_stat_database on a read-only session. So it is a `pgsrc` leg of the step
+# "the fix names the real statement" is proven: the text is executed), and proves the verdict reads
+# only by running it on a session the server itself keeps read-only, where an INSERT into a table of
+# this leg is refused and the same INSERT is accepted for the operator session. No pg_stat_database
+# counting and no settle windows (lv-super ruling 2026-12-11): what the leg waits for, it waits for
+# as a condition with a value it knows. So it is a `pgsrc` leg of the step
 # "failover readiness verdict (pg17 + pg18 + pg19, blocking)" of integration-pgsrc over the three
 # pins the floor keeps, with the same require-by-name gate as the smoke, the transport and the
 # slot legs; in a group cell it would only print a SKIP (a cell has no PostgreSQL source), so as
