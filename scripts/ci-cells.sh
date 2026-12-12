@@ -995,7 +995,7 @@ required() { # base head -> blocking check names of a ready, unlabelled PR
 # Such a script says which step it is with a `# ci-run-block: <job id>` line in its header, and this
 # reader attributes its invocations to that job, so the rule below -- "the workflow runs exactly the
 # binaries the legs say" -- still sees what the step runs. Scripts/named-flakes-check.sh discovers the
-# same marker line for the same reason (its self-test covers that side); case 3c here covers this one.
+# same marker line for the same reason (its self-test covers that side); case 3a here covers this one.
 # The same discovery reads scripts/pgsrc-legs.d/, where every leg of integration-pgsrc lives (one
 # file per row, each naming that job in its marker): the step bodies of that job left the workflow
 # with them, and their invocations are attributed exactly like shard D's.
