@@ -310,9 +310,18 @@ fn the_slot_lag_is_the_servers_position_minus_what_this_instance_acked() {
     // The ordinary case: the server is at 200, this instance has promised 150 durable, and the slot
     // holds the 50 bytes between them — which is what `max_slot_wal_keep_size` bounds.
     assert_eq!(gap_bytes(200, 150), Some(50));
-    // Nothing promised yet: the whole gap is the slot's, and that is a real measurement, not an
-    // absence — a fresh slot on a busy server IS behind.
-    assert_eq!(gap_bytes(200, 0), Some(200));
+    // Nothing promised yet is NOT a measurement: with no acked position there is nothing for the
+    // server's position to be measured against, and `server − 0` would publish the server's whole
+    // WAL end as "the WAL this instance has not drained". The live pg17 server is what made this a
+    // rule instead of a nicety: the crossing leg measured 51802976 there before its first ack,
+    // against a 2 MiB `max_slot_wal_keep_size`, so the startup pass of every fresh instance would
+    // have logged "PostgreSQL will invalidate the slot" on any real server (whose WAL end is
+    // gigabytes) — and `observe_slot` warns off exactly this number.
+    assert_eq!(
+        gap_bytes(200, 0),
+        None,
+        "a stream that has promised nothing has no resume point to be behind"
+    );
     // Caught up is a number, so an alert can compare against it.
     assert_eq!(gap_bytes(200, 200), Some(0));
     // The two positions come from two threads (the worker stores the server's, the flush pass reads

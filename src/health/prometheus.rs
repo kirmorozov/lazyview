@@ -127,7 +127,10 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
          engine warns once on the way past it and once on the way back under, naming the size — \
          compare this number with it). What keeps it down is this instance draining its stream: \
          lazyview_supervisor_* and lazyview_inflight_rows say whether the writes are the slow part. \
-         0 while the server has not reported a position on the stream yet, and on a MySQL source.\n\
+         0 until both positions are known — this instance's first acknowledged commit and the \
+         server's first reported position — and on a MySQL source; before that there is no resume \
+         point to be behind, and publishing the server's whole WAL end would be a false alarm on \
+         every fresh instance.\n\
          # TYPE lazyview_pg_slot_lag_bytes gauge\n\
          lazyview_pg_slot_lag_bytes {}",
         Metrics::get(&m.gauges.pg_slot_lag_bytes)

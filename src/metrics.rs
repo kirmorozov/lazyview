@@ -274,8 +274,10 @@ pub struct Gauges {
     /// measured from the slot's `restart_lsn` (`max_slot_wal_keep_size`, the size the engine's
     /// crossing warning names), which is at or below the acked position, so the server may act at or
     /// before that warning; see [`crate::pgsrc::stream::SlotLag`]'s field of the same name. `0`
-    /// while the server has not reported a position on the session yet, which lasts microseconds
-    /// after a connect, and on a MySQL source, which has no slot.
+    /// until BOTH positions are known — this instance's first acknowledged commit and the server's
+    /// first reported position — and on a MySQL source, which has no slot. The first half matters:
+    /// with nothing acknowledged there is no resume point to be behind, and publishing the server's
+    /// whole WAL end as "lag" would have every fresh instance alarm at startup on any real server.
     pub pg_slot_lag_bytes: AtomicU64,
 }
 

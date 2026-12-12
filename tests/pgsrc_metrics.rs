@@ -481,8 +481,11 @@ struct Measures {
 
 impl Measures {
     fn note(&mut self, lag: &SlotLag) {
-        self.passes += 1;
         if let Some(bytes) = lag.slot_lag_bytes {
+            // A pass that could not measure the gap (no ack yet, or no position from the server) is
+            // not a pass that measured it, and the "one line per measurement" claim counts
+            // measurements.
+            self.passes += 1;
             self.widest = self.widest.max(bytes);
             if self.crossed.is_none() && bytes > KEEP_SIZE {
                 self.crossed = Some(bytes);
@@ -552,6 +555,19 @@ async fn pgsrc_metrics_publishes_the_slots_positions_for_the_gauges() {
     assert_eq!(
         fresh.flush_lsn, 0,
         "a stream that has acknowledged nothing has no resume point to publish"
+    );
+    // And no gap either — the half the live pg17 server proved wrong before this leg ever passed.
+    // With nothing acknowledged there is no resume point to measure from, so the raw difference
+    // would publish the server's whole WAL end (tens of megabytes on this test server, gigabytes on
+    // a real one) as "the WAL this instance has not drained"; `observe_slot` warns off exactly that
+    // number, so every fresh instance would have logged "PostgreSQL will invalidate the slot" before
+    // it had acknowledged a single commit.
+    assert!(
+        fresh.slot_lag_bytes.is_none(),
+        "a stream that has promised nothing published a gap of {:?} bytes: that is where the \
+         server's WAL ends, not what this instance has failed to drain, and the crossing warning is \
+         measured against it",
+        fresh.slot_lag_bytes
     );
     let bound = server_keep_size(&admin)
         .await

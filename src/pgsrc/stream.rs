@@ -279,10 +279,12 @@ pub struct SlotLag {
     /// update, `0` while nothing has been acknowledged. Rendered as `lazyview_pg_flush_lsn`.
     pub flush_lsn: u64,
     /// How far behind the server's own WAL position that leaves the slot: the last `wal_end` this
-    /// session heard, minus [`Self::flush_lsn`], never below zero. `None` while the server has not
-    /// reported a position on this session yet, which is the state right after a connect and the
-    /// reason the gauge is absent rather than zero then: a zero would read as "no lag" to an
-    /// operator watching for a slot that holds WAL.
+    /// session heard, minus [`Self::flush_lsn`], never below zero. `None` while either side is
+    /// unknown: before the server has reported a position on this session, or while nothing has been
+    /// acknowledged — which is the state from a connect until the flush pass first acks a commit.
+    /// That is why the gauge is absent rather than zero then: a zero would read as "no lag" to an
+    /// operator watching for a slot that holds WAL, and the raw difference would read as "the whole
+    /// server" (gigabytes on a real one) to the same operator watching for a bound of megabytes.
     ///
     /// The gap is measured from what was acked. PostgreSQL's own trigger is the WAL the slot
     /// *reserves*, measured from `restart_lsn`, which sits at or below the acked position — so this
@@ -563,12 +565,20 @@ impl PgReader {
 /// The gap [`SlotLag`] publishes, from the two positions the walsender session holds: how far the
 /// server's own WAL end stands ahead of what this instance promised was durable.
 ///
-/// Two rules, both of them the difference between a gauge an operator can alert on and one that
+/// Three rules, all of them the difference between a gauge an operator can alert on and one that
 /// lies:
 ///
-/// - **`0` is not a position.** A session that has heard no `XLogData` and no `KeepAlive` yet holds
-///   `0` in its server-position atomic, and `0 − 0` would publish a lag of `0` — "caught up" — for a
-///   stream that has not been told anything. `None` is the honest answer, and the gauge stays at its
+/// - **`0` is not a position, on either side.** A session that has heard no `XLogData` and no
+///   `KeepAlive` yet holds `0` in its server-position atomic, and `0 − 0` would publish a lag of `0`
+///   — "caught up" — for a stream that has not been told anything. And a stream whose consumer has
+///   not acknowledged a single commit holds `0` in its *acked* atomic, where `server − 0` would
+///   publish the server's whole WAL end as "the WAL this instance has not drained": on a real server
+///   that is gigabytes, so the gauge would scream at every fresh instance until its first flush, and
+///   [`PgReader::observe_slot`]'s `max_slot_wal_keep_size` warning — whose point is a gap that
+///   threatens a bound of megabytes — would fire once at startup on every deployment. The live
+///   pg17 server is what caught this (`pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size`
+///   measured `51802976` before its first ack, against a 2 MiB bound, while its acked measurements
+///   sat at 25 MiB). `None` is the honest answer for either missing side, and the gauge stays at its
 ///   starting `0` for it (`src/health/prometheus.rs` says so in its HELP).
 /// - **Never below zero.** The two numbers are read at different instants on two threads — the
 ///   worker stores the server's position, the flush pass loads the acked one — so an ack of a
@@ -577,7 +587,7 @@ impl PgReader {
 ///   *negatively* behind, and a counter that went backwards on a Prometheus scrape is worse than the
 ///   flat line `saturating_sub` gives.
 fn gap_bytes(server_wal_end: u64, flush_lsn: u64) -> Option<u64> {
-    (server_wal_end != 0).then(|| server_wal_end.saturating_sub(flush_lsn))
+    (server_wal_end != 0 && flush_lsn != 0).then(|| server_wal_end.saturating_sub(flush_lsn))
 }
 
 /// The `Position` pair of an LSN: the text [`super::slot::cursor_text`] renders (what the metadata
