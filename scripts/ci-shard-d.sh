@@ -224,6 +224,25 @@ fi
 #                                            no source to open a second walsender on and
 #                                            nothing to compare a persisted position
 #                                            against (S2g, #57)
+#   pgsrc_fence_committed_transactions_are..-> runs for real: integration-pgsrc, the step
+#   _exact_and_a_held_open_one_is_not_yet        "the xid fence (pg17 + pg18 + pg19,
+#   pgsrc_fence_a_session_that_cannot_be_ask..   blocking)": that binary, --exact on these
+#                                            two, the same gate; a cell has no PostgreSQL
+#                                            SOURCE to hold a transaction open against or
+#                                            to kill a session on (S3a, #57)
+#   pgsrc_cursor_lsn_text_is_the_...       -> runs for real: integration-pgsrc, the step
+#   pgsrc_cursor_orders_as_the_...             "cursor grammar live (pg17 + pg18 +
+#   pgsrc_cursor_carried_identity_...          pg19, blocking)": that binary, --exact on
+#                                            these three, the same gate; a cell has no
+#                                            PostgreSQL SOURCE whose pg_lsn output and
+#                                            operators to read, so each would only print
+#                                            a SKIP (H1, #57, the failover plan)
+#   pgsrc_source_select_* (seven cases)     -> runs for real: integration-pgsrc, the step
+#                                            "build read of a PostgreSQL source (pg17 +
+#                                            pg18 + pg19, blocking)": that binary, --exact
+#                                            on these seven, the same gate; a cell has no
+#                                            PostgreSQL SOURCE to run a plan read against,
+#                                            so each would only print a SKIP (S3b, #57)
 #   m3_connection_crash_mid_flush,           -> run for real: the run:"chaos" cells and
 #   m1_kill_with_a_mysql_and_a_postgresql_..     the postgres-target job (strict rec_)
 # (the list above is now scripts/ci-cells.sh --skips, printed here for the log: both

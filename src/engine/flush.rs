@@ -491,7 +491,7 @@ impl Engine {
             .unwrap_or(false);
         if self.defs_dirty || recheck_due {
             // The _lazyview change must be visible before we read the table.
-            if self.fence().await {
+            if self.fence().await? {
                 self.defs_dirty = false;
                 self.defs_recheck = if recheck_due || self.exact_fence() {
                     None
@@ -512,7 +512,7 @@ impl Engine {
         }
         if self.state_check {
             // The DELETE must be visible before we look for the rows.
-            if self.fence().await {
+            if self.fence().await? {
                 self.state_check = false;
                 if let Err(e) = self.restore_state_rows().await {
                     self.state_check = true;
@@ -546,7 +546,7 @@ impl Engine {
                     || s.next.as_ref().map(|n| n.done.is_some()).unwrap_or(false)
                     || (s.next.is_none() && s.down.values().any(|d| d.retry_at <= now))
             });
-        if has_reads && !self.fence().await {
+        if has_reads && !self.fence().await? {
             // Not visible yet: everything stays buffered for the next flush.
             self.first_dirty = Some(Instant::now());
         } else {

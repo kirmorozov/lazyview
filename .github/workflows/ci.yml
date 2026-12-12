@@ -3669,6 +3669,12 @@ jobs:
     # ordinary session the engine uses for a slot: the name LAZYVIEW_INSTANCE_ID sanitizes to is the
     # name the server stores, a slot lazyview creates is failover = true in pg_replication_slots
     # (17+, the floor), and drop() really removes it and is idempotent.
+    # The S3a xid visibility fence (tests/pgsrc_fence.rs) runs on that same grid and gate too: the
+    # server's own snapshot answers for a real xid batch — committed is Exact, a transaction a second
+    # session holds open is NotYet and the same xid is Exact once it commits, an unreachable session
+    # is Unknown (with its error kept and classified transient), an empty batch asks nothing — and
+    # the reader's batch is the Begin records the stream itself delivered (the lib tests of
+    # pgsrc::fence::tests:: pin the decisions between the statements, named by part (1)).
     # Part (7), the S2e connect preflight (tests/pgsrc_preflight.rs), runs on that same grid and gate:
     # the five probes of src/pgsrc/preflight.rs against the live catalog, so a server — not a captured
     # row — answers whether those five statements are the right SQL. A correctly configured source
@@ -3684,6 +3690,13 @@ jobs:
     # names pg_catalog. wal_level is n.a. live with its reason: every pin boots wal_level=logical (the
     # leg asserts what its own server answers) and a running server changes it only with a restart, so
     # the refusal is the unit test on the probe's answer — plain and RDS wordings.
+    # Part (8), the H1 cursor grammar (tests/pgsrc_cursor.rs, the failover plan), runs on that same
+    # grid and gate and asks the SERVER what a position is: pg_lsn prints a Cursor's canonical text
+    # unchanged and subtracts it to the very number its pos holds, pg_lsn's own operators order two
+    # LSNs the way Cursor::cmp does (including where text order flips, 0/9 against 0/10), and
+    # pg_control_system with current_database are the cluster identity the [g=…] field carries for
+    # the failover resume — carried, never ordered. Every statement is a read: no slot, no table,
+    # nothing left on the shared servers.
     name: integration (postgres source, pg17 + pg18 + pg19 blocking)
     if: needs.scope.outputs.pgsrc == 'true'  # scope (unit pgsrc, or the comprehensive set); never a draft or docs-only PR
     # build-tests, not integration-pg: a PR that touches only the PostgreSQL source runs no target job.
@@ -3794,7 +3807,7 @@ jobs:
           for s in $SERVICES; do
             echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
           done
-      # (1) The PG-as-source code landed so far (phase 1 + S2c + S2e + S2g): the parse profile (S4b), the
+      # (1) The PG-as-source code landed so far (phase 1 + S2c + S2e + S2g + H1): the parse profile (S4b), the
       # pg_catalog row mapping (#210), the source floor (16 refused with the owner's text, 17
       # accepted), the slot lifecycle's rules that are pure code (S2c: the name from
       # LAZYVIEW_INSTANCE_ID, the LSN text a Cursor holds, the flush point a keepalive may carry,
@@ -3816,8 +3829,15 @@ jobs:
       # wal_level is the one refusal proven here and not live: no CI source server can run anything
       # but wal_level=logical without a restart the harness must never take (the step (7) comment and
       # the PR body say which, and the live leg asserts what its own server answers).
+      # The same step names the H1 cursor grammar that needs no server (the numeric LSN order behind
+      # the Cursor, the text round trip, the carried cluster identity, the refusal of the generic
+      # resume path) and the copy set's two drift pins: the one that keeps its LSN grammar and the
+      # slot module's parser one grammar, and the one that keeps the flavor's eleven capability
+      # answers and the preflight's probed copy (`preflight::pg_caps`, which is what `catalog.rs`
+      # builds a `Column` from) one answer — S2e (#668) landed that probed copy in the host, and
+      # the copy set may not read the host (D5), so only a test holds the two together.
       # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
-      - name: postgres source code (parse profile + pg_catalog + source floor + slot + preflight + items + arms)
+      - name: postgres source code (parse profile + pg_catalog + source floor + slot + preflight + items + arms + fence)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -3841,10 +3861,12 @@ jobs:
             pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
             pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
             pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+            pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
             pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
             pgsrc::preflight::tests::preflight_needs_logical_wal \
             pgsrc::preflight::tests::caps_truncate_follows_the_publication \
             pgsrc::preflight::tests::caps_are_set_once_at_connect \
+            pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps \
             pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
             pgsrc::preflight::tests::no_probe_row_read_can_panic \
             pgsrc::preflight::tests::a_null_answer_is_a_finding_and_never_a_panic \
@@ -3858,6 +3880,21 @@ jobs:
             pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
             pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
             pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
+            pgsrc::fence::tests::transaction_ids_precede_by_the_modular_rule \
+            pgsrc::fence::tests::the_batch_holds_only_what_was_never_acked \
+            pgsrc::fence::tests::the_fast_path_needs_only_the_snapshot_read \
+            pgsrc::fence::tests::a_visible_batch_is_exact \
+            pgsrc::fence::tests::an_in_progress_or_aborted_xid_is_not_yet \
+            pgsrc::fence::tests::a_failed_snapshot_read_is_unknown_and_the_session_is_ended \
+            pgsrc::fence::tests::a_null_answer_fails_closed \
+            pgsrc::fence::tests::a_batch_that_owes_nothing_asks_nothing \
+            pgsrc::fence::tests::a_session_that_cannot_be_reached_is_unknown_not_a_dead_stream \
+            pgsrc::fence::tests::the_delay_flag_never_delays_the_postgresql_arm \
+            source::postgres::cursor::tests::lsn_ordering_is_numeric \
+            source::postgres::cursor::tests::identity_survives_a_timeline_change \
+            source::postgres::cursor::tests::cursor_text_round_trip \
+            source::postgres::cursor::tests::flavor_mismatch_never_orders_equal \
+            source::postgres::cursor::tests::can_resume_postgres_bails \
             engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal \
             engine::stream::tests::the_postgresql_arm_accepts_the_items_that_change_nothing \
             engine::stream::tests::the_drained_queue_charges_a_postgresql_row_and_drops_its_beat \
@@ -3878,10 +3915,12 @@ jobs:
                    pgsrc::slot::tests::keepalive_flush_never_aheads_the_fence \
                    pgsrc::slot::tests::a_slot_without_failover_is_fixed_by_altering_the_slot \
                    pgsrc::slot::tests::the_slot_statements_write_nothing_through_the_view \
+                   pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
                    pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
                    pgsrc::preflight::tests::preflight_needs_logical_wal \
                    pgsrc::preflight::tests::caps_truncate_follows_the_publication \
                    pgsrc::preflight::tests::caps_are_set_once_at_connect \
+                   pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps \
                    pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
                    pgsrc::preflight::tests::no_probe_row_read_can_panic \
                    pgsrc::preflight::tests::a_null_answer_is_a_finding_and_never_a_panic \
@@ -3895,6 +3934,21 @@ jobs:
                    pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
                    pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
                    pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
+                   pgsrc::fence::tests::transaction_ids_precede_by_the_modular_rule \
+                   pgsrc::fence::tests::the_batch_holds_only_what_was_never_acked \
+                   pgsrc::fence::tests::the_fast_path_needs_only_the_snapshot_read \
+                   pgsrc::fence::tests::a_visible_batch_is_exact \
+                   pgsrc::fence::tests::an_in_progress_or_aborted_xid_is_not_yet \
+                   pgsrc::fence::tests::a_failed_snapshot_read_is_unknown_and_the_session_is_ended \
+                   pgsrc::fence::tests::a_null_answer_fails_closed \
+                   pgsrc::fence::tests::a_batch_that_owes_nothing_asks_nothing \
+                   pgsrc::fence::tests::a_session_that_cannot_be_reached_is_unknown_not_a_dead_stream \
+                   pgsrc::fence::tests::the_delay_flag_never_delays_the_postgresql_arm \
+                   source::postgres::cursor::tests::lsn_ordering_is_numeric \
+                   source::postgres::cursor::tests::identity_survives_a_timeline_change \
+                   source::postgres::cursor::tests::cursor_text_round_trip \
+                   source::postgres::cursor::tests::flavor_mismatch_never_orders_equal \
+                   source::postgres::cursor::tests::can_resume_postgres_bails \
                    engine::stream::tests::the_postgresql_arm_refuses_a_change_naming_s2h_and_the_config_refusal \
                    engine::stream::tests::the_postgresql_arm_accepts_the_items_that_change_nothing \
                    engine::stream::tests::the_drained_queue_charges_a_postgresql_row_and_drops_its_beat \
@@ -4175,6 +4229,38 @@ jobs:
           generic pg17 35433
           generic pg18 35434
           generic pg19 35437
+      # (6d) The S3a xid visibility fence (tests/pgsrc_fence.rs), same three pins, same gate.
+      # What only the server can answer for: that pg_current_snapshot inside the REPEATABLE READ
+      # transaction is the transaction's own snapshot (the premise both statements stand on), that
+      # pg_visible_in_snapshot answers NO for a transaction a second session holds open (the one
+      # state a flush must not read over, and the live meaning of NotYet even though pgoutput
+      # delivers only committed transactions), that the same xid is Exact the moment that session
+      # commits, and that the reader's own committed batch stays Exact while an unrelated
+      # transaction is open (the fold asks about its own xids only). The reader fences through
+      # PgReader::fence on the batch the stream itself filled, and the ack drops those xids with
+      # the WAL. The dead-session shape (Unknown with the error kept, transient for the one retry
+      # policy, no panic and no hang) and the no-query proof for an empty batch (asked on a dead
+      # session: any query at all would have failed) run here too; the decisions between the
+      # statements are the ten names under pgsrc::fence::tests:: that part (1)s step greps.
+      # REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip cannot be green.
+      - name: the xid fence (pg17 + pg18 + pg19, blocking)
+        run: |
+          fence() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/fence-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_fence -- --color never --exact \
+                pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet \
+                pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure 2>&1 | tee "$log"
+            for t in pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet \
+                     pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass"; exit 1; }
+            done
+          }
+          fence pg17 35433
+          fence pg18 35434
+          fence pg19 35437
       # (7) The S2e connect preflight (tests/pgsrc_preflight.rs), same three pins, same
       # require-by-name gate. The module's five probes are catalog SQL, and until this step only the
       # lib tests proved their WORDS; this runs the probes themselves against the live server, so the
@@ -4215,6 +4301,83 @@ jobs:
           preflight pg17 35433
           preflight pg18 35434
           preflight pg19 35437
+      # (8) The H1 cursor grammar (tests/pgsrc_cursor.rs, the failover plan #57), live on the same
+      # three pins and the same require-by-name gate. Everything on this line is a READ: the
+      # server's own words and operators answer for what the copy set (src/source/postgres/
+      # cursor.rs) claims — pg_lsn's output must print a Cursor's canonical text unchanged (the
+      # live flush position and the edges of the range), pg_lsn's subtraction from 0/0 must be the
+      # very number the Cursor's pos holds, the < and = operators must agree with Cursor::cmp
+      # including on the pair where text order flips (0/9 against 0/10), and pg_control_system
+      # with current_database must be what the [g=…] carried identity stores and returns byte for
+      # byte — carried, never ordered, which is what lets the H3 resume verdict be an identity
+      # comparison the order never notices. No slot, no publication, no table: nothing for a
+      # teardown, nothing left on the shared servers. REQUIRE_PG=1 + STRICT=pgsrc_ + the grep
+      # gate: a skip cannot be green.
+      - name: cursor grammar live (pg17 + pg18 + pg19, blocking)
+        run: |
+          cursor() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/cursor-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_cursor -- --color never --exact \
+                pgsrc_cursor_lsn_text_is_the_servers_own_spelling \
+                pgsrc_cursor_orders_as_the_server_orders \
+                pgsrc_cursor_carried_identity_round_trips_the_servers_own_words 2>&1 | tee "$log"
+            for t in pgsrc_cursor_lsn_text_is_the_servers_own_spelling \
+                     pgsrc_cursor_orders_as_the_server_orders \
+                     pgsrc_cursor_carried_identity_round_trips_the_servers_own_words; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass"; exit 1; }
+            done
+          }
+          cursor pg17 35433
+          cursor pg18 35434
+          cursor pg19 35437
+      # (9) The build read of a PostgreSQL source (tests/pgsrc_source_select.rs, S3b's SQL seam,
+      # #57): same three pins, same require-by-name gate. What the legs above prove is the slot and
+      # the stream; this one proves the SQL the first build runs. Each case plans a view with the
+      # analyzer over tables it read from pg_catalog, renders the plan (ViewPlan::select_sql, the
+      # hidden unit and lineage columns included), asks dialect::postgres::source_select for the read
+      # of it -- the counterpart of the MySQL family's epoch SELECT, with no epoch column and a
+      # ::text on every item, D1/D5 -- and runs that text on the server: every result column must
+      # come back as text (that is what lets the read ask the driver for a String of each, no
+      # with-* type feature), every label must be the name the plan gives the column, and the cells
+      # must be the rows, NULLs included, in the session of the target module's session_setup GUCs.
+      # The session runs on a plan the analyzer wrote, so what is green here is what S3b will run.
+      # The last case is the refusal: a plan whose item carries no name gets an error naming the
+      # item, and the same case proves the plan's own text is not SQL this server runs (its hidden
+      # unit column is quoted the other family's way), which is why the read is a Result and not a
+      # text that quietly falls back.
+      - name: build read of a PostgreSQL source (pg17 + pg18 + pg19, blocking)
+        run: |
+          set -euo pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          build_read() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/build-read-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_source_select -- --color never --exact \
+                pgsrc_source_select_reads_a_join_plan_as_text \
+                pgsrc_source_select_reads_an_aggregate_plan \
+                pgsrc_source_select_reads_a_full_refresh_plan \
+                pgsrc_source_select_reads_aliased_expressions_and_distinct \
+                pgsrc_source_select_reads_a_left_join_extension_as_null \
+                pgsrc_source_select_reads_every_type_as_its_server_text \
+                pgsrc_source_select_refuses_an_unnamed_item 2>&1 | tee "$log"
+            for t in pgsrc_source_select_reads_a_join_plan_as_text \
+                     pgsrc_source_select_reads_an_aggregate_plan \
+                     pgsrc_source_select_reads_a_full_refresh_plan \
+                     pgsrc_source_select_reads_aliased_expressions_and_distinct \
+                     pgsrc_source_select_reads_a_left_join_extension_as_null \
+                     pgsrc_source_select_reads_every_type_as_its_server_text \
+                     pgsrc_source_select_refuses_an_unnamed_item; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass"; exit 1; }
+            done
+          }
+          build_read pg17 35433
+          build_read pg18 35434
+          build_read pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
