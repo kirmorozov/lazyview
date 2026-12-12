@@ -306,7 +306,49 @@ many overlapping views), `chaos` (network faults on the engine's own connections
 same section), `cte`, `ddl`, `efficiency`, `exclusive`, `generated_facts`
 (row-image facts of VIRTUAL/STORED generated columns), `harness_selftest`, `health`, `indexes`
 (user-declared secondary indexes and generated columns on view tables), `lifecycle`, `migration`,
-`otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_replication` (the
+`otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_ha` (the H2
+failover-readiness verdict of #57: `pgsrc::ha::readiness` against a live primary; its live leg is
+one test, because the fixture writes the cluster-wide `synchronized_standby_slots` and a sibling
+test on the shared server would be racing it for that GUC. The case plays the operator: a slot
+made without the HA flag reads `failover: degraded (…not failover-ready)`, and the recreate
+statement the verdict PRINTS —
+`SELECT pg_create_logical_replication_slot('<slot>', 'pgoutput', temporary => false, failover => true)` —
+is cut out of the printed text and executed verbatim, which is how "the fix names the real
+statement" is proven: the same server then reads `failover: ready`. Every verdict runs on its own
+session whose startup packet carries `default_transaction_read_only = on` — in force before the
+session's first statement, where nothing that runs afterwards can reset it — so a write the
+module ever grows fails inside the call instead of becoming a row some check has to notice, and
+every verdict first has the server confirm the session really is that session: both
+`default_transaction_read_only` and `transaction_read_only` read `on`, and an INSERT of the leg's
+own making into its own table is refused by the read-only rule (SQLSTATE 25006, asserted as the
+code rather than the sentence), while the operator's writable session is accepted for the same
+INSERT — the refusal is the session, not the table, the role or the publication. The leg counts
+nothing and waits on no window: its one wait is a bounded condition wait — the shared
+`tests/common` helper, 50 ms polls, a value the leg itself chose — on the
+`synchronized_standby_slots` setting its own fixture wrote with `ALTER SYSTEM`, because
+`pg_reload_conf()` only posts a signal and the verdict must not read whichever side of the
+reload it landed on. It deliberately asserts no `pg_stat_database` counters: a
+committed-transaction count depends on the driver's session setup, on the server major and on the
+statistics timer, so a leg that asserts one has to be calibrated against a measurement — and a
+calibrated leg is tomorrow's flake (ruled 2026-12-11, after a first pass pinned such counts and a
+probe found that establishing a session is itself charged transactions, differently by shape).
+The fixes `readiness` prints are statements to run verbatim, so a name they carry is spelled the
+way the server would read it: the slot names need no care because `check_slot_name` has already
+refused every name an unquoted identifier could not be, while the publication name — free-form
+PostgreSQL by design, `CREATE PUBLICATION "Any Name"` is legal — reaches the printed
+`CREATE PUBLICATION` as a quoted identifier with an embedded `"` doubled; the leg runs what it
+prints for a name with a space, an upper-case letter and an embedded quote (its `FOR TABLE …`
+placeholder filled with the leg's own table), and the server holds the publication under exactly
+that name. It also pins the two shapes the lib fixtures can only imitate: the primary renders
+`synced` false even beside a real physical slot (the verdict records that column and never gates
+on it), and a physical slot's `plugin`, `database` and `confirmed_flush_lsn` are real nulls the
+row reader survives with `try_get`. Objects are named per run and torn down before the asserts —
+slots, publications, table, database, and the one `ALTER SYSTEM` setting is RESET. Needs
+`LAZYVIEW_TEST_PG_DSNS`; CI runs the test by name per major `pg17`–`pg19` in `integration-pgsrc`'s
+step "failover readiness verdict (pg17 + pg18 + pg19, blocking)" — the only job that runs it,
+since a group cell has no PostgreSQL source to read: `scripts/ci-cells.sh`'s `pgsrc` leg and its
+rule 7 pin on `tests/pgsrc_ha.rs` route that; the seven server-free rule tests of
+`src/pgsrc/ha.rs` are named in the job's `postgres source code` step), `pgsrc_replication` (the
 PostgreSQL-as-source logical-replication smoke), `pgsrc_slot` (the S2c slot lifecycle on an
 ordinary session: the slot of one `LAZYVIEW_INSTANCE_ID` — `slot_name` — is created by
 `pg_create_logical_replication_slot` with `failover => true`, read back from `pg_replication_slots`
@@ -1030,6 +1072,46 @@ Workflows in `.github/workflows/`:
   the job summary with its issue — and a listed test that PASSES fails the step until its line is
   removed, so a declared red cannot outlive the issue that justified it (the gate's own parser is
   checked by `--self-test` in the lint job).
+* A step's commands do not have to sit inside the workflow file. GitHub parses a `run:` block that
+  contains an interpolation as **one expression**, and an expression has a length cap (quoted 21,000;
+  every byte of the block counts, block-scalar comments included). Past the cap the whole file fails
+  to parse: no job of the run starts, there is no failing step to read, and the only symptom is a 422
+  `Exceeded max expression length` from the workflow that dispatched the file — `ci-selected-label.yml`
+  (#689, the way #482's wall was found). So a step body big enough to approach the cap is a script the
+  step calls: the `integration` job's shard-D step is `run: scripts/ci-shard-d.sh` — 21 characters, no
+  interpolation — with the four matrix values its body reads arriving as that step's `env:` entries
+  (`LV_MATRIX_RUN`, `LV_MATRIX_GROUP`, `LV_MATRIX_SHARD`, `LV_MATRIX_SUPERVISOR`,
+  `.github/workflows/ci.yml:2373-2376`). Its block had reached 18,406 of those characters with 10
+  interpolations, so the next row of its filter list was the cliff. Such a script says which step it
+  is with a marker line in its header, within its first eight lines:
+
+  ```
+  # ci-run-block: integration "integration tests (shard <shard>)"
+  ```
+
+  Only the job id is read — the reader takes the line's third field — and the quoted step name is for
+  the reader's eye; the eight-line window is the `head -n 8` of the two readers, which discover these
+  files the same way. They are the gates that read a step's scope out of `ci.yml`, and both run in
+  `lint`: `scripts/ci-cells.sh`'s `invocations()` attributes the script's
+  `scripts/ci-run-binaries.sh` runs to the named job (its `step_scripts()` discovery and the reader:
+  `scripts/ci-cells.sh:994-1037`), so the rule "the workflow runs exactly the binaries the legs say"
+  still sees shard D's per-flavor `ddl` run — a binary no leg names, which is why case 3a of its
+  `--self-test` (`scripts/ci-cells.sh:1075-1085`) pins exactly that — and
+  `scripts/named-flakes-check.sh` runs its workflow extractor over the same marked scripts
+  (`nf_step_scripts`, `scripts/named-flakes-check.sh:110-117`, appended to the workflow file set at
+  its `:534`), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
+  `--exact`/`--skip` filters that now live in the script stay checked, in the scope they were read in
+  before the move. The two self-tests cover the marker from different sides: `ci-cells.sh --self-test`
+  proves the marked side, since the case 3a pin above is what fails when the marker line is dropped,
+  and `named-flakes-check.sh --self-test` proves both sides — its `phantom_script_case` name blocks
+  inside a marked step script, while the same name in an unmarked one is ordinary shell its extractor
+  never reads (`scripts/named-flakes-check.sh:1228-1239`). So a new step body under `scripts/` needs
+  that one line and nothing else — and losing it is the trap: the step's scope vanishes from both gates
+  **silently**, and only a self-test says so. The fast check that a workflow file still parses is a `workflow_dispatch` of it on a branch
+  with no pull request (`gh workflow run ci.yml --ref <branch>`): GitHub answers the dispatch itself at
+  once, so an over-cap block is a 422 there in seconds rather than an hour of a run that never started
+  — and it proves the file only, never the checks, which are the pull request's own run's job (the
+  bullets above).
 * The PostgreSQL jobs: `integration-pg` (every supported major as a TARGET on the baseline
   source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the daemon; a run of the `pg`
   unit alone gets the newest GA major, `pg19`, and `pgall` or a full run the whole grid),
@@ -1039,7 +1121,8 @@ Workflows in `.github/workflows/`:
   `docker-compose.test.yml` because the TARGET jobs read every major), with the
   logical-replication smoke, the `pgsrc_transport` walsender legs (stream + ack, transaction
   boundaries + heartbeat, and a TLS leg against `pg17-tls`), the `pgsrc_slot` slot lifecycle, the
-  `pgsrc_items` item streams, the `pgsrc_preflight` connect probes, the `pgsrc_cursor` cursor
+  `pgsrc_ha` failover-readiness verdict, the `pgsrc_items` item streams, the `pgsrc_preflight`
+  connect probes, the `pgsrc_cursor` cursor
   grammar and the `pgsrc_source_select` build read in steps of their own, each per-major leg run
   on all three pins with the test's own name grepped out of its log so a skip cannot be green.
   On the comprehensive tier `integration-pg` also boots

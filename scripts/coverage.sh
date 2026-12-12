@@ -514,6 +514,35 @@ mode_legs() {
 }
 
 # ---- CI: merge + report, one category ----------------------------------------------------------------------
+cov_is_chaos_profile() { # <path> -> 0 iff the profile belongs to a chaos cell (a cov-integration-*-CHAOS-* artifact dir)
+  # Chaos cells arm one flavor through the toxiproxy daemon and KILL it on purpose (tests/common/toxi.rs), so an
+  # instrumented process there can die mid-write and leave a half-written .profraw. That is the ONLY place a corrupt
+  # profile is forgiven; everywhere else it is a real signal. The cell is its own per-artifact directory, so the
+  # path carries the marker: prof/integration/cov-integration-<group>-CHAOS-<server>/....profraw. The marker must
+  # sit in the SAME path segment as the cov-integration- prefix (a [[ == ]] * would cross '/', forgiving a CHAOS-
+  # named subdir under a deterministic cell), hence the regex with [^/]* keeping it inside one segment.
+  [[ $1 =~ /cov-integration-[^/]*CHAOS[^/]*/ ]]
+}
+
+# Every .profraw the merge tool NAMED as unreadable on its stderr, whatever the reason. Match the warning LINE SHAPE,
+# not a whitelist of LLVM's sentences: each per-file read failure is prefixed "warning: <path>: <reason>" and <reason>
+# is free text LLVM rewords between versions. The chaos kill (a process SIGKILLed mid-write, tests/common/toxi.rs) is
+# measured to produce, among others, "truncated profile data", "invalid instrumentation profile data (file header is
+# corrupt)" and "unrecognized instrumentation profile encoding format"; whitelisting any subset lets the others vanish
+# unaccounted (and would miss a leading-capital reword). Requiring the subject to end in .profraw keeps a warning about
+# anything else out. This is the one definition merge_prof and the self-test share, so it cannot drift from what ships.
+cov_corrupt_from_err() { # <errfile> -> each .profraw path llvm-profdata named unreadable, one per line
+  [ -s "$1" ] && sed -nE 's/^warning: (.*\.profraw): .*/\1/p' "$1"
+}
+
+# The complete set of profiles the merge did NOT fold in: those the tool named on stderr, PLUS 0-byte files, which
+# llvm-profdata skips SILENTLY (a process killed before it flushed anything writes nothing). Neither may vanish
+# uncounted, or "merged N valid" over-reports and "excluded K corrupt" under-reports.
+cov_corrupt_paths() { # <errfile> <profraw dir>... -> sorted unique .profraw the merge skipped
+  local err=$1; shift
+  { cov_corrupt_from_err "$err"; [ $# -gt 0 ] && find "$@" -name '*.profraw' -type f -size 0 2>/dev/null; } | sed '/^$/d' | sort -u
+}
+
 merge_prof() { # <out.profdata> <profraw dir>...
   local out=$1; shift
   local TOOLS list n
@@ -522,22 +551,70 @@ merge_prof() { # <out.profdata> <profraw dir>...
   n=$(wc -l < "$list")
   [ "$n" -gt 0 ] || { echo "::error::no .profraw under $*" >&2; rm -f "$list"; return 1; }
   TOOLS=$(tools_dir)
-  # @file keeps the command line small: a cell can hold thousands of per-process files. If the tool ever refuses
-  # the response file, merge in batches and merge the batches (each batch is a valid profdata of its own).
-  if ! "$TOOLS/llvm-profdata" merge -sparse "@$list" -o "$out" 2> "$out.log"; then
-    echo "llvm-profdata refused @$list ($n files); merging in batches of 400"
-    local f part=0 parts=()
-    split -l 400 "$list" "$out.batch."
-    for f in "$out.batch."*; do
-      part=$((part + 1))
-      "$TOOLS/llvm-profdata" merge -sparse "@$f" -o "$out.p$part" || return 1
-      parts+=("$out.p$part")
-    done
-    "$TOOLS/llvm-profdata" merge -sparse "${parts[@]}" -o "$out" || return 1
-    rm -f "$out.batch."* "$out.p"*
+  # A chaos cell KILLS its server by design, so an instrumented process can die mid-write and leave a .profraw with a
+  # corrupt or truncated header. ONE such file must not abort the whole category: llvm-profdata's default failure-mode
+  # does exactly that -- run 48954402214 lost the nightly to a single corrupt mariadb-CHAOS profile ("error: no profile
+  # can be merged"). --failure-mode=all skips the unreadable files and NAMES each on stderr (a bad header is not what
+  # -sparse tolerates -- -sparse is only the output format), so every skip is judged against policy below. @file keeps
+  # the command line small; if the tool ever refuses the response file outright, merge in tolerant batches and merge those.
+  if ! "$TOOLS/llvm-profdata" merge --failure-mode=all -sparse "@$list" -o "$out" 2> "$out.err"; then
+    if grep -q 'no profile can be merged' "$out.err"; then
+      # The tool itself refused: every input was unreadable (junk-shaped files produce this; a real truncated profraw
+      # instead exits 0 with an empty container). That is the zero-valid case, not a response-file problem -- batching
+      # a set with nothing valid in it just re-runs the same refusal and hides which files. Fall through to the
+      # accounting below, which names what it can and refuses to publish a 0 % number.
+      :
+    else
+      echo "llvm-profdata refused @$list ($n files); merging in batches of 400"
+      local f part=0 parts=()
+      split -l 400 "$list" "$out.batch."
+      for f in "$out.batch."*; do
+        part=$((part + 1))
+        "$TOOLS/llvm-profdata" merge --failure-mode=all -sparse "@$f" -o "$out.p$part" 2>> "$out.err" \
+          || { echo "::error::llvm-profdata failed on batch $part" >&2; return 1; }
+        parts+=("$out.p$part")
+      done
+      "$TOOLS/llvm-profdata" merge --failure-mode=all -sparse "${parts[@]}" -o "$out" 2>> "$out.err" \
+        || { echo "::error::llvm-profdata failed merging the batches" >&2; return 1; }
+      rm -f "$out.batch."* "$out.p"*
+    fi
   fi
   rm -f "$list"
-  echo "merged $n .profraw file(s) from $* -> $out"
+
+  # The profiles the merge skipped: named on stderr (any reason) plus the 0-byte ones it drops silently. One shared
+  # function feeds both the merge and the self-test, so the "excluded K" count cannot rot when LLVM rewords a message.
+  local dropped=() p
+  mapfile -t dropped < <(cov_corrupt_paths "$out.err" "$@")
+
+  # Never silent, never outside a chaos cell: a corrupt profile under cov-integration-*-CHAOS-* is dropped but named
+  # (path, size, cell); a corrupt profile anywhere else is the run's own red. All-corrupt is not a green either.
+  local bad=() chaos=() cell
+  for p in "${dropped[@]}"; do
+    if cov_is_chaos_profile "$p"; then chaos+=("$p"); else bad+=("$p"); fi
+  done
+  if [ ${#bad[@]} -gt 0 ]; then
+    for p in "${bad[@]}"; do
+      echo "::error::corrupt .profraw outside a chaos cell: $p ($(wc -c < "$p" 2>/dev/null || echo '?') B) -- a profile may be dropped only under a cov-integration-*-CHAOS-* cell" >&2
+    done
+    echo "::error::${#bad[@]} unreadable .profraw file(s) are not in a chaos cell: the run wrote bad profiles where it should not have" >&2
+    return 1
+  fi
+  for p in "${chaos[@]}"; do
+    cell=$(basename "$(dirname "$p")")
+    echo "::warning title=coverage corrupt profile::excluded $p ($(wc -c < "$p" 2>/dev/null || echo '?') B, cell $cell): invalid instrumentation profile (a chaos cell kills its server by design)"
+  done
+
+  local valid=$(( n - ${#dropped[@]} ))
+  if [ "$valid" -le 0 ] || [ ! -s "$out" ]; then
+    echo "::error::no valid .profraw survived in $* ($n seen, ${#dropped[@]} unreadable): refusing to report a 0 % coverage number" >&2
+    return 1
+  fi
+  [ ${#chaos[@]} -eq 0 ] || echo "merge_prof: excluded ${#chaos[@]} corrupt .profraw under chaos cells (named above)"
+  if [ "${#chaos[@]}" -gt 0 ]; then
+    echo "merged $valid valid .profraw file(s) from $* (of $n seen, ${#chaos[@]} corrupt excluded under chaos cells) -> $out"
+  else
+    echo "merged $valid .profraw file(s) from $* -> $out"
+  fi
 }
 
 cov_objects() { # <category> <binsdir> -> the --object paths of that category, one per line
@@ -713,6 +790,49 @@ mode_self_test() {
 
   # 2. an empty .profraw set is an error, never a silent 0 %.
   merge_prof "$t/out/cov.profdata" "$t/prof" >/dev/null 2>&1 && err "merge_prof accepted a directory with no .profraw in it"
+
+  # 2b. which corrupt .profraw may be dropped: ONLY a chaos cell's. Paths are the exact per-artifact layout the
+  #     report job builds (prof/<category>/<artifact>/<file>), so this pins the classifier against real CI shapes.
+  cov_is_chaos_profile "$t/prof/integration/cov-integration-mariadb-CHAOS-mariadb1011/gw0-42-0.profraw" \
+    || err "a chaos cell's .profraw was not recognised: real corruption there would be reported as a red, not skipped"
+  cov_is_chaos_profile "$t/prof/integration/cov-integration-CHAOS/pg19-x.profraw" \
+    || err "a CHAOS-only cell directory was not recognised as chaos"
+  cov_is_chaos_profile "$t/prof/integration/cov-integration-mysql-A/gw0-42-0.profraw" \
+    && err "a non-chaos integration .profraw was treated as chaos: corruption in a deterministic cell must stay red"
+  cov_is_chaos_profile "$t/prof/unit/cov-unit-pg-tls/x.profraw" \
+    && err "a unit .profraw was treated as chaos: corruption there must stay red"
+  cov_is_chaos_profile "$t/prof/integration/cov-integration-mysql-A/CHAOS-in-a-subdir/x.profraw" \
+    && err "a CHAOS-named subdir under a non-chaos cell was forgiven: only a cov-integration-*-CHAOS-* cell may drop one"
+
+  # 2c. the skip-detector must read EVERY file the merge tool named, by warning LINE SHAPE, not a whitelist of LLVM's
+  #     sentences. The three lines below are the verbatim wording llvm-profdata (the pinned toolchain) produces: the
+  #     exact line the real 11 MB mariadb-CHAOS profile printed in run 48954402214, the "truncated profile data" a
+  #     mid-write chaos kill leaves (a 1-byte / half-written file), and "unrecognized ... encoding format" a junk
+  #     file gives. This uses the SAME cov_corrupt_* functions merge_prof calls, and needs no llvm.
+  local cerr="$t/merge.err" rec
+  printf '%s\n' \
+    'warning: /run/prof/integration/cov-integration-mariadb-CHAOS-mariadb1011/engine-4961.profraw: invalid instrumentation profile data (file header is corrupt)' \
+    'warning: /run/prof/integration/cov-integration-mysql-CHAOS-mysql84/engine-killed.profraw: truncated profile data' \
+    'warning: /run/prof/integration/cov-integration-postgres-pg18/engine-rand.profraw: unrecognized instrumentation profile encoding format' \
+    > "$cerr"
+  rec=$(cov_corrupt_from_err "$cerr")
+  grep -q 'mariadb-CHAOS-mariadb1011/engine-4961.profraw$' <<<"$rec" \
+    || err "the corrupt profile the real mariadb-CHAOS artifact produced was not named"
+  grep -q 'mysql-CHAOS-mysql84/engine-killed.profraw$' <<<"$rec" \
+    || err "'truncated profile data' (the ordinary mid-write chaos kill) escaped the detector -- the reason-whitelist defect"
+  grep -q 'postgres-pg18/engine-rand.profraw$' <<<"$rec" \
+    || err "'unrecognized instrumentation profile encoding format' was not counted"
+  # fail-before, self-documenting: the reason-whitelist a reviewer flagged recovers only 2 of these 3 -- it loses the
+  # truncated line, exactly the shape the chaos cells produce. If LLVM ever rewords so this "matches", the assumption
+  # changed and this line is the canary.
+  grep -q 'engine-killed.profraw' <(grep -E 'invalid instrumentation profile data|unrecognized instrumentation profile encoding format' "$cerr" | sed -nE 's/^warning: (.*\.profraw): .*/\1/p') \
+    && err "the whitelist unexpectedly recovered 'truncated profile data' -- LLVM wording changed, revisit the detector"
+  # the 0-byte half: llvm-profdata skips an empty profile SILENTLY (no warning line), so only find -size 0 accounts
+  # for it. cov_corrupt_paths must combine both halves: 3 named above + this empty one = 4 skipped, none lost.
+  local zdir="$t/zero-cell"; mkdir -p "$zdir/cov-integration-mysql-A"; : > "$zdir/cov-integration-mysql-A/empty.profraw"
+  rec=$(cov_corrupt_paths "$cerr" "$zdir")
+  [ "$(grep -c '\.profraw$' <<<"$rec")" = 4 ] \
+    || err "cov_corrupt_paths recovered $(grep -c '\.profraw$' <<<"$rec") of 4 skipped profiles (3 named + 1 zero-byte)"
 
   # 3. the summary: the three numbers, their deltas, the warning at the bar, the missing halves.
   mksum() { # <dir> <category> <percent> <covered> <lines> <sha>

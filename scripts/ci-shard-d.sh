@@ -224,6 +224,16 @@ fi
 #                                            no source to open a second walsender on and
 #                                            nothing to compare a persisted position
 #                                            against (S2g, #57)
+#   pgsrc_ddl_check_finds_a_changed_defini..-> runs for real: integration-pgsrc, the step
+#   tion_and_a_lost_one_on_a_live_server         "catalog re-check (pg17 + pg18 + pg19,
+#                                            blocking)": that binary, this one by name, the
+#                                            same gate; a cell has no PostgreSQL SOURCE to
+#                                            hold a slot open through an ALTER TABLE and a
+#                                            DROP TABLE and answer right from its real
+#                                            pg_attribute (the flush's statement COUNT is
+#                                            proved by a statement-log seam in the lib
+#                                            tests, never by counting commits in a
+#                                            statistics view — S3d, #57)
 #   pgsrc_items_a_truncate_arrives_only_..  -> runs for real: integration-pgsrc, the step
 #   _from_a_publication_that_publishes_it          "the publication decides a TRUNCATE (pg17
 #                                            + pg18 + pg19, blocking)": that binary, --exact
