@@ -8,10 +8,10 @@
 //! query parser), the source-read renderings (how a TIMESTAMP epoch is read and read back), the
 //! session renderings (the statements a session is set up with and the `sql_mode` they carry), the
 //! row-value normalizations (the BIT and TIME canonical forms, the JSON canonical text) and the
-//! identifier case rule. The MySQL family has all of them; [`postgres`] has its parse profile and
-//! its case rule, and its other answers arrive with `pgsrc-fn-vocab` and `pgsrc-group-scope`. A new
-//! family adds its own answers next to these rather than branching on a server name at the call
-//! site.
+//! identifier case rule. The MySQL family has all of them; [`postgres`] has its parse profile,
+//! its case rule and its source-read rendering (the build read's text `SELECT`, [`source_select`]),
+//! and its other answers arrive with `pgsrc-fn-vocab` and `pgsrc-group-scope`. A new family adds
+//! its own answers next to these rather than branching on a server name at the call site.
 //!
 //! Copy set: lazy-wire-fire copies `src/dialect/mod.rs`, `src/dialect/mysql.rs` and
 //! `src/dialect/postgres.rs` verbatim, as one set (the two family files are this module's only
@@ -212,6 +212,32 @@ pub(crate) fn json_tail_arg_functions(family: Family) -> &'static [&'static str]
     match family {
         Family::Mysql => mysql::JSON_TAIL_ARG_FUNCTIONS,
         Family::Postgres => &[],
+    }
+}
+
+/// The `SELECT` a build read runs for the plan's already-rendered `SELECT`: the MySQL family
+/// prefixes one `UNIX_TIMESTAMP(<expr>)` epoch column per TIMESTAMP column of the layout
+/// (`mysql::source_select`, whose extras `crate::mv` reads back through `mysql::epoch_to_utc`);
+/// PostgreSQL adds none and casts every item to `text` instead (`postgres::source_select`,
+/// D1/D5: its server has one text form per type, and the source's reader decodes that form).
+/// `pub`, unlike the answers above with an in-crate caller only, because the read's live proof
+/// (`tests/pgsrc_source_select.rs`) is a test crate and must name it — and because it is the
+/// seam `crate::mv`'s `Layout::source_sql` grows its PostgreSQL branch onto: the family branch
+/// belongs to the pgsrc build read (S3b), not to a server-name check at the call site.
+///
+/// The PostgreSQL answer is a `Result` because that read refuses a plan it cannot render as text
+/// (see [`postgres::source_select`]) rather than handing back the plan's own text: a build read
+/// that quietly kept the plan's text would send the other family's quoting to this family's
+/// server, and the plan's columns would come back in types the read does not ask for. The caller
+/// names the view in its context, the way every other refused read does.
+pub fn source_select(
+    family: Family,
+    sql: &str,
+    epoch: &[(usize, String)],
+) -> anyhow::Result<String> {
+    match family {
+        Family::Mysql => Ok(mysql::source_select(sql, epoch)),
+        Family::Postgres => postgres::source_select(sql, epoch),
     }
 }
 
