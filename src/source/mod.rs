@@ -1226,7 +1226,7 @@ impl Reader {
 
     /// The per-flush catalog re-check of PR S3d: has any relation this stream decodes rows of
     /// changed definition since the last flush. The answer is what the engine acts on
-    /// ([`crate::engine::flush::Engine::ddl_recheck`]); nothing is decided here.
+    /// (`Engine::ddl_recheck`, `src/engine/flush.rs`); nothing is decided here.
     ///
     /// One arm asks and one does not, exactly as [`SourceCaps::ddl_in_stream`] says
     /// ([`crate::pgsrc::catalog`]'s PostgreSQL answers, set by S1a): a MySQL-family source logs its
