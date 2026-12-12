@@ -690,6 +690,13 @@ impl Engine {
             source::refused_layout(info.flavor, &info.version)
         };
         dedup.set_image_layouts(image_layouts);
+        // S3e: the same one-time hand-over for the other thing the source itself answers — does
+        // its stream carry the child rows a foreign key's cascade takes
+        // (`SourceCaps::cascades_logged`). The MySQL family writes none of them to the binlog, so
+        // it is `false` there and the consumer compiles the in-memory cascade cache exactly as it
+        // did before the flag existed; a PostgreSQL stream says which children moved, so nothing
+        // compiles that cache. Read once here, with the other capabilities: never per event.
+        dedup.set_cascades_logged(caps.cascades_logged);
         // The lag bound's policy travels to the executor with the other budgets: the arm
         // `LAZYVIEW_LAG_OVER_BUDGET` names, what ONE target behind may hold, and how long the
         // engine holds a behind target's keys at all. The binlog reader loop has no branch on it
