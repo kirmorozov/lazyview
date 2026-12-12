@@ -806,40 +806,74 @@ jobs:
           [ -f cov-bins-tar/cov-bins.tar.zst ] || { echo "::error::the cov-bins artifact never arrived" >&2; exit 1; }
           tar -I zstd -xf cov-bins-tar/cov-bins.tar.zst
           chmod +x cov-bins/deps/* cov-bins/lazyview
-      - name: collect the .profraw sets, one directory per category
-        # continue-on-error on purpose: with no matching artifact this step fails, and the report job would die
-        # with "No artifacts match" instead of the sentence that says what actually happened ("the run jobs
-        # written no profile at all"). The count below is the load-bearing guard.
-        continue-on-error: true
+      - name: collect the integration .profraw sets
+        # ONE glob per step. v8.0.2's `pattern` input is a SINGLE glob (its action.yml has no `patterns` input);
+        # the old value "cov-integration-*\ncov-unit*" was handed to one Minimatch, which matched nothing -- run
+        # 48864201188, job 150340884008: "Filtering artifacts by pattern 'cov-integration-*<newline>cov-unit*'"
+        # then "Total of 0 artifact(s) downloaded", and the report died two steps later. Each category is now its
+        # own single-glob step. NOT one `cov-*` glob: that would re-download the 1.1 GiB cov-bins artifact for
+        # nothing (it comes from the `name: cov-bins` step above). No continue-on-error: v8.0.2 does NOT fail on
+        # a 0-artifact match -- it prints "Total of 0 artifact(s) downloaded" and succeeds (run 48864201188's
+        # step did exactly that). The old `continue-on-error: true` guarded against a "No artifacts match" error
+        # only the pre-v4 action produced, so it protected nothing here; the empty case is caught where it
+        # matters, by the guards in "unpack each category" below.
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: |
-            cov-integration-*
-            cov-unit*
+          pattern: cov-integration-*
+          path: cov-artifacts
+          merge-multiple: false
+      - name: collect the unit .profraw sets
+        # cov-unit* catches both unit sets: cov-unit (the unit job) and cov-unit-pg-tls (pg-target's TLS leg).
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cov-unit*
           path: cov-artifacts
           merge-multiple: false
       - name: unpack each category
         run: |
           set -euo pipefail
+          shopt -s nullglob
           mkdir -p prof/integration prof/unit cov/out
           : > cov/out/suite-summary.txt
-          for a in cov-artifacts/*/; do
+          # Both download steps above (merge-multiple: false) land every artifact as its OWN directory under
+          # cov-artifacts. v8.0.2 makes ONE exception, read from its own source: a step whose glob matches exactly
+          # one artifact drops its tarball into cov-artifacts directly, with no per-artifact directory. Both shapes
+          # are read below -- the per-artifact directories (the normal case) and any loose top-level tarball (a
+          # category that ran a single set) -- so a low-count graph never silently loses a profile set.
+          dirs=(cov-artifacts/*/)
+          loose=(cov-artifacts/*.tar.zst)
+          # Guard the total download failure HERE, not two steps downstream in merge_prof (that is how run
+          # 48864201188 reached "no .profraw under prof/integration" with a confusing "skipping artifact *" first).
+          if [ ${#dirs[@]} -eq 0 ] && [ ${#loose[@]} -eq 0 ]; then
+            echo "::error::cov-artifacts holds no artifact at all: both download steps matched 0 profile sets (the run uploaded none, or a glob names no uploaded artifact)" >&2
+            exit 1
+          fi
+          unpack() { # <tarball> <category> <subdir>: ONE subdirectory per set, never one flat pile
+            local f=$1 cat=$2 sub=$3
+            # A .profraw file is named <pid>-<hash>_<seq>, and two cells on two runners reuse pids and hashes
+            # freely -- unpacked into the same directory, the second set's file would silently overwrite the
+            # first's counters. merge_prof walks the tree, so nesting costs nothing.
+            mkdir -p "prof/$cat/$sub"
+            tar -I zstd -xf "$f" -C "prof/$cat/$sub"
+            echo "unpacked $f -> prof/$cat/$sub"
+          }
+          for a in "${dirs[@]}"; do
             name=$(basename "$a")
             case $name in
               cov-unit*) cat=unit;;
               cov-integration-*) cat=integration;;
               *) echo "skipping artifact $name (not a profile set)"; continue;;
             esac
-            # One subdirectory per artifact, NOT one flat pile: a .profraw file is named <pid>-<hash>_<seq>, and
-            # two cells on two runners reuse pids and hashes freely -- unpacked into the same directory, the
-            # second cell's file would silently overwrite the first's counters. merge_prof finds them either way
-            # (it walks the tree), so nesting costs nothing.
-            mkdir -p "prof/$cat/$name"
-            for f in "$a"*.tar.zst; do
-              [ -e "$f" ] || continue
-              tar -I zstd -xf "$f" -C "prof/$cat/$name"
-              echo "unpacked $f -> prof/$cat/$name"
-            done
+            for f in "$a"*.tar.zst; do unpack "$f" "$cat" "$name"; done
+          done
+          for f in "${loose[@]}"; do
+            base=$(basename "$f" .tar.zst)
+            case $base in
+              profraw-unit*) cat=unit;;
+              profraw-integration-*) cat=integration;;
+              *) echo "skipping loose tarball $base (not a profile set)"; continue;;
+            esac
+            unpack "$f" "$cat" "$base"
           done
           # The cells' own suite lines, in one place: what ran, its exit, and its libtest summary line.
           find prof -name 'suite-summary-*.txt' -exec cat {} + >> cov/out/suite-summary.txt || true
@@ -850,6 +884,12 @@ jobs:
             echo "|---|---:|"
             for c in integration unit; do echo "| $c | $(find prof/$c -name '*.profraw' -type f | wc -l) |"; done
           } >> "$GITHUB_STEP_SUMMARY"
+          # Fail HERE, not two steps later in merge_prof: a category whose sets never arrived must not reach
+          # llvm-cov and print a plausible-but-fabricated 0 %. The table above already shows which one is empty.
+          for c in integration unit; do
+            n=$(find prof/$c -name '*.profraw' -type f | wc -l)
+            [ "$n" -gt 0 ] || { echo "::error::category $c has 0 .profraw files after unpacking cov-artifacts: its profile sets never arrived from the run jobs" >&2; exit 1; }
+          done
       - name: the previous night (for the deltas)
         # Deltas come from the previous SUCCESSFUL run of THIS workflow's coverage-report artifact, not from a
         # table someone has to keep: when it is gone (first nightly, or past the 30-day retention) the summary
