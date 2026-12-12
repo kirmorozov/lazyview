@@ -219,13 +219,16 @@ tests/pgsrc_cursor.rs                    base lts pgsrc
 # inside a single-quoted assignment.)
 tests/pgsrc_source_select.rs             base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
-# the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
+# the S2g item stream (#57) and the publication gate of #668-s follow-up: three tests, each needing a
 # PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
-# Relation message a row depends on, which a replication session refuses to answer. It is a `pgsrc`
-# leg of the step "items + descriptions + ack (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
-# with the same require-by-name gate. A group cell has no source, so there it would only print a
-# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
-# instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
+# Relation message a row depends on, which a replication session refuses to answer (and the third one
+# also needs TWO publications over ONE table, to read the same TRUNCATE twice: as a message where the
+# publish list carries truncate and as nothing where it does not). They are `pgsrc` legs of the steps
+# "items + descriptions + ack", "generic arm + position" and "the publication decides a TRUNCATE"
+# (pg17 + pg18 + pg19, blocking) of integration-pgsrc, each with the same require-by-name gate. A group
+# cell has no source, so there each would only print a SKIP for the guard of #285 to turn red; as a leg
+# of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
+# does not route, and rule 7 pins both sides.
 tests/pgsrc_items.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
@@ -547,6 +550,7 @@ pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
+pgsrc_items         pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it  pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
