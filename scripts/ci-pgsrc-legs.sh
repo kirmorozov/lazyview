@@ -9,11 +9,14 @@
 #   scripts/ci-pgsrc-legs.sh                run every leg, in file-name order (the CI step's call)
 #   scripts/ci-pgsrc-legs.sh --list         the legs the directory holds (id, binary, majors)
 #   scripts/ci-pgsrc-legs.sh --print        the commands every leg would run (no servers needed)
-#   scripts/ci-pgsrc-legs.sh --check        every leg file's fields, without running anything
+#   scripts/ci-pgsrc-legs.sh --check        every leg file's fields AND the pinned leg set, without
+#                                           running anything (the run below asks the same question
+#                                           first, so a lost leg file is red before a leg runs)
 #   scripts/ci-pgsrc-legs.sh --legs         the map rows scripts/ci-cells.sh derives from the files
 #   scripts/ci-pgsrc-legs.sh --self-test    this script over a fixture tree: a green leg passes, a
-#                                           renamed test, a printed SKIP, a bad field and a missing
-#                                           server each turn it red
+#                                           renamed test, a printed SKIP, a bad field, a missing
+#                                           server and a leg file that vanished from the pinned set
+#                                           each turn it red
 #
 # WHY A FILE PER LEG (lv-super's CI-hygiene task of 2026-12-12). Every PostgreSQL-source PR used to
 # append to the same three shared lists -- this job's run: steps and their prose in
@@ -36,7 +39,8 @@
 #                                                 quietly.
 #   PGSRC_LEG=<id>                                REQUIRED. The row's name: the log stem and the
 #                                                 label in this script's output; unique in the
-#                                                 directory (--check pins it).
+#                                                 directory and a name of PGSRC_LEGS_PINNED
+#                                                 (--check pins both, and --self-test bites both).
 #   PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv <suite> -- <args...> "
 #                                                 REQUIRED, ONE logical line (backslash continuations
 #                                                 are fine -- both readers join them). The exact
@@ -111,6 +115,32 @@ CI_RUNNER=scripts/ci-run-binaries.sh
 COMPOSE=docker-compose.test.yml
 CMD_PREFIX='scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv '
 
+# THE PINNED LEG SET, as data: one name per PGSRC_LEG= of $PGSRC_DIR, sorted.
+#
+# WHY A LIST EXISTS. Every reader of that directory reads what is THERE: this script's run mode runs
+# the files it finds, scripts/ci-cells.sh's legs() shows the map rows of the files it finds, and
+# scripts/named-flakes-check.sh gates by name the names of the files it finds. So a leg file that is
+# deleted, renamed to something the *.sh glob does not match, or emptied of its PGSRC_LEG makes all
+# three agree the leg never existed: integration-pgsrc runs one fewer leg, the cell map loses the row,
+# the by-name gate is gone, and lint stays GREEN. That is the same class as the two false greens of
+# 2026-12-12 (`0 passed; 37 filtered out`, and --exact on a bare lib-test name exiting 0), and it is
+# the rule the step bodies this job moved out of .github/workflows/ci.yml used to state in their own
+# comments: a leg that stops running turns that step red instead of vanishing quietly. The empty
+# directory was already refused below; this is that rule one level finer, per leg.
+#
+# ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN $PGSRC_DIR. scripts/ci-cells.sh --self-test
+# holds the same seventeen names as its own data, so a new leg edits two lists and writes one file, and
+# its rule 3a reddens lint when the two lists drift from each other or from the directory -- no leg can
+# be dropped by editing one of them. Keep this list sorted; that is all that makes a review of a
+# changed leg set readable.
+#
+# PGSRC_LEGS_EXPECTED overrides the set for THIS SCRIPT's --self-test fixture tree only (the fixtures
+# are four legs of their own; CI never sets it). Setting it EMPTY asks for no leg at all -- it does not
+# switch the pin off, it makes every real leg an unexpected one.
+PGSRC_LEGS_PINNED='build-read boundaries cursor fence generic items pg-source-tests
+  pgsrc-catalog pgsrc-fn-vocab pgsrc-walsender-tests preflight ready slot smoke
+  transport transport-tls-pg17-tls truncation'
+
 die() { echo "::error::$*" >&2; exit 1; }
 
 leg_files() { # every leg file, in the order they run (a file in the directory IS a leg)
@@ -119,6 +149,56 @@ leg_files() { # every leg file, in the order they run (a file in the directory I
     [ -f "$f" ] && printf '%s\n' "$f"
   done
   return 0
+}
+
+# the leg names the directory declares, one per line, in run order -- sourced the way the run reads a
+# file, so the pinned-set comparison below sees exactly the ids --check validates and not a grep's guess
+# at one. A file that does not source, or sources without naming its leg, dies with the message the run
+# itself would have given: the comparison never reports a missing leg for a file that is really broken.
+leg_ids() {
+  local f id
+  while IFS= read -r f; do
+    id=$( ( unset PGSRC_LEG PGSRC_CMD PGSRC_MAJORS PGSRC_SERVER PGSRC_STRICT PGSRC_UNITS PGSRC_LEGS \
+                PGSRC_SKIP_REFUSE PGSRC_PATHS PGSRC_PATH_UNITS pgsrc_leg_env \
+                PGSRC_LEG_FILE CMD_WORDS CMD_BIN CMD_ARGS CMD_TESTS
+              PGSRC_LEG_FILE=$f
+              # shellcheck disable=SC1090
+              source "$f"
+              printf '%s' "${PGSRC_LEG:-}" ) ) \
+      || die "$f: the leg file is not valid (the ::error:: above says what it is missing)"
+    [ -n "$id" ] || die "$f: no PGSRC_LEG (the row's name, and its log stem)"
+    printf '%s\n' "$id"
+  done <<<"$LEGS_FILES"
+  return 0
+}
+
+# the directory against PGSRC_LEGS_PINNED: <ids it declares, one per line or space separated>. Called by
+# --check (the gate lint reads) and by the run mode (the CI step itself), so a leg cannot go missing in
+# either the gate or the job. WHY BOTH: --check without the run is a gate nobody's tests hide from but
+# the job still runs the shortened set, and the run without the gate says nothing to the author until
+# 40 minutes of servers are up. See PGSRC_LEGS_PINNED for why the set is data at all.
+leg_check_pinned() {
+  local want have id w
+  local -a ids
+  # shellcheck disable=SC2206 # the ids are single words, and splitting them is the point
+  ids=(${1:-})
+  # both sides flattened to single spaces: PGSRC_LEGS_PINNED is written over three lines to be readable,
+  # and a name at the end of one of those lines is followed by a newline, which the `*" $name "*` tests
+  # below read as "not in the list" -- the bug that would have red every real leg on its first commit.
+  want=${PGSRC_LEGS_EXPECTED-$PGSRC_LEGS_PINNED}
+  want=" ${want//[[:space:]]/ } "
+  have=" ${ids[*]+"${ids[*]}"} "
+  have=" ${have//[[:space:]]/ } "
+  for w in $want; do
+    case $have in *" $w "*) ;; *)
+      die "no leg file of $PGSRC_DIR declares PGSRC_LEG=$w: PGSRC_LEGS_PINNED says integration-pgsrc runs that leg and the directory does not hold it, so the leg has vanished -- the job would run one fewer leg, scripts/ci-cells.sh would lose its map row and scripts/named-flakes-check.sh its by-name gate, all three reading this same directory and none of them calling the loss an error. Put the file back; take the name out of PGSRC_LEGS_PINNED (and of scripts/ci-cells.sh --self-test, which holds the same list) only when the leg was really retired." ;;
+    esac
+  done
+  for id in ${ids[@]+"${ids[@]}"}; do
+    case " $want " in *" $id "*) ;; *)
+      die "$PGSRC_DIR holds a leg named '$id' that PGSRC_LEGS_PINNED does not name: a leg the pinned set does not know is a leg no reviewer of the list was asked about, and its map row and by-name gate are not covered by anything. Add the name to PGSRC_LEGS_PINNED and to scripts/ci-cells.sh --self-test in the same commit as the file." ;;
+    esac
+  done
 }
 
 # the host port docker-compose.test.yml publishes for a PostgreSQL flavor on 127.0.0.1
@@ -390,7 +470,13 @@ STUB
     args=("$@")
     # `|| rc=$?` and not `rc=$?` on the next line: this script runs under errexit, as the CI step
     # does, and a red fixture run would otherwise end the SELF-TEST instead of being reported.
+    # PGSRC_LEGS_EXPECTED is the fixture's own four legs (PGSRC_LEGS_PINNED is the tree's seventeen):
+    # the fixture tree is not the real leg directory, and a case below overrides it again to ask what
+    # happens when a fixture leg goes missing. It is written across a line break ON PURPOSE: the real
+    # list is, and a name at the end of a line is the shape the comparison must still see (a version
+    # of this that matched on spaces alone reported every real leg as unpinned).
     out=$( cd "$fix" && env STUB_RECORD="$fix/record.tsv" LV_TEST_LOGS=logs SERVICES="pg17 pg18" \
+             PGSRC_LEGS_EXPECTED=$'green majors\nskiprefuse derived' \
              ${envs[@]+"${envs[@]}"} bash scripts/ci-pgsrc-legs.sh ${args[@]+"${args[@]}"} 2>&1 ) \
         && rc=0 || rc=$?
     if [ "$want" = ok ] && [ $rc -ne 0 ]; then
@@ -491,6 +577,31 @@ WANT
     n_fail=$((n_fail + 1)); echo "FAIL  --legs did not derive the rows"; printf '%s\n' "$out" | sed 's/^/      /'
   fi
 
+  # 12. the pinned leg set (the case a deleted leg file used to pass quietly): the directory has to
+  #     carry EXACTLY the names the script pins, because a leg file that is gone takes its map row in
+  #     scripts/ci-cells.sh and its by-name gate in scripts/named-flakes-check.sh with it -- every
+  #     reader reads the directory, so all three agree the leg never existed and lint stays green. The
+  #     fixture's expected set is the four legs above (PGSRC_LEGS_PINNED is the real tree's seventeen).
+  build_fixture
+  run_fix ok "every field valid" -- --check
+  build_fixture
+  rm "$fix/scripts/pgsrc-legs.d/40-derived.sh"
+  run_fix fail "declares PGSRC_LEG=derived" -- --check
+  #     and not in the job either: the CI step refuses the shortened directory before a leg runs, so a
+  #     gate someone forgot to run cannot be the only thing standing between a lost leg and a green run.
+  build_fixture
+  rm "$fix/scripts/pgsrc-legs.d/30-skiprefuse.sh"
+  run_fix fail "declares PGSRC_LEG=skiprefuse"
+  #     a leg the set does not name is the mirror case: it runs, and nothing was ever asked about it.
+  build_fixture
+  sed 's/^PGSRC_LEG=derived/PGSRC_LEG=unpinned/' \
+    "$fix/scripts/pgsrc-legs.d/40-derived.sh" >"$fix/scripts/pgsrc-legs.d/50-extra.sh"
+  run_fix fail "a leg named 'unpinned'" -- --check
+  #     an EMPTY override asks for no leg at all rather than switching the pin off: an author who tries
+  #     to silence the guard by exporting the variable reds, they do not bypass it.
+  build_fixture
+  run_fix fail "a leg named 'green'" PGSRC_LEGS_EXPECTED= -- --check
+
   echo "ci-pgsrc-legs --self-test: $([ $n_fail = 0 ] && echo PASS || echo FAIL) ($n_pass cases, $n_fail failed)"
   return $n_fail
 }
@@ -540,6 +651,7 @@ case $MODE in
       printf 'ok: %s (%s, %s named test(s), %s)\n' "$id" "$bin" "$ntests" "$majors"
       n=$((n + 1))
     done <<<"$LEGS_FILES"
+    leg_check_pinned "$seen_legs"
     echo "pgsrc legs: $n leg file(s) in $PGSRC_DIR, every field valid"
     ;;
   legs)
@@ -549,6 +661,10 @@ case $MODE in
     [ -n "${LV_TEST_LOGS:-}" ] \
       || die "LV_TEST_LOGS is empty: the workflow env of .github/workflows/ci.yml carries it, and the job's skip guard judges every log written there"
     [ -s "$CI_MANIFEST" ] || die "$CI_MANIFEST is missing or empty: the build-tests artifact never arrived, so no leg can run"
+    # the pinned set again, here in the step itself: --check is the gate that tells the author, this is
+    # the job that would otherwise have run one leg fewer and gone green doing it (see leg_check_pinned)
+    RUN_IDS=$(leg_ids) || exit 1   # leg_ids already printed the ::error:: that says which file
+    leg_check_pinned "$RUN_IDS"
     each_leg
     echo "pgsrc legs: every leg of $PGSRC_DIR ran its named tests for real"
     ;;

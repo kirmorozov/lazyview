@@ -1116,6 +1116,76 @@ self_test() {
     || err "scripts/pgsrc-legs.d/ holds $lgu leg files but only $lgn distinct step names on their '# ci-run-block:' lines: the reader flushes one step per script, so two files naming one step have their commands and gates judged as a single step (give each row its own name after the job id)"
   pgsrc_legs_table | grep -qxF 'pgsrc_ha pgsrc_ha_readiness_prints_the_real_statement pgsrc' \
     || err "the map no longer holds the pgsrc_ha leg row: scripts/pgsrc-legs.d/'s rows reach legs() only through pgsrc_legs_table() -- check that function and the file that carries this row"
+  #     And the SET of legs is pinned, one name at a time. This is the case every reader of the
+  #     directory passes quietly: pgsrc_legs_table() above, the runner's legs, and scripts/named-flakes-check.sh's
+  #     by-name gates all read scripts/pgsrc-legs.d/, so a leg file that is deleted, or renamed to
+  #     something the *.sh glob does not match, makes the three of them agree the leg never existed --
+  #     one fewer leg runs, the map loses its row, the by-name gate is gone, and lint stays GREEN. The
+  #     leg count in this self-test's ok line is a number nobody reads (measured 2026-12-12: a leg file
+  #     moved out of the directory printed 65 -> 63 and exited 0). So the list below is the contract,
+  #     and it is DATA here, in the self-test: one name per PGSRC_LEG= of that directory, sorted.
+  #     ADDING A LEG MEANS ADDING ITS NAME HERE *AND* ITS FILE IN scripts/pgsrc-legs.d/ -- scripts/ci-pgsrc-legs.sh
+  #     holds the same names as its PGSRC_LEGS_PINNED so the CI step refuses a shortened directory and
+  #     not only the gate, and the two cases after this one fail when the lists drift from each other or
+  #     from the directory. Nothing here is a formality: the rule the seventeen step bodies this job
+  #     moved out of .github/workflows/ci.yml used to state in their own comments was "a leg that stops
+  #     running turns that step red instead of vanishing quietly", and the two false greens of
+  #     2026-12-12 (`0 passed; 37 filtered out`, --exact on a bare lib-test name exiting 0) are the same
+  #     class of hole -- a gate that reads what is there instead of what must be there.
+  local leg_pin='
+    build-read              boundaries                cursor                  fence
+    generic                 items                       pg-source-tests         pgsrc-catalog
+    pgsrc-fn-vocab          pgsrc-walsender-tests       preflight               ready
+    slot                    smoke                       transport               transport-tls-pg17-tls
+    truncation
+  '
+  local leg_declared leg_have leg_want leg_dupes leg_name leg_chk leg_chk_rc=0 leg_rmiss
+  # the names as the directory declares them: the same lines the readers parse, with any quoting the
+  # author used taken off (the runner sources the file and would still see the value, so a quoted
+  # PGSRC_LEG must not read here as a leg that does not exist)
+  leg_declared=$(sed -n 's/^PGSRC_LEG=//p' scripts/pgsrc-legs.d/*.sh 2>/dev/null \
+                  | tr -d "\"'" | tr -s ' \t' '\n' | sed '/^$/d')
+  leg_have=$(printf '%s\n' "$leg_declared" | sort -u)
+  # shellcheck disable=SC2086 # word-splitting the list IS the read
+  leg_want=$(printf '%s\n' $leg_pin | sed '/^$/d' | sort)
+  leg_dupes=$(printf '%s\n' "$leg_want" | uniq -d)      # already sorted, so uniq -d needs no sort
+  [ -z "$leg_dupes" ] \
+    || err "the pinned leg set of this self-test names '$(tr '\n' ' ' <<<"$leg_dupes")' twice: the list is the contract, and a name in it twice (the usual shape is a merge that kept both sides) makes the pin accept a directory that has lost the other leg"
+  while read -r leg_name; do
+    [ -n "$leg_name" ] || continue
+    grep -qx -- "$leg_name" <<<"$leg_have" \
+      || err "no leg file of scripts/pgsrc-legs.d/ declares PGSRC_LEG=$leg_name: this self-test pins that leg as one integration-pgsrc runs, and the directory does not hold it. Every reader of that directory reads what is there -- pgsrc_legs_table(), scripts/ci-pgsrc-legs.sh, scripts/named-flakes-check.sh -- so a deleted or renamed leg file drops the leg, its map row and its by-name gate and leaves lint green: that is exactly what this pin exists to stop. Put the file back, or take the name out of the list above (and out of scripts/ci-pgsrc-legs.sh's PGSRC_LEGS_PINNED) when the leg was really retired."
+  done <<<"$leg_want"
+  while read -r leg_name; do
+    [ -n "$leg_name" ] || continue
+    grep -qx -- "$leg_name" <<<"$leg_want" \
+      || err "scripts/pgsrc-legs.d/ holds a leg file declaring PGSRC_LEG=$leg_name that the pinned set of this self-test does not name: a leg nobody reviewed, whose map row and by-name gate nothing was ever asked to cover. Add the name to the list above and to scripts/ci-pgsrc-legs.sh's PGSRC_LEGS_PINNED in the same commit as the file."
+  done <<<"$leg_have"
+  leg_dupes=$(printf '%s\n' "$leg_declared" | sort | uniq -d)
+  [ -z "$leg_dupes" ] \
+    || err "two leg files of scripts/pgsrc-legs.d/ declare the same PGSRC_LEG=$(tr '\n' ' ' <<<"$leg_dupes"): their logs would overwrite each other and the job's skip guard would judge one run twice (scripts/ci-pgsrc-legs.sh --check refuses this too)"
+  #     The same set, as the RUNNER sees it. scripts/ci-pgsrc-legs.sh carries PGSRC_LEGS_PINNED for its
+  #     own --check and run mode, so (a) the two lists may not drift -- one file's list is not a contract
+  #     -- and (b) the runner may not see a different directory than the map does: --check runs against
+  #     the tree here, in the way ci.yml calls the script, with the --self-test fixture override removed
+  #     from the environment (that variable exists so the runner's own fixtures can name their four legs).
+  leg_chk=$(env -u PGSRC_LEGS_EXPECTED scripts/ci-pgsrc-legs.sh --check 2>&1) || leg_chk_rc=$?
+  [ "$leg_chk_rc" = 0 ] \
+    || err "scripts/ci-pgsrc-legs.sh --check is red on this tree (rc $leg_chk_rc): $(grep -m1 '::error::' <<<"$leg_chk" || echo 'no ::error:: in its output')"
+  # only when --check agreed: its own ::error:: (quoted above) is the message about what it saw, and a
+  # second error listing every leg it never printed says nothing new
+  if [ "$leg_chk_rc" = 0 ]; then
+    leg_rmiss=$(comm -23 <(printf '%s\n' "$leg_want") \
+                        <(sed -n 's/^ok: \([^ ]*\) .*/\1/p' <<<"$leg_chk" | sort))
+    [ -z "$leg_rmiss" ] \
+      || err "scripts/ci-pgsrc-legs.sh --check did not report the leg(s) '$(tr '\n' ' ' <<<"$leg_rmiss")' that this self-test pins: the runner and the map read the same directory, so the runner stopped reading it -- check its PGSRC_LEGS_PINNED, the file's PGSRC_LEG= line, and its '# ci-run-block: integration-pgsrc <name>' marker"
+  fi
+  #     Exec bit, checked here because NOTHING else can: ci.yml runs the runner as a command
+  #     (`run: scripts/ci-pgsrc-legs.sh`), while every local check and this self-test runs it through
+  #     bash, where a lost mode bit is invisible until the job dies 126 in scope (#723, 2026-12-12).
+  [ -x scripts/ci-pgsrc-legs.sh ] \
+    || err "scripts/ci-pgsrc-legs.sh is not executable in the tree: .github/workflows/ci.yml's integration-pgsrc step calls it as a command, so a 100644 mode is an exit 126 in the job. git ls-tree -r HEAD -- scripts/ci-pgsrc-legs.sh must read 100755 (fix the mode with 'chmod +x' and commit it, do not amend around it)."
+
   while read -r b t u; do
     for x in $u; do
       case $x in none|-|child) break;; esac
