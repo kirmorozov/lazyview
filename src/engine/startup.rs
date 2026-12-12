@@ -10,7 +10,7 @@ use crate::engine::connect::{
     connect_source, connect_wait, retry_src, role_opts, same_endpoint, server_identity,
     session_sql_mode, with_access_hint, SourceConn,
 };
-use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat};
+use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
 use crate::engine::*;
 use crate::engine::{
@@ -160,11 +160,7 @@ pub(super) fn adopt_decision(
         ));
     }
     let saved = source::parse_set(flavor, saved_text);
-    let executed = st
-        .executed
-        .as_deref()
-        .or(st.binlog_state.as_deref())
-        .unwrap_or_default();
+    let executed = source::consumed_state(flavor, st).unwrap_or_default();
     let executed = source::parse_set(flavor, executed);
     if !mysql::gtid_subset(&saved, &executed) {
         let missing = source::render_set(flavor, &mysql::gtid_missing(&saved, &executed));
@@ -441,11 +437,14 @@ impl Engine {
                 );
             }
             let ceil_s = cfg.read_max_lag_ms.div_ceil(1000).max(1);
-            src.run(async |c| {
-                source::read_preflight(c, info.flavor, ceil_s).await?;
-                source::init_read_session(c, info.flavor, ceil_s).await
-            })
-            .await?;
+            let (wsrep, read_id) = src
+                .run(async |c| {
+                    source::read_preflight(c, info.flavor, ceil_s, super::read::READ_SETTING)
+                        .await?;
+                    let wsrep = source::init_read_session(c, info.flavor, ceil_s).await?;
+                    Ok((wsrep, c.id()))
+                })
+                .await?;
             let endpoint = read_label;
             info!(
                 "reads run on {endpoint} ({} ms bound); the stream, the metadata and every \
@@ -453,8 +452,18 @@ impl Engine {
                 cfg.read_max_lag_ms
             );
             read_role = Some(ReadRole {
-                endpoint,
+                // The one bounded path for every post-wait statement of a batch, built from the
+                // read Opts: `host:port` label, bound + cancel allowance, and the session that
+                // carries the `KILL QUERY` (see [`super::connect::ReadBound`]).
+                bound: super::connect::ReadBound::new(
+                    &query_opts,
+                    cfg.read_max_lag_ms,
+                    super::read::READ_KILL_ALLOWANCE_MS,
+                    cfg.lock_wait_s,
+                ),
                 bound_ms: cfg.read_max_lag_ms,
+                wsrep,
+                read_id: Some(read_id),
                 ctrl,
                 ctrl_opts,
             });
@@ -496,6 +505,11 @@ impl Engine {
             &src.run(async |c| session_sql_mode(c).await).await?,
             cfg.lock_wait_s,
             metrics.clone(),
+            // The read endpoint's statement bound for the supervisor's chunked reads and its
+            // vanished existence read (#589, ruling on PR #556 round 3): the same
+            // [`super::connect::ReadBound`] the engine's flush rides, so a reader that holds a
+            // statement answers with the §5 error on one path, whichever pool asked.
+            read_role.as_ref().map(|rr| Arc::new(rr.bound.clone())),
         );
         if let Some(s) = sup.as_mut() {
             s.set_leader_gate(Arc::new(LeaderWriteGate {
@@ -804,8 +818,9 @@ impl Engine {
             xa_gap_no_gtid_dump: false,
             in_xa_txn: false,
             executed: source::mysql::GtidSet::new(),
-            executed_text: None,
-            executed_dirty: false,
+            executed_renders: ExecutedRenders::new(),
+            read_hold: None,
+            read_asked: true,
             gtid_seed_hiw: None,
             gtid_seed_unproven: false,
             foreign_start: false,
@@ -938,10 +953,12 @@ impl Engine {
             matches!(e.cfg.start_mode, StartMode::Rebuild | StartMode::Once) || stored.is_none();
         let mut start = match &stored {
             Some(p) if !rebuild_all => p.clone(),
+            // The stream's own start position, from the server the stream is read on
+            // ([`Engine::on_stream`]): the reader's `SHOW MASTER STATUS` names its own copy of the
+            // writer's transactions, and a dump opened at those coordinates is a 1236.
             _ => Cursor::from_position(
                 e.flavor,
-                &e.src
-                    .run(async |c| binlog::current_position(c).await)
+                &e.on_stream(async |c| binlog::current_position(c).await)
                     .await?,
             ),
         };
@@ -951,19 +968,13 @@ impl Engine {
         // saved position we cannot attribute to this server.
         let id_flavor = e.flavor;
         let id_fail = e.cfg.test_fail_identity;
-        let identity = match retry_src(
-            &e.metrics,
-            "reading the server identity",
-            &mut e.src,
-            &e.query_opts,
-            e.cfg.lock_wait_s,
-            |try_no, src| {
+        let identity = match e
+            .retry_stream("reading the server identity", |try_no, src| {
                 Box::pin(
                     src.run(async move |c| server_identity(c, id_flavor, id_fail, try_no).await),
                 )
-            },
-        )
-        .await
+            })
+            .await
         {
             Ok(id) => id,
             Err(_) if stored.is_none() => String::new(), // nothing to check against: fresh start
@@ -985,7 +996,7 @@ impl Engine {
             // adoption rules of the resume-by-GTID plan (and lv-super's ruling 4: resume ONLY
             // when the saved set is a subset of this server's executed set, never otherwise).
             // A failed question is an error, never a silent verdict either way.
-            let st = e.src.run(async |c| binlog::gtid_state(c).await).await?;
+            let st = e.on_stream(async |c| binlog::gtid_state(c).await).await?;
             match adopt_decision(e.flavor, start.gtid(), &st) {
                 Adopt::Resume => {
                     info!(
@@ -1007,8 +1018,7 @@ impl Engine {
                 )),
             }
         } else if !e
-            .src
-            .run(async |c| source::can_resume(c, &start).await)
+            .on_stream(async |c| source::can_resume(c, &start).await)
             .await?
         {
             Some((
@@ -1036,8 +1046,7 @@ impl Engine {
                     rebuild_all = true;
                     start = Cursor::from_position(
                         e.flavor,
-                        &e.src
-                            .run(async |c| binlog::current_position(c).await)
+                        &e.on_stream(async |c| binlog::current_position(c).await)
                             .await?,
                     );
                 }
@@ -1070,9 +1079,10 @@ impl Engine {
         // targets of one view may stand at different points of the replay (`replay_until`). One
         // read per start; a rebuild resumes no table and has nothing to reconcile.
         if !rebuild_all {
+            // #577: this asks the *stream's* server — with a read endpoint the source's own
+            // position, never the reader's copy of it — and #601's log names the window it opens.
             let until = e
-                .src
-                .run(async |c| binlog::current_position(c).await)
+                .on_stream(async |c| binlog::current_position(c).await)
                 .await?;
             // Named in the log, once per start: a reader of an engine's log (and the test that
             // proves a catch-up ran inside the window) must be able to tell where #393's window
@@ -1109,15 +1119,17 @@ impl Engine {
                 None
             }
             None => {
-                let st = e.src.run(async |c| binlog::gtid_state(c).await).await?;
-                match st.executed.as_deref().filter(|g| !g.is_empty()) {
+                let st = e.on_stream(async |c| binlog::gtid_state(c).await).await?;
+                // The flavor's own field ([`source::consumed_state`]): an empty seed here is not
+                // a harmless nothing-to-do, it is no wait at all for the first build — the reader
+                // answers from whatever it happens to hold.
+                match source::consumed_state(e.flavor, &st).filter(|g| !g.is_empty()) {
                     Some(g) => {
                         let seed = source::parse_set(e.flavor, g);
                         // The high-water read comes last: every transaction the seed claims
                         // was committed by now, hence is logged at or before this position.
                         let hiw = e
-                            .src
-                            .run(async |c| binlog::current_position(c).await)
+                            .on_stream(async |c| binlog::current_position(c).await)
                             .await?;
                         e.executed = seed;
                         // A start ahead of that mark is a position this server never wrote (a
@@ -1139,8 +1151,7 @@ impl Engine {
                 }
             }
         };
-        e.executed_text = None;
-        e.executed_dirty = true;
+        e.executed_renders.reset();
         // The status row already holds this cursor: `persisted` starts from it, so a save held
         // below the boundary keeps the set the row carries instead of losing it. The two pre-cursor
         // columns start from what the ROW says they hold, not from `start`: a takeover's row is
@@ -1267,6 +1278,53 @@ impl Engine {
         self.slots.iter().position(|s| s.def_id == def_id)
     }
 
+    /// Runs `f` on the connection to the server the **binlog stream** is read on —
+    /// `LAZYVIEW_DSN`.
+    ///
+    /// `src` is the query role, which `LAZYVIEW_READ_DSN` moves to a reader: a copy of the source
+    /// with its own files, its own coordinates and its own GTID history. Everything that describes
+    /// the stream belongs to the server the dump is opened on, so it is asked there — the start
+    /// position, the executed and purged GTID sets, whether a saved cursor can still be resumed,
+    /// the identity a saved cursor is attributed to, the binlog snapshot position the fence waits
+    /// on, the commit-order row that is the fence of the MySQL family. Asking the reader returns
+    /// another server's answers: the position it reports is not a position in the stream, and the
+    /// dump dies on connect with `ERROR 1236 … impossible position`; a read-only answer from the
+    /// reader silently rules the commit-order fence out (`LAZYVIEW_VISIBILITY_DELAY_MS` is 0).
+    /// Without the setting the two are one connection, so every run that predates the split is
+    /// unchanged, statement for statement. What belongs on the reader stays there: the lookups, the
+    /// catalog, the seed reads of a build (past [`Engine::read_barrier`]), the reader's own GTID
+    /// wait, the health ping. (Found red by `tests/read_endpoint.rs` on the async-replica, Galera
+    /// and Group Replication lanes of #556.)
+    pub(super) async fn on_stream<T>(
+        &mut self,
+        f: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+    ) -> Result<T> {
+        match &mut self.read_role {
+            Some(rr) => rr.ctrl.run(f).await,
+            None => self.src.run(f).await,
+        }
+    }
+
+    /// [`retry_src`] for the stream server ([`Engine::on_stream`]): the same policy and the same
+    /// WARNs, and the connection it re-opens between tries is that server's (`ctrl_opts`, never the
+    /// read endpoint's).
+    pub(super) async fn retry_stream<T, F>(&mut self, what: &str, f: F) -> Result<T>
+    where
+        F: for<'a> FnMut(
+            usize,
+            &'a mut SourceConn,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
+        >,
+    {
+        let (metrics, lock_wait_s, query_opts) =
+            (&self.metrics, self.cfg.lock_wait_s, &self.query_opts);
+        match &mut self.read_role {
+            Some(rr) => retry_src(metrics, what, &mut rr.ctrl, &rr.ctrl_opts, lock_wait_s, f).await,
+            None => retry_src(metrics, what, &mut self.src, query_opts, lock_wait_s, f).await,
+        }
+    }
+
     /// Re-establishes the source-read connection after a connection-class error, or after a round
     /// trip gave it up because the source stopped answering ([`SourceConn`], #542): the one
     /// reconnect path of the query role, which also drops the verdicts made on the old connection.
@@ -1281,6 +1339,9 @@ impl Engine {
                 self.commit_fenced = None;
                 // …and the read-node role: a failover may have moved the endpoint.
                 self.read_node = None;
+                // …and a refused read wait is not held across a heal: the new pool may answer a
+                // position the old one could not (another node of the same endpoint).
+                self.read_hold = None;
                 // and re-probes the consistent snapshot: a verdict made on the dead connection
                 // must not survive the reconnect.
                 self.snapshot_fence = None;
@@ -1291,12 +1352,27 @@ impl Engine {
                 // DDL needs it, and a failover may have moved the endpoint under us.
                 if let Some(rr) = self.read_role.as_mut() {
                     let (ceil_s, flavor) = (rr.ceil_s(), self.flavor);
-                    if let Err(e) = self
+                    match self
                         .src
-                        .run(async |c| source::init_read_session(c, flavor, ceil_s).await)
+                        .run(async |c| {
+                            let wsrep = source::init_read_session(c, flavor, ceil_s).await?;
+                            Ok((wsrep, c.id()))
+                        })
                         .await
                     {
-                        warn!("the read endpoint's session guard could not be restored: {e:#}");
+                        // The wsrep verdict is re-read with the guard: a heal may connect to
+                        // another node of the endpoint, and the fence's shape follows it.
+                        Ok((wsrep, id)) => {
+                            rr.wsrep = wsrep;
+                            rr.read_id = Some(id);
+                        }
+                        Err(e) => {
+                            // No id without a live session: a lookup that passes its bound on this
+                            // connection reports the bound and drops the connection rather than
+                            // name a session it never saw.
+                            rr.read_id = None;
+                            warn!("the read endpoint's session guard could not be restored: {e:#}");
+                        }
                     }
                     // A probe of the writer connection (rare path: heals only): a dead one is
                     // replaced, the probe DDL needs it alive.

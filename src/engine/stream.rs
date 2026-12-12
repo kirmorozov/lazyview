@@ -600,7 +600,7 @@ impl Engine {
                 };
             }
             if gtid.is_some() && !self.xa_gap_no_gtid_dump && self.flavor.is_mysql_family() {
-                let read = self.src.run(async |c| binlog::gtid_state(c).await).await;
+                let read = self.on_stream(async |c| binlog::gtid_state(c).await).await;
                 let purged_ok = match &read {
                     Ok(st) => {
                         let purged =
@@ -633,7 +633,7 @@ impl Engine {
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only.)
             if gtid.is_some() && self.flavor == Flavor::MariaDb {
-                let unnamed = match self.src.run(async |c| binlog::gtid_state(c).await).await {
+                let unnamed = match self.on_stream(async |c| binlog::gtid_state(c).await).await {
                     Ok(st) => source::maria::dump_state_unnamed(
                         st.binlog_state.as_deref().unwrap_or(""),
                         gtid.as_deref().unwrap_or(""),
@@ -1121,11 +1121,28 @@ impl Engine {
             return false;
         };
         matches!(
-            self.src
-                .run(async |c| source::can_resume(c, &saved).await)
+            self.on_stream(async |c| source::can_resume(c, &saved).await)
                 .await,
             Ok(false)
         )
+    }
+
+    /// The set a re-anchor at the snapshot seeds the consumed state from: this server's **consumed**
+    /// set in the field its flavor actually fills — [`source::consumed_state`], the one helper the
+    /// start seeding uses — never `executed_log_pos`'s MySQL-only `executed`. On a MariaDB replica
+    /// that field is NULL, and a NULL seed is not a harmless nothing-to-seed: the run then believes
+    /// it has consumed nothing, so its reads ask the reader no wait at all and answer from whatever
+    /// the replica happens to hold (#578's class, the runtime twin of the start seeding in
+    /// `startup.rs`). An absent or empty answer seeds nothing, as at the start: the file/pos and
+    /// identity rules answer alone.
+    ///
+    /// Pure, and an associated function that touches no state of an `Engine`, so that the rule the
+    /// arm leans on has a test of its own: the arm needs a live stream session, which no lib test can
+    /// hand it (the site's own live proof is the follow-up the PR body names).
+    fn rebuild_seed(flavor: Flavor, st: &source::GtidState) -> Option<mysql::GtidSet> {
+        source::consumed_state(flavor, st)
+            .filter(|g| !g.is_empty())
+            .map(|g| source::parse_set(flavor, g))
     }
 
     /// The resume point the stream asked for is no longer served: a lost slot. On a source
@@ -1157,39 +1174,49 @@ impl Engine {
                     "binlog position {} purged; rebuilding all views",
                     self.boundary
                 );
+                // #577, the runtime twin of the start arm (`startup.rs`'s `MissingBinlog::Rebuild`):
+                // the boundary is the coordinate the dump is opened at, so it belongs to the server
+                // the dump runs on and is asked there. `src` is the query role, which
+                // `LAZYVIEW_READ_DSN` moves to the reader — a copy of the source with its own files
+                // and its own coordinates — so this read handed the re-anchor the *reader's*
+                // `file:pos`; the next connect asked the writer for a position in a file that is
+                // only on the reader, and the run died with the same 1236 this arm exists to
+                // survive, through the rebuild instead of through the start.
                 self.boundary = Cursor::from_position(
                     self.flavor,
                     &self
-                        .src
-                        .run(async |c| binlog::current_position(c).await)
+                        .on_stream(async |c| binlog::current_position(c).await)
                         .await?,
                 );
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
                 // seed is the state this server reports now — read after the new boundary —
                 // held off saves and dumps by its high-water mark until the stream delivers
-                // everything it over-claims (same race, same gate as the start seeding). The
+                // everything it over-claims (same race, same gate as the start seeding). It is
+                // the server's *consumed* set through [`Engine::rebuild_seed`], not
+                // `executed_log_pos`'s executed set: on MariaDB a replica's `executed` is NULL,
+                // so the old read left the re-anchored stream resuming by file/pos from the
+                // snapshot on a replica where GTID resume was available (a #578-class defect the
+                // read endpoint exposes). The
                 // XA gap that barred the dump belonged to the old anchor: the snapshot covers
                 // that transaction too, so the bar goes away with the re-anchor.
                 self.executed = source::mysql::GtidSet::new();
-                self.executed_text = None;
-                self.executed_dirty = true;
+                self.executed_renders.reset();
                 self.gtid_seed_hiw = None;
                 // The re-anchor is a fresh start at the snapshot, so the old run's verdict on
                 // the seed goes with the old anchor: the seed read below is taken after the new
                 // boundary and judged again by the same rule.
                 self.gtid_seed_unproven = false;
                 self.xa_gap_no_gtid_dump = false;
-                let st = self.src.run(async |c| binlog::gtid_state(c).await).await?;
-                if let Some(g) = st.executed.as_deref().filter(|g| !g.is_empty()) {
-                    let seed = source::parse_set(self.flavor, g);
+                let st = self
+                    .on_stream(async |c| binlog::gtid_state(c).await)
+                    .await?;
+                if let Some(seed) = Self::rebuild_seed(self.flavor, &st) {
                     let hiw = self
-                        .src
-                        .run(async |c| binlog::current_position(c).await)
+                        .on_stream(async |c| binlog::current_position(c).await)
                         .await?;
                     self.executed = seed;
-                    self.executed_text = None;
-                    self.executed_dirty = true;
+                    self.executed_renders.reset();
                     self.gtid_seed_hiw = Some(hiw);
                 }
                 // The row still names the purged cursor and the set that went with it: owed until a
@@ -2143,7 +2170,9 @@ impl Engine {
     /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
     pub(super) fn consume_gtid(&mut self, g: &str) {
         if source::merge_gtid(self.flavor, &mut self.executed, g) {
-            self.executed_dirty = true;
+            // The set grew: both render caches are stale (flags only — the render itself waits for
+            // a save or a fence to ask, never the event path; see [`ExecutedRenders`]).
+            self.executed_renders.changed();
         }
     }
 
@@ -3795,6 +3824,60 @@ pub(super) mod tests {
              longer does)"
         );
         drop(by_name);
+    }
+
+    /// The runtime `MissingBinlog::Rebuild` arm seeds the consumed set from the field the flavor
+    /// fills, not from `executed_log_pos`'s MySQL-only `executed` (#578's class, the runtime twin of
+    /// the start seeding): on a MariaDB replica `gtid_executed` is NULL, so the old read seeded
+    /// *nothing* at the re-anchor — and a run that has consumed nothing asks its reader no wait at
+    /// all, so the read endpoint answers from whatever the replica happens to hold. The arm itself
+    /// needs a live stream session, which no lib test can hand it, so the rule it leans on is pinned
+    /// here on [`Engine::rebuild_seed`]; the PR body records this failing with that helper's body put
+    /// back to the old `st.executed` read.
+    #[test]
+    pub(crate) fn the_rebuild_seeds_from_the_field_the_flavor_fills() {
+        let st = |executed: Option<&str>, binlog: Option<&str>| source::GtidState {
+            mode: None,
+            executed: executed.map(str::to_string),
+            purged: None,
+            binlog_state: binlog.map(str::to_string),
+        };
+        // Compared as the engine compares — one set short of another, in both directions — and not
+        // by rendered text: each flavor has two grammars (the cursor's and its wait's) and this is a
+        // question about the set, not about how it is written.
+        let seeds_exactly = |f: Flavor, e: Option<&str>, b: Option<&str>, text: &str| {
+            let seed = Engine::rebuild_seed(f, &st(e, b));
+            match &seed {
+                Some(s) => {
+                    let want = source::parse_set(f, text);
+                    assert!(
+                        mysql::gtid_missing(&want, s).is_empty()
+                            && mysql::gtid_missing(s, &want).is_empty(),
+                        "{text:?} is not what the seed holds: {seed:?}"
+                    );
+                }
+                None => panic!("nothing seeded from executed={e:?} binlog_state={b:?}"),
+            }
+        };
+        seeds_exactly(Flavor::MariaDb, None, Some("0-1-40"), "0-1-40");
+        seeds_exactly(Flavor::MariaDb, Some("u:1-9"), Some("0-1-40"), "0-1-40");
+        seeds_exactly(Flavor::MySql, Some("u:1-9"), None, "u:1-9");
+        seeds_exactly(Flavor::MySql, Some("u:1-9"), Some("0-1-40"), "u:1-9");
+        // No answer, or an empty one, seeds nothing on either flavor: as at the start, the file/pos
+        // and identity rules answer alone (GTIDs off, a pre-GTID cursor, a fresh server).
+        assert!(
+            Engine::rebuild_seed(Flavor::MySql, &st(None, None)).is_none(),
+            "a server that reports neither field seeds nothing"
+        );
+        assert!(
+            Engine::rebuild_seed(Flavor::MariaDb, &st(None, None)).is_none(),
+            "a server that reports neither field seeds nothing"
+        );
+        assert!(
+            Engine::rebuild_seed(Flavor::MariaDb, &st(Some(""), Some(""))).is_none(),
+            "an empty set is no seed either: it would ask the reader no wait, which is the #578 \
+             failure in a different costume"
+        );
     }
 
     /// What the PostgreSQL arm does with every item that would change a view (S2g, ruled): one
