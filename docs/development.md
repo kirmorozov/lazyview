@@ -1081,7 +1081,7 @@ Workflows in `.github/workflows/`:
   step calls: the `integration` job's shard-D step is `run: scripts/ci-shard-d.sh` — 21 characters, no
   interpolation — with the four matrix values its body reads arriving as that step's `env:` entries
   (`LV_MATRIX_RUN`, `LV_MATRIX_GROUP`, `LV_MATRIX_SHARD`, `LV_MATRIX_SUPERVISOR`,
-  `.github/workflows/ci.yml:2185-2188`). Its block had reached 18,406 of those characters with 10
+  `.github/workflows/ci.yml:2373-2376`). Its block had reached 18,406 of those characters with 10
   interpolations, so the next row of its filter list was the cliff. Such a script says which step it
   is with a marker line in its header, within its first eight lines:
 
@@ -1094,9 +1094,9 @@ Workflows in `.github/workflows/`:
   files the same way. They are the gates that read a step's scope out of `ci.yml`, and both run in
   `lint`: `scripts/ci-cells.sh`'s `invocations()` attributes the script's
   `scripts/ci-run-binaries.sh` runs to the named job (its `step_scripts()` discovery and the reader:
-  `scripts/ci-cells.sh:974-1017`), so the rule "the workflow runs exactly the binaries the legs say"
+  `scripts/ci-cells.sh:994-1037`), so the rule "the workflow runs exactly the binaries the legs say"
   still sees shard D's per-flavor `ddl` run — a binary no leg names, which is why case 3a of its
-  `--self-test` (`scripts/ci-cells.sh:1055-1065`) pins exactly that — and
+  `--self-test` (`scripts/ci-cells.sh:1075-1085`) pins exactly that — and
   `scripts/named-flakes-check.sh` runs its workflow extractor over the same marked scripts
   (`nf_step_scripts`, `scripts/named-flakes-check.sh:110-117`, appended to the workflow file set at
   its `:534`), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
