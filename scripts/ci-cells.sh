@@ -219,13 +219,16 @@ tests/pgsrc_cursor.rs                    base lts pgsrc
 # inside a single-quoted assignment.)
 tests/pgsrc_source_select.rs             base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
-# the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
-# PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
-# Relation message a row depends on, which a replication session refuses to answer. It is a `pgsrc`
-# leg of the step "items + descriptions + ack (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
-# with the same require-by-name gate. A group cell has no source, so there it would only print a
-# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
-# instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
+# the S2g item stream and the S2h row decode (#57): three tests, all of them reading a real slot
+# through the item layer, so all three need a PostgreSQL SOURCE twice over — a walsender session for
+# the changes and a catalog read for the Relation message a row depends on, which a replication
+# session refuses to answer. Each is a `pgsrc` leg of its own step of integration-pgsrc (items +
+# descriptions and ack, the generic arm and the position, and the row decode of one column per type
+# family), each with the same require-by-name gate. A group cell has no source, so there they would
+# only print a SKIP for the guard of #285 to turn red; as legs of `pgsrc` they land in the cells
+# --skip list instead. Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins
+# both sides. The decode leg is the one that reads the record cells: Datum by Datum, against the
+# server rendering of every PostgreSQL type, so no lib test holding hand-built bytes covers it.
 tests/pgsrc_items.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
@@ -408,8 +411,9 @@ src/lib.rs                               base lts
 # as Reader::next answers, which is what the engine's on_item sits on, and it needs a source for the
 # same two reasons plus a slot to compare the persisted position against. The step is "generic arm +
 # position (pg17 + pg18 + pg19, blocking)"; the four names under `engine::stream::tests::` that pin
-# the arm's answers (a change refused with a message naming S2h, the no-change items accepted, the
-# drain queue's charges, and the config refusal that keeps the arm unreachable) are named one by one
+# the arm's answers (a change refused with a message naming S2h's decode and S2j's feed, the
+# no-change items accepted, the drain queue's charges, and the config refusal that keeps the arm
+# unreachable) are named one by one
 # in "postgres source code", beside the six that pin the mapping below it.
 #
 # H1 (#57, the failover plan) is the same shape a fourth time: the three tests of
@@ -547,6 +551,7 @@ pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
+pgsrc_items         pgsrc_decoded_row_reads_every_type_family_the_server_prints        pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc

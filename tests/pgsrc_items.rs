@@ -22,6 +22,14 @@
 //! `pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits`, one layer below; this
 //! suite reads the same stream through the item API, on each major the source floor keeps.
 //!
+//! PR S2h added the third leg, one layer above the items: `PgReader::decoded_row` turning a record's
+//! cells into the `Datum`s the core keys and binds by. It lives here rather than in its own file
+//! because it is the same stream, the same slot and the same two sessions — what it adds is a table
+//! with one column of every type family, which is the part only a server can answer for: pgoutput
+//! sends every value through the type's **output function**, so the expected values of that leg are
+//! what `SELECT` shows on pg17, pg18 and pg19, and the catalog pair the decode dispatches on is the
+//! one `pgsrc::catalog` loaded from `pg_attribute`.
+//!
 //! Gated like every other PostgreSQL-source leg: the server comes from `LAZYVIEW_TEST_PG_DSNS` and
 //! `LAZYVIEW_TEST_REQUIRE_PG=1` turns a missing server into a failure rather than a printed SKIP.
 //! Tables, the publication and the slot are named per run and everything is dropped before the
@@ -32,8 +40,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::pg;
+use lazyview::datum::{Datum, RowImage};
 use lazyview::pgsrc::slot::{cursor_text, Slot};
-use lazyview::pgsrc::stream::{Config, PgItem, PgOp, PgReader};
+use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgOp, PgReader};
 use lazyview::source::{Reader, ReaderArm, SourceItem};
 
 /// How long one `next_item` may take before the leg calls the session dead. Generous: a beat is
@@ -506,6 +515,585 @@ async fn pgsrc_reader_streams_postgres_items_through_the_generic_arm() {
     closed.expect("both sessions closed cleanly");
     dropped.expect("the slot is dropped");
     cleaned.expect("the publication and the table are dropped");
+}
+
+// ---- the row decode, on the server's own bytes (PR S2h, `pgsrc-pgdatum) --------------------------
+
+/// Reads forward to the commit of the next transaction that carried a row, and returns its items
+/// (the `Heartbeat`s on the way are dropped: this leg is about the record, and the beats are
+/// [`wait_for_beats`]'s subject).
+async fn read_row_transaction(reader: &mut PgReader) -> Vec<PgItem> {
+    let mut items = Vec::new();
+    let deadline = Instant::now() + STREAM_DEADLINE;
+    while Instant::now() < deadline {
+        let item = tokio::time::timeout(RECV_WAIT, reader.next_item())
+            .await
+            .expect("an item within the recv bound (the keepalives keep the session alive)")
+            .expect("the stream stays readable")
+            .expect("the server does not end the stream mid-transaction");
+        let closes_a_row = matches!(item, PgItem::Commit { .. })
+            && items.iter().any(|i| matches!(i, PgItem::Row { .. }));
+        if item != PgItem::Heartbeat {
+            items.push(item);
+        }
+        if closes_a_row {
+            return items;
+        }
+    }
+    panic!("no transaction carrying a row arrived inside {STREAM_DEADLINE:?} (so far: {items:?})")
+}
+
+/// The one row item of a transaction read by [`read_row_transaction`].
+fn only_row(items: &[PgItem]) -> &PgItem {
+    let rows: Vec<&PgItem> = items
+        .iter()
+        .filter(|i| matches!(i, PgItem::Row { .. }))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the transaction carried exactly one row, and this leg reads that one: {items:?}"
+    );
+    rows[0]
+}
+
+/// One column of the decode fixture: its name, its PostgreSQL type, the SQL text of the value to
+/// put in it, and the [`Datum`] the stream has to make of the value the server **printed** for it.
+struct Spec {
+    name: &'static str,
+    ty: &'static str,
+    /// The literal to insert, or `NULL` for the nullable twins.
+    value: &'static str,
+    /// What the printed text decodes to.
+    want: Datum,
+    /// Whether the column accepts NULL: the twins exist so that every nullable column of every
+    /// family has a live case, which is the rule the source's `try_get` discipline has on the
+    /// ordinary session (`pgsrc::tests::a_pgsrc_row_is_never_read_with_get`).
+    nullable: bool,
+}
+
+/// The fixture: one column of every type family a PostgreSQL column reaches, as
+/// [`lazyview::catalog::TypeFamily`] counts them — `Integer` (smallint, integer, bigint, and the
+/// `boolean` the target's map holds as `tinyint(1)`, both labels), `Decimal` (a scaled `numeric`
+/// and the `numeric(20,0)` D2 makes wide), `Float` (`real`, `double precision`), `Date`, `DateTime`
+/// (both timestamps), `Time` (D1, kept as text by the map), `Binary` (`bytea`), `Text` (text,
+/// varchar, and the types the map only ever makes text: uuid, interval, `bit`) and `Json` (`jsonb`)
+/// — plus a nullable twin of every one of them.
+///
+/// `Year` and `Bit` of that enum are MySQL's own (PostgreSQL has no YEAR, and the map renders
+/// PostgreSQL's `bit` as text), and `Other` is the fallback no column of
+/// [`lazyview::pgsrc::catalog`]`::catalog_types` answers; all three are named, with that reason, by
+/// `datum::tests::pg_kind_cases_cover_every_family_a_postgres_column_has`.
+fn decode_fixture() -> Vec<Spec> {
+    let c = |name, ty, value, want| Spec {
+        name,
+        ty,
+        value,
+        want,
+        nullable: false,
+    };
+    let n = |name, ty| Spec {
+        name,
+        ty,
+        value: "NULL",
+        want: Datum::Null,
+        nullable: true,
+    };
+    vec![
+        c("c_smallint", "smallint", "-7", Datum::Int(-7)),
+        c(
+            "c_integer",
+            "integer",
+            "2147483647",
+            Datum::Int(2_147_483_647),
+        ),
+        c(
+            "c_bigint",
+            "bigint",
+            "-9223372036854775808",
+            Datum::Int(i64::MIN),
+        ),
+        // The `boolean`, both labels: PostgreSQL prints `t` / `f`, the target's `smallint` column
+        // answers 1 / 0, and the two readers of the same text must not disagree (D5's twin rule).
+        c("c_boolean_t", "boolean", "true", Datum::Int(1)),
+        c("c_boolean_f", "boolean", "false", Datum::Int(0)),
+        c(
+            "c_numeric",
+            "numeric(10,2)",
+            "-12.50",
+            Datum::Bytes(b"-12.50".to_vec()),
+        ),
+        // D2: the map's 64-bit-unsigned column, `Int` where it fits and `UInt` above `i64::MAX`.
+        c(
+            "c_big_numeric",
+            "numeric(20,0)",
+            "18446744073709551615",
+            Datum::UInt(u64::MAX),
+        ),
+        c("c_real", "real", "1.5", Datum::Float(1.5f64.to_bits())),
+        c(
+            "c_double",
+            "double precision",
+            "-2.25",
+            Datum::Float((-2.25f64).to_bits()),
+        ),
+        c(
+            "c_date",
+            "date",
+            "'2024-02-29'",
+            Datum::Date(2024, 2, 29, 0, 0, 0, 0),
+        ),
+        c(
+            "c_timestamp",
+            "timestamp",
+            "'2024-02-29 23:59:58.000001'",
+            Datum::Date(2024, 2, 29, 23, 59, 58, 1),
+        ),
+        c(
+            "c_timestamptz",
+            "timestamp with time zone",
+            "'2024-02-29 23:59:58.000001+00'",
+            Datum::Date(2024, 2, 29, 23, 59, 58, 1),
+        ),
+        // D1: TIME is the map's text column, and the datum is still a `Time` — the one shape the
+        // target's type alone cannot tell apart.
+        c(
+            "c_time",
+            "time",
+            "'01:02:03.5'",
+            Datum::Time(false, 0, 1, 2, 3, 500_000),
+        ),
+        // `bytea_output`'s hex form, the session's default since 9.0.
+        c(
+            "c_bytea",
+            "bytea",
+            r"'\x0102ff'",
+            Datum::Bytes(vec![1, 2, 0xff]),
+        ),
+        c("c_text", "text", "'a b'", Datum::Bytes(b"a b".to_vec())),
+        c(
+            "c_varchar",
+            "varchar(10)",
+            "'x y'",
+            Datum::Bytes(b"x y".to_vec()),
+        ),
+        c(
+            "c_jsonb",
+            "jsonb",
+            r#"'{"a": 1}'"#,
+            Datum::Bytes(br#"{"a": 1}"#.to_vec()),
+        ),
+        // The types the map makes plain `text`, whose printed form has to stay visible rather than
+        // be guessed into a shape.
+        c(
+            "c_uuid",
+            "uuid",
+            "'f47ac10b-58cc-4372-a567-0e02b2c3d479'",
+            Datum::Bytes(b"f47ac10b-58cc-4372-a567-0e02b2c3d479".to_vec()),
+        ),
+        c(
+            "c_interval",
+            "interval",
+            "'1 day'",
+            Datum::Bytes(b"1 day".to_vec()),
+        ),
+        c("c_bit", "bit(3)", "B'101'", Datum::Bytes(b"101".to_vec())),
+        // The nullable twins, one per column of every family above: each is read as a live NULL.
+        n("n_smallint", "smallint"),
+        n("n_integer", "integer"),
+        n("n_bigint", "bigint"),
+        n("n_boolean", "boolean"),
+        n("n_numeric", "numeric(10,2)"),
+        n("n_big_numeric", "numeric(20,0)"),
+        n("n_real", "real"),
+        n("n_double", "double precision"),
+        n("n_date", "date"),
+        n("n_timestamp", "timestamp"),
+        n("n_timestamptz", "timestamp with time zone"),
+        n("n_time", "time"),
+        n("n_bytea", "bytea"),
+        n("n_text", "text"),
+        n("n_varchar", "varchar(10)"),
+        n("n_jsonb", "jsonb"),
+        n("n_uuid", "uuid"),
+        n("n_interval", "interval"),
+        n("n_bit", "bit(3)"),
+    ]
+}
+
+/// What one record decoded to, collected during the streaming phase so that every assert runs after
+/// this run's slot is dropped — the rule this suite has had since S2g: a failure must not leave a
+/// slot behind retaining WAL on the shared server. `DecodedRow` borrows both the reader's cache and
+/// the record's bytes, so what survives the trip is the decoded values, owned.
+#[derive(Debug, Default)]
+struct DecodedTxn {
+    /// The record's operation, or `None` when no row record was seen at all.
+    op: Option<PgOp>,
+    /// The catalog's column names, in catalog order.
+    columns: Vec<String>,
+    /// The image slot each catalog column maps to (`slot_of` per index), for the published-list rule.
+    slots: Vec<Option<usize>>,
+    /// The old image, decoded column by column; `None` when the record carried none.
+    before: Option<Vec<(String, Datum)>>,
+    /// The new image, decoded column by column; `None` for a delete.
+    after: Option<Vec<(String, Datum)>>,
+    /// The record was fenced, with the reason it carried.
+    fenced: Option<(PgOp, String)>,
+}
+
+/// Reads the answer of [`PgReader::decoded_row`] into the owned shape [`DecodedTxn`].
+fn collect(decoded: &DecodedRow<'_>) -> DecodedTxn {
+    match decoded {
+        DecodedRow::Images(i) => {
+            let row = |img: RowImage<'_>| {
+                i.columns
+                    .iter()
+                    .enumerate()
+                    .map(|(index, c)| {
+                        (
+                            c.name.clone(),
+                            i.slot_of(index).map_or(Datum::Null, |s| img.datum(s, c)),
+                        )
+                    })
+                    .collect()
+            };
+            DecodedTxn {
+                op: Some(i.op),
+                columns: i.columns.iter().map(|c| c.name.clone()).collect(),
+                slots: (0..i.columns.len()).map(|c| i.slot_of(c)).collect(),
+                before: i.before().map(row),
+                after: i.after().map(row),
+                fenced: None,
+            }
+        }
+        DecodedRow::Fenced { op, why } => DecodedTxn {
+            op: Some(*op),
+            fenced: Some((*op, (*why).to_string())),
+            ..Default::default()
+        },
+    }
+}
+
+/// Compares one decoded image against the fixture, with the values a test changed in it.
+fn assert_values(row: &[(String, Datum)], what: &str, overrides: &[(&str, Datum)]) {
+    for s in decode_fixture() {
+        let want = overrides
+            .iter()
+            .find(|(n, _)| *n == s.name)
+            .map_or_else(|| s.want.clone(), |(_, d)| d.clone());
+        let (_, got) = row
+            .iter()
+            .find(|(n, _)| n == s.name)
+            .unwrap_or_else(|| panic!("{what} carries no column {}: {row:?}", s.name));
+        assert_eq!(
+            *got, want,
+            "{what}: column {} ({}) did not decode as the server's own printed text says",
+            s.name, s.ty,
+        );
+    }
+}
+
+/// Reads the next row-carrying transaction and decodes its record into the owned shape, so the
+/// asserts can all wait until the slot is gone.
+async fn read_and_decode(reader: &mut PgReader, label: &str) -> DecodedTxn {
+    let items = read_row_transaction(reader).await;
+    let item = only_row(&items);
+    let decoded = reader
+        .decoded_row(item)
+        .unwrap_or_else(|e| panic!("{label}: the row did not decode: {e:#}"));
+    collect(&decoded)
+}
+
+/// The row decode of PR S2h, on bytes a real server wrote: every type family a PostgreSQL column
+/// has, read out of a live pgoutput record by [`PgReader::decoded_row`] — including the three things
+/// a lib test cannot produce, which are why this leg runs on CI's pg17/pg18/pg19 rather than living
+/// in `src/datum.rs` alone:
+///
+/// - the **printed form is the ground truth**: what `SELECT` shows is what a pgoutput `'t'` cell
+///   carries, so the fixture's expected `Datum`s are the server's rendering of each type — a
+///   `numeric(10,2)`'s trailing zero, `jsonb`'s normalised spacing, `bytea`'s `\x` prefix, a `time`
+///   with its fraction trimmed — not a text invented here;
+/// - the **catalog pair** is the server's: `catalog_types` answered the `(data_type, column_type)`
+///   the decode dispatches on, from `pg_attribute` through the reader's own catalog load, and the
+///   image's slots come from the `Relation` message's published list;
+/// - a **NULL in a nullable column** of every family is a live cell, on both sides of a record; and
+/// - a table whose replica identity is not FULL arrives as [`DecodedRow::Fenced`] with a reason, so
+///   a record the cache cannot read is never half-applied (the reason strings are pinned by
+///   `pgsrc::relation`'s tests on captured bytes; this proves a live stream reaches them).
+#[tokio::test]
+async fn pgsrc_decoded_row_reads_every_type_family_the_server_prints() {
+    const TEST: &str = "pgsrc_decoded_row_reads_every_type_family_the_server_prints";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    // `TimeZone=UTC` and `DateStyle=ISO` as well as the keepalive: pgoutput prints every value with
+    // the type's output function **in the walsender's session**, so a `timestamptz` is printed in
+    // that session's zone and a `date` in its style — and `parse_date_text` strips the offset rather
+    // than converting it (the target's T1.4 UTC-session rule). The leg therefore pins the zone and
+    // the style it asserts instead of trusting a server default a role could override. All three
+    // settings travel in the startup packet through `options`, as `wal_sender_timeout` does above.
+    let dsn = format!(
+        "{}?options=-c%20wal_sender_timeout%3D1s%20-c%20TimeZone%3DUTC%20-c%20DateStyle%3DISO",
+        servers[0].base_dsn
+    );
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let specs = decode_fixture();
+    let names = specs.iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
+    let columns = specs
+        .iter()
+        .map(|s| {
+            format!(
+                "{} {}{}",
+                s.name,
+                s.ty,
+                if s.nullable { "" } else { " NOT NULL" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = specs.iter().map(|s| s.value).collect::<Vec<_>>().join(", ");
+    let nulls = specs
+        .iter()
+        .map(|s| if s.nullable { "NULL" } else { s.value })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let sfx: u32 = rand::random();
+    let instance = format!("decrow{sfx}");
+    let tbl = format!("lvsrc_decrow_{sfx}");
+    let key_tbl = format!("lvsrc_decrow_key_{sfx}");
+    let publication = format!("lvsrc_decrow_pub_{sfx}");
+    let slot = lazyview::pgsrc::slot::slot_name(&instance);
+
+    // `REPLICA IDENTITY FULL` is what the source's preflight demands of a watched table (D2.6, S2d/S2e),
+    // and what makes the `U` and the `D` carry the whole old row (`pgsrc::relation`'s rule). It is an
+    // `ALTER TABLE`, not a `CREATE TABLE` clause — PostgreSQL's grammar has no `REPLICA IDENTITY` in
+    // `CREATE TABLE`, and a leg that writes one dies in `scan.l` before it tests anything. The second
+    // table keeps its primary-key identity on purpose: its `U` and `D` are the records that must never
+    // be applied.
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {tbl}(id bigint primary key, {columns}); \
+             ALTER TABLE {tbl} REPLICA IDENTITY FULL; \
+             CREATE TABLE {key_tbl}(id bigint primary key, v text); \
+             CREATE PUBLICATION {publication} FOR TABLE {tbl}, {key_tbl} \
+               WITH (publish = 'insert,update,delete,truncate');"
+        ))
+        .await
+        .expect(
+            "a table of one column per type family, a key-identity table, and their publication",
+        );
+
+    let mut reader = PgReader::connect(&Config {
+        dsn: &dsn,
+        instance_id: &instance,
+        publication: &publication,
+        connect_timeout: Duration::from_secs(10),
+        status_interval: Duration::from_millis(200),
+    })
+    .await
+    .expect("the item stream: catalog session, slot, walsender session, START_REPLICATION");
+    assert_eq!(reader.slot_name(), slot, "the slot of this instance's id");
+
+    // Every statement below is followed by reading its transaction and decoding its one row, and
+    // nothing is asserted until the teardown has run.
+    let mut steps: Vec<(String, DecodedTxn)> = Vec::new();
+
+    // --- INSERT: the new image, one column of every family --------------------------------------
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, {names}) VALUES (1, {values})"),
+            &[],
+        )
+        .await
+        .expect("the committed INSERT of one row of every family");
+    steps.push((
+        "the INSERT".to_string(),
+        read_and_decode(&mut reader, "the INSERT").await,
+    ));
+
+    // --- the nullable twins: a live NULL in every family ----------------------------------------
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, {names}) VALUES (2, {nulls})"),
+            &[],
+        )
+        .await
+        .expect("the committed INSERT of the row whose nullable columns are NULL");
+    steps.push((
+        "the NULL row".to_string(),
+        read_and_decode(&mut reader, "the NULL row").await,
+    ));
+
+    // --- UPDATE: both images of the same row, the old one the whole row --------------------------
+    admin
+        .execute(
+            &format!("UPDATE {tbl} SET c_text = 'changed' WHERE id = 1"),
+            &[],
+        )
+        .await
+        .expect("the committed UPDATE of one column of the row");
+    steps.push((
+        "the UPDATE".to_string(),
+        read_and_decode(&mut reader, "the UPDATE").await,
+    ));
+
+    // --- DELETE: the old image alone -------------------------------------------------------------
+    admin
+        .execute(&format!("DELETE FROM {tbl} WHERE id = 1"), &[])
+        .await
+        .expect("the committed DELETE");
+    steps.push((
+        "the DELETE".to_string(),
+        read_and_decode(&mut reader, "the DELETE").await,
+    ));
+
+    // --- the key-identity table: an insert is a row, its `U` and `D` are fences ------------------
+    for (sql, label) in [
+        (
+            format!("INSERT INTO {key_tbl}(id, v) VALUES (1, 'k')"),
+            "the key-identity INSERT",
+        ),
+        (
+            format!("UPDATE {key_tbl} SET v = 'k2' WHERE id = 1"),
+            "the key-identity UPDATE",
+        ),
+        (
+            format!("DELETE FROM {key_tbl} WHERE id = 1"),
+            "the key-identity DELETE",
+        ),
+    ] {
+        admin
+            .execute(&sql, &[])
+            .await
+            .expect("the committed statement");
+        steps.push((label.to_string(), read_and_decode(&mut reader, label).await));
+    }
+
+    // --- teardown first, so a failure below leaves no slot retaining WAL -------------------------
+    let closed = reader.close().await;
+    let slot_admin = pg::connect(&dsn)
+        .await
+        .expect("a second admin connection, for the slot's own handle");
+    let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
+    let dropped = handle.r#drop().await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; \
+             DROP TABLE IF EXISTS {tbl}; DROP TABLE IF EXISTS {key_tbl};"
+        ))
+        .await;
+
+    // --- now assert ------------------------------------------------------------------------------
+    closed.expect("both sessions closed cleanly");
+    dropped.expect("the slot is dropped");
+    cleaned.expect("the publication and both tables are dropped");
+    assert_eq!(steps.len(), 7, "every statement above was read and decoded");
+    let (_, ins) = &steps[0];
+    let all_columns: Vec<String> = std::iter::once("id".to_string())
+        .chain(specs.iter().map(|s| s.name.to_string()))
+        .collect();
+    assert_eq!(ins.op, Some(PgOp::Insert));
+    assert_eq!(
+        ins.columns, all_columns,
+        "the catalog's own column list, loaded through the session beside the walsender"
+    );
+    assert_eq!(
+        ins.slots,
+        (0..all_columns.len()).map(Some).collect::<Vec<_>>(),
+        "the publication publishes every column, so an image of this relation is read by positions"
+    );
+    assert!(ins.before.is_none(), "an insert carries no old image");
+    let after = ins.after.as_ref().expect("an insert has a new image");
+    assert_values(after, "the INSERT's new image", &[]);
+
+    // The nullable row: every family's NULL, live, and the NOT NULL columns still their value (the
+    // same `assert_values`, whose fixture says `Null` for exactly the nullable ones).
+    let (_, null_row) = &steps[1];
+    assert_eq!(null_row.op, Some(PgOp::Insert));
+    assert!(null_row.before.is_none(), "an insert carries no old image");
+    let after = null_row.after.as_ref().expect("an insert has a new image");
+    assert_values(after, "the NULL row's new image", &[]);
+    for s in specs.iter().filter(|s| s.nullable) {
+        let (_, got) = after
+            .iter()
+            .find(|(n, _)| n == s.name)
+            .unwrap_or_else(|| panic!("the NULL row carries no {}", s.name));
+        assert!(
+            got.is_null(),
+            "{} ({}) came out of the stream as {got:?}, and its column is nullable: a live NULL \
+             is a NULL, not an empty value and not a zero date",
+            s.name,
+            s.ty,
+        );
+    }
+
+    // The UPDATE: both sides, from the same record.
+    let (_, upd) = &steps[2];
+    assert_eq!(upd.op, Some(PgOp::Update));
+    let before = upd
+        .before
+        .as_ref()
+        .expect("REPLICA IDENTITY FULL sends the whole old row, so an update is readable");
+    assert_values(before, "the UPDATE's old image", &[]);
+    let after = upd.after.as_ref().expect("an update has a new image");
+    assert_values(
+        after,
+        "the UPDATE's new image",
+        &[("c_text", Datum::Bytes(b"changed".to_vec()))],
+    );
+
+    // The DELETE: the old image alone, and it is still the whole row — and it is the row as the
+    // UPDATE above left it, because a `relreplident = f` old tuple is the server's current tuple at
+    // delete time, not the one this test first inserted. Same `c_text` the new image of the UPDATE
+    // carried, which is the proof the image came off the wire rather than out of a cache.
+    let (_, del) = &steps[3];
+    assert_eq!(del.op, Some(PgOp::Delete));
+    assert!(del.after.is_none(), "a delete carries no new image");
+    let before = del
+        .before
+        .as_ref()
+        .expect("the delete of a FULL table carries the whole old row");
+    assert_values(
+        before,
+        "the DELETE's old image",
+        &[("c_text", Datum::Bytes(b"changed".to_vec()))],
+    );
+
+    // The key-identity table: a record whose old image is not the whole row is fenced with a reason,
+    // never handed out as a row to read; an insert, which needs no old image, still decodes.
+    let (_, k_ins) = &steps[4];
+    assert_eq!(k_ins.op, Some(PgOp::Insert));
+    assert!(
+        k_ins.fenced.is_none() && k_ins.after.is_some(),
+        "an insert needs no old image, so a key-identity table's INSERT is a row: {k_ins:?}"
+    );
+    for (label, step) in [&steps[5], &steps[6]] {
+        let (op, why) = step.fenced.as_ref().unwrap_or_else(|| {
+            panic!(
+                "{label}: a record with no whole old row must never be \
+                                     handed out as a row to read: {step:?}"
+            )
+        });
+        assert_eq!(
+            step.op,
+            Some(*op),
+            "{label}: the fence names the record's own operation"
+        );
+        assert!(
+            !why.is_empty(),
+            "{label}: a fence without a reason leaves the operator nothing to fix (the strings \
+             themselves are `pgsrc::relation`'s tests' subject)"
+        );
+        assert!(
+            step.before.is_none() && step.after.is_none(),
+            "{label}: a fenced record hands out no image at all, which is why applying half of it \
+             is impossible: {step:?}"
+        );
+    }
 }
 
 /// One transaction read through [`Reader::next`], unwrapping the family's arm: a test of the wrap

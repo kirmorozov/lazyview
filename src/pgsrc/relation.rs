@@ -58,10 +58,9 @@
 //! touching the server. Per row the cost is one `HashMap` lookup plus the array indexes of
 //! [`ImageMap`].
 
-// Staged like `catalog`'s items: S2g's stream reader is the first caller of this file's API (its
-// rows are what `image` and `old_image` answer), and the `dead_code` lint cannot see that far
-// ahead. The tests here prove it now.
-#![allow(dead_code)]
+// Nothing here is staged for a caller that does not exist any more: the stream reader
+// (`crate::pgsrc::stream::PgReader::decoded_row`, PR S2h) asks this file's per-row question, and
+// the two items the tests alone still call say so where they are.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -92,18 +91,59 @@ mod why {
     /// relation can be read at all.
     pub(crate) const UNRECONCILED_RELATION: &str =
         "the Relation message of this relation did not reconcile with the catalog";
+    /// The tuple does not have the width the `Relation` message declared for either side of the
+    /// row, so neither image can be read: the record contradicts the description of its relation.
+    pub(crate) const UNREADABLE_IMAGE: &str =
+        "no image layout of this relation fits a tuple of the width the record carries";
 }
 
 /// The answer for the old tuple of a `U` or `D` message.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OldImage {
+pub(crate) enum OldImage<'a> {
     /// The whole old row, readable exactly like a new image of the same relation.
-    Full(ImageRead),
+    ///
+    /// Borrowed, not cloned: an `ImageRead` of a mapped layout is two `Arc<[u16]>`s, and handing
+    /// one out per row would be two atomic bumps per row on the path that decodes rows
+    /// (`PgReader::decoded_row`, whose per-row allocation count the PR body states).
+    Full(&'a ImageRead),
     /// Not the whole old row: whose ids are unknown, so the caller raises the fence-shaped
     /// `Unknown` for the table and applies nothing. A partial before-image is never handed out:
     /// it would delete and re-add view rows on a row the server never sent.
     Unknown(&'static str),
 }
+
+/// Both images of one row record, answered in one probe of the cache ([`RelationMaps::row`], which
+/// the stream reader calls once per row). `PartialEq` and not `Eq`: the column list it carries
+/// compares but is not an equivalence relation on its own (`crate::catalog::Column`'s own bound).
+#[derive(Debug, PartialEq)]
+pub(crate) struct RowRead<'a> {
+    /// The relation's catalog columns, in catalog order: the column to decode a slot with, and the
+    /// list whose order an image's slots are mapped from.
+    pub(crate) columns: &'a [crate::catalog::Column],
+    /// How to read the record's images: the `Relation` message's own column list against the
+    /// catalog, borrowed from the entry (see [`OldImage::Full`] for why it is borrowed).
+    pub(crate) read: &'a ImageRead,
+    /// The old tuple's answer, or `None` when the record is an insert and carries none by design.
+    pub(crate) old: Option<OldImage<'a>>,
+}
+
+/// What one row record of a relation the cache knows amounts to: a row to read, or a row to fence.
+/// An enum, because the caller must not be able to apply half of a record it could not read: every
+/// case that is not a whole row arrives as [`RowAnswer::Fenced`] with the reason the
+/// `CoreEvent::Unknown` quotes.
+#[derive(Debug, PartialEq)]
+pub(crate) enum RowAnswer<'a> {
+    /// A row to read, with both of its sides answered against the same cache entry.
+    Readable(RowRead<'a>),
+    /// Nothing of this record may be applied: the table is fenced with this reason, which is the
+    /// `why` of the `CoreEvent::Unknown` the caller raises.
+    Fenced(&'static str),
+}
+
+/// The answer for a width no layout of the relation has, and for a relation the `Relation` message
+/// poisoned: `'static` so [`RelationMaps::read_for`] can hand out a reference to it the way it
+/// hands out a reference to an entry's own map, with nothing cloned per row.
+const REFUSED: ImageRead = ImageRead::Refused;
 
 /// One published column, as the last `Relation` message of its relation described it. The entry
 /// is fresh while a new message describes exactly these columns in this order.
@@ -251,37 +291,100 @@ impl RelationMaps {
     /// notice a publication that grew mid-stream, and a row silently dropped here is a view that
     /// stays wrong. A tuple whose width is not the one the `Relation` message declared is refused
     /// the same way the MySQL side refuses an image no layout of its table has.
-    pub(crate) fn image(&self, rel_id: u32, width: usize) -> Result<ImageRead> {
-        let e = self.known(rel_id)?;
-        Ok(match &e.read {
-            ImageRead::Refused => ImageRead::Refused,
-            ImageRead::Mapped(m) if m.len() == width => ImageRead::Mapped(m.clone()),
-            ImageRead::Positional if width == e.width => ImageRead::Positional,
-            _ => ImageRead::Refused,
-        })
+    ///
+    /// The answer is borrowed: a mapped layout is two `Arc<[u16]>`s, and the per-row path must not
+    /// pay a refcount pair per row to ask this ([`RelationMaps::row`] is that path, and the reason
+    /// [`PgReader::decoded_row`]'s per-row allocation count is zero).
+    #[allow(dead_code)] // asked per item by the engine's feed, PR S2j; the tests here are its callers now
+    pub(crate) fn image(&self, rel_id: u32, width: usize) -> Result<&ImageRead> {
+        Ok(Self::read_for(self.known(rel_id)?, width))
     }
 
     /// The old-image rule of a `U` or a `D` message: only a whole old row is usable, everything
     /// else is fenced with a reason (see [`OldImage`]).
+    #[allow(dead_code)] // the per-row path answers it through `row`, which is the same rule once
     pub(crate) fn old_image(
         &self,
         rel_id: u32,
         old: Option<(OldTuple, Tuple<'_>)>,
-    ) -> Result<OldImage> {
+    ) -> Result<OldImage<'_>> {
+        Ok(Self::old_for(self.known(rel_id)?, old))
+    }
+
+    /// Both images of one row record, from **one** probe of the cache: the width check of the
+    /// record's tuple and the old-image rule, which [`Self::image`] and [`Self::old_image`] ask
+    /// separately and which a row must not pay three probes for. This is the per-row question
+    /// (`PgReader::decoded_row` is its only caller); anything the two answers cannot be applied
+    /// for is fenced with the reason, so the caller either reads a row or raises the fence-shaped
+    /// `Unknown` — it cannot miss a case in between.
+    pub(crate) fn row(
+        &self,
+        rel_id: u32,
+        expects_old: bool,
+        new: Option<Tuple<'_>>,
+        old: Option<(OldTuple, Tuple<'_>)>,
+    ) -> Result<RowAnswer<'_>> {
         let e = self.known(rel_id)?;
         if e.read == ImageRead::Refused {
-            return Ok(OldImage::Unknown(why::UNRECONCILED_RELATION));
+            return Ok(RowAnswer::Fenced(why::UNRECONCILED_RELATION));
+        }
+        // The record's row shape: the new tuple, or the old one for a delete. pgoutput gives both
+        // tuples of an update the same cell count, so one width answers for the record.
+        let width = match new.or_else(|| old.map(|(_, t)| t)) {
+            Some(t) => t.len(),
+            // Unreachable through `crate::pgoutput::parse`, which will not produce a row message
+            // with no tuple in it; fenced rather than panicked because a decoder that did is a
+            // reason to stop applying rows, not to stop the process.
+            None => return Ok(RowAnswer::Fenced(why::UNREADABLE_IMAGE)),
+        };
+        if Self::read_for(e, width) == &ImageRead::Refused {
+            return Ok(RowAnswer::Fenced(why::UNREADABLE_IMAGE));
+        }
+        // A row whose old image is not a whole row is not applied at all: an insert of a row the
+        // server updated would leave every view holding both versions of it. The reasons are
+        // `old_for`'s, which is the same rule the standalone `old_image` answers with.
+        let old = if expects_old {
+            match Self::old_for(e, old) {
+                OldImage::Full(read) => Some(OldImage::Full(read)),
+                OldImage::Unknown(reason) => return Ok(RowAnswer::Fenced(reason)),
+            }
+        } else {
+            None
+        };
+        Ok(RowAnswer::Readable(RowRead {
+            columns: &e.info.columns,
+            read: Self::read_for(e, width),
+            old,
+        }))
+    }
+
+    /// The layout of a `width`-cell tuple of `e`: the entry's own map when the width is the one it
+    /// was built for, and the refusal the caller fences when it is not.
+    fn read_for(e: &Entry, width: usize) -> &ImageRead {
+        match &e.read {
+            ImageRead::Refused => &REFUSED,
+            ImageRead::Mapped(m) if m.len() == width => &e.read,
+            ImageRead::Positional if width == e.width => &e.read,
+            _ => &REFUSED,
+        }
+    }
+
+    /// The old-image rule of `e`, against an entry the caller already has (see [`Self::row`] for
+    /// why the two rules are one function each rather than one function that probes twice).
+    fn old_for<'a>(e: &'a Entry, old: Option<(OldTuple, Tuple<'_>)>) -> OldImage<'a> {
+        if e.read == ImageRead::Refused {
+            return OldImage::Unknown(why::UNRECONCILED_RELATION);
         }
         let Some((kind, tuple)) = old else {
-            return Ok(OldImage::Unknown(why::NO_OLD_IMAGE));
+            return OldImage::Unknown(why::NO_OLD_IMAGE);
         };
         if kind != OldTuple::Full {
-            return Ok(OldImage::Unknown(why::KEY_ONLY_OLD_IMAGE));
+            return OldImage::Unknown(why::KEY_ONLY_OLD_IMAGE);
         }
-        Ok(match self.image(rel_id, tuple.len())? {
+        match Self::read_for(e, tuple.len()) {
             ImageRead::Refused => OldImage::Unknown(why::SHORT_OLD_IMAGE),
             read => OldImage::Full(read),
-        })
+        }
     }
 
     /// The catalog metadata of a relation the stream has described.
