@@ -409,6 +409,34 @@ pub(super) async fn beat_until_stop<D: LockBeat, F: WriteFence>(
     }
 }
 
+/// Refuses a PostgreSQL source at the MySQL family's fence: the guard that makes [`Engine::fence`]
+/// a real refusal, compiled into every profile, not a `debug_assert` a release build drops.
+///
+/// [`Engine::fence`] is the MySQL family's fence — the GTID wait, the consistent-snapshot position,
+/// the commit-order row, and the `LAZYVIEW_VISIBILITY_DELAY_MS` timing fallback. None is an answer a
+/// PostgreSQL server gives or a PostgreSQL source may use: that family's fence is its own server's
+/// snapshot ([`crate::pgsrc::fence`], run by the flush at the slot's boundary), and a configured
+/// visibility delay is not a fence at all — it is the MySQL-family fallback for a server that could
+/// not answer exactly, and a PostgreSQL server answers exactly (issue #57). So a PostgreSQL source
+/// that reaches this function is a misrouting, and the honest answer is an error that names the cause.
+///
+/// S2g keeps it unreachable until S5d-2 lets an engine hold a PostgreSQL reader. The `debug_assert`
+/// this replaced caught the misrouting only in debug runs (the tests are debug); in a release build it
+/// compiled out, and the timing fallback below would have answered for a source it can say nothing
+/// about — a silent degradation the owner rule forbids. Returning `Err` before any MySQL-family work
+/// touches the source holds in every profile, and it runs once per flush, not per event, so its cost
+/// is nothing on the event path.
+fn refuse_postgres_at_fence(source_family: crate::dialect::Family) -> Result<()> {
+    if source_family == crate::dialect::Family::Postgres {
+        return Err(anyhow!(
+            "a PostgreSQL source reached the MySQL-family fence: the xid fence \
+             (`src/pgsrc/fence.rs`) is this family's only answer, and a configured visibility \
+             delay is not one (issue #57, PR S3a)"
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Another replica uses our server id. A random LAZYVIEW_SERVER_ID is re-rolled (`true`:
     /// reconnect right away); a configured one can only be reported (`false`: keep retrying).
@@ -593,8 +621,9 @@ impl Engine {
             || self.commit_fence == Some(true)
     }
 
-    /// `false`: the last transaction read is not visible yet (a wait timed out), so nothing
-    /// may be read from the sources now.
+    /// `Ok(false)`: the last transaction read is not visible yet (a wait timed out), so nothing
+    /// may be read from the sources now. `Err`: the source is not one this function can fence at
+    /// all — see [`refuse_postgres_at_fence`], the PostgreSQL guard at its entry.
     ///
     /// The mechanisms are the flavor's (`mysql::gtid_wait`, `maria::snapshot_position`,
     /// `mysql::commit_order`); the engine keeps only the caches (`snapshot_fence`,
@@ -602,7 +631,17 @@ impl Engine {
     /// the `LAZYVIEW_VISIBILITY_DELAY_MS` fallback. Which mechanism is a fence at all is the
     /// flavor's answer too: `snapshot_watermark` says whether waiting on the consistent-snapshot
     /// position proves anything (`Flavor::snapshot_position_is_watermark`).
-    pub(super) async fn fence(&mut self) -> bool {
+    pub(super) async fn fence(&mut self) -> Result<bool> {
+        // Issue #57, PR S3a's one line for the PostgreSQL family: this function is the MySQL
+        // family's fence — the GTID wait, the consistent-snapshot position, the commit-order row,
+        // the `LAZYVIEW_VISIBILITY_DELAY_MS` timing fallback. None of them is an answer a
+        // PostgreSQL server gives or a PostgreSQL source may use, so a PostgreSQL source is refused
+        // here, by name, before any of the MySQL mechanisms runs. The guard is a real `Err`, not the
+        // `debug_assert_ne!` it replaces: a release build compiled that assert out, and a misrouted
+        // source would have taken the timing fallback below as if it were a fence — the silent
+        // degradation the owner rule forbids. A PostgreSQL source's fence is its own server's
+        // snapshot (`crate::pgsrc::fence`, run by the flush at the slot's boundary), never a wait.
+        refuse_postgres_at_fence(self.cfg.source_family)?;
         // Read endpoint (PR G §3.1): the one wait of the flush is the executed **set** at the
         // operator's bound, on the read connection (visibility is a server property: one wait
         // covers every read of the flush, the supervised pool included — it shares the
@@ -616,15 +655,15 @@ impl Engine {
                 self.executed_gtid_text().as_deref(),
                 self.last_gtid.as_deref(),
             );
-            let Some(g) = t else { return true };
+            let Some(g) = t else { return Ok(true) };
             match self.read_wait_on(&g).await {
-                Ok(()) => return true,
+                Ok(()) => return Ok(true),
                 Err(e) => {
                     if binlog::is_transient(&e) {
                         self.heal_src().await;
                     }
                     warn!("read endpoint not caught up: {e:#}");
-                    return false;
+                    return Ok(false);
                 }
             }
         }
@@ -640,17 +679,17 @@ impl Engine {
                 self.metrics.beat();
                 match r {
                     // 0: executed; 1: timed out.
-                    Ok(Some(Some(0))) => return true,
+                    Ok(Some(Some(0))) => return Ok(true),
                     Ok(Some(Some(_))) => {
                         warn!("transaction not visible after 5 s (WAIT_FOR_EXECUTED_GTID_SET timed out); retrying");
-                        return false;
+                        return Ok(false);
                     }
                     Ok(_) => debug!("gtid fence returned NULL"),
                     Err(e) => {
                         debug!("gtid fence unavailable: {e}");
                         if binlog::is_transient(&e) {
                             self.heal_src().await;
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
@@ -673,11 +712,11 @@ impl Engine {
                     Ok(Some(p)) => {
                         self.snapshot_fence = Some(true);
                         if p >= self.boundary.to_position() {
-                            return true;
+                            return Ok(true);
                         }
                         if Instant::now() >= deadline {
                             warn!("transaction not visible after 5 s (consistent snapshot behind the binlog position read); retrying");
-                            return false;
+                            return Ok(false);
                         }
                         self.metrics.beat();
                         tokio::time::sleep(pause).await;
@@ -692,7 +731,7 @@ impl Engine {
                         debug!("snapshot fence unavailable: {e:#}");
                         if binlog::is_transient(&e) {
                             self.heal_src().await;
-                            return false;
+                            return Ok(false);
                         }
                         break;
                     }
@@ -746,7 +785,7 @@ impl Engine {
                         if let Some(w) = report.fence_warn {
                             self.warn_fence(w);
                         }
-                        return true;
+                        return Ok(true);
                     }
                     Ok(mysql::CommitStep::RuledOut) => {
                         self.keep_fence_state(state);
@@ -759,7 +798,7 @@ impl Engine {
                         if binlog::is_transient(&e) {
                             self.heal_src().await;
                         }
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
@@ -767,7 +806,7 @@ impl Engine {
         if !self.cfg.visibility_delay.is_zero() {
             tokio::time::sleep(self.cfg.visibility_delay).await;
         }
-        true
+        Ok(true)
     }
 
     /// The binlog position up to which every transaction is visible, from a consistent
@@ -1588,5 +1627,45 @@ pub(super) mod lock_task_tests {
         tx.send_replace(LeaderState::Fenced("epoch 3, ours 2".to_string()));
         let e = gate.check("items").unwrap_err().to_string();
         assert!(e.contains("epoch 3, ours 2"), "{e}");
+    }
+}
+
+/// Pins the PostgreSQL guard of [`Engine::fence`] as a real refusal, compiled into every profile —
+/// the behavior the `debug_assert_ne!` it replaced could not hold in a release build (owner: never
+/// degrade silently, the misrouting must not be answered by the MySQL-family timing fallback).
+#[cfg(test)]
+mod fence_guard_tests {
+    use super::*;
+
+    /// A PostgreSQL source reaching the MySQL family's fence is refused with an error that names
+    /// the cause: the xid fence is this family's only answer, and a visibility delay is not one.
+    /// This asserts the `Err` in a normal (debug) lib test and holds in release too — the guard is
+    /// a plain `if ... return Err`, not a `debug_assert`; it fails on the `debug_assert_ne!`-only
+    /// version, which returned `bool` and, in a release build, let the fallback answer instead.
+    #[test]
+    fn a_postgres_source_is_refused_at_the_mysql_fence_by_name() {
+        let e = refuse_postgres_at_fence(crate::dialect::Family::Postgres).expect_err(
+            "a PostgreSQL source reaching the MySQL-family fence is a refusal, not a wait",
+        );
+        let msg = e.to_string();
+        assert!(
+            msg.contains("MySQL-family fence"),
+            "the refusal must say which fence was reached: {msg}"
+        );
+        assert!(
+            msg.contains("src/pgsrc/fence.rs"),
+            "the refusal must name the PostgreSQL source's own fence: {msg}"
+        );
+        assert!(
+            msg.contains("visibility delay is not one"),
+            "the refusal must reject a configured visibility delay as a fence: {msg}"
+        );
+    }
+
+    /// The MySQL family is the fence's own family: the guard answers `Ok` and `fence` proceeds to
+    /// the flavor's mechanisms (the GTID wait, the snapshot wait, the commit-order row) as before.
+    #[test]
+    fn the_mysql_family_is_the_mysql_fence_own_family() {
+        assert!(refuse_postgres_at_fence(crate::dialect::Family::Mysql).is_ok());
     }
 }

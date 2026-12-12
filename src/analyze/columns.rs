@@ -145,17 +145,21 @@ fn value_kind(e: &Expr, t: &TableInfo) -> ValueKind {
             // The name groups are the dialect's answer; what a group means for a column's type
             // is this module's (`ValueKind`), and the order of the groups below is its rule.
             match function_name(f).as_str() {
-                n if crate::dialect::mysql::STR_FUNCTIONS.contains(&n) => Str,
-                n if crate::dialect::mysql::NUMERIC_FUNCTIONS.contains(&n) => a
+                n if crate::dialect::str_functions(PLAN_FAMILY).contains(&n) => Str,
+                n if crate::dialect::numeric_functions(PLAN_FAMILY).contains(&n) => a
                     .first()
                     .map(|x| numeric(value_kind(x, t)))
                     .unwrap_or(Unknown),
-                n if crate::dialect::mysql::NUM_FUNCTIONS.contains(&n) => Num,
-                n if crate::dialect::mysql::COMMON_KIND_FUNCTIONS.contains(&n) => common(kinds(&a)),
-                n if crate::dialect::mysql::CONDITIONAL_FUNCTIONS.contains(&n) && a.len() == 3 => {
+                n if crate::dialect::num_functions(PLAN_FAMILY).contains(&n) => Num,
+                n if crate::dialect::common_kind_functions(PLAN_FAMILY).contains(&n) => {
+                    common(kinds(&a))
+                }
+                n if crate::dialect::conditional_functions(PLAN_FAMILY).contains(&n)
+                    && a.len() == 3 =>
+                {
                     common(kinds(&a[1..]))
                 }
-                n if crate::dialect::mysql::DATE_FUNCTIONS.contains(&n) => Date,
+                n if crate::dialect::date_functions(PLAN_FAMILY).contains(&n) => Date,
                 _ => Unknown,
             }
         }

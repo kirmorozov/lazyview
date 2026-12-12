@@ -97,6 +97,241 @@ pub(crate) fn fold_name(name: String, quoted: bool) -> String {
     }
 }
 
+// The function vocabularies of this family (PR S4c), the counterpart of the MySQL lists in
+// [`super::mysql`]: what the analyzer asks the dialect about a built-in call. The names are stored
+// upper-case because `crate::analyzer::ast::function_name` upper-cases the AST name before the
+// lookup, exactly as the MySQL lists do. The groupings are the same ones `ValueKind` (the
+// analyzer's own type) reads, so the plan-time reasoning is shared and only the membership is the
+// family's; `crate::dialect` dispatches on [`super::Family`] and the analyzer never names a family.
+//
+// The rule these lists must never break is the MySQL one: a group only says what is SAFE to assume
+// about a column the analyzer has already accepted. Under-listing is conservative (the analyzer
+// treats the value as one of unknown kind and keeps the LEFT JOIN's NULL-extended rows); over-listing
+// is a wrong plan. Every entry below is a real `pg_catalog` built-in the live legs of
+// `crate::pgsrc::fn_vocab` check against the server (volatility, strictness, return type), so a name
+// that is not what this table claims reads red there, not silently in a plan.
+//
+// No plan can ask this family's question yet: the analyzer's entry points are reachable for the
+// MySQL family only until PR S5d-2 lifts the config's `postgres://` refusal and the plan carries its
+// own [`super::Family`] instead of `crate::analyze::vocab::PLAN_FAMILY`. So each table below carries
+// an item-level `allow(dead_code)` naming the row that wires it and the production reader that will
+// ask it — the rule `src/pgsrc/preflight.rs` states: item-level, naming the row, never a module-wide
+// one that would hide a table nobody wired.
+
+/// Builtins whose value can differ between two evaluations of the same row, so a view ordered or
+/// keyed on one is not reproducible: the times, `random`, a sequence's `nextval`, the `uuid_generate_v*`
+/// family. The sound invariant is "never `immutable`": a function whose value is fixed by its
+/// arguments is safe to fold into a plan, so listing one here would be a wrong refusal — while both
+/// VOLATILE (`random`, `nextval`, `clock_timestamp`: can change even within a statement) and STABLE
+/// (`now`, `current_timestamp`: fixed within a transaction but new every statement) are non-foldable
+/// across a refresh. The live leg asserts each `pg_catalog` member it can find is `provolatile != 'i'`
+/// and that at least one is volatile. (`current_timestamp` and its SQL-standard kin are listed for the
+/// parser's sake; where they are not `pg_proc` rows the leg skips them, and the plan reads them
+/// through `now`.)
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s nondeterminism refusal (a
+                    // view keyed or ordered on such a call is not reproducible); today its only
+                    // readers are the PostgreSQL arm of `crate::dialect::nondeterministic`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const NONDETERMINISTIC: &[&str] = &[
+    "NOW",
+    "CLOCK_TIMESTAMP",
+    "STATEMENT_TIMESTAMP",
+    "TRANSACTION_TIMESTAMP",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "RANDOM",
+    "SETSEED",
+    "NEXTVAL",
+    "CURRVAL",
+    "LASTVAL",
+    "GEN_RANDOM_UUID",
+    "UUID_GENERATE_V1",
+    "UUID_GENERATE_V1MC",
+    "UUID_GENERATE_V3",
+    "UUID_GENERATE_V4",
+    "UUID_GENERATE_V5",
+    "TXID_CURRENT",
+    "TXID_CURRENT_IF_SET",
+    "PG_SLEEP",
+    "PG_SLEEP_FOR",
+    "PG_SLEEP_UNTIL",
+];
+
+/// Builtins that are NULL whenever one of their arguments is NULL (this server marks EVERY overload
+/// `proisstrict`). Any function not listed is taken as able to return a value for NULL arguments, so
+/// an expression over the NULL side of a LEFT JOIN keeps its guard and the join keeps its
+/// NULL-extended rows — the safe direction, and the reason a family that has fewer strict builtins
+/// lists fewer. The list is this family's own, not MySQL's: `CONCAT`/`CONCAT_WS` are absent because
+/// this server folds a NULL argument away rather than NULL the whole value (where MySQL's `CONCAT`
+/// NULLs), `GREATEST`/`LEAST`/`COALESCE`/`NULLIF` because each answers from its non-NULL arguments,
+/// and `QUOTE_NULLABLE` (and the all-defaulted `MAKE_*` builders) because they are built to accept a
+/// NULL argument rather than NULL out. "Every overload" is the rule the live leg checks (`bool_and`):
+/// the analyzer decides by NAME, so one non-strict overload would make the name's assumption wrong.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s NULL-strictness question,
+                    // the one that keeps a LEFT JOIN's NULL-extended rows; today its only readers
+                    // are the PostgreSQL arm of `crate::dialect::null_strict`, this module's tests
+                    // and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const NULL_STRICT: &[&str] = &[
+    // arithmetic
+    "ABS",
+    "CEIL",
+    "CEILING",
+    "FLOOR",
+    "ROUND",
+    "TRUNC",
+    "MOD",
+    "POWER",
+    "SQRT",
+    "EXP",
+    "LN",
+    "LOG",
+    "DEGREES",
+    "RADIANS",
+    "SIN",
+    "COS",
+    "TAN",
+    "ASIN",
+    "ACOS",
+    "ATAN",
+    "ATAN2",
+    "COT",
+    // strings
+    "UPPER",
+    "LOWER",
+    "INITCAP",
+    "LEFT",
+    "RIGHT",
+    "SUBSTRING",
+    "TRANSLATE",
+    "LTRIM",
+    "RTRIM",
+    "BTRIM",
+    "LPAD",
+    "RPAD",
+    "REPEAT",
+    "REVERSE",
+    "REPLACE",
+    "SPLIT_PART",
+    "STRPOS",
+    "ASCII",
+    "MD5",
+    "ENCODE",
+    "DECODE",
+    "TO_HEX",
+    "OVERLAY",
+    "QUOTE_IDENT",
+    "QUOTE_LITERAL",
+    "TO_CHAR",
+    // date and time (every overload strict; the all-defaulted MAKE_* builders are excluded above)
+    "DATE_TRUNC",
+    "AGE",
+    "JUSTIFY_DAYS",
+    "JUSTIFY_HOURS",
+    "JUSTIFY_INTERVAL",
+];
+
+/// The builtins whose value is text whatever their arguments are, including this family's ordered
+/// string aggregate (`string_agg`, MySQL's is `GROUP_CONCAT`) and `to_char`. The `->>` operator is
+/// text too, but it is a binary operator, not a call, so its kind is the operator path's answer.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of `crate::dialect::str_functions`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const STR_FUNCTIONS: &[&str] = &[
+    "STRING_AGG",
+    "TO_CHAR",
+    "LOWER",
+    "UPPER",
+    "INITCAP",
+    "LEFT",
+    "RIGHT",
+    "SUBSTRING",
+    "SUBSTR",
+    "BTRIM",
+    "LTRIM",
+    "RTRIM",
+    "TRIM",
+    "REPLACE",
+    "TRANSLATE",
+    "LPAD",
+    "RPAD",
+    "REPEAT",
+    "REVERSE",
+    "SPLIT_PART",
+    "MD5",
+    "ENCODE",
+    "TO_HEX",
+    "QUOTE_IDENT",
+    "QUOTE_LITERAL",
+    "QUOTE_NULLABLE",
+];
+
+/// The builtins whose value is numeric: the kind of the first argument, kept numeric.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of `crate::dialect::numeric_functions`,
+                    // this module's tests and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const NUMERIC_FUNCTIONS: &[&str] =
+    &["ABS", "ROUND", "TRUNC", "FLOOR", "CEIL", "CEILING"];
+
+/// The builtins whose value has the kind common to all their arguments. (`NULLIF` is here for the
+/// kind of its first argument; its JSON rule is the first-arg answer below.)
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of
+                    // `crate::dialect::common_kind_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const COMMON_KIND_FUNCTIONS: &[&str] = &["COALESCE", "GREATEST", "LEAST", "NULLIF"];
+
+/// Functions returning a `jsonb` value (the `jsonb_*` family the plan reasons over, the counterpart
+/// of MySQL's `JSON_PRODUCING`). The `->` operator is `jsonb` too — its JSON rule is in
+/// `crate::analyze::expr::json_computed`, which reads it as this family's server does: `->` is
+/// `jsonb`, `->>` is text.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr::json_computed`; today its only
+                    // readers are the PostgreSQL arm of `crate::dialect::json_producing`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const JSON_PRODUCING: &[&str] = &[
+    "JSONB_BUILD_OBJECT",
+    "JSONB_BUILD_ARRAY",
+    "JSONB_SET",
+    "JSONB_SET_LAX",
+    "JSONB_INSERT",
+    "JSONB_REPLACE",
+    "JSONB_REMOVE",
+    "JSONB_MERGE_PATCH",
+    "JSONB_MERGE_PRESERVE",
+    "JSONB_STRIP_NULLS",
+    "JSONB_AGG",
+    "JSONB_OBJECT",
+    "JSONB_PRETTY",
+    "TO_JSONB",
+    "JSONB",
+];
+
+/// The functions whose value is `jsonb` when all their arguments are (`COALESCE` of two `jsonb`s is
+/// `jsonb`). `IFNULL` is MySQL's; this family has `COALESCE` and the choice is the `CASE` arm.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s all-argument JSON question;
+                    // today its only readers are the PostgreSQL arm of
+                    // `crate::dialect::json_all_arg_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const JSON_ALL_ARG_FUNCTIONS: &[&str] = &["COALESCE"];
+
+/// The functions whose value is `jsonb` when their first argument is (`NULLIF`: its value is the
+/// first argument, so it is `jsonb` exactly when that one is).
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s first-argument JSON
+                    // question; today its only readers are the PostgreSQL arm of
+                    // `crate::dialect::json_first_arg_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const JSON_FIRST_ARG_FUNCTIONS: &[&str] = &["NULLIF"];
+
 // ---------------------------------------------------------------------------
 // The source build read: the plan's SELECT, every column as its own text
 // ---------------------------------------------------------------------------
@@ -667,6 +902,173 @@ mod tests {
             "SELECT id FROM items NATURAL JOIN LATERAL (SELECT 1) AS links"
         )
         .is_ok());
+    }
+
+    /// The nondeterministic list names exactly the constructs #57's S4c calls out — the times,
+    /// `random`, a sequence's `nextval`, the `uuid_generate_v*` family — and the dialect hands the
+    /// PostgreSQL set to a PostgreSQL plan and the MySQL set to a MySQL plan (they are not the same
+    /// set: `RAND` is MySQL's spelling, `RANDOM` this family's).
+    #[test]
+    fn the_nondeterministic_list_is_the_volatile_set() {
+        for name in [
+            "NOW",
+            "CURRENT_TIMESTAMP",
+            "RANDOM",
+            "NEXTVAL",
+            "UUID_GENERATE_V1",
+            "UUID_GENERATE_V4",
+        ] {
+            assert!(
+                NONDETERMINISTIC.contains(&name),
+                "the S4c spec names {name} as nondeterministic on this family"
+            );
+        }
+        // The dialect answers each family from its own list, and the two lists differ.
+        assert_eq!(
+            crate::dialect::nondeterministic(Family::Postgres),
+            NONDETERMINISTIC
+        );
+        assert_eq!(
+            crate::dialect::nondeterministic(Family::Mysql),
+            super::super::mysql::NONDETERMINISTIC
+        );
+        assert!(
+            NONDETERMINISTIC.contains(&"RANDOM")
+                && !super::super::mysql::NONDETERMINISTIC.contains(&"RANDOM")
+        );
+        assert!(
+            super::super::mysql::NONDETERMINISTIC.contains(&"RAND")
+                && !NONDETERMINISTIC.contains(&"RAND")
+        );
+    }
+
+    /// NULL strictness is the family's own answer, not MySQL's: every name here is one this server
+    /// answers `NULL` for on a `NULL` argument, and the ones it folds a `NULL` away from (`CONCAT`,
+    /// `GREATEST`, `LEAST`, `COALESCE`, `NULLIF`) are absent even though MySQL's list keeps `CONCAT`.
+    #[test]
+    fn null_strict_follows_the_family() {
+        for name in ["ABS", "UPPER", "TO_CHAR", "DATE_TRUNC", "REPLACE", "MD5"] {
+            assert!(
+                NULL_STRICT.contains(&name),
+                "{name} is strict on this server"
+            );
+        }
+        // The family difference: `concat()` and the choice/aggregate builtins fold a NULL argument
+        // away, so they must never be listed as strict here (that would drop a LEFT JOIN's rows).
+        for name in [
+            "CONCAT",
+            "CONCAT_WS",
+            "GREATEST",
+            "LEAST",
+            "COALESCE",
+            "NULLIF",
+        ] {
+            assert!(
+                !NULL_STRICT.contains(&name),
+                "{name} is not NULL-strict on this family"
+            );
+        }
+        // MySQL's CONCAT *is* strict — the lists are genuinely per-family, and the dialect hands each
+        // family its own.
+        assert!(super::super::mysql::NULL_STRICT.contains(&"CONCAT"));
+        assert_eq!(crate::dialect::null_strict(Family::Postgres), NULL_STRICT);
+        assert_eq!(
+            crate::dialect::null_strict(Family::Mysql),
+            super::super::mysql::NULL_STRICT
+        );
+    }
+
+    /// The function→kind table names this family's functions: the ordered string aggregate and
+    /// `to_char` are text, the `jsonb_*` family is the JSON-producing set, the choice builtins carry
+    /// the common kind.
+    #[test]
+    fn the_kind_table_names_the_family_functions() {
+        assert!(STR_FUNCTIONS.contains(&"STRING_AGG") && STR_FUNCTIONS.contains(&"TO_CHAR"));
+        assert!(
+            JSON_PRODUCING.contains(&"JSONB_BUILD_OBJECT")
+                && JSON_PRODUCING.contains(&"JSONB_SET")
+                && JSON_PRODUCING.contains(&"TO_JSONB")
+        );
+        // The MySQL JSON family is not this family's: `json_extract` is not a `jsonb` producer here.
+        assert!(!JSON_PRODUCING.contains(&"JSON_EXTRACT"));
+        assert!(
+            COMMON_KIND_FUNCTIONS.contains(&"COALESCE")
+                && COMMON_KIND_FUNCTIONS.contains(&"GREATEST")
+                && COMMON_KIND_FUNCTIONS.contains(&"NULLIF")
+        );
+        assert_eq!(
+            crate::dialect::str_functions(Family::Postgres),
+            STR_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::json_producing(Family::Postgres),
+            JSON_PRODUCING
+        );
+        assert_eq!(
+            crate::dialect::common_kind_functions(Family::Postgres),
+            COMMON_KIND_FUNCTIONS
+        );
+    }
+
+    /// The JSON-choice rules this family has: a `COALESCE` of `jsonb`s is `jsonb` (all-arg), a
+    /// `NULLIF`'s value follows its first argument (first-arg); there is no `IF` call so the tail-arg
+    /// set is empty (a choice is a `CASE`, the analyzer's own arm).
+    #[test]
+    fn the_json_choice_rules_are_the_family_own() {
+        assert_eq!(
+            crate::dialect::json_all_arg_functions(Family::Postgres),
+            JSON_ALL_ARG_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::json_first_arg_functions(Family::Postgres),
+            JSON_FIRST_ARG_FUNCTIONS
+        );
+        assert!(JSON_ALL_ARG_FUNCTIONS.contains(&"COALESCE"));
+        assert!(JSON_FIRST_ARG_FUNCTIONS.contains(&"NULLIF"));
+        // No `IF` on this family: the tail-argument set is empty (MySQL's is not).
+        assert!(crate::dialect::json_tail_arg_functions(Family::Postgres).is_empty());
+        assert!(!crate::dialect::json_tail_arg_functions(Family::Mysql).is_empty());
+    }
+
+    /// Every vocabulary the analyzer asks the dialect about answers per family: the MySQL arm is the
+    /// answer it had before S4c verbatim (no MySQL plan shifts), and this family's empty answers are
+    /// the ones this server has no built-in for (`sign`, `if`, `date`), which is the safe answer.
+    #[test]
+    fn every_vocabulary_answers_per_family() {
+        // The MySQL arm is byte-identical to the family's own list (a shifted plan is a guard finding).
+        assert_eq!(
+            crate::dialect::numeric_functions(Family::Mysql),
+            super::super::mysql::NUMERIC_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::num_functions(Family::Mysql),
+            super::super::mysql::NUM_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::conditional_functions(Family::Mysql),
+            super::super::mysql::CONDITIONAL_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::date_functions(Family::Mysql),
+            super::super::mysql::DATE_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::json_all_arg_functions(Family::Mysql),
+            super::super::mysql::JSON_ALL_ARG_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::json_first_arg_functions(Family::Mysql),
+            super::super::mysql::JSON_FIRST_ARG_FUNCTIONS
+        );
+        // The PostgreSQL arms: real lists where the family has the built-ins, empty where it does not.
+        assert_eq!(
+            crate::dialect::numeric_functions(Family::Postgres),
+            NUMERIC_FUNCTIONS
+        );
+        assert!(NUMERIC_FUNCTIONS.contains(&"ROUND") && NUMERIC_FUNCTIONS.contains(&"TRUNC"));
+        assert!(crate::dialect::num_functions(Family::Postgres).is_empty());
+        assert!(crate::dialect::conditional_functions(Family::Postgres).is_empty());
+        assert!(crate::dialect::date_functions(Family::Postgres).is_empty());
     }
 
     // The build read (the SQL S3b's PostgreSQL build read runs): what the SELECT looks like.

@@ -1,0 +1,273 @@
+//! The live proof of the PostgreSQL function vocabulary (PR S4c). `src/dialect/postgres.rs` owns
+//! the lists — which built-ins are nondeterministic, which are NULL-strict, which return text, which
+//! return `jsonb`, and the arrow rule (`->` is `jsonb`, `->>` is text) — and every entry is a claim
+//! about what a real PostgreSQL server does. `dialect/postgres.rs` is a copy-set file and may not
+//! reach `crate::livetest`, so the legs that check those claims against the server live here, in the
+//! `pgsrc` host tests (the same reason the `pg_catalog` reads of `crate::pgsrc::catalog` prove
+//! themselves in `catalog`'s own `mod live`).
+//!
+//! Each leg reads `pg_catalog` (qualified: `pg_catalog.pg_proc`, `pg_catalog.pg_type`,
+//! `pg_catalog.pg_operator`, `pg_catalog.pg_namespace`) with the `try_get`/`Option<String>` shape
+//! `crate::livetest::Db::rows` gives (a wrong column type is an error line, never a panic), and
+//! asserts what the table claims about the built-ins it can find on this server. A member that is
+//! not a `pg_catalog` built-in (an extension function such as `uuid_generate_v4`, or a SQL-standard
+//! niladic keyword the parser folds elsewhere) is not in `pg_proc` and is skipped: the leg asserts
+//! the ones that ARE there, so a name the table mis-classifies reads red here, not silently in a
+//! plan. Gated on the servers the CI `integration-pgsrc` job starts (pg17/pg18/pg19); `LAZYVIEW_TEST_REQUIRE_PG=1`
+//! turns a missing server into a failure (`crate::livetest`).
+
+use crate::dialect::postgres::{JSON_PRODUCING, NONDETERMINISTIC, NULL_STRICT, STR_FUNCTIONS};
+use crate::livetest::{servers, Db};
+
+/// The `IN (…)` list of the lower-cased names, each a `pg_catalog` identifier of `[a-z_]` only.
+fn quoted(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| format!("'{}'", n.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Every `pg_catalog` built-in among `NONDETERMINISTIC` carries `provolatile = 'v'` (a volatile
+/// function is exactly what lazyview refuses to key or order a view on), and the ones the S4c spec
+/// names are found on the server (so the leg is a real proof, not a scan of an empty result).
+#[tokio::test]
+async fn nondeterministic_names_are_volatile_on_the_server() {
+    let Some(servers) =
+        servers("pgsrc::fn_vocab::nondeterministic_names_are_volatile_on_the_server")
+    else {
+        return;
+    };
+    for server in &servers {
+        let db = Db::new(server, "fnv_nondet").await.unwrap();
+        let sql = format!(
+            "SELECT p.proname::text, p.provolatile::text \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'pg_catalog' AND p.proname IN ({})",
+            quoted(NONDETERMINISTIC)
+        );
+        let rows = db.rows(&sql).await.unwrap();
+        db.cleanup().await;
+        assert!(
+            !rows.is_empty(),
+            "{}: no nondeterministic built-in found",
+            server.flavor
+        );
+        let mut found = Vec::new();
+        let mut volatile = false;
+        for r in &rows {
+            let name = r[0].as_deref().unwrap_or_default().to_string();
+            let vol = r[1].as_deref().unwrap_or_default().to_string();
+            found.push(name.clone());
+            // Never `immutable`: an immutable built-in's value is fixed by its arguments, so a plan
+            // could fold it and a view keyed on it WOULD be reproducible — listing one here is a
+            // wrong refusal. The set is VOLATILE (random, nextval, the times that change even within
+            // a statement) plus STABLE (now, current_timestamp: fixed within a transaction but new
+            // every statement) — both are non-foldable across a refresh, which is the analyzer's
+            // question. `provolatile` is a `"char"`, so it reads back as the one letter here.
+            assert_ne!(
+                vol, "i",
+                "{}: {name} is listed nondeterministic but is immutable (provolatile='i')",
+                server.flavor
+            );
+            volatile |= vol == "v";
+        }
+        // The proof must not be vacuous on stability: at least one listed member is truly volatile.
+        assert!(
+            volatile,
+            "{}: no nondeterministic built-in was volatile (all stable: the leg checked nothing)",
+            server.flavor
+        );
+        for core in ["now", "random", "nextval"] {
+            assert!(
+                found.iter().any(|f| f == core),
+                "{}: the S4c core {core} is not a pg_catalog built-in the leg could check",
+                server.flavor
+            );
+        }
+    }
+}
+
+/// Every `pg_catalog` built-in among `NULL_STRICT` is `proisstrict` on EVERY overload (`bool_and`:
+/// the analyzer decides by NAME, so a single non-strict overload would make the name's null-strict
+/// assumption wrong), and the built-ins the table deliberately leaves out — `concat`, `concat_ws`,
+/// which this server folds a `NULL` argument away from rather than `NULL`ing — are NOT strictly so.
+/// That negative half is the family difference the table encodes (MySQL's `CONCAT` is strict): proving
+/// it on the server is what makes the smaller PostgreSQL list trustworthy. `proisstrict` is a
+/// `boolean`, so it reads back as `true`/`false` (unlike `provolatile`'s one-byte `"char"`).
+#[tokio::test]
+async fn null_strict_names_are_strict_on_the_server() {
+    let Some(servers) = servers("pgsrc::fn_vocab::null_strict_names_are_strict_on_the_server")
+    else {
+        return;
+    };
+    for server in &servers {
+        let db = Db::new(server, "fnv_strict").await.unwrap();
+        let sql = format!(
+            "SELECT p.proname::text, bool_and(p.proisstrict)::text \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'pg_catalog' AND p.proname IN ({}) \
+             GROUP BY p.proname",
+            quoted(NULL_STRICT)
+        );
+        let rows = db.rows(&sql).await.unwrap();
+        // The negative half before teardown, on the same connection.
+        let nonstrict_sql = "SELECT p.proname::text, bool_and(p.proisstrict)::text \
+                             FROM pg_catalog.pg_proc p \
+                             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                             WHERE n.nspname = 'pg_catalog' \
+                               AND p.proname IN ('concat','concat_ws') \
+                             GROUP BY p.proname";
+        let nonstrict = db.rows(nonstrict_sql).await.unwrap();
+        db.cleanup().await;
+
+        let mut found = std::collections::HashSet::new();
+        for r in &rows {
+            let name = r[0].as_deref().unwrap_or_default().to_string();
+            let strict = r[1].as_deref().unwrap_or_default().to_string();
+            found.insert(name.clone());
+            assert_eq!(
+                strict, "true",
+                "{}: {name} is listed NULL_STRICT but not every overload is proisstrict",
+                server.flavor
+            );
+        }
+        // The S4c spec's arithmetic/string core must be present so the loop above is not vacuous.
+        for core in [
+            "abs", "upper", "lower", "replace", "md5", "floor", "to_char",
+        ] {
+            assert!(
+                found.contains(core),
+                "{}: {core} is not a pg_catalog built-in the leg could check",
+                server.flavor
+            );
+        }
+        // concat / concat_ws exist and are NOT strictly null-propagating — the family difference the
+        // table encodes (MySQL's CONCAT is). A function with a non-strict overload fails `bool_and`.
+        let mut saw = 0;
+        for r in &nonstrict {
+            let name = r[0].as_deref().unwrap_or_default().to_string();
+            let strict = r[1].as_deref().unwrap_or_default().to_string();
+            assert_eq!(
+                strict, "false",
+                "{}: {name} must NOT be listed strict (the table excludes it on purpose)",
+                server.flavor
+            );
+            saw += 1;
+        }
+        assert!(
+            saw >= 2,
+            "{}: concat/concat_ws not both found to check non-strictness",
+            server.flavor
+        );
+    }
+}
+
+/// The function→kind table against the server: `string_agg` and `to_char` return `text` (the STR
+/// group) and the `jsonb_*` builders return `jsonb` (the JSON-producing group).
+#[tokio::test]
+async fn kind_table_return_types_match_the_server() {
+    let Some(servers) = servers("pgsrc::fn_vocab::kind_table_return_types_match_the_server") else {
+        return;
+    };
+    for server in &servers {
+        let db = Db::new(server, "fnv_kind").await.unwrap();
+        let sql = "SELECT p.proname::text, t.typname::text \
+                   FROM pg_catalog.pg_proc p \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                   JOIN pg_catalog.pg_type t ON t.oid = p.prorettype \
+                   WHERE n.nspname = 'pg_catalog' \
+                     AND p.proname IN ('string_agg','to_char','jsonb_build_object','to_jsonb')";
+        let rows = db.rows(sql).await.unwrap();
+        db.cleanup().await;
+
+        let mut seen: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for r in &rows {
+            let name = r[0].as_deref().unwrap_or_default().to_string();
+            let ret = r[1].as_deref().unwrap_or_default().to_string();
+            seen.entry(name).or_default().push(ret);
+        }
+        // string_agg: the text overload returns text (the bytea overload returns bytea; text must be
+        // among the results and STR_FUNCTIONS lists string_agg as a text producer).
+        assert!(STR_FUNCTIONS.contains(&"STRING_AGG"));
+        assert!(
+            seen.get("string_agg")
+                .is_some_and(|v| v.iter().any(|t| t == "text")),
+            "{}: string_agg must have a text-returning overload, saw {:?}",
+            server.flavor,
+            seen.get("string_agg")
+        );
+        // to_char is always text.
+        assert!(STR_FUNCTIONS.contains(&"TO_CHAR"));
+        assert!(
+            seen.get("to_char")
+                .is_some_and(|v| !v.is_empty() && v.iter().all(|t| t == "text")),
+            "{}: every to_char overload returns text, saw {:?}",
+            server.flavor,
+            seen.get("to_char")
+        );
+        // The jsonb builders are JSON-producing and return jsonb.
+        for f in ["jsonb_build_object", "to_jsonb"] {
+            let upper = f.to_ascii_uppercase();
+            assert!(
+                JSON_PRODUCING.contains(&upper.as_str()),
+                "{upper} must be in the JSON-producing table"
+            );
+            assert!(
+                seen.get(f)
+                    .is_some_and(|v| !v.is_empty() && v.iter().all(|t| t == "jsonb")),
+                "{}: {f} returns jsonb, saw {:?}",
+                server.flavor,
+                seen.get(f)
+            );
+        }
+    }
+}
+
+/// The arrow rule (`->` is `jsonb`, `->>` is text), the counterpart of the MariaDB rule
+/// `crate::analyze::expr::json_computed` encodes, read from the operator catalog: `jsonb -> text`
+/// yields `jsonb`, `jsonb ->> text` yields `text`.
+#[tokio::test]
+async fn arrow_operators_follow_the_json_rule_on_the_server() {
+    let Some(servers) =
+        servers("pgsrc::fn_vocab::arrow_operators_follow_the_json_rule_on_the_server")
+    else {
+        return;
+    };
+    for server in &servers {
+        let db = Db::new(server, "fnv_arrow").await.unwrap();
+        let sql = "SELECT o.oprname::text, t.typname::text \
+                   FROM pg_catalog.pg_operator o \
+                   JOIN pg_catalog.pg_type t ON t.oid = o.oprresult \
+                   WHERE o.oprname IN ('->','->>') \
+                     AND o.oprleft = 'pg_catalog.jsonb'::regtype \
+                     AND o.oprright = 'pg_catalog.text'::regtype";
+        let rows = db.rows(sql).await.unwrap();
+        db.cleanup().await;
+
+        let mut by_op: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for r in &rows {
+            let op = r[0].as_deref().unwrap_or_default().to_string();
+            let ret = r[1].as_deref().unwrap_or_default().to_string();
+            by_op.entry(op).or_default().push(ret);
+        }
+        assert!(
+            by_op
+                .get("->")
+                .is_some_and(|v| v.iter().all(|t| t == "jsonb")),
+            "{}: `jsonb -> text` yields jsonb, saw {:?}",
+            server.flavor,
+            by_op.get("->")
+        );
+        assert!(
+            by_op
+                .get("->>")
+                .is_some_and(|v| v.iter().all(|t| t == "text")),
+            "{}: `jsonb ->> text` yields text, saw {:?}",
+            server.flavor,
+            by_op.get("->>")
+        );
+    }
+}

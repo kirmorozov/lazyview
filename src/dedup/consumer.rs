@@ -163,6 +163,18 @@ impl Consumer {
     /// Compiles plan `pi` of target `t` into the per-table lists, all or nothing. `Err` names what
     /// the core cannot follow (a route other than Dedup, or a path or cascade this consumer does not
     /// take yet).
+    ///
+    /// `cascades_logged` is the source's answer to "does its own stream carry the child rows a
+    /// foreign key's cascade takes?" ([`super::CoreConfig::cascades_logged`]: `false` for the MySQL
+    /// family, `true` for PostgreSQL). A mapped cascade exists to answer that question for a source
+    /// that
+    /// does not: the cache keeps the child rows, and a parent change looks its children up in it.
+    /// When the stream says which children moved, the answer is already in the stream — so with the
+    /// flag set, neither the mapped route nor its child's kept-row route is compiled, and the row
+    /// path never asks the cache anything (both lists stay empty for that plan, and the per-row
+    /// loops over them run zero times). Every other route of the plan compiles as before, and a
+    /// source that does not log its cascades compiles exactly what it compiled before this flag
+    /// existed: that is the regression the same plan under `false` pins.
     pub fn add(
         &mut self,
         t: usize,
@@ -171,6 +183,7 @@ impl Consumer {
         access: &AccessPlan,
         spaces: &Spaces,
         hops: &mut Hops,
+        cascades_logged: bool,
     ) -> Result<(), String> {
         if !matches!(access.route, Route::Dedup) {
             let reason = match &access.route {
@@ -261,6 +274,15 @@ impl Consumer {
                         })
                         .collect::<Result<Vec<_>, String>>()?;
                     let map = matches!(c.via, Via::Map { .. });
+                    // The mapped route and the child's kept-row route are the two halves of one
+                    // answer — "which children does this parent change take?" — and a source whose
+                    // own stream carries those child rows has already answered it (S3e). Neither
+                    // half is compiled then: the parent's `cascade()` finds no route to run, and
+                    // `feed_map` gets no child to keep, so the cache `Sink::cache` fills is never
+                    // written, read or seeded. Cost: zero per row, decided once here.
+                    if map && cascades_logged {
+                        continue;
+                    }
                     compiled_cas.push((
                         c.parent.clone(),
                         Cas {

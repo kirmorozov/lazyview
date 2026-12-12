@@ -98,6 +98,123 @@ pub(crate) fn fold_name(family: Family, name: String, quoted: bool) -> String {
     }
 }
 
+// The function vocabularies (PR S4c): the family's answer about a built-in call, so the analyzer
+// asks the dialect instead of naming `crate::dialect::mysql` at a plan-time decision. Every list is
+// the family's own data (see the group docs in `mysql` and `postgres`); what a group *means* for a
+// column's type stays the analyzer's (`crate::analyze::columns::ValueKind`). A family with no such
+// built-in answers with the empty list, which is the safe answer: the analyzer then treats the
+// value's kind as unknown rather than assuming a shape this family's server does not give.
+//
+// The analyzer's entry points pass [`Family::Mysql`] today, as the parse profile does: a
+// `postgres://` source is refused at connect until the S5d-2 lift starts a PostgreSQL reader, so no
+// PostgreSQL plan reads these yet. The lift hands the plan's real family and the vocabulary follows.
+
+/// The builtins whose value can differ between two evaluations of the same row: the MySQL and
+/// PostgreSQL times, random, sequences, ... (see each family's `NONDETERMINISTIC`).
+pub(crate) fn nondeterministic(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::NONDETERMINISTIC,
+        Family::Postgres => postgres::NONDETERMINISTIC,
+    }
+}
+
+/// The builtins that are NULL whenever one of their arguments is NULL. Each family's own list:
+/// PostgreSQL folds away what MySQL's `CONCAT` would NULL, so the two are not the same set.
+pub(crate) fn null_strict(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::NULL_STRICT,
+        Family::Postgres => postgres::NULL_STRICT,
+    }
+}
+
+/// The builtins whose value is text whatever their arguments are (`string_agg`/`GROUP_CONCAT`,
+/// `to_char`/`DATE_FORMAT`, the plain string builtins).
+pub(crate) fn str_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::STR_FUNCTIONS,
+        Family::Postgres => postgres::STR_FUNCTIONS,
+    }
+}
+
+/// The builtins whose value is numeric: the kind of the first argument, kept numeric.
+pub(crate) fn numeric_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::NUMERIC_FUNCTIONS,
+        Family::Postgres => postgres::NUMERIC_FUNCTIONS,
+    }
+}
+
+/// The builtins whose value is a number whatever the arguments' kinds are (MySQL's `SIGN`). This
+/// family has none: PostgreSQL dropped `sign` in v14, so a numeric result there follows its
+/// argument's kind through [`numeric_functions`] or [`common_kind_functions`].
+pub(crate) fn num_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::NUM_FUNCTIONS,
+        Family::Postgres => &[],
+    }
+}
+
+/// The builtins whose value has the kind common to all their arguments.
+pub(crate) fn common_kind_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::COMMON_KIND_FUNCTIONS,
+        Family::Postgres => postgres::COMMON_KIND_FUNCTIONS,
+    }
+}
+
+/// The conditional builtin of the family (MySQL's `IF`, the two after the condition). This family
+/// has no `IF` call — a choice is a `CASE`, which the analyzer reads as its own arm — so its answer
+/// is empty and only MySQL takes the `IF`-of-three-arguments kind.
+pub(crate) fn conditional_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::CONDITIONAL_FUNCTIONS,
+        Family::Postgres => &[],
+    }
+}
+
+/// The builtins whose value is a date (MySQL's `DATE`). This family has no `date` function: a date
+/// comes from a cast, which the analyzer reads as an expression of known kind already.
+pub(crate) fn date_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::DATE_FUNCTIONS,
+        Family::Postgres => &[],
+    }
+}
+
+/// The functions returning a JSON value (`json_*` on MySQL, the `jsonb_*` family on PostgreSQL).
+pub(crate) fn json_producing(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::JSON_PRODUCING,
+        Family::Postgres => postgres::JSON_PRODUCING,
+    }
+}
+
+/// The functions whose value is JSON when all their arguments are (`IFNULL`/`COALESCE`).
+pub(crate) fn json_all_arg_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::JSON_ALL_ARG_FUNCTIONS,
+        Family::Postgres => postgres::JSON_ALL_ARG_FUNCTIONS,
+    }
+}
+
+/// The functions whose value is JSON when their first argument is (`NULLIF`).
+pub(crate) fn json_first_arg_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::JSON_FIRST_ARG_FUNCTIONS,
+        Family::Postgres => postgres::JSON_FIRST_ARG_FUNCTIONS,
+    }
+}
+
+/// The functions whose value is JSON when an argument after the first one is (MySQL's `IF`, whose
+/// first argument is the condition). This family has no `IF` call, so its answer is empty; a choice
+/// over JSON values is a `CASE`, read as the analyzer's `Expr::Case` arm.
+pub(crate) fn json_tail_arg_functions(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::JSON_TAIL_ARG_FUNCTIONS,
+        Family::Postgres => &[],
+    }
+}
+
 /// The `SELECT` a build read runs for the plan's already-rendered `SELECT`: the MySQL family
 /// prefixes one `UNIX_TIMESTAMP(<expr>)` epoch column per TIMESTAMP column of the layout
 /// (`mysql::source_select`, whose extras `crate::mv` reads back through `mysql::epoch_to_utc`);
