@@ -59,5 +59,12 @@ pub mod transport;
 /// module doc for why the `pgwire-replication` crate does not speak TLS for us.
 pub(crate) mod walsender;
 
+/// The live proof of the PostgreSQL function vocabulary (PR S4c): the legs that read `pg_catalog`
+/// and assert the lists in `crate::dialect::postgres` against the server. Gated on the servers the
+/// CI `integration-pgsrc` job starts, exactly like `catalog`'s `mod live` and for the same reason
+/// `crate::livetest` is gated (it reaches PostgreSQL through `tokio_postgres`).
+#[cfg(all(test, feature = "service"))]
+mod fn_vocab;
+
 #[cfg(test)]
 mod tests;

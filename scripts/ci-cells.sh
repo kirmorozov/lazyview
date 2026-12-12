@@ -586,6 +586,7 @@ pgsrc_ha            pgsrc_ha_readiness_prints_the_real_statement                
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::ha::tests::                                base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
+lib                 pgsrc::fn_vocab::                                 pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
 lib                 pgsrc::preflight::tests::                         base pgsrc
@@ -960,10 +961,28 @@ required() { # base head -> blocking check names of a ready, unlabelled PR
   CI_REF=$2 jobs_of $u | grep -v ', advisory)$' | sort -u
 }
 
-# Every run of a test binary in the two workflow files (ci.yml and soak.yml): "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one line
-# per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...` command
-# (continuation lines joined; names held in shell variables, like the cells' own shard list, are not
-# read: the cells are checked through --binaries and --skips instead).
+# Every run of a test binary in the CI files: "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one
+# line per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...`
+# command (continuation lines joined; names held in shell variables, like the cells' own shard list, are
+# not read: the cells are checked through --binaries and --skips instead).
+#
+# Two kinds of file hold a step's commands. The workflow files, and the scripts a step CALLS: a run:
+# block that contains an interpolation is parsed by GitHub as one expression with a length cap (quoted
+# 21000, comments counted), so a step body big enough to approach it lives under scripts/ and the
+# workflow keeps a short run: line -- the integration job's shard-D step is one (scripts/ci-shard-d.sh).
+# Such a script says which step it is with a `# ci-run-block: <job id>` line in its header, and this
+# reader attributes its invocations to that job, so the rule below -- "the workflow runs exactly the
+# binaries the legs say" -- still sees what the step runs. Scripts/named-flakes-check.sh discovers the
+# same marker line for the same reason (its self-test covers that side); case 3c here covers this one.
+step_scripts() {
+  local f
+  for f in scripts/*.sh; do
+    [ -f "$f" ] || continue
+    head -n 8 "$f" | grep -qE '^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+' && printf '%s\n' "$f"
+  done
+  return 0
+}
+
 invocations() {
   awk '
     function flush(l,   w, n, i, bins, nb, args, exact, filt, skip, mode, k, tok) {
@@ -993,10 +1012,11 @@ invocations() {
     FNR == 1 { j = 0; id = ""; cont = 0 }        # each file starts outside jobs:
     /^jobs:/ { j = 1; next }
     j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
+    /^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+/ { id = $3; next }   # a step body that lives in a script
     { line = (cont ? line " " : "") $0
       if (line ~ /\\$/) { sub(/\\$/, "", line); cont = 1; next }
       cont = 0; flush(line) }
-  ' "$CI_YML" "$SOAK_YML"
+  ' "$CI_YML" "$SOAK_YML" $(step_scripts)
 }
 
 # ---- the self-test ------------------------------------------------------------------------------------
@@ -1035,6 +1055,17 @@ self_test() {
     done < <(legs | awk -v b="$b" '$1 == b && $2 != "*" { $1 = ""; $2 = ""; print }'; star_units "$b")
     [ "$ok" = true ] || err "the workflow job '$j' runs binary '$b', but no leg of '$b' names a unit of that job: add it to LEGS (and the suite's path rule)"
   done <<<"$inv"
+  # 3a. a step whose commands live in a SCRIPT is still read as that step. A run: block that contains
+  #     an interpolation is one GitHub expression with a length cap, so the big step bodies moved out
+  #     to scripts/ and the workflow kept a short run: line -- scripts/ci-shard-d.sh is the integration
+  #     job's shard-D body. The pin below is the case the map would lose SILENTLY: `ddl` has no leg, so
+  #     case 3 above cannot notice that shard D's per-flavor ddl run vanished. What keeps it visible is
+  #     the script's marker line, so this fails on a dropped marker, one pushed past the header (the
+  #     reader looks at the first 8 lines), or a renamed script.
+  grep -qx 'scripts/ci-shard-d.sh' <<<"$(step_scripts)" \
+    || err "scripts/ci-shard-d.sh is not read as a CI step body: its header carries no '# ci-run-block: <job id>' line in its first 8 lines, and invocations() attributes a step body outside the workflow files only through that line"
+  grep -qx 'integration ddl' <<<"$inv" \
+    || err "the integration job no longer names the ddl binary, so shard D's per-flavor ddl run is not being read: it lives in the step's script (scripts/ci-shard-d.sh) since the length-cap move -- check that file's marker line, its path, and its ci-run-binaries.sh invocation"
   while read -r b t u; do
     for x in $u; do
       case $x in none|-|child) break;; esac
