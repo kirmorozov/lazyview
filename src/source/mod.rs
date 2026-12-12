@@ -1212,6 +1212,11 @@ impl Reader {
     /// statement can name a relation this session has seen no row of. The caller says what that
     /// costs it (`Engine::on_postgres_truncate` marks on the safe side); this refuses rather than
     /// guess a name, as every other question about an unreconciled relation is answered here.
+    ///
+    /// `unused_variables` is allowed with `service` off for the same reason the arm's `dead_code`
+    /// is (lib.rs): the arm that consumes the OID is the `Postgres` one, and that arm is what the
+    /// library shape leaves out, so in that shape the parameter has nothing left to name.
+    #[cfg_attr(not(feature = "service"), allow(unused_variables))]
     pub fn relation(&self, rel_id: u32) -> anyhow::Result<&crate::catalog::TableInfo> {
         match self {
             // No OIDs to name: this family's items carry a table id and the TABLE_MAP already named
