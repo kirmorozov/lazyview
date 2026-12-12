@@ -304,9 +304,9 @@ impl Engine {
         at: &Position,
         tables: &[TableRef],
         clean: &[TableRef],
-    ) -> bool {
+    ) -> Result<bool> {
         let Some(i) = self.idx_of(id) else {
-            return false;
+            return Ok(false);
         };
         let s = &self.slots[i];
         let Some(l) = s
@@ -314,14 +314,14 @@ impl Engine {
             .as_ref()
             .filter(|l| !l.frozen && !matches!(l.plan.mode, Mode::Full(_)))
         else {
-            return false;
+            return Ok(false);
         };
         if s.next.is_some()
             || s.error.is_some()
             || s.waiting.is_some()
             || self.replan.contains_key(&id)
         {
-            return false;
+            return Ok(false);
         }
         let hit = |x: &TableRef| {
             tables
@@ -350,7 +350,7 @@ impl Engine {
                 || (l.table_heads.contains_key(t) && clean.contains(t))
         };
         if touched.is_empty() || !touched.iter().all(predates) {
-            return false;
+            return Ok(false);
         }
         held.retain(|t, _| !touched.contains(t));
         let (def, targets) = (s.definition.clone(), s.targets.clone());
@@ -363,26 +363,28 @@ impl Engine {
         if !self.in_txn && self.on_core(id) {
             self.flush_dedup().await;
         }
-        // The catalog read below must see the DDL.
-        if !self.fence().await {
-            return false;
+        // The catalog read below must see the DDL. A PostgreSQL source reaching the MySQL-family
+        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
+        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
+        if !self.fence().await? {
+            return Ok(false);
         }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
             Err(e) => {
                 debug!(view = %self.slots[i].name, "re-plan after a source DDL failed: {e:#}");
-                return false;
+                return Ok(false);
             }
         };
         let Some(head) = self.catalog_head().await else {
-            return false;
+            return Ok(false);
         };
         let Some(l) = self.slots[i].live.as_mut() else {
-            return false;
+            return Ok(false);
         };
         if let Err(why) = plan_swap::same_reads(&l.plan, &plan) {
             info!(view = %l.name, "source schema changed ({why}); rebuilding online");
-            return false;
+            return Ok(false);
         }
         let plan = Arc::new(plan_swap::adopt(&l.plan, &plan));
         l.plan = plan.clone();
@@ -404,7 +406,7 @@ impl Engine {
             }
         }
         self.rebuild_routes();
-        true
+        Ok(true)
     }
 
     /// Where a view a source DDL at `at` of `tables` rebuilds is stale from: `at`, or the DDL

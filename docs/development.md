@@ -318,7 +318,32 @@ write to `pg_replication_slots`, which is a view. Needs `LAZYVIEW_TEST_PG_DSNS`;
 by name in `integration-pgsrc`'s step "slot lifecycle (pg17 + pg18 + pg19, blocking)" — the only
 job that runs them, since a group cell has no PostgreSQL source to create a slot on:
 `scripts/ci-cells.sh`'s `pgsrc` leg and its rule 7 pin on `tests/pgsrc_slot.rs` and
-`src/pgsrc/slot.rs` route that), `pgsrc_transport` (the S2a walsender transport: one real walsender
+`src/pgsrc/slot.rs` route that), `pgsrc_source_select` (the S3b build read of a PostgreSQL source
+(#57): each of its seven cases takes one view definition through the real pipeline —
+`parse_definition` / `referenced_tables` / `plan` over a catalog the test reads from `pg_catalog`
+(`pg_attribute`, `format_type`, `pg_index`) — renders the plan with `ViewPlan::select_sql`, hidden
+`_lv_u<i>` unit and join lineage columns included, asks `dialect::source_select(Family::Postgres, …)`
+for the read a first build runs, and **runs that text on the server**. Each case then pins, from
+the server: every result column comes back as `text` (which is what lets the read ask the driver
+for a `String` of each — no `with-*` type feature), every label is the name the plan gives the
+column, and the cells are the plan's rows — the join with its `_lv_u0` and `_lv_a1_pk0`, the
+aggregate with a NULL group key, the `ORDER BY … LIMIT` tail copied verbatim, `DISTINCT` with
+aliased expressions, the `LEFT JOIN` NULL-extension, one row of every type the read carries (the
+integers, `numeric`, a float, a boolean, text, `date` at `0001-01-01`, both timestamps, `time`,
+both JSONs, `bytea` as hex, `uuid`) beside one row of NULLs, that row read through a name the
+server keeps the case of (a backtick-quoted name of the plan's text becomes this family's double
+quotes, so its label keeps its case while every unquoted name — a column's or an alias the plan
+wrote — is folded by the server), and the refusal: a plan whose item is written without `AS` is
+refused with the item named, and the same case shows the server rejects the plan's own text
+outright (the backtick quoting of its hidden unit column), which is why the read is a `Result`
+and not a text that quietly falls back. The session carries the GUCs of
+`target::postgres::session_setup` (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
+`extra_float_digits=1`) and asserts them back, because those are the text forms the read's values
+are. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs all seven by name in `integration-pgsrc`'s step
+"build read of a PostgreSQL source (pg17 + pg18 + pg19, blocking)" — the only job that runs them,
+since a group cell has no PostgreSQL source to run a plan read against: `scripts/ci-cells.sh`'s
+`pgsrc` leg and its rule 7 pin on `tests/pgsrc_source_select.rs` route that), `pgsrc_transport`
+(the S2a walsender transport: one real walsender
 session — startup with `replication=database`, `CREATE_REPLICATION_SLOT ...
 LOGICAL pgoutput`, `START_REPLICATION SLOT ... LOGICAL` — carrying one committed INSERT out of the
 slot, which the test then acks, with the assertion made on the server: the slot's
@@ -1012,9 +1037,12 @@ Workflows in `.github/workflows/`:
   `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE over the majors its floor keeps,
   `pg17` + `pg18` + `pg19` — `MIN_SOURCE_MAJOR` in `src/pgsrc/transport.rs`; `pg14`–`pg16` stay in
   `docker-compose.test.yml` because the TARGET jobs read every major), with the
-  logical-replication smoke, the `pgsrc_transport` walsender test and the `pgsrc_slot` slot
-  lifecycle in steps of their own, each run per major with the test's own name grepped out of its
-  log so a skip cannot be green. On the comprehensive tier `integration-pg` also boots
+  logical-replication smoke, the `pgsrc_transport` walsender legs (stream + ack, transaction
+  boundaries + heartbeat, and a TLS leg against `pg17-tls`), the `pgsrc_slot` slot lifecycle, the
+  `pgsrc_items` item streams, the `pgsrc_preflight` connect probes, the `pgsrc_cursor` cursor
+  grammar and the `pgsrc_source_select` build read in steps of their own, each per-major leg run
+  on all three pins with the test's own name grepped out of its log so a skip cannot be green.
+  On the comprehensive tier `integration-pg` also boots
   `mysql84-tls` (a `mysql:8.4.13` with `--require-secure-transport=ON`, the flag the managed
   parameter family sets) next to `pg16-tls` and runs the six `tls_harness` cases in the step
   "harness TLS leg (pg16-tls + mysql84-tls, six cases, blocking)": it sets
