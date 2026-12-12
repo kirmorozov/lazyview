@@ -1059,10 +1059,13 @@ Workflows in `.github/workflows/`:
   (`nf_step_scripts`, `scripts/named-flakes-check.sh:110-117`, appended to the workflow file set at
   its `:534`), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
   `--exact`/`--skip` filters that now live in the script stay checked, in the scope they were read in
-  before the move. Each `--self-test` proves both sides of the marker (a marked script is read, an
-  unmarked one is not), so a new step body under `scripts/` needs that one line and nothing else — and
-  losing it is the trap: the step's scope vanishes from both gates **silently**, and only a self-test
-  says so. The fast check that a workflow file still parses is a `workflow_dispatch` of it on a branch
+  before the move. The two self-tests cover the marker from different sides: `ci-cells.sh --self-test`
+  proves the marked side, since the case 3a pin above is what fails when the marker line is dropped,
+  and `named-flakes-check.sh --self-test` proves both sides — its `phantom_script_case` name blocks
+  inside a marked step script, while the same name in an unmarked one is ordinary shell its extractor
+  never reads (`scripts/named-flakes-check.sh:1228-1239`). So a new step body under `scripts/` needs
+  that one line and nothing else — and losing it is the trap: the step's scope vanishes from both gates
+  **silently**, and only a self-test says so. The fast check that a workflow file still parses is a `workflow_dispatch` of it on a branch
   with no pull request (`gh workflow run ci.yml --ref <branch>`): GitHub answers the dispatch itself at
   once, so an over-cap block is a 422 there in seconds rather than an hour of a run that never started
   — and it proves the file only, never the checks, which are the pull request's own run's job (the
