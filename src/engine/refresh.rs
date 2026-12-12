@@ -38,6 +38,20 @@ impl Engine {
         let Some(l) = self.slots[i].live.as_ref() else {
             return;
         };
+        // The column's bound is the engine's rule, not the server's (#600): say here, where the view
+        // and its target are known, that this message is too big to be stored whole. `meta` writes
+        // the marker and logs the refusal itself; this is the line that connects it to the view an
+        // operator is looking at.
+        if let Some(e) = err.filter(|e| e.len() > meta::MAX_ERROR_BYTES) {
+            warn!(
+                "the refresh error of {} is {} bytes, over the {} bytes \
+                 _lazyview_state.last_error holds: the row will carry the marker that names the \
+                 dropped count, not this message",
+                l.name,
+                e.len(),
+                meta::MAX_ERROR_BYTES
+            );
+        }
         let (name, targets) = (l.name.clone(), l.targets.clone());
         for t in &targets {
             let written = self

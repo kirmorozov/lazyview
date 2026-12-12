@@ -3,7 +3,7 @@ use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
-use crate::engine::connect::server_code;
+use crate::engine::connect::{server_code, ReadTimedOut};
 use crate::engine::indexes::without_collate;
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
@@ -25,6 +25,23 @@ impl ReadRole {
         self.bound_ms.div_ceil(1000).max(1)
     }
 }
+
+/// The operator's setting that turns the read endpoint on, as every refusal text names it. The
+/// copied flavor files (`src/source/{mysql,maria}.rs`, lazy-wire-fire's copy set) never name a
+/// setting of their own: the host hands this name to `source::read_preflight` — one setter, so a
+/// copy of those files names its own setting instead of lazyview's.
+pub(super) const READ_SETTING: &str = "LAZYVIEW_READ_DSN";
+
+/// The allowance, in ms, added to the operator's batch bound ([`READ_SETTING`] /
+/// `LAZYVIEW_READ_MAX_LAG_MS`) for one lookup statement on the read endpoint: the statement's own
+/// bound is that sum, and the allowance is what the cancel of a blocked statement costs (a fresh
+/// session to the reader, `KILL QUERY`, and the blocked statement's return). MEASURED, not guessed
+/// — see the runs cited in `tests/read_endpoint.rs`:
+/// `read_endpoint_gr_secondary_never_stale_and_guard_is_bounded` prints the healthy guarded read's
+/// maximum at convergence and how long the run's read stayed refused with the secondary's applier
+/// held (the statement the cancel has to free), and `read_endpoint_blocked_lookup_is_cancelled_at_
+/// the_deadline` prints the cancel's own round trip.
+pub(super) const READ_KILL_ALLOWANCE_MS: u64 = 1000;
 
 /// The wait target of one read batch (PR G §3): the executed GTID set, falling back to the
 /// last transaction read (the single-stream floor). `None` — no wait at all — when there is no
@@ -79,14 +96,38 @@ pub(super) fn lag_error(endpoint: &str, target: &str, bound_ms: u64) -> anyhow::
 /// client loop) capped at the operator's bound. Any answer but "executed" is the §5 error,
 /// with the server's own words when it spoke. One round trip per batch on a connection that
 /// issues the batch's SELECTs anyway; nothing per binlog event.
+///
+/// A wsrep (Galera) member is the exception, and `wsrep` says so: `MASTER_GTID_WAIT` asks a
+/// *replica's* applier to reach a position, and a member has none — every committed writeset reaches
+/// it through the provider, and the transactions land in its own `gtid_binlog_state`. Asked about a
+/// position a member demonstrably holds, the function answers "no" and keeps answering it: the
+/// galera lane refused the same position 152 times, wrote 76 refresh errors and never built the
+/// target, while writer and reader reported the identical `gtid_binlog_state`. So on a member the
+/// fence is the two things that do mean something there: the provider's session-causal guard, which
+/// [`crate::source::init_read_session`] put on this connection, and one coverage question against
+/// the member's own state — the same one statement the refused wait cost. A member that does not
+/// have the position yet is refused with the §5 error like any lagging reader: never a stale read,
+/// and the batch retries after its window.
 pub(super) async fn wait_for_read_position(
     conn: &mut Conn,
     flavor: Flavor,
+    wsrep: bool,
     target: &str,
     ceil_s: u64,
     endpoint: &str,
     bound_ms: u64,
 ) -> Result<()> {
+    if wsrep {
+        return match source::maria::gtid_covers(conn, Some(target)).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(lag_error(endpoint, target, bound_ms).context(
+                "the member's own gtid_binlog_state does not hold the position yet (a wsrep node \
+                 is caught up by its provider, not by a replica applier: check the member with \
+                 `SHOW STATUS LIKE 'wsrep_last_committed'` and the writer's own binlog)",
+            )),
+            Err(e) => Err(lag_error(endpoint, target, bound_ms).context(format!("{e:#}"))),
+        };
+    }
     let r =
         match flavor {
             Flavor::MySql => mysql::gtid_wait_timeout(conn, target, ceil_s).await,
@@ -119,12 +160,15 @@ impl Engine {
     /// The read endpoint's batch wait on this connection (PR G §3): `Ok(())` lets the batch's
     /// reads run; `Err` is the §5 error (endpoint, bounded position, bound, operator's path) —
     /// the caller fails the attempt, never reads stale, never rebuilds. No-op with no read
-    /// endpoint: zero statements, zero allocations (the set text is the flush's cached render,
-    /// borrowed into one prepared statement by the wait itself).
+    /// endpoint: zero statements **and zero allocations** — the run's own `read_role` answer is
+    /// asked before the set is rendered, so the default deployment pays neither the walk of the
+    /// consumed set nor its `String` per flush (see `ExecutedRenders::wait_text`); with one, the
+    /// text is the flush's cached render, borrowed into one prepared statement by the wait itself.
     pub(super) async fn read_barrier(&mut self) -> Result<()> {
+        let wait = self.executed_wait_text(self.read_role.is_some());
         let Some(t) = read_wait_target(
             self.read_role.is_some(),
-            self.executed_gtid_text().as_deref(),
+            wait.as_deref(),
             self.last_gtid.as_deref(),
         ) else {
             return Ok(());
@@ -135,19 +179,143 @@ impl Engine {
     /// One timed wait on the read connection for the given position. The transient heal rides
     /// the engine's policy (`heal_src`), as the writer fence's does.
     pub(super) async fn read_wait_on(&mut self, target: &str) -> Result<()> {
-        let (endpoint, ceil_s, bound_ms) = {
+        // One ask per position per batch window. A wait that comes back failed for this same
+        // position cannot be answered sooner by asking again: the reader has not applied more in
+        // the meantime. A *timeout* costs the bound's worth of server time anyway, but a server
+        // that refuses the question (a GTID list it cannot parse, a lost privilege, a member that
+        // left the group) answers in microseconds, and the flush loop turns on a sub-millisecond
+        // cadence: one stalled MariaDB run measured 680 statements and WARN lines a second for a
+        // position that had no chance. `read_asked` says whether this turn sent anything, so the
+        // caller logs one WARN per window instead of one per turn.
+        if let Some((held, until)) = &self.read_hold {
+            if held == target {
+                let now = Instant::now();
+                if now >= *until {
+                    // The window is over: the reader has had it to apply in, so the question is
+                    // worth asking again — and it has to be asked, or a position refused once is
+                    // never asked a second time and the run stalls in front of a reader that
+                    // caught up long ago.
+                    self.read_hold = None;
+                } else {
+                    self.read_asked = false;
+                    let role = self
+                        .read_role
+                        .as_ref()
+                        .expect("read barrier asked without a read endpoint");
+                    let e = Err(
+                        lag_error(&role.bound.endpoint, target, role.bound_ms).context(
+                            "its wait failed less than one batch window ago (no statement sent)",
+                        ),
+                    );
+                    // The caller retries a failed attempt at once, and a turn that asks nothing
+                    // returns in microseconds: held turns have to cost the window they stand in
+                    // for, or the loop turns over a position that cannot be answered at a
+                    // sub-millisecond cadence (one stalled run: 319,127 lines and no statement in
+                    // 400 s). A waited ask costs the bound the same way; it costs the server too.
+                    tokio::time::sleep(until.saturating_duration_since(now)).await;
+                    return e;
+                }
+            }
+        }
+        let (endpoint, ceil_s, bound_ms, wsrep) = {
             let rr = self
                 .read_role
                 .as_ref()
                 .expect("read barrier asked without a read endpoint");
-            (rr.endpoint.clone(), rr.ceil_s(), rr.bound_ms)
+            (
+                rr.bound.endpoint.clone(),
+                rr.ceil_s(),
+                rr.bound_ms,
+                rr.wsrep,
+            )
         };
         self.metrics.beat();
         let flavor = self.flavor;
-        self.src
+        self.read_asked = true;
+        let r = self
+            .src
             .run(async |c| {
-                wait_for_read_position(c, flavor, target, ceil_s, &endpoint, bound_ms).await
+                wait_for_read_position(c, flavor, wsrep, target, ceil_s, &endpoint, bound_ms)
+                    .await?;
+                Ok(c.id())
             })
+            .await;
+        let id = match r {
+            Ok(id) => {
+                self.read_hold = None;
+                id
+            }
+            Err(e) => {
+                // Held for one batch window (see the entry of this method): the same question,
+                // asked sooner, gets the same answer. A transient failure is not held — healing
+                // the pool may genuinely change the answer (another node of the endpoint, the
+                // server back up), so that one is asked again on the next turn.
+                if !binlog::is_transient(&e) {
+                    self.read_hold =
+                        Some((target.to_string(), Instant::now() + self.cfg.batch_window));
+                }
+                return Err(e);
+            }
+        };
+        // The statements this connection runs next are bounded by the cancel, and the cancel has to
+        // name this session: its id comes from here, on a round trip the batch takes anyway (never
+        // an extra one per lookup).
+        if let Some(rr) = self.read_role.as_mut() {
+            rr.read_id = Some(id);
+        }
+        Ok(())
+    }
+
+    /// One statement of a batch on the read connection, bounded by a cancel — the engine's use of
+    /// the one bounded path, [`ReadBound::run`] (see there for the whole rule: bound, `KILL QUERY`,
+    /// the §5 error, and why the server-side timeouts are not it). The supervisor's chunked
+    /// source reads and its vanished existence read ride the same [`ReadBound`] (`Run::read_on`);
+    /// a timeout cancels the blocked session either way.
+    ///
+    /// The bound covers whatever the statement is: a lookup of the rows a changed key touches
+    /// ([`Self::read_lookup`]) and a hop lookup the dedup cache resolves
+    /// ([`crate::exec::Dedup::hop_statements`], whose SQL this runs on the connection that owns
+    /// the session id). Both were once separate shapes, the hop read going straight to
+    /// `mv::exec_source` with no bound at all: on a reader whose table a lock held, that statement
+    /// never answered, the batch never failed, and the flush stood there with the whole instance
+    /// behind it (the read endpoint's own cancel test, red on both async lanes at first).
+    ///
+    /// Without a read endpoint this is exactly `mv::exec_source` as before: the writer's own
+    /// timing fallbacks stand and no timer is built (the owner's rule — no cost where nothing was
+    /// asked for). On the read endpoint the cost is one `tokio::time::timeout` per statement, a
+    /// path that already builds the statement and its parameters; nothing per binlog event.
+    pub(super) async fn read_statement<T>(
+        &mut self,
+        what: impl AsyncFnOnce(&mut Conn) -> Result<T>,
+    ) -> Result<T> {
+        let Some(rr) = self.read_role.as_ref() else {
+            // The writer, exactly as before this PR: one round trip, no timer built, nothing
+            // allocated (the owner's rule — no cost where nothing was asked for).
+            return self.src.run(what).await;
+        };
+        // The blocked session's id is the one the last batch wait saw on this connection (see
+        // [`Engine::read_wait_on`]); a statement that runs before any wait has no id to name, and
+        // the bound's error says its session was dropped instead (as before).
+        let (bound, metrics, id) = (rr.bound.clone(), self.metrics.clone(), rr.read_id);
+        let r = bound.run(&metrics, id, self.src.run(what)).await;
+        if r.as_ref().is_err_and(|e| e.is::<ReadTimedOut>()) {
+            // The statement was cancelled on the read server; the connection it ran on carries an
+            // unread answer (a dropped query future is not cancellation-safe), so the role's one
+            // reconnect path replaces it — never reused (see [`SourceConn`]).
+            self.heal_src().await;
+        }
+        r
+    }
+
+    /// One lookup statement of a flush, on the read connection, bounded by a cancel (see
+    /// [`Self::read_statement`] for the bound and what a timeout costs).
+    pub(super) async fn read_lookup(
+        &mut self,
+        sql: String,
+        params: Vec<Value>,
+    ) -> Result<Vec<mysql_async::Row>> {
+        let fresh = self.caps.fresh_snapshot;
+        self.read_statement(async |c| mv::exec_source(c, sql, params, fresh).await)
             .await
     }
 
@@ -468,14 +636,17 @@ impl Reads for Engine {
     /// The beat belongs here rather than in the shared code because a task must not touch the
     /// liveness gauge the binlog loop owns (`Metrics::beat`'s own rule: a helper on its own
     /// session would keep `/livez` green over a loop that stopped).
+    ///
+    /// The statement runs through [`Engine::read_statement`], the same bounded, cancelled path
+    /// every other post-wait read of the read endpoint takes (#589): without a read endpoint that
+    /// is exactly `src.run(mv::exec_source)` as the shared code expects, and with one, a lookup
+    /// the reader's applier or a lock holds answers at the operator's bound instead of standing
+    /// in front of the flush forever.
     fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_> {
-        let (fresh, metrics) = (self.caps.fresh_snapshot, self.metrics.clone());
+        let metrics = self.metrics.clone();
         self.metrics.beat();
         Box::pin(async move {
-            let rows = self
-                .src
-                .run(async |c| mv::exec_source(c, sql, params, fresh).await)
-                .await?;
+            let rows = self.read_lookup(sql, params).await?;
             Metrics::add(&metrics.lookup_queries, 1);
             Ok(rows)
         })

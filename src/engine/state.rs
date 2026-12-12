@@ -721,8 +721,8 @@ impl Engine {
         // forever, which `txn_foreign` exists to prevent — and the recheck of declared indexes wakes
         // the flush of every live view each period (#585). The row such a save leaves is the pair it
         // stored, a position and the set that belongs to it; a resume from it re-reads the own save
-        // and nothing else. `executed_dirty` stays what it is everywhere else: the render cache's
-        // flag, so the next save that goes renders the whole set.
+        // and nothing else. `executed_renders` stays what it is everywhere else: the render caches'
+        // flags, so the next save that goes renders the whole set.
         let position_moved = self.persist_needed && pos != self.persisted_at;
         if !force && !position_moved && !self.set_pending && self.gtid_seed_hiw.is_none() {
             self.last_persist = Instant::now();

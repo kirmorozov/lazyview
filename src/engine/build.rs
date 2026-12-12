@@ -158,15 +158,25 @@ impl Engine {
         // had consumed at spawn, before the seed and the one big SELECT, on the read
         // connection; the probe DDL runs on a writer session of its own. `None` ⇒ today:
         // one connection, no wait.
+        // The *wait* text, not the set text ([`Engine::executed_wait_text`]): this string is
+        // handed to the server as the argument of its timed wait, and on MariaDB the set form a
+        // cursor carries is the interval grammar (`0-33511-1-9`), which its
+        // `MASTER_GTID_WAIT` answers `ERROR 1941: Could not parse GTID list` — every build of a
+        // lane died at its first read while the flush's own wait, rendering the same set the
+        // wait's way, was answered normally. `last_gtid` is one transaction's own id, which both
+        // grammars spell the same.
+        // `ask` is this run's own read-role answer, asked before the render: a run with no read
+        // endpoint builds no barrier at all below, so it renders no text for it either.
         let rb_target = self
-            .executed_gtid_text()
+            .executed_wait_text(self.read_role.is_some())
             .or_else(|| self.last_gtid.clone())
             .filter(|t| !t.is_empty());
         let rb = self.read_role.as_ref().map(|rr| ReadBarrier {
             target: rb_target,
             ceil_s: rr.ceil_s(),
             bound_ms: rr.bound_ms,
-            endpoint: rr.endpoint.clone(),
+            endpoint: rr.bound.endpoint.clone(),
+            wsrep: rr.wsrep,
             ctrl_opts: rr.ctrl_opts.clone(),
             flavor: self.flavor,
         });
@@ -2349,9 +2359,16 @@ pub(super) async fn build_task(
         // (the supervisor retries it) — never stale rows, never a silent source fallback.
         if let Some(rb) = &read_barrier {
             if let Some(t) = rb.target.as_deref() {
-                let (flavor, ceil_s, bound_ms) = (rb.flavor, rb.ceil_s, rb.bound_ms);
-                let wait =
-                    wait_for_read_position(&mut src, flavor, t, ceil_s, &rb.endpoint, bound_ms);
+                let (flavor, ceil_s, bound_ms, wsrep) = (rb.flavor, rb.ceil_s, rb.bound_ms, rb.wsrep);
+                let wait = wait_for_read_position(
+                    &mut src,
+                    flavor,
+                    wsrep,
+                    t,
+                    ceil_s,
+                    &rb.endpoint,
+                    bound_ms,
+                );
                 on_source(&src_peer, every, m, wait)
                     .await
                     .with_context(|| format!("the build of `{name}` cannot read its source"))?;

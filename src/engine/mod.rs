@@ -35,7 +35,7 @@ use tracing::{info, warn};
 
 mod build;
 mod catchup;
-mod connect;
+pub(crate) mod connect;
 mod fence;
 mod flush;
 mod indexes;
@@ -55,6 +55,7 @@ pub(crate) mod sweep;
 
 use self::connect::SourceConn;
 pub use self::connect::BINLOG_CONNECT_TIMEOUT;
+use self::fence::ExecutedRenders;
 pub(crate) use self::fence::LEADER_HOLD_WORDS;
 pub use self::startup::run;
 
@@ -1105,10 +1106,24 @@ struct StreamingGauge(Arc<Metrics>);
 /// `LAZYVIEW_DSN`, the writer's own timing fallbacks stand, and no barrier is ever asked
 /// (`read_barrier` answers without touching the server).
 struct ReadRole {
-    /// `host:port` of the endpoint, as every read error and the startup refusal name it.
-    endpoint: String,
-    /// The operator's bound for one batch wait, ms (`LAZYVIEW_READ_MAX_LAG_MS`).
+    /// The read endpoint's statement bound and cancel (the one bounded path, [`super::connect::ReadBound`],
+    /// built from the read Opts at connect): the engine's flush runs every post-wait statement of a
+    /// batch through it (`Engine::read_statement`).
+    bound: crate::engine::connect::ReadBound,
+    /// The operator's bound for one batch wait, ms (`LAZYVIEW_READ_MAX_LAG_MS`). The wait's own
+    /// timeout argument is [`ReadRole::ceil_s`] of it.
     bound_ms: u64,
+    /// The read endpoint is a wsrep (Galera) member, as [`crate::source::init_read_session`] found
+    /// it on this connection: a member has no applier, so the batch fences on the provider's
+    /// session-causal guard plus a coverage check of the member's own GTID state instead of asking
+    /// it `MASTER_GTID_WAIT` — a question a member answers as "no" for a set it holds (see
+    /// [`Engine::read_wait_on`]). Re-read on every heal, because a heal may connect elsewhere.
+    wsrep: bool,
+    /// The `src` connection's server-side id, as the last batch wait saw it (see
+    /// [`Engine::read_wait_on`]): the statement bound of §4 cancels *that* session, so the cancel
+    /// needs the id without asking the blocked connection for it. `None` until a wait has run on
+    /// the current connection (a reconnect clears it).
+    read_id: Option<u32>,
     /// The writer-side connection: the probe view (DDL) and the writer checks that a read-only
     /// replica refuses stay here (PR G §2: the read connection carries read-only statements
     /// only; a replica without GTIDs never got this far — §6 refused it at connect).
@@ -1127,6 +1142,8 @@ struct ReadBarrier {
     ceil_s: u64,
     bound_ms: u64,
     endpoint: String,
+    /// As [`ReadRole::wsrep`]: the build's one wait fences the same way the batch's does.
+    wsrep: bool,
     ctrl_opts: Opts,
     flavor: Flavor,
 }
@@ -1335,10 +1352,15 @@ struct Engine {
     /// on `Item::Gtid` (in place — the only per-transaction cost), never re-rendered there.
     /// Rendered only where a cursor is persisted or a fence waits (ruling 6).
     executed: source::mysql::GtidSet,
-    /// Render cache for `executed`: dirtied by a merge, rebuilt on the first reader that needs
-    /// the text in a flush (the position save, the fence), never on the event path.
-    executed_text: Option<String>,
-    executed_dirty: bool,
+    /// The two render caches of `executed` — the cursor's `[g=…]` text and the read endpoint's
+    /// wait text — rendered on demand and invalidated together, never on the event path.
+    executed_renders: ExecutedRenders,
+    /// The read endpoint's wait that failed last, and until when the same position is not asked
+    /// again (one batch window: see [`Engine::read_wait_on`]).
+    read_hold: Option<(String, Instant)>,
+    /// Whether the last [`Engine::read_wait_on`] sent a statement (WARN) or held its answer
+    /// (DEBUG): the caller of the batch wait logs with this.
+    read_asked: bool,
     /// High-water mark of the seeding read (see the seeding block of `run`): the stream must
     /// consume through this position before the set may be persisted or anchor a dump. A set
     /// seeded from the server's executed state also claims transactions committed after the
