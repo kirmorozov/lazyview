@@ -179,6 +179,22 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 # sides from the map. (No apostrophe anywhere in these blocks: they sit inside a single-quoted
 # assignment, so one would end the string and break the script.)
 tests/pgsrc_slot.rs                      base lts pgsrc
+# the H2 failover readiness verdict (#57): its one test drives `pgsrc::ha::readiness` over the
+# ordinary session against a live PostgreSQL SOURCE -- it makes a slot without the failover flag,
+# re-makes it through the very statement lazyview PRINTED as the fix for an operator (that is how
+# "the fix names the real statement" is proven: the text is executed), and proves the verdict reads
+# only by running it on a session the server itself keeps read-only, where an INSERT into a table of
+# this leg is refused and the same INSERT is accepted for the operator session. No pg_stat_database
+# counting and no settle windows (lv-super ruling 2026-12-11): what the leg waits for, it waits for
+# as a condition with a value it knows. So it is a `pgsrc` leg of the step
+# "failover readiness verdict (pg17 + pg18 + pg19, blocking)" of integration-pgsrc over the three
+# pins the floor keeps, with the same require-by-name gate as the smoke, the transport and the
+# slot legs; in a group cell it would only print a SKIP (a cell has no PostgreSQL source), so as
+# a leg of `pgsrc` it lands in the --skip list of the cells. Rule 2 of the self-test fails when
+# the legs run somewhere the path does not route, and rule 7 pins both sides from the map. (No
+# apostrophe anywhere in these blocks: they sit inside a single-quoted assignment, so one would
+# end the string and break the script.)
+tests/pgsrc_ha.rs                        base lts pgsrc
 # the S2e connect preflight (#57): its one test drives the five probes of src/pgsrc/preflight.rs
 # against a live PostgreSQL SOURCE -- the positive (a correctly configured source passes all five,
 # as a role that holds REPLICATION and is no superuser) and every refusal the harness can create on
@@ -230,6 +246,18 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # of `pgsrc` each lands in the cells --skip list instead. Rule 2 fails when a leg runs where this rule
 # does not route, and rule 7 pins both sides.
 tests/pgsrc_items.rs                     base lts pgsrc
+# the S3a xid visibility fence (#57): its two tests drive the fence on a real server — the reader
+# batch the stream itself filled fences Exact, a transaction a second session holds open answers
+# NotYet (the live meaning of pg_visible_in_snapshot saying no, the one state a flush must not
+# read over), the same xid flips to Exact when that session commits, an unreachable session
+# answers Unknown with its error kept and transient, and an empty batch asks nothing at all. So
+# they are pgsrc legs of the step "the xid fence (pg17 + pg18 + pg19, blocking)" of
+# integration-pgsrc, with the same require-by-name gate as the slot and items legs. A group cell
+# has no source to hold a transaction open against, so there they would only print a SKIP for the
+# guard of #285 to turn red; as legs of pgsrc they land in the --skip list of the cells instead.
+# Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides. (No
+# apostrophe in this block: it sits inside the single-quoted MAP assignment.)
+tests/pgsrc_fence.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -551,7 +579,12 @@ pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 pgsrc_items         pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it  pgsrc
+pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
+pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
+lib                 pgsrc::fence::tests::                               base pgsrc
+pgsrc_ha            pgsrc_ha_readiness_prints_the_real_statement                    pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
+lib                 pgsrc::ha::tests::                                base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
@@ -1147,6 +1180,11 @@ self_test() {
   #    HA rule of 2026-12-03 depends on -- and src/pgsrc/slot.rs is the code that suite proves, so
   #    both must keep selecting the job that has a PostgreSQL source: narrowed to `base` alone, a
   #    broken slot lifecycle would ship while integration-pgsrc stayed green.
+  #    The next two pins are the S3a xid fence (#57): tests/pgsrc_fence.rs is the only place the
+  #    live snapshot answers (NotYet for a held-open transaction, Unknown on a dead session) are
+  #    observed on a real server, and src/pgsrc/fence.rs is the code that suite proves -- narrowed
+  #    to base alone, a fence that always answered Exact would ship while integration-pgsrc stayed
+  #    green (the vacuous-Exact class of bug this pin exists to catch).
   #    The next two pins are the S2e connect preflight (#57): tests/pgsrc_preflight.rs is the only
   #    place the five probes of src/pgsrc/preflight.rs meet a live catalog -- the publication columns,
   #    pg_publication_tables with its row filter and column list, pg_class.relreplident, the role
@@ -1184,6 +1222,8 @@ tests/pgsrc_transport.rs pgsrc/full
 src/pgsrc/transport.rs   pgsrc/full
 tests/pgsrc_slot.rs      pgsrc/full
 src/pgsrc/slot.rs        pgsrc/full
+tests/pgsrc_fence.rs     pgsrc/full
+src/pgsrc/fence.rs       pgsrc/full
 tests/pgsrc_preflight.rs pgsrc/full
 src/pgsrc/preflight.rs   pgsrc/full
 tests/pgsrc_cursor.rs    pgsrc/full
