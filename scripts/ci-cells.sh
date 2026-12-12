@@ -12,8 +12,10 @@
 #   scripts/ci-cells.sh --soak30-names          the check names of the 30-minute smoke (its own matrix;
 #                                               NEVER one a pull request runs, so never from --jobs)
 #   scripts/ci-cells.sh --nightly-jobs          the job ids of soak.yml, the graph nightly.yml calls
-#                                               (soak-smoke and the two advisory legs, #327): the jobs the
-#                                               map knows that are not in ci.yml
+#                                               (soak-smoke, its `soak-proved` guard #717, and the two
+#                                               advisory legs): the jobs the map knows are NOT in ci.yml,
+#                                               so rule 6 refuses any of them there -- which is what keeps
+#                                               the guard from being swapped for a same-named stub
 #   scripts/ci-cells.sh --required BASE HEAD    the blocking check names a ready PR with that diff must pass
 #   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT and
 #                                               LABELS in the environment and the PR's files on stdin
@@ -730,13 +732,18 @@ cells_json() { # units...
 # the `name:` of a job (plain names; the matrix jobs are rendered below). The awks read to the
 # end: an early exit would SIGPIPE `git show` and fail the pipeline under pipefail.
 CI_YML=.github/workflows/ci.yml
-# #327: the nightly's jobs -- `soak-smoke`, `gr84-mp`, `galera114-rsu` -- live in soak.yml, the graph
-# nightly.yml calls, because a called reusable workflow's WHOLE graph is checked against the caller's
-# permission ceiling, and ci.yml's graph carries the publishing `image`/`release` jobs. The map here
-# is still the one definition of what CI runs, so the name and invocation readers cover BOTH files: a
-# check name of the nightly's smoke is as much this map's as a check name of `integration`.
+# #327: the nightly's jobs -- `soak-smoke`, its `soak-proved` guard (#717), `gr84-mp`, `galera114-rsu` --
+# live in soak.yml, the graph nightly.yml calls, because a called reusable workflow's WHOLE graph is
+# checked against the caller's permission ceiling, and ci.yml's graph carries the publishing
+# `image`/`release` jobs. The map here is still the one definition of what CI runs, so the name and
+# invocation readers cover BOTH files: a check name of the nightly's smoke is as much this map's as a
+# check name of `integration`. That is exactly why the list has to be COMPLETE: `job_name` reads both
+# files, so an id missing here is answered by a same-named job ANYWHERE (rule 9's --names cannot see the
+# difference), and rule 6's loop here refuses these ids in ci.yml only for the ids it holds. `soak-proved`
+# joined it for #717: deleting it from soak.yml and adding a stub that prints ok to ci.yml was otherwise
+# invisible to the self-test -- the nightly loses its guard and the map still prints ok.
 SOAK_YML=.github/workflows/soak.yml
-NIGHTLY_JOBS=" soak-smoke gr84-mp galera114-rsu "   # job ids that live in $SOAK_YML, not in $CI_YML
+NIGHTLY_JOBS=" soak-smoke soak-proved gr84-mp galera114-rsu "   # job ids that live in $SOAK_YML, not in $CI_YML
 yml_text() { local f=$1; if [ -n "${CI_REF:-}" ]; then git show "$CI_REF:$f"; else cat "$f"; fi; }
 ci_text() { yml_text "$CI_YML"; }
 # soak.yml at CI_REF may not exist yet (--required asks a branch that predates #327): an empty answer is
@@ -1016,6 +1023,91 @@ invocations() {
   ' "$CI_YML" "$SOAK_YML" $(step_scripts)
 }
 
+# The teeth of #717's guard, read by rule 6. soak.yml's `soak-proved` is the one job that reddens a
+# nightly which ran no 30-minute smoke, so the map pins that it still JUDGES the smoke. The step's WORDS
+# are free -- the read may be the SMOKE_RESULT env or an inline `${{ needs.soak-smoke.result }}`, the test
+# may be `[` or `[[`, the two operands may swap -- its VERDICT is not: one top-level `if` whose whole
+# condition is that one value compared against the literal `success` with `!=`, and a then-branch that ends
+# the run. Every other shape is a guard that judges nothing, and a guard that judges nothing is exactly how
+# #717 stayed a green nightly with no soak in it. Reads the job block (rule 6's extraction) on stdin and
+# prints one word, for rule 6 to put a message on:
+#   ok        the guard bites
+#   none      no comparison of the smoke's result with `success` is left in the step
+#   detached  what it compares is not a value THIS job binds to needs.soak-smoke.result -- a constant
+#             reads the same on every night, which is the "made constant" shape
+#   positive  it tests FOR success instead of against it: red on a good nightly, green on an empty one
+#   crowded   the condition is more than that one comparison, so an added clause can neuter it silently
+#   toothless it compares, but the failing branch never exits nonzero (`exit 1` gone, or turned to exit 0)
+soak_guard_verdict() {
+  awk '
+    function trim(s)  { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    # How far a line is indented. The script of a step has its OWN top level: the indentation of its
+    # first line after `run: |`. A comparison tucked inside another `if` is not the guard judging anything.
+    function indent(s,   p) { p = match(s, /[^ \t]/); return (p ? p - 1 : 100000) }
+    # an operand stripped of syntax only: the quotes, the $ and the braces of an expansion
+    function strip(s) { gsub(/["\047`]/, "", s); gsub(/[${}[:space:]]/, "", s); return s }
+    function cnt(s, t,   n, x) { n = 0; x = index(s, t); while (x) { n++; s = substr(s, x + length(t)); x = index(s, t) } return n }
+    function word(s, op) { return (s ~ ("(^|[[:space:]])" op "([[:space:]]|$)")) ? 1 : 0 }
+    # a name the step compares is the smoke result only if THIS job binds it to needs.soak-smoke.result
+    function bound(n,   k) {
+      for (k = 1; k <= NR; k++)
+        if (L[k] ~ ("(^|[^A-Za-z0-9_])" n "[[:space:]]*[:=]") && L[k] ~ /needs\.soak-smoke\.result/) return 1
+      return 0 }
+    # the branch a true condition takes, up to its else/elif/fi, has to end the run
+    function bites(i,   k, t) {
+      for (k = i; k <= NR; k++) {
+        t = trim(L[k])
+        if (k == i && sub(/^.*then[[:space:]]*/, "", t) == 0) continue
+        if (t ~ /^(else|elif|fi)([^A-Za-z0-9_]|$)/) return 0
+        if (t ~ /(^|[;&|([:space:]])exit[[:space:]]+"?[1-9]/) return 1 }
+      return 0 }
+    # "" for "this line is not a comparison", else the code for the shape that is left
+    function verdict(i,   t, c, r, bangs, ops, neq, a, b, lit, P) {
+      t = trim(L[i])
+      if (t !~ /^(if|elif)[[:space:]]/) return ""
+      c = t; sub(/^if[[:space:]]+/, "", c); sub(/^elif[[:space:]]+/, "", c)
+      sub(/;[[:space:]]*then[[:space:]]*$/, "", c)
+      gsub(/\[\[/, " ", c); gsub(/\]\]/, " ", c); gsub(/\[/, " ", c); gsub(/\]/, " ", c)
+      bangs = 0
+      while (c ~ /^![[:space:]]*/) { bangs++; sub(/^![[:space:]]*/, "", c) }
+      gsub(/[[:space:]]-ne[[:space:]]+/, " != ", c); gsub(/[[:space:]]-eq[[:space:]]+/, " == ", c)
+      r = c; gsub(/!=/, " ", r); gsub(/==/, " ", r)
+      ops = cnt(c, "!=") + cnt(c, "==") + cnt(r, "=") + cnt(r, "&&") + cnt(r, "||") + cnt(r, "!") \
+            + word(r, "-a") + word(r, "-o") + word(r, "-lt") + word(r, "-le") + word(r, "-gt") + word(r, "-ge")
+      if (ops == 0) return ""
+      if (ops != 1) return "crowded"
+      if (cnt(c, "!=") == 1)      { neq = 1; split(c, P, "!=") }
+      else if (cnt(c, "==") == 1) { neq = 0; split(c, P, "==") }
+      else                        { neq = 0; split(c, P, "=") }
+      a = strip(P[1]); b = strip(P[2])
+      if (a ~ /needs\.soak-smoke\.result/ || (a ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && bound(a)))      lit = b
+      else if (b ~ /needs\.soak-smoke\.result/ || (b ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && bound(b))) lit = a
+      else return "detached"
+      if (lit !~ /(^|[^A-Za-z0-9_])success([^A-Za-z0-9_]|$)/) return "none"
+      if ((neq && bangs % 2 == 0) || (!neq && bangs % 2 == 1)) return (bites(i) ? "ok" : "toothless")
+      return "positive" }
+    { L[NR] = $0 }
+    END {
+      # each `run: |` block has its own top level: the indentation of its first line
+      base = -1; inrun = 0
+      for (i = 1; i <= NR; i++) {
+        t = L[i]
+        if (t ~ /^[[:space:]]*run:[[:space:]]*[|>]/) { inrun = 1; base = -1; continue }
+        if (!inrun || t ~ /^[[:space:]]*$/) continue
+        n = indent(t)
+        if (base < 0) base = n
+        if (n < base) { inrun = 0; continue }
+        TOP[i] = (n == base) }
+      code = "none"
+      for (i = 1; i <= NR; i++) {
+        if (!TOP[i]) continue
+        v = verdict(i)
+        if (v == "ok") { print "ok"; exit }
+        if (v != "" && code == "none") code = v }
+      print code
+    }'
+}
+
 # ---- the self-test ------------------------------------------------------------------------------------
 self_test() {
   local rc=0 p r b t u j s manifest=${1:-}
@@ -1185,9 +1277,74 @@ self_test() {
     !done && /^  soak-smoke:[[:space:]]*$/ { f = 1; next }
     f && /^  [^ #]/ { done = 1; next }
     f && !done && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; done = 1 }' "$SOAK_YML")
-  [ -n "$sm_if" ] || err "soak.yml's soak-smoke job has no if: the self-test cannot read which events run it"
-  case $sm_if in *pull_request*) err "soak.yml's soak-smoke if names pull_request ($sm_if): the 30-minute smoke is the nightly's";; esac
-  case $sm_if in *schedule*workflow_call*) ;; *) err "soak.yml's soak-smoke if must keep the nightly, schedule and workflow_call: '$sm_if'";; esac
+  [ -n "$sm_if" ] || err "soak.yml's soak-smoke job has no if: the self-test cannot read what runs the nightly's mandatory leg"
+  # #717: this used to demand the WORDS of a positive event list (`schedule` then `workflow_call`, no
+  # `pull_request` anywhere in the line). That is a wording snapshot, and a wording snapshot is what let the
+  # schedule run no soak at all: an `if` that asks github.event_name to be one of a list does not fail when
+  # the name stops matching, it skips the job, and a skipped job is green. Read the INVARIANT instead — the
+  # mandatory leg must keep its status check, must be able to be false, and must not be able to run on a
+  # pull request. The last one is enforced below, where it actually lives: this file's own `on:` arms.
+  case $sm_if in *'!cancelled()'*) ;; *) err "soak.yml's soak-smoke if lost the !cancelled() status check ($sm_if): without it a cancelled run and a run that skipped the mandatory smoke read the same";; esac
+  local sm_rest="${sm_if#*'!cancelled()'}"
+  sm_rest="${sm_rest//'\${{'/}"; sm_rest="${sm_rest//'}}'/}"
+  sm_rest=$(tr -d '[:space:]' <<<"$sm_rest"); sm_rest=${sm_rest//&&/}
+  if [ -z "$sm_rest" ] || [ "$sm_rest" = true ]; then
+    err "soak.yml's soak-smoke if is trivially true ($sm_if): a mandatory leg whose if cannot come out false lets a genuine skip pass as green (#717: a nightly that runs nothing is worse than a red one)"
+  fi
+  case $sm_if in *"== 'pull_request'"*|*'== "pull_request"'*) err "soak.yml's soak-smoke if selects pull_request ($sm_if): the 30-minute smoke is the nightly's, no pull request runs it (#449's ready run 46774329279)";; esac
+  # an "everything except" gate is honest only if the event it excludes IS the pull request
+  if grep -q "event_name != " <<<"$sm_if" && ! grep -qE "event_name != 'pull_request'|event_name != \"pull_request\"" <<<"$sm_if"; then
+    err "soak.yml's soak-smoke if excludes an event other than the pull request ($sm_if): an 'everything except' gate that still includes pull_request would put a 30-minute soak on a pull request"
+  fi
+  # Where rule 6's purpose really lives, and what its substring ban only imitated: no pull request can
+  # reach this file at all. Both halves are structural, so neither depends on how a job's `if` is worded.
+  if awk '/^on:/ { f = 1; next } f && /^[^ #]/ { exit } f' "$SOAK_YML" | grep -qE '^[[:space:]]+pull_request\b'; then
+    err "$SOAK_YML grew a pull_request arm: the 30-minute smoke would become reachable from a pull request, which no run of ci.yml may pay for and no PR may skip-green (#327, #717)"
+  fi
+  if grep -qE 'uses:[[:space:]]*\./\.github/workflows/soak\.yml' "$CI_YML"; then
+    err "$CI_YML calls $SOAK_YML: every event of ci.yml, pull_request included, would then reach the nightly's 30-minute smoke — the job belongs to soak.yml, which only nightly.yml calls (#327, #717)"
+  fi
+  #    And the teeth, which everything above only surrounds. What keeps a nightly that ran NO 30-minute
+  #    smoke from reading green is one job: soak.yml's `soak-proved`. #717's review found that the map pinned
+  #    everything AROUND it — the matrix names, the `on:` arms, the smoke's own `if` — but never that the
+  #    guard still JUDGES anything, so the defect class #717 is about could return through a second door:
+  #    somebody tidies the step, the guard stops comparing, `--self-test` still prints ok. Each of these was
+  #    silent before: the `needs:` edge to the smoke deleted (its needs.soak-smoke.result is then nobody's
+  #    result), the comparison removed, turned round, made to compare a constant, or neutered by a second
+  #    clause, the failing branch without its `exit`, `continue-on-error` added to the one job whose whole job
+  #    is to redden the run, the job's `!cancelled()` dropped, and the job replaced in ci.yml by a same-named
+  #    stub (which `--names` cannot see, since `job_name` reads both files — that half is `NIGHTLY_JOBS` above
+  #    plus the loop that reads it). Probe runs 48966163521
+  #    (success, both smokes and the guard green) and 48970001712 (failure, smokes skipped, guard red) prove
+  #    the BEHAVIOUR is right today; these pins keep the map able to say so, so nobody has to read the step
+  #    to find out whether it bites. The step's words stay free (see soak_guard_verdict); its verdict is not.
+  local gp gp_needs gp_if gp_coe gv
+  gp=$(awk '!s && /^  soak-proved:[[:space:]]*$/ { s = 1; next } s && /^  [^ #]/ { exit } s' "$SOAK_YML")
+  if [ -z "$gp" ]; then
+    err "soak.yml has no soak-proved job at all: the guard that reddens a nightly which ran no 30-minute smoke is gone, so a skipped smoke would read green (#717; rule 9 reports the missing check name too)"
+  else
+    gp_needs=$(awk '
+      !k && /^    needs:/ { k = 1; sub(/^    needs:[[:space:]]*/, ""); if ($0 ~ /[^[:space:]]/) { print; exit } next }
+      k && /^      [-A-Za-z0-9_]/ { sub(/^[[:space:]-]+/, ""); print; next }
+      k { exit }' <<<"$gp")
+    case $gp_needs in *soak-smoke*) ;; *)
+      err "soak.yml's soak-proved guard does not need soak-smoke (its needs: is '${gp_needs:-nothing}'): with no edge to the smoke, needs.soak-smoke.result is nobody's result, so the guard judges nothing and a nightly that ran no smoke reads green (#717)";; esac
+    gp_if=$(awk '/^    if:/{ sub(/^    if:[[:space:]]*/, ""); print; exit }' <<<"$gp")
+    case $gp_if in *'!cancelled()'*) ;; *)
+      err "soak.yml's soak-proved guard lost its !cancelled() (its if reads '${gp_if:-nothing}'): a nightly whose smoke was SKIPPED would skip the guard with it, and a skipped guard is green — that is exactly how #717 stayed a nightly with no soak in it";; esac
+    gp_coe=$(awk '/^[[:space:]]*continue-on-error:/ { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); if (v != "false") printf "%s ", v }' <<<"$gp")
+    [ -z "$gp_coe" ] || err "soak.yml's soak-proved guard has continue-on-error ($gp_coe): a guard you can tell to keep going is not a guard — the mandate to have run the smoke has to be able to redden the nightly (#717)"
+    gv=$(soak_guard_verdict <<<"$gp")
+    case $gv in
+      ok) ;;
+      none)      err "soak.yml's soak-proved guard no longer compares anything with success: a guard that judges nothing lets a nightly that ran no 30-minute smoke read green. Its step must test the value it reads from needs.soak-smoke.result against success and end the run when it differs (#717)";;
+      positive)  err "soak.yml's soak-proved guard tests FOR success instead of against it: the nightly would go red on a good smoke and stay green when none ran — the teeth, inverted (#717)";;
+      detached)  err "soak.yml's soak-proved guard compares a value this job never binds to needs.soak-smoke.result: a constant reads the same on every night, so the guard cannot see a smoke that never ran (#717)";;
+      crowded)   err "soak.yml's soak-proved guard judges more than the one comparison of needs.soak-smoke.result with success, so a second clause can neuter it in silence: keep the guard's if a single test (#717)";;
+      toothless) err "soak.yml's soak-proved guard reports what it found without ending the run: its failing branch has no nonzero exit, so a nightly with no smoke prints an annotation and stays green (#717)";;
+      *)         err "soak.yml's soak-proved guard's verdict could not be read ('$gv'): the step that decides whether the smoke ran is not a shape the map can check, and an unchecked guard is an absent one (#717)";;
+    esac
+  fi
   # 7. the routes lv-super ruled on after the #449 guard PASS (ruling 2026-12-02): the shared dedup
   #    core (src/dedup/*) and the key-buffer sets (src/intset.rs) run under EVERY view on EVERY
   #    flavor, so a change to them must select at least the latest-LTS cells of every family AND the
@@ -1329,7 +1486,7 @@ PINS
   #    soak-smoke names -- and they must never be a line of any --jobs set, which is what keeps a pull
   #    request's run from claiming the nightly's check. A typo here would silently un-name a check.
   local n
-  for n in gr84-mp galera114-rsu soak-smoke scope lint unit ci-ok; do
+  for n in gr84-mp galera114-rsu soak-smoke soak-proved scope lint unit ci-ok; do
     [ -n "$(job_name "$n")" ] || err "--names $n prints nothing: $(yml_of_job "$n") has no named job '$n'"
   done
   local s30; s30=$(soak30_names)
@@ -1536,10 +1693,16 @@ src/totally_new_module.rs                 | full                                
   # before soak.yml's first merge the call below is the only way to its two advisory legs. A dropped
   # `with:` (or a dropped input) makes nightly.yml's `long_soak` box ask for the legs and silently get
   # the smoke only, which is the one coverage the split could lose without anything else noticing.
+  # #717 pins the COERCION, not the old text: `inputs` exists only for workflow_dispatch, so forwarding
+  # the raw input hands the call a null on every other trigger, and a null for a `type: boolean` input is
+  # refused before the called graph is created (`evaluate reusable workflow inputs:
+  # .github/workflows/nightly.yml (Line: 323, Col: 18): Unexpected value ''`, schedule run 48846317597:
+  # the wrapper's own 4 jobs green, soak.yml zero, no step failed). `== true` is the whole fix, so it is
+  # what this needle asks for — a "cleanup" back to the bare input re-opens the issue silently.
   local soak_call
   soak_call=$(awk '/^  soak:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl")
-  grep -qF -- 'long_soak: ${{ inputs.long_soak }}' <<<"$soak_call" \
-    || err "$nl's soak job does not forward 'long_soak: \${{ inputs.long_soak }}' to $SOAK_YML: the manual box would ask for the two advisory cluster legs and get none, and a branch would have no way to prove them (#327)"
+  grep -qF -- 'long_soak: ${{ inputs.long_soak == true }}' <<<"$soak_call" \
+    || err "$nl's soak job does not forward the box COERCED ('long_soak: \${{ inputs.long_soak == true }}') to $SOAK_YML: the bare \${{ inputs.long_soak }} is null on the schedule, and GitHub then refuses the whole call, so the nightly runs no soak at all (#327, #717)"
   grep -qE '^      long_soak:$' <<<"$on_block" \
     || err "$nl declares no long_soak workflow_dispatch input: $SOAK_YML's box would have nothing to forward, and the legs would be unreachable from a branch"
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
