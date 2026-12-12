@@ -26,15 +26,20 @@
 //! `the_keep_size_warning_fires_once_per_crossing_of_the_bound` in [`lazyview::pgsrc::slot`] (the
 //! parse, and one log line per crossing instead of one per measurement).
 //!
-//! # Why the crossing leg sets the bound on its own sessions
+//! # Why the crossing leg bounds a database of its own
 //!
-//! `max_slot_wal_keep_size` is `PGC_SUSET`, so this leg's user (the grid's superuser `lv`) may set
-//! it, and putting it in the DSN's `options` startup parameter sets it on the two sessions this
-//! reader opens and nowhere else — the grid's own value stays `-1`, no other leg of the job is
-//! bounded by this one, and no restart or `ALTER SYSTEM` is involved. The bound sits far above what
-//! the leg writes to get a slot with a resume point (its DDL, the publication, a one-row insert) and
-//! far below what its burst writes: a bound that phase already exceeded would cancel the session
-//! before there was anything to warn about.
+//! The bound has to be the SERVER's, not a number the leg keeps beside it: the leg asserts what
+//! `PgReader` parsed out of `pg_settings`, so the setting has to be really set where the reader asks.
+//! `max_slot_wal_keep_size` is `PGC_SUSET`, and PostgreSQL refuses such a parameter in the startup
+//! packet (`FATAL: parameter "max_slot_wal_keep_size" cannot be changed now` — the `options` route
+//! `pgsrc_items` uses for `wal_sender_timeout` works only because that one is settable at startup).
+//! What does carry a `PGC_SUSET` value, for a superuser, is the database: this leg creates a database
+//! of its own, `ALTER DATABASE`s the bound onto it and connects both of its sessions there, so the
+//! bound is the server's own answer for exactly those sessions — no `ALTER SYSTEM`, no reload, no
+//! restart, and no other leg of the job is bounded by it, because no other leg is in that database.
+//! The bound sits far above what the leg writes to get a slot with a resume point (its DDL, the
+//! publication, a one-row insert) and far below what its burst writes: a bound that phase already
+//! exceeded would cancel the session before there was anything to warn about.
 //!
 //! And a crossing does cancel it, on a server that bounds its slots: the reader compares the
 //! server's position with what this instance acked, the walsender compares the same reserved WAL
@@ -93,9 +98,10 @@ const LAG_STEP: u64 = 1 << 20;
 ///
 /// [`pg_current_wal_flush_lsn`]: https://www.postgresql.org/docs/current/functions-admin.html
 const WAL_SLACK: u64 = 8 << 20;
-/// The bound the crossing leg puts on its own sessions, in bytes: far above the tens of kilobytes
-/// of WAL that leg writes to get a slot with a resume point, and far below the burst that crosses
-/// it.
+/// The bound the crossing leg puts on its own database, in bytes: far above the tens of kilobytes
+/// of WAL that leg writes to get a slot with a resume point, far below the burst that crosses it,
+/// and far below the 64 MiB the walsender queue may hold (`QueueBudget::default`) — a bound the
+/// producer could not queue past would be a bound the gauge could never measure, and so never warn.
 const KEEP_SIZE: u64 = 2 << 20;
 /// The flushes the crossing leg takes after the drain ended, as the flush pass takes them (it
 /// measures on every pass, item or no item). Enough of them that one line for the crossing is a
@@ -461,6 +467,17 @@ async fn pgsrc_metrics_publishes_the_slots_positions_for_the_gauges() {
         .await
         .expect("the committed INSERT the stream must carry");
     let ack = read_commit_with(&mut reader, &value).await;
+    // Carried is not promised. The stream has this commit's `end` in hand, and the gauge still says
+    // nothing, because `flush_lsn` is the CONSUMER's promise and [`PgReader::acknowledge`] is the
+    // only thing that moves it: a stream that has read WAL without committing to it keeps the resume
+    // point where it was, which is what saves a restart from skipping what never reached a target.
+    assert_eq!(
+        reader.observe_slot().flush_lsn,
+        0,
+        "the stream carried a transaction up to {ack:x} and promised nothing to the server"
+    );
+    // The promise the flush pass makes, made the way the flush pass makes it.
+    reader.acknowledge(ack);
     let just_acked = reader.observe_slot();
     assert_eq!(
         just_acked.flush_lsn, ack,
@@ -608,25 +625,41 @@ async fn pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size()
         return;
     };
     let _turn = SERVER.lock().await;
-    // The bound on this leg's own sessions (see the module doc): `-c` in the startup packet's
-    // `options`, the route `pgsrc_items` uses for `wal_sender_timeout`. Both of the reader's sessions
-    // carry it — the ordinary one, where the setting is read, and the walsender.
-    let dsn = format!(
-        "{}?options=-c%20max_slot_wal_keep_size%3D{}kB",
-        servers[0].base_dsn,
-        KEEP_SIZE >> 10
-    );
-    let admin = pg::connect(&dsn)
+    // The bound has to be the SERVER's own answer where the reader asks it (module doc): a
+    // `PGC_SUSET` parameter cannot ride the startup packet, so this leg creates a database of its
+    // own, `ALTER DATABASE`s the bound onto it, and runs everything — table, publication, slot, both
+    // of the reader's sessions — inside that database. Nothing else on the server is bounded by it,
+    // and its teardown takes the bound with it.
+    let base = servers[0].base_dsn.clone();
+    let admin = pg::connect(&base)
         .await
         .expect("admin connection to the PostgreSQL source");
 
     let sfx: u32 = rand::random();
     let instance = format!("mwarn{sfx}");
+    let db = format!("lvsrc_mwarn_db_{sfx}");
     let tbl = format!("lvsrc_mwarn_{sfx}");
     let publication = format!("lvsrc_mwarn_pub_{sfx}");
     let slot = lazyview::pgsrc::slot::slot_name(&instance);
     let value = format!("warn-{sfx}");
-    create_source(&admin, &tbl, &publication).await;
+    let qdb = format!("\"{db}\"");
+    admin
+        .batch_execute(&format!("CREATE DATABASE {qdb}"))
+        .await
+        .expect("a database of this leg's own, so the bound touches nothing else on the server");
+    admin
+        .batch_execute(&format!(
+            "ALTER DATABASE {qdb} SET max_slot_wal_keep_size = '{}kB'",
+            KEEP_SIZE >> 10
+        ))
+        .await
+        .expect("the bound on this leg's own database (the grid's `lv` is a superuser, which is \
+                 what may set a PGC_SUSET parameter)");
+    let dsn = common::dsn_with_db(&base, &db);
+    let src = pg::connect(&dsn)
+        .await
+        .expect("a session in the leg's own database, for its table and its writes");
+    create_source(&src, &tbl, &publication).await;
 
     let mut reader = open_reader(&dsn, &instance, &publication).await;
     let mut m = Measures::default();
@@ -637,18 +670,21 @@ async fn pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size()
     assert_eq!(
         opened.keep_size_bytes,
         Some(KEEP_SIZE),
-        "the reader read the bound these sessions were opened with"
+        "the bound this leg's database was given, in the bytes the reader made of what \
+         `pg_settings` answered on its own session"
     );
 
-    // One commit, acked: the slot has a resume point, and everything after it is the gap.
-    admin
-        .execute(
-            &format!("INSERT INTO {tbl}(id, v) VALUES (1, $1)"),
-            &[&value],
-        )
-        .await
-        .expect("the committed INSERT that gives the slot a position to ack");
+    // One commit, acked: the slot has a resume point, and everything after it is the gap. The ack is
+    // this leg's own promise, and the one that decides where the gap starts (`pgsrc_metrics_publishes_
+    // the_slots_positions_for_the_gauges` pins the carried-vs-acked difference itself).
+    src.execute(
+        &format!("INSERT INTO {tbl}(id, v) VALUES (1, $1)"),
+        &[&value],
+    )
+    .await
+    .expect("the committed INSERT that gives the slot a position to ack");
     let ack = read_commit_with(&mut reader, &value).await;
+    reader.acknowledge(ack);
     let at_ack = reader.observe_slot();
     m.note(&at_ack);
     assert_eq!(
@@ -660,7 +696,7 @@ async fn pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size()
     // per pass. The line has to arrive once, across all of them — including the passes after the
     // server itself noticed the bound and ended the session, which is what a bound is for.
     let (cap, guard) = capture_logs();
-    insert_burst(&admin, &tbl, &value).await;
+    insert_burst(&src, &tbl, &value).await;
     let d = drain_to_commit(&mut reader, &value).await;
     for _ in 0..FLUSHES_AFTER_DRAIN {
         let lag = reader.observe_slot();
@@ -670,19 +706,27 @@ async fn pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size()
     let log = cap.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (drained, widest, passes) = (d.items, m.widest, m.passes);
 
-    // --- teardown first ---
+    // --- teardown first: the sessions, then the slot, then the database the bound lives on ---
     let closed = reader.close().await;
-    let dropped = drop_slot(&admin, &slot).await;
     // A session the server ended first (its own bound was passed — the very event under test) is not
-    // this leg's failure; a slot that cannot be dropped, or a table left behind, is.
+    // this leg's failure; a slot that cannot be dropped, or a database left behind with its bound on
+    // it, is.
     if let Err(e) = closed {
         println!(
             "note: the reader's own close reported {e:#} (the server ends a session whose slot \
              passed its bound)"
         );
     }
-    dropped.expect("the slot is droppable once its session is gone");
-    drop_source(&admin, &tbl, &publication).await;
+    let dropped = drop_slot(&src, &slot).await;
+    drop(src);
+    let dropped_db = admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {qdb} WITH (FORCE)"))
+        .await;
+    dropped.expect(
+        "the slot is droppable once its session is gone: a slot still held would keep this leg's \
+         database, and the bound on it, behind",
+    );
+    dropped_db.expect("this leg's database is dropped, bound and table and publication with it");
 
     // --- now assert ---
     let crossed = m.crossed.expect(
