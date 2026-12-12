@@ -109,7 +109,7 @@ selftest=0
 # unmarked one is not. Run from the root of the checked tree, as the file lists below are.
 nf_step_scripts() {
   local f
-  for f in scripts/*.sh; do
+  for f in scripts/*.sh scripts/pgsrc-legs.d/*.sh; do
     [ -f "$f" ] || continue
     head -n 8 "$f" | grep -qE '^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+' && printf '%s\n' "$f"
   done
@@ -289,6 +289,12 @@ nf_wf_awk='
   BEGIN { SQ = sprintf("%c", 39); QCLS = "[" SQ sprintf("%c", 34) "]"   # both quote kinds: a name
           #                                        lives inside them (`grep -q "^test $t ..."`)
           inv_cont = 0; for_state = 0; arr_state = 0; nrec = 0; loop_n = 0 }
+  # ---- a step body that lives in a SCRIPT: one file, one step ---------------------------------
+  # The steps of a workflow file are cut by their own `- ` lines; the whole body of a script is one
+  # step, so its records have to flush -- and its scope, the binaries of its invocation, reset --
+  # when the NEXT file starts. Without this the records of the seventeen files of
+  # scripts/pgsrc-legs.d/ would all be printed once, at END, in the scope of the LAST file read.
+  FNR == 1 { flush_step(); step_suites = ""; step_unknown = 0 }
   # ---- boundaries ---------------------------------------------------------------------------
   /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { flush_step(); step_suites = ""; step_unknown = 0; next }
   /^      - / { flush_step(); step_suites = ""; step_unknown = 0; next }
@@ -306,7 +312,10 @@ nf_wf_awk='
   # ---- invocation start ---------------------------------------------------------------------
   # The triggers read $0, not s: s has its quotes stripped (a name lives inside them, so the other
   # rules need them gone), and mask_quotes needs to see the quoting to tell a command from prose.
-  inv_cont != 1 && mask_quotes($0) ~ /ci-run-binaries\.sh[ \t]+[^ \t]*manifest/ {
+  # A leg file of scripts/pgsrc-legs.d/ is the one case where the command LIVES in quotes, and it
+  # is no prose: PGSRC_CMD is the field the runner executes, so its line triggers on its own name.
+  inv_cont != 1 && ($0 ~ /^PGSRC_CMD="scripts\/ci-run-binaries\.sh[ \t]+[^ \t]*manifest/ \
+                    || mask_quotes($0) ~ /ci-run-binaries\.sh[ \t]+[^ \t]*manifest/) {
     inv_mode = "run"; inv_dd = 0; inv_exact = 0; inv_cont = 0
     tt = s; sub(/.*ci-run-binaries\.sh[ \t]+[^ \t]*manifest[ \t]*/, "", tt)
     walk(tt, ln)
@@ -393,8 +402,8 @@ nf_wf_awk='
       add_record("N", ln, tt, "name")
     next
   }
-  # ---- LAZYVIEW_TEST_STRICT ---------------------------------------------------------------------
-  match(s, /LAZYVIEW_TEST_STRICT[ \t]*[:=][ \t]*/) {
+  # ---- LAZYVIEW_TEST_STRICT (and PGSRC_STRICT, the same value as a field of a leg file) ---------
+  match(s, /(LAZYVIEW_TEST_STRICT|PGSRC_STRICT)[ \t]*[:=][ \t]*/) {
     v = substr(s, RSTART + RLENGTH)
     v = clean_val(v)
     if (v != "" && v !~ /\$/ && v !~ /^\$\{\{/) add_record("S", ln, v, "")
@@ -478,9 +487,11 @@ nf_refs_awk='
       sub(/^[^a-zA-Z]/, "", tt); sub(/^scripts\//, "", tt)
       sub(PCLS "$", "", tt)
       # A `*?$[{<>` anywhere in it, or a path separator left in what the prefix regex matched, says
-      # this was a glob, an expansion or prose, not the name of a file. scripts/ has no
-      # subdirectories today (scripts/ci-bins/ is a data dir the manifest names, not a script dir),
-      # so a separator here is never a real path; if one is ever added, this line is where to say so.
+      # this was a glob, an expansion or prose, not the name of a file. scripts/ holds one script
+      # directory besides its own files -- scripts/pgsrc-legs.d/, where every leg of
+      # integration-pgsrc lives (its files are named by a path WITH the directory, so this rule
+      # skips them, and nf_step_scripts reads them as step bodies instead) -- plus scripts/ci-bins/,
+      # a data dir the manifest names, not a script dir.
       if (tt == "" || tt ~ /[*?$\[{<>\/]/ || tail ~ /[*?$\[{<>\/]/) continue
       buf_line[++nb] = FNR; buf_kind[nb] = "script"; buf_tok[nb] = "scripts/" tt
       buf_status[nb] = (("scripts/" tt) in have_script) ? "ok" : "missing"
@@ -913,6 +924,10 @@ if [ "$selftest" -eq 1 ]; then
   FIX_SCRIPT="nf-fixture${SFX}"                # a scripts/ name only this fixture ships
   FIX_HELPER="nf-helper${SFX}"                 # a scratch a fixture WRITES and runs in one file
   FIX_STEP="nf-step-script${SFX}"              # a CI step body that lives outside the workflow
+  FIX_LEGS="pgsrc-legs.d"                      # the directory of the PostgreSQL-source legs (the
+                                               # shape scripts/pgsrc-legs.d/ ships: one file per
+                                               # row, read as a step body of its job)
+  FIX_LEG="nf-leg${SFX}"                       # the fixture's leg file inside it
   CI_BLOCK_MARKER="# ci-run-block:"             # the header marker nf_step_scripts discovers by
                                                # (assembled here for the same reason as the names
                                                # above: a marker at column 0 of this file would make
@@ -1083,6 +1098,21 @@ EOF
         'grep -q "^test chaos_alpha_runs_end_to_end \.\.\. ok$" c.log || exit 1' \
         'lv_shard_d_proof chaos chaos_beta_flaky_case "$LV_FILTER" "$run"' \
       >"$repo/scripts/${FIX_STEP}"; }
+    # One LEG of the PostgreSQL-as-source job: the shape of scripts/pgsrc-legs.d/, where a whole row
+    # of that matrix is a file the generic step sources. Two things make it a fixture of its own and
+    # not a copy of the step above: the COMMAND sits in a quoted variable assignment (PGSRC_CMD), so
+    # the invocation trigger cannot see it through mask_quotes and reads the field by name instead,
+    # and the STRICT value is a field of the file (PGSRC_STRICT), not an env line of a run block.
+    # The scope of both records is the binary of that command, and the file sits in a SUBDIRECTORY
+    # of scripts/, so this is also the case that proves nf_step_scripts looks there.
+    mkdir -p "$repo/scripts/${FIX_LEGS}"
+    { printf '%s\n' '#!/usr/bin/env bash' \
+        "${CI_BLOCK_MARKER} integration-pgsrc \"fixture leg\"" \
+        'PGSRC_LEG=fixture-leg' \
+        'PGSRC_MAJORS=(pg17 pg18)' \
+        'PGSRC_STRICT=chaos_' \
+        'PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos -- --color never --exact chaos_alpha_runs_end_to_end "' \
+      >"$repo/scripts/${FIX_LEGS}/${FIX_LEG}"; }
   }
 
   n_pass=0
@@ -1237,6 +1267,28 @@ EOF
   sed -i '2s/.*/# the marker is gone: this file is ordinary shell to the gate now/' \
     "$repo/scripts/${FIX_STEP}"
   expect "an unmarked script is not read as a CI step" 0 "0 findings" "!phantom_script_case"
+
+  # A leg file of the PostgreSQL-source job (scripts/pgsrc-legs.d/): the gate reads its PGSRC_CMD
+  # through the FIELD NAME, because mask_quotes blanks a command that lives inside quotes — so a
+  # fabricated name in that field has to block, which is what proves the field is read at all (and
+  # with it the subdirectory nf_step_scripts has to look in).
+  fresh_repo
+  sed -i 's/chaos_alpha_runs_end_to_end/phantom_leg_case/' "$repo/scripts/${FIX_LEGS}/${FIX_LEG}"
+  expect "a phantom name in a leg file blocks" 1 \
+    "phantom_leg_case" "scripts/${FIX_LEGS}/${FIX_LEG}"
+
+  # And the strict value of a leg file is read from its PGSRC_STRICT field: the same lost-switch
+  # case as the workflow env above, in the shape the leg files carry it.
+  fresh_repo
+  sed -i 's/^PGSRC_STRICT=chaos_/PGSRC_STRICT=phantom_strict_/' "$repo/scripts/${FIX_LEGS}/${FIX_LEG}"
+  expect "a leg file with a strict prefix that covers no test blocks" 1 "phantom_strict_"
+
+  # An unmarked leg file is ordinary shell (the marker is the whole wiring, here too).
+  fresh_repo
+  sed -i 's/chaos_alpha_runs_end_to_end/phantom_leg_case/' "$repo/scripts/${FIX_LEGS}/${FIX_LEG}"
+  sed -i '2s/.*/# no marker: the runner would still source this file, but the gate reads the step here/' \
+    "$repo/scripts/${FIX_LEGS}/${FIX_LEG}"
+  expect "an unmarked leg file is not read as a CI step" 0 "0 findings" "!phantom_leg_case"
 
   # The #664 shape, self-tested here together with the resolver ported from scripts/guard-mechanical.sh's
   # PIN check. The fn keeps its name AND its binary; only its module moves. A name CI asserts on is a
