@@ -350,7 +350,10 @@ fn item_kind(item: &PgItem) -> &'static str {
         PgItem::Begin { .. } => "a Begin",
         PgItem::Row { .. } => "a row",
         PgItem::Commit { .. } => "a Commit",
-        PgItem::Truncate => "a Truncate",
+        // `..` and not a bare path: #712's S3e made this a struct variant carrying the truncated
+        // relations, so the kind name is all this message can quote — the caller says what a
+        // non-row record costs, the OIDs are the engine's to name (`Reader::table`).
+        PgItem::Truncate { .. } => "a Truncate",
         PgItem::Heartbeat => "a heartbeat",
         PgItem::Other => "a record with no handling",
     }
