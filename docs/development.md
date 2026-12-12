@@ -530,9 +530,9 @@ the daemon-free kills in the plain shards — under
 ([CI and publishing](#ci-and-publishing)) and before any pilot. GitHub Actions have time limits, so
 the multi-hour soak is not a CI job; CI keeps the two bounded ones (`soak-pr`, the 5-minute smoke
 on `mysql84` and `mariadb1011`, which runs wherever the map's `soak` unit leads and in every
-comprehensive run, and `soak-smoke`, the 30-minute smoke on the same two flavors, which no pull
-request runs: it is the nightly's and a manual run's), and the long mode here runs the very same
-`soak_long` test.
+comprehensive run, and `soak-smoke`, the 30-minute smoke on the same two flavors, the job of
+`soak.yml` that no pull request runs: it is the nightly's and a manual run's), and the long mode here
+runs the very same `soak_long` test.
 
 ```sh
 scripts/soak.sh smoke [flavor]   # the 30-minute smoke (default mysql84), the whole run under the
@@ -926,10 +926,11 @@ Workflows in `.github/workflows/`:
     gate reads (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files,
     and the manifest and lockfile are not prose: the map routes each of them to the full set. The
     other workflow files are not on that list: `publish-image.yml` routes to `base e2e`, and
-    `nightly.yml` and `ci-full-label.yml` to `base` under `.github/*` — a pull request that touches
-    one of them runs those jobs, not the full set. `src/scale_check.rs` is the exception at the
-    other end: a `cfg(test)`-only report of the lib test binary that no cell reads, so it routes to
-    `base` alone, its leg in `scripts/ci-cells.sh` is `none`, and the debug lib steps of `ci.yml`
+    `nightly.yml`, `soak.yml` (the graph it calls, #327) and `ci-full-label.yml` to `base` under
+    `.github/*` — a pull request that touches one of them runs those jobs, not the full set.
+    `src/scale_check.rs` is the exception at the other end: a `cfg(test)`-only report of the lib test
+    binary that no cell reads, so it routes to `base` alone, its leg in `scripts/ci-cells.sh` is
+    `none`, and the debug lib steps of `ci.yml`
     (`unit tests`, `features`) filter it out with `--skip scale_check::core_scale` — the sweep costs
     850 s in debug and its wall column there means nothing. The `none` leg is what tells the
     self-test that the run which has that test is the nightly. There is no
@@ -947,10 +948,11 @@ Workflows in `.github/workflows/`:
     pushed again (a finished PR where the author adds the label instead of an empty commit), not the
     only way to get it. The `pull_request` event does not fire on a label, so adding it costs exactly
     one run; when that run is green, `scripts/ci-cover.sh` lets it cover the PR's next run of the
-    same sha. That dispatch is a `workflow_dispatch`, so it carries the 30-minute soak; the PR's own
-    `ci:full` run never does — no pull request runs the 30-minute smoke (`scripts/ci-cells.sh`
-    rule 6), so a pull request's run can never be the proof for a manual run. Any other label starts
-    only `ci-full-label.yml`, whose one job is skipped.
+    same sha. That dispatch is a `workflow_dispatch` too, and since #327 it runs exactly what the PR's
+    own `ci:full` run runs: the 30-minute smoke is no check of `ci.yml` at all (it is `soak.yml`'s
+    `soak-smoke`, `scripts/ci-cells.sh` rule 6), so the two differ only in their event, and a completed
+    successful pull request run of the same head covers a manual run like any other tier (the cover
+    bullet below). Any other label starts only `ci-full-label.yml`, whose one job is skipped.
   * the label **`ci:selected`** on a pull request runs the PATH-SELECTED required set — the
     units a *ready* pull request of the same diff runs — on the **draft** (owner, 2026-12-06:
     "will it speed up ci/cd?"). It is not the cheap draft base set and not the comprehensive
@@ -984,9 +986,13 @@ Workflows in `.github/workflows/`:
     30-minute smoke, which the nightly runs on main. Concurrency is per workflow and ref: the
     next push to a pull request's branch cancels its in-flight run, a run of `main` is never
     cancelled — one goes, at most one waits, and a newer merge replaces the waiting run.
-  * a **manual run** (`workflow_dispatch`, `gh workflow run ci.yml --ref <branch>`) gets the
-    comprehensive set *with* the 30-minute soak: that is how a branch proves the smoke before
-    merge. Its `long_soak` box adds the two advisory cluster legs.
+  * a **manual run** (`workflow_dispatch`, `gh workflow run ci.yml --ref <branch>`) gets the same
+    comprehensive set of `ci.yml` a push to `main` gets, so no 30-minute smoke in it: that smoke is a
+    job of `soak.yml` since #327. A branch proves the smoke and the two advisory cluster legs with
+    `gh workflow run nightly.yml --ref <branch> -f long_soak=true` (without the box, that run proves
+    the smoke alone) — the wrapper's `soak` job forwards that box to `soak.yml`, and dispatching
+    `soak.yml` by name works once the file is on the default branch (`ci.yml` has no `long_soak` box
+    any more).
   * **one proof per commit** (lv-super, 2026-12-03): a run of `ci.yml` short-circuits when a
     COMPLETED, SUCCESSFUL run of `ci.yml` on the SAME head sha already passed every check this run
     would run. The `scope` job asks `scripts/ci-cover.sh --decide`; on a cover the scope keys come
@@ -1002,23 +1008,31 @@ Workflows in `.github/workflows/`:
       (full ≥ ready ≥ fast), so every check name this run needs — from `scripts/ci-cells.sh --jobs`,
       the same names `ci ok` reads — is among the candidate's SUCCESSFUL job names. A tier is read
       off the candidate's own job names, never off a label.
-    * a manual run's proof set also holds its 30-minute smoke (and, with the `long_soak` box, the two
-      advisory cluster legs): no pull request starts them, so no pull request covers a manual run.
+    * no run of `ci.yml` has a manual-only check any more (#327): the 30-minute smoke and the two
+      advisory cluster legs are `soak.yml`'s jobs, so a manual run's proof set is exactly the
+      comprehensive set of this file and a completed successful pull request run of the same head
+      covers it under the same all-or-nothing rule. A run of `soak.yml` is never covered: the schedule
+      proves its own tree and a manual run of it is an explicit ask.
     * a stale proof is no proof: the candidate started within `LV_COVER_MAX_AGE_HOURS` (24) and at or
       after the pull request's base commit date, so a run from before `main` moved — which tested an
       older merge ref — never covers.
-  * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak jobs only — `soak-smoke` and
-    `report`, below — because every push to `main` already ran the comprehensive set on that very
-    commit; the two jobs it runs outside that called graph are its own advisory reports,
-    `scale` ([the nightly scale report](#the-nightly-scale-report)) and `throughput`
+  * the **nightly** (`nightly.yml`, 02:17 UTC) runs the soak graph only — `soak.yml`'s `soak-smoke`,
+    its `soak-proved` guard, the two advisory cluster legs and `report`, below — because every push to
+    `main` already ran the comprehensive set on that very commit; the two jobs it runs outside that
+    called graph are its own advisory reports, `scale`
+    ([the nightly scale report](#the-nightly-scale-report)) and `throughput`
     ([the nightly throughput report](#the-nightly-throughput-report)).
   * **the soaks**: the 5-minute `soak-pr` on `mysql84` and `mariadb1011` is the pull request's
     soak; it runs wherever the map's `soak` unit leads (`tests/soak.rs`, `tests/common/soak*`,
     the orchestration and the replication core) and in every comprehensive run. The 30-minute
-    `soak-smoke` is NEVER a pull request's check, not `ci:full` and not a diff of the soak's own
-    files: `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails
-    the map if it ever stops doing that. It is the nightly's on `main` and a manual run's on a
-    branch.
+    `soak-smoke` of `soak.yml` is NEVER a pull request's check, not `ci:full` and not a diff of the
+    soak's own files, and that is held in three places, none of them the wording of a job's `if:`:
+    `scope` keeps `soak30` false for every pull request and rule 6 of the self-test fails the map if
+    it ever stops doing that; `soak.yml` has no `pull_request` trigger at all (`workflow_call` and
+    `workflow_dispatch` only, `.github/workflows/soak.yml:46-60`) and the self-test fails if it grows
+    one, or if `ci.yml` ever calls `soak.yml`; and `soak-proved` turns any run of that graph red whose
+    smoke did not actually run and pass, so an excluded leg cannot pass as a nightly that ran. It is
+    the nightly's on `main` and a manual run of the nightly's on a branch.
   * a test whose subject is a **PostgreSQL target** (`pg::servers_or_skip`,
     `LAZYVIEW_TEST_PG_DSNS`) does not belong in the catch-all shard of the integration cells: no
     cell has a PostgreSQL server, so there it can only print `SKIP`, and the job-ending skip guard
@@ -1162,17 +1176,40 @@ Workflows in `.github/workflows/`:
   scope), and `scope`, `lint` and `unit tests` must have SUCCEEDED — except on a covered run, where
   `scope` is the only gate that ran and `lint` and `unit tests` are skipped by the cover, their proof
   being the covering run `ci ok` names in its summary with its id, tier and URL. Advisory legs are
-  `continue-on-error` and already report success, and `soak-smoke` is skipped on every pull request:
-  no pull request runs the 30-minute smoke.
-* `nightly.yml` calls `ci.yml` on the schedule (02:17 UTC), where only the soak jobs run — every
-  push already ran the comprehensive set on that very commit, so `scope`, `lint`, `unit tests` and
-  `ci ok` skip there: `soak-smoke`, the 30-minute smoke on `mysql84` and `mariadb1011`, the two
-  advisory cluster legs, and `report`, which opens or updates the one open issue labelled `nightly`
-  after a failed nightly. Both soaks are strict: a soak that skipped fails the job. The long soak
-  is not a CI job — GitHub Actions have time limits, so it runs locally as the release gate
-  ([running the soak](#running-the-soak-the-release-gate)). Besides calling `ci.yml`, the wrapper
-  runs two jobs of its own, both advisory and both outside the called graph: `scale` (check name
-  `dedup core scale (per-unique-id, advisory)`), the in-process report of the dedup core described
+  `continue-on-error` and already report success. The bounded `soak-pr` is in its list and the
+  30-minute smoke is not: since #327 `soak-smoke` is a job of `soak.yml`, so `ci ok` judges only what
+  `ci.yml` itself can run — and no pull request runs the smoke either (rule 6 of the map).
+* `nightly.yml` calls `soak.yml` on the schedule (02:17 UTC), the graph that holds the nightly's jobs
+  (#327) — `soak-smoke`, the 30-minute smoke on `mysql84` and `mariadb1011`, its `soak-proved` guard,
+  the two advisory cluster legs, and `report`, which opens or updates the one open issue labelled
+  `nightly` after a failed nightly. A run of it holds none of `ci.yml`'s checks — no `scope`, `lint`,
+  `unit tests` or `ci ok`: every push to `main` already ran those on that very commit. The graph is a
+  file of its own rather than a slice of `ci.yml` because GitHub checks a called reusable workflow's
+  WHOLE graph against the caller's permission ceiling, `if`-skipped jobs included: calling `ci.yml`
+  forced this read-only schedule to grant the `packages`/`attestations`/`id-token` write its
+  `image`/`release` jobs ask for (#326, #327). The smoke is strict — `LAZYVIEW_TEST_STRICT=soak_` plus
+  the job's own skip guard — so a soak that skipped fails the job (the bounded `soak-pr` is strict the
+  same way).
+* `soak-proved` (check name `soak smoke proved (guard)`) is the nightly's honesty guard (#717).
+  `soak-smoke` is the schedule's MANDATORY leg, and a SKIPPED job does not redden a run, so a nightly
+  that ran no smoke could report success. The guard `needs: [soak-smoke]`, keeps its own `!cancelled()`,
+  carries no `continue-on-error`, and exits non-zero unless `needs.soak-smoke.result` is `success`. It
+  also prints `github.event_name` on every run of the graph — the name #717 had to measure rather than
+  guess, because inside a called reusable workflow it is the CALLER's trigger, never `workflow_call`
+  (which is why the two advisory legs' `schedule` arm matches on the nightly). An event name is
+  therefore a fine way to EXCLUDE an event and a bad way to MANDATE one: a name that stops matching
+  skips the job GREEN. So `soak-smoke`'s `if:` says only what must be excluded
+  (`!cancelled() && github.event_name != 'pull_request'`) and the mandate rests on the guard's outcome.
+  Rule 6 of `scripts/ci-cells.sh --self-test` keeps both honest: the smoke's `if:` must keep its
+  `!cancelled()`, must be able to come out false and must not select the pull request; `soak.yml`'s
+  `on:` must stay free of a `pull_request` arm and `ci.yml` must never call `soak.yml`; and the guard
+  must still need the smoke, keep its `!cancelled()`, and still END THE RUN on that one comparison —
+  the words of its step are free, its verdict is not.
+* The long soak is not a CI job — GitHub Actions have time limits, so it runs locally as the release
+  gate ([running the soak](#running-the-soak-the-release-gate)).
+* Besides calling `soak.yml`, the wrapper runs two jobs of its own, both advisory and both outside
+  that called graph: `scale` (check name `dedup core scale (per-unique-id, advisory)`), the in-process
+  report of the dedup core described
   in [the nightly scale report](#the-nightly-scale-report), and `throughput` (check name
   `nightly throughput (advisory, <leg>)`, one job per leg — `mysql97`, `mariadb123`,
   `mysql97-pg19`), the release-build rates of `tests/bench_throughput.rs` described in
@@ -1183,7 +1220,15 @@ Workflows in `.github/workflows/`:
   `scope` output, a check name in `scripts/ci-cells.sh --jobs` or a slot in `ci ok`'s allowlist —
   putting either in `ci.yml` would only add a job every pull request's run has to skip. A
   `workflow_dispatch` of the nightly takes `scale_only` or `throughput_only` (default off) to run
-  one of the two alone: how a branch proves a check without running the soak graph.
+  one of the two alone: how a branch proves a check without running the soak graph. Its third box,
+  `long_soak`, asks the called graph for the two advisory cluster legs, and the `soak` job forwards it
+  COERCED — `long_soak: ${{ inputs.long_soak == true }}` (`.github/workflows/nightly.yml:335`). The
+  `== true` is the fix, not decoration (#717): `inputs` exists only for `workflow_dispatch`, so the
+  bare `${{ inputs.long_soak }}` hands the call a null on the schedule and GitHub refuses the whole
+  call before the called graph is built — #717's nightly went red with `nightly.yml`'s own jobs green,
+  no `soak.yml` job at all, and no failed step in the log. Rule 11 of `scripts/ci-cells.sh --self-test`
+  pins the coercion, so tidying it back to the bare input fails the map instead of reopening the
+  issue.
 * `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
   offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
   end-to-end run.
