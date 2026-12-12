@@ -15,6 +15,12 @@ pub(crate) mod catalog;
 /// `pub(crate)`: the gated integration test (`tests/pgsrc_fence.rs`) drives it as a caller would,
 /// the same reason [`transport`] and [`slot`] are public.
 pub mod fence;
+/// The failover slot recipe and the one readiness verdict (PR H2): the §5 query set behind
+/// `failover: ready | degraded (names what) | unsupported (names the stop path)`, reads only,
+/// with every operator fix — `ALTER_REPLICATION_SLOT`, the `ALTER SYSTEM` pair, the parameter-
+/// group gate — printed and never run. Public like [`slot`]: the gated integration test
+/// (`tests/pgsrc_ha.rs`) drives it as `lazyview check` will, against a live primary.
+pub mod ha;
 /// What a source table must look like, checked at connect (PR S2e): the five probes, the refusals
 /// that print the DBA's own statement, and the one home of this family's `SourceCaps` answers.
 /// Public, not `pub(crate)`, for the same reason as [`slot`] and [`transport`]: the gated

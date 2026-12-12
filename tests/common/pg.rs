@@ -119,35 +119,67 @@ fn qid(id: &str) -> String {
 /// had not connected. A DSN with no `sslmode` — every server CI starts locally — keeps the plaintext
 /// path exactly as it was, so no existing leg changes.
 pub async fn connect(dsn: &str) -> Result<Client> {
-    let (dsn, policy, rootcert) = lazyview::target::postgres::parse_target_dsn(dsn)?;
+    let (parsed, policy, rootcert) = lazyview::target::postgres::parse_target_dsn(dsn)?;
+    let cfg = parsed
+        .parse::<tokio_postgres::Config>()
+        .with_context(|| format!("parsing the PostgreSQL DSN {parsed}"))?;
     // Two arms, two driver streams (`NoTlsStream` and `RustlsStream`), so each side is its own
-    // function: both spawn their driver task and hand back the same `Client`.
+    // block: both spawn their driver task and hand back the same `Client`.
+    connect_with(cfg, &parsed, policy, rootcert.as_deref()).await
+}
+
+/// A session on `dsn` that says who it is and, with `read_only`, one that the **server** — not the
+/// caller — keeps every transaction of read-only.
+///
+/// Both settings travel in the startup packet, not in `SET` statements, for two reasons. A statement
+/// at session start is a transaction like any other, and one that fails there leaves the leg holding
+/// a half-built session it did not ask for; and `default_transaction_read_only` carried this way is
+/// in force before the session's first statement and cannot be reset by anything that runs in
+/// between, so a write the code under test ever grows is refused by the server rather than noticed
+/// by the test file. `application_name` identifies the session in `pg_stat_activity` and in the
+/// server's log, which is how a leg that dies on a server the whole suite shares is traced to its
+/// own objects. `tests/pgsrc_ha.rs` checks both settings from the server side (`read_only_proof`)
+/// before it trusts a verdict on the session.
+pub async fn connect_named(dsn: &str, app: &str, read_only: bool) -> Result<Client> {
+    let (parsed, policy, rootcert) = lazyview::target::postgres::parse_target_dsn(dsn)?;
+    let mut cfg = parsed
+        .parse::<tokio_postgres::Config>()
+        .with_context(|| format!("parsing the PostgreSQL DSN {parsed}"))?;
+    cfg.application_name(app);
+    if read_only {
+        cfg.options("-c default_transaction_read_only=on");
+    }
+    connect_with(cfg, &parsed, policy, rootcert.as_deref()).await
+}
+
+async fn connect_with(
+    cfg: tokio_postgres::Config,
+    dsn: &str,
+    policy: lazyview::target::postgres::TlsPolicy,
+    rootcert: Option<&str>,
+) -> Result<Client> {
     match policy {
         lazyview::target::postgres::TlsPolicy::Prefer
-        | lazyview::target::postgres::TlsPolicy::Disable => connect_plain(&dsn).await,
+        | lazyview::target::postgres::TlsPolicy::Disable => {
+            let (client, conn) = cfg
+                .connect(tokio_postgres::NoTls)
+                .await
+                .with_context(|| format!("connecting to PostgreSQL {dsn}"))?;
+            spawn_driver(conn);
+            Ok(client)
+        }
         lazyview::target::postgres::TlsPolicy::Require => {
-            connect_tls(&dsn, rootcert.as_deref()).await
+            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(
+                lazyview::target::postgres::client_config(rootcert)?,
+            );
+            let (client, conn) = cfg
+                .connect(tls)
+                .await
+                .with_context(|| format!("connecting to PostgreSQL {dsn} over TLS"))?;
+            spawn_driver(conn);
+            Ok(client)
         }
     }
-}
-
-async fn connect_plain(dsn: &str) -> Result<Client> {
-    let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-        .await
-        .with_context(|| format!("connecting to PostgreSQL {dsn}"))?;
-    spawn_driver(conn);
-    Ok(client)
-}
-
-async fn connect_tls(dsn: &str, rootcert: Option<&str>) -> Result<Client> {
-    let tls = tokio_postgres_rustls::MakeRustlsConnect::new(
-        lazyview::target::postgres::client_config(rootcert)?,
-    );
-    let (client, conn) = tokio_postgres::connect(dsn, tls)
-        .await
-        .with_context(|| format!("connecting to PostgreSQL {dsn} over TLS"))?;
-    spawn_driver(conn);
-    Ok(client)
 }
 
 /// The driver task, which lives as long as the `Client` does: its send side closes when the client
