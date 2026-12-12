@@ -244,6 +244,16 @@ impl Dedup {
         }
     }
 
+    /// Whether the source replays a foreign key's cascades into its own stream
+    /// (`SourceCaps::cascades_logged` of the connected source), set once at startup beside
+    /// [`Self::set_image_layouts`] (PR S3e). The core then compiles no in-memory cascade cache for a
+    /// plan added after the call — the stream says which children a parent change took, so the
+    /// cache that answers that question for a MySQL binlog has nothing to answer. `false`, what a
+    /// core built by hand keeps, is every MySQL flavor and the behavior they have always had.
+    pub(crate) fn set_cascades_logged(&mut self, logged: bool) {
+        self.core.set_cascades_logged(logged);
+    }
+
     /// What layouts this server puts row images in (`source::image_layouts` of the connected
     /// server), set once at startup: a server that logs some generated columns out of its
     /// images keeps plans that read past them off the core ([`Self::layout_refusal`]).

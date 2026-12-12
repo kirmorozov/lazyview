@@ -35,6 +35,9 @@
 //!   never per row.
 //! - **Per relation description**: one catalog read, and only when the definition is not the one
 //!   already cached ([`RelationMaps::needs`]).
+//! - **Per `TRUNCATE`**: one pass over the record with the copy set's decoder ([`crate::pgoutput::parse`],
+//!   the one reader of that layout) and one `Vec` of the relation OIDs it names — the numbers the
+//!   engine needs to say *which* views the statement empties (PR S3e). Per statement, never per row.
 //!
 //! The queue the events ride is the transport's, bounded by bytes under #482's guard note; this layer
 //! holds at most one event at a time (it takes an event and returns its item), so it adds no bound of
@@ -127,10 +130,23 @@ pub enum PgItem {
     /// keeps [`crate::pgsrc::slot::cursor_text`] the only definition of that text.
     Commit { end: u64, cursor: String },
     /// A `TRUNCATE` of one or more relations, which pgoutput reports as its own record in a
-    /// transaction of its own. The engine's handling is the one a MySQL `TRUNCATE` gets (a `Query`
-    /// event): every view that reads one of the relations is rebuilt, because its rows are gone
-    /// without a delete per row to follow.
-    Truncate,
+    /// transaction of its own.
+    ///
+    /// `rel_ids` is what makes the record mean something: the OIDs of the relations that lost their
+    /// rows, in the statement's own order. The engine's answer is `Engine::on_postgres_truncate`
+    /// (PR S3e): every view reading one of them takes the whole-view ask of a **refresh**, and
+    /// never the rebuild a MySQL `TRUNCATE` statement costs, because pgoutput's record names only
+    /// the relations, never a change of shape.
+    ///
+    /// Why this layer reads the OIDs and its caller cannot: a `Relation` message describes a
+    /// relation with its first *row change* and never inside a `Truncate` record, so these numbers
+    /// are the whole of what the record says, and they are the numbers [`PgReader::table`] is
+    /// asked with. One parse of the record and one `Vec` per `TRUNCATE` statement — a statement,
+    /// never a row (the cost note above).
+    Truncate {
+        /// The relations that lost every row, in statement order, as `pg_class` numbered them.
+        rel_ids: Vec<u32>,
+    },
     /// The session is alive and had nothing to send (S2g). The engine's silence arm is its own and
     /// stays in the engine (issue #669 moves it from a binlog-position test to byte counting); this
     /// is the fact the transport reports, handed across unchanged so the item layer is not the place
@@ -192,8 +208,9 @@ impl PgItem {
             }
             Event::Heartbeat => Ok(Some(PgItem::Heartbeat)),
             Event::Data { payload, .. } => {
-                // Every pgoutput record is a tag byte, and every record this layer reads has the
-                // relation OID right after it. Nothing here parses a tuple.
+                // Every pgoutput record is a tag byte, and a row record has the relation OID right
+                // after it. Nothing here parses a tuple; the one record whose fields this layer
+                // reads is the `Truncate`, whose OIDs are all it carries.
                 let tag = payload
                     .first()
                     .copied()
@@ -208,7 +225,20 @@ impl PgItem {
                         // Applied to the relation cache by the caller, which holds the catalog
                         // session: a description is not an item.
                         b'R' => Ok(None),
-                        b'T' => Ok(Some(PgItem::Truncate)),
+                        // The relations it emptied, read off the record here and nowhere else:
+                        // pgoutput describes a relation with its first row change and never in a
+                        // `Truncate` record, so these OIDs are the whole of what it says (S3e).
+                        // The copy set's decoder is the one reader of this layout.
+                        b'T' => match pgoutput::parse(&payload)? {
+                            pgoutput::Message::Truncate { rel_ids, .. } => {
+                                Ok(Some(PgItem::Truncate {
+                                    rel_ids: rel_ids.collect::<Result<Vec<_>, _>>()?,
+                                }))
+                            }
+                            other => Err(anyhow!(
+                                "a `T` record that does not decode as a Truncate message: {other:?}"
+                            )),
+                        },
                         // `Type`, `Origin`, `Message`, and any tag this pgoutput does not send: the
                         // stream saying something that cannot change a row.
                         _ => Ok(Some(PgItem::Other)),

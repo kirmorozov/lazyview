@@ -594,6 +594,7 @@ pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
+pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
 pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
 pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
 lib                 pgsrc::fence::tests::                               base pgsrc

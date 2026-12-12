@@ -16,6 +16,11 @@
 //! - that `TRUNCATE` and the idle session arrive as items at all (`pgoutput` sends a `Truncate`
 //!   record, and a walsender with nothing to send sends only keepalives — which the transport turns
 //!   into `Heartbeat`, S2g).
+//! - that a `Truncate` record carries the OIDs of the relations it emptied (PR S3e): the same
+//!   numbers the rows of those tables were attributed to, both of them for one `TRUNCATE a, b`,
+//!   each of them a relation [`PgReader::table`] names — they are the whole of what the record
+//!   says, and they are what the engine's routing marks views on. And that a publication which
+//!   does not publish TRUNCATE sends no record at all, while the stream around it goes on working.
 //!
 //! The boundary half — that a transaction arrives whole and in order, with its real xid and its beats
 //! between the commits — is `tests/pgsrc_transport.rs`'s
@@ -67,6 +72,9 @@ struct Transaction {
     beats: usize,
     /// A `Truncate` landed inside this transaction (it must be a transaction of its own).
     truncated: bool,
+    /// The relations each `Truncate` record named, one `Vec` per record, in the record's own order
+    /// (PR S3e: these OIDs are all the record says, and they are what the engine routes on).
+    truncates: Vec<Vec<u32>>,
     /// Records with no handling here.
     others: usize,
 }
@@ -124,7 +132,10 @@ async fn read_transaction(reader: &mut PgReader, want: PgOp) -> Transaction {
                     return txn;
                 }
             }
-            PgItem::Truncate => txn.truncated = true,
+            PgItem::Truncate { rel_ids } => {
+                txn.truncated = true;
+                txn.truncates.push(rel_ids);
+            }
             PgItem::Heartbeat => txn.beats += 1,
             PgItem::Other => txn.others += 1,
         }
@@ -253,6 +264,26 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
         .expect("the committed TRUNCATE");
     let truncate = read_transaction(&mut reader, PgOp::Delete).await;
 
+    // --- `TRUNCATE a, b`: one record, naming both (PR S3e) ---
+    //
+    // This is the case the engine's routing is built for: the record is the whole of what the
+    // server says about a TRUNCATE, so the OIDs it carries have to be the same numbers the rows
+    // of those tables were named by — one statement's list, and the reader's own catalog answers
+    // for each of them. Both were described above by their INSERTs.
+    admin
+        .execute(&format!("TRUNCATE {tbl}, {other}"), &[])
+        .await
+        .expect("the committed TRUNCATE of both published tables at once");
+    let both = read_transaction(&mut reader, PgOp::Delete).await;
+    // What each named relation is, asked of the reader the way the engine asks it (through the
+    // generic arm's `Reader::relation` in the leg below; here the reader's own table).
+    let named: Vec<Described> = both
+        .truncates
+        .iter()
+        .flatten()
+        .map(|&id| describe(&reader, id))
+        .collect();
+
     // --- the idle session: nothing to send is a fact, and it arrives as beats ---
     let between = wait_for_beats(&mut reader, 2).await;
 
@@ -363,6 +394,44 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
         truncate.xid > 0 && truncate.end > 0,
         "a truncate is a transaction of its own, boundaries included: {truncate:?}"
     );
+    // --- S3e: what the record actually says, from the server's own bytes ---
+    assert_eq!(
+        truncate.truncates,
+        vec![vec![other_rel_id]],
+        "the record of `TRUNCATE {other}` names the relation the rows of that table were named \
+         by: the engine routes on exactly this list, and the engine's reader resolves exactly \
+         these numbers"
+    );
+    assert_eq!(
+        both.truncates.len(),
+        1,
+        "`TRUNCATE a, b` is one statement, one record, not one per table: {both:?}"
+    );
+    assert!(
+        both.ops.is_empty() && both.truncated && both.xid > 0 && both.end > 0,
+        "and it is a transaction of its own with no rows in it: {both:?}"
+    );
+    let mut got = both.truncates[0].clone();
+    got.sort_unstable();
+    let mut want = vec![rel_id, other_rel_id];
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "one record naming both emptied relations: the same two numbers the INSERTs were \
+         attributed to: {both:?}"
+    );
+    let mut names: Vec<(String, String)> = named.into_iter().map(|d| (d.schema, d.name)).collect();
+    names.sort();
+    let mut expected = vec![
+        ("public".to_string(), tbl.clone()),
+        ("public".to_string(), other.clone()),
+    ];
+    expected.sort();
+    assert_eq!(
+        names, expected,
+        "and every one of them is a relation the reader can name, so the engine marks the views \
+         that read it instead of guessing"
+    );
     assert!(
         between.len() >= 2 && between.iter().all(|i| *i == PgItem::Heartbeat),
         "the idle session said nothing but {between:?}: it must have said only that it is alive, \
@@ -371,6 +440,140 @@ async fn pgsrc_items_streams_whole_transactions_with_descriptions_and_acks() {
     closed.expect("both sessions closed cleanly");
     dropped.expect("the slot is dropped");
     cleaned.expect("the publication and both tables are dropped");
+}
+
+/// The same statement, published **without** `truncate` (PR S3e).
+///
+/// The other half of the flag pair the preflight reads: `pgoutput` sends a `Truncate` record only
+/// when the publication publishes TRUNCATE (`pg_catalog.pg_publication.pubtruncate`, the same column
+/// `SourceCaps::truncate_logged` is read from at startup). Here the publisher does not, so the
+/// statement leaves the stream silent — and the view that read the table keeps the emptied rows in
+/// the materialized table until something else notices.
+///
+/// That is a fact about the publication, not a bug in this build, and nothing at run time can repair
+/// it: no record means nothing to route. The answer is the connect gate, and #668 put it there —
+/// `pgsrc::preflight::check_publication` refuses a publication whose `publish` list omits any row
+/// kind, naming `ALTER PUBLICATION … SET (publish = 'insert, update, delete, truncate')`, so an
+/// engine never reads a stream like this one. This leg opens the stream through `PgReader` directly,
+/// with no pre-flight in the way, and keeps the underlying fact a fact rather than a surprise: it is
+/// the publication, and only the publication, that decides whether a `TRUNCATE` is visible.
+///
+/// The leg asserts the silence and its limit together: no `Truncate` item arrives, and the stream
+/// goes on working — the insert after the statement still arrives, so the gap is that one record
+/// type, not a stalled session.
+#[tokio::test]
+async fn pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it() {
+    const TEST: &str = "pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let dsn = format!(
+        "{}?options=-c%20wal_sender_timeout%3D1s",
+        servers[0].base_dsn
+    );
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let sfx: u32 = rand::random();
+    let instance = format!("notrunc{sfx}");
+    let tbl = format!("lvsrc_notrunc_{sfx}");
+    let publication = format!("lvsrc_notrunc_pub_{sfx}");
+    let slot = lazyview::pgsrc::slot::slot_name(&instance);
+
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {tbl}(id int primary key, v text); \
+             CREATE PUBLICATION {publication} FOR TABLE {tbl} \
+               WITH (publish = 'insert,update,delete');"
+        ))
+        .await
+        .expect("a published table whose publication leaves TRUNCATE unpublished");
+
+    let mut reader = PgReader::connect(&Config {
+        dsn: &dsn,
+        instance_id: &instance,
+        publication: &publication,
+        connect_timeout: Duration::from_secs(10),
+        status_interval: Duration::from_millis(200),
+    })
+    .await
+    .expect("the item stream on a publication that publishes no TRUNCATE");
+    assert_eq!(reader.slot_name(), slot, "the slot of this instance's id");
+
+    // The stream is reading this table: without this, the silence below would only prove the
+    // session was dead.
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, v) VALUES (1, $1)"),
+            &[&"before".to_string()],
+        )
+        .await
+        .expect("the committed INSERT before the statement");
+    let before = read_transaction(&mut reader, PgOp::Insert).await;
+
+    // The statement the publication does not publish.
+    admin
+        .execute(&format!("TRUNCATE {tbl}"), &[])
+        .await
+        .expect("the committed TRUNCATE of a table published without truncate");
+
+    // And the stream must go on: the insert after the statement arrives, so what the leg asserts
+    // is the missing record, not a session that stopped answering.
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, v) VALUES (2, $1)"),
+            &[&"after".to_string()],
+        )
+        .await
+        .expect("the committed INSERT after the statement");
+    let after = read_transaction(&mut reader, PgOp::Insert).await;
+
+    // --- teardown first, then the asserts ---
+    let closed = reader.close().await;
+    let slot_admin = pg::connect(&dsn)
+        .await
+        .expect("a second admin connection, for the slot's own handle");
+    let handle = Slot::named(slot_admin, &slot).expect("the name this module sent is usable");
+    let dropped = handle.r#drop().await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
+        ))
+        .await;
+    closed.expect("both sessions closed cleanly");
+    dropped.expect("the slot is dropped");
+    cleaned.expect("the publication and the table are dropped");
+
+    assert_eq!(
+        before.ops,
+        vec![PgOp::Insert],
+        "the row before the statement"
+    );
+    assert_eq!(
+        after.ops,
+        vec![PgOp::Insert],
+        "and the row after it arrived: the session kept answering, so what is missing below is \
+         the record, not the stream"
+    );
+    assert_eq!(
+        after.rel_ids, before.rel_ids,
+        "the same relation on both sides of the statement"
+    );
+    assert!(
+        !after.truncated && after.truncates.is_empty(),
+        "a publication that does not publish TRUNCATE sent no record for it: {after:?} — the \
+         engine learns of the emptied table no other way, which is why \
+         `preflight::check_publication` refuses such a publication before a run starts"
+    );
+    assert!(
+        !before.truncated,
+        "and none arrived for anything before it either: {before:?}"
+    );
+    assert!(
+        after.xid > 0 && after.end > 0,
+        "the transaction after the statement is a whole one: {after:?}"
+    );
 }
 
 /// The same stream through the **generic** surface (PR S2g, part 3): what the engine matches on.
@@ -542,7 +745,10 @@ async fn read_generic_transaction(reader: &mut Reader, want: PgOp) -> Transactio
                     return txn;
                 }
             }
-            PgItem::Truncate => txn.truncated = true,
+            PgItem::Truncate { rel_ids } => {
+                txn.truncated = true;
+                txn.truncates.push(rel_ids);
+            }
             PgItem::Heartbeat => txn.beats += 1,
             PgItem::Other => txn.others += 1,
         }

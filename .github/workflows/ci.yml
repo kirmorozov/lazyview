@@ -4515,6 +4515,28 @@ jobs:
           fence pg17 35433
           fence pg18 35434
           fence pg19 35437
+      # (6e) The S3e TRUNCATE record, on both sides of the publication's `publish` list. The record is
+      # the whole of what the server says about a TRUNCATE, so this is the proof of what the engine's
+      # routing has to work from: `TRUNCATE a, b` is ONE record naming BOTH relations with the same
+      # OIDs their rows were attributed to, and every one of them a relation the reader resolves
+      # against pg_catalog — the numbers `Engine::on_postgres_truncate` marks views on, and the
+      # reason an unnamed one costs a conservative mark. The other half is the publication that omits
+      # `truncate`: no record at all, while the stream around it keeps working — the silence the connect
+      # pre-flight refuses (pgsrc::preflight::check_publication, upstream since #668).
+      - name: truncate record + publish list (pg17 + pg18 + pg19, blocking)
+        run: |
+          truncation() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/truncation-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_items -- --color never --exact \
+                pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it 2>&1 | tee "$log"
+            grep -q "^test pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it did not run and pass"; exit 1; }
+          }
+          truncation pg17 35433
+          truncation pg18 35434
+          truncation pg19 35437
       # (7) The S2e connect preflight (tests/pgsrc_preflight.rs), same three pins, same
       # require-by-name gate. The module's five probes are catalog SQL, and until this step only the
       # lib tests proved their WORDS; this runs the probes themselves against the live server, so the
