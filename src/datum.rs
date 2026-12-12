@@ -960,6 +960,17 @@ mod tests {
     /// has no shape in the target's map" is itself a rule a leg has to pin), and each spelling is
     /// walked through `catalog_types` to its family. What the walk answers has to be the family set
     /// the fixture covers, one column per family.
+    // Gated on `service` by the nodefault leg's boundary (the `library shape
+    // (--no-default-features)` check): this leg asks `pgsrc`'s catalog loader — the
+    // `crate::pgsrc::catalog::catalog_types` use below — which type spellings reach which family,
+    // and `pgsrc` is a host module. The library shape builds `datum` without `pgsrc`, so the
+    // reference has to sit behind the same seam `lib.rs` draws for `livetest`
+    // (`cfg(all(test, feature = "service"))`). `datum` is a shared module, so in the library shape
+    // a `crate::pgsrc::` path is a compile error and nowhere else — which is exactly what makes
+    // this gate the honest one: the default build still compiles and runs this test (service on),
+    // so the coverage is never proven by its absence, only the library shape stops naming a module
+    // it does not carry.
+    #[cfg(feature = "service")]
     #[test]
     fn pg_kind_cases_cover_every_family_a_postgres_column_has() {
         use crate::catalog::TypeFamily;
