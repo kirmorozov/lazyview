@@ -208,6 +208,16 @@ tests/pgsrc_cursor.rs                    base lts pgsrc
 # list of the cells instead. Rule 2 fails when the legs run where this rule does not route, and
 # rule 7 pins both sides from the map. (No apostrophe: this block sits inside a single-quoted
 # assignment.)
+# the build read of a PostgreSQL source (PR S3b, #57): its tests plan a view over tables read from
+# pg_catalog, render the plan and run the SELECT dialect::postgres::source_select wrote for it, on
+# each of the three majors the source floor keeps (pg17, pg18, pg19), so the path of this suite
+# names the pgsrc job as the smoke and the slot legs do -- rule 2 of the self-test fails when the
+# legs run where this rule does not route, and rule 7 pins both sides from the map. A group cell has
+# no PostgreSQL source, so there these tests would only print a SKIP for the guard of #285 to turn
+# red: as legs of pgsrc alone they land in the --skip list of the cells instead. LAZYVIEW_TEST_STRICT
+# of the job makes every one of them a failure rather than a skip. (No apostrophe: this block sits
+# inside a single-quoted assignment.)
+tests/pgsrc_source_select.rs             base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
 # the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
 # PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
@@ -480,6 +490,11 @@ src/lib.rs                               base lts
 # pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
 # this suite. LAZYVIEW_TEST_STRICT=xa_ plus REQUIRE_PG=1 make a skip of this test a failure there, so the
 # number the finding rests on (that read count does not grow with the view) is proven in CI, not assumed.
+# pgsrc_source_select (S3b, #57): the seven cases of the build-read suite each run the SELECT that
+# dialect::postgres::source_select rendered for a real plan, against a PostgreSQL SOURCE, on the three
+# majors the source floor keeps -- they are legs of pgsrc alone (the step "build read of a PostgreSQL
+# source" of integration-pgsrc runs them by this filter), so the cells skip them: a cell has no
+# PostgreSQL source to run a plan read against and each would only print a SKIP.
 # The SQL audit (task_e8ea84d243ab, 2026-12-10) adds two lib legs rows below:
 # `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
 # setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
@@ -528,6 +543,7 @@ pgsrc_cursor        pgsrc_cursor_lsn_text_is_the_servers_own_spelling  pgsrc
 pgsrc_cursor        pgsrc_cursor_orders_as_the_server_orders          pgsrc
 pgsrc_cursor        pgsrc_cursor_carried_identity_round_trips_the_servers_own_words  pgsrc
 lib                 source::postgres::cursor::tests::                     base pgsrc
+pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
