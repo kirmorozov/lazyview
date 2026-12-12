@@ -1,16 +1,19 @@
 //! The PostgreSQL family's answers on the dialect seam: the parse profile (how a definition's
 //! text is tokenized and handed to the query parser, on sqlparser's `PostgreSqlDialect`, with
-//! the refusal of the constructs only this family's server has), and how one identifier reads
-//! once the server's case rule has been applied — the answers the analyzer's case rule and its
-//! name resolution ask. The function vocabularies, the type kinds and the JSON renderings come
-//! with `pgsrc-fn-vocab`, the scoping and the remaining refusal rules with `pgsrc-group-scope`.
+//! the refusal of the constructs only this family's server has), how one identifier reads once
+//! the server's case rule has been applied — the answers the analyzer's case rule and its name
+//! resolution ask — and the renderings of a source build read (the SELECT that reads a plan's
+//! rows as text, the counterpart of the MySQL family's epoch `SELECT`). The function
+//! vocabularies, the type kinds and the JSON renderings come with `pgsrc-fn-vocab`, the scoping
+//! and the remaining refusal rules with `pgsrc-group-scope`.
 //! `std`, `sqlparser` and `anyhow` only — no host code.
 //!
 //! Copy set: lazy-wire-fire copies this file together with `src/dialect/mod.rs` (its parent, the
 //! [`Family`](super::Family) discriminator) and `src/dialect/mysql.rs` verbatim, as one set, so
 //! the answers of both families compile standalone.
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
+use sqlparser::ast::Statement;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
@@ -94,6 +97,745 @@ pub(crate) fn fold_name(name: String, quoted: bool) -> String {
     }
 }
 
+// The function vocabularies of this family (PR S4c), the counterpart of the MySQL lists in
+// [`super::mysql`]: what the analyzer asks the dialect about a built-in call. The names are stored
+// upper-case because `crate::analyzer::ast::function_name` upper-cases the AST name before the
+// lookup, exactly as the MySQL lists do. The groupings are the same ones `ValueKind` (the
+// analyzer's own type) reads, so the plan-time reasoning is shared and only the membership is the
+// family's; `crate::dialect` dispatches on [`super::Family`] and the analyzer never names a family.
+//
+// The rule these lists must never break is the MySQL one: a group only says what is SAFE to assume
+// about a column the analyzer has already accepted. Under-listing is conservative (the analyzer
+// treats the value as one of unknown kind and keeps the LEFT JOIN's NULL-extended rows); over-listing
+// is a wrong plan. Every entry below is a real `pg_catalog` built-in the live legs of
+// `crate::pgsrc::fn_vocab` check against the server (volatility, strictness, return type), so a name
+// that is not what this table claims reads red there, not silently in a plan.
+//
+// No plan can ask this family's question yet: the analyzer's entry points are reachable for the
+// MySQL family only until PR S5d-2 lifts the config's `postgres://` refusal and the plan carries its
+// own [`super::Family`] instead of `crate::analyze::vocab::PLAN_FAMILY`. So each table below carries
+// an item-level `allow(dead_code)` naming the row that wires it and the production reader that will
+// ask it — the rule `src/pgsrc/preflight.rs` states: item-level, naming the row, never a module-wide
+// one that would hide a table nobody wired.
+
+/// Builtins whose value can differ between two evaluations of the same row, so a view ordered or
+/// keyed on one is not reproducible: the times, `random`, a sequence's `nextval`, the `uuid_generate_v*`
+/// family. The sound invariant is "never `immutable`": a function whose value is fixed by its
+/// arguments is safe to fold into a plan, so listing one here would be a wrong refusal — while both
+/// VOLATILE (`random`, `nextval`, `clock_timestamp`: can change even within a statement) and STABLE
+/// (`now`, `current_timestamp`: fixed within a transaction but new every statement) are non-foldable
+/// across a refresh. The live leg asserts each `pg_catalog` member it can find is `provolatile != 'i'`
+/// and that at least one is volatile. (`current_timestamp` and its SQL-standard kin are listed for the
+/// parser's sake; where they are not `pg_proc` rows the leg skips them, and the plan reads them
+/// through `now`.)
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s nondeterminism refusal (a
+                    // view keyed or ordered on such a call is not reproducible); today its only
+                    // readers are the PostgreSQL arm of `crate::dialect::nondeterministic`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const NONDETERMINISTIC: &[&str] = &[
+    "NOW",
+    "CLOCK_TIMESTAMP",
+    "STATEMENT_TIMESTAMP",
+    "TRANSACTION_TIMESTAMP",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "RANDOM",
+    "SETSEED",
+    "NEXTVAL",
+    "CURRVAL",
+    "LASTVAL",
+    "GEN_RANDOM_UUID",
+    "UUID_GENERATE_V1",
+    "UUID_GENERATE_V1MC",
+    "UUID_GENERATE_V3",
+    "UUID_GENERATE_V4",
+    "UUID_GENERATE_V5",
+    "TXID_CURRENT",
+    "TXID_CURRENT_IF_SET",
+    "PG_SLEEP",
+    "PG_SLEEP_FOR",
+    "PG_SLEEP_UNTIL",
+];
+
+/// Builtins that are NULL whenever one of their arguments is NULL (this server marks EVERY overload
+/// `proisstrict`). Any function not listed is taken as able to return a value for NULL arguments, so
+/// an expression over the NULL side of a LEFT JOIN keeps its guard and the join keeps its
+/// NULL-extended rows — the safe direction, and the reason a family that has fewer strict builtins
+/// lists fewer. The list is this family's own, not MySQL's: `CONCAT`/`CONCAT_WS` are absent because
+/// this server folds a NULL argument away rather than NULL the whole value (where MySQL's `CONCAT`
+/// NULLs), `GREATEST`/`LEAST`/`COALESCE`/`NULLIF` because each answers from its non-NULL arguments,
+/// and `QUOTE_NULLABLE` (and the all-defaulted `MAKE_*` builders) because they are built to accept a
+/// NULL argument rather than NULL out. "Every overload" is the rule the live leg checks (`bool_and`):
+/// the analyzer decides by NAME, so one non-strict overload would make the name's assumption wrong.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s NULL-strictness question,
+                    // the one that keeps a LEFT JOIN's NULL-extended rows; today its only readers
+                    // are the PostgreSQL arm of `crate::dialect::null_strict`, this module's tests
+                    // and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const NULL_STRICT: &[&str] = &[
+    // arithmetic
+    "ABS",
+    "CEIL",
+    "CEILING",
+    "FLOOR",
+    "ROUND",
+    "TRUNC",
+    "MOD",
+    "POWER",
+    "SQRT",
+    "EXP",
+    "LN",
+    "LOG",
+    "DEGREES",
+    "RADIANS",
+    "SIN",
+    "COS",
+    "TAN",
+    "ASIN",
+    "ACOS",
+    "ATAN",
+    "ATAN2",
+    "COT",
+    // strings
+    "UPPER",
+    "LOWER",
+    "INITCAP",
+    "LEFT",
+    "RIGHT",
+    "SUBSTRING",
+    "TRANSLATE",
+    "LTRIM",
+    "RTRIM",
+    "BTRIM",
+    "LPAD",
+    "RPAD",
+    "REPEAT",
+    "REVERSE",
+    "REPLACE",
+    "SPLIT_PART",
+    "STRPOS",
+    "ASCII",
+    "MD5",
+    "ENCODE",
+    "DECODE",
+    "TO_HEX",
+    "OVERLAY",
+    "QUOTE_IDENT",
+    "QUOTE_LITERAL",
+    "TO_CHAR",
+    // date and time (every overload strict; the all-defaulted MAKE_* builders are excluded above)
+    "DATE_TRUNC",
+    "AGE",
+    "JUSTIFY_DAYS",
+    "JUSTIFY_HOURS",
+    "JUSTIFY_INTERVAL",
+];
+
+/// The builtins whose value is text whatever their arguments are, including this family's ordered
+/// string aggregate (`string_agg`, MySQL's is `GROUP_CONCAT`) and `to_char`. The `->>` operator is
+/// text too, but it is a binary operator, not a call, so its kind is the operator path's answer.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of `crate::dialect::str_functions`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const STR_FUNCTIONS: &[&str] = &[
+    "STRING_AGG",
+    "TO_CHAR",
+    "LOWER",
+    "UPPER",
+    "INITCAP",
+    "LEFT",
+    "RIGHT",
+    "SUBSTRING",
+    "SUBSTR",
+    "BTRIM",
+    "LTRIM",
+    "RTRIM",
+    "TRIM",
+    "REPLACE",
+    "TRANSLATE",
+    "LPAD",
+    "RPAD",
+    "REPEAT",
+    "REVERSE",
+    "SPLIT_PART",
+    "MD5",
+    "ENCODE",
+    "TO_HEX",
+    "QUOTE_IDENT",
+    "QUOTE_LITERAL",
+    "QUOTE_NULLABLE",
+];
+
+/// The builtins whose value is numeric: the kind of the first argument, kept numeric.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of `crate::dialect::numeric_functions`,
+                    // this module's tests and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const NUMERIC_FUNCTIONS: &[&str] =
+    &["ABS", "ROUND", "TRUNC", "FLOOR", "CEIL", "CEILING"];
+
+/// The builtins whose value has the kind common to all their arguments. (`NULLIF` is here for the
+/// kind of its first argument; its JSON rule is the first-arg answer below.)
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::columns`' kind question; today its
+                    // only readers are the PostgreSQL arm of
+                    // `crate::dialect::common_kind_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const COMMON_KIND_FUNCTIONS: &[&str] = &["COALESCE", "GREATEST", "LEAST", "NULLIF"];
+
+/// Functions returning a `jsonb` value (the `jsonb_*` family the plan reasons over, the counterpart
+/// of MySQL's `JSON_PRODUCING`). The `->` operator is `jsonb` too — its JSON rule is in
+/// `crate::analyze::expr::json_computed`, which reads it as this family's server does: `->` is
+/// `jsonb`, `->>` is text.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr::json_computed`; today its only
+                    // readers are the PostgreSQL arm of `crate::dialect::json_producing`, this
+                    // module's tests and the live leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const JSON_PRODUCING: &[&str] = &[
+    "JSONB_BUILD_OBJECT",
+    "JSONB_BUILD_ARRAY",
+    "JSONB_SET",
+    "JSONB_SET_LAX",
+    "JSONB_INSERT",
+    "JSONB_REPLACE",
+    "JSONB_REMOVE",
+    "JSONB_MERGE_PATCH",
+    "JSONB_MERGE_PRESERVE",
+    "JSONB_STRIP_NULLS",
+    "JSONB_AGG",
+    "JSONB_OBJECT",
+    "JSONB_PRETTY",
+    "TO_JSONB",
+    "JSONB",
+];
+
+/// The functions whose value is `jsonb` when all their arguments are (`COALESCE` of two `jsonb`s is
+/// `jsonb`). `IFNULL` is MySQL's; this family has `COALESCE` and the choice is the `CASE` arm.
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s all-argument JSON question;
+                    // today its only readers are the PostgreSQL arm of
+                    // `crate::dialect::json_all_arg_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const JSON_ALL_ARG_FUNCTIONS: &[&str] = &["COALESCE"];
+
+/// The functions whose value is `jsonb` when their first argument is (`NULLIF`: its value is the
+/// first argument, so it is `jsonb` exactly when that one is).
+#[allow(dead_code)] // wired by S5d-2, the row that hands a plan its real family. The reader that
+                    // will ask this table is `crate::analyze::expr`'s first-argument JSON
+                    // question; today its only readers are the PostgreSQL arm of
+                    // `crate::dialect::json_first_arg_functions`, this module's tests and the live
+                    // leg of `crate::pgsrc::fn_vocab`.
+pub(crate) const JSON_FIRST_ARG_FUNCTIONS: &[&str] = &["NULLIF"];
+
+// ---------------------------------------------------------------------------
+// The source build read: the plan's SELECT, every column as its own text
+// ---------------------------------------------------------------------------
+
+/// The clause whose arrival ends the projection list: the first of these at depth 0 is where the
+/// items stop and the rest of the read begins. None of them is part of an item, so the first one
+/// found ends the list; a read has no `FROM`-less shape that would make this a guess, and the set
+/// operators below are in the list only to be refused with their own answer.
+const CLAUSE_WORDS: [&str; 12] = [
+    "FROM",
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "FETCH",
+    "FOR",
+    "WINDOW",
+    "INTO",
+    "TABLESAMPLE",
+];
+
+/// The set operators: a read of one would need every branch's items cast, and a view's plan has
+/// none ([`source_select`] refuses such a text rather than cast half of it).
+const SET_OPS: [&str; 3] = ["UNION", "EXCEPT", "INTERSECT"];
+
+/// The `SELECT` a build read runs against a PostgreSQL source: the plan's own `SELECT`, every
+/// projection item cast to `text` and named.
+///
+/// This is the counterpart of [`super::mysql::source_select`], and what it does *not* do is the
+/// answer: it puts no epoch column in front of the select list. `UNIX_TIMESTAMP` has no
+/// PostgreSQL counterpart (D1), because PostgreSQL needs none — a `timestamp` has exactly one
+/// text form, the `DateStyle = ISO` one that `crate::target::postgres::session_setup` asks a
+/// session for (with `TimeZone = 'UTC'`, `bytea_output = 'hex'` and `extra_float_digits = 1`),
+/// and `crate::target::postgres::cell_value` is that text's decoder. Three things follow, and
+/// S3b's read is built on all three:
+///
+/// * the read is the plan's `SELECT` with no column added, so the row a layout reads back has the
+///   layout's own columns at the layout's own positions — there is no `_lv_ts<k>` prefix to skip
+///   and nothing to strip from the layout, the way MySQL's epoch columns are read back through
+///   `crate::dialect::mysql::epoch_to_utc`;
+/// * every item carries `::text`, so the read asks the driver for a `String` of every column and
+///   needs no `with-*` type feature and no per-type dispatch: exactly why the target's own diff
+///   read (`crate::target::postgres`'s `read_old`) asks for `col::text` (D5: a NULL stays a NULL
+///   in that form, which is what tells a zero date from a real NULL);
+/// * every item carries the name the plan gives the column, because `(expr)::text` alone would
+///   come back labeled `?column?`. The read maps cells by *position*, as `read_old` does; two
+///   items may share a label (`a.id` and `b.id` are both `id`), which is why the names are not
+///   the mapping.
+///
+/// `epoch` — the TIMESTAMP columns `crate::mv`'s `Layout` computes for the MySQL family's read —
+/// is therefore nothing this function uses: a PostgreSQL build read reads no epochs, and a layout
+/// for a PostgreSQL source is built with an empty one. It stays in the signature because the call
+/// site (`crate::mv`'s `Layout::source_sql`) hands one function per family the same two
+/// arguments, so S3b's family branch is a call and not a reshaping of the layout.
+///
+/// # What it refuses
+///
+/// The answer is a `Result`: a plan this read cannot render as text is refused with the reason,
+/// never answered with the plan's own text. Handing back the text as written would be a read that
+/// degrades silently — the plan's text is the plan renderer's flavor (backticks on the names the
+/// analyzer synthesizes itself), so the server would reject it, or accept it and hand the read
+/// columns in their native types when the read asks the driver for a `String` of each one. The
+/// refusals, each one its own message: text that does not tokenize; text that is not one readable
+/// query; more than one statement; a statement that is not a query (a `WITH` prefix, an
+/// `INSERT`); a set expression, in the projection or behind the `FROM`; a wildcard item (a build
+/// read needs one column per layout column and a wildcard has no name to read by —
+/// `crate::analyze::build` expands wildcards before rendering, so a plan has none); an empty
+/// projection; an item with no name to give its column (an expression written without `AS`:
+/// inventing a label would be inventing a column); and the read this function itself wrote, if
+/// this family's parser does not read it back as a query. `tests/pgsrc_source_select.rs` runs the
+/// text that is accepted; the cases below pin the refusals.
+///
+/// # The text in, and the text out
+///
+/// `sql` is the plan's own `SELECT`, so it is scanned on the profile that reads what the plan
+/// renderer writes — see the comment at the scan below: the analyzer quotes a name of its own
+/// with backticks, and a name written that way is answered with this family's double quotes, so
+/// the read the build runs is PostgreSQL text from end to end. Everything else the plan wrote —
+/// its spacing, its comments, a string literal's escapes, the parentheses around a `(a + b) * c` —
+/// is copied, not re-rendered: sqlparser's `Display` of a binary operation drops the parentheses
+/// the plan kept, which would silently change what the read computes.
+// Reached today only through `super::source_select`, from the read's live proof: the engine's own
+// caller is S3b, the pgsrc build read, which is what this rendering exists for
+// (`crate::mv::Layout::source_sql` names the MySQL answer until that branch grows the family one).
+#[allow(dead_code)]
+pub(crate) fn source_select(sql: &str, epoch: &[(usize, String)]) -> anyhow::Result<String> {
+    // A PostgreSQL build read has no epoch columns: see the item's doc for what the text form
+    // replaces them with, and for why the parameter stays in the signature all the same.
+    let _ = epoch;
+    // The text is scanned on the profile its renderer writes it with, not on this family's:
+    // `crate::analyze::plan` renders a plan's `SELECT` with the MySQL family's quoting (its
+    // `vocab::quote_ident`), so every name the analyzer synthesizes itself — a hidden `_lv_u<i>`
+    // unit column, a join plan's lineage column — arrives written between backticks, and this
+    // family's tokenizer does not read a backtick as a quote at all. The MySQL profile is the one
+    // that reads the plan's own spelling; the text this function *writes* is read back below on
+    // this family's profile, which is where a rewrite PostgreSQL could not run is refused. A name
+    // in this text is therefore `id`, `` `id` `` (both flavors the renderer can write: its own
+    // quoting, or the quoting a MySQL definition used), or `"id"` — a definition that wrote double
+    // quotes arrives as that token, which this tokenizer calls a string. All three are names, per
+    // [`name_of`], which is the crate's own rule for a name as well.
+    let Ok(tokens) = super::mysql::tokenize_view(sql) else {
+        bail!("the plan's SELECT does not tokenize: {}", shown(sql));
+    };
+    // The text has to be one readable query before any of the scanning below means something:
+    // this function rewrites *text*, so the parse is what keeps a `CREATE VIEW`, a set expression
+    // the scanner would misread, or garbage out of the read.
+    let Ok(Statement::Query(_)) = super::mysql::new_parser(tokens.clone()).parse_statement() else {
+        bail!(
+            "the plan's SELECT is not one readable query: {}",
+            shown(sql)
+        );
+    };
+    let line_starts = line_starts(sql);
+    let words: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    // One statement: the read is a single SELECT, and a `;` with anything behind it is another
+    // statement, which is not this function's to rewrite.
+    let body = match words
+        .iter()
+        .position(|t| matches!(t.token, Token::SemiColon))
+    {
+        Some(i) if i + 1 == words.len() => i,
+        Some(_) => bail!(
+            "the plan's text holds more than one statement: {}",
+            shown(sql)
+        ),
+        None => words.len(),
+    };
+    let words = &words[..body];
+    if words.is_empty() {
+        bail!("the plan's text is empty");
+    }
+    // The projection runs from the word after `SELECT` (and its quantifier) to the clause word
+    // that ends it — at depth 0 only: the `SELECT` and the `FROM` of a subquery sit inside
+    // parentheses, and a second top-level `SELECT` is a statement this function does not read.
+    let mut depth = 0i32;
+    let mut select: Option<usize> = None;
+    let mut end: Option<usize> = None;
+    for (i, t) in words.iter().enumerate() {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Mul if depth == 0 && select.is_some() && wildcard_at(words, i) => bail!(
+                "the plan's projection has a wildcard item, which gives the read no column name: {}",
+                shown(sql)
+            ),
+            _ => {}
+        }
+        if depth != 0 {
+            continue;
+        }
+        let Token::Word(w) = &t.token else { continue };
+        if w.quote_style.is_some() {
+            continue;
+        }
+        let up = w.value.to_ascii_uppercase();
+        if up == "SELECT" {
+            if select.is_some() {
+                bail!(
+                    "the plan's SELECT holds a second top-level SELECT, a set expression this \
+                     read does not rewrite: {}",
+                    shown(sql)
+                );
+            }
+            select = Some(i + 1);
+            continue;
+        }
+        if select.is_none() {
+            // Anything before the SELECT (a `WITH`, an `INSERT`) is not a build read.
+            bail!("the plan's text does not begin with SELECT: {}", shown(sql));
+        }
+        if SET_OPS.contains(&up.as_str()) {
+            bail!(
+                "the plan's projection holds the set operator {up}, so its items are not the \
+                 read's columns: {}",
+                shown(sql)
+            );
+        }
+        if CLAUSE_WORDS.contains(&up.as_str()) {
+            end = Some(i);
+            break;
+        }
+    }
+    let Some(mut from) = select else {
+        bail!("the plan's text holds no SELECT: {}", shown(sql));
+    };
+    if words.get(from).is_some_and(|t| {
+        matches!(&t.token, Token::Word(w) if w.quote_style.is_none()
+            && (w.value.eq_ignore_ascii_case("DISTINCT") || w.value.eq_ignore_ascii_case("ALL")))
+    }) {
+        from += 1; // the quantifier is not an item
+    }
+    let end = end.unwrap_or(words.len());
+    // A set operator behind the `FROM` makes the whole statement a set expression: the cast above
+    // would cover only the first branch's items, and a read of a set expression needs every
+    // branch's — a plan has none (`crate::analyze::build` folds a `UNION` into its own shape).
+    // Inside parentheses a `UNION` belongs to a subquery, which this read copies as it stands.
+    depth = 0;
+    for t in &words[end..] {
+        match &t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(w)
+                if depth == 0
+                    && w.quote_style.is_none()
+                    && SET_OPS.contains(&w.value.to_ascii_uppercase().as_str()) =>
+            {
+                bail!(
+                    "the plan's SELECT is a set expression ({} behind its FROM), whose other \
+                     branches this read would leave uncast: {}",
+                    w.value,
+                    shown(sql)
+                );
+            }
+            _ => {}
+        }
+    }
+    // No items at all. The profile the plan's text is written in already rejects `SELECT FROM t`
+    // at the parse, so this is the token scan's own guard rather than a line a plan reaches — and
+    // it is what keeps the promise the whole function makes: one cast per column of the projection,
+    // or a refusal naming the reason, never a `SELECT` with nothing in front of its `FROM`.
+    if from >= end {
+        bail!("the plan's projection is empty: {}", shown(sql));
+    }
+    // The items, split at the commas that are not inside parentheses. A comma belongs to neither
+    // item: a span stops at the comma in front of the next one, or at the clause word.
+    let mut commas = Vec::new();
+    depth = 0;
+    for (i, t) in words.iter().enumerate().take(end).skip(from) {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => commas.push(i),
+            _ => {}
+        }
+    }
+    let mut items = Vec::with_capacity(commas.len() + 1);
+    let mut a = from;
+    for &c in commas.iter().chain(std::iter::once(&end)) {
+        let Some(item) = read_item(sql, &line_starts, words, a, c) else {
+            let text = rendered(sql, &line_starts, words, a, c);
+            bail!(
+                "the plan's projection item {} has no name to give its column: write it with an \
+                 explicit AS",
+                shown(text.trim())
+            );
+        };
+        items.push(item);
+        a = c + 1;
+    }
+    let head = rendered(sql, &line_starts, words, 0, from)
+        .trim_end()
+        .to_string();
+    let tail = rendered(sql, &line_starts, words, end, words.len())
+        .trim()
+        .trim_end_matches(';')
+        .trim_end()
+        .to_string();
+    let read = if tail.is_empty() {
+        format!("{head} {}", items.join(", "))
+    } else {
+        format!("{head} {} {tail}", items.join(", "))
+    };
+    // A plan the rewrite covered is still one readable query: what could not be read is refused
+    // above, and this is the same guard applied to the text this function wrote — the one check
+    // that catches a rewrite this family's server would not run, which is exactly the silent
+    // wrong-family read this function must never hand back.
+    reads_as_a_query(&read)?;
+    Ok(read)
+}
+
+/// Whether `read` is one query this family's server runs: the guard [`source_select`] applies to
+/// the text it wrote itself, factored out so the check has a name and can be pinned on a text no
+/// plan spelling reaches (see its case in the tests below — every text `source_select` writes
+/// passes it, which is what the accepted shapes there prove).
+fn reads_as_a_query(read: &str) -> anyhow::Result<()> {
+    let Ok(tokens) = tokenize_view(read) else {
+        bail!(
+            "the read this function wrote does not tokenize: {}",
+            shown(read)
+        );
+    };
+    match new_parser(tokens).parse_statement() {
+        Ok(Statement::Query(_)) => Ok(()),
+        _ => bail!(
+            "the read this function wrote is not a query this family parses: {}",
+            shown(read)
+        ),
+    }
+}
+
+/// The byte offset in `sql` of a tokenizer location. The tokenizer walks `chars()` and counts
+/// *characters*, while the slices taken here are bytes: a name with a non-ASCII character in
+/// front of a comma would shift every offset after it if the column were used as a byte offset.
+fn offset_of(sql: &str, line_starts: &[usize], loc: &sqlparser::tokenizer::Location) -> usize {
+    let line = usize::try_from(loc.line.saturating_sub(1)).unwrap_or(usize::MAX);
+    let col = usize::try_from(loc.column.saturating_sub(1)).unwrap_or(usize::MAX);
+    let start = *line_starts.get(line).unwrap_or(&sql.len());
+    start
+        + sql[start..]
+            .char_indices()
+            .nth(col)
+            .map_or(sql.len() - start, |(i, _)| i)
+}
+
+/// The start byte of every line of `sql`, for the tokenizer's (line, column) locations.
+fn line_starts(sql: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            sql.char_indices()
+                .filter(|(_, c)| *c == '\n')
+                .map(|(i, _)| i + 1),
+        )
+        .collect()
+}
+
+/// The text `sql` holds between the first character of `words[a]` and the last of `words[b - 1]`:
+/// the plan's own spacing, comments and escapes inside that span, byte for byte — except that a
+/// name written between backticks (the quoting the plan's renderer uses, see [`source_select`]) is
+/// written this family's way instead. Copying the span rather than re-rendering the AST is the
+/// whole point: sqlparser's `Display` of a `BinaryOp` is `left op right` with no parentheses of
+/// its own, so `(a + b) * c` would come back `a + b * c` — a different read of the same plan.
+fn rendered(
+    sql: &str,
+    line_starts: &[usize],
+    words: &[&TokenWithSpan],
+    a: usize,
+    b: usize,
+) -> String {
+    if a >= b || b > words.len() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut at = offset_of(sql, line_starts, &words[a].span.start);
+    // A token's `span.end` is the location just *past* it (`Tokenizer` builds the span as
+    // `location.span_to(state.location())` after consuming the token's characters), so it is
+    // already the exclusive end. Taking the column one further would copy the character behind
+    // every token into it — the doubling this line used to write.
+    let stop = offset_of(sql, line_starts, &words[b - 1].span.end);
+    for t in &words[a..b] {
+        let from = offset_of(sql, line_starts, &t.span.start);
+        let to = offset_of(sql, line_starts, &t.span.end);
+        // What stands between the tokens — spaces, a comment, a newline the plan wrote.
+        out.push_str(sql.get(at..from).unwrap_or(""));
+        match &t.token {
+            Token::Word(w) if w.quote_style == Some('`') => {
+                out.push_str(&qident(&unquoted_name(w.quote_style, &w.value)));
+            }
+            _ => out.push_str(sql.get(from..to).unwrap_or("")),
+        }
+        at = to;
+    }
+    out.push_str(sql.get(at..stop).unwrap_or(""));
+    out
+}
+
+/// The name a token of the plan's text stands for, and whether the plan wrote it quoted: `id`,
+/// `` `id` ``, `"id"`. All three are names here, which is the rule the crate's own name answers
+/// follow too (`crate::dialect::mysql::unquote`, behind `ident_name` and the analyzer's
+/// `expr_key`). The two quoting flavors mean different things in the plan's text, and this read
+/// treats both the same way for one reason: it copies the expression it was given, so the server
+/// computes what the plan wrote, and only names the column after the token — the name the plan's
+/// own family gives such a column, never `?column?`. To the tokenizer of the profile the plan is
+/// written on, a double-quoted name is a *string* token (and a `.` in front of one does not parse
+/// at all, so a qualified name of that flavor is not plan text) — which is why the rule for what
+/// counts as a name is this function's own rather than "the token is a word".
+fn name_of(t: &Token) -> Option<(String, bool)> {
+    match t {
+        Token::Word(w) => Some((
+            unquoted_name(w.quote_style, &w.value),
+            w.quote_style.is_some(),
+        )),
+        Token::DoubleQuotedString(s) => Some((unquoted_name(Some('"'), s), true)),
+        _ => None,
+    }
+}
+
+/// A quoted name with the doubled quote of its own style become one character — `` a``b `` and
+/// `"a""b"` both name `` a"b `` (`with_unescape(false)`: the tokenizer keeps both characters, so
+/// the plan's text survives byte for byte and the unescaping stays ours to do).
+fn unquoted_name(style: Option<char>, value: &str) -> String {
+    match style {
+        Some('`') => value.replace("``", "`"),
+        Some('"') => value.replace("\"\"", "\""),
+        _ => value.to_string(),
+    }
+}
+
+/// Whether the `*` at `i` is a wildcard (`SELECT *`, `t.*`) rather than a multiplication: a
+/// wildcard follows the keyword, a comma, an opening paren or the dot of a qualified name; a
+/// multiplication has an operand in front of it.
+fn wildcard_at(words: &[&TokenWithSpan], i: usize) -> bool {
+    match words.get(i.wrapping_sub(1)) {
+        None => true,
+        Some(t) => match &t.token {
+            Token::Comma | Token::LParen | Token::Period => true,
+            Token::Word(w) => {
+                w.quote_style.is_none()
+                    && SET_QUANTIFIERS.contains(&w.value.to_ascii_uppercase().as_str())
+            }
+            _ => false,
+        },
+    }
+}
+
+/// The words a wildcard may follow.
+const SET_QUANTIFIERS: [&str; 3] = ["SELECT", "DISTINCT", "ALL"];
+
+/// One projection item as the build read asks for it: `(<expression>)::text AS <name>`. `None`
+/// when the item has no name to give it — no `AS`, and not a column reference — because the label
+/// of such an item is `?column?`, and inventing one would invent a column the plan does not have.
+fn read_item(
+    sql: &str,
+    line_starts: &[usize],
+    words: &[&TokenWithSpan],
+    a: usize,
+    b: usize,
+) -> Option<String> {
+    // The alias, if the plan wrote one: the last `AS` at this item's depth 0. An `AS` inside a
+    // call (`CAST(x AS int)`) is deeper than 0 and belongs to the expression.
+    let mut depth = 0i32;
+    let mut alias_at: Option<usize> = None;
+    for (i, t) in words.iter().enumerate().take(b).skip(a) {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(ref w)
+                if depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("AS") =>
+            {
+                alias_at = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let expr = match alias_at {
+        Some(j) => {
+            // One name after the `AS`, and nothing else: `a AS x AS y` is not an item to rewrite.
+            if j + 1 != b - 1 {
+                return None;
+            }
+            let name = rendered(sql, line_starts, words, j + 1, b)
+                .trim()
+                .to_string();
+            let expr = rendered(sql, line_starts, words, a, j).trim().to_string();
+            if name.is_empty() || expr.is_empty() {
+                return None;
+            }
+            return Some(format!("({expr})::text AS {name}"));
+        }
+        None => rendered(sql, line_starts, words, a, b).trim().to_string(),
+    };
+    if expr.is_empty() {
+        return None;
+    }
+    // No `AS`: the item still names itself when it is a column reference — `id`, `i.id`,
+    // `s."Foo"."Bar"` — whose label is the name of its last part.
+    if (b - a).is_multiple_of(2) {
+        return None;
+    }
+    for (offset, t) in words[a..b].iter().enumerate() {
+        let ok = if offset.is_multiple_of(2) {
+            name_of(&t.token).is_some()
+        } else {
+            matches!(t.token, Token::Period)
+        };
+        if !ok {
+            return None;
+        }
+    }
+    let (value, quoted) = name_of(&words[b - 1].token)?;
+    let name = if quoted {
+        // Written quoted: the label is exactly the name that was asked for, in either flavor (a
+        // backtick name of the plan's text arrives here as this family's double-quoted one).
+        qident(&value)
+    } else {
+        // Unquoted: the label the server gives the column is the folded name.
+        qident(&fold_name(value, false))
+    };
+    Some(format!("({expr})::text AS {name}"))
+}
+
+/// A double-quoted identifier: the name `a"b` renders as `"a""b"`, which is how this family's
+/// server writes a name that needs quotes and how [`tokenize_view`] leaves it.
+fn qident(id: &str) -> String {
+    format!("\"{}\"", id.replace('"', "\"\""))
+}
+
+/// A plan's text the way a refusal names it: whole when a message can hold it, its first
+/// characters with an ellipsis when it cannot — the reason a read refuses is always in the front
+/// of a `SELECT`, and a wide view's plan is longer than a log line should be.
+fn shown(text: &str) -> String {
+    const ROOM: usize = 200;
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(ROOM).collect();
+    if chars.next().is_none() {
+        return head;
+    }
+    format!("{head}…")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +902,458 @@ mod tests {
             "SELECT id FROM items NATURAL JOIN LATERAL (SELECT 1) AS links"
         )
         .is_ok());
+    }
+
+    /// The nondeterministic list names exactly the constructs #57's S4c calls out — the times,
+    /// `random`, a sequence's `nextval`, the `uuid_generate_v*` family — and the dialect hands the
+    /// PostgreSQL set to a PostgreSQL plan and the MySQL set to a MySQL plan (they are not the same
+    /// set: `RAND` is MySQL's spelling, `RANDOM` this family's).
+    #[test]
+    fn the_nondeterministic_list_is_the_volatile_set() {
+        for name in [
+            "NOW",
+            "CURRENT_TIMESTAMP",
+            "RANDOM",
+            "NEXTVAL",
+            "UUID_GENERATE_V1",
+            "UUID_GENERATE_V4",
+        ] {
+            assert!(
+                NONDETERMINISTIC.contains(&name),
+                "the S4c spec names {name} as nondeterministic on this family"
+            );
+        }
+        // The dialect answers each family from its own list, and the two lists differ.
+        assert_eq!(
+            crate::dialect::nondeterministic(Family::Postgres),
+            NONDETERMINISTIC
+        );
+        assert_eq!(
+            crate::dialect::nondeterministic(Family::Mysql),
+            super::super::mysql::NONDETERMINISTIC
+        );
+        assert!(
+            NONDETERMINISTIC.contains(&"RANDOM")
+                && !super::super::mysql::NONDETERMINISTIC.contains(&"RANDOM")
+        );
+        assert!(
+            super::super::mysql::NONDETERMINISTIC.contains(&"RAND")
+                && !NONDETERMINISTIC.contains(&"RAND")
+        );
+    }
+
+    /// NULL strictness is the family's own answer, not MySQL's: every name here is one this server
+    /// answers `NULL` for on a `NULL` argument, and the ones it folds a `NULL` away from (`CONCAT`,
+    /// `GREATEST`, `LEAST`, `COALESCE`, `NULLIF`) are absent even though MySQL's list keeps `CONCAT`.
+    #[test]
+    fn null_strict_follows_the_family() {
+        for name in ["ABS", "UPPER", "TO_CHAR", "DATE_TRUNC", "REPLACE", "MD5"] {
+            assert!(
+                NULL_STRICT.contains(&name),
+                "{name} is strict on this server"
+            );
+        }
+        // The family difference: `concat()` and the choice/aggregate builtins fold a NULL argument
+        // away, so they must never be listed as strict here (that would drop a LEFT JOIN's rows).
+        for name in [
+            "CONCAT",
+            "CONCAT_WS",
+            "GREATEST",
+            "LEAST",
+            "COALESCE",
+            "NULLIF",
+        ] {
+            assert!(
+                !NULL_STRICT.contains(&name),
+                "{name} is not NULL-strict on this family"
+            );
+        }
+        // MySQL's CONCAT *is* strict — the lists are genuinely per-family, and the dialect hands each
+        // family its own.
+        assert!(super::super::mysql::NULL_STRICT.contains(&"CONCAT"));
+        assert_eq!(crate::dialect::null_strict(Family::Postgres), NULL_STRICT);
+        assert_eq!(
+            crate::dialect::null_strict(Family::Mysql),
+            super::super::mysql::NULL_STRICT
+        );
+    }
+
+    /// The function→kind table names this family's functions: the ordered string aggregate and
+    /// `to_char` are text, the `jsonb_*` family is the JSON-producing set, the choice builtins carry
+    /// the common kind.
+    #[test]
+    fn the_kind_table_names_the_family_functions() {
+        assert!(STR_FUNCTIONS.contains(&"STRING_AGG") && STR_FUNCTIONS.contains(&"TO_CHAR"));
+        assert!(
+            JSON_PRODUCING.contains(&"JSONB_BUILD_OBJECT")
+                && JSON_PRODUCING.contains(&"JSONB_SET")
+                && JSON_PRODUCING.contains(&"TO_JSONB")
+        );
+        // The MySQL JSON family is not this family's: `json_extract` is not a `jsonb` producer here.
+        assert!(!JSON_PRODUCING.contains(&"JSON_EXTRACT"));
+        assert!(
+            COMMON_KIND_FUNCTIONS.contains(&"COALESCE")
+                && COMMON_KIND_FUNCTIONS.contains(&"GREATEST")
+                && COMMON_KIND_FUNCTIONS.contains(&"NULLIF")
+        );
+        assert_eq!(
+            crate::dialect::str_functions(Family::Postgres),
+            STR_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::json_producing(Family::Postgres),
+            JSON_PRODUCING
+        );
+        assert_eq!(
+            crate::dialect::common_kind_functions(Family::Postgres),
+            COMMON_KIND_FUNCTIONS
+        );
+    }
+
+    /// The JSON-choice rules this family has: a `COALESCE` of `jsonb`s is `jsonb` (all-arg), a
+    /// `NULLIF`'s value follows its first argument (first-arg); there is no `IF` call so the tail-arg
+    /// set is empty (a choice is a `CASE`, the analyzer's own arm).
+    #[test]
+    fn the_json_choice_rules_are_the_family_own() {
+        assert_eq!(
+            crate::dialect::json_all_arg_functions(Family::Postgres),
+            JSON_ALL_ARG_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::json_first_arg_functions(Family::Postgres),
+            JSON_FIRST_ARG_FUNCTIONS
+        );
+        assert!(JSON_ALL_ARG_FUNCTIONS.contains(&"COALESCE"));
+        assert!(JSON_FIRST_ARG_FUNCTIONS.contains(&"NULLIF"));
+        // No `IF` on this family: the tail-argument set is empty (MySQL's is not).
+        assert!(crate::dialect::json_tail_arg_functions(Family::Postgres).is_empty());
+        assert!(!crate::dialect::json_tail_arg_functions(Family::Mysql).is_empty());
+    }
+
+    /// Every vocabulary the analyzer asks the dialect about answers per family: the MySQL arm is the
+    /// answer it had before S4c verbatim (no MySQL plan shifts), and this family's empty answers are
+    /// the ones this server has no built-in for (`sign`, `if`, `date`), which is the safe answer.
+    #[test]
+    fn every_vocabulary_answers_per_family() {
+        // The MySQL arm is byte-identical to the family's own list (a shifted plan is a guard finding).
+        assert_eq!(
+            crate::dialect::numeric_functions(Family::Mysql),
+            super::super::mysql::NUMERIC_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::num_functions(Family::Mysql),
+            super::super::mysql::NUM_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::conditional_functions(Family::Mysql),
+            super::super::mysql::CONDITIONAL_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::date_functions(Family::Mysql),
+            super::super::mysql::DATE_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::json_all_arg_functions(Family::Mysql),
+            super::super::mysql::JSON_ALL_ARG_FUNCTIONS
+        );
+        assert_eq!(
+            crate::dialect::json_first_arg_functions(Family::Mysql),
+            super::super::mysql::JSON_FIRST_ARG_FUNCTIONS
+        );
+        // The PostgreSQL arms: real lists where the family has the built-ins, empty where it does not.
+        assert_eq!(
+            crate::dialect::numeric_functions(Family::Postgres),
+            NUMERIC_FUNCTIONS
+        );
+        assert!(NUMERIC_FUNCTIONS.contains(&"ROUND") && NUMERIC_FUNCTIONS.contains(&"TRUNC"));
+        assert!(crate::dialect::num_functions(Family::Postgres).is_empty());
+        assert!(crate::dialect::conditional_functions(Family::Postgres).is_empty());
+        assert!(crate::dialect::date_functions(Family::Postgres).is_empty());
+    }
+
+    // The build read (the SQL S3b's PostgreSQL build read runs): what the SELECT looks like.
+
+    /// Every column of the plan comes back as its own text under the name the plan gives it, and
+    /// nothing else changes: that is what lets the read ask the driver for a `String` of every
+    /// column (no `with-*` type feature, no per-type dispatch) and still hand the text to
+    /// `crate::target::postgres::cell_value`, the decoder the target's own read uses.
+    #[test]
+    fn the_build_read_casts_every_column_to_text_and_names_it() {
+        assert_eq!(
+            source_select("SELECT id FROM items", &[]).unwrap(),
+            r#"SELECT (id)::text AS "id" FROM items"#
+        );
+        // The plan's own alias is kept exactly as the plan wrote it; a qualified column takes the
+        // name of its last part, which is the label the server gives the column anyway. The
+        // clauses behind the projection are copied as they stand.
+        assert_eq!(
+            source_select(
+                "SELECT i.id, i.title AS name, e.grp FROM items i JOIN entities e ON e.id = i.id \
+                 WHERE i.grp > 0 GROUP BY e.grp HAVING count(*) > 1 ORDER BY i.id LIMIT 10",
+                &[]
+            )
+            .unwrap(),
+            concat!(
+                r#"SELECT (i.id)::text AS "id", (i.title)::text AS name, "#,
+                r#"(e.grp)::text AS "grp" FROM items i JOIN entities e ON e.id = i.id "#,
+                r#"WHERE i.grp > 0 GROUP BY e.grp HAVING count(*) > 1 ORDER BY i.id LIMIT 10"#
+            )
+        );
+        // The quantifier is not an item, an expression keeps its own parentheses, and a call's
+        // inner `AS` (CAST) is not the item's alias.
+        assert_eq!(
+            source_select(
+                "SELECT DISTINCT grp, CAST(amount AS numeric(10,2)) AS amount, a + b AS sum \
+                 FROM items",
+                &[]
+            )
+            .unwrap(),
+            concat!(
+                r#"SELECT DISTINCT (grp)::text AS "grp", "#,
+                r#"(CAST(amount AS numeric(10,2)))::text AS amount, (a + b)::text AS sum "#,
+                r#"FROM items"#
+            )
+        );
+        // The plan text the caller hands over is what `ViewPlan::select_sql` renders: one line,
+        // no `;`. A `;` that ends the statement is not part of the read; what is behind one is
+        // another statement, and the text is refused rather than one of them rewritten
+        // (`the_build_read_refuses_what_it_cannot_name` pins that refusal).
+        assert_eq!(
+            source_select("SELECT id FROM items;", &[]).unwrap(),
+            r#"SELECT (id)::text AS "id" FROM items"#
+        );
+        // The offsets are characters to the tokenizer and bytes here: a name in front of a comma
+        // with a non-ASCII character in it must not shift the item behind it. Quoted the way the
+        // plan's renderer quotes it, because that is the text this function is handed.
+        assert_eq!(
+            source_select("SELECT `Ünïcode`, i.id FROM items i", &[]).unwrap(),
+            r#"SELECT ("Ünïcode")::text AS "Ünïcode", (i.id)::text AS "id" FROM items i"#
+        );
+    }
+
+    /// The name a column comes back under is the name the server gives it: a quoted name exactly
+    /// as written (a doubled quote is one character each), an unquoted one folded to lower. The
+    /// names are written the way the plan's renderer writes them — between backticks
+    /// (`crate::analyze::vocab::quote_ident`) — because that is the text this read is handed.
+    #[test]
+    fn the_build_read_labels_a_column_the_way_the_server_does() {
+        assert_eq!(
+            source_select(
+                r#"SELECT `Id`, `a``b`, i.`Order`, s.`Foo`.`Bar` FROM items i"#,
+                &[]
+            )
+            .unwrap(),
+            concat!(
+                r#"SELECT ("Id")::text AS "Id", ("a`b")::text AS "a`b", "#,
+                r#"(i."Order")::text AS "Order", (s."Foo"."Bar")::text AS "Bar" FROM items i"#
+            )
+        );
+        // Unquoted, the server folds the label to lower — and so does the alias, which is what
+        // keeps the read's names equal to the layout's (`src/pgsrc/catalog.rs` reads the folded
+        // names out of `pg_catalog.pg_attribute`).
+        assert_eq!(
+            source_select("SELECT ID FROM items", &[]).unwrap(),
+            r#"SELECT (ID)::text AS "id" FROM items"#
+        );
+        // A definition that wrote a name between double quotes arrives as that token, which the
+        // plan's own profile calls a *string*; the read keeps the spelling inside the cast, so the
+        // server sees what the plan wrote, and names the column after the token's text — the name
+        // the other family gives such a column, and never `?column?`. That is why the rule for what
+        // counts as a name is this function's own (`name_of`) rather than "the token is a word".
+        assert_eq!(
+            source_select(r#"SELECT "Case" FROM t"#, &[]).unwrap(),
+            r#"SELECT ("Case")::text AS "Case" FROM t"#
+        );
+    }
+
+    /// No epoch columns: `UNIX_TIMESTAMP` has no PostgreSQL counterpart and none is needed, so
+    /// the layout's own columns are the read's columns at the layout's own positions. The
+    /// `epoch` argument changes nothing (it is the MySQL counterpart's shape, kept so the
+    /// family branch at `crate::mv::Layout::source_sql` is one call per family).
+    #[test]
+    fn the_build_read_adds_no_epoch_columns() {
+        let sql = "SELECT id, ts, tsz FROM items";
+        let with_epochs = source_select(sql, &[(1, "ts".into()), (2, "tsz".into())]).unwrap();
+        assert_eq!(with_epochs, source_select(sql, &[]).unwrap());
+        assert_eq!(
+            with_epochs,
+            r#"SELECT (id)::text AS "id", (ts)::text AS "ts", (tsz)::text AS "tsz" FROM items"#
+        );
+        for name in ["UNIX_TIMESTAMP", "_lv_ts", "__lv_ep_"] {
+            assert!(!with_epochs.contains(name), "{name} in {with_epochs}");
+        }
+        assert_eq!(
+            with_epochs.matches("::text").count(),
+            3,
+            "one cast per column of the plan, no more: {with_epochs}"
+        );
+    }
+
+    /// The plan's renderer quotes a name of its own with backticks (`crate::analyze::vocab`'s
+    /// `quote_ident`: the hidden `_lv_u<i>` unit column of every incremental view and the lineage
+    /// columns of a join plan are the analyzer's own, not the definition's), and a MySQL definition
+    /// that quoted a name of its own wrote it the same way. The read answers with this family's
+    /// quotes, so the text a build read runs is PostgreSQL text from end to end — which is what a
+    /// case-sensitive column needs, and what the live suite's types case reads. What is refused is
+    /// an item that gives the read no name and wrote no `AS`: a refusal naming the item, never a
+    /// read that guesses at a column name.
+    #[test]
+    fn the_build_read_requotes_a_name_the_plan_wrote_between_backticks() {
+        assert_eq!(
+            source_select(
+                "SELECT i.id, e.name, `i`.`id` AS `_lv_u0`, `e`.`id` AS `_lv_a1_pk0` \
+                 FROM items i JOIN entities e ON e.id = i.ent_id",
+                &[]
+            )
+            .unwrap(),
+            concat!(
+                r#"SELECT (i.id)::text AS "id", (e.name)::text AS "name", "#,
+                r#"("i"."id")::text AS "_lv_u0", ("e"."id")::text AS "_lv_a1_pk0" "#,
+                r#"FROM items i JOIN entities e ON e.id = i.ent_id"#
+            )
+        );
+        // A doubled backtick is one character of the name, and the name is then quoted the way
+        // this family's server writes it (`with_unescape(false)`: the tokenizer keeps both). The
+        // expression carries that quoting too — it is the same name — while an alias written
+        // unquoted stays as the plan wrote it, which is what lets the server fold it.
+        assert_eq!(
+            source_select("SELECT `a``b`, `x` AS y FROM t", &[]).unwrap(),
+            r#"SELECT ("a`b")::text AS "a`b", ("x")::text AS y FROM t"#
+        );
+        // The clauses behind the projection carry the same names (a plan's `WHERE` of its own is
+        // quoted the same way), so the whole statement arrives in one family.
+        assert_eq!(
+            source_select(
+                "SELECT id FROM items WHERE `items`.`grp` = 1 ORDER BY `items`.`id`",
+                &[]
+            )
+            .unwrap(),
+            r#"SELECT (id)::text AS "id" FROM items WHERE "items"."grp" = 1 ORDER BY "items"."id""#
+        );
+    }
+
+    /// A derived table is copied as it stands: the read casts the plan's own items, and the
+    /// `SELECT`, the commas and the `count(*)` inside parentheses belong to the subquery — the
+    /// projection ends at the `FROM` that is not inside them.
+    #[test]
+    fn the_build_read_rewrites_only_the_outer_projection() {
+        assert_eq!(
+            source_select(
+                "SELECT s.id, s.n FROM (SELECT id, count(*) AS n FROM items GROUP BY id) AS s \
+                 WHERE s.n > 1",
+                &[]
+            )
+            .unwrap(),
+            concat!(
+                r#"SELECT (s.id)::text AS "id", (s.n)::text AS "n" "#,
+                r#"FROM (SELECT id, count(*) AS n FROM items GROUP BY id) AS s WHERE s.n > 1"#
+            )
+        );
+    }
+
+    /// A plan this read cannot render as text is **refused**, with the reason: never the plan's
+    /// own text back. That is the whole point of the `Result` — text kept as the plan wrote it is
+    /// the other family's quoting on its way to this family's server, and columns in types the
+    /// read never asked the driver for. The cases are the ones the scan can meet; `crate::analyze`
+    /// answers none of them for a real plan, which is what makes a silent fallback so easy to ship
+    /// and so hard to notice.
+    #[test]
+    fn the_build_read_refuses_what_it_cannot_name() {
+        for (sql, why) in [
+            // Not a query at all, or not one the parser reads.
+            ("UPDATE items SET a = 1", "not one readable query"),
+            (
+                "CREATE VIEW v AS SELECT id FROM items",
+                "not one readable query",
+            ),
+            ("", ""),
+            ("SELECT FROM items", "not one readable query"),
+            // A name qualified with a double-quoted column is not text the plan can produce: the
+            // profile the plan is written on reads a `.` only in front of a word (sqlparser's
+            // `parse_wildcard_expr`), so this fails the scan that reads the plan at all. A name
+            // quoted the PostgreSQL way reaches a read through the backtick path instead — see
+            // `the_build_read_requotes_a_name_the_plan_wrote_between_backticks`.
+            (r#"SELECT t."Case" FROM t"#, "not one readable query"),
+            ("SELECT id GARBAGE GARBAGE FROM items", ""),
+            // A read of a set expression needs every branch's items cast; the scan sees the first
+            // branch's projection only, so half the read would come back uncast and unreadable.
+            (
+                "SELECT id FROM items UNION ALL SELECT id FROM entities",
+                "behind its FROM",
+            ),
+            (
+                "SELECT id FROM items UNION ALL SELECT id FROM entities UNION SELECT id FROM t",
+                "behind its FROM",
+            ),
+            // A wildcard has no name in the text to give the column, and the plan expands every
+            // wildcard before rendering (`crate::analyze::build`), so this is not a plan.
+            ("SELECT * FROM items", "wildcard"),
+            ("SELECT i.* FROM items i", "wildcard"),
+            // An expression written without `AS`: its label would be `?column?`, and inventing a
+            // name would invent a column the plan does not have.
+            ("SELECT a + b FROM items", "no name to give its column"),
+            ("SELECT count(*) FROM items", "no name to give its column"),
+            ("SELECT id i FROM items", "no name to give its column"),
+            // A statement this family's parser refuses outright.
+            ("SELECT DISTINCT ON (id) id FROM items", ""),
+            // Not one statement, and not a read: the plan's SELECT is one query.
+            (
+                "WITH x AS (SELECT id FROM items) SELECT id FROM x",
+                "does not begin with SELECT",
+            ),
+            ("(SELECT id FROM items)", "holds no SELECT"),
+            ("SELECT id FROM items; SELECT 2", "more than one statement"),
+        ] {
+            let err = match source_select(sql, &[]) {
+                Ok(read) => panic!("`{sql}` must be refused; it answered {read} ({why})"),
+                Err(e) => e,
+            };
+            let msg = err.to_string();
+            if !why.is_empty() {
+                assert!(
+                    msg.contains(why),
+                    "{sql}: refused with {msg:?}, which does not name {why:?}"
+                );
+            }
+            assert!(
+                msg.starts_with("the plan's"),
+                "{sql}: a refusal says what the plan is, in this family's words: {msg}"
+            );
+        }
+        // A multiplication is not a wildcard: `a * b` is an item like any other, and the case
+        // above refused `a + b` for its missing name, not for the operator it holds.
+        assert_eq!(
+            source_select("SELECT a * b AS ab FROM items", &[]).unwrap(),
+            r#"SELECT (a * b)::text AS ab FROM items"#
+        );
+    }
+
+    /// The guard on the text this read wrote itself, tested directly because no plan spelling
+    /// reaches it: every text `source_select` writes passes it (the cases above are those texts),
+    /// and what it exists to catch is a rewrite whose quoting this family's server would not run —
+    /// the one silent wrong-family read this function could still produce. `reads_as_a_query` is
+    /// what refuses it, so the refusal is pinned here rather than by a plan that cannot exist.
+    #[test]
+    fn the_build_read_refuses_text_this_family_would_not_run() {
+        reads_as_a_query(r#"SELECT (id)::text AS "id" FROM items"#).unwrap();
+        for bad in [
+            // The plan renderer's own quoting: exactly the text a read must never hand to a
+            // PostgreSQL server, and the shape a silent fallback used to produce.
+            "SELECT `i`.`id` AS `_lv_u0` FROM items i",
+            // Not a query.
+            "UPDATE items SET a = 1",
+            // Text this family's parser does not read at all: a `WHERE` with nothing behind it.
+            "SELECT (a)::text AS \"a\" FROM items WHERE",
+            "SELECT (",
+        ] {
+            let err = match reads_as_a_query(bad) {
+                Ok(()) => panic!("a read this family would not run was accepted: {bad}"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("the read this function wrote"),
+                "{bad}: {err}"
+            );
+        }
     }
 }

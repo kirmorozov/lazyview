@@ -29,8 +29,10 @@
 //!   tuple parse.
 //! - **Per transaction**: one [`Open`] — the `u32` transaction id and the `u64` position its changes
 //!   end at — stored on the reader, plus the one small `String` the commit's cursor renders to
-//!   ([`crate::pgsrc::slot::cursor_text`], the single definition of that text). That is the whole of
-//!   what knowing the xid costs: per *transaction*, never per row.
+//!   ([`crate::pgsrc::slot::cursor_text`], the single definition of that text), plus the same pair
+//!   pushed once onto the fence's batch ([`super::fence`], S3a — dropped again by
+//!   [`PgReader::acknowledge`]). That is the whole of what knowing the xid costs: per *transaction*,
+//!   never per row.
 //! - **Per relation description**: one catalog read, and only when the definition is not the one
 //!   already cached ([`RelationMaps::needs`]).
 //! - **Per flush** (PR S2i's two gauges, [`PgReader::observe_slot`]): two atomic loads and one
@@ -38,6 +40,9 @@
 //!   ([`crate::pgsrc::walsender::Worker::note_server_wal`]). No query, no allocation, no round trip:
 //!   the server's position is the one its last message carried and the flushed position is the one
 //!   this session last promised, both already in this instance's hands.
+//! - **Per `TRUNCATE`**: one pass over the record with the copy set's decoder ([`crate::pgoutput::parse`],
+//!   the one reader of that layout) and one `Vec` of the relation OIDs it names — the numbers the
+//!   engine needs to say *which* views the statement empties (PR S3e). Per statement, never per row.
 //!
 //! The queue the events ride is the transport's, bounded by bytes under #482's guard note; this layer
 //! holds at most one event at a time (it takes an event and returns its item), so it adds no bound of
@@ -131,10 +136,23 @@ pub enum PgItem {
     /// keeps [`crate::pgsrc::slot::cursor_text`] the only definition of that text.
     Commit { end: u64, cursor: String },
     /// A `TRUNCATE` of one or more relations, which pgoutput reports as its own record in a
-    /// transaction of its own. The engine's handling is the one a MySQL `TRUNCATE` gets (a `Query`
-    /// event): every view that reads one of the relations is rebuilt, because its rows are gone
-    /// without a delete per row to follow.
-    Truncate,
+    /// transaction of its own.
+    ///
+    /// `rel_ids` is what makes the record mean something: the OIDs of the relations that lost their
+    /// rows, in the statement's own order. The engine's answer is `Engine::on_postgres_truncate`
+    /// (PR S3e): every view reading one of them takes the whole-view ask of a **refresh**, and
+    /// never the rebuild a MySQL `TRUNCATE` statement costs, because pgoutput's record names only
+    /// the relations, never a change of shape.
+    ///
+    /// Why this layer reads the OIDs and its caller cannot: a `Relation` message describes a
+    /// relation with its first *row change* and never inside a `Truncate` record, so these numbers
+    /// are the whole of what the record says, and they are the numbers [`PgReader::table`] is
+    /// asked with. One parse of the record and one `Vec` per `TRUNCATE` statement — a statement,
+    /// never a row (the cost note above).
+    Truncate {
+        /// The relations that lost every row, in statement order, as `pg_class` numbered them.
+        rel_ids: Vec<u32>,
+    },
     /// The session is alive and had nothing to send (S2g). The engine's silence arm is its own and
     /// stays in the engine (issue #669 moves it from a binlog-position test to byte counting); this
     /// is the fact the transport reports, handed across unchanged so the item layer is not the place
@@ -196,8 +214,9 @@ impl PgItem {
             }
             Event::Heartbeat => Ok(Some(PgItem::Heartbeat)),
             Event::Data { payload, .. } => {
-                // Every pgoutput record is a tag byte, and every record this layer reads has the
-                // relation OID right after it. Nothing here parses a tuple.
+                // Every pgoutput record is a tag byte, and a row record has the relation OID right
+                // after it. Nothing here parses a tuple; the one record whose fields this layer
+                // reads is the `Truncate`, whose OIDs are all it carries.
                 let tag = payload
                     .first()
                     .copied()
@@ -212,7 +231,20 @@ impl PgItem {
                         // Applied to the relation cache by the caller, which holds the catalog
                         // session: a description is not an item.
                         b'R' => Ok(None),
-                        b'T' => Ok(Some(PgItem::Truncate)),
+                        // The relations it emptied, read off the record here and nowhere else:
+                        // pgoutput describes a relation with its first row change and never in a
+                        // `Truncate` record, so these OIDs are the whole of what it says (S3e).
+                        // The copy set's decoder is the one reader of this layout.
+                        b'T' => match pgoutput::parse(&payload)? {
+                            pgoutput::Message::Truncate { rel_ids, .. } => {
+                                Ok(Some(PgItem::Truncate {
+                                    rel_ids: rel_ids.collect::<Result<Vec<_>, _>>()?,
+                                }))
+                            }
+                            other => Err(anyhow!(
+                                "a `T` record that does not decode as a Truncate message: {other:?}"
+                            )),
+                        },
                         // `Type`, `Origin`, `Message`, and any tag this pgoutput does not send: the
                         // stream saying something that cannot change a row.
                         _ => Ok(Some(PgItem::Other)),
@@ -260,6 +292,10 @@ pub struct PgReader {
     /// [`crate::source::Reader::position`] answers with. See [`PgReader::position`] for what a
     /// PostgreSQL stream means by it.
     pos: crate::source::Position,
+    /// The transactions the stream delivered and the consumer has not acked: their xids, per
+    /// `Begin`, which is what one [`PgReader::fence`] call answers for (PR S3a). One bounded push
+    /// per transaction — the S2g cost line for knowing the xid, unchanged.
+    unacked: super::fence::Batch,
     /// The server's `max_slot_wal_keep_size` and whether the last measurement was already past it
     /// (PR S2i). Read once, at connect, on the ordinary session, and consulted once per flush by
     /// [`PgReader::observe_slot`] — never on the per-event path, which is what keeps the crossing
@@ -392,6 +428,7 @@ impl PgReader {
             start,
             pos: position_at(start),
             keep_size,
+            unacked: super::fence::Batch::default(),
         })
     }
 
@@ -432,6 +469,12 @@ impl PgReader {
                 }
             }
             if let Some(item) = PgItem::from_event(event, &mut self.open)? {
+                // The fence's batch (S3a): the Begin's xid is recorded here, once per
+                // transaction — this is the whole of the per-event cost the fence adds, and it
+                // rides on a tag match the flush does anyway.
+                if let PgItem::Begin { xid, final_lsn } = &item {
+                    self.unacked.record(*xid, *final_lsn);
+                }
                 // A commit is the only item that moves the stream: a row is inside a transaction the
                 // consumer has not finished, and a beat says nothing was read.
                 if let PgItem::Commit { end, .. } = &item {
@@ -498,8 +541,37 @@ impl PgReader {
     /// `Begin`'s `final_lsn` — the WAL of a transaction that was not finished has to stay. Fire and
     /// forget, as the protocol means it: the proof is the slot's `confirmed_flush_lsn`, which
     /// [`Slot::current`] reads on the ordinary session.
-    pub fn acknowledge(&self, durable: u64) {
+    ///
+    /// This is also where the fence's batch forgets: everything whose changes end at or below
+    /// `durable` is now the server's problem ([`super::transport`]'s `confirmed_flush_lsn`), not
+    /// one more xid to check (S3a). A consumer that acks every flush keeps the batch to the
+    /// transactions of one flush; one that stops acking gets [`super::fence::MAX_UNACKED`] and
+    /// then `Unknown`, not an unbounded `Vec`.
+    pub fn acknowledge(&mut self, durable: u64) {
         self.stream.acknowledge(durable);
+        self.unacked.acked_up_to(durable);
+    }
+
+    /// Asks the server whether every transaction the stream delivered and the consumer has not
+    /// acked is visible to a snapshot taken now: the [`crate::source::FenceVerdict`] a flush waits
+    /// on before it reads the sources, persists the cursor and acks the slot (PR S3a,
+    /// [`super::fence`] for the statements and the cost).
+    ///
+    /// Runs on the slot's ordinary session, which this task owns — the three statements are one
+    /// sequence on one transaction, so the flush that opens its own read transaction (S3c) fences
+    /// **before** opening it, never inside it. Never a delay, never a retry, never an `Err`: a
+    /// verdict, plus the error behind an `Unknown` if the session could not be asked.
+    #[allow(dead_code)] // the flush that fences before it promotes its cursor is PR S3c; the live leg (tests/pgsrc_fence.rs) already drives it
+    pub async fn fence(&mut self) -> super::fence::Outcome {
+        super::fence::visibility(self.slot.client(), &self.unacked).await
+    }
+
+    /// What [`PgReader::fence`] still owes a verdict for: the `Begin`s recorded since the last
+    /// [`PgReader::acknowledge`], oldest first. The live leg asserts this against the transactions
+    /// it streamed, so the batch and the stream cannot silently disagree.
+    #[allow(dead_code)] // read by tests/pgsrc_fence.rs today; the flush's own accounting is PR S3c
+    pub fn unacked(&self) -> &[super::fence::Unacked] {
+        self.unacked.as_slice()
     }
 
     /// What this instance's slot looks like from here, measured once per flush (PR S2i): the two

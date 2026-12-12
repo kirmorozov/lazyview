@@ -179,6 +179,22 @@ tests/pgsrc_transport.rs                 base lts pgsrc
 # sides from the map. (No apostrophe anywhere in these blocks: they sit inside a single-quoted
 # assignment, so one would end the string and break the script.)
 tests/pgsrc_slot.rs                      base lts pgsrc
+# the H2 failover readiness verdict (#57): its one test drives `pgsrc::ha::readiness` over the
+# ordinary session against a live PostgreSQL SOURCE -- it makes a slot without the failover flag,
+# re-makes it through the very statement lazyview PRINTED as the fix for an operator (that is how
+# "the fix names the real statement" is proven: the text is executed), and proves the verdict reads
+# only by running it on a session the server itself keeps read-only, where an INSERT into a table of
+# this leg is refused and the same INSERT is accepted for the operator session. No pg_stat_database
+# counting and no settle windows (lv-super ruling 2026-12-11): what the leg waits for, it waits for
+# as a condition with a value it knows. So it is a `pgsrc` leg of the step
+# "failover readiness verdict (pg17 + pg18 + pg19, blocking)" of integration-pgsrc over the three
+# pins the floor keeps, with the same require-by-name gate as the smoke, the transport and the
+# slot legs; in a group cell it would only print a SKIP (a cell has no PostgreSQL source), so as
+# a leg of `pgsrc` it lands in the --skip list of the cells. Rule 2 of the self-test fails when
+# the legs run somewhere the path does not route, and rule 7 pins both sides from the map. (No
+# apostrophe anywhere in these blocks: they sit inside a single-quoted assignment, so one would
+# end the string and break the script.)
+tests/pgsrc_ha.rs                        base lts pgsrc
 # the S2e connect preflight (#57): its one test drives the five probes of src/pgsrc/preflight.rs
 # against a live PostgreSQL SOURCE -- the positive (a correctly configured source passes all five,
 # as a role that holds REPLICATION and is no superuser) and every refusal the harness can create on
@@ -189,6 +205,15 @@ tests/pgsrc_slot.rs                      base lts pgsrc
 # of `pgsrc` it lands in the --skip list of the cells instead. Rule 2 fails when the leg runs where
 # this rule does not route, and rule 7 pins both sides from the map.
 tests/pgsrc_preflight.rs                 base lts pgsrc
+# the H1 cursor grammar (failover plan, #57): its three tests ask the SERVER what an LSN is and
+# how it orders (pg_lsn text and operators) and what the cluster identity is (pg_control_system,
+# current_database), so they are pgsrc legs of the step "cursor grammar live (pg17 + pg18 + pg19,
+# blocking)" of integration-pgsrc over the three pins the floor keeps, with the same
+# require-by-name gate as the smoke, the transport and the slot legs. A group cell has no
+# PostgreSQL source, so there each would only print a SKIP for the guard of #285 to turn red; as
+# legs of pgsrc they land in the --skip list of the cells. Rule 2 fails when the legs run where
+# this rule does not route, and rule 7 pins both sides from the map.
+tests/pgsrc_cursor.rs                    base lts pgsrc
 # the metadata DDL of src/meta/postgres.rs (PR #667 r2): its one test applies the full DDL, every
 # migration and the saved position against a real PostgreSQL server, so it is a `pg` leg of the
 # step "postgres metadata DDL tests" of integration-pg -- one leg per major the job boots (pg16 to
@@ -199,6 +224,16 @@ tests/pgsrc_preflight.rs                 base lts pgsrc
 # list of the cells instead. Rule 2 fails when the legs run where this rule does not route, and
 # rule 7 pins both sides from the map. (No apostrophe: this block sits inside a single-quoted
 # assignment.)
+# the build read of a PostgreSQL source (PR S3b, #57): its tests plan a view over tables read from
+# pg_catalog, render the plan and run the SELECT dialect::postgres::source_select wrote for it, on
+# each of the three majors the source floor keeps (pg17, pg18, pg19), so the path of this suite
+# names the pgsrc job as the smoke and the slot legs do -- rule 2 of the self-test fails when the
+# legs run where this rule does not route, and rule 7 pins both sides from the map. A group cell has
+# no PostgreSQL source, so there these tests would only print a SKIP for the guard of #285 to turn
+# red: as legs of pgsrc alone they land in the --skip list of the cells instead. LAZYVIEW_TEST_STRICT
+# of the job makes every one of them a failure rather than a skip. (No apostrophe: this block sits
+# inside a single-quoted assignment.)
+tests/pgsrc_source_select.rs             base lts pgsrc
 tests/pgsrc_meta_ddl.rs                  base lts pg
 # the S2g item stream (#57): its one test reads a real slot through the item layer, so it needs a
 # PostgreSQL SOURCE twice over — a walsender session for the changes and a catalog read for the
@@ -220,6 +255,18 @@ tests/pgsrc_items.rs                     base lts pgsrc
 # a leg runs where this rule does not route, and rule 7 pins both sides from the map. (No apostrophe:
 # this block sits inside the single-quoted MAP assignment.)
 tests/pgsrc_metrics.rs                   base lts pgsrc
+# the S3a xid visibility fence (#57): its two tests drive the fence on a real server — the reader
+# batch the stream itself filled fences Exact, a transaction a second session holds open answers
+# NotYet (the live meaning of pg_visible_in_snapshot saying no, the one state a flush must not
+# read over), the same xid flips to Exact when that session commits, an unreachable session
+# answers Unknown with its error kept and transient, and an empty batch asks nothing at all. So
+# they are pgsrc legs of the step "the xid fence (pg17 + pg18 + pg19, blocking)" of
+# integration-pgsrc, with the same require-by-name gate as the slot and items legs. A group cell
+# has no source to hold a transaction open against, so there they would only print a SKIP for the
+# guard of #285 to turn red; as legs of pgsrc they land in the --skip list of the cells instead.
+# Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides. (No
+# apostrophe in this block: it sits inside the single-quoted MAP assignment.)
+tests/pgsrc_fence.rs                     base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
 # the TLS leg of the harness itself (PR #673): its six cases need the two TLS servers of
@@ -255,6 +302,13 @@ src/pgsrc/*                              base pgsrc
 src/pgoutput*                            base pgsrc
 # replication: binlog, positions, GTIDs, fences (version-sensitive: every flavor)
 src/binlog*                              base groups chaos cluster soak pg
+# the PostgreSQL flavor of the copy set (H1, failover plan, #57): the LSN text, the numeric order
+# of Cursor and the capability answers of the family (src/source/postgres/). The rest of the line
+# repeats src/source/* below it, because rule_of takes the FIRST match and rules do not accumulate
+# (the tests/xa.rs pair two screens up): what an edit of these files must run is spelled out in
+# full -- pgsrc included, because the live proof of the grammar is the step "cursor grammar live"
+# of integration-pgsrc (rule 7 pins it), the same way the src/pgsrc/* line keeps its own live legs.
+src/source/postgres/*                    base groups chaos cluster soak pg pgsrc
 src/source/*                             base groups chaos cluster soak pg
 src/fence*                               base groups chaos cluster soak pg
 src/meta.rs                              base groups chaos2 cluster soak pg
@@ -414,6 +468,20 @@ src/lib.rs                               base lts
 # reads now) and pgsrc::stream::tests::the_slot_lag_is_the_servers_position_minus_what_this_instance_acked
 # with the two slot rules — the parse and the one-line-per-crossing latch — in "postgres source code"
 # beside the six stream tests and the slot rules of S2c.
+# H1 (#57, the failover plan) is the same shape a fourth time: the three tests of
+# tests/pgsrc_cursor.rs ask the server for the LSN text and order (pg_lsn output and operators)
+# and for the cluster identity (pg_control_system, current_database) that the copy-set Cursor
+# (src/source/postgres/cursor.rs) claims to spell and order correctly — facts about PostgreSQL's
+# output that only a server can answer for — so the binary is a pgsrc leg of the step "cursor
+# grammar live (pg17 + pg18 + pg19, blocking)", with the same require-by-name gate. The lib leg
+# `source::postgres::cursor::tests::` is the pure-code half of the same rules (numeric order, the
+# round trip, the carried identity, the refusals), named again by the step "postgres source code"
+# beside the slot ones; the drift test of pgsrc::slot::tests:: pins the copy-set grammar to the
+# slot module's, and the slot leg already names it. The copy set answers for the family's eleven
+# capability flags too (src/source/postgres/mod.rs, what `Flavor::detect` returns), and S2e's
+# preflight (#668) holds the probed copy of the same flags in the host, which the copy set may not
+# read — so `pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps` is what
+# keeps the two one answer, and it is named by that same step, beside the preflight's own names.
 #
 # failover_source (PR #558), the four filters after binlog_stream: the purge scenario is its own
 # step of the integration job (ci.yml, one flavor at a time: a live dump pins the binlogs of a
@@ -478,6 +546,11 @@ src/lib.rs                               base lts
 # pg-multi, the other job of pgall, runs no xa binary -- naming it would claim a cell that does not read
 # this suite. LAZYVIEW_TEST_STRICT=xa_ plus REQUIRE_PG=1 make a skip of this test a failure there, so the
 # number the finding rests on (that read count does not grow with the view) is proven in CI, not assumed.
+# pgsrc_source_select (S3b, #57): the seven cases of the build-read suite each run the SELECT that
+# dialect::postgres::source_select rendered for a real plan, against a PostgreSQL SOURCE, on the three
+# majors the source floor keeps -- they are legs of pgsrc alone (the step "build read of a PostgreSQL
+# source" of integration-pgsrc runs them by this filter), so the cells skip them: a cell has no
+# PostgreSQL source to run a plan read against and each would only print a SKIP.
 # The SQL audit (task_e8ea84d243ab, 2026-12-10) adds two lib legs rows below:
 # `target::postgres::live::` (unit pg) — the in-crate live legs of src/target/postgres.rs (session
 # setup + pg_backend_pid, the catalog probes and the swap renames, hand_made, the CONCURRENTLY
@@ -522,13 +595,25 @@ pgsrc_transport     pgsrc_transport_streams_a_transaction_whole_with_beats_betwe
 pgsrc_transport     pgsrc_transport_streams_over_tls_verified                   pgsrc
 pgsrc_slot          pgsrc_slot_lifecycle_create_current_drop          pgsrc
 pgsrc_slot          pgsrc_slot_is_created_failover_ready              pgsrc
+pgsrc_cursor        pgsrc_cursor_lsn_text_is_the_servers_own_spelling  pgsrc
+pgsrc_cursor        pgsrc_cursor_orders_as_the_server_orders          pgsrc
+pgsrc_cursor        pgsrc_cursor_carried_identity_round_trips_the_servers_own_words  pgsrc
+lib                 source::postgres::cursor::tests::                     base pgsrc
+pgsrc_source_select   pgsrc_source_select_                              pgsrc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 pgsrc_metrics       pgsrc_metrics_publishes_the_slots_positions_for_the_gauges  pgsrc
 pgsrc_metrics       pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size  pgsrc
+pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
+pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
+pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
+lib                 pgsrc::fence::tests::                               base pgsrc
+pgsrc_ha            pgsrc_ha_readiness_prints_the_real_statement                    pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
+lib                 pgsrc::ha::tests::                                base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
+lib                 pgsrc::fn_vocab::                                 pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc
 pgsrc_preflight     pgsrc_preflight_probes_pass_and_refuse_on_a_real_server  pgsrc
 lib                 pgsrc::preflight::tests::                         base pgsrc
@@ -883,7 +968,7 @@ explain() {
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite) and the PostgreSQL-target leg of the XA rows bound (tests/xa.rs) on the same pair"
   echo "- pgall: targets (targets_pg_) on pg14-pg19, chaos (chaos_tgt_pg_) on pg16; targets (targets_pg_) for every MySQL-family source x pg16; indexes on pg16"
-  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
+  echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
   echo "- e2e: the image (amd64 + arm64 smoke) and docker-compose.example.yml end to end; trivy"
   echo "- cluster: binlog_stream (named tests) on the async pair, Galera 11.4, PXC 8.4, GR 8.4 (the two advisory legs gr84-mp and galera114-rsu are the nightly's, in soak.yml, and no PR runs them)"
@@ -903,10 +988,28 @@ required() { # base head -> blocking check names of a ready, unlabelled PR
   CI_REF=$2 jobs_of $u | grep -v ', advisory)$' | sort -u
 }
 
-# Every run of a test binary in the two workflow files (ci.yml and soak.yml): "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one line
-# per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...` command
-# (continuation lines joined; names held in shell variables, like the cells' own shard list, are not
-# read: the cells are checked through --binaries and --skips instead).
+# Every run of a test binary in the CI files: "<job id>\t<binary>\t<exact 0|1>\t<filters>\t<skips>", one
+# line per binary of each `scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv ...` or `cargo test ...`
+# command (continuation lines joined; names held in shell variables, like the cells' own shard list, are
+# not read: the cells are checked through --binaries and --skips instead).
+#
+# Two kinds of file hold a step's commands. The workflow files, and the scripts a step CALLS: a run:
+# block that contains an interpolation is parsed by GitHub as one expression with a length cap (quoted
+# 21000, comments counted), so a step body big enough to approach it lives under scripts/ and the
+# workflow keeps a short run: line -- the integration job's shard-D step is one (scripts/ci-shard-d.sh).
+# Such a script says which step it is with a `# ci-run-block: <job id>` line in its header, and this
+# reader attributes its invocations to that job, so the rule below -- "the workflow runs exactly the
+# binaries the legs say" -- still sees what the step runs. Scripts/named-flakes-check.sh discovers the
+# same marker line for the same reason (its self-test covers that side); case 3c here covers this one.
+step_scripts() {
+  local f
+  for f in scripts/*.sh; do
+    [ -f "$f" ] || continue
+    head -n 8 "$f" | grep -qE '^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+' && printf '%s\n' "$f"
+  done
+  return 0
+}
+
 invocations() {
   awk '
     function flush(l,   w, n, i, bins, nb, args, exact, filt, skip, mode, k, tok) {
@@ -936,10 +1039,11 @@ invocations() {
     FNR == 1 { j = 0; id = ""; cont = 0 }        # each file starts outside jobs:
     /^jobs:/ { j = 1; next }
     j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
+    /^# ci-run-block:[[:space:]]+[A-Za-z0-9_-]+/ { id = $3; next }   # a step body that lives in a script
     { line = (cont ? line " " : "") $0
       if (line ~ /\\$/) { sub(/\\$/, "", line); cont = 1; next }
       cont = 0; flush(line) }
-  ' "$CI_YML" "$SOAK_YML"
+  ' "$CI_YML" "$SOAK_YML" $(step_scripts)
 }
 
 # ---- the self-test ------------------------------------------------------------------------------------
@@ -978,6 +1082,17 @@ self_test() {
     done < <(legs | awk -v b="$b" '$1 == b && $2 != "*" { $1 = ""; $2 = ""; print }'; star_units "$b")
     [ "$ok" = true ] || err "the workflow job '$j' runs binary '$b', but no leg of '$b' names a unit of that job: add it to LEGS (and the suite's path rule)"
   done <<<"$inv"
+  # 3a. a step whose commands live in a SCRIPT is still read as that step. A run: block that contains
+  #     an interpolation is one GitHub expression with a length cap, so the big step bodies moved out
+  #     to scripts/ and the workflow kept a short run: line -- scripts/ci-shard-d.sh is the integration
+  #     job's shard-D body. The pin below is the case the map would lose SILENTLY: `ddl` has no leg, so
+  #     case 3 above cannot notice that shard D's per-flavor ddl run vanished. What keeps it visible is
+  #     the script's marker line, so this fails on a dropped marker, one pushed past the header (the
+  #     reader looks at the first 8 lines), or a renamed script.
+  grep -qx 'scripts/ci-shard-d.sh' <<<"$(step_scripts)" \
+    || err "scripts/ci-shard-d.sh is not read as a CI step body: its header carries no '# ci-run-block: <job id>' line in its first 8 lines, and invocations() attributes a step body outside the workflow files only through that line"
+  grep -qx 'integration ddl' <<<"$inv" \
+    || err "the integration job no longer names the ddl binary, so shard D's per-flavor ddl run is not being read: it lives in the step's script (scripts/ci-shard-d.sh) since the length-cap move -- check that file's marker line, its path, and its ci-run-binaries.sh invocation"
   while read -r b t u; do
     for x in $u; do
       case $x in none|-|child) break;; esac
@@ -1123,6 +1238,11 @@ self_test() {
   #    HA rule of 2026-12-03 depends on -- and src/pgsrc/slot.rs is the code that suite proves, so
   #    both must keep selecting the job that has a PostgreSQL source: narrowed to `base` alone, a
   #    broken slot lifecycle would ship while integration-pgsrc stayed green.
+  #    The next two pins are the S3a xid fence (#57): tests/pgsrc_fence.rs is the only place the
+  #    live snapshot answers (NotYet for a held-open transaction, Unknown on a dead session) are
+  #    observed on a real server, and src/pgsrc/fence.rs is the code that suite proves -- narrowed
+  #    to base alone, a fence that always answered Exact would ship while integration-pgsrc stayed
+  #    green (the vacuous-Exact class of bug this pin exists to catch).
   #    The next two pins are the S2e connect preflight (#57): tests/pgsrc_preflight.rs is the only
   #    place the five probes of src/pgsrc/preflight.rs meet a live catalog -- the publication columns,
   #    pg_publication_tables with its row filter and column list, pg_class.relreplident, the role
@@ -1168,10 +1288,14 @@ tests/pgsrc_transport.rs pgsrc/full
 src/pgsrc/transport.rs   pgsrc/full
 tests/pgsrc_slot.rs      pgsrc/full
 src/pgsrc/slot.rs        pgsrc/full
+tests/pgsrc_fence.rs     pgsrc/full
+src/pgsrc/fence.rs       pgsrc/full
 tests/pgsrc_preflight.rs pgsrc/full
 src/pgsrc/preflight.rs   pgsrc/full
 tests/pgsrc_metrics.rs   pgsrc/full
 src/pgsrc/stream.rs      pgsrc/full
+tests/pgsrc_cursor.rs    pgsrc/full
+src/source/postgres/cursor.rs pgsrc/full
 scripts/ci-compose-pull.sh       full
 scripts/ci-compose-require-up.sh full
 scripts/guard-mechanical.sh      base/full
@@ -1329,6 +1453,7 @@ src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg 
 src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E
 tests/soak.rs                             | base lts slow soak soak30                    | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 tests/pgsrc_slot.rs                       | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
+tests/pgsrc_cursor.rs                     | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 deploy/k8s/base/deployment.yaml           | base lts slow                                | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 Cargo.toml                                | full                                         | -
 scripts/ci-cells.sh                       | full                                         | -

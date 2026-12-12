@@ -467,7 +467,13 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
 /// no fallback. PostgreSQL as a TARGET is a different rule and keeps every supported major, 14-19
 /// (`src/target/postgres.rs`), which is why this sits on the source's connect and not in the
 /// family's code.
-const MIN_SOURCE_MAJOR: u32 = 17;
+///
+/// `pub` because one more consumer must *name* the floor without streaming through it: the
+/// readiness verdict ([`crate::pgsrc::ha::judge`]) answers an operator of a below-floor server
+/// with `unsupported (major …, names the stop path)` — a check that crashed on `column
+/// "failover" does not exist` would diagnose nothing. The floor itself is unchanged: no stream
+/// path exists below it.
+pub const MIN_SOURCE_MAJOR: u32 = 17;
 
 /// The floor as a decision on the one number the server reports. `server_version_num` is
 /// `major * 10000 + minor` from 10 on (`170000` is 17.0, `160016` is 16.16) and

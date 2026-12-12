@@ -990,4 +990,51 @@ mod tests {
         assert_eq!(KeepSize::new(Some(1024)).bytes(), Some(1024));
         assert_eq!(KeepSize::new(None).bytes(), None);
     }
+
+    /// One LSN, one rendering. The engine persists and reloads a PostgreSQL cursor through the
+    /// **copy-set** grammar (`Flavor::parse_cursor` and `Cursor::Display`,
+    /// `src/source/postgres/cursor.rs`), while this module renders and parses the LSN text that
+    /// comes off the **server** (`pg_replication_slots`, the create result). Two grammars over one
+    /// number are one refactor away from a position the metadata table writes and cannot read
+    /// back — so the two are pinned against each other here, on the host side where both are
+    /// visible (the copy set may not reach this module): every [`cursor_text`] is exactly the
+    /// `Cursor` display of the same value, every such text parses back to the same number on both
+    /// sides, and the binlog coordinate both must refuse, they refuse alike.
+    #[test]
+    fn the_copy_set_and_the_slot_agree_on_one_lsn() {
+        use crate::source::{Cursor, Flavor};
+        for at in [
+            0u64,
+            1,
+            9,
+            15,
+            0xFFFF_FFFF,
+            0x1_0000_0000,
+            0x1C29_8628,
+            u64::MAX,
+        ] {
+            let text = cursor_text(at);
+            assert_eq!(
+                Cursor::from_parts(Flavor::Postgres, text.clone(), 0).to_string(),
+                text,
+                "the copy set displays the slot module's text unchanged (0x{at:x})"
+            );
+            assert_eq!(
+                parse_cursor(&text).unwrap(),
+                at,
+                "this module parses it back to the number (0x{at:x})"
+            );
+            let cursor = Flavor::Postgres
+                .parse_cursor(&text)
+                .unwrap_or_else(|| panic!("the copy set parses `{text}` (0x{at:x})"));
+            assert_eq!(cursor.to_string(), text, "and round-trips it byte-for-byte");
+            assert_eq!(parse_cursor(&cursor.to_string()).unwrap(), at);
+        }
+        // The shared refusal: a binlog coordinate is another family's cursor, and neither grammar
+        // may read it as an LSN (an LSN silently become `0` would resume from the start of the
+        // WAL; a position from `0` would silently skip — both are exactly what the two refusals
+        // exist to prevent).
+        assert!(Flavor::Postgres.parse_cursor("binlog.000004:228").is_none());
+        assert!(parse_cursor("binlog.000004:228").is_err());
+    }
 }

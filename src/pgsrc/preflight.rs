@@ -1104,6 +1104,45 @@ mod tests {
         );
     }
 
+    /// The two homes of the family's eleven flags answer the same. This module's [`pg_caps`] is the
+    /// probed copy — what [`crate::pgsrc::catalog`]'s `Column` construction takes and the reader
+    /// holds — and [`crate::source::Flavor::detect`]'s PostgreSQL arm answers from the copy set's
+    /// [`crate::source::postgres::caps`], which is all an embedder who copies `src/source` verbatim
+    /// gets. They are written twice because the copy set may not read the host (D5: `std` +
+    /// `anyhow`, no `crate::` beyond itself), so this equality is the thing that keeps them ONE
+    /// answer — the shape of `slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn`, which pins
+    /// the copy set's LSN grammar to this module's parser. A flag that moves in one home and not
+    /// the other is red here, and the two `Debug` values name it; the three asserts under the
+    /// equality name the flags a correction is likeliest to reach one home only, each with the
+    /// reason it holds.
+    #[test]
+    fn the_copy_set_and_the_preflight_agree_on_one_caps() {
+        use crate::source::Flavor;
+        let probed = pg_caps();
+        let flavor = Flavor::Postgres.detect();
+        assert_eq!(
+            flavor, probed,
+            "the flavor's own answers (`Flavor::detect` → `source::postgres::caps`) drifted from \
+             the probed copy the catalog builds from (`preflight::pg_caps`)"
+        );
+        assert_eq!(
+            flavor.generated_in_image, probed.generated_in_image,
+            "an image carries no generated column (lv-super 2026-12-03: pgoutput published none \
+             before 18, and after 18, which made VIRTUAL the default, only STORED ones on request)"
+        );
+        assert_eq!(
+            flavor.truncate_logged, probed.truncate_logged,
+            "both homes answer the publication's `publish` list alike until the flag's meaning is \
+             decided — one meaning, both homes moved together (lv-super's ruling of 2026-12-11 on \
+             #702, for #668's follow-up)"
+        );
+        assert_eq!(
+            flavor.old_image, probed.old_image,
+            "a source that connected passed the identity probe, so the whole old row is what its \
+             images carry"
+        );
+    }
+
     /// Every catalog object the five probes touch is named as `pg_catalog`'s, and the probes are
     /// five reads. An unqualified `pg_settings` is a question put to whichever schema the
     /// connection's `search_path` lists first — and the S2e live leg proved that is reachable, by
