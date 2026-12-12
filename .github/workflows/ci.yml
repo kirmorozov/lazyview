@@ -4098,7 +4098,7 @@ jobs:
             pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
             pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
             pgsrc::preflight::tests::preflight_needs_logical_wal \
-            pgsrc::preflight::tests::caps_truncate_follows_the_publication \
+            pgsrc::preflight::tests::truncate_logged_answers_the_statement_and_the_publication_is_the_gate \
             pgsrc::preflight::tests::caps_are_set_once_at_connect \
             pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps \
             pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
@@ -4142,7 +4142,7 @@ jobs:
                    pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
                    pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
                    pgsrc::preflight::tests::preflight_needs_logical_wal \
-                   pgsrc::preflight::tests::caps_truncate_follows_the_publication \
+                   pgsrc::preflight::tests::truncate_logged_answers_the_statement_and_the_publication_is_the_gate \
                    pgsrc::preflight::tests::caps_are_set_once_at_connect \
                    pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps \
                    pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \

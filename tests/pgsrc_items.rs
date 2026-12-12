@@ -15,7 +15,12 @@
 //!   the same number in two different forms.
 //! - that `TRUNCATE` and the idle session arrive as items at all (`pgoutput` sends a `Truncate`
 //!   record, and a walsender with nothing to send sends only keepalives — which the transport turns
-//!   into `Heartbeat`, S2g).
+//!   into `Heartbeat`, S2g), and that whether that record arrives at all is the PUBLICATION's
+//!   `publish` list and never a capability flag: the same `TRUNCATE` on the same table is a message
+//!   with `publish` including `truncate` and nothing without it
+//!   (`pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it`, #668's follow-up —
+//!   why `SourceCaps::truncate_logged` answers the statement question and this family answers it
+//!   `false`, and why the silence is refused at connect instead).
 //!
 //! The boundary half — that a transaction arrives whole and in order, with its real xid and its beats
 //! between the commits — is `tests/pgsrc_transport.rs`'s
@@ -548,4 +553,231 @@ async fn read_generic_transaction(reader: &mut Reader, want: PgOp) -> Transactio
         }
     }
     panic!("no transaction carrying {want:?} arrived through the generic arm in {STREAM_DEADLINE:?} (so far: {txn:?})")
+}
+
+/// What the publication's `publish` list decides about a `TRUNCATE`, on a real server (#668's
+/// follow-up, lv-super's ruling of 2026-12-11).
+///
+/// `SourceCaps::truncate_logged` answers one question — does a **statement** of this source's
+/// stream name `TRUNCATE`, so that the engine's statement arm finds the emptied view table there
+/// (its only reader) — and a PostgreSQL source answers `false`, because `pgoutput` sends a
+/// `Truncate` record and no statement of its stream ever says the word. What the publication
+/// decides is a different fact, and the connect pre-flight treats it as one: it refuses rather than
+/// turn it into a flag. Both halves, live on every major the source floor keeps, on ONE table with
+/// two publications over it:
+///
+///  * `publish = 'insert,update,delete'` — the operator's deviation. The table's rows arrive; a
+///    committed `TRUNCATE` of that same table arrives as NOTHING. The bound is the stream's own
+///    order, not a wait: the leg commits a marker INSERT after the `TRUNCATE` and reads to that
+///    marker, and a message the publication did publish would have to precede it. The marker's
+///    commit is also measured against `pg_current_wal_lsn()` read right after the `TRUNCATE`, so
+///    "nothing" means "the stream passed the position and said nothing", not "the stream stalled".
+///    That silence is exactly what `preflight::check_publication` refuses at connect, and case (4b)
+///    of `tests/pgsrc_preflight.rs` proves the refusal on the same servers, with the `ALTER
+///    PUBLICATION` the DBA runs.
+///  * `publish = 'insert,update,delete,truncate'` — the same `TRUNCATE` on the same table arrives
+///    as `PgItem::Truncate`, in a transaction of its own and carrying no rows of the truncated
+///    table. That item is what the engine's PostgreSQL arm reads (S3e keys on it, never on the
+///    flag), and it is why `truncate_logged` is `false` for this family in both of its homes:
+///    asking a statement the keyword would find nothing to find.
+#[tokio::test]
+async fn pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it() {
+    const TEST: &str = "pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    // The same 1 s `wal_sender_timeout` the leg above asks for: the keepalives keep both sessions
+    // of this run alive while the leg is between statements.
+    let dsn = format!(
+        "{}?options=-c%20wal_sender_timeout%3D1s",
+        servers[0].base_dsn
+    );
+    let admin = pg::connect(&dsn)
+        .await
+        .expect("admin connection to the PostgreSQL source");
+
+    let sfx: u32 = rand::random();
+    let tbl = format!("lvsrc_trunc_{sfx}");
+    let pub_off = format!("lvsrc_trunc_off_{sfx}");
+    let pub_on = format!("lvsrc_trunc_on_{sfx}");
+    let inst_off = format!("truncoff{sfx}");
+    let inst_on = format!("truncon{sfx}");
+    let slot_off = lazyview::pgsrc::slot::slot_name(&inst_off);
+    let slot_on = lazyview::pgsrc::slot::slot_name(&inst_on);
+
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {tbl}(id int primary key, v text); \
+             CREATE PUBLICATION {pub_off} FOR TABLE {tbl} \
+               WITH (publish = 'insert,update,delete'); \
+             CREATE PUBLICATION {pub_on} FOR TABLE {tbl} \
+               WITH (publish = 'insert,update,delete,truncate');"
+        ))
+        .await
+        .expect("one table and the two publications over it, the second publishing TRUNCATE");
+
+    // --- (A) the publication WITHOUT `truncate`: the rows arrive, the TRUNCATE does not ----------
+    let mut reader = PgReader::connect(&Config {
+        dsn: &dsn,
+        instance_id: &inst_off,
+        publication: &pub_off,
+        connect_timeout: Duration::from_secs(10),
+        status_interval: Duration::from_millis(200),
+    })
+    .await
+    .expect("the item stream on the publication that leaves TRUNCATE out");
+    assert_eq!(
+        reader.slot_name(),
+        slot_off,
+        "the slot of this instance's id"
+    );
+
+    // A row first, so the silence below cannot be blamed on a slot that never started: the same
+    // session, the same table, and the INSERT came.
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, v) VALUES (1, 'before')"),
+            &[],
+        )
+        .await
+        .expect("the committed INSERT before the TRUNCATE");
+    let before = read_transaction(&mut reader, PgOp::Insert).await;
+
+    admin
+        .execute(&format!("TRUNCATE {tbl}"), &[])
+        .await
+        .expect("the committed TRUNCATE the publication does not publish");
+    // Where the server had got to when that TRUNCATE was history. The marker's commit has to pass
+    // this number, which is what turns "no Truncate item" below into a statement about what the
+    // stream carried rather than about how fast it was reading.
+    let wal_row = admin
+        .query_one(
+            "SELECT pg_catalog.pg_current_wal_lsn()::pg_catalog.text",
+            &[],
+        )
+        .await
+        .expect("pg_current_wal_lsn() answers the admin session");
+    let wal_text: String = wal_row
+        .try_get(0)
+        .unwrap_or_else(|e| panic!("the leg's read of pg_current_wal_lsn(): {e}"));
+    let wal = lazyview::pgsrc::slot::parse_cursor(&wal_text)
+        .unwrap_or_else(|e| panic!("the leg's own read of `{wal_text}`: {e:#}"));
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, v) VALUES (2, 'marker')"),
+            &[],
+        )
+        .await
+        .expect("the marker INSERT, committed after the TRUNCATE");
+    let marker = read_transaction(&mut reader, PgOp::Insert).await;
+
+    // --- (B) the publication WITH `truncate`: the same statement is a message -------------------
+    let mut reader_on = PgReader::connect(&Config {
+        dsn: &dsn,
+        instance_id: &inst_on,
+        publication: &pub_on,
+        connect_timeout: Duration::from_secs(10),
+        status_interval: Duration::from_millis(200),
+    })
+    .await
+    .expect("the item stream on the publication that publishes TRUNCATE");
+    assert_eq!(
+        reader_on.slot_name(),
+        slot_on,
+        "the slot of this instance's id"
+    );
+    admin
+        .execute(&format!("TRUNCATE {tbl}"), &[])
+        .await
+        .expect("the committed TRUNCATE the publication does publish");
+    // The `want` of this read only names the transaction in the helper's panic message (a `Truncate`
+    // is not a `PgOp`: it is no row); the proof of this read is the `truncated` flag, below.
+    let truncate = read_transaction(&mut reader_on, PgOp::Delete).await;
+    admin
+        .execute(
+            &format!("INSERT INTO {tbl}(id, v) VALUES (3, 'after')"),
+            &[],
+        )
+        .await
+        .expect("the marker INSERT, committed after the TRUNCATE");
+    let after = read_transaction(&mut reader_on, PgOp::Insert).await;
+
+    // --- teardown first, so a failure below leaves no slot retaining WAL on a shared server -----
+    let closed_off = reader.close().await;
+    let closed_on = reader_on.close().await;
+    let slot_admin_off = pg::connect(&dsn)
+        .await
+        .expect("a second admin connection, for the first slot's own handle");
+    let slot_admin_on = pg::connect(&dsn)
+        .await
+        .expect("a third admin connection, for the second slot's own handle");
+    let off = Slot::named(slot_admin_off, &slot_off).expect("the name this module sent is usable");
+    let on = Slot::named(slot_admin_on, &slot_on).expect("the name this module sent is usable");
+    let dropped_off = off.r#drop().await;
+    let dropped_on = on.r#drop().await;
+    let cleaned = admin
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {pub_off}; DROP PUBLICATION IF EXISTS {pub_on}; \
+             DROP TABLE IF EXISTS {tbl};"
+        ))
+        .await;
+
+    // --- now assert ------------------------------------------------------------------------------
+    assert_eq!(
+        before.ops,
+        vec![PgOp::Insert],
+        "(A) a row of the published table reached the session, so the leg's silence about the \
+         TRUNCATE is that publication's answer and not a stream that never started: {before:?}"
+    );
+    assert_eq!(
+        marker.ops,
+        vec![PgOp::Insert],
+        "(A) the marker INSERT committed after the TRUNCATE arrived, so the session read on past \
+         it: {marker:?}"
+    );
+    assert!(
+        !marker.truncated,
+        "(A) a TRUNCATE reached the stream although the publication's `publish` list leaves \
+         `truncate` out — the emptying of a view's table would have arrived as a message here, \
+         which is the fact the pre-flight refuses rather than reports through a flag: {marker:?}"
+    );
+    assert!(
+        marker.end >= wal,
+        "(A) the marker's commit {} does not pass the position the server had reached when the \
+         TRUNCATE committed ({wal_text} = {wal}), so nothing above proves the stream got past the \
+         TRUNCATE at all: {marker:?}",
+        marker.end,
+    );
+    assert!(
+        truncate.truncated,
+        "(B) the same TRUNCATE, on the publication that publishes it, did not arrive as its own \
+         item — the message the engine's PostgreSQL arm reads on is missing, so a view's emptied \
+         table would never be found: {truncate:?}"
+    );
+    assert!(
+        truncate.ops.is_empty(),
+        "(B) and it arrived with rows of the truncated table: a TRUNCATE is a message of its own, \
+         never the rows it removed: {truncate:?}"
+    );
+    assert!(
+        truncate.xid > 0 && truncate.end > 0,
+        "(B) a TRUNCATE is a transaction of its own, boundaries included: {truncate:?}"
+    );
+    assert_eq!(
+        after.ops,
+        vec![PgOp::Insert],
+        "(B) the marker INSERT after the TRUNCATE arrived too: {after:?}"
+    );
+    assert!(
+        truncate.end <= after.end,
+        "(B) in the server's own order, the TRUNCATE's transaction closes before the marker's: \
+         {} then {}",
+        truncate.end,
+        after.end,
+    );
+    closed_off.expect("the first session closed cleanly");
+    closed_on.expect("the second session closed cleanly");
+    dropped_off.expect("the first slot is dropped");
+    dropped_on.expect("the second slot is dropped");
+    cleaned.expect("both publications and the table are dropped");
 }
