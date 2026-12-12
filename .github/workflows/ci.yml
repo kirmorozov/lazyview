@@ -4027,6 +4027,44 @@ jobs:
           catlive pg17 35433
           catlive pg18 35434
           catlive pg19 35437
+      - name: function vocabulary live SQL leg (pg17 + pg18 + pg19, blocking)
+        # PR S4c (#57): the live legs of `src/pgsrc/fn_vocab.rs`, in-crate (`mod` reached directly
+        # like the catalog live legs above), run by name per source major (the three the floor keeps,
+        # pg17 + pg18 + pg19) with REQUIRE_PG=1 (a missing server fails) and STRICT=pgsrc_ (a SKIP
+        # fails) and the same grep-by-name belt. They read `pg_catalog` (qualified) and prove the
+        # function-vocabulary claims of `src/dialect/postgres.rs` against a real server: every
+        # nondeterministic built-in it lists is `provolatile = v`, every NULL-strict one is
+        # `proisstrict` while `concat`/`greatest`/`least` (the family difference the table encodes)
+        # are NOT, `string_agg`/`to_char` return `text`, the `jsonb_*` builders return `jsonb`, and the
+        # arrow operators follow the JSON rule (`jsonb -> text` is `jsonb`, `jsonb ->> text` is text).
+        # A name the table mis-classifies reads red here, not silently in a plan (lv-super's live-proof
+        # rule of 2026-12-09).
+        if: always() && !cancelled() && steps.servers-up.outcome == 'success'
+        timeout-minutes: 10
+        run: |
+          fnvocab() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/pgsrc-fn-vocab-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- \
+              --color never --test-threads=1 --exact --nocapture \
+              pgsrc::fn_vocab::nondeterministic_names_are_volatile_on_the_server \
+              pgsrc::fn_vocab::null_strict_names_are_strict_on_the_server \
+              pgsrc::fn_vocab::kind_table_return_types_match_the_server \
+              pgsrc::fn_vocab::arrow_operators_follow_the_json_rule_on_the_server 2>&1 | tee "$log"
+            for t in nondeterministic_names_are_volatile_on_the_server \
+                     null_strict_names_are_strict_on_the_server \
+                     kind_table_return_types_match_the_server \
+                     arrow_operators_follow_the_json_rule_on_the_server; do
+              grep -qF "SKIP pgsrc::fn_vocab::$t:" "$log" \
+                && { echo "::error::$name: $t reported SKIP (REQUIRE_PG=1 must fail, not skip; see $log)"; exit 1; }
+              grep -q "^test pgsrc::fn_vocab::$t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass (see $log)"; exit 1; }
+            done
+          }
+          fnvocab pg17 35433
+          fnvocab pg18 35434
+          fnvocab pg19 35437
       - name: logical replication smoke (pg17 + pg18 + pg19, blocking)
         run: |
           smoke() {
