@@ -60,20 +60,155 @@ pub(crate) fn split_tls_params(dsn: &str) -> (String, Option<String>, Option<Str
             return (rest, mode, root);
         }
     }
-    // The keyword/value form: space-separated `key=value` blocks.
-    let mut kept = Vec::new();
+    // The keyword/value form: the two parameters are cut out of the string by their byte ranges,
+    // never re-tokenised and re-joined (#671). [`keyword_params`] reads the parameters under
+    // libpq's own rules, so a quoted value holding runs of spaces, tabs or escaped quotes is ONE
+    // parameter whose bytes are copied out of the DSN unchanged — the `split_whitespace()` +
+    // `join(" ")` this replaces turned `password='a  b'` into `password='a b'`, a different
+    // password. Only a removed parameter's own bytes and the one whitespace run that separated it
+    // from its neighbour ever go: no byte is added, and two kept parameters never end up with two
+    // separators between them.
+    let params = keyword_params(dsn);
     let (mut mode, mut root) = (None, None);
-    for p in dsn.split_whitespace() {
-        match take_param(p) {
+    let mut cuts = Vec::new();
+    for (idx, param) in params.iter().enumerate() {
+        match take_key_value(&param.key, &param.value) {
+            Param::Other => continue,
             Param::Mode(v) => mode = Some(v),
             Param::Root(v) => root = Some(v),
-            Param::Other => kept.push(p),
         }
+        // The parameter takes with it the whitespace that separated it from the DSN: the run in
+        // front of it, or, when it is the first, the run behind it — so what is left never starts
+        // with a separator that two kept parameters would then share.
+        cuts.push(match idx {
+            0 => (0, params.get(1).map_or(param.end, |next| next.start)),
+            _ => (params[idx - 1].end, param.end),
+        });
     }
     if mode.is_none() && root.is_none() {
         return (dsn.to_string(), None, None);
     }
-    (kept.join(" "), mode, root)
+    // The cuts come in the order of the parameters they belong to, so one pass copies what is
+    // between them; two TLS parameters written side by side produce cuts that overlap and merge.
+    let mut kept = String::with_capacity(dsn.len());
+    let mut copied = 0;
+    for (from, to) in cuts {
+        let from = from.max(copied);
+        if from > copied {
+            kept.push_str(&dsn[copied..from]);
+        }
+        copied = to.max(copied);
+    }
+    kept.push_str(&dsn[copied..]);
+    (kept, mode, root)
+}
+
+/// One `key=value` parameter of a keyword/value DSN, as a byte range into the original string.
+struct KwParam {
+    /// Byte offset of the key's first character.
+    start: usize,
+    /// Byte offset just past the value — past its closing quote when it has one. Together with
+    /// [`KwParam::start`] this is the parameter's own bytes, so it is cut out by range alone.
+    end: usize,
+    /// The key exactly as written — libpq's parameter names are matched case-insensitively.
+    key: String,
+    /// The value with its surrounding quotes removed and its `\<char>` escapes resolved, which is
+    /// the value `tokio_postgres::Config` reads for it.
+    value: String,
+}
+
+/// Reads the parameters of a keyword/value (libpq "block") DSN the way libpq itself does
+/// (`parse_connection_string` in `fe-connect.c`): parameters are separated by whitespace; the key
+/// is `[A-Za-z0-9_]+`, optionally followed by whitespace and then `=` (whitespace after the `=` is
+/// skipped as well); a value that begins with `'` runs to the next unescaped `'` and only
+/// whitespace or the end of the string may follow the closing quote; an unquoted value runs to the
+/// next whitespace. In both kinds of value `\<char>` stands for `<char>` itself — that is libpq's
+/// rule inside quotes and `tokio_postgres`'s rule in both kinds, and it is what makes an escaped
+/// space value text rather than a separator.
+///
+/// Whatever the rules above do not accept (a token with no key or no `=`, a value with no closing
+/// quote, characters after a closing quote) is not a parameter: reading stops there and the rest of
+/// the string is left for the caller to hand on verbatim — libpq rejects such a DSN outright, so
+/// the only sensible thing here is not to touch it. Stopping is also what keeps an `sslmode=` that
+/// sits INSIDE a quoted value safe from removal: inside the quotes it is value text, never a
+/// parameter.
+fn keyword_params(dsn: &str) -> Vec<KwParam> {
+    let bytes = dsn.as_bytes();
+    let mut params = Vec::new();
+    let mut i = 0;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return params;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i == start {
+            return params; // no key where one is required: the rest is not parameters
+        }
+        let key_end = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1; // libpq allows whitespace between the key and its `=` too
+        }
+        if i == bytes.len() || bytes[i] != b'=' {
+            return params; // libpq: `missing "=" after "<key>"`
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1; // ... and between the `=` and the value
+        }
+        let quoted = i < bytes.len() && bytes[i] == b'\'';
+        if quoted {
+            i += 1;
+        }
+        let mut value = String::new();
+        let mut plain = i; // the part of the value still to be copied verbatim, up to an escape
+        loop {
+            if i == bytes.len() {
+                if quoted {
+                    return params; // libpq: no closing quote
+                }
+                value.push_str(&dsn[plain..i]);
+                break;
+            }
+            if bytes[i] == b'\\' {
+                value.push_str(&dsn[plain..i]);
+                match dsn[i + 1..].chars().next() {
+                    Some(escaped) => {
+                        value.push(escaped);
+                        i += 1 + escaped.len_utf8();
+                    }
+                    // a `\` at the very end ends the value, which is what `tokio_postgres` reads
+                    None => i = bytes.len(),
+                }
+                plain = i;
+                continue;
+            }
+            if bytes[i] == b'\'' && quoted {
+                value.push_str(&dsn[plain..i]);
+                i += 1; // past the closing quote
+                break;
+            }
+            if !quoted && bytes[i].is_ascii_whitespace() {
+                value.push_str(&dsn[plain..i]);
+                break;
+            }
+            i += 1;
+        }
+        if quoted && i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            return params; // libpq: `extra characters after closing quote`
+        }
+        params.push(KwParam {
+            start,
+            end: i,
+            key: dsn[start..key_end].to_string(),
+            value,
+        });
+    }
 }
 
 /// What one DSN parameter turned out to be.
@@ -83,16 +218,22 @@ enum Param {
     Other,
 }
 
-/// One `key=value` piece of a DSN's parameter block, matched case-insensitively (libpq's own rule
-/// for parameter names) and percent-decoded for the two values the source reads itself.
+/// One `key=value` piece of a DSN's URL query block.
 fn take_param(p: &str) -> Param {
     let Some((k, v)) = p.split_once('=') else {
         return Param::Other;
     };
-    if k.eq_ignore_ascii_case("sslmode") {
-        Param::Mode(crate::secrets::percent_decode(v))
-    } else if k.eq_ignore_ascii_case("sslrootcert") {
-        Param::Root(crate::secrets::percent_decode(v))
+    take_key_value(k, v)
+}
+
+/// Classifies one DSN parameter by its key: the two this split owns, matched case-insensitively
+/// (libpq's rule for parameter names), and everything else. Both values are percent-decoded for
+/// the caller that reads them itself, the way [`crate::config`] encodes them.
+fn take_key_value(key: &str, value: &str) -> Param {
+    if key.eq_ignore_ascii_case("sslmode") {
+        Param::Mode(crate::secrets::percent_decode(value))
+    } else if key.eq_ignore_ascii_case("sslrootcert") {
+        Param::Root(crate::secrets::percent_decode(value))
     } else {
         Param::Other
     }
@@ -186,5 +327,147 @@ mod tests {
             split_tls_params("postgres://lv:lv@h/db?sslmode=require&sslmode=verify-full");
         assert_eq!(mode.as_deref(), Some("verify-full"), "the last one wins");
         assert_eq!(dsn, "postgres://lv:lv@h/db");
+    }
+
+    /// The keyword/value form is cut out by byte ranges, so everything that is not one of the two
+    /// removed parameters stays exactly as it was written (#671). The `split_whitespace()` +
+    /// `join(" ")` this replaces squashed `password='a  b'` into `password='a b'`, which is a
+    /// different password — and it did so silently, on the way to `tokio_postgres::Config`.
+    #[test]
+    fn split_tls_params_keyword_form_removes_only_the_two_parameters() {
+        // (dsn, the same DSN with nothing but the TLS parameters taken out, sslmode, sslrootcert)
+        let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+            // Runs of spaces and a tab inside one quoted value, `sslmode` in the middle.
+            (
+                "host=db.internal port=5432 user=lv password='a  b\tc' sslmode=require dbname=lvtest",
+                "host=db.internal port=5432 user=lv password='a  b\tc' dbname=lvtest",
+                Some("require"),
+                None,
+            ),
+            // The TLS parameter first: the separator behind it goes with it, so what is left does
+            // not start with whitespace.
+            (
+                "sslmode=verify-full host=db.internal password='a  b'",
+                "host=db.internal password='a  b'",
+                Some("verify-full"),
+                None,
+            ),
+            // Both parameters last, written side by side: they merge into one cut, so the kept DSN
+            // ends at its last value with no leftover separator.
+            (
+                "user=lv dbname=lvtest sslmode=require sslrootcert=%2Ftmp%2Fca.pem",
+                "user=lv dbname=lvtest",
+                Some("require"),
+                Some("/tmp/ca.pem"),
+            ),
+            // An `sslmode=` INSIDE a quoted password is value text, never a parameter, and the CA
+            // path is a quoted value of its own (with a space in it).
+            (
+                "user=lv password='sslmode=require  x' sslmode=disable sslrootcert='/tmp/c a.pem'",
+                "user=lv password='sslmode=require  x'",
+                Some("disable"),
+                Some("/tmp/c a.pem"),
+            ),
+            // Escaped quote and escaped backslash keep their backslashes: the bytes are copied, not
+            // re-rendered. (Also checks a key matched case-insensitively.)
+            (
+                r"user=lv password='it\'s  a\\test' SSLMODE=require",
+                r"user=lv password='it\'s  a\\test'",
+                Some("require"),
+                None,
+            ),
+            // A repeated key: both copies go, the last value is the one reported (libpq's rule).
+            (
+                "host=h sslmode=require password='a  b' sslmode=verify-full",
+                "host=h password='a  b'",
+                Some("verify-full"),
+                None,
+            ),
+            // Whitespace before the closing quote of a quoted value is part of the value.
+            (
+                "application_name='lv  src ' sslrootcert='/tmp/ca.pem'",
+                "application_name='lv  src '",
+                None,
+                Some("/tmp/ca.pem"),
+            ),
+            // Whitespace around the `=` is separator, not value (libpq skips both sides).
+            (
+                "host=h sslmode = require password='a  b'",
+                "host=h password='a  b'",
+                Some("require"),
+                None,
+            ),
+        ];
+        for (dsn, want, want_mode, want_root) in cases {
+            let (got, mode, root) = split_tls_params(dsn);
+            assert_eq!(got, *want, "only the TLS parameters may go, from `{dsn}`");
+            assert_eq!(mode.as_deref(), *want_mode, "sslmode of `{dsn}`");
+            assert_eq!(root.as_deref(), *want_root, "sslrootcert of `{dsn}`");
+            // No byte added, none moved: what is left is the input with bytes deleted only.
+            let mut rest = dsn.chars();
+            assert!(
+                got.chars().all(|c| rest.any(|x| x == c)),
+                "`{got}` is not `{dsn}` with bytes deleted"
+            );
+            // The whole point of the split: the driver still parses what is left.
+            tokio_postgres::Config::from_str(&got)
+                .unwrap_or_else(|e| panic!("`{got}` no longer parses: {e}"));
+        }
+    }
+
+    /// #671 in one sentence: the password a quoted value holds must still be that password after
+    /// the split. Byte-exactness of what is kept is what proves it — a re-joined DSN passed every
+    /// other assertion here and still changed the password.
+    #[test]
+    fn split_tls_params_keyword_form_keeps_the_password_the_driver_reads() {
+        let (dsn, mode, root) =
+            split_tls_params(r"user=lv sslmode=require password='it\'s  a\\test' dbname=lvtest");
+        assert_eq!(mode.as_deref(), Some("require"));
+        assert!(root.is_none());
+        assert_eq!(
+            dsn, r"user=lv password='it\'s  a\\test' dbname=lvtest",
+            "the quoted password is copied byte for byte, backslashes included"
+        );
+        let config = tokio_postgres::Config::from_str(&dsn).expect("the rest still parses");
+        assert_eq!(
+            config.get_password(),
+            Some(r"it's  a\test".as_bytes()),
+            "the driver still reads the password that was written"
+        );
+    }
+
+    /// A keyword DSN the libpq rules do not accept is left alone rather than guessed at: libpq
+    /// rejects it, so the one thing the split must not do is hand the driver a *different* string
+    /// than the one the operator wrote — and an unterminated quote means every `sslmode=` after it
+    /// could be value text.
+    #[test]
+    fn split_tls_params_keyword_form_leaves_what_libpq_rejects_alone() {
+        for dsn in [
+            // no closing quote: everything after the opening one is value text, `sslmode` included
+            "host=h password='a  b sslmode=require",
+            // characters after a closing quote
+            "host=h password='a  b'x sslmode=require",
+            // no `=` at all
+            "host=h sslmode require",
+            // a value that never arrives after the `=`
+            "host=h password='a  b' sslmode",
+        ] {
+            let (got, mode, root) = split_tls_params(dsn);
+            assert_eq!(
+                got, dsn,
+                "a DSN libpq rejects is handed on untouched: `{dsn}`"
+            );
+            assert!(
+                mode.is_none() && root.is_none(),
+                "nothing is read out of `{dsn}`"
+            );
+        }
+
+        // A keyword DSN without either parameter keeps every separator, however silly: two spaces,
+        // a tab and trailing whitespace included.
+        let untouched = "host=h  \tuser=lv   password='a  b'   ";
+        let (got, mode, root) = split_tls_params(untouched);
+        assert_eq!(got, untouched);
+        assert!(mode.is_none() && root.is_none());
     }
 }
