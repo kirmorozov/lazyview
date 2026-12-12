@@ -2024,7 +2024,7 @@ impl Engine {
                         reader.forget_image_maps(t);
                     }
                     self.on_tables_changed(&tables, effects.rows_kept, &before)
-                        .await;
+                        .await?;
                     if self.caps.truncate_logged
                         && first_keyword(&query).eq_ignore_ascii_case("TRUNCATE")
                     {

@@ -2453,6 +2453,12 @@ jobs:
           #                                            no source to open a second walsender on and
           #                                            nothing to compare a persisted position
           #                                            against (S2g, #57)
+          #   pgsrc_fence_committed_transactions_are..-> runs for real: integration-pgsrc, the step
+          #   _exact_and_a_held_open_one_is_not_yet        "the xid fence (pg17 + pg18 + pg19,
+          #   pgsrc_fence_a_session_that_cannot_be_ask..   blocking)": that binary, --exact on these
+          #                                            two, the same gate; a cell has no PostgreSQL
+          #                                            SOURCE to hold a transaction open against or
+          #                                            to kill a session on (S3a, #57)
           #   pgsrc_cursor_lsn_text_is_the_...       -> runs for real: integration-pgsrc, the step
           #   pgsrc_cursor_orders_as_the_...             "cursor grammar live (pg17 + pg18 +
           #   pgsrc_cursor_carried_identity_...          pg19, blocking)": that binary, --exact on
@@ -3915,6 +3921,12 @@ jobs:
     # ordinary session the engine uses for a slot: the name LAZYVIEW_INSTANCE_ID sanitizes to is the
     # name the server stores, a slot lazyview creates is failover = true in pg_replication_slots
     # (17+, the floor), and drop() really removes it and is idempotent.
+    # The S3a xid visibility fence (tests/pgsrc_fence.rs) runs on that same grid and gate too: the
+    # server's own snapshot answers for a real xid batch — committed is Exact, a transaction a second
+    # session holds open is NotYet and the same xid is Exact once it commits, an unreachable session
+    # is Unknown (with its error kept and classified transient), an empty batch asks nothing — and
+    # the reader's batch is the Begin records the stream itself delivered (the lib tests of
+    # pgsrc::fence::tests:: pin the decisions between the statements, named by part (1)).
     # Part (7), the S2e connect preflight (tests/pgsrc_preflight.rs), runs on that same grid and gate:
     # the five probes of src/pgsrc/preflight.rs against the live catalog, so a server — not a captured
     # row — answers whether those five statements are the right SQL. A correctly configured source
@@ -4077,7 +4089,7 @@ jobs:
       # builds a `Column` from) one answer — S2e (#668) landed that probed copy in the host, and
       # the copy set may not read the host (D5), so only a test holds the two together.
       # Version-independent unit tests, run once (on the pg17 leg, the floor's own major).
-      - name: postgres source code (parse profile + pg_catalog + source floor + slot + preflight + items + arms)
+      - name: postgres source code (parse profile + pg_catalog + source floor + slot + preflight + items + arms + fence)
         env:
           LAZYVIEW_TEST_PG_DSNS: pg17=postgres://lv:lv@127.0.0.1:35433/lvtest
           LAZYVIEW_HEALTH_ADDR: "off"
@@ -4120,6 +4132,16 @@ jobs:
             pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
             pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
             pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
+            pgsrc::fence::tests::transaction_ids_precede_by_the_modular_rule \
+            pgsrc::fence::tests::the_batch_holds_only_what_was_never_acked \
+            pgsrc::fence::tests::the_fast_path_needs_only_the_snapshot_read \
+            pgsrc::fence::tests::a_visible_batch_is_exact \
+            pgsrc::fence::tests::an_in_progress_or_aborted_xid_is_not_yet \
+            pgsrc::fence::tests::a_failed_snapshot_read_is_unknown_and_the_session_is_ended \
+            pgsrc::fence::tests::a_null_answer_fails_closed \
+            pgsrc::fence::tests::a_batch_that_owes_nothing_asks_nothing \
+            pgsrc::fence::tests::a_session_that_cannot_be_reached_is_unknown_not_a_dead_stream \
+            pgsrc::fence::tests::the_delay_flag_never_delays_the_postgresql_arm \
             source::postgres::cursor::tests::lsn_ordering_is_numeric \
             source::postgres::cursor::tests::identity_survives_a_timeline_change \
             source::postgres::cursor::tests::cursor_text_round_trip \
@@ -4164,6 +4186,16 @@ jobs:
                    pgsrc::stream::tests::a_record_shorter_than_its_tag_and_relation_oid_is_refused \
                    pgsrc::stream::tests::a_beat_a_truncate_and_a_said_message_are_items_that_change_no_row \
                    pgsrc::stream::tests::a_relation_message_is_the_readers_business_and_never_an_item \
+                   pgsrc::fence::tests::transaction_ids_precede_by_the_modular_rule \
+                   pgsrc::fence::tests::the_batch_holds_only_what_was_never_acked \
+                   pgsrc::fence::tests::the_fast_path_needs_only_the_snapshot_read \
+                   pgsrc::fence::tests::a_visible_batch_is_exact \
+                   pgsrc::fence::tests::an_in_progress_or_aborted_xid_is_not_yet \
+                   pgsrc::fence::tests::a_failed_snapshot_read_is_unknown_and_the_session_is_ended \
+                   pgsrc::fence::tests::a_null_answer_fails_closed \
+                   pgsrc::fence::tests::a_batch_that_owes_nothing_asks_nothing \
+                   pgsrc::fence::tests::a_session_that_cannot_be_reached_is_unknown_not_a_dead_stream \
+                   pgsrc::fence::tests::the_delay_flag_never_delays_the_postgresql_arm \
                    source::postgres::cursor::tests::lsn_ordering_is_numeric \
                    source::postgres::cursor::tests::identity_survives_a_timeline_change \
                    source::postgres::cursor::tests::cursor_text_round_trip \
@@ -4449,14 +4481,46 @@ jobs:
           generic pg17 35433
           generic pg18 35434
           generic pg19 35437
-      # (6d) The S3e TRUNCATE record, on both sides of the publication's `publish` list. The record is
+      # (6d) The S3a xid visibility fence (tests/pgsrc_fence.rs), same three pins, same gate.
+      # What only the server can answer for: that pg_current_snapshot inside the REPEATABLE READ
+      # transaction is the transaction's own snapshot (the premise both statements stand on), that
+      # pg_visible_in_snapshot answers NO for a transaction a second session holds open (the one
+      # state a flush must not read over, and the live meaning of NotYet even though pgoutput
+      # delivers only committed transactions), that the same xid is Exact the moment that session
+      # commits, and that the reader's own committed batch stays Exact while an unrelated
+      # transaction is open (the fold asks about its own xids only). The reader fences through
+      # PgReader::fence on the batch the stream itself filled, and the ack drops those xids with
+      # the WAL. The dead-session shape (Unknown with the error kept, transient for the one retry
+      # policy, no panic and no hang) and the no-query proof for an empty batch (asked on a dead
+      # session: any query at all would have failed) run here too; the decisions between the
+      # statements are the ten names under pgsrc::fence::tests:: that part (1)s step greps.
+      # REQUIRE_PG=1 + STRICT=pgsrc_ + grep by name, so a skip cannot be green.
+      - name: the xid fence (pg17 + pg18 + pg19, blocking)
+        run: |
+          fence() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/fence-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_fence -- --color never --exact \
+                pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet \
+                pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure 2>&1 | tee "$log"
+            for t in pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet \
+                     pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass"; exit 1; }
+            done
+          }
+          fence pg17 35433
+          fence pg18 35434
+          fence pg19 35437
+      # (6e) The S3e TRUNCATE record, on both sides of the publication's `publish` list. The record is
       # the whole of what the server says about a TRUNCATE, so this is the proof of what the engine's
       # routing has to work from: `TRUNCATE a, b` is ONE record naming BOTH relations with the same
       # OIDs their rows were attributed to, and every one of them a relation the reader resolves
       # against pg_catalog — the numbers `Engine::on_postgres_truncate` marks views on, and the
       # reason an unnamed one costs a conservative mark. The other half is the publication that omits
-      # `truncate`: no record at all, while the stream around it keeps working — the fact the pre-flight
-      # follow-up named in the PR body is a response to.
+      # `truncate`: no record at all, while the stream around it keeps working — the silence the connect
+      # pre-flight refuses (pgsrc::preflight::check_publication, upstream since #668).
       - name: truncate record + publish list (pg17 + pg18 + pg19, blocking)
         run: |
           truncation() {
