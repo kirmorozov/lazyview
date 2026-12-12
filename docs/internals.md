@@ -6,6 +6,23 @@
   the PARTITION BY key for window functions, and a single unit for aggregates without GROUP BY
   and top-N views (see
   [incremental or full](views.md#incremental-or-full)).
+  The `SELECT` the plan renders is MySQL text today: `analyze::parse` reads definitions on the
+  MySQL profile, and `analyze::vocab::quote_ident` quotes with backticks the names the analyzer
+  synthesizes itself — the hidden `_lv_u<i>` unit columns of every incremental view, a join plan's
+  lineage columns. A dialect that has to *run* that text therefore converts the quoting it is
+  handed: `dialect::postgres::source_select` (the build read of a PostgreSQL source, #57) scans
+  the plan on the MySQL tokenizer and answers a backtick-quoted name with this family's double
+  quotes, so the read the build runs is PostgreSQL text end to end — and since to that tokenizer a
+  double-quoted token is a string, the read keeps its own rule for what counts as a name: it
+  copies each expression as the plan wrote it and takes only the label from the token. An alias
+  the plan wrote unquoted is folded by the server like any unquoted name (`AS Next` labels the
+  column `next`), which is what makes a read's labels the layout's labels rather than the
+  definition's spelling. What the read cannot render it refuses, with the reason, rather than
+  answering the plan's own text: that text is the other family's quoting, and a read that quietly
+  shipped it would die on the server with a syntax error far from the plan that caused it
+  (`tests/pgsrc_source_select.rs` runs both texts and proves both answers). The engine's own call
+  site, `crate::mv`'s `Layout::source_sql`, still names the MySQL answer; the family branch
+  belongs to the pgsrc build read (issue #57).
 * **One binlog read, fanned out.** Each binlog row is decoded once and routed to every view that
   reads the table. Updates that touch no column a view uses are dropped. A row maps to its units
   straight from the row image when the unit is reachable through equalities

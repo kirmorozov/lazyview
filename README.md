@@ -184,7 +184,13 @@ Every major line a vendor supports is in the source list (the oldest included) p
 MySQL 8.0 and MariaDB 10.6 are community-EOL and kept because AWS still runs them. The MySQL-family
 lines are tested on Amazon RDS and Aurora MySQL as well. The published pre-release (MariaDB 13.2
 RC) is tested as advisory: tested, not supported. PostgreSQL is a target only: the source stays
-MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is refused at startup. Details
+MySQL, Percona Server or MariaDB, and a `postgres://` source DSN is refused at startup.
+PostgreSQL as a *source* is in development
+([issue #57](https://github.com/kirmorozov/lazyview/issues/57)): the catalog read, the
+failover-ready slots, the walsender transport (items and cursor) and the SQL of the first build
+have landed and are proven against live servers, but a pgoutput row's values are not decoded yet
+and the engine refuses every PostgreSQL change that would touch a view, so that startup refusal
+stands until #57 lands the rest. Details
 and dates: [Server setup](docs/server-setup.md#supported-servers); for
 a view whose tables live in PostgreSQL, the target's user and grants:
 [Server setup](docs/server-setup.md#postgresql-as-a-target).
