@@ -1184,9 +1184,33 @@ self_test() {
     !done && /^  soak-smoke:[[:space:]]*$/ { f = 1; next }
     f && /^  [^ #]/ { done = 1; next }
     f && !done && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; done = 1 }' "$SOAK_YML")
-  [ -n "$sm_if" ] || err "soak.yml's soak-smoke job has no if: the self-test cannot read which events run it"
-  case $sm_if in *pull_request*) err "soak.yml's soak-smoke if names pull_request ($sm_if): the 30-minute smoke is the nightly's";; esac
-  case $sm_if in *schedule*workflow_call*) ;; *) err "soak.yml's soak-smoke if must keep the nightly, schedule and workflow_call: '$sm_if'";; esac
+  [ -n "$sm_if" ] || err "soak.yml's soak-smoke job has no if: the self-test cannot read what runs the nightly's mandatory leg"
+  # #717: this used to demand the WORDS of a positive event list (`schedule` then `workflow_call`, no
+  # `pull_request` anywhere in the line). That is a wording snapshot, and a wording snapshot is what let the
+  # schedule run no soak at all: an `if` that asks github.event_name to be one of a list does not fail when
+  # the name stops matching, it skips the job, and a skipped job is green. Read the INVARIANT instead — the
+  # mandatory leg must keep its status check, must be able to be false, and must not be able to run on a
+  # pull request. The last one is enforced below, where it actually lives: this file's own `on:` arms.
+  case $sm_if in *'!cancelled()'*) ;; *) err "soak.yml's soak-smoke if lost the !cancelled() status check ($sm_if): without it a cancelled run and a run that skipped the mandatory smoke read the same";; esac
+  local sm_rest="${sm_if#*'!cancelled()'}"
+  sm_rest="${sm_rest//'\${{'/}"; sm_rest="${sm_rest//'}}'/}"
+  sm_rest=$(tr -d '[:space:]' <<<"$sm_rest"); sm_rest=${sm_rest//&&/}
+  if [ -z "$sm_rest" ] || [ "$sm_rest" = true ]; then
+    err "soak.yml's soak-smoke if is trivially true ($sm_if): a mandatory leg whose if cannot come out false lets a genuine skip pass as green (#717: a nightly that runs nothing is worse than a red one)"
+  fi
+  case $sm_if in *"== 'pull_request'"*|*'== "pull_request"'*) err "soak.yml's soak-smoke if selects pull_request ($sm_if): the 30-minute smoke is the nightly's, no pull request runs it (#449's ready run 46774329279)";; esac
+  # an "everything except" gate is honest only if the event it excludes IS the pull request
+  if grep -q "event_name != " <<<"$sm_if" && ! grep -qE "event_name != 'pull_request'|event_name != \"pull_request\"" <<<"$sm_if"; then
+    err "soak.yml's soak-smoke if excludes an event other than the pull request ($sm_if): an 'everything except' gate that still includes pull_request would put a 30-minute soak on a pull request"
+  fi
+  # Where rule 6's purpose really lives, and what its substring ban only imitated: no pull request can
+  # reach this file at all. Both halves are structural, so neither depends on how a job's `if` is worded.
+  if awk '/^on:/ { f = 1; next } f && /^[^ #]/ { exit } f' "$SOAK_YML" | grep -qE '^[[:space:]]+pull_request\b'; then
+    err "$SOAK_YML grew a pull_request arm: the 30-minute smoke would become reachable from a pull request, which no run of ci.yml may pay for and no PR may skip-green (#327, #717)"
+  fi
+  if grep -qE 'uses:[[:space:]]*\./\.github/workflows/soak\.yml' "$CI_YML"; then
+    err "$CI_YML calls $SOAK_YML: every event of ci.yml, pull_request included, would then reach the nightly's 30-minute smoke — the job belongs to soak.yml, which only nightly.yml calls (#327, #717)"
+  fi
   # 7. the routes lv-super ruled on after the #449 guard PASS (ruling 2026-12-02): the shared dedup
   #    core (src/dedup/*) and the key-buffer sets (src/intset.rs) run under EVERY view on EVERY
   #    flavor, so a change to them must select at least the latest-LTS cells of every family AND the
@@ -1328,7 +1352,7 @@ PINS
   #    soak-smoke names -- and they must never be a line of any --jobs set, which is what keeps a pull
   #    request's run from claiming the nightly's check. A typo here would silently un-name a check.
   local n
-  for n in gr84-mp galera114-rsu soak-smoke scope lint unit ci-ok; do
+  for n in gr84-mp galera114-rsu soak-smoke soak-proved scope lint unit ci-ok; do
     [ -n "$(job_name "$n")" ] || err "--names $n prints nothing: $(yml_of_job "$n") has no named job '$n'"
   done
   local s30; s30=$(soak30_names)
@@ -1535,10 +1559,16 @@ src/totally_new_module.rs                 | full                                
   # before soak.yml's first merge the call below is the only way to its two advisory legs. A dropped
   # `with:` (or a dropped input) makes nightly.yml's `long_soak` box ask for the legs and silently get
   # the smoke only, which is the one coverage the split could lose without anything else noticing.
+  # #717 pins the COERCION, not the old text: `inputs` exists only for workflow_dispatch, so forwarding
+  # the raw input hands the call a null on every other trigger, and a null for a `type: boolean` input is
+  # refused before the called graph is created (`evaluate reusable workflow inputs:
+  # .github/workflows/nightly.yml (Line: 323, Col: 18): Unexpected value ''`, schedule run 48846317597:
+  # the wrapper's own 4 jobs green, soak.yml zero, no step failed). `== true` is the whole fix, so it is
+  # what this needle asks for — a "cleanup" back to the bare input re-opens the issue silently.
   local soak_call
   soak_call=$(awk '/^  soak:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl")
-  grep -qF -- 'long_soak: ${{ inputs.long_soak }}' <<<"$soak_call" \
-    || err "$nl's soak job does not forward 'long_soak: \${{ inputs.long_soak }}' to $SOAK_YML: the manual box would ask for the two advisory cluster legs and get none, and a branch would have no way to prove them (#327)"
+  grep -qF -- 'long_soak: ${{ inputs.long_soak == true }}' <<<"$soak_call" \
+    || err "$nl's soak job does not forward the box COERCED ('long_soak: \${{ inputs.long_soak == true }}') to $SOAK_YML: the bare \${{ inputs.long_soak }} is null on the schedule, and GitHub then refuses the whole call, so the nightly runs no soak at all (#327, #717)"
   grep -qE '^      long_soak:$' <<<"$on_block" \
     || err "$nl declares no long_soak workflow_dispatch input: $SOAK_YML's box would have nothing to forward, and the legs would be unreachable from a branch"
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
