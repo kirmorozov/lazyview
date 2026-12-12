@@ -1259,8 +1259,8 @@ impl Reader {
     /// the server's `max_slot_wal_keep_size` (one log line per crossing of it, never one per call).
     ///
     /// `None` for a stream that has no slot: the MySQL arm publishes nothing here, and its reader
-    /// answers nothing about `confirmed_flush_lsn`. The caller is the flush pass
-    /// (`crate::engine::flush`), once per flush next to [`Self::end_read_batch`] — never per event.
+    /// answers nothing about `confirmed_flush_lsn`. The caller is the host's flush step, once per
+    /// flush next to [`Self::end_read_batch`] — never per event.
     #[cfg(feature = "service")]
     pub fn slot_lag(&mut self) -> Option<crate::pgsrc::stream::SlotLag> {
         match self {
@@ -1274,8 +1274,8 @@ impl Reader {
     /// upstream replication client asks itself, in bytes because this session's queue is bounded by
     /// bytes (#482's guard note). `None` for the MySQL arm, whose read-ahead is `mysql_async`'s.
     ///
-    /// Nothing in lazyview waits on the answer: what brakes a slow consumer is the engine's drain
-    /// queue (`crate::engine::stream::Drained`) and, behind it, TCP flow control. This is the number
+    /// Nothing in lazyview waits on the answer: what brakes a slow consumer is the host's own drain
+    /// queue and, behind it, TCP flow control. This is the number
     /// that says *why* [`Self::slot_lag`] sits where it does — a queue at its bound names a consumer
     /// that cannot keep up, an empty one names the network or the server.
     #[cfg(feature = "service")]
