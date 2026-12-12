@@ -429,7 +429,7 @@ impl Engine {
         tables: &[TableRef],
         rows_kept: bool,
         since: &Position,
-    ) {
+    ) -> anyhow::Result<()> {
         self.shapes.clear();
         // The tables of this DDL whose rows since the last swap provably decoded with the layout
         // they had (no TABLE_MAP read in the read-ahead window); the window ends here.
@@ -500,8 +500,10 @@ impl Engine {
         }
         for (id, freeze) in todo {
             // A schema change that keeps every row: the same reads swap in place. Anything else
-            // (a table swapped in or rows removed) rebuilds online.
-            if freeze && rows_kept && self.swap_in_place(id, since, tables, &clean).await {
+            // (a table swapped in or rows removed) rebuilds online. The `?` on `swap_in_place`
+            // carries a misrouted PostgreSQL source's refusal (its MySQL-family fence) up to the
+            // reader's error path rather than degrading it to a rebuild (issue #57, PR S3a).
+            if freeze && rows_kept && self.swap_in_place(id, since, tables, &clean).await? {
                 continue;
             }
             let from = self.stale_from(id, since, tables);
@@ -510,6 +512,7 @@ impl Engine {
         if !self.replan.is_empty() || self.defs_dirty {
             self.first_dirty.get_or_insert_with(Instant::now);
         }
+        Ok(())
     }
 }
 

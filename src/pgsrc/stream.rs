@@ -29,8 +29,10 @@
 //!   tuple parse.
 //! - **Per transaction**: one [`Open`] — the `u32` transaction id and the `u64` position its changes
 //!   end at — stored on the reader, plus the one small `String` the commit's cursor renders to
-//!   ([`crate::pgsrc::slot::cursor_text`], the single definition of that text). That is the whole of
-//!   what knowing the xid costs: per *transaction*, never per row.
+//!   ([`crate::pgsrc::slot::cursor_text`], the single definition of that text), plus the same pair
+//!   pushed once onto the fence's batch ([`super::fence`], S3a — dropped again by
+//!   [`PgReader::acknowledge`]). That is the whole of what knowing the xid costs: per *transaction*,
+//!   never per row.
 //! - **Per relation description**: one catalog read, and only when the definition is not the one
 //!   already cached ([`RelationMaps::needs`]).
 //!
@@ -260,6 +262,10 @@ pub struct PgReader {
     /// [`crate::source::Reader::position`] answers with. See [`PgReader::position`] for what a
     /// PostgreSQL stream means by it.
     pos: crate::source::Position,
+    /// The transactions the stream delivered and the consumer has not acked: their xids, per
+    /// `Begin`, which is what one [`PgReader::fence`] call answers for (PR S3a). One bounded push
+    /// per transaction — the S2g cost line for knowing the xid, unchanged.
+    unacked: super::fence::Batch,
 }
 
 /// What a stream is opened on: where, as what, and how long to wait for it.
@@ -339,6 +345,7 @@ impl PgReader {
             open: None,
             start,
             pos: position_at(start),
+            unacked: super::fence::Batch::default(),
         })
     }
 
@@ -379,6 +386,12 @@ impl PgReader {
                 }
             }
             if let Some(item) = PgItem::from_event(event, &mut self.open)? {
+                // The fence's batch (S3a): the Begin's xid is recorded here, once per
+                // transaction — this is the whole of the per-event cost the fence adds, and it
+                // rides on a tag match the flush does anyway.
+                if let PgItem::Begin { xid, final_lsn } = &item {
+                    self.unacked.record(*xid, *final_lsn);
+                }
                 // A commit is the only item that moves the stream: a row is inside a transaction the
                 // consumer has not finished, and a beat says nothing was read.
                 if let PgItem::Commit { end, .. } = &item {
@@ -488,8 +501,37 @@ impl PgReader {
     /// `Begin`'s `final_lsn` — the WAL of a transaction that was not finished has to stay. Fire and
     /// forget, as the protocol means it: the proof is the slot's `confirmed_flush_lsn`, which
     /// [`Slot::current`] reads on the ordinary session.
-    pub fn acknowledge(&self, durable: u64) {
+    ///
+    /// This is also where the fence's batch forgets: everything whose changes end at or below
+    /// `durable` is now the server's problem ([`super::transport`]'s `confirmed_flush_lsn`), not
+    /// one more xid to check (S3a). A consumer that acks every flush keeps the batch to the
+    /// transactions of one flush; one that stops acking gets [`super::fence::MAX_UNACKED`] and
+    /// then `Unknown`, not an unbounded `Vec`.
+    pub fn acknowledge(&mut self, durable: u64) {
         self.stream.acknowledge(durable);
+        self.unacked.acked_up_to(durable);
+    }
+
+    /// Asks the server whether every transaction the stream delivered and the consumer has not
+    /// acked is visible to a snapshot taken now: the [`crate::source::FenceVerdict`] a flush waits
+    /// on before it reads the sources, persists the cursor and acks the slot (PR S3a,
+    /// [`super::fence`] for the statements and the cost).
+    ///
+    /// Runs on the slot's ordinary session, which this task owns — the three statements are one
+    /// sequence on one transaction, so the flush that opens its own read transaction (S3c) fences
+    /// **before** opening it, never inside it. Never a delay, never a retry, never an `Err`: a
+    /// verdict, plus the error behind an `Unknown` if the session could not be asked.
+    #[allow(dead_code)] // the flush that fences before it promotes its cursor is PR S3c; the live leg (tests/pgsrc_fence.rs) already drives it
+    pub async fn fence(&mut self) -> super::fence::Outcome {
+        super::fence::visibility(self.slot.client(), &self.unacked).await
+    }
+
+    /// What [`PgReader::fence`] still owes a verdict for: the `Begin`s recorded since the last
+    /// [`PgReader::acknowledge`], oldest first. The live leg asserts this against the transactions
+    /// it streamed, so the batch and the stream cannot silently disagree.
+    #[allow(dead_code)] // read by tests/pgsrc_fence.rs today; the flush's own accounting is PR S3c
+    pub fn unacked(&self) -> &[super::fence::Unacked] {
+        self.unacked.as_slice()
     }
 
     /// Ends both sessions: the walsender's (a `'X'` and the server's reply, bounded inside the

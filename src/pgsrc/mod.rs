@@ -1,8 +1,7 @@
 //! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader, the walsender transport
 //! of PR S2a, the slot lifecycle of PR S2c, the `Relation`-message cache of PR S2f, the stream
-//! that reads them all, of PR S2g, the connect-time preflight of PR S2e, and the catalog re-check
-//! of PR S3d that notices the DDL the stream never carries; the fence joins them in the later PRs
-//! of the S-series.
+//! that reads them all, of PR S2g, the xid visibility fence of PR S3a, the connect-time preflight of
+//! PR S2e, and the catalog re-check of PR S3d that notices the DDL the stream never carries.
 //!
 //! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
 //! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
@@ -16,6 +15,12 @@ pub(crate) mod catalog;
 /// drives against a real server (`tests/pgsrc_ddl_check.rs`), which is the only place its statement
 /// can be proven against `pg_catalog`.
 pub mod ddl_check;
+/// The xid visibility fence (PR S3a): the batch of delivered-but-unacked transactions the reader
+/// keeps, the server's own snapshot that judges them, and the [`crate::source::FenceVerdict`] a
+/// flush waits on before it reads, persists the cursor and acks the slot. Public, not
+/// `pub(crate)`: the gated integration test (`tests/pgsrc_fence.rs`) drives it as a caller would,
+/// the same reason [`transport`] and [`slot`] are public.
+pub mod fence;
 /// What a source table must look like, checked at connect (PR S2e): the five probes, the refusals
 /// that print the DBA's own statement, and the one home of this family's `SourceCaps` answers.
 /// Public, not `pub(crate)`, for the same reason as [`slot`] and [`transport`]: the gated
