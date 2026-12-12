@@ -88,16 +88,34 @@ pub struct CoreConfig {
     pub max_hop_entries: usize,
     /// An XA PREPARE older than this stops pinning the floor.
     pub max_prepared_age: Duration,
+    /// The source replays a foreign key's cascades into its own stream itself, so the child rows a
+    /// parent change took arrive as the stream's own row events.
+    ///
+    /// This is the consumer's answer to the source's `SourceCaps::cascades_logged` (a plain `bool`,
+    /// never that type: the copy set names no host code, and this module is judged on that rule):
+    /// `false` is MySQL, MariaDB and Percona, whose binlog writes no cascade, which is why the
+    /// mapped cascade keeps the child rows in the cache at all; `true` is PostgreSQL, whose logical
+    /// stream does. With it the consumer compiles no [`crate::access::Via::Map`] cascade and no map
+    /// child ([`Consumer::add`]), so nothing reads [`Sink::cache`] either — the machinery that
+    /// stands in for a source that does not log the cascade is simply not built. What it stops
+    /// watching is only a table whose whole role in the plan was being that map's parent: every
+    /// table an occurrence reads stays watched, because on such a source their logged rows are the
+    /// view's own changes. Set once at startup ([`Core::set_cascades_logged`], before any target is
+    /// added), never per event.
+    pub cascades_logged: bool,
 }
 
 impl CoreConfig {
-    /// lazyview's: direct mode, `max_bytes`, 1,000,000 hop entries, XA pins for one hour.
+    /// lazyview's: direct mode, `max_bytes`, 1,000,000 hop entries, XA pins for one hour, and no
+    /// cascade in the source's own stream — the MySQL family's answer, and the safe default for a
+    /// core built by hand (a test), which keeps the mapped cascade it has always kept.
     pub fn direct(max_bytes: usize) -> CoreConfig {
         CoreConfig {
             stage_txns: false,
             max_bytes,
             max_hop_entries: 1_000_000,
             max_prepared_age: Duration::from_secs(3600),
+            cascades_logged: false,
         }
     }
 }
@@ -211,6 +229,17 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         }
     }
 
+    /// Tells the core whether the source's own stream carries the child rows a foreign key's
+    /// cascade takes ([`CoreConfig::cascades_logged`], read from `SourceCaps::cascades_logged` by
+    /// `exec::Dedup::set_cascades_logged` at engine startup, PR S3e). Startup-only, like the
+    /// executor's other source facts: the decision is taken when a plan is compiled
+    /// ([`Consumer::add`]), so a target added before this call keeps the cascade cache and one added
+    /// after it does not. `false` — what [`CoreConfig::direct`] and every hand-built core start
+    /// with — is the MySQL family's answer and the byte-identical behavior of every plan on it.
+    pub fn set_cascades_logged(&mut self, logged: bool) {
+        self.cfg.cascades_logged = logged;
+    }
+
     /// Adds a target. `Err` names a plan that is not on the Dedup route, ids of different arity, or a
     /// path the consumer refuses (nothing is registered then).
     pub fn add_target(&mut self, spec: TargetSpec<P>) -> Result<TargetId, String> {
@@ -244,10 +273,15 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         }
         let slot = self.targets.len();
         for (pi, plan) in spec.plans.iter().enumerate() {
-            if let Err(e) = self
-                .consumer
-                .add(slot, pi, plan, &access[pi], &spaces, &mut self.hops)
-            {
+            if let Err(e) = self.consumer.add(
+                slot,
+                pi,
+                plan,
+                &access[pi],
+                &spaces,
+                &mut self.hops,
+                self.cfg.cascades_logged,
+            ) {
                 self.consumer.remove(slot);
                 self.hops.remove_target(slot);
                 return Err(e);
@@ -326,15 +360,26 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         self.consumer.remove(slot);
         self.hops.remove_target(slot);
         for (pi, plan) in spec.plans.iter().enumerate() {
-            if let Err(e) = self
-                .consumer
-                .add(slot, pi, plan, &access[pi], &spaces, &mut self.hops)
-            {
+            if let Err(e) = self.consumer.add(
+                slot,
+                pi,
+                plan,
+                &access[pi],
+                &spaces,
+                &mut self.hops,
+                self.cfg.cascades_logged,
+            ) {
                 // The same plans, spaces and access were accepted before: this cannot fail.
                 for (pi, plan) in old_plans.iter().enumerate() {
-                    let _ =
-                        self.consumer
-                            .add(slot, pi, plan, &old_access[pi], &spaces, &mut self.hops);
+                    let _ = self.consumer.add(
+                        slot,
+                        pi,
+                        plan,
+                        &old_access[pi],
+                        &spaces,
+                        &mut self.hops,
+                        self.cfg.cascades_logged,
+                    );
                 }
                 return Err(e);
             }
