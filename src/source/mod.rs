@@ -1252,6 +1252,26 @@ impl Reader {
         }
     }
 
+    /// The per-flush catalog re-check of PR S3d: has any relation this stream decodes rows of
+    /// changed definition since the last flush. The answer is what the engine acts on
+    /// (`Engine::ddl_recheck`, `src/engine/flush.rs`); nothing is decided here.
+    ///
+    /// One arm asks and one does not, exactly as [`SourceCaps::ddl_in_stream`] says
+    /// ([`crate::pgsrc::catalog`]'s PostgreSQL answers, set by S1a): a MySQL-family source logs its
+    /// `ALTER TABLE` in the stream itself, so `on_tables_changed` (`src/engine/routes.rs`) already
+    /// knows about the change and asking the server again would be a statement per flush for nothing.
+    /// The PostgreSQL arm's answer is `pg_catalog`'s, once.
+    ///
+    /// Cost on the MySQL path: one tag read and one empty verdict, no allocation beyond the two empty
+    /// vectors — and per event, nothing at all on either arm.
+    #[cfg(feature = "service")]
+    pub async fn ddl_recheck(&mut self) -> anyhow::Result<crate::pgsrc::ddl_check::Verdict> {
+        match self {
+            Self::Mysql(_) => Ok(crate::pgsrc::ddl_check::Verdict::default()),
+            Self::Postgres(r) => r.recheck_catalog().await,
+        }
+    }
+
     /// Closes the stream. Consumes the reader, as the arm's `close` does.
     pub async fn close(self) -> anyhow::Result<()> {
         match self {

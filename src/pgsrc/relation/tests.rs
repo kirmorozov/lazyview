@@ -643,3 +643,95 @@ fn a_full_old_image_answers_an_unchanged_toast_cell() {
     assert_eq!(old_cells[1], Cell::Text(b"txt"));
     assert_eq!(new_cells[1], Cell::Unchanged);
 }
+
+/// The set the per-flush catalog re-check of S3d asks `pg_catalog` about is exactly the set whose
+/// rows this session decodes — and nothing more.
+///
+/// Three things follow, and the test asserts all three, because each is one of the ways the re-check
+/// could quietly cost more than the owner was told, or quietly check nothing:
+///
+/// - a relation no `Relation` message described is **not** in it. A publication's other tables, or a
+///   table this slot has never seen a row of, must not join the flush's statement: the promised cost
+///   is one statement per flush for the definitions the stream actually decodes rows under;
+/// - every described relation **is** in it, with the `(schema, name)` the message carried — the
+///   relation that is missing from the set is the one whose DDL nothing notices, which is #57's silent
+///   wrong result back again;
+/// - a relation `pgoutput` re-describes stays in it once, from the fresh description. An `ALTER`
+///   mid-stream must not grow the set (a growing set is a per-flush cost that grows with uptime), and
+///   the entry that answers rows afterwards is the new one, so a re-described relation is re-fingerprinted
+///   from what the server now says rather than from what it said before the `ALTER`.
+#[test]
+fn the_recheck_asks_about_exactly_the_relations_whose_rows_this_session_decodes() {
+    let mut maps = RelationMaps::default();
+    assert!(
+        maps.described().is_empty(),
+        "a stream that has described nothing asks the server nothing"
+    );
+
+    install(
+        &mut maps,
+        REL_FULL,
+        table("public", "lv_s2f_full", items_rows()),
+    )
+    .unwrap();
+    install(
+        &mut maps,
+        REL_KEY,
+        table("public", "lv_s2f_key", items_rows()),
+    )
+    .unwrap();
+
+    let mut described = maps.described();
+    described.sort();
+    assert_eq!(
+        described,
+        vec![
+            (FULL, ("public".to_string(), "lv_s2f_full".to_string())),
+            (KEY, ("public".to_string(), "lv_s2f_key".to_string())),
+        ],
+        "the re-check's set is not the set this session decodes rows of"
+    );
+
+    // `pgoutput` re-describes `lv_s2f_full` after its `ALTER … ADD COLUMN`: the same relation, the
+    // same OID, one entry — and the rows afterwards answer the four columns the new description has.
+    install(
+        &mut maps,
+        REL_FULL_ADDED,
+        table(
+            "public",
+            "lv_s2f_full",
+            vec![
+                plain("id", "integer"),
+                plain("v", "text"),
+                plain("n", "numeric(10,2)"),
+                plain("c", "integer"),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let mut after = maps.described();
+    after.sort();
+    assert_eq!(
+        after, described,
+        "a re-described relation joined the re-check's set a second time"
+    );
+    assert!(
+        maps.image(FULL, 4).is_ok(),
+        "the entry a re-describe installed does not answer the definition it described"
+    );
+    assert_eq!(
+        maps.table(FULL).unwrap().columns.len(),
+        4,
+        "the metadata a row is decoded against is the one from before the ALTER"
+    );
+    let old_width = maps.image(FULL, 3);
+    assert!(
+        !matches!(
+            old_width,
+            Ok(ImageRead::Mapped(_)) | Ok(ImageRead::Positional)
+        ),
+        "a row of the pre-ALTER width still decodes against the image of the new definition: \
+         {old_width:?}"
+    );
+}

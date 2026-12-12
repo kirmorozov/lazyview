@@ -243,6 +243,17 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
 # instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
 tests/pgsrc_items.rs                     base lts pgsrc
+# the S3d catalog re-check (#57): its test holds a live slot open through ALTER TABLE and DROP
+# TABLE, so it needs a PostgreSQL SOURCE twice over like the suite above — the walsender session for
+# the changes and the ordinary session for the one pg_catalog statement of the flush. It is a
+# `pgsrc` leg of the step "catalog re-check (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
+# with the same require-by-name gate. The statement COUNT (one per flush, zero per event, the
+# query_typed form) is proved by a statement-log seam in the lib tests, not on the server, so only
+# the catalog-answer test is a live leg. A group cell has no source, so there it would only print a
+# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
+# instead. Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides.
+# (No apostrophe: this block sits inside a single-quoted assignment.)
+tests/pgsrc_ddl_check.rs                 base lts pgsrc
 # the S3a xid visibility fence (#57): its two tests drive the fence on a real server — the reader
 # batch the stream itself filled fences Exact, a transaction a second session holds open answers
 # NotYet (the live meaning of pg_visible_in_snapshot saying no, the one state a flush must not
@@ -576,6 +587,7 @@ pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 pgsrc_items         pgsrc_items_hears_no_truncate_when_the_publication_does_not_publish_it  pgsrc
+pgsrc_ddl_check     pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server  pgsrc
 pgsrc_fence         pgsrc_fence_committed_transactions_are_exact_and_a_held_open_one_is_not_yet  pgsrc
 pgsrc_fence         pgsrc_fence_a_session_that_cannot_be_asked_is_unknown_not_a_failure  pgsrc
 lib                 pgsrc::fence::tests::                               base pgsrc

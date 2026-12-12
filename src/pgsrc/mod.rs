@@ -1,7 +1,7 @@
 //! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader, the walsender transport
 //! of PR S2a, the slot lifecycle of PR S2c, the `Relation`-message cache of PR S2f, the stream
-//! that reads them all, of PR S2g, the xid visibility fence of PR S3a, and the connect-time
-//! preflight of PR S2e.
+//! that reads them all, of PR S2g, the xid visibility fence of PR S3a, the connect-time preflight of
+//! PR S2e, and the catalog re-check of PR S3d that notices the DDL the stream never carries.
 //!
 //! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
 //! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
@@ -9,6 +9,12 @@
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
 pub(crate) mod catalog;
+/// The catalog re-check per flush (PR S3d): the one `pg_catalog.pg_attribute` query that notices a
+/// DDL the stream never carried, what its answer means per table, and what the caller has to drop
+/// because of it. Public, not `pub(crate)`: like [`stream`], it is the surface the gated live leg
+/// drives against a real server (`tests/pgsrc_ddl_check.rs`), which is the only place its statement
+/// can be proven against `pg_catalog`.
+pub mod ddl_check;
 /// The xid visibility fence (PR S3a): the batch of delivered-but-unacked transactions the reader
 /// keeps, the server's own snapshot that judges them, and the [`crate::source::FenceVerdict`] a
 /// flush waits on before it reads, persists the cursor and acks the slot. Public, not

@@ -244,6 +244,21 @@ impl RelationMaps {
         }
     }
 
+    /// What the per-flush catalog re-check of S3d asks about ([`super::ddl_check::DdlCheck::check`]):
+    /// `(rel_id, (schema, name))` of every relation the stream has described.
+    ///
+    /// It is exactly the set whose rows this session decodes — the tables of the views — so the one
+    /// statement covers every definition a row could be decoded under, and nothing else: a table the
+    /// publication does not publish for this slot, or one no row of has ever arrived, costs no part of
+    /// the flush. The `TableRef` rides along so a verdict can name the table it found without a second
+    /// lookup, which is the sentence an operator reads in the log.
+    pub(crate) fn described(&self) -> Vec<(u32, TableRef)> {
+        self.by_rel
+            .iter()
+            .map(|(rel_id, e)| (*rel_id, e.key.clone()))
+            .collect()
+    }
+
     /// How to read a row image of `rel_id` that is `width` cells wide.
     ///
     /// A `Relation` message that never came is an error, not a skip: `ddl_in_stream` is false for
