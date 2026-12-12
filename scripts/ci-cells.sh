@@ -217,16 +217,16 @@ tests/pgsrc_meta_ddl.rs                  base lts pg
 # SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
 # instead. Rule 2 fails when the leg runs where this rule does not route, and rule 7 pins both sides.
 tests/pgsrc_items.rs                     base lts pgsrc
-# the S3d catalog re-check (#57): its two tests hold a live slot open through ALTER TABLE and
-# DROP TABLE, so they need a PostgreSQL SOURCE twice over like the suite above — the walsender
-# session for the changes and the ordinary session for the one pg_catalog statement of the flush
-# (the second leg also creates a database of its own, so that pg_stat_database.xact_commit can
-# measure the flush without anyone else committing in what it counts). Both are `pgsrc` legs of the
-# step "catalog re-check (pg17 + pg18 + pg19, blocking)" of integration-pgsrc, with the same
-# require-by-name gate. A group cell has no source, so there they would only print a SKIP for the
-# guard of #285 to turn red; as legs of `pgsrc` they land in the cells --skip list instead. Rule 2
-# fails when a leg runs where this rule does not route, and rule 7 pins both sides. (No apostrophe:
-# this block sits inside a single-quoted assignment.)
+# the S3d catalog re-check (#57): its test holds a live slot open through ALTER TABLE and DROP
+# TABLE, so it needs a PostgreSQL SOURCE twice over like the suite above — the walsender session for
+# the changes and the ordinary session for the one pg_catalog statement of the flush. It is a
+# `pgsrc` leg of the step "catalog re-check (pg17 + pg18 + pg19, blocking)" of integration-pgsrc,
+# with the same require-by-name gate. The statement COUNT (one per flush, zero per event, the
+# query_typed form) is proved by a statement-log seam in the lib tests, not on the server, so only
+# the catalog-answer test is a live leg. A group cell has no source, so there it would only print a
+# SKIP for the guard of #285 to turn red; as a leg of `pgsrc` it lands in the cells --skip list
+# instead. Rule 2 fails when a leg runs where this rule does not route, and rule 7 pins both sides.
+# (No apostrophe: this block sits inside a single-quoted assignment.)
 tests/pgsrc_ddl_check.rs                 base lts pgsrc
 # the #278 index suite: shard d runs it in its OWN gated step, plus the PostgreSQL legs in integration-pg
 tests/indexes.rs                         base lts slow pg
@@ -543,7 +543,6 @@ pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_items         pgsrc_items_streams_whole_transactions_with_descriptions_and_acks  pgsrc
 pgsrc_items         pgsrc_reader_streams_postgres_items_through_the_generic_arm        pgsrc
 pgsrc_ddl_check     pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server  pgsrc
-pgsrc_ddl_check     pgsrc_ddl_check_rows_cost_no_query_and_a_flush_costs_one                    pgsrc
 lib                 pgsrc::slot::tests::                              base pgsrc
 lib                 pgsrc::catalog::live::                            pgsrc
 lib                 pgsrc::transport::tests::the_slot_is_created_failover_ready_and_exports_no_snapshot  base pgsrc

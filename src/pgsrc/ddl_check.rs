@@ -69,15 +69,35 @@
 //! - **Per flush**: one statement, however many relations the stream described — the OID list
 //!   goes to the server as one array parameter and the answer is one row per table. A stream that has
 //!   described nothing runs no statement at all.
-//! - **Per event**: nothing. No row, no transaction, no `pg_catalog` touch: the live leg of this file
-//!   counts exactly that on a real server, in a database of its own, through
-//!   `pg_stat_database.xact_commit` (`pgsrc_ddl_check_rows_cost_no_query_and_a_flush_costs_one`).
+//! - **Per event**: nothing. No row, no transaction, no `pg_catalog` touch: the statement runs only
+//!   at the flush (`DdlCheck::check`); the per-event path (the reader decoding rows and transactions)
+//!   never reaches this module's one client call.
 //! - **Per rename**: nothing, deliberately. `attname` is not in the fingerprint: a rename is the one
 //!   DDL that cannot move a value into the wrong column, and the rename-invariance suites hold that
 //!   rule for both families. A rename of a column a view reads is caught where it belongs — the view's
 //!   own re-plan, not the stream's hot path.
+//!
+//! # How the count is proved
+//!
+//! The statements-per-flush figure is a promise, and a promise about a *count* is proved honestly by
+//! counting, not by a statistics view. The flush's one statement runs through the `FingerprintServer`
+//! seam (the shape of `crate::pgsrc::fence`'s `FenceServer` and `crate::engine::fence`'s `LockBeat`);
+//! the lib tests drive it with a scripted server that records every statement it is sent, and the
+//! count is read straight off that log — exactly one per flush that has something described, none when
+//! nothing is, none per event, and the typed single-round-trip `query_typed` form (pinned against the
+//! production implementation's own source, so a preparing form cannot slip back in). It is **never**
+//! measured through `pg_stat_database`/`pg_stat_activity`: those views flush on their own timer, so a
+//! reading needs a fixed settle window (a test may not wait on one — lv-super's rule, and #705) and a
+//! reading taken before a flush *undercounts*, so an "at most N statements" check would pass while the
+//! code issued more. The live legs (`tests/pgsrc_ddl_check.rs`, pg17/pg18/pg19) keep only what no
+//! fixture can give them — that the statement *answers right* on a real catalog: that a `DROP COLUMN`
+//! leaves the `pg_attribute` row behind with only `attisdropped` flipped, that an
+//! `ALTER COLUMN … TYPE` moves the digest and not the live count, and that each real DDL is noticed as
+//! its kind and never rebuilds.
 
 use std::collections::{HashMap, HashSet};
+
+use std::future::Future;
 
 use anyhow::{Context, Result};
 use tokio_postgres::types::Type;
@@ -307,15 +327,39 @@ impl DdlCheck {
     ///
     /// No query runs when `relations` is empty: there is no definition to confirm, and a query whose
     /// answer could only be "nothing" is a query the owner's cost rule does not allow.
-    pub async fn check<C: GenericClient>(
+    pub async fn check<C: GenericClient + Sync>(
         &mut self,
         client: &C,
+        relations: &[(u32, TableRef)],
+    ) -> Result<Verdict> {
+        self.check_via(&mut PgCatalog { client }, relations).await
+    }
+
+    /// The re-check of one flush over the [`FingerprintServer`] seam: the one statement, the
+    /// comparison, the new fingerprints.
+    ///
+    /// This is [`Self::check`] with the source pulled out to the seam, so the *cost* of a flush —
+    /// which statement, how many times, on which path — is unit-testable by counting what the
+    /// scripted server was sent, with no server and no statistics view in sight (the shape of
+    /// `crate::pgsrc::fence`'s `FenceServer`/`PgSession`). [`Self::check`] is the thin production
+    /// wrapper that names the client.
+    ///
+    /// The empty case returns before the seam is touched: a stream that has described nothing costs
+    /// zero statements, and the scripted server's empty log is the proof of it.
+    pub(crate) async fn check_via<S: FingerprintServer>(
+        &mut self,
+        server: &mut S,
         relations: &[(u32, TableRef)],
     ) -> Result<Verdict> {
         if relations.is_empty() {
             return Ok(Verdict::default());
         }
-        let seen = self.observe(client, relations).await?;
+        let oids: Vec<u32> = relations.iter().map(|(id, _)| *id).collect();
+        // One statement, one call, however many relations the stream described: the OIDs go as one
+        // array parameter, never one query per table. A second call here would be a second statement
+        // the owner's cost rule forbids, and the scripted server's log would say so.
+        let rows = server.fingerprints(&oids).await?;
+        let seen = self.observe_rows(relations, rows)?;
         let verdict = self.decide(relations, &seen);
         self.commit(relations, &seen);
         Ok(verdict)
@@ -345,54 +389,26 @@ impl DdlCheck {
         verdict_of(&compared)
     }
 
-    /// The one statement, once, as `rel_id → fingerprint` (`None` for a relation the catalog has no
-    /// rows for). Kept apart from [`Self::check`] so the caller's only round trip to the source is
-    /// visible in one function and one call.
-    async fn observe<C: GenericClient>(
+    /// Turns the seam's rows into `rel_id → fingerprint` (`None` for a relation the catalog has no
+    /// rows for), keeping the two decisions that are this module's, not the driver's: every watched
+    /// OID starts as `None` (so a relation `pg_attribute` has no rows for is the loud `TableGone`, not
+    /// a silence that reads as "unchanged"), and a digest the server answered `NULL` for is a
+    /// contradiction to report, never a digest of our own. The `try_get` reads that produce a
+    /// [`CatalogRow`] live in [`PgCatalog`]; everything from there on — the mapping and the verdict —
+    /// runs here, so the whole flush is unit-testable on rows a scripted server wrote by hand.
+    fn observe_rows(
         &self,
-        client: &C,
         relations: &[(u32, TableRef)],
+        rows: Vec<CatalogRow>,
     ) -> Result<HashMap<u32, Option<Fingerprint>>> {
-        // One array parameter, never one query per table: `u32` is `pg_catalog.oid`'s Rust type in
-        // this driver (`postgres_protocol::Oid` is an alias for it), and the statement casts `$1` to
-        // `pg_catalog.oid[]` itself.
-        let oids: Vec<u32> = relations.iter().map(|(id, _)| *id).collect();
-        // `query_typed`, and the named type is the reason: the driver's `query` with a `&str` runs
-        // `prepare::prepare` as a round trip of its own before it executes anything
-        // (`tokio_postgres::ToStatement for str` → `ToStatementType::Query`), so the flush would pay
-        // the server two transactions for the one statement this module promises — the live leg
-        // measured exactly that, 2 commits per flush. Declaring the parameter's type is what lets the
-        // driver skip the prepare round trip (its own docs: `query_typed` runs "without three round
-        // trips (for prepare, execute, and close)"), which is the promise of one statement per flush
-        // actually held. `Type::OID_ARRAY` is only naming what the server infers for `$1` anyway.
-        let rows = client
-            .query_typed(FINGERPRINTS_SQL, &[(&oids, Type::OID_ARRAY)])
-            .await
-            .context("the per-flush pg_attribute fingerprint query of the PostgreSQL source")?;
         let mut seen: HashMap<u32, Option<Fingerprint>> =
             relations.iter().map(|(id, _)| (*id, None)).collect();
-        for r in &rows {
-            // `try_get`, never `get`, on each column's real type and nullability (lv-super's rule for
-            // the PostgreSQL source): `Row::get` panics on a value whose type it does not match and
-            // on a NULL the caller did not declare, and this read runs mid-stream on the session the
-            // slot's statements share — a panic here takes the replication session down with it.
-            let rel_id: u32 = r
-                .try_get(0)
-                .context("pg_attribute.attrelid (oid, NOT NULL) is not what the re-check reads")?;
-            // `count` is `bigint`. Reading it as an `int` — the mistake lv-super's rule of 2026-12-09
-            // was written after — is a panic, not an error.
-            let live: i64 = r.try_get(1).context(
-                "count(*) FILTER (WHERE NOT attisdropped) (bigint, NOT NULL) is not \
-                          what the re-check reads",
-            )?;
-            // The `md5` of a group of NOT NULL values is NOT NULL, so `String` would match today's
-            // SQL; `Option` is the honest read of a function that answers NULL for a NULL input, and
-            // `None` is then a server that contradicted its own catalog — which is reported, never
-            // turned into a digest of our own.
-            let digest: Option<String> = r.try_get(2).context(
-                "md5(string_agg(…)) (text, NOT NULL for the rows this statement groups) \
-                          is not what the re-check reads",
-            )?;
+        for r in rows {
+            let CatalogRow {
+                rel_id,
+                live,
+                digest,
+            } = r;
             let Some(digest) = digest else {
                 anyhow::bail!(
                     "the fingerprint statement answered no digest for relation {rel_id} although \
@@ -437,6 +453,112 @@ impl DdlCheck {
     /// fingerprint really moved, and what a log line names as the definition the stream believed.
     pub fn baseline(&self, rel_id: u32) -> Option<&Fingerprint> {
         self.watched.get(&rel_id)
+    }
+}
+
+/// One row the fingerprint statement answered for one relation, as the lib tests and the module's
+/// own decisions see it — before the digest's nullability is judged (a `NULL` where a digest belongs
+/// is a contradiction [`DdlCheck::observe_rows`] reports, never a digest of our own).
+///
+/// The seam speaks this plain type, not a `tokio_postgres::Row`, so a scripted server can hand the
+/// flush a whole catalog answer with no server behind it — the same reason `FenceServer` returns a
+/// printed `String` for the snapshot rather than a `Row`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatalogRow {
+    /// `pg_attribute.attrelid`: the publisher-side `pg_class` OID the stream keys relations by.
+    pub rel_id: u32,
+    /// `count(*) FILTER (WHERE NOT attisdropped)`: the live-column count. `i64`, because `count` is
+    /// `bigint` — reading it as an `int` (lv-super's rule of 2026-12-09) is a panic, not an error.
+    pub live: i64,
+    /// The digest of every `attnum > 0` row, dropped ones included. `Option` is the honest read of
+    /// `md5`, which answers `NULL` for a `NULL` input; `None` is a server that contradicted its own
+    /// catalog and is reported, never guessed.
+    pub digest: Option<String>,
+}
+
+/// The seam the flush's ONE statement runs through, so its *cost* — which statement, how many
+/// times, on which path — is a fact the lib tests read off a log of what the server was asked,
+/// exactly the way the `FenceServer` trait of `crate::pgsrc::fence` scripts the xid fence and
+/// `LockBeat` of `crate::engine::fence` scripts the lock task. The production implementation is
+/// [`PgCatalog`], over any [`GenericClient`]; the unit tests drive a scripted one — a plain struct
+/// that pushes onto a `Vec` and answers from a script — and assert on that log.
+///
+/// This is what lets "one statement per flush, zero per event, zero when nothing is described" be
+/// proven by counting what was sent rather than by a `pg_stat_database` settle window (lv-super's
+/// rule, 2026-12-11): the statistics views flush on their own timer, so a reading needs a fixed
+/// window to settle (forbidden) and an early reading *undercounts* — an "at most N statements" check
+/// would pass vacuously while the code issued more. A log has neither hole: it records every
+/// statement the moment it is sent, so the count is exact.
+///
+/// The method is the whole conversation one flush has with the source's catalog: it is called at
+/// most once, and only when the stream has described something. A second method — a prepare, a
+/// per-table question — would show up as a second entry in the scripted server's log, which is
+/// exactly what the cost tests forbid.
+pub(crate) trait FingerprintServer {
+    /// Sends the re-check's ONE statement over `pg_catalog.pg_attribute` for `oids` and hands back
+    /// its rows. One call is one statement and one round trip; `Err` is the statement failing.
+    fn fingerprints(
+        &mut self,
+        oids: &[u32],
+    ) -> impl Future<Output = Result<Vec<CatalogRow>>> + Send;
+}
+
+/// The [`FingerprintServer`] the product runs: the re-check's one statement on the ordinary session
+/// the slot's statements and the `Relation` catalog reads already use.
+struct PgCatalog<'a, C> {
+    client: &'a C,
+}
+
+impl<C: GenericClient + Sync> FingerprintServer for PgCatalog<'_, C> {
+    async fn fingerprints(&mut self, oids: &[u32]) -> Result<Vec<CatalogRow>> {
+        // One array parameter, never one query per table: `u32` is `pg_catalog.oid`'s Rust type in
+        // this driver (`postgres_protocol::Oid` is an alias for it), and the statement casts `$1` to
+        // `pg_catalog.oid[]` itself.
+        let oids = oids.to_vec();
+        // `query_typed`, and the named type is the reason: the driver's `query` with a `&str` runs
+        // `prepare::prepare` as a round trip of its own before it executes anything
+        // (`tokio_postgres::ToStatement for str` → `ToStatementType::Query`), so the flush would pay
+        // the server two transactions for the one statement this module promises. Declaring the
+        // parameter's type is what lets the driver skip the prepare round trip (its own docs:
+        // `query_typed` runs "without three round trips (for prepare, execute, and close)"), which is
+        // the promise of one statement per flush actually held — and it is pinned by a lib test that
+        // reads this file's source, not by a `pg_stat_database` count (`query_typed_form`).
+        // `Type::OID_ARRAY` is only naming what the server infers for `$1` anyway.
+        let rows = self
+            .client
+            .query_typed(FINGERPRINTS_SQL, &[(&oids, Type::OID_ARRAY)])
+            .await
+            .context("the per-flush pg_attribute fingerprint query of the PostgreSQL source")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            // `try_get`, never `get`, on each column's real type and nullability (lv-super's rule for
+            // the PostgreSQL source): `Row::get` panics on a value whose type it does not match and
+            // on a NULL the caller did not declare, and this read runs mid-stream on the session the
+            // slot's statements share — a panic here takes the replication session down with it.
+            let rel_id: u32 = r
+                .try_get(0)
+                .context("pg_attribute.attrelid (oid, NOT NULL) is not what the re-check reads")?;
+            // `count` is `bigint`. Reading it as an `int` — the mistake lv-super's rule of 2026-12-09
+            // was written after — is a panic, not an error.
+            let live: i64 = r.try_get(1).context(
+                "count(*) FILTER (WHERE NOT attisdropped) (bigint, NOT NULL) is not \
+                      what the re-check reads",
+            )?;
+            // The `md5` of a group of NOT NULL values is NOT NULL, so `String` would match today's
+            // SQL; `Option` is the honest read of a function that answers NULL for a NULL input. The
+            // `None` is turned into a reported contradiction by [`DdlCheck::observe_rows`], not a
+            // digest of our own.
+            let digest: Option<String> = r.try_get(2).context(
+                "md5(string_agg(…)) (text, NOT NULL for the rows this statement groups) \
+                      is not what the re-check reads",
+            )?;
+            out.push(CatalogRow {
+                rel_id,
+                live,
+                digest,
+            });
+        }
+        Ok(out)
     }
 }
 

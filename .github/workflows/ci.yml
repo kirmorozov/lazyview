@@ -2455,12 +2455,14 @@ jobs:
           #                                            against (S2g, #57)
           #   pgsrc_ddl_check_finds_a_changed_defini..-> runs for real: integration-pgsrc, the step
           #   tion_and_a_lost_one_on_a_live_server         "catalog re-check (pg17 + pg18 + pg19,
-          #   pgsrc_ddl_check_rows_cost_no_query_and..     blocking)": that binary, these two by
-          #                                            name, the same gate; a cell has no PostgreSQL
-          #                                            SOURCE to hold a slot open through an ALTER
-          #                                            TABLE and a DROP TABLE, and no empty database
-          #                                            of the leg's own to count a flush's commits
-          #                                            in (S3d, #57)
+          #                                            blocking)": that binary, this one by name, the
+          #                                            same gate; a cell has no PostgreSQL SOURCE to
+          #                                            hold a slot open through an ALTER TABLE and a
+          #                                            DROP TABLE and answer right from its real
+          #                                            pg_attribute (the flush's statement COUNT is
+          #                                            proved by a statement-log seam in the lib
+          #                                            tests, never by counting commits in a
+          #                                            statistics view — S3d, #57)
           #   pgsrc_cursor_lsn_text_is_the_...       -> runs for real: integration-pgsrc, the step
           #   pgsrc_cursor_orders_as_the_...             "cursor grammar live (pg17 + pg18 +
           #   pgsrc_cursor_carried_identity_...          pg19, blocking)": that binary, --exact on
@@ -4451,19 +4453,20 @@ jobs:
           generic pg17 35433
           generic pg18 35434
           generic pg19 35437
-      # (6d) The S3d catalog re-check (tests/pgsrc_ddl_check.rs), same three pins, same gate. This is
-      # the layer above the item layer that answers a question the stream never carries: PostgreSQL's
-      # logical decoder says nothing about DDL, so the one `pg_catalog.pg_attribute` statement of the
-      # flush is what notices a table this session decodes rows of has changed underneath it. The
-      # first test holds a live slot open through `ADD COLUMN`, `ALTER COLUMN … TYPE`, `DROP COLUMN`
-      # and `DROP TABLE` and asserts each is found as the kind it is (an added column and a retype
-      # re-plan, a dropped column and a dropped table are losses whose next read fails), that the
-      # relation the re-check reported answers nothing until `pgoutput` describes it again on its own
-      # next row, that a `RENAME COLUMN` is found as nothing at all, and that a loss is reported by
-      # one flush and not by every flush after it. The second measures the cost the module doc
-      # promises the owner — zero statements per event, exactly one per flush — counting
-      # `pg_stat_database.xact_commit` of a database the leg creates for the purpose and reading the
-      # counter from another database, so the meter is not among the things it measures.
+      # (6d) The S3d catalog re-check (tests/pgsrc_ddl_check.rs), same three pins, same require-by-name
+      # gate. This is the layer above the item layer that answers a question the stream never carries:
+      # PostgreSQL's logical decoder says nothing about DDL, so the one `pg_catalog.pg_attribute`
+      # statement of the flush is what notices a table this session decodes rows of has changed
+      # underneath it. The live leg holds a slot open through `ADD COLUMN`, `ALTER COLUMN … TYPE`,
+      # `DROP COLUMN` and `DROP TABLE` and asserts each is found as the kind it is (an added column and
+      # a retype re-plan, a dropped column and a dropped table are losses whose next read fails), that
+      # the relation the re-check reported answers nothing until `pgoutput` describes it again on its
+      # own next row, that a `RENAME COLUMN` is found as nothing at all, and that a loss is reported by
+      # one flush and not by every flush after it. Only the catalog ANSWER is proved here: the statement
+      # COUNT the module doc promises the owner — zero per event, exactly one per flush, the typed
+      # single-round-trip form — is proved in the lib tests by a statement-log seam that counts what the
+      # code sends, never by reading `pg_stat_database`, which flushes on its own timer and so can only
+      # undercount before a flush (S3d, #57).
       - name: catalog re-check (pg17 + pg18 + pg19, blocking)
         run: |
           recheck() {
@@ -4471,11 +4474,8 @@ jobs:
             LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
             LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_ddl_check -- --color never 2>&1 | tee "$log"
-            for t in pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server \
-                     pgsrc_ddl_check_rows_cost_no_query_and_a_flush_costs_one; do
-              grep -q "^test $t \.\.\. ok$" "$log" \
-                || { echo "::error::$name: $t did not run and pass"; exit 1; }
-            done
+            grep -q "^test pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_ddl_check_finds_a_changed_definition_and_a_lost_one_on_a_live_server did not run and pass"; exit 1; }
           }
           recheck pg17 35433
           recheck pg18 35434
