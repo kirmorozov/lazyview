@@ -2460,6 +2460,12 @@ jobs:
           #                                            PostgreSQL SOURCE whose pg_lsn output and
           #                                            operators to read, so each would only print
           #                                            a SKIP (H1, #57, the failover plan)
+          #   pgsrc_source_select_* (seven cases)     -> runs for real: integration-pgsrc, the step
+          #                                            "build read of a PostgreSQL source (pg17 +
+          #                                            pg18 + pg19, blocking)": that binary, --exact
+          #                                            on these seven, the same gate; a cell has no
+          #                                            PostgreSQL SOURCE to run a plan read against,
+          #                                            so each would only print a SKIP (S3b, #57)
           #   pgsrc_decoded_row_reads_every_type_fam..-> runs for real: integration-pgsrc, the step
           #   ily_the_server_prints                        "row decode, one column per type family
           #                                            (pg17 + pg18 + pg19, blocking)": that binary, --exact on
@@ -4547,6 +4553,51 @@ jobs:
           cursor pg17 35433
           cursor pg18 35434
           cursor pg19 35437
+      # (9) The build read of a PostgreSQL source (tests/pgsrc_source_select.rs, S3b's SQL seam,
+      # #57): same three pins, same require-by-name gate. What the legs above prove is the slot and
+      # the stream; this one proves the SQL the first build runs. Each case plans a view with the
+      # analyzer over tables it read from pg_catalog, renders the plan (ViewPlan::select_sql, the
+      # hidden unit and lineage columns included), asks dialect::postgres::source_select for the read
+      # of it -- the counterpart of the MySQL family's epoch SELECT, with no epoch column and a
+      # ::text on every item, D1/D5 -- and runs that text on the server: every result column must
+      # come back as text (that is what lets the read ask the driver for a String of each, no
+      # with-* type feature), every label must be the name the plan gives the column, and the cells
+      # must be the rows, NULLs included, in the session of the target module's session_setup GUCs.
+      # The session runs on a plan the analyzer wrote, so what is green here is what S3b will run.
+      # The last case is the refusal: a plan whose item carries no name gets an error naming the
+      # item, and the same case proves the plan's own text is not SQL this server runs (its hidden
+      # unit column is quoted the other family's way), which is why the read is a Result and not a
+      # text that quietly falls back.
+      - name: build read of a PostgreSQL source (pg17 + pg18 + pg19, blocking)
+        run: |
+          set -euo pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          build_read() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/build-read-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_source_select -- --color never --exact \
+                pgsrc_source_select_reads_a_join_plan_as_text \
+                pgsrc_source_select_reads_an_aggregate_plan \
+                pgsrc_source_select_reads_a_full_refresh_plan \
+                pgsrc_source_select_reads_aliased_expressions_and_distinct \
+                pgsrc_source_select_reads_a_left_join_extension_as_null \
+                pgsrc_source_select_reads_every_type_as_its_server_text \
+                pgsrc_source_select_refuses_an_unnamed_item 2>&1 | tee "$log"
+            for t in pgsrc_source_select_reads_a_join_plan_as_text \
+                     pgsrc_source_select_reads_an_aggregate_plan \
+                     pgsrc_source_select_reads_a_full_refresh_plan \
+                     pgsrc_source_select_reads_aliased_expressions_and_distinct \
+                     pgsrc_source_select_reads_a_left_join_extension_as_null \
+                     pgsrc_source_select_reads_every_type_as_its_server_text \
+                     pgsrc_source_select_refuses_an_unnamed_item; do
+              grep -q "^test $t \.\.\. ok$" "$log" \
+                || { echo "::error::$name: $t did not run and pass"; exit 1; }
+            done
+          }
+          build_read pg17 35433
+          build_read pg18 35434
+          build_read pg19 35437
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
