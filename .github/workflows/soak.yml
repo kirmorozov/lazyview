@@ -14,6 +14,8 @@ name: soak
 # What runs here, on nightly.yml's schedule (the 30-minute smoke on the LTS pair plus the two
 # advisory cluster legs, each on its own servers):
 #   soak-smoke    the 30-minute smoke on mysql84 and mariadb1011 (tests/soak.rs soak_smoke_30m)
+#   soak-proved   the guard: red unless soak-smoke actually ran and passed (#717 — a nightly that ran no
+#                 smoke is worse than a red one, so a skipped mandatory leg must not stay green)
 #   gr84-mp       Group Replication multi-primary churn (advisory, continue-on-error)
 #   galera114-rsu Galera RSU DDL + IST rejoin churn (advisory, continue-on-error)
 #   report        a failed nightly opens or updates the one open issue labelled `nightly`
@@ -29,11 +31,18 @@ name: soak
 # The long soak (tests/soak.rs `soak_long`) is not a CI job here either: GitHub Actions have time
 # limits, so it runs locally as a release gate through scripts/soak.sh long (the header of ci.yml).
 #
-# `github.event_name` in a called reusable workflow is the CALLER's trigger (measured on the nightly
-# runs: the two legs below see `schedule`), so the `if`s read `schedule` for the nightly and
-# `workflow_dispatch` for a manual run of this file or of nightly.yml; `workflow_call` is listed
-# alongside `schedule` so the split holds whichever event name the called workflow sees, the way
-# ci.yml wrote its nightly arms. A manual run never writes to the issue tracker (`report`'s guard).
+# `github.event_name` in a called reusable workflow is the CALLER's trigger, never `workflow_call`: the
+# #717 probe measured `push` inside this graph when its parent fired on `push` (soak-proved prints the
+# name on every run, so it is never a guess again), and GitHub documents the same — the workflow_call
+# entry of "events that trigger workflows" says the called workflow gets the caller's payload, and
+# actions/runner#1548, actions/runner#3146, github/docs#16515 all report the caller's name. So on the
+# nightly the legs below see `schedule`, and a manual run of this file or of nightly.yml sees
+# `workflow_dispatch`. What that name is NOT good for is gating a job that must always run: a name that
+# stops matching does not fail the nightly, it skips the job GREEN — which is exactly how the schedule came
+# to run no soak at all (#717). So the mandatory `soak-smoke` reads the name only to EXCLUDE
+# `pull_request`, and `soak-proved` makes skipping it red; the two advisory legs keep their `schedule`
+# arm, because for an advisory leg a silent skip costs only the advice. A manual run never writes to the
+# issue tracker (`report`'s guard).
 on:
   workflow_call:
     inputs:
@@ -81,7 +90,17 @@ jobs:
     # 46774329279 ran a 30-minute soak on a PR because the unit set `full` was read as "soak30
     # too", and the soak's own 3600s cap turned the PR red.
     name: soak smoke (${{ matrix.flavor }})
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') }}
+    # #717: the MANDATORY leg of the nightly, so the gate says only what must be excluded and never asks
+    # the trigger to qualify. It used to read `github.event_name == 'schedule' || == 'workflow_call' ||
+    # == 'workflow_dispatch'`, a positive list: a job that must always run, gated on guessing which name
+    # GitHub reports inside a called graph (it reports the CALLER's — see the header). A name that fails
+    # to match does not fail the nightly, it silently skips the only soak the schedule runs, which is the
+    # failure this issue is about. So: run whenever the graph exists, except the one event that must never
+    # pay for a 30-minute soak. Being excluded is not a pass either — `soak-proved` below turns any skip
+    # of this job red. That a pull request cannot reach this file at all is structural, not a substring:
+    # its `on:` has `workflow_call` and `workflow_dispatch` only, and scripts/ci-cells.sh --self-test fails
+    # the map if a `pull_request` arm appears there or if ci.yml ever calls this file.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -176,6 +195,39 @@ jobs:
       - name: stop ${{ matrix.flavor }}
         if: always()
         run: docker compose down -v
+
+  soak-proved:
+    # #717's honesty guard, and the reason soak-smoke's `if` can afford to say less. The smoke is the
+    # nightly's MANDATORY leg: a schedule that ran no 30-minute smoke proved nothing, and a SKIPPED job
+    # does not redden a run — that is how #717 stayed a nightly with nothing in it. So the mandate does not
+    # rest on the wording of an `if:` (whose subject, the event name inside a called graph, this issue just
+    # proved is not obvious from the caller's side); it rests here, on the outcome. Green only when the
+    # smoke really ran and passed: `needs.<job>.result` is `success` only then, and `skipped`, `failure` or
+    # `cancelled` all land red. Nothing else is judged — no rate, no log, no server (soak-smoke's own skip
+    # guard refuses a run that skipped or ignored a test, and scripts/ci-cells.sh --self-test pins the two
+    # smoke check names against this file's matrix, which is what catches an emptied matrix).
+    # No continue-on-error, and no widening of the comparison: this job is red exactly when the nightly
+    # ran no smoke, and never red for anything else.
+    name: soak smoke proved (guard)
+    needs: [soak-smoke]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: the mandatory smoke ran and passed
+        env:
+          SMOKE_RESULT: ${{ needs.soak-smoke.result }}
+          OUTCOMES: ${{ toJSON(needs) }}
+        run: |
+          # The line #717 asked for: what the called graph really reports as its event, printed on every
+          # run of this graph so the next reader does not have to guess what an `if:` here is matched on.
+          echo "called graph: github.event_name=$GITHUB_EVENT_NAME  github.workflow=$GITHUB_WORKFLOW"
+          echo "needs: $OUTCOMES"
+          if [ "$SMOKE_RESULT" != success ]; then
+            echo "::error::the nightly's mandatory 30-minute smoke did not run and pass (needs.soak-smoke.result='${SMOKE_RESULT}'): a nightly that runs nothing is red, never green-with-nothing (#717)"
+            exit 1
+          fi
+          echo "soak smoke ran and passed: needs.soak-smoke.result=success"
 
   gr84-mp:
     # ADVISORY nightly: Group Replication in multi-primary mode (the same three services started with
