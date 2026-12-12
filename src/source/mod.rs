@@ -562,7 +562,7 @@ pub struct SourceCaps {
     /// the emptying of a view's table is found where the statement is read. This is the flag's one
     /// meaning, and it has one reader: the engine's statement arm, which asks the query its first
     /// keyword and, on `TRUNCATE`, rebuilds the views whose own table that statement emptied
-    /// (`crate::engine::stream`'s `Item::Statement` arm). `false` means a statement never says it,
+    /// (the `Item::Statement` arm of the host's stream loop). `false` means a statement never says it,
     /// so asking the keyword could only ever find nothing — a source that reports an emptied table
     /// some other way is found where that message is handled, keyed on the message itself. The
     /// MySQL family logs a `TRUNCATE` as a `QUERY` event and answers `true`; a PostgreSQL source
