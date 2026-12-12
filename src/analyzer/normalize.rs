@@ -305,20 +305,81 @@ fn parse_expr(sql: &str) -> Result<Expr> {
         .map_err(|e| anyhow!("internal: cannot parse {sql}: {e}"))
 }
 
+/// Which grouping clause an unqualified name is being looked up in: the two clauses have their own
+/// [`Scoping`] flag, because the two families' servers differ between them (PostgreSQL resolves an
+/// output alias in `GROUP BY` and refuses it in `HAVING`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AliasClause {
+    /// `GROUP BY`: [`Scoping::group_by_output_alias`](crate::dialect::Scoping::group_by_output_alias).
+    GroupBy,
+    /// `HAVING`: [`Scoping::having_output_alias`](crate::dialect::Scoping::having_output_alias).
+    Having,
+}
+
+impl AliasClause {
+    /// Whether this family's server resolves an output alias in this clause.
+    fn resolves(self, scoping: crate::dialect::Scoping) -> bool {
+        match self {
+            AliasClause::GroupBy => scoping.group_by_output_alias,
+            AliasClause::Having => scoping.having_output_alias,
+        }
+    }
+}
+
+/// The select-list expression the bare name `name` stands for in the grouping clause `clause`, for a
+/// family whose server resolves an output alias there ([`AliasClause::resolves`]): the first output
+/// with that name, matched case-folded as every name in the analyzer is.
+///
+/// `None` — a family without the extension in this clause, or a name no output has — leaves the
+/// expression exactly as written, which is what the server does with such a name too: outside the
+/// alias extension a name in a grouping clause is looked up among the FROM columns and is an error if
+/// it is not one (`SQLSTATE 42703`, which the live legs of `crate::pgsrc::group_scope` show the server
+/// answering, for `HAVING <alias>` on this family among them). So the flag decides a *scope*, not a
+/// rendering, and no plan keeps an alias the server would not take. `GROUP BY` has the extension on
+/// both families, so no plan can show that direction; `HAVING` has it on MySQL and not on PostgreSQL,
+/// where a merged block shows it. `crate::analyzer::tests` proves both on the same name.
+pub(crate) fn output_alias(
+    scoping: crate::dialect::Scoping,
+    clause: AliasClause,
+    outputs: &[(String, Expr)],
+    name: &str,
+) -> Option<Expr> {
+    if !clause.resolves(scoping) {
+        return None;
+    }
+    let name = name.to_lowercase();
+    outputs
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, e)| nested(e.clone()))
+}
+
 /// Replaces GROUP BY ordinals and select-alias references in GROUP BY / HAVING by the
 /// expressions they stand for (FROM columns take precedence, as on the server).
 fn resolve_aliases(b: &mut Block, r: &Resolver) -> Result<()> {
+    resolve_aliases_for(crate::dialect::scoping(b.family), b, r)
+}
+
+/// [`resolve_aliases`] with one family's [`Scoping`](crate::dialect::Scoping) answered: `GROUP BY` and
+/// `HAVING` each get their own answer ([`output_alias`], [`AliasClause`]), because the two families'
+/// servers differ between the clauses. Where a flag is off the name is left exactly as written, so
+/// every later pass treats it as what the server treats it as on such a family — a plain reference to
+/// a column of the FROM items, unknown if no column has that name. Ordinals are not the flags': both
+/// families' servers resolve them.
+fn resolve_aliases_for(
+    scoping: crate::dialect::Scoping,
+    b: &mut Block,
+    r: &Resolver,
+) -> Result<()> {
     let outputs: Vec<(String, Expr)> = b
         .outputs
         .iter()
         .map(|o| (o.name.text.to_lowercase(), o.expr.clone()))
         .collect();
-    let alias = |id: &Ident| {
-        outputs
-            .iter()
-            .find(|(n, _)| *n == ident_name(id).to_lowercase())
-            .map(|(_, e)| nested(e.clone()))
-    };
+    let group_alias =
+        |id: &Ident| output_alias(scoping, AliasClause::GroupBy, &outputs, &ident_name(id));
+    let having_alias =
+        |id: &Ident| output_alias(scoping, AliasClause::Having, &outputs, &ident_name(id));
     if let GroupByExpr::Expressions(es, _) = &mut b.select.group_by {
         for e in es.iter_mut() {
             let new = match &*e {
@@ -334,7 +395,7 @@ fn resolve_aliases(b: &mut Block, r: &Resolver) -> Result<()> {
                     }
                     _ => None,
                 },
-                Expr::Identifier(id) if r.resolve(e) == Res::Unknown => alias(id),
+                Expr::Identifier(id) if r.resolve(e) == Res::Unknown => group_alias(id),
                 _ => None,
             };
             if let Some(n) = new {
@@ -346,7 +407,7 @@ fn resolve_aliases(b: &mut Block, r: &Resolver) -> Result<()> {
         let _ = visit_expressions_mut(h, |x: &mut Expr| {
             if let Expr::Identifier(id) = &*x {
                 if r.resolve(x) == Res::Unknown {
-                    if let Some(n) = alias(id) {
+                    if let Some(n) = having_alias(id) {
                         *x = n;
                     }
                 }
@@ -902,6 +963,66 @@ fn pull_up_refs_agg(e: &Expr, r: &Resolver, d: usize, out_agg: &[bool]) -> bool 
     agg
 }
 
+/// The outputs of the aggregated block `q` that its GROUP BY **determines**: reading one of them
+/// names one value per group, exactly like reading a group key does, so a family whose server knows
+/// the rule ([`Scoping::functional_dependency_on_pk`](crate::dialect::Scoping::functional_dependency_on_pk))
+/// may be planned as if the column were grouped.
+///
+/// The rule is the *server's*, which is narrower than what the catalog knows. PostgreSQL recognizes
+/// the dependency **only when the table's primary key is in the GROUP BY list** — its own documented
+/// limitation, measured by the live legs of `crate::pgsrc::group_scope`: a `UNIQUE NOT NULL` key beside
+/// the primary key does not unlock the select list, and neither does half a composite key, an
+/// expression on the key, or another table's key in a join. So this reads [`crate::catalog::TableInfo::pk`]
+/// and nothing else. `unique_keys` holds real keys (both loaders keep only whole-column `NOT NULL`
+/// ones, see `source::mysql::keys_from`), and trusting one here would plan a view whose GROUP BY the
+/// server refuses — the one direction a flag may never go. A column of a FROM item is determined when
+/// the GROUP BY names every column of that item's primary key; the other GROUP BY expressions, the
+/// other items and the joins do not matter — a group holds one row of that item, joined to whatever it
+/// joins to (`LEFT JOIN` included, which the same legs measure).
+///
+/// Off (the MySQL family, and every plan the analyzer builds today) this returns all-`false` and
+/// every caller behaves exactly as it did before; `crate::analyzer::tests` proves both directions by
+/// asking with the other family's bundle.
+fn determined_outputs(q: &Block, qr: &Resolver, scoping: crate::dialect::Scoping) -> Vec<bool> {
+    let mut determined: HashSet<(usize, usize)> = HashSet::new();
+    if !scoping.functional_dependency_on_pk {
+        return vec![false; q.outputs.len()];
+    }
+    let Some(keys) = group_exprs(&q.select) else {
+        return vec![false; q.outputs.len()];
+    };
+    let grouped: HashSet<(usize, usize)> = keys
+        .iter()
+        .filter_map(|e| match qr.resolve(e) {
+            Res::Col(i, c) => Some((i, c)),
+            _ => None,
+        })
+        .collect();
+    for (i, it) in q.items.iter().enumerate() {
+        let Some(t) = it.table() else { continue };
+        if t.pk.is_empty() {
+            continue; // the server's rule knows the primary key, and nothing beside it
+        }
+        if t.is_view {
+            // A view's declared key is not a constraint its rows obey: an internal view's `pk` is
+            // synthesized from its group columns by `crate::analyzer::internal`, and the base-table
+            // loaders answer the empty key for a server-side view. Conservative, as every off answer
+            // here is: it refuses a merge the rows would have supported.
+            continue;
+        }
+        if t.pk.iter().all(|&c| grouped.contains(&(i, c))) {
+            determined.extend((0..t.columns.len()).map(|c| (i, c)));
+        }
+    }
+    q.outputs
+        .iter()
+        .map(|o| match qr.resolve(&o.expr) {
+            Res::Col(i, c) => determined.contains(&(i, c)),
+            _ => false,
+        })
+        .collect()
+}
+
 /// Key preservation, to a fixpoint: a table is bound when each of its primary-key columns
 /// equals a group key of the derived item or a column of a bound table ([`same_key_type`]).
 fn pull_up_bound(
@@ -1084,18 +1205,23 @@ fn pull_up(b: &mut Block) -> Result<()> {
         .map(|o| keys.contains(&expr_key(&nested(o.expr.clone()))))
         .collect();
     let out_agg: Vec<bool> = q.outputs.iter().map(|o| has_aggregate(&o.expr)).collect();
+    // The outputs the group keys determine (the family's `functional_dependency_on_pk` answers
+    // whether that question may be asked at all): reading one of them names one value per group,
+    // exactly like reading a group key does.
+    let out_determined = determined_outputs(&q, &qr, crate::dialect::scoping(b.family));
     let out_col: Vec<Option<crate::catalog::Column>> = q
         .outputs
         .iter()
         .map(|o| column_of(&o.expr, &qr, &q.items))
         .collect();
     let r = Resolver::new(b);
-    // Every reference to the derived item must be a group key or an aggregate.
+    // Every reference to the derived item must be a group key, an aggregate, or (for a family whose
+    // server knows the rule) a column the grouped key determines.
     let refs_ok = |e: &Expr| {
         let mut ok = true;
         let _ = visit_expressions(e, |x: &Expr| {
             if let Res::Col(i, c) = r.resolve(x) {
-                ok &= i != d || out_key[c] || out_agg[c];
+                ok &= i != d || out_key[c] || out_agg[c] || out_determined[c];
             }
             ControlFlow::<()>::Continue(())
         });

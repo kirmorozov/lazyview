@@ -131,6 +131,12 @@ pub(crate) struct SemiTable {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Block {
+    /// The server family this block is planned for, carried from the [`Builder`](super::build::Builder)
+    /// that built it: the scoping questions (`GROUP BY` / `HAVING` output aliases, whether a grouped
+    /// primary key determines the rest of the select list, whether `LATERAL` is accepted) are asked
+    /// of [`crate::dialect::scoping`] for this family, never assumed to be MySQL's. One family per
+    /// plan: a nested block is built by the same builder, so it carries the same answer.
+    pub family: crate::dialect::Family,
     pub select: Select,
     pub items: Vec<Item>,
     pub outputs: Vec<Output>,
