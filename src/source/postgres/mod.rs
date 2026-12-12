@@ -24,7 +24,7 @@ use crate::source::SourceCaps;
 /// the flavor answers for itself in one place, the way each MySQL-family module answers for its own
 /// product, and so an embedder who copies [`crate::source`] verbatim gets a complete flavor with
 /// its own caps. The PROBED copy of these eleven flags is the host's: the connect preflight of S2e
-/// (#668) fills the two the server answers and is what
+/// (#668) fills the one the server answers and is what
 /// [`crate::pgsrc::catalog`]'s `Column` construction builds from, through
 /// [`crate::pgsrc::preflight::pg_caps`]. The copy set may not read the host (D5: `std` + `anyhow`,
 /// no `crate::` beyond itself), so the same answer is stated in both places and
@@ -60,14 +60,16 @@ pub(crate) fn caps() -> SourceCaps {
         // A cascade runs inside the server and its child rows arrive as rows of their own in the
         // stream, so no parent preload is needed (issue #57).
         cascades_logged: true,
-        // A `TRUNCATE` arrives as a message of the stream (`pgoutput` sends one; no statement
-        // ever says it), so the emptying of a view's table is found where the message is read —
-        // and whether it arrives at all follows the publication's `publish` list, which is what
-        // the preflight probes. Its value is the probed copy's, here and there alike (lv-super,
-        // 2026-12-11 on #702): one field carries two readings today — "a statement says it" and
-        // "the publication publishes it" — and the fix that decides which is #668's follow-up,
-        // which moves both homes of these flags together. This line keeps the current answer.
-        truncate_logged: true,
+        // A `TRUNCATE` of a published table arrives as a message of the stream (`pgoutput`'s
+        // `Truncate` record; `crate::pgsrc::stream::PgItem::Truncate`), never as a statement, so the
+        // engine's statement arm has no keyword to ask this family — which is the one question
+        // `SourceCaps::truncate_logged` answers, and the answer the engine's consumer of it needs.
+        // Whether the message arrives at all is a different fact, the publication's `publish` list
+        // (`pg_publication.pubtruncate`), and the connect pre-flight is where it is settled:
+        // `crate::pgsrc::preflight::check_publication` refuses a publication that leaves `truncate`
+        // out, with the `ALTER PUBLICATION` the DBA runs. Both homes of these eleven flags answer
+        // alike, pinned by `pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps`.
+        truncate_logged: false,
         // Logical decoding sends no DDL: the per-flush catalog re-check is what notices a shape
         // changed.
         ddl_in_stream: false,

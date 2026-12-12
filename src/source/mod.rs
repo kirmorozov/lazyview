@@ -558,13 +558,21 @@ pub struct SourceCaps {
     /// InnoDB applies a cascade inside the storage engine and logs no rows for the parent, so
     /// the engine pre-loads every cascade parent's catalog entry and traces the cascade itself.
     pub cascades_logged: bool,
-    /// `TRUNCATE TABLE` reaches this source's stream as a statement the reader hands over, so
-    /// the emptying of a view's table is found where the statement is read. `false` means a
-    /// statement never says it — a source that reports an emptied table as a message of its own
-    /// is never asked, and routing that message is the only way the engine learns of it. A
-    /// PostgreSQL source answers `false` either way (a `TRUNCATE` is a message, never a
-    /// statement), and whether that message arrives at all follows the publication's `publish`
-    /// list (`pg_publication.pubtruncate`, read by `crate::pgsrc::preflight` at connect).
+    /// `TRUNCATE TABLE` reaches this source's stream as a **statement** the reader hands over, so
+    /// the emptying of a view's table is found where the statement is read. This is the flag's one
+    /// meaning, and it has one reader: the engine's statement arm, which asks the query its first
+    /// keyword and, on `TRUNCATE`, rebuilds the views whose own table that statement emptied
+    /// (`crate::engine::stream`'s `Item::Statement` arm). `false` means a statement never says it,
+    /// so asking the keyword could only ever find nothing — a source that reports an emptied table
+    /// some other way is found where that message is handled, keyed on the message itself. The
+    /// MySQL family logs a `TRUNCATE` as a `QUERY` event and answers `true`; a PostgreSQL source
+    /// answers `false`: `pgoutput` sends a `Truncate` record
+    /// ([`crate::pgsrc::stream::PgItem::Truncate`]), never a statement. Whether that record
+    /// arrives at all is a fact of the publication (`pg_publication.pubtruncate`) and nothing to
+    /// do with this flag: a publication whose `publish` list leaves `truncate` out is a pre-flight
+    /// finding, refused at connect by `crate::pgsrc::preflight::check_publication` with the
+    /// `ALTER PUBLICATION` that adds it, because such a view goes stale with nothing in the stream
+    /// to say so (never degrade silently, D2 #6).
     pub truncate_logged: bool,
     /// DDL reaches this source's stream as statements, so a layout reconciled against the old
     /// catalog is dropped at the statement that changed it (the engine's statement arm: its
@@ -1674,6 +1682,34 @@ mod tests {
                 assert!(text.contains(&needle), "`{flag}` is not answered in {file}");
             }
         }
+    }
+
+    /// `truncate_logged` has ONE meaning and one reader: the engine's statement arm asks a query its
+    /// first keyword, so the flag answers "does a **statement** of this source's stream ever name
+    /// `TRUNCATE`, so that the emptying of a view's table is found where the statement is read".
+    /// Each flavor answers for its own stream, and the two answers are what that arm needs: the
+    /// MySQL family logs a `TRUNCATE` as a `QUERY` event, so the keyword is there to ask; a
+    /// PostgreSQL source has no statement that ever says it (`pgoutput` sends a `Truncate` record,
+    /// `crate::pgsrc::stream::PgItem::Truncate`, and the engine reads that message instead), so it
+    /// answers `false`. It is NOT the other reading the field once carried — "the publication
+    /// publishes `TRUNCATE`" — which is a pre-flight fact of `pg_publication.pubtruncate` that
+    /// `crate::pgsrc::preflight`'s publication check refuses rather than degrades (lv-super's ruling
+    /// of 2026-12-11, #668's follow-up): one field cannot mean both, and its only reader decides.
+    #[test]
+    fn the_truncate_flag_answers_the_statement_for_each_flavor() {
+        for flavor in [Flavor::MySql, Flavor::Percona, Flavor::MariaDb] {
+            assert!(
+                flavor.detect().truncate_logged,
+                "{flavor:?} logs a TRUNCATE as a QUERY event, so its statements carry the keyword \
+                 the engine's statement arm reads"
+            );
+        }
+        assert!(
+            !Flavor::Postgres.detect().truncate_logged,
+            "a PostgreSQL TRUNCATE is a message of the stream (PgItem::Truncate), never a \
+             statement: a source whose publication publishes TRUNCATE still answers `false`, \
+             because `true` would have the engine ask a keyword no statement of this family says"
+        );
     }
 
     #[test]

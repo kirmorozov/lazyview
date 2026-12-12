@@ -13,10 +13,15 @@
 //! uses: `rds.logical_replication = 1` in a parameter group plus a reboot, `GRANT
 //! rds_replication`, `CREATE PUBLICATION … FOR TABLE`, `ALTER TABLE … REPLICA IDENTITY FULL`.
 //!
-//! The capability flags the server actually answers (`old_image`, `truncate_logged`) come from
-//! these probes and nowhere else; [`caps`] is their one home, [`crate::pgsrc::catalog`]'s `Column`
-//! construction reaches it through [`pg_caps`], and the reader holds the one [`SourceCaps`] value
-//! the probes filled — set at connect, never re-read per event.
+//! The one capability flag the server actually answers (`old_image`) comes from these probes and
+//! nowhere else; [`caps`] is its home beside the family's fixed answers, [`crate::pgsrc::catalog`]'s
+//! `Column` construction reaches it through [`pg_caps`], and the reader holds the one
+//! [`SourceCaps`] value the probes filled — set at connect, never re-read per event. What the
+//! publication publishes is NOT a flag: `pg_publication.pubtruncate` is a pre-flight fact, and
+//! [`check_publication`] refuses a publication that leaves `truncate` out (a view of such a table
+//! goes stale with nothing in the stream to say so), which is why [`caps`] answers
+//! `truncate_logged` itself — that flag asks a statement question, and this family's statements
+//! never name a `TRUNCATE`.
 //!
 //! The pure half takes captured rows (the tests below are its live proof until the harness pins a
 //! PostgreSQL source, `S(pg16)` deferred per Q1); the async half is the same SQL over
@@ -132,7 +137,13 @@ pub(crate) struct PublicationInfo {
     pub(crate) publishes_update: bool,
     /// `pubdelete`.
     pub(crate) publishes_delete: bool,
-    /// `pubtruncate`: what `SourceCaps::truncate_logged` follows (see [`caps`]).
+    /// `pubtruncate`: whether the publication publishes `TRUNCATE` at all. This is the pre-flight's
+    /// fact, not a capability: [`check_publication`] refuses `false`, naming the publication and the
+    /// `ALTER PUBLICATION` that adds the keyword, because a `TRUNCATE` the publication leaves out
+    /// never arrives and the view of that table goes stale with nothing in the stream to say so.
+    /// It is deliberately NOT what `SourceCaps::truncate_logged` answers — that flag asks whether a
+    /// *statement* of this source's stream can name the keyword, and pgoutput sends a `TRUNCATE` as
+    /// a message of its own ([`crate::pgsrc::stream::PgItem::Truncate`]), never a statement.
     pub(crate) publishes_truncate: bool,
     /// `pg_publication.pubviaroot`: a leaf partition's rows then arrive under its root's identity
     /// and shape, so the tables the plan named are not the tables the stream carries. The catalog
@@ -159,14 +170,14 @@ pub(crate) struct CoveredTable {
     pub(crate) column_list: bool,
 }
 
-/// The two answers the connect probes read from the server. Every other flag a PostgreSQL source
-/// has is the family's own and is stated in [`caps`], so no flag is guessed from a product name.
+/// The one answer the connect probes read from the server for the flags of [`caps`]. Every other
+/// flag a PostgreSQL source has is the family's own and is stated there, so no flag is guessed from
+/// a product name. Whether the publication publishes `TRUNCATE` is not one of them: that is a
+/// pre-flight finding ([`check_publication`]), not a capability — see [`PublicationInfo`]'s field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Observed {
     /// Every streamed table logs the whole old row (`relreplident = 'f'`, [`old_image_from`]).
     pub(crate) old_image: bool,
-    /// The publication publishes `TRUNCATE` (`pg_publication.pubtruncate`).
-    pub(crate) truncate_logged: bool,
 }
 
 /// What one pass of the probes found: the flags the reader holds, and the headroom the docs and
@@ -183,8 +194,8 @@ pub struct Report {
     pub max_wal_senders: Option<i64>,
 }
 
-/// The PostgreSQL family's [`SourceCaps`], with the two probed flags out of `observed`. This is
-/// the one home of those answers: the reader holds the copy the probes filled, and
+/// The PostgreSQL family's [`SourceCaps`], with the one probed flag out of `observed`. This is the
+/// one home of that answer: the reader holds the copy the probes filled, and
 /// [`crate::pgsrc::catalog`]'s `Column` construction reaches the same function through
 /// [`pg_caps`]. Set once at connect — nothing here is asked again on the event path.
 pub(crate) fn caps(observed: &Observed) -> SourceCaps {
@@ -208,9 +219,13 @@ pub(crate) fn caps(observed: &Observed) -> SourceCaps {
         // A cascade runs on the server and its child rows arrive as rows of their own, so the
         // engine never preloads a cascade parent (issue #57).
         cascades_logged: true,
-        // `TRUNCATE` arrives as a message of the stream, never as a statement — and only when the
-        // publication publishes it, which is what the probe read.
-        truncate_logged: observed.truncate_logged,
+        // A `TRUNCATE` reaches this stream as a message of its own (`pgoutput`'s `Truncate`
+        // record), never as a statement, so the engine's statement arm is never asked the keyword
+        // for a source of this family — see `SourceCaps::truncate_logged` for the flag's one
+        // meaning and its one reader. That the message arrives at all is the publication's doing,
+        // and the pre-flight is where that is settled: [`check_publication`] refuses a publication
+        // whose `publish` list leaves `truncate` out, with the `ALTER PUBLICATION` the DBA runs.
+        truncate_logged: false,
         // Logical decoding sends no DDL at all: the per-flush catalog re-check (S3d) is the only
         // detector, which is why S2f makes an unknown relation an error rather than a skip.
         ddl_in_stream: false,
@@ -225,20 +240,17 @@ pub(crate) fn caps(observed: &Observed) -> SourceCaps {
 }
 
 /// The family's answers for a source that passed the probes — what
-/// [`crate::pgsrc::catalog`]'s `Column` construction takes. Both probed flags hold of a source the
-/// probes let through ([`check_tables`], [`check_publication`]), so this is [`caps`] with the
-/// observation those checks proved.
+/// [`crate::pgsrc::catalog`]'s `Column` construction takes. The one probed flag holds of a source
+/// the probes let through ([`check_tables`]), so this is [`caps`] with the observation those checks
+/// proved.
 ///
 /// WHICH is a promise about the connect path, not yet a fact of it: nothing under `src/` calls
 /// [`preflight`] today — the reader that does is S5d-2 — so until that row lands `catalog.rs` asks
-/// this for a source nobody probed, and the two flags are the invariant the checks WILL enforce,
-/// stated early. The guard's note on #668 (2026-12-09) records it as S5d-2's to close: the row that
+/// this for a source nobody probed, and the flag is the invariant the checks WILL enforce, stated
+/// early. The guard's note on #668 (2026-12-09) records it as S5d-2's to close: the row that
 /// wires the call is the row that makes this true rather than intended.
 pub(crate) fn pg_caps() -> SourceCaps {
-    caps(&Observed {
-        old_image: true,
-        truncate_logged: true,
-    })
+    caps(&Observed { old_image: true })
 }
 
 /// The `wal_level` a logical slot reads. Not a settable knob: the refusal names the restart it
@@ -515,9 +527,11 @@ pub async fn preflight<C: GenericClient>(
     check_publication(publication, info.as_ref(), &covered, planned)?;
     let probes = identity_probe(client, planned).await?;
     check_tables(&probes)?;
+    // One flag comes off the server. `pubtruncate` does not: it decided nothing here, because a
+    // publication that leaves `truncate` out never reached this line — [`check_publication`]
+    // refused it above, naming the publication and the `ALTER PUBLICATION` that adds the keyword.
     let observed = Observed {
         old_image: old_image_from(&probes),
-        truncate_logged: info.is_some_and(|i| i.publishes_truncate),
     };
     Ok(Report {
         caps: caps(&observed),
@@ -948,25 +962,41 @@ mod tests {
         }
     }
 
-    /// `SourceCaps::truncate_logged` follows the publication's `publish` list and nothing else:
-    /// the flag is the server's answer, so a publication that publishes no `TRUNCATE` answers
-    /// `false` here — and is refused at connect with the `ALTER PUBLICATION` that adds it, rather
-    /// than left to empty the view in silence (never degrade silently, D2 #6).
+    /// The flag's ONE meaning and where the other fact lives. `SourceCaps::truncate_logged` answers
+    /// whether a **statement** of this source's stream can name `TRUNCATE` — the one question the
+    /// engine's statement arm asks it (`SourceCaps::truncate_logged`, its only reader). A PostgreSQL
+    /// `TRUNCATE` is a message of the stream (`crate::pgsrc::stream::PgItem::Truncate`), never a
+    /// statement, so the answer is the family's `false` and no publication moves it. What the
+    /// publication decides is whether that message arrives at all, and that is a pre-flight finding,
+    /// not a capability: [`check_publication`] refuses a publication whose `publish` list leaves
+    /// `truncate` out, naming the publication and the `ALTER PUBLICATION` that adds the keyword,
+    /// rather than let the view go stale with nothing in the stream to say so (never degrade
+    /// silently, D2 #6). The live half of both: `tests/pgsrc_preflight.rs` refuses the publication
+    /// on a real server, and `tests/pgsrc_items.rs` shows the message arriving with the keyword and
+    /// not arriving without it.
     #[test]
-    fn caps_truncate_follows_the_publication() {
+    fn truncate_logged_answers_the_statement_and_the_publication_is_the_gate() {
         let items = vec![planned("items", true)];
         let covers = vec![covered("public", "items")];
 
-        // The flag is the publication's, read straight through.
-        for truncate in [true, false] {
-            let observed = Observed {
-                old_image: true,
-                truncate_logged: truncate,
-            };
-            assert_eq!(caps(&observed).truncate_logged, truncate);
+        // The flag is the family's answer to the statement question, so the observation moves
+        // nothing in it: whatever the identity probe answered, a source of this family has no
+        // statement that names a `TRUNCATE` for the engine to read.
+        for old_image in [true, false] {
+            assert!(
+                !caps(&Observed { old_image }).truncate_logged,
+                "a PostgreSQL TRUNCATE is a message (PgItem::Truncate), never a statement, so the \
+                 engine's statement arm is never asked the keyword (old_image = {old_image})"
+            );
         }
+        assert!(
+            !pg_caps().truncate_logged,
+            "the copy of the flags the catalog builds from answers the same, whatever the probes \
+             would have found"
+        );
 
-        // A publication without it is refused, naming the statement that adds it.
+        // The publication's publish list is where `TRUNCATE` is settled, and it is settled by
+        // refusing: a publication without it is refused, naming the statement that adds it.
         let no_truncate = publication("lv_pub", false);
         let error = check_publication("lv_pub", Some(&no_truncate), &covers, &items)
             .unwrap_err()
@@ -1053,31 +1083,26 @@ mod tests {
         assert!(!error.contains("(pubviaroot ="), "{error}");
     }
 
-    /// The flags are set once, at connect, from one observation: everything the server was asked
-    /// for arrives through [`Observed`], the rest is the family's fixed answer, and a second call
-    /// with the same observation answers the same — nothing on the event path re-reads a flag.
+    /// The flags are set once, at connect, from one observation: what the server was asked for
+    /// arrives through [`Observed`], the rest is the family's fixed answer, and a second call with
+    /// the same observation answers the same — nothing on the event path re-reads a flag.
     #[test]
     fn caps_are_set_once_at_connect() {
-        let probed = Observed {
-            old_image: true,
-            truncate_logged: true,
-        };
+        let probed = Observed { old_image: true };
         // Same observation, same flags: a `Copy` value the reader holds, not a query per event.
         assert_eq!(caps(&probed), caps(&probed));
         assert_eq!(caps(&probed), pg_caps());
-        // The observation moves exactly the two flags the probes read.
-        let other = Observed {
-            old_image: false,
-            truncate_logged: false,
-        };
+        // The observation moves the one flag the probe read, and nothing else: in particular no
+        // observation moves `truncate_logged`, which is the family's answer to the statement
+        // question (see `truncate_logged_answers_the_statement_and_the_publication_is_the_gate`).
+        let other = Observed { old_image: false };
         let a = caps(&probed);
         let b = caps(&other);
         assert_ne!(a.old_image, b.old_image);
-        assert_ne!(a.truncate_logged, b.truncate_logged);
+        assert!(!a.truncate_logged && !b.truncate_logged);
         let mut moved = b;
         moved.old_image = true;
-        moved.truncate_logged = true;
-        assert_eq!(moved, a, "the two probes are the only input");
+        assert_eq!(moved, a, "the probe is the only input");
 
         // The family's fixed answers, as #57 and the lead decisions record them.
         assert!(!a.fresh_snapshot);
@@ -1089,6 +1114,11 @@ mod tests {
         );
         assert!(!a.gtid, "PostgreSQL has no MySQL-family GTIDs");
         assert!(a.cascades_logged, "a cascade arrives as rows of its own");
+        assert!(
+            !a.truncate_logged,
+            "a TRUNCATE is a message of the stream (PgItem::Truncate), never a statement, so the \
+             engine's statement arm has no keyword to ask this family"
+        );
         assert!(!a.ddl_in_stream, "logical decoding sends no DDL");
         assert!(!a.two_phase, "the slot is created without two_phase (D2.9)");
         assert!(
@@ -1126,9 +1156,11 @@ mod tests {
         );
         assert_eq!(
             flavor.truncate_logged, probed.truncate_logged,
-            "both homes answer the publication's `publish` list alike until the flag's meaning is \
-             decided — one meaning, both homes moved together (lv-super's ruling of 2026-12-11 on \
-             #702, for #668's follow-up)"
+            "both homes answer the statement question `false` (lv-super's ruling of 2026-12-11 on \
+             #702, for #668's follow-up): a PostgreSQL TRUNCATE is a message of the stream \
+             (PgItem::Truncate), never a statement, so the engine's statement arm has no keyword to \
+             ask this family. Whether that message arrives at all is the publication's fact — a \
+             pre-flight finding, refused by check_publication — and never this flag's"
         );
         assert_eq!(
             flavor.old_image, probed.old_image,

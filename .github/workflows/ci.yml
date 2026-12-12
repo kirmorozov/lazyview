@@ -3878,7 +3878,7 @@ jobs:
             pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
             pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
             pgsrc::preflight::tests::preflight_needs_logical_wal \
-            pgsrc::preflight::tests::caps_truncate_follows_the_publication \
+            pgsrc::preflight::tests::truncate_logged_answers_the_statement_and_the_publication_is_the_gate \
             pgsrc::preflight::tests::caps_are_set_once_at_connect \
             pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps \
             pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
@@ -3939,7 +3939,7 @@ jobs:
                    pgsrc::slot::tests::the_copy_set_and_the_slot_agree_on_one_lsn \
                    pgsrc::preflight::tests::preflight_refuses_a_table_without_full_identity \
                    pgsrc::preflight::tests::preflight_needs_logical_wal \
-                   pgsrc::preflight::tests::caps_truncate_follows_the_publication \
+                   pgsrc::preflight::tests::truncate_logged_answers_the_statement_and_the_publication_is_the_gate \
                    pgsrc::preflight::tests::caps_are_set_once_at_connect \
                    pgsrc::preflight::tests::the_copy_set_and_the_preflight_agree_on_one_caps \
                    pgsrc::preflight::tests::probes_name_the_catalog_and_read_only \
@@ -4349,6 +4349,36 @@ jobs:
           truncation pg17 35433
           truncation pg18 35434
           truncation pg19 35437
+      # (6f) The publication, not a capability flag, is what decides a TRUNCATE (#668's follow-up),
+      # same three pins, same require-by-name gate. `SourceCaps::truncate_logged` answers the STATEMENT
+      # question — its only reader is the engine's statement arm, which asks a query text its first
+      # keyword — so a PostgreSQL source answers `false` and the copy-set twin answers the same (the lib
+      # tests `truncate_logged_answers_the_statement_and_the_publication_is_the_gate`,
+      # `the_copy_set_and_the_preflight_agree_on_one_caps` and
+      # `the_truncate_flag_answers_the_statement_for_each_flavor` pin the words and both homes). What the
+      # publication decides is whether pgoutput's `Truncate` message arrives at all, and this reads that
+      # twice over on ONE table under TWO publications: with `truncate` in the publish list the statement
+      # is an item of its own, in a transaction of its own, carrying no rows of the truncated table;
+      # without it the same statement on the same table arrives as NOTHING. Both are bounded by the
+      # stream's own order, not a wait — a marker INSERT committed after the TRUNCATE closes the read,
+      # and that commit's LSN is checked against `pg_current_wal_lsn()` read right after the TRUNCATE, so
+      # "nothing" means the stream passed the position and said nothing rather than stalled. That silence
+      # is exactly what the connect pre-flight refuses (step (7), "a publication without truncate"), so a
+      # source is never left with a view sitting on rows the source emptied and no message to say so.
+      - name: the publication decides a TRUNCATE (pg17 + pg18 + pg19, blocking)
+        run: |
+          published() {
+            local name=$1 port=$2 log="$LV_TEST_LOGS/published-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+            LAZYVIEW_HEALTH_ADDR="off" LAZYVIEW_TEST_REQUIRE_PG="1" LAZYVIEW_TEST_STRICT="pgsrc_" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_items -- --color never --exact \
+                pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it 2>&1 | tee "$log"
+            grep -q "^test pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it \.\.\. ok$" "$log" \
+              || { echo "::error::$name: pgsrc_items_a_truncate_arrives_only_from_a_publication_that_publishes_it did not run and pass"; exit 1; }
+          }
+          published pg17 35433
+          published pg18 35434
+          published pg19 35437
       # (7) The S2e connect preflight (tests/pgsrc_preflight.rs), same three pins, same
       # require-by-name gate. The module's five probes are catalog SQL, and until this step only the
       # lib tests proved their WORDS; this runs the probes themselves against the live server, so the
@@ -4357,7 +4387,11 @@ jobs:
       # lv is a superuser, which would answer every role probe), with the headroom numbers the report
       # carries read back against pg_settings. The refusal half, each with the ONE line and the
       # statement the DBA pastes: a role that may not read a slot, a publication that is not there,
-      # one that omits delete, one that does not cover a planned table, one that publishes a
+      # one that omits delete, one that omits TRUNCATE (the operator's own deviation, created with
+      # WITH (publish = 'insert,update,delete'): a TRUNCATE of a table it publishes never reaches the
+      # stream, so that view would sit on rows the source emptied and call itself fresh, which is why it
+      # is refused rather than warned about — step (6d) reads that silence on these same servers), one
+      # that does not cover a planned table, one that publishes a
       # partition tree by its root, one that publishes a table with a row filter and one with a
       # column list, and a planned table whose relreplident cannot carry the key (DEFAULT with no
       # primary key, and NOTHING). Two halves only a live catalog can answer. The twin pair: ONE

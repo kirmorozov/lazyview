@@ -224,6 +224,15 @@ fi
 #                                            no source to open a second walsender on and
 #                                            nothing to compare a persisted position
 #                                            against (S2g, #57)
+#   pgsrc_items_a_truncate_arrives_only_..  -> runs for real: integration-pgsrc, the step
+#   _from_a_publication_that_publishes_it          "the publication decides a TRUNCATE (pg17
+#                                            + pg18 + pg19, blocking)": that binary, --exact
+#                                            on this test, the same gate; a cell has no
+#                                            PostgreSQL SOURCE to publish a table from, so
+#                                            it would only print a SKIP (#668's follow-up:
+#                                            the publication's publish list, not the caps
+#                                            flag, decides whether the Truncate message
+#                                            arrives, and the pre-flight refuses the silence)
 #   pgsrc_fence_committed_transactions_are..-> runs for real: integration-pgsrc, the step
 #   _exact_and_a_held_open_one_is_not_yet        "the xid fence (pg17 + pg18 + pg19,
 #   pgsrc_fence_a_session_that_cannot_be_ask..   blocking)": that binary, --exact on these

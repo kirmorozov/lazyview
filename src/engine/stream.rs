@@ -2009,6 +2009,11 @@ impl Engine {
                 // (`SourceCaps::truncate_logged`) is never asked the keyword, because its
                 // statements never name it. This family logs both as QUERY events, so both flags
                 // read `true` and the arm runs exactly as it did; neither is read per row event.
+                // (This is the flag's only reader, and its one meaning: the statement question. The
+                // PostgreSQL family answers `false` because its `TRUNCATE` is a pgoutput message —
+                // `PgItem::Truncate`, which that family's arm reads — and whether the message
+                // arrives at all is the publication's fact, refused at connect by the pre-flight's
+                // publication check, never something this flag carries.)
                 if !tables.is_empty() && self.caps.ddl_in_stream {
                     tracing::trace!(%query, "statement affects tables {tables:?}");
                     // C-01 (#7): a DDL boundary — a layout reconciled against the
