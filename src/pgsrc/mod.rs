@@ -1,7 +1,7 @@
 //! The PostgreSQL source's host side (issue #57): the `pg_catalog` loader, the walsender transport
 //! of PR S2a, the slot lifecycle of PR S2c, the `Relation`-message cache of PR S2f, the stream
-//! that reads them all, of PR S2g, and the connect-time preflight of PR S2e; the fence joins them
-//! in the later PRs of the S-series.
+//! that reads them all, of PR S2g, the xid visibility fence of PR S3a, and the connect-time
+//! preflight of PR S2e.
 //!
 //! This is host code and is NOT part of the copy set (decision D5): it reaches PostgreSQL through
 //! `tokio_postgres` and calls the target's type map and `crate::mv` (source plan §0.2) — imports
@@ -9,6 +9,12 @@
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
 pub(crate) mod catalog;
+/// The xid visibility fence (PR S3a): the batch of delivered-but-unacked transactions the reader
+/// keeps, the server's own snapshot that judges them, and the [`crate::source::FenceVerdict`] a
+/// flush waits on before it reads, persists the cursor and acks the slot. Public, not
+/// `pub(crate)`: the gated integration test (`tests/pgsrc_fence.rs`) drives it as a caller would,
+/// the same reason [`transport`] and [`slot`] are public.
+pub mod fence;
 /// The failover slot recipe and the one readiness verdict (PR H2): the §5 query set behind
 /// `failover: ready | degraded (names what) | unsupported (names the stop path)`, reads only,
 /// with every operator fix — `ALTER_REPLICATION_SLOT`, the `ALTER SYSTEM` pair, the parameter-
