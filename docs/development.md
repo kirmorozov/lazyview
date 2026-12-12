@@ -1030,6 +1030,43 @@ Workflows in `.github/workflows/`:
   the job summary with its issue — and a listed test that PASSES fails the step until its line is
   removed, so a declared red cannot outlive the issue that justified it (the gate's own parser is
   checked by `--self-test` in the lint job).
+* A step's commands do not have to sit inside the workflow file. GitHub parses a `run:` block that
+  contains an interpolation as **one expression**, and an expression has a length cap (quoted 21,000;
+  every byte of the block counts, block-scalar comments included). Past the cap the whole file fails
+  to parse: no job of the run starts, there is no failing step to read, and the only symptom is a 422
+  `Exceeded max expression length` from the workflow that dispatched the file — `ci-selected-label.yml`
+  (#689, the way #482's wall was found). So a step body big enough to approach the cap is a script the
+  step calls: the `integration` job's shard-D step is `run: scripts/ci-shard-d.sh` — 21 characters, no
+  interpolation — with the four matrix values its body reads arriving as that step's `env:` entries
+  (`LV_MATRIX_RUN`, `LV_MATRIX_GROUP`, `LV_MATRIX_SHARD`, `LV_MATRIX_SUPERVISOR`,
+  `.github/workflows/ci.yml:2185-2188`). Its block had reached 18,406 of those characters with 10
+  interpolations, so the next row of its filter list was the cliff. Such a script says which step it
+  is with a marker line in its header, within its first eight lines:
+
+  ```
+  # ci-run-block: integration "integration tests (shard <shard>)"
+  ```
+
+  Only the job id is read — the reader takes the line's third field — and the quoted step name is for
+  the reader's eye; the eight-line window is the `head -n 8` of the two readers, which discover these
+  files the same way. They are the gates that read a step's scope out of `ci.yml`, and both run in
+  `lint`: `scripts/ci-cells.sh`'s `invocations()` attributes the script's
+  `scripts/ci-run-binaries.sh` runs to the named job (its `step_scripts()` discovery and the reader:
+  `scripts/ci-cells.sh:974-1017`), so the rule "the workflow runs exactly the binaries the legs say"
+  still sees shard D's per-flavor `ddl` run — a binary no leg names, which is why case 3a of its
+  `--self-test` (`scripts/ci-cells.sh:1055-1065`) pins exactly that — and
+  `scripts/named-flakes-check.sh` runs its workflow extractor over the same marked scripts
+  (`nf_step_scripts`, `scripts/named-flakes-check.sh:110-117`, appended to the workflow file set at
+  its `:534`), so the `^test <name> ... ok$` greps, the `lv_shard_d_proof <binary> <test>` pair and the
+  `--exact`/`--skip` filters that now live in the script stay checked, in the scope they were read in
+  before the move. Each `--self-test` proves both sides of the marker (a marked script is read, an
+  unmarked one is not), so a new step body under `scripts/` needs that one line and nothing else — and
+  losing it is the trap: the step's scope vanishes from both gates **silently**, and only a self-test
+  says so. The fast check that a workflow file still parses is a `workflow_dispatch` of it on a branch
+  with no pull request (`gh workflow run ci.yml --ref <branch>`): GitHub answers the dispatch itself at
+  once, so an over-cap block is a 422 there in seconds rather than an hour of a run that never started
+  — and it proves the file only, never the checks, which are the pull request's own run's job (the
+  bullets above).
 * The PostgreSQL jobs: `integration-pg` (every supported major as a TARGET on the baseline
   source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the daemon; a run of the `pg`
   unit alone gets the newest GA major, `pg19`, and `pgall` or a full run the whole grid),
