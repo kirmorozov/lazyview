@@ -314,13 +314,25 @@ jobs:
     if: ${{ inputs.scale_only != true && inputs.throughput_only != true }}
     uses: ./.github/workflows/soak.yml
     with:
-      # Forwarded, not defaulted. The schedule needs no box: inside a called reusable workflow
-      # `github.event_name` is the CALLER's trigger, so on the schedule the two advisory legs match their
-      # `schedule` arm and run. This input is for the manual run that wants to reproduce the schedule
-      # exactly — and for a branch, whose only way to the legs runs through this wrapper: GitHub only lets
+      # Coerced, not forwarded (#717). `inputs` exists only for workflow_dispatch, so on the schedule
+      # `inputs.long_soak` is null — and null is not a boolean, so GitHub refuses the CALL before any job of
+      # the called graph is created. The run's own annotation (schedule run 48846317597 of 2026-12-11, the
+      # red nightly that ran nothing; the REST annotations endpoint 404s for it, the run page shows it):
+      #   load job template context: load reusable workflow context: evaluate reusable workflow inputs:
+      #   .github/workflows/nightly.yml (Line: 323, Col: 18): Unexpected value ''
+      # Its own 4 jobs (the two reports) ran green, soak.yml made zero jobs, no step failed. `== true` gives
+      # every trigger a real boolean — false on the schedule and on any other non-dispatch event, true on
+      # the manual run that checked the box — so the value the call passes always matches the type the
+      # input declares. Do NOT "simplify" this back to `${{ inputs.long_soak }}`: forwarding the null is
+      # exactly what made a nightly that proves nothing fail without saying why.
+      # The schedule needs no box: inside a called reusable workflow `github.event_name` is the CALLER's
+      # trigger (measured on the #717 probe: the called graph of a push-triggered parent reported `push`),
+      # so on the schedule the two advisory legs match their `schedule` arm and run. This input is for the
+      # manual run that wants to reproduce the schedule exactly — and for a branch, whose only way to the
+      # legs runs through this wrapper: GitHub only lets
       # `gh workflow run soak.yml` reach a workflow file it has seen on the DEFAULT branch, so before this
       # file's first merge the wrapper is the entry point that proves the legs (#327).
-      long_soak: ${{ inputs.long_soak }}
+      long_soak: ${{ inputs.long_soak == true }}
     permissions:
       contents: read     # every job here checks the repo out (persist-credentials: false)
       # soak.yml's `report` opens or updates the one open issue labelled `nightly` after a failed
